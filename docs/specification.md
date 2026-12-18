@@ -1,0 +1,490 @@
+# Rattle Browser — Project Specification and Implementation Contract
+
+**Contract version:** 1.0 · **Date:** 18 December 2026  
+**Project code name:** Flint (internal working name, not a trademark clearance)  
+**Status:** Binding engineering specification. This document defines a single release, not a roadmap.  
+**Normative language:** MUST, MUST NOT and REQUIRED designate acceptance obligations. All numeric limits are inclusive unless otherwise stated.
+
+## 1. Project definition
+
+Flint is a standalone, headless, graphical web browser engine written from scratch in Anthropic's Rattle language, distributed as an unpack-and-run Linux runtime that application developers control over a local, language-neutral automation protocol.
+
+The consumer is a software developer who needs to navigate, render and interact with modern web applications under their own or otherwise authorized control, without installing a conventional browser or shipping Chromium, Firefox, WebKit or a wrapper around one of them. The consumer's first successful outcome is to unpack Flint, start one process, navigate to an HTTPS application, execute an interaction that changes the document, obtain structured data and a PNG screenshot, then close the browser.
+
+Flint implements its own HTML parser, DOM, JavaScript interpreter, web platform bindings, CSS cascade, layout, paint, input handling, navigation and browser state. It is not a request-only scraper. Browser semantics are driven by standards, rather than targeted at reproducing proprietary browser fingerprints. The deliverable is a fully functional browser for the explicitly defined compatibility profile below, not a claim of parity with every current desktop browser or website.
+
+**Owner-established constraints:** from-scratch browser; Rattle as implementation language; modern automation, portable distribution, small footprint; no dependence on an installed browser; no existing browser engine. These decisions are final.
+
+**Adopted decisions:** launch platform is x86-64 Linux, headless graphical output only, one top-level page per instance, process-based isolation and local JSON Lines control. The engine includes a real JavaScript VM, not a foreign JavaScript engine. The compatibility profile is deliberately measurable. It is intended for modern document and application workflows, not unlimited arbitrary-web compatibility.
+
+**Infrastructure scope:** no continuously operated service, accounts, browser cloud, subscription infrastructure or GPU farm is required. Build/test infrastructure consists of Linux x86-64 workers, isolated test networks and an artifact repository.
+
+**Completion:** all profile requirements, conformance manifests, resource budgets, isolation tests, language proof gates, clean-host package tests and independent release security gates in §17 pass for the same immutable release candidate. An installed Chrome is never a runtime dependency.
+
+## 2. Product boundary
+
+| Capability | Committed value |
+|---|---|
+| HTTPS navigation and history | Reach real documents and application routes, follow links, submit forms and retain page state |
+| HTML/CSS/DOM engine | Parse real documents and expose a live, scriptable tree |
+| Native JavaScript VM | Execute application code and asynchronous interactions |
+| Software rendering | Produce visually useful viewport and full-page PNG captures without display server or GPU |
+| User input simulation | Click, type, keyboard navigation, scroll, select controls and submit forms through normal DOM event behavior |
+| Browser state | In-memory origin storage and cookies; intentional persistence through explicit export/import |
+| Local automation | Language-neutral commands, inspection, script evaluation, errors and deterministic waits |
+| Dependency-free browser installation | Extract one signed archive; no system browser, daemon or graphical desktop |
+
+Supported workloads: document extraction after scripts run; navigation through linked public or private authorized applications; deterministic UI testing; form flows; screenshot generation and visual assertions; authenticated workflows using supplied authorized session credentials; multiple isolated sessions through multiple processes.
+
+Supported documents are UTF-8 HTML served using HTTP(S). JSON and text are supported as fetch bodies. PNG and JPEG resources, bundled sans/serif/monospace fonts and packaged WOFF2 fonts are rendered. Supported application patterns include client-side routing, ES modules, async fetch, timers and normal DOM updates. Developer-controlled pages and fixtures are the acceptance workloads.
+
+Excluded: desktop chrome, arbitrary browser extensions, installed browser attachment, browser extension compatibility, device emulation, WebRTC, audio/video/DRM playback, WebGL/WebGPU, WebAssembly, PDF viewing, printing, OS integration, passkeys, service/shared/dedicated workers, push notifications, IndexedDB, cross-origin embedded documents, accessibility platform bridges, remote debugging server, third-party cookie access, proxy rotation, identity/fingerprint impersonation and challenge/CAPTCHA bypass. International text is supported through Unicode, shaping and bidi; vertical writing and complex print layout are excluded. Out-of-profile content can be partially rendered according to standard graceful fallback; unsupported APIs are absent or return their specified unsupported-operation result, never fabricated success.
+
+No promises of automation undetectability are made. Flint honestly identifies itself in browser metadata and honors site authorization boundaries. It does not imitate another browser to circumvent bot defenses.
+
+## 3. Binding design decisions
+
+| ID | Decision and implementation consequence |
+|---|---|
+| D01 | New native engine, not a browser fork or embedding. All browser logic and JS runtime source is Rattle `.rt`. |
+| D02 | Linux x86-64 with AVX2, kernel 6.8+ for distribution; build on a fixed Ubuntu 24.04 x86-64 image. Native Windows/macOS/ARM binaries are out of scope because upstream Rattle's documented target is x86-64 Linux. |
+| D03 | Headless from inception: CPU rasterization, RGBA framebuffer, no X11, Wayland or GPU dependencies. |
+| D04 | Own bytecode interpreter; no JIT or native code generation from webpage scripts. Interpreter step budget and bounded GC permit predictable resource accounting. |
+| D05 | Single main-thread deterministic event loop per worker. No parallel JS execution; network broker handles concurrent I/O. Distinct OS processes provide cross-instance isolation. |
+| D06 | One automation client uses inherited stdin/stdout pipes, serial commands; no listening socket or remote control endpoint. |
+| D07 | Supervisor owns allowlists, privileged I/O, cookies, navigation authority, resource limits and session state. Sandboxed worker owns DOM, JS, style, layout and pixels. A fresh worker is spawned for cross-origin top-level navigation and terminated when its generation is retired. |
+| D08 | Ancillary audited libraries may handle transport/TLS, text shaping and image codec primitives only. All browser policy, layout, parsing, execution and control remain Rattle. Foreign code is outside proofs and isolated from the supervisor in helpers. |
+| D09 | Web standards are the specification for behavior within the committed feature set. Test262 and WPT exercise the actual executable; conformance scope is fixed at contract baseline, not a moving target. |
+| D10 | Rattle proof builds are the release path, not unproved fast builds. The project owns a pinned toolchain fork and does not rely on upstream maintenance. |
+| D11 | All network access is confined to exact operator-configured origins. Redirects and subresource/fetch requests are reauthorized by the broker. Default session is ephemeral. |
+| D12 | No broad production/untrusted-web claim is permitted on the strength of proofs. Audit and release gate §12 apply to the pinned toolchain, kernel assumptions, proof specifications and composed browser. |
+| D13 | No browser cache persisted between jobs. Within one page, resources may use bounded memory cache with HTTP validation rules. Persistence is explicit through a versioned state snapshot over the control channel. |
+
+"From scratch" means new browser implementation, not reimplementing cryptography, OS process isolation, font shaping or image codecs. The only project-authored non-Rattle runtime code is narrow foreign-library adapter/launcher code; there is no off-the-shelf browser or JS engine in the distribution.
+
+## 4. System architecture
+
+```text
+ Caller application (trusted operator)
+       │ stdin/stdout: JSON Lines v1
+       ▼
+ ┌──────────────────────────────────────────┐
+ │ flint / Supervisor (Rattle)              │
+ │ command queue · policy · session · limits│
+ │ cookies · origin storage · navigation   │
+ └──────┬──────────────────┬───────────────┘
+        │ typed framed IPC │ typed framed IPC
+        ▼                  ▼
+ ┌─────────────────┐    ┌─────────────────────────────┐
+ │ Network helper  │    │ Sandboxed page worker        │
+ │ libcurl + TLS   │    │ Rattle HTML/DOM + JS/GC        │
+ │ DNS/HTTP/2      │    │ CSS/style/layout/input/event   │
+ └──────┬──────────┘    │ display list + CPU raster      │
+        ▼               └──────────────┬───────────────┘
+   Allowed origins                     │ framed pixel/font jobs
+                                       ▼
+                        ┌─────────────────────────────┐
+                        │ Sandboxed codec/font helper │
+                        │ PNG/JPEG · FreeType/HarfBuzz │
+                        └─────────────────────────────┘
+```
+
+All components run on one host. No cloud dependencies exist. One launcher starts the supervisor, network helper and page worker, and the worker communicates with the codec/font helper via supervisor-routed IPC. The worker cannot invoke host processes, access network sockets or open arbitrary files. The network helper has no user data filesystem access, and accepts only broker-generated requests. The codec/font helper has no networking and reads only bundled fonts and bounded byte inputs. The supervisor never interprets webpage JavaScript or HTML. It treats all helper outputs as input requiring validation.
+
+**Control flow:** Start → validate config → start auxiliaries → idle page. A navigate command triggers authorized document request. Worker consumes chunks, parses tree, queues subresources/scripts, computes styles, lays out and paints. A script or interaction may mutate DOM; dirty flags invalidate computed styles/layout as needed. A response to an inspection command waits for applicable microtask checkpoint and required layout/paint. Each navigation has a unique generation, and responses for retired generations are dropped. Supervisor cancels obsolete loads and caps all outstanding requests. Cross-origin navigation replaces the worker, preventing inherited script realm or document handles. Same-origin document replacement creates a new realm and invalidates handles.
+
+**State ownership:** supervisor is authoritative for session ID, generation, navigation history, cookie jar, storage, deadlines, allowlist and network transactions. Worker owns transient DOM/realm and a per-document storage mirror updated synchronously through IPC; supervisor accepts writes only for active generation and origin. Each cache is bounded and owned by the supervisor. There is no global database. Multiple instances do not share files, caches, state or workers.
+
+**Failure isolation:** worker/helper crash yields typed error; the supervisor terminates/cancels the affected generation and cleans up all owned processes. A failed navigation invalidates the partial page. Restarting a page requires an explicit new navigate. No invisible replay of mutations or form submissions.
+
+## 5. Technology stack and toolchain
+
+| Responsibility | Selected technology |
+|---|---|
+| Engine and supervisor | Rattle, native x86-64 Linux executable; upstream repository initial commit (abbreviated 3237c149, resolve to full SHA and lock at setup) |
+| Specifications and proofs | AnTT at the identical upstream revision; crate-local specs/ and proofs/ |
+| Build | Upstream Bazel rules via Bazelisk; Rattle bootstrap; GCC/Rustup only for toolchain and C adapters |
+| Core JS semantics | ECMA-262 2026 edition, bounded profile in §9; own lexer/parser/bytecode/VM |
+| Web semantics | WHATWG HTML, DOM, URL, Fetch, Encoding; CSSWG modules in §9; pinned snapshot identifiers |
+| Transport | libcurl with OpenSSL backend, HTTP/1.1 and HTTP/2 via nghttp2; packaged static helper |
+| Image codecs | libpng, libjpeg-turbo; zlib for codec support; packaged static helper |
+| Fonts and bidi | FreeType, HarfBuzz, FriBidi, WOFF2 decoder, bundled Noto Sans/Serif/Mono fonts |
+| Browser graphics | Rattle display list and CPU rasterizer, premultiplied RGBA8 surfaces |
+| OS security | Linux namespaces, no_new_privs, seccomp-BPF, resource limits, process groups and cgroups v2 where available; narrow launcher adapter |
+| Protocol | UTF-8 JSON Lines v1 externally; length-prefixed UTF-8 JSON internally |
+| Fixtures | Python 3 standard library HTTP(S) test server, pinned WPT runner and Test262 harness; development only |
+| Package | tar.zst archive with executables, resources, manifest, SBOM, notices, README and SHA-256/signature verification |
+
+Dependencies are vendored by immutable version/hash, not floating branch/head. For ancillary libraries select the latest stable security-supported release published as of the lock date (18 December 2026), record exact archive URL, checksum, license, build flags and transitive dependencies in deps.lock; rebuild only when required to correct a defect or security advisory. The immutable lock is produced before any dependent work and also pins the CA bundle, Public Suffix List, standard snapshots and test suite revisions. This deterministic selection rule is binding; specific ancillary compatibility has not been tested. The build rejects unrecorded dependencies and unauthorized network fetches. Retain all required upstream notices and confirm redistribution rights in release SBOM; no GPL/AGPL browser implementation or JS engine is incorporated.
+
+### Rattle-specific contract
+
+Upstream is a research release with known trust and completeness limitations. The published toolchain compiles to x86-64 Linux, uses contracts in AnTT, and provides Bazel integration. Proofs concern modeled execution and do not automatically establish browser-level conformance, absence of resource exhaustion, correctness of the frontend, correctness of foreign code or security of the deployed kernel. [R1–R3]
+
+Use `.rt` files, `rattle_library` and `rattle_binary` rules; toolchain fork remains Rattle. Build the first compiler from upstream bootstrap. Confirm the actual upstream full SHA and import upstream agent skills into the engineering repository. Preserve `src/`, `specs/`, `proofs/` organization. Release crates use proved builds; no project-written unproved Rattle modules, unchecked proof holes or project-authored new axioms may enter a release. For pure validation and transformations prove bounded access, relevant functional invariants and termination where representable. Runtime inputs are validated before invoking functions with preconditions; contracts alone do not validate untrusted bytes. The external process/TLS/OS/codec boundary is explicitly trusted, reviewed and tested. Never assert a whole-browser proof based solely on a successful compile.
+
+## 6. Repository and component boundaries
+
+```text
+flint/
+  MODULE.bazel                 # pinned Rattle module/toolchain integration
+  BUILD.bazel
+  deps.lock                    # source/revision, digest, license, build flags
+  toolchain/rattle/            # vendored upstream + reviewed patch history
+  crates/
+    wire/                      # JSON, framing, value schemas, error enums
+    policy/                    # URL/origin validation and permission model
+    transport/                 # broker request state, cache, HTTP semantics
+    session/                   # cookies/history/origin storage
+    html/                      # tokenizer/tree builder
+    dom/                       # nodes, mutation, traversal, events
+    js/                        # lexer, parser, bytecode, VM, GC, builtins
+    webapi/                    # DOM/JS binding, fetch, timers, storage
+    css/                       # parser, selectors, cascade, computed styles
+    layout/                    # boxes, text, dimensions, scroll
+    paint/                     # display lists, raster, surface
+    automation/                # command dispatch, serialization, waits
+    supervisor/                # main process
+    worker/                    # page process
+  native/
+    launcher/                  # bounded OS adapter
+    network/                   # libcurl adapter, TLS/HTTP I/O, no policy
+    codec/                     # image/font adapter, no browser semantics
+  schemas/                     # wire-v1.json, ipc-v1.json, snapshot-v1.json
+  resources/                   # fonts, notices, CA configuration
+  tests/
+    unit/ integration/ contracts/ e2e/ safety/ perf/
+    profiles/                  # immutable WPT + Test262 case manifests
+    fixtures/                  # controlled applications, pixels, TLS fixtures
+  examples/                    # Python script using only stdlib
+  docs/                        # API reference, operator guide, supported profile, proof and trust register
+  scripts/                     # bootstrap, build, test, packaging, verify
+  dist/                        # CI-produced archive and signatures
+```
+
+Every Rattle crate contains `src/`, `specs/`, `proofs/`, and `BUILD.bazel`. Contract models are separate from implementation. Lower-level crates MUST NOT import supervisor or automation. Dependencies flow wire → policy/session/transport; HTML → DOM via typed tree builder interface; JS does not depend on DOM; webapi binds realm host calls to DOM/session and fetch; CSS reads DOM snapshots; layout reads computed styles; paint reads immutable layout results; worker orchestrates engine modules; supervisor imports policy/session/transport/automation. No shared mutable memory across process boundary.
+
+| Internal contract | Inputs → outputs and invariants |
+|---|---|
+| HTML | incremental UTF-8 bytes + EOF → document tree and ordered parser actions; consumes bounded tokens |
+| DOM | node reference + operation → result or exception; acyclic tree, one owner document per node |
+| JS | source/module graph + realm, fuel budget → completion/exception/suspended job; only declared host functions |
+| Web API | validated host call + origin/generation → host result; no raw supervisor handles exposed to script |
+| CSS | DOM + stylesheets + viewport → computed style map; deterministic cascade |
+| Layout | computed style + tree + font metrics → boxes, line fragments, hit-test data; finite checked geometry |
+| Paint | ordered display list + clip bounds → RGBA8 pixels; writes only inside validated surface |
+| Broker | generation + origin + request ID + method/URL/header/body → status, headers, chunks or error; never bypasses policy |
+| Storage | origin + generation + operation → acknowledged state update or error; isolation/quota checks precede mutation |
+
+## 7. Data model
+
+Identifiers are unsigned 64-bit counters serialized as decimal strings (maximum 20 digits, no leading zeros except "0"). Session IDs are 128-bit cryptographically random lowercase hex, 32 characters. Browser timeouts use monotonic milliseconds. API coordinates are CSS pixels, origin top-left, x rightward/y downward; viewport device pixel ratio is 1. Colors in paint are premultiplied RGBA8. Numbers in JS obey ECMAScript Number semantics, including special values; wire JSON excludes NaN/Infinity unless explicitly tagged.
+
+| Record | Fields and rules |
+|---|---|
+| Session | id; state; currentGeneration; history[]; historyIndex; cookieJar; originStorage; allowOrigins[]; viewport{width,height}; limits; createdAt monotonic timestamp; session is destroyed on process exit |
+| Document | generation; origin; committedUrl; state; title; rootNode; realm; scrollX/Y; resources[]; loading timestamps; new generation on every document navigation |
+| Origin | scheme:http/https, canonical ASCII host, effective port integer 1–65535; unique serialized scheme://host[:nondefaultport]; never wildcard |
+| History entry | URL, optional serialized pushState JSON, scrollX/Y; at most 100; trim oldest on overflow; back/forward navigation reloads cross-document entries rather than restoring an old worker |
+| Node | nodeId; generation; kind Document/Element/Text/Comment/DocumentType/Fragment; parent nullable; children ordered IDs; element namespace/name/ordered attributes; text data; detached nodes may remain reachable until GC |
+| Node handle | {generation, nodeId}; valid only while generation matches and node is retained; clicks also require connectedness; never reuse node IDs within generation |
+| Request | requestId; generation; sourceOrigin; destination URL; method; ordered header pairs; body bytes; kind document/script/style/image/font/fetch; redirectCount; status; monotonic deadline |
+| Cookie | name, value, domain, hostOnly, path, secure, httpOnly, sameSite, expiresAt nullable, creation order; uniqueness (name,domain,path), checked per origin and cookie rules |
+| Storage | origin→map of UTF-16 DOMString keys/values; localStorage persists across same-session navigations; sessionStorage is separate per top-level session; quota measured as UTF-8 encoded snapshot size |
+| Layout | nodeId, rect{x,y,w,h} in CSS pixels, fragment order, clip, stacking order; hidden/nonplaced nodes have no box |
+| Console | sequence ID, generation, severity, UTF-8 message (max 4 KiB); bounded last 128 entries; no network headers or credentials |
+| Snapshot | version:1; cookies[]; origins[] with localStorage key/value arrays; sorted stable serialization; no document, history, sessionStorage, JS VM, network cache or executable data |
+
+Session state machine:
+
+| State | Accepts | Next |
+|---|---|---|
+| Idle | navigate, viewport, import/export, info, close | Loading, Idle, Closed |
+| Loading (while command outstanding) | supervisor-only work; no concurrent external command | Ready, Failed |
+| Ready | all defined commands | Loading, Ready, Failed, Closed |
+| Failed | navigate, viewport, import/export, info, close | Loading, Failed, Closed |
+| Closed | none | terminal |
+
+A page that navigates during click/evaluate follows the same Loading transition. A same-document fragment or history-state change preserves generation and realm. Snapshots are supplied by the caller, are not encrypted by Flint, require explicit opt-in, and are validated atomically before application. The state export is the caller's secret-bearing artifact. On import validate version, limits, allowed origins, cookie scope and fields before replacing cookie/localStorage maps; import only in Idle or Failed. Reject an invalid snapshot without changing state. No browser-generated state file remains on disk.
+
+## 8. Automation and IPC contracts
+
+### 8.1 Invocation
+
+```sh
+./flint --version
+./flint --self-test
+./flint run --config ./flint.json
+```
+
+`--version` prints one line, `flint 1.0.0 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
+
+Config schema, with unknown fields rejected:
+
+```json
+{
+  "version": 1,
+  "allowOrigins": ["https://127.0.0.1:8443"],
+  "viewport": {"width": 1280, "height": 720},
+  "timeoutMs": 30000,
+  "maxParallelRequests": 8,
+  "caBundle": "./fixture-ca.pem"
+}
+```
+
+allowOrigins REQUIRED, 1–64 unique origins, exact canonical matches only; loopback HTTP permitted only when deliberately specified by operator. Other non-HTTPS document requests are rejected. viewport defaults as example, each dimension 1–1920, height up to 1080; device scale 1. timeoutMs defaults 30000, 100–60000. maxParallelRequests defaults 8, range 1–8. File must be ≤64 KiB. caBundle is optional: an operator-supplied path to a PEM CA trust bundle, resolved relative to the config file, max 4 MiB. Default is the packaged public CA bundle. The operator owns trust decisions; chain and hostname checks remain enabled for all HTTPS connections. The bundle is read only during startup and supplied to the network helper as bytes, not a path. No flags disable TLS verification or isolation. Program inherits no proxy or credential environment variables.
+
+### 8.2 External protocol
+
+One fully buffered JSON object per line, newline \n, max 16 MiB per line, UTF-8. Stdout carries only protocol; stderr receives sanitized diagnostic JSON. Host sends one command then waits for its response. Request IDs are unique nonempty strings of 1–64 ASCII alphanumeric/hyphen/underscore characters per process. Duplicate IDs in the last 1024 requests return DUPLICATE_ID; caller must never reuse IDs. A malformed line returns INVALID_REQUEST with id:null and consumes that line; an oversized line closes the connection after a bounded error. Unknown method/parameter is INVALID_REQUEST. JSON object duplicate keys rejected. All schema fields are required unless specified as optional. Errors do not expose stack/host paths/secrets.
+
+```json
+{"event":"ready","version":1,"session":"0123456789abcdef0123456789abcdef"}
+{"id":"1","method":"navigate","params":{"url":"https://127.0.0.1:8443/","wait":"load"}}
+{"id":"1","ok":true,"result":{"url":"https://127.0.0.1:8443/","generation":"1","status":200}}
+{"id":"2","method":"query","params":{"selector":"#status"}}
+{"id":"2","ok":true,"result":{"node":{"generation":"1","nodeId":"18"}}}
+{"id":"3","ok":false,"error":{"code":"STALE_NODE","message":"Node belongs to a retired document."}}
+```
+
+Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id,ok:false,error:{code,message}}. The ready line is the only unsolicited event. No protocol server, access token or multiplexer. The parent process owns control authority; page scripts cannot send control commands.
+
+| Method | Params → result | Semantics |
+|---|---|---|
+| info | {} → {version,protocol,session,state,url,generation,viewport} | url and generation null until document committed |
+| navigate | {url,wait?:"domcontentloaded"|"load"} → {url,generation,status} | absolute URL, default load; follows ≤10 redirects; HTTP error document still returned if parsed; transport failure is error |
+| back, forward | {} → same result as navigate | NO_HISTORY at boundary; restore scroll for existing entry, reload across documents |
+| reload | {} → same as navigate | replaces current document, no history append |
+| viewport | {width,height} → {width,height} | resizes surface, marks layout dirty |
+| query | {selector} → {node:NodeHandle|null} | first matching connected element in document order; invalid selector error |
+| queryAll | {selector} → {nodes:NodeHandle[]} | max 1000, RESOURCE_LIMIT rather than silent truncation |
+| text | {node} → {text:string} | textContent, not innerText |
+| attribute | {node,name} → {value:string|null} | DOM attribute value |
+| rect | {node} → {rect:{x,y,width,height}|null} | bounding client rectangle, including scroll offset |
+| click | {node} → {} | scroll into view, use center hit test, reject hidden/occluded/disabled element; normal pointer/mouse/focus/click and activation behavior; wait for initiated top-level load if any |
+| type | {text} → {} | send text to focused writable input/textarea; replacement/selection semantics and input/change events as appropriate; no clipboard |
+| key | {key:"Tab"|"Shift+Tab"|"Enter"|"Escape"|"Backspace"|"Delete"|"ArrowLeft"|"ArrowRight"|"ArrowUp"|"ArrowDown"|"Home"|"End"} → {} | keyboard events and applicable default actions |
+| scroll | {x,y} → {x,y} | absolute document scroll, finite CSS pixels clamped to scrollable range |
+| evaluate | {source,args?} → {value} | source is JS function expression, invoked once with JSON array args (default []); await returned Promise; deep JSON-compatible result; top-level undefined represented null; cycles/functions/symbols/nonfinite numbers reject SERIALIZATION |
+| wait | {selector,state:"attached"|"visible"|"hidden",timeoutMs?} → {node:NodeHandle|null} | selector rechecked after relevant document changes; visible means nonzero rendered box with visible display/visibility; hidden includes detached; default session timeout |
+| screenshot | {fullPage?:boolean} → {mime:"image/png",width,height,base64} | default viewport; full-page max 1920×4096; if larger or PNG body exceeds 11 MiB error RESOURCE_LIMIT; flush current layout/paint before capture |
+| console | {} → {entries:[{sequence,generation,severity,message}]} | snapshot of ring; returns empty list if no logs |
+| exportState | {} → {snapshot} | explicit secret-bearing snapshot, no logging |
+| importState | {snapshot} → {} | apply §7 validation atomically |
+| close | {} → {} | ack then terminate child processes and exit |
+
+`type` text ≤64 KiB UTF-8. Selector ≤4 KiB. `evaluate` source ≤256 KiB, args/result ≤1 MiB. No script-level access to application files, pipes, process APIs, browser supervisor metadata, or foreign adapter entry points. Commands that need a current document in Idle/Failed return NO_DOCUMENT. TimeoutMs measured from full command validation; every external command terminates by timeout+250 ms including watchdog cancellation. Timeout or resource exhaustion during script/interaction invalidates worker, returns error and leaves Failed (may have performed authorized network side effects; never auto-retry). A failed read-only wait leaves the page intact. A command starting a navigation waits up to the same deadline; navigation by JS outside commands settles independently and info reports current state.
+
+Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERROR, NETWORK_ERROR, TIMEOUT, RESOURCE_LIMIT, NO_DOCUMENT, NO_HISTORY, INVALID_SELECTOR, STALE_NODE, NOT_INTERACTABLE, JS_EXCEPTION, SERIALIZATION, PROCESS_CRASH, INTERNAL. Codes are stable; messages human-readable and not parsed. Invalid input has no mutation; runtime errors may leave permitted prior side effects. External retries only by caller with new ID and knowledge of side effects.
+
+### 8.3 Internal protocol
+
+Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
+
+## 9. Functional requirements and compatibility profile
+
+The following profile is intentionally finite. The frozen requirements-to-test mapping in §14 is part of the release contract. Implement specified standard algorithms for included features; do not treat each supported API name as merely a stub.
+
+| ID | Required behavior and observable acceptance |
+|---|---|
+| F01 | Navigation: WHATWG URL parse/resolve, normalize ports/host, relative URL/base element, fragment, reload, history and pushState/replaceState/popstate. Correct final origin and generation; invalid input rejected; 10 redirects max; redirects to unauthorized origin denied before request. |
+| F02 | HTTP: GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS via Fetch and form operations; preserve body bytes; HTTP/1.1 and HTTP/2; TLS ≥1.2 with hostname and chain verification; chunked/gzip responses; cookies and origin policy under supervisor. Invalid certificate fails. No transparent non-idempotent retry. |
+| F03 | HTML: HTML Living Standard tokenizer and tree construction for text/character references, comments, doctype, malformed nesting, tables, templates, SVG foreign content parsing, forms, script/style/link/image, meta/base. Encoding UTF-8 only; unsupported declared encodings fail explicitly for main document. Implement parser insertion marker and document.write for active synchronous parser scripts only. DOMContentLoaded follows parsing + defer/module completion; load follows load-blocking resources settling. |
+| F04 | DOM Core: Document, Node, Element, HTMLElement, Text, Comment, DocumentFragment; creation/insert/append/remove/replace/clone, attributes, classList, dataset, textContent, innerHTML, outerHTML, querySelector(All), getElementById, basic collections, traversal, mutation observer. Maintain identity and correct connectedness; invalid mutation throws standard exception. |
+| F05 | JS language: lexical grammar, literals, destructuring, functions/closures, arrow functions, lexical environments, hoisting, object/prototype semantics, getters/setters, classes, private members, modules (static/dynamic import, export, top-level await), generators/iterators, async/await, Promise, try/catch/finally, operators including optional chaining/nullish, regular expressions, eval and Function bounded by policy, strict/non-strict semantics. ECMAScript Number, BigInt, String, Boolean, Symbol, null/undefined, Object, Array, Map/Set/WeakMap/WeakSet, Date, Math, JSON, RegExp, Error, ArrayBuffer/DataView/typed arrays, Reflect/Proxy and Promise builtins. Out of profile: SharedArrayBuffer/Atomics, WeakRef/FinalizationRegistry, Intl beyond locale-neutral defaults, experimental proposals. No JIT. Test262 profile verifies semantics, including abrupt completions and UTF-16 indexing. |
+| F06 | Web event loop: tasks, promise/mutation microtasks at standard checkpoints, setTimeout/setInterval/clear, requestAnimationFrame, performance.now, Date.now. Execute queued jobs fairly within CPU/fuel budget. Script errors surface to console, do not crash supervisor. Timers use real monotonic time; no detection-related timing manipulation. |
+| F07 | Web APIs: window/document, location/history, navigator truthful metadata, screen/viewport dimensions, console, URL/URLSearchParams, TextEncoder/TextDecoder, atob/btoa, Blob, Headers/Request/Response, Fetch, XMLHttpRequest, FormData, localStorage/sessionStorage, document.cookie, crypto.getRandomValues and randomUUID. Implement synchronous DOM bindings, asynchronous network jobs, standard failure behaviors and same-origin/CORS constraints. APIs outside profile absent. |
+| F08 | Scripts: inline/external classic scripts with sync/defer/async order, module graph resolution using relative/absolute URLs and import maps, module evaluation and rejection, script MIME checks and integrity for SHA-256/384/512 SRI. No bypass of Content Security Policy. CSP enforce script-src/default-src/connect-src/img-src/style-src/font-src/base-uri/form-action, inline nonces/hashes/eval restrictions; reject documents with unimplemented mandatory security directives that affect execution rather than silently ignoring them. |
+| F09 | CSS parsing and cascade: stylesheet, inline styles, selectors (type/class/id/attribute/descendant/child/sibling, :is/:not/:where, :has, structural nth-child, :hover/:focus/:disabled/:checked), specificity, inheritance, important, cascade layers, custom properties/var, shorthand expansion, @import, @media width/height/orientation/prefers-color-scheme, @supports, CSSOM style and getComputedStyle. Invalid CSS ignored under normal CSS rules. |
+| F10 | Layout: normal block/inline formatting, text wrap, margin collapse, box sizing, percentage/auto and px/em/rem/vw/vh units, calc/min/max/clamp, flexbox, grid (explicit/implicit tracks, auto placement, minmax/fr), tables, floats/clear, positioned boxes (relative/absolute/fixed/sticky), overflow/scroll, stacking contexts, z-index, 2D transforms, aspect-ratio. Geometry uses checked finite coordinates; pathological nesting/size reaches limits rather than corrupting state. |
+| F11 | Rendering: solid fills, borders/radius, box shadow, backgrounds with images/linear gradients, opacity, clipping, text decoration, shaped Unicode/bidi text, image object-fit/position, SVG basic shapes/path/fill/stroke in HTML, basic Canvas 2D (rect/path/fill/stroke/text/image, save/restore, transform, imageData). Exact stable paint order, compositing and hit test. Screenshot returns real pixels, not DOM approximation. CSS unsupported declarations follow fallback; no 3D filters/compositing requirement. |
+| F12 | Forms/input: native button/input text/password/email/search/number/checkbox/radio/hidden/submit, textarea, select/option, labels, focus/blur, selection ranges, validation for required/type/min/max/pattern, keyboard/pointer/mouse/input/change/submit events, disabled/readOnly, FormData and URL-encoded/multipart submission excluding local file upload. Default activation follows standard behavior, including event cancellation. |
+| F13 | Session state: honor host-only/domain/path/Secure/HttpOnly/SameSite/expiry cookies, public suffix restrictions with frozen maintained PSL data, browser storage isolation by canonical origin, quota and export/import. No file side effects. HttpOnly invisible to scripts. State is cleared on session close; explicit snapshot round-trips exactly for allowed origins. |
+| F14 | Security: same-origin restrictions, CORS preflights and credentials, mixed-content blocking, CSP, no file:// or javascript: top-level navigation, no raw host I/O, remote network restricted by policy; data/blob URLs for bounded internal resources only. No cross-origin frame embedding (blocked). HTTPS→HTTP subresources always denied. |
+| F15 | Automation: every §8 method validated, with response schema, timeout, state effects, input semantics, screenshot and stale handles tested. Host automation is privileged, but still origin-bounded. |
+| F16 | Process lifecycle: successful self-test, no inherited secrets, clean close and EOF, reset on worker crash, watchdog termination and process cleanup; no silent sandbox disable. |
+| F17 | Distribution: clean-host archive works with no installed browser, language runtime, compiler, package manager or display server. Files executable in unpack directory, depend only on stated kernel/CPU and namespace prerequisites. |
+| F18 | Proof compliance: proved builds, checked API invariants, review of proof assumptions and foreign boundaries, no unproved release artifacts. |
+
+CSS animations/transitions accept time-based 2D transform/opacity/color interpolation and normal completion events; viewport screenshots represent current actual animation time. No claim of fixed-time deterministic animation unless fixture controls time/state. Media queries report actual configured viewport and default light color preference rather than impersonating client hardware.
+
+The engine MUST produce meaningful rendering for plain documents even when they request non-profile features. Unsupported features may fail the affected application workflow; no pretend success. Cross-origin subresource fetch from a permitted origin is subject to normal Fetch rules, not automatically granted by allowlist. Denied resources produce standard errors/events without exposing body data to a disallowed script.
+
+## 10. Consumption and developer experience
+
+Package root contains `flint`, private runtime executables, resource data, docs and examples. Caller makes one process per independent session; no system installation. For headless Linux hosts, no DISPLAY setting is needed. The API reference lists every method, error, supported feature, limit, isolation prerequisite and snapshot privacy implication. An operator guide explains allowed origins, certificate trust, verifying archive integrity, sandbox prerequisites and crash recovery.
+
+The examples directory ships a local HTTPS fixture bound to 127.0.0.1:8443 with an IP SAN certificate and standard-library Python example. Fixture serves an HTML document containing a scripted submit form, asynchronous GET, storage write and result area. The example uses the bundled test fixture CA as its explicit caBundle configuration and restricts origins to the fixture. The example sequence (each line expects the preceding success):
+
+```jsonl
+{"id":"1","method":"navigate","params":{"url":"https://127.0.0.1:8443/"}}
+{"id":"2","method":"query","params":{"selector":"#name"}}
+{"id":"3","method":"click","params":{"node":{"generation":"1","nodeId":"9"}}}
+{"id":"4","method":"type","params":{"text":"Ada"}}
+{"id":"5","method":"key","params":{"key":"Enter"}}
+{"id":"6","method":"wait","params":{"selector":"#result.ready","state":"visible","timeoutMs":5000}}
+{"id":"7","method":"evaluate","params":{"source":"() => ({result: document.querySelector('#result').textContent})"}}
+{"id":"8","method":"screenshot","params":{}}
+{"id":"9","method":"close","params":{}}
+```
+
+The example script MUST read and substitute the actual handle returned by query (number 9 is illustrative for a fixture), check all responses, assert result equals "Hello, Ada", base64-decode PNG to `result.png`, and verify positive image dimensions. It prints a clear success/failure status. No manually patched client code, browser download, WebDriver or external browser tool is necessary.
+
+## 11. Non-functional requirements and resource limits
+
+Performance targets are engineering acceptance budgets, not present-day measurements. Test platform: fixed x86-64 Linux host with AVX2, 8 logical CPU cores (modern 3 GHz class), 16 GiB RAM, SSD, no GPU use, fixture server on loopback. Run release build, fresh process and no other intensive workloads. Report exact hardware, kernel, compiler SHA, fixture and run logs. Resource measures cover supervisor **and all helpers**, using cgroup total memory peak where supported. Repeat each latency workload 30 times, cold startup 20 times; use nearest-rank p95.
+
+| ID | Workload | Pass threshold |
+|---|---|---|
+| N01 | Compressed entire archive, excluding source/build tools | ≤60 MiB compressed; ≤160 MiB extracted |
+| N02 | Fresh process ready/self-test init | ≤500 ms p95 startup; idle RSS total ≤80 MiB |
+| N03 | 100 KiB HTML, 1000 nodes, 100 CSS rules, 3 local PNGs, 1280×720 | ready+first screenshot ≤1.5 s p95, total peak ≤160 MiB |
+| N04 | Scripted fixture, 5000 nodes, 500 KiB JS, 20 async requests totaling ≤4 MiB | navigation ready ≤4 s p95; click→result ≤1 s p95; total peak ≤256 MiB |
+| N05 | 1280×720 current viewport screenshot on fixture | ≤300 ms p95 after page Ready; valid PNG |
+| N06 | 100 sequential navigations and interactions in one instance | no crash, 100 exact results; after final GC, memory ≤initial post-warmup peak +32 MiB |
+| N07 | 4 independent sessions running N04 | all finish; aggregate peak ≤1.1 GiB; no cookie/storage leakage |
+| N08 | Watchdog and limit tests | terminate exceeding generation by command deadline+250 ms; process tree cleaned ≤2 s on close |
+| N09 | Network failures and crash recovery | no hidden replay; next valid navigation after failure works without restarting supervisor unless supervisor itself crashed |
+
+Hard caps per session: 100,000 live DOM nodes; DOM depth 256; 100 active stylesheet resources; 100,000 CSS rules; 512 requests per navigation; 8 simultaneous requests; decoded resource 16 MiB each; aggregate decoded resources 64 MiB per generation; header bytes 64 KiB per response; JS heap 128 MiB; source/module aggregate 16 MiB; per task bytecode fuel 10 million steps; stack depth 1024 activations; 256 pending timers; 32 MiB surface buffer (screenshot dimensions §8); 16 MiB memory cache; 5 MiB localStorage and 5 MiB sessionStorage per origin with 16 MiB combined total; 300 cookies total, 4 KiB each; 512 MiB aggregate process memory hard ceiling; max 64 allowed origins. All accounting includes decoded, not just compressed, size. Supervisor wall-clock deadline is authoritative if bytecode limit cannot account for native loops or helper stalls. Reject resource creation before exceeding limits; if page integrity cannot be preserved, invalidate generation and return RESOURCE_LIMIT. Do not silently drop authorized state writes. Document limits explicitly.
+
+## 12. Security, privacy and resilience
+
+**Threat model:** local parent application and its explicit config are trusted. Web documents, script, network data, font/image bytes, URLs, protocol parameters, and worker/helper output are not trusted as data. The committed distribution initially permits only explicitly authorized origins; a hostile web document can still occur on such an origin. Upstream explicitly warns that Rattle is unaudited and not appropriate for deployment/verification of untrusted code. [R1] This contract does not erase that warning.
+
+S01 — Launcher requires functioning isolated namespaces and seccomp; hard fail if unavailable. Worker/codec helper use distinct restricted process identities, read-only packaged inputs, empty temporary directories, no inherited application fds except assigned IPC, no access to host home, credentials, /proc memory, devices, executable downloads, ptrace, network or process creation. Restrict system calls to audited allowlists verified against the pinned kernel; prohibit exec after startup and writable+executable memory. No host paths in protocol. Resource caps are enforced in processes and supervisor watchdog.
+
+S02 — Network helper cannot decide policy. Supervisor authorizes canonical origins for all requests, redirects and DNS results; block private/link-local/loopback destination addresses, except an explicitly allowed literal IPv4/IPv6 address origin with an exact port and matching resolved address (link-local destinations are always denied). Domain-name URL resolving to any private/link-local/loopback address is rejected. Revalidate each connection/redirect; connect only to checked resolved addresses and preserve TLS hostname verification. No environment proxies, no unrestricted file protocols, no URL userinfo, no direct DNS rebinding bypass. Establish controls for secure cookie/SOP/CORS/CSP checks.
+
+S03 — Secrets: no inherited credential-bearing environmental variables, login/password/body/cookie contents in logs, source-code dumps or telemetry. No external telemetry. ExportState only over private parent-owned pipe; document sensitivity prominently. No persistent user profile. Explicit operator trust roots only, no certificate-ignore switch. CI uses isolated fixture CA; no production trust bypass.
+
+S04 — Validate every boundary field and every length using checked arithmetic. Preserve atomic state updates, cap decompression, font/image dimensions, redirects, memory and stack. Reject noncanonical/invalid protocol JSON before execution. Parent controls network authorization even if page worker is compromised. Failure may leave external side effects; report this to caller, do not retry mutations.
+
+S05 — Toolchain security: freeze full commit and transitive sources; independently inspect known holes, patch exploitable or contract-invalidating defects in local fork; maintain reviewed patch history; verify upstream bootstrap reproducibility and backend proof recheck; track exact proof assumptions (frontend, kernel, CPU, AnTT, foreign library and bootstrap trust). Fuzz release binaries in isolated environments. No undocumented axioms, disabled proof checks or unreviewed FFI.
+
+S06 — Release authorization: independent security review of pinned Rattle/AnTT trust base, process isolation, browser policy, exposed parsers, VM and helper boundaries is REQUIRED before product shipment, even into authorized-origin use. Deliver written findings with reproductions, remediation and retest evidence. Accept only if every critical/high issue and any finding undermining memory isolation, origin policy or proof claims is remediated and independently retested. Explicit approval must delimit authorized-origin deployments and residual limitations. If the review cannot establish that bounded deployment is acceptable, source/code/fixtures and isolated lab build can be delivered for engineering evaluation, but the distributable release is blocked. No public unrestricted hostile-web use or claim of audited security until this gate passes. Formal proofs do not substitute for the audit.
+
+## 13. Build, deployment and operation
+
+Build prerequisites: x86-64 Linux AVX2, clean Ubuntu 24.04 build container, 12 CPU cores, 32 GiB RAM minimum, 100 GiB workspace (provision 200 GiB for project artifacts), Bash, GCC, Rustup, Bazelisk, Python 3, zstd tool. Network only in dependency acquisition; actual release builds use trusted locked inputs. Upstream Rattle documents a multi-hour bootstrap; plan CI caches isolated by trust domain. [R2]
+
+Baseline procedure in the vendored upstream tree, using upstream documented commands:
+
+```sh
+cd toolchain/rattle/rattle
+(cd ../antt && rustup target add x86_64-unknown-linux-musl)
+./bootstrap.sh
+echo hello | bazel run //tests/programs/cat
+bazel test //tests/runner/stack:stack_test
+cd ../../..
+```
+
+The repository must implement these project-owned scripts with exact interfaces (they are contract deliverables, not alleged existing commands):
+
+```sh
+./scripts/bootstrap.sh          # validate deps.lock, acquire pinned inputs, bootstrap toolchain
+./scripts/build.sh --release    # complete proved Bazel builds, native auxiliaries
+./scripts/test.sh --all         # unit, contracts, integration, e2e, profiles, security, perf
+./scripts/package.sh           # create dist/flint-1.0.0-linux-x86_64.tar.zst and manifest
+./scripts/verify.sh dist/flint-1.0.0-linux-x86_64.tar.zst
+```
+
+Bootstrap records compiler hash, upstream build/test output and compatibility probes. Build fails on unmet proofs or unpinned dependencies. Package includes statically built executables and resources, executable launcher, CA roots data, font licenses, protocol/config schemas, example client, SBOM, notices, release manifest and README. Build artifacts outside package include source/proofs, conformance reports, benchmark report and security evidence. Produce SHA-256 digest and detached maintainer signature; verification requires trusted public key distributed separately. Signing key never enters build job. Build deterministic package ordering, permissions and timestamps; demonstrate clean rebuild identity for package contents excluding external signature. Release archive unpacks to a single directory without root privileges.
+
+Deploy: verify signature/checksums → unpack → `./flint --self-test` → `./flint run --config ...`. Hosts must support required namespace/seccomp facilities; app does not setuid or request installation. If host blocks those mechanisms, fail closed. Logs on stderr, no background service. Embedded application monitors exit codes, retries only safe explicit operations and may restart with a caller-provided snapshot. Rollback swaps archive to previous previously accepted release; no persistent on-disk database migration. Do not load unsupported snapshot versions. Maintenance owner controls pinned security updates and must rerun complete acceptance gates for a changed release.
+
+## 14. Testing and verification
+
+Freeze before implementation: timestamped source snapshots of ECMA-262 2026, WHATWG and CSS specifications, Test262 and WPT repos; record full commits. For standards without immutable release, use the latest commit reachable from official default branch at or before 2026-12-18T23:59:59Z. Use suite-native harnesses; no modification to expected outputs. No arbitrary percentages and no skipping a failing in-profile test.
+
+**Profiles:** generate deterministic Test262 case manifest of all tests in included language/builtins feature families in F05, with explicit exclusion only for named excluded APIs/proposals, native harness host-specific features, or dependencies requiring an excluded feature. WPT profile includes html parsing/scripting/forms, DOM core/events, URL, Fetch/CORS, storage/cookies, CSS selectors/cascade/layout/paint and canvas 2D cases corresponding to F03–F14. The team must produce a case-level manifest plus exclusion reasons mapped to exact contract exclusion, before implementing the respective module. Independent reviewer checks it against the fixed scope; subsequent removal requires correcting objectively erroneous inclusion, never because a test fails. Each included test runs and passes; expected-unsupported out-of-profile tests are reported separately and never counted as passes. WPT rendering reftests use actual pixels; reference runs in Flint. Use an independently verified golden-image fixture for layout to catch engine-self-comparison blind spots. External reference browsers may be used for development/oracle generation only, never shipped or required to run Flint.
+
+| Gate | Mandatory automated verification |
+|---|---|
+| T01 F01–F03 | Controlled HTTPS/HTTP server; 200/404/redirect chain, invalid TLS, gzip/chunks, malformed HTML, parser ordering, URL edge cases, denied redirects. Verify request logs and actual tree. |
+| T02 F04–F06 | DOM mutation/tree properties; Test262 manifest; event ordering fixture; GC cyclic references; interpreter fuel and stack limits; malformed source and runtime failures. |
+| T03 F07–F08 | SPA modules with import map, dynamic import, await, XHR/fetch, event loop; CSP nonce/hash and denied eval, SRI mismatch, invalid MIME, CORS credentials/preflight and blocked mixed content. |
+| T04 F09–F11 | WPT reftests; independent expected rects and golden PNGs for table/flex/grid/text/bidi/overflow/stacking/SVG/canvas; compare exact geometry ±1 CSS pixel, interior flat colors exact, raster antialias boundary tolerance ≤2% pixels with ≤16 per-channel difference, no missing region. |
+| T05 F12–F13 | Real local scripted login/form flow; cancelled events, hidden/disabled controls, keyboard and focus, validation, form submission, cookie/path/domain/HttpOnly, session storage and snapshot roundtrip; separate instance isolation. |
+| T06 F14–F16, S01–S04 | All protocol success/error paths; malicious page attempts denied host resource access; unauthorized destination/redirect/DNS address blocked; worker/helper crash, malformed/oversize frame, image decompression, process cleanup, command replay; assertions check host filesystem and network logs. |
+| T07 F17, N01–N09 | Extract package on clean Linux host without browser, perform §10 E2E and every resource/latency test; benchmark artifacts use same release candidate. |
+| T08 F18, S05 | Proof builds and independent backend check; inspect proof/axiom register; property tests on length bounds, URL policy, DOM tree invariants, JS stack accounting, layout geometry and raster bounds. |
+| T09 S06 | Independent audited security evidence; automated regressions for every remediated finding; explicit release approval scoped to authorized origins. |
+
+Fuzz parser, JS lexer/VM, CSS, wire, URL, DOM operation sequences, image/font adapter and IPC under process isolation for ≥24 CPU-hours per listed target, each with valid and invalid corpus. Zero unresolved crashes, out-of-bounds, leaks across origin, deadlocks or unbounded growth; minimized reproducers become mandatory regression tests. Run own tests on every change; profile+security/perf gates on release candidate. Unit coverage percentages do not substitute for passing behavior. Security audit manually reviews meaningful proofs against requirements and tests actual OS confinement.
+
+## 15. Implementation order
+
+The parts of the release in the order they depend on each other; they do not represent multiple products or releases. Each is complete with reviewed source, tests, contracts and its named gate portion passing.
+
+| Part | Depends on | Objective, outputs, acceptance |
+|---|---|---|
+| Build baseline | — | Establish build baseline: lock manifests, upstream full SHA, build image, bootstrap, agent skill copies, basic proof build, IPC/process/sandbox/time/entropy/file-I/O compatibility probes; independently check proof backend. Pass all probes before dependent work; §5, T08. |
+| Wire and processes | Build baseline | Wire/config/schemas, typed errors, IPC framing, launcher/supervisor lifecycle and child isolation. Publish crate interfaces and protocol fixtures; pass framing/cleanup/isolation tests. F15–F16, T06. |
+| Network and state | Wire and processes | URL/origin policy, transport adapter, request broker, cookies/history/storage, trust roots, snapshots. Pass T01 transport and T05 state, T06 network safety. F01–F02, F13–F14. |
+| HTML and DOM | Wire and processes | Original HTML parser and DOM tree/event core; publish DOM refs and parser interfaces. Pass HTML/DOM tests T01/T02. F03–F04. |
+| JavaScript | Wire and processes | Original JS parser, bytecode, VM, GC, builtins, module execution, fuel and interpreter contracts. Pass frozen Test262 profile and T02 safety. F05. |
+| CSS | HTML and DOM | CSS parser/cascade/computed style, CSSOM, frozen CSS profile. Pass T04 selector/cascade tests. F09. |
+| Layout and paint | CSS | Layout and CPU paint; codec/font helper; display list, hit test, text, SVG and canvas. Pass T04, N03/N05 budgets with static fixtures. F10–F11. |
+| Web APIs | Network and state, HTML and DOM, JavaScript | Web APIs, script scheduling/module integration, CSP, Fetch, event loop, storage binding. Pass T03 and applicable T02/T06. F06–F08, F14. |
+| Page worker | Layout and paint, Web APIs | Input, controls/forms, page worker orchestration, all automation commands and screenshots. Pass T05 and protocol/E2E T06/T07. F12,F15. |
+| Integration and packaging | Page worker | Integrate limits, failure recovery, cache, clean build and packaging, operator docs and examples; run full acceptance candidate on clean host. F16–F17, N01–N09, T07. |
+| Release review | Integration and packaging | Independent proof/spec/security review, fuzz gates, reproducible release, remediation/retest and final security signoff. T08,T09, S05–S06, F18. |
+
+Network and state, HTML and DOM, and JavaScript can proceed in parallel. No part may change public schema or scope independently. Contract changes require coordinated update and retest before merging.
+
+## 16. Dependencies, assumptions and delivery blockers
+
+| Matter | Evidence / verification | Binding consequence |
+|---|---|---|
+| Rattle platform and toolchain | Official upstream [R1–R3] documents x86-64 Linux, incomplete library and research status. The build baseline must compile verified samples, launch isolated children, perform framed I/O, monotonic clocks, entropy and memory accounting, and integrate its Bazel rules. | Fix minimal missing Rattle capabilities in the pinned local toolchain; do not replace Rattle with Rust/C++ for browser components. If a necessary capability cannot be implemented and proved, block shipment rather than silently switching language or scope. |
+| Security research warning | Upstream explicitly disclaims production readiness and documents proof assumptions. | Independent release review mandatory; no deployment release without affirmative evidence. Lab artifact is not completion. |
+| Dependency licensing/compatibility | Rattle Apache-2.0 except noted portions; ancillary library licensing varies. Actual linked build not tested. | Lock, license review, source/notices archive and compile/link probes in the build baseline; no unapproved dependency. External code stays narrow and isolated. |
+| Linux distribution | Kernel namespace availability varies by host policy. | Self-test must fail closed; supported host is only one satisfying §13. No native other-OS fallback. |
+| Feature coverage | No evidence that this independent engine already achieves target compatibility or performance. | Full profile and workload gates required; no extrapolation to all websites. |
+| Independent audit access | No reviewer is currently contracted or audit complete. | Actual release acceptance requires audit evidence and authorization. Source, proofs, test results and lab artifact remain feasible while gate is pending. |
+
+## 17. Final deliverables and acceptance contract
+
+| Artifact | Required contents and verification |
+|---|---|
+| Source repository | All implementation, Rattle and AnTT proof sources, minimal native adapters, immutable toolchain/deps, build scripts, sources or legally redistributable acquisition paths, no unfinished stubs; clean checkout builds |
+| `flint-1.0.0-linux-x86_64.tar.zst` | Ready-to-run runtime, helper binaries, fonts/CA data, schemas, README, example, notices and SBOM; verify integrity, size, host self-test and §10 end-to-end |
+| Release integrity | SHA-256 manifest and signature, build and dependency hashes, reproducible file-content comparison |
+| Verification bundle | Case-level frozen Test262/WPT manifests, unit/integration/E2E/security/fuzz reports, per-case results, performance raw data and summaries, regression fixtures |
+| Proof and trust report | Proved build evidence, backend check evidence, functional invariant mapping, explicit trusted base and foreign boundaries, audit and remediation evidence |
+| Operator/developer documentation | Install/unpack/run, API and errors, supported feature matrix, sample client, trust setup, origin policy, limits, recovery, snapshot privacy, rollback instructions |
+| End-to-end demonstration | Independent reviewer runs packaged executable with fixture; obtains Hello, Ada, real screenshot, and clean exit; then runs release verification suite |
+
+### Final release checklist
+
+- [ ] Rattle browser and JavaScript VM are original implementations; no existing engine shipped or used at runtime.
+- [ ] Pinned toolchain and native helper dependencies pass the compatibility probes and license review.
+- [ ] All F01–F18 requirements implemented and demonstrated.
+- [ ] All commands, schemas, state transitions and error paths conform to the contracts.
+- [ ] Every in-profile Test262/WPT test passes; all exclusions have scope-based rationale.
+- [ ] All T01–T08 automated gates, including fuzzing and failure recovery, pass.
+- [ ] N01–N09 limits achieved and raw evidence retained.
+- [ ] Process isolation, origin policy, TLS, CSP and secret handling verified.
+- [ ] Proof builds verified; trust assumptions and foreign boundaries documented.
+- [ ] Independent security audit and T09/S06 scoped release signoff completed.
+- [ ] Package reproducibly built, signed, verified, and works on clean supported host without existing browser.
+- [ ] Delivered docs/examples reproduce the end-to-end workflow without missing manual engineering.
+- [ ] No known outstanding defect violates any contract requirement.
+
+**Definition of done:** every checkbox is checked against the exact artifact hash, with evidence available to independent reviewer. Any failed mandatory gate blocks release. This is the single accepted delivery; additional feature work is outside this commission.
+
+---
+
+## Normative references and evidence
+
+- R1. Anthropic, [Rattle repository and release documentation](https://github.com/anthropics/rattle), accessed 18 Dec 2026. Primary evidence for language, target, research status, licensing and trust limitations.
+- R2. Anthropic, [Rattle toolchain README](https://github.com/anthropics/rattle/blob/main/rattle/README.md), accessed 18 Dec 2026. Bootstrap, build/test and platform prerequisites.
+- R3. Anthropic, [Rattle guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) and [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md). Contract/proof organization and assumptions.
+- R4. TC39, [ECMAScript 2026](https://tc39.es/ecma262/2026/) and [Test262](https://github.com/tc39/test262).
+- R5. WHATWG [HTML](https://html.spec.whatwg.org/), [DOM](https://dom.spec.whatwg.org/), [URL](https://url.spec.whatwg.org/), [Fetch](https://fetch.spec.whatwg.org/), [Encoding](https://encoding.spec.whatwg.org/).
+- R6. W3C CSSWG [CSS specifications](https://www.w3.org/Style/CSS/); [Web Platform Tests](https://web-platform-tests.org/running-tests/).
+- R7. Curl [certificate verification](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYPEER.html) and [CA trust](https://curl.se/libcurl/c/CURLOPT_CAINFO.html).
+- R8. [Public Suffix List](https://publicsuffix.org/); RFC 9110 (HTTP semantics), RFC 9113 (HTTP/2), RFC 6265 with applicable current cookie specification; W3C CSP Level 3 and Subresource Integrity recommendations.
+
+**Provenance note:** fixed owner decisions are adopted as stated. Project name, launch platform, profile, budgets, process architecture, external protocol, ancillary dependencies and security gate are decisions introduced by this specification. They are binding design choices, not claims about existing implementation or independently validated performance. Toolchain documentation was consulted; the browser has not been built or benchmarked.
