@@ -105,8 +105,8 @@ phase "bootstrapping Rattle (toolchain/rattle/rattle/bootstrap.sh)"
 # What the bootstrap reads: every file of the toolchain but its tests, examples, documents and the recheck, by Git's
 # ids. A compiler that this checkout bootstrapped from the same inputs is kept.
 compiler=$RATTLE/rattle/build/rattle
-inputs=$(git -C "$RATTLE" ls-tree -r HEAD -- . ':!rattle/tests' ':!rattle/examples' ':!rattle/docs' \
-  ':!rattle/bootstrap/recheck' ':!skills' | sha256sum | cut -d' ' -f1)
+inputs=$(git -C "$RATTLE" ls-tree -r HEAD | grep -vE $'\t(rattle/(tests|examples|docs|bootstrap/recheck)|skills)/' |
+  sha256sum | cut -d' ' -f1)
 if [ -x "$compiler" ] && [ "$(cat "$compiler.inputs" 2> /dev/null)" = "$inputs" ]; then
   echo "build/rattle was bootstrapped in this checkout from the same inputs ($inputs); keeping it"
 else
