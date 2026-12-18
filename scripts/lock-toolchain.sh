@@ -65,7 +65,8 @@ hex() {
       (attr("remote_patches").stringDictValue // [] | .[] | ["sri:" + (.value | ltrimstr("sha256-")), .key, "bazel-patch", $name]),
       ((attr("remote_module_file_urls").stringListValue // [])[0] as $u | attr("remote_module_file_integrity").stringValue // ""
         | select(. != "") | ["sri:" + ltrimstr("sha256-"), $u, "bazel-registry-file", $name]),
-      (attr("sha256s").stringDictValue // [] | .[] | [.value, ($urls[0] | sub("\\{\\}"; .key)), "rust-dist", $name])
+      # rules_rust names each archive by its path with the extension, and puts the path without it into the URL.
+      (attr("sha256s").stringDictValue // [] | .[] as $file | [$file.value, ($urls[0] | sub("\\{\\}"; $file.key | sub("\\.tar\\.(gz|xz)$"; ""))), "rust-dist", $name])
     ) | @tsv' "$discovery/repos.jsonl"
   for lockfile in "$inner/MODULE.bazel.lock" "$FLINT_ROOT/MODULE.bazel.lock"; do
     jq -r '.registryFileHashes | to_entries[] | select(.value | test("^[0-9a-f]{64}$")) | [.value, .key, "bazel-registry-file", "registry"] | @tsv' "$lockfile"
@@ -86,7 +87,7 @@ awk '/^\[\[package\]\]/ { name = ""; version = ""; source = "" }
 
 # A crate's license is its manifest's.
 crate_license() {
-  tar -xzOf "$1" --wildcards '*/Cargo.toml' 2> /dev/null | sed -En 's/^license *= *"(.*)"/\1/p' | head -n 1
+  tar -xzOf "$1" --wildcards '*/Cargo.toml' 2> /dev/null | sed -En 's/^license *= *"(.*)"/\1/p' | sed -n 1p
 }
 
 # The license of each archive that Bazel's modules and extensions fetch. A new one fails until it is added here.

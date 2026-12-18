@@ -4,11 +4,13 @@
 #   tests/deps/unrecorded_test.sh
 #
 # It edits a scratch copy of flint's Bazel workspace, with this machine's settings, in two ways, and expects each
-# build to fail with deps.lock's message:
+# to be refused:
 #   - an http_archive of a real, intact archive that deps.lock does not record, with Bazel's lock file updated as a
-#     developer would: Bazel may not download it;
-#   - a bazel_dep on a module that the locked graph lacks: Bazel may not fetch its registry files.
-# The unedited copy has to build first, so that a refusal is the edit's doing. Run scripts/bootstrap.sh first.
+#     developer would: the build may not download it;
+#   - a bazel_dep on a module that the locked graph lacks: the build refuses a lock file that would change, and
+#     updating the lock file may not download the module's registry files.
+# The unedited copy has to resolve and fetch first, so that a refusal is the edit's doing. The builds stop after
+# fetching and analysis (--nobuild): that is where a dependency is taken. Run scripts/bootstrap.sh first.
 
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/lib.sh"
@@ -28,24 +30,28 @@ trap cleanup EXIT
 # A workspace like flint's, with its module, lock, settings and toolchain.
 copy() {
   rm -rf "$scratch"/{*,.[!.]*}
-  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$scratch"
+  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$scratch"
   ln -s "$FLINT_ROOT/toolchain" "$scratch/toolchain"
 }
 
-# refused TARGET: the build of TARGET has to fail with deps.lock's message.
+# refused PATTERN COMMAND...: the Bazel command has to fail, with a message that matches PATTERN.
 refused() {
-  local output
-  if output=$(bazel_in "$scratch" build "$1" 2>&1); then
+  local pattern=$1 output
+  if output=$(bazel_in "$scratch" "${@:2}" 2>&1); then
     echo "$output" >&2
-    fail "the build of $1 took a dependency that deps.lock does not record"
+    fail "bazel ${*:2} took a dependency that deps.lock does not record"
   fi
-  grep -q 'not recorded in deps.lock' <<< "$output" || { echo "$output" >&2; fail "the build of $1 failed, but not for want of a record in deps.lock"; }
-  echo "refused, as it has to be: $(grep -m1 'not recorded in deps.lock' <<< "$output")"
+  grep -qE "$pattern" <<< "$output" || { echo "$output" >&2; fail "bazel ${*:2} failed, but not as it has to"; }
+  echo "refused, as it has to be: $(grep -m1 -E "$pattern" <<< "$output")"
 }
 
-echo "the unedited workspace builds"
+unrecorded='not recorded in deps\.lock'
+locked='not permitted with --lockfile_mode=error'
+
+
+echo "the unedited workspace resolves and fetches"
 copy
-bazel_in "$scratch" build //crates/wire
+bazel_in "$scratch" build --nobuild //crates/wire
 
 echo "an http_archive that deps.lock does not record"
 copy
@@ -62,9 +68,10 @@ http_archive(
 )
 EOF
 bazel_in "$scratch" mod deps --lockfile_mode=update > /dev/null
-refused @unrecorded//:all
+refused "$unrecorded" build --nobuild @unrecorded//:all
 
 echo "a bazel_dep that the locked module graph lacks"
 copy
 echo 'bazel_dep(name = "rules_go", version = "0.59.0")' >> "$scratch/MODULE.bazel"
-refused //crates/wire
+refused "$locked" build --nobuild //crates/wire
+refused "$unrecorded" mod deps --lockfile_mode=update

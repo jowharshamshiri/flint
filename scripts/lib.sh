@@ -90,7 +90,10 @@ acquire() {
   fi
   mkdir -p "$(dirname "$target")" "$FLINT_CACHE/downloads"
   part=$(mktemp "$FLINT_CACHE/downloads/part.XXXXXX")
-  curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 --output "$part" "$url" ||
+  # A host that limits its rate (GitHub's archives answer 429) says when to come back; curl waits that long, or
+  # backs off, for up to 15 minutes.
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 10 --retry-max-time 900 \
+    --output "$part" "$url" ||
     { rm -f "$part"; fail "could not download $url"; }
   local got
   got=$(sha256sum "$part" | cut -d' ' -f1)
@@ -106,9 +109,9 @@ acquire_all() {
   done < <(lock '.entries[] | select(.kind != "toolchain") | [.name, .url, .sha256] | @tsv')
 }
 
-# Writes the machine's Bazel settings: the repository cache, Bazel's output root and the processor share.
-# FLINT_CPUS caps the processors a build uses (by default, all). flint's .bazelrc imports .flint/bazelrc; the
-# toolchain's own workspace reads user.bazelrc, which also forbids downloads and a changed lock file, as flint's does.
+# Writes the machine's Bazel settings: the repository cache, the download policy, Bazel's output root and the
+# processor share. FLINT_CPUS caps the processors a build uses (by default, all). flint's .bazelrc imports
+# .flint/bazelrc; the toolchain's own workspace reads user.bazelrc, which also forbids a changed lock file.
 write_machine_bazelrc() {
   mkdir -p "$FLINT_ROOT/.flint" "$FLINT_CACHE/bazel"
   local settings
@@ -118,13 +121,14 @@ write_machine_bazelrc() {
     echo "common --repository_cache=$REPOSITORY_CACHE"
     # Extracted repositories are not kept between builds, so each comes from a file that deps.lock records now.
     echo "common --repo_contents_cache="
+    # No download at all; Bazel expands no %workspace% here, so the policy is named by its whole path.
+    echo "common --downloader_config=$FLINT_ROOT/bazel/downloads.cfg"
     [ -z "${FLINT_CPUS:-}" ] || echo "common --local_resources=cpu=$FLINT_CPUS"
   )
   echo "$settings" > "$FLINT_ROOT/.flint/bazelrc"
   {
     echo "$settings"
     echo "common --lockfile_mode=error"
-    echo "common --downloader_config=$FLINT_ROOT/bazel/downloads.cfg"
   } > "$RATTLE/rattle/user.bazelrc"
 }
 

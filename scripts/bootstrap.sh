@@ -26,6 +26,14 @@ phase() {
   echo "== $* ($(( $(date +%s) - started )) s)"
 }
 
+# Bazel's servers end with the run, so that nothing of it stays behind.
+stop_bazel() {
+  [ ! -x "$TOOLS/bazel" ] || for folder in "$FLINT_ROOT" "$RATTLE/rattle"; do
+    [ ! -f "$folder/MODULE.bazel" ] || bazel_in "$folder" shutdown 2> /dev/null || true
+  done
+}
+trap stop_bazel EXIT
+
 phase "host"
 need git jq curl sha256sum tar gcc qrust awk sed
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "the toolchain builds only on x86-64 Linux"
@@ -35,7 +43,7 @@ coreutils=$(ls --version | sed -En '1s/.* ([0-9]+)\.([0-9]+)$/\1 \2/p')
 read -r major minor <<< "$coreutils"
 ((major > 8 || (major == 8 && minor >= 31))) || fail "GNU coreutils 8.31 or later is needed"
 echo "$(uname -srm), $(nproc) processors, $(awk '/^MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)"
-echo "gcc: $(gcc --version | head -n 1)"
+echo "gcc: $(gcc --version | sed -n 1p)"
 echo "flint: $(git -C "$FLINT_ROOT" rev-parse HEAD)$(git -C "$FLINT_ROOT" diff --quiet HEAD -- . ':!toolchain/rattle' || echo ' (with changes)')"
 
 phase "deps.lock"
@@ -64,7 +72,7 @@ acquire_all
 mkdir -p "$TOOLS"
 install -m 755 "$(stored "$(lock '.entries[] | select(.name == "bazelisk") | .sha256')")" "$TOOLS/bazel"
 write_machine_bazelrc
-bazel_in "$FLINT_ROOT" version | head -n 1
+bazel_in "$FLINT_ROOT" version | sed -n 1p
 echo "$(lock '[.entries[] | select(.kind != "toolchain")] | length') files, in $REPOSITORY_CACHE"
 
 phase "the Rust toolchain of antt, through QuickRust"
