@@ -78,13 +78,21 @@ echo "$(lock '[.entries[] | select(.kind != "toolchain")] | length') files, in $
 phase "the Rust toolchain of antt, through QuickRust"
 export PATH=$FLINT_ROOT/toolchain/cargo:$PATH
 env -C "$RATTLE/antt" qrust toolchain target add x86_64-unknown-linux-musl
+# Each tool names the commit and date it was built from, as the channel's manifest does (whose version numbers
+# for Cargo differ from what Cargo prints).
+built_from() {
+  grep -oE '\([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)' <<< "$1" || fail "no commit and date in \"$1\""
+}
 for tool in rustc cargo; do
   want=$(lock ".entries[] | select(.name == \"rust-toolchain/$tool-x86_64-unknown-linux-gnu\") | .version")
-  got=$(env -C "$RATTLE/antt" "$tool" --version | sed -E "s/^$tool //")
-  [ "$got" = "$want" ] || fail "QuickRust's $tool is $got, but deps.lock records $want"
-  echo "$tool $got"
+  case $tool in
+    rustc) got=$(env -C "$RATTLE/antt" rustc --version) ;;
+    cargo) got=$(env -C "$RATTLE/antt" qrust upstream --version) ;;
+  esac
+  [ "$(built_from "$got")" = "$(built_from "$want")" ] || fail "QuickRust's $tool is $got, but deps.lock records $want"
+  echo "$got"
 done
-sysroot=$(env -C "$RATTLE/antt" qrust rustc --print sysroot)
+sysroot=$(env -C "$RATTLE/antt" rustc --print sysroot)
 [ -d "$sysroot/lib/rustlib/x86_64-unknown-linux-musl" ] || fail "the toolchain has no x86_64-unknown-linux-musl standard library"
 # Cargo checks each crate against antt's Cargo.lock; each of those has to be recorded too.
 while read -r sum; do
