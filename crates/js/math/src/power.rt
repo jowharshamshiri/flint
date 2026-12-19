@@ -1,0 +1,325 @@
+//! pow (Number::exponentiate, §6.1.6.1.3) and cbrt (§21.3.2.9): fdlibm's `e_pow.c` and `s_cbrt.c`.
+
+use crate::exponential::scale;
+use crate::{
+    HALF, INFINITY_BITS, NAN_BITS, ONE, ONE_BITS, THREE, Real, from_words, high, is_nan, low, magnitude, of_i32, real,
+    with_high, without_low,
+};
+use core::num::casts::FloatCast;
+
+/// 1/3, for the left of an operator.
+const THIRD: Real = 0.3333333333333333333333;
+
+/// 1 and 1.5, the two centers of the logarithm's reduction, with log2 of each to 53 bits and the rest.
+const CENTERS: [[Real; 3]; 2] = [
+    [1.0, 0.0, 0.0],
+    [1.5, 5.84962487220764160156e-01, 1.35003920212974897128e-08], /* 0x3FE2B803, 0x40000000; 0x3E4CFDEB, 0x43CFD006 */
+];
+/// 2^53.
+const TWO_TO_53: Real = 9007199254740992.0; /* 0x43400000, 0x00000000 */
+/// A number whose square overflows, and one whose square underflows.
+const HUGE: Real = 1.0e300;
+const TINY: Real = 1.0e-300;
+
+const L1: Real = 5.99999999999994648725e-01; /* 0x3FE33333, 0x33333303 */
+const L2: Real = 4.28571428578550184252e-01; /* 0x3FDB6DB6, 0xDB6FABFF */
+const L3: Real = 3.33333329818377432918e-01; /* 0x3FD55555, 0x518F264D */
+const L4: Real = 2.72728123808534006489e-01; /* 0x3FD17460, 0xA91D4101 */
+const L5: Real = 2.30660745775561754067e-01; /* 0x3FCD864A, 0x93C9DB65 */
+const L6: Real = 2.06975017800338417784e-01; /* 0x3FCA7E28, 0x4A454EEF */
+const P1: Real = 1.66666666666666019037e-01; /* 0x3FC55555, 0x5555553E */
+const P2: Real = -2.77777777770155933842e-03; /* 0xBF66C16C, 0x16BEBD93 */
+const P3: Real = 6.61375632143793436117e-05; /* 0x3F11566A, 0xAF25DE2C */
+const P4: Real = -1.65339022054652515390e-06; /* 0xBEBBBD41, 0xC5D26BF1 */
+const P5: Real = 4.13813679705723846039e-08; /* 0x3E663769, 0x72BEA4D0 */
+const LG2: Real = 6.93147180559945286227e-01; /* 0x3FE62E42, 0xFEFA39EF */
+const LG2_H: Real = 6.93147182464599609375e-01; /* 0x3FE62E43, 0x00000000 */
+const LG2_L: Real = -1.90465429995776804525e-09; /* 0xBE205C61, 0x0CA86C39 */
+/// -(1024 - log2(the largest double + half an ulp)).
+const OVT: Real = 8.0085662595372944372e-17;
+/// 2/(3 ln2), its first 24 bits and the rest.
+const CP: Real = 9.61796693925975554329e-01; /* 0x3FEEC709, 0xDC3A03FD */
+const CP_H: Real = 9.61796700954437255859e-01; /* 0x3FEEC709, 0xE0000000 */
+const CP_L: Real = -7.02846165095275826516e-09; /* 0xBE3E2FE0, 0x145B01F5 */
+/// 1/ln2, its first 24 bits and the rest.
+const IVLN2: Real = 1.44269504088896338700e+00; /* 0x3FF71547, 0x652B82FE */
+const IVLN2_H: Real = 1.44269502162933349609e+00; /* 0x3FF71547, 0x60000000 */
+const IVLN2_L: Real = 1.92596299112661746887e-08; /* 0x3E54AE0B, 0xF85DDF44 */
+
+/// cbrt's starting points: (682 - 0.03306235651) × 2^20 and (664 - 0.03306235651) × 2^20.
+const B1: u32 = 715_094_163;
+const B2: u32 = 696_219_795;
+const C: Real = 5.42857142857142815906e-01; /* 19/35 = 0x3FE15F15, 0xF15F15F1 */
+const D: Real = -7.05306122448979611050e-01; /* -864/1225 = 0xBFE691DE, 0x2532C834 */
+const E: Real = 1.41428571428571436819e+00; /* 99/70 = 0x3FF6A0EA, 0x0EA0EA0F */
+const F: Real = 1.60714285714285720630e+00; /* 45/28 = 0x3FF9B6DB, 0x6DB6DB6E */
+const G: Real = 3.57142857142857150787e-01; /* 5/14 = 0x3FD6DB6D, 0xB6DB6DB7 */
+/// 2^54.
+const TWO_TO_54: Real = 1.80143985094819840000e+16; /* 0x43500000, 0x00000000 */
+
+/// `base` to the power `exponent`, as Number::exponentiate gives it.
+pub(crate) fn pow(base: u64, exponent: u64) -> u64 {
+    // Where ECMAScript's cases come before IEEE 754's: x^NaN is NaN even for x = 1, and (±1)^±∞ is NaN.
+    if is_nan(exponent) {
+        return NAN_BITS;
+    }
+    if magnitude(exponent) == 0 {
+        return ONE_BITS;
+    }
+    if is_nan(base) {
+        return NAN_BITS;
+    }
+    if magnitude(exponent) == INFINITY_BITS && magnitude(base) == ONE_BITS {
+        return NAN_BITS;
+    }
+    power(real(base), real(exponent)).to_bits()
+}
+
+/// Whether `y` is an integer: 0 if not, 1 if odd, 2 if even, from its high word without the sign, `size`, and its low
+/// word.
+fn integer_kind(size: u32, low_word: u32) -> u32 {
+    if size >= 0x4340_0000 {
+        // From 2^53 on, every double is an even integer.
+        return 2;
+    }
+    if size < 0x3ff0_0000 {
+        return 0;
+    }
+    // The exponent, from 0 to 52.
+    let k = (size >> 20) - 0x3ff;
+    if k > 20 {
+        let j = low_word >> (52 - k);
+        if (j << (52 - k)) == low_word {
+            return 2 - j % 2;
+        }
+    } else if low_word == 0 {
+        let j = size >> (20 - k);
+        if (j << (20 - k)) == size {
+            return 2 - j % 2;
+        }
+    }
+    0
+}
+
+/// log2(|x|) as t1 + t2, t1 exact in its high word, for |x| normal or subnormal and not 1, whose high word without
+/// the sign is `size`.
+fn log2_parts(x: Real, size: u32) -> (Real, Real) {
+    let mut ax = x.abs();
+    let mut word = size;
+    let mut n: i32 = 0;
+    if word < 0x0010_0000 {
+        // A subnormal number, scaled up.
+        ax = ax * TWO_TO_53;
+        n = -53;
+        word = high(ax);
+    }
+    n = n + (word >> 20) as i32 - 0x3ff;
+    let j = word % 0x0010_0000;
+    // |x| = 2^n × ax with ax in [1, 2). From √3 on, ax is halved and n raised, so that ax lies in [√3/2, √3): it is
+    // reduced about the center 1.5 from √(3/2) to √3, and about 1 elsewhere.
+    let middle = j > 0x3_988e && j < 0xb_b67a;
+    let wraps = j >= 0xb_b67a;
+    if wraps {
+        n = n + 1;
+    }
+    let normalized = if wraps { j + 0x3fe0_0000 } else { j + 0x3ff0_0000 };
+    let ax = with_high(ax, normalized);
+    let [bp, dp_h, dp_l] = if middle { CENTERS[1] } else { CENTERS[0] };
+    let center_word: u32 = if middle { 0x0004_0000 } else { 0 };
+    // ss = s_h + s_l = (x - bp) / (x + bp).
+    let u = ax - bp;
+    let v = ONE / (ax + bp);
+    let ss = u * v;
+    let s_h = without_low(ss);
+    // t_h = ax + bp, to its high word.
+    let t_h = from_words((normalized >> 1) + 0x2000_0000 + 0x0008_0000 + center_word, 0);
+    let t_l = ax - (t_h - bp);
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l);
+    // log(ax).
+    let s2 = ss * ss;
+    let r = s2 * s2 * (L1 + s2 * (L2 + s2 * (L3 + s2 * (L4 + s2 * (L5 + s2 * L6))))) + s_l * (s_h + ss);
+    let s2 = s_h * s_h;
+    let t_h = without_low(THREE + s2 + r);
+    let t_l = r - ((t_h - 3.0) - s2);
+    // u + v = ss (1 + ...).
+    let u = s_h * t_h;
+    let v = s_l * t_h + t_l * ss;
+    // 2/(3 ln2) (ss + ...).
+    let p_h = without_low(u + v);
+    let p_l = v - (p_h - u);
+    let z_h = CP_H * p_h;
+    let z_l = CP_L * p_h + p_l * CP + dp_l;
+    // log2(ax) = (ss + ...) × 2/(3 ln2) = n + dp_h + z_h + z_l.
+    let t = of_i32(n);
+    let t1 = without_low(((z_h + z_l) + dp_h) + t);
+    (t1, z_l - (((t1 - t) - dp_h) - z_h))
+}
+
+/// x^y for a base and exponent that are not NaN, an exponent that is not a zero, and no (±1)^±∞.
+fn power(x: Real, y: Real) -> Real {
+    let x_high = high(x);
+    let y_high = high(y);
+    let x_low = low(x);
+    let y_low = low(y);
+    let x_negative = x_high >= 0x8000_0000;
+    let y_negative = y_high >= 0x8000_0000;
+    let x_size = x_high % 0x8000_0000;
+    let y_size = y_high % 0x8000_0000;
+    // Only a negative base needs to know.
+    let kind = if x_negative { integer_kind(y_size, y_low) } else { 0 };
+    if y_low == 0 {
+        if y_size == 0x7ff0_0000 {
+            // y = ±∞, with |x| not 1.
+            return if x_size >= 0x3ff0_0000 {
+                if y_negative { 0.0 } else { y }
+            } else if y_negative {
+                -y
+            } else {
+                0.0
+            };
+        }
+        if y_size == 0x3ff0_0000 {
+            // y = ±1.
+            return if y_negative { ONE / x } else { x };
+        }
+        if y_high == 0x4000_0000 {
+            // y = 2.
+            return x * x;
+        }
+        if y_high == 0x3fe0_0000 && !x_negative {
+            // y = 0.5, and x ≥ +0.
+            return x.sqrt();
+        }
+    }
+    let ax = x.abs();
+    if x_low == 0 && (x_size == 0x7ff0_0000 || x_size == 0 || x_size == 0x3ff0_0000) {
+        // x = ±0, ±∞ or ±1.
+        let z = if y_negative { ONE / ax } else { ax };
+        if x_negative {
+            if x_size == 0x3ff0_0000 && kind == 0 {
+                // (-1)^(not an integer) is NaN.
+                return (z - z) / (z - z);
+            }
+            if kind == 1 {
+                // (x < 0)^odd = -(|x|^odd).
+                return -z;
+            }
+        }
+        return z;
+    }
+    // The sign of the result.
+    let mut s: Real = 1.0;
+    if x_negative {
+        if kind == 0 {
+            // (x < 0)^(not an integer) is NaN.
+            return (x - x) / (x - x);
+        }
+        if kind == 1 {
+            s = -1.0;
+        }
+    }
+    let (t1, t2) = if y_size > 0x41e0_0000 {
+        // |y| beyond 2^31.
+        if y_size > 0x43f0_0000 {
+            // Beyond 2^64, the result overflows or underflows, and y is even.
+            if x_size <= 0x3fef_ffff {
+                return if y_negative { HUGE * HUGE } else { TINY * TINY };
+            }
+            return if y_negative { TINY * TINY } else { HUGE * HUGE };
+        }
+        // It overflows or underflows unless x is near 1.
+        if x_size < 0x3fef_ffff {
+            return if y_negative { s * HUGE * HUGE } else { s * TINY * TINY };
+        }
+        if x_size > 0x3ff0_0000 {
+            return if y_negative { s * TINY * TINY } else { s * HUGE * HUGE };
+        }
+        // |1 - x| ≤ 2^-20: log(x) is x - x²/2 + x³/3 - x⁴/4.
+        let t = ax - 1.0;
+        let w = (t * t) * (HALF - t * (THIRD - t * 0.25));
+        let u = IVLN2_H * t;
+        let v = t * IVLN2_L - w * IVLN2;
+        let t1 = without_low(u + v);
+        (t1, v - (t1 - u))
+    } else {
+        log2_parts(x, x_size)
+    };
+    // (y1 + y2) × (t1 + t2), with y1 exact in its high word.
+    let y1 = without_low(y);
+    let p_l = (y - y1) * t1 + y * t2;
+    let p_h = y1 * t1;
+    let z = p_l + p_h;
+    let z_high = high(z);
+    let z_negative = z_high >= 0x8000_0000;
+    let z_size = z_high % 0x8000_0000;
+    if !z_negative && z_size >= 0x4090_0000 {
+        // z ≥ 1024: overflow, unless z is 1024 and rounds below it.
+        if z_size != 0x4090_0000 || low(z) != 0 || p_l + OVT > z - p_h {
+            return s * HUGE * HUGE;
+        }
+    } else if z_negative && z_size >= 0x4090_cc00 {
+        // z ≤ -1075: underflow, unless z is -1075 and rounds above it.
+        if z_size != 0x4090_cc00 || low(z) != 0 || p_l <= z - p_h {
+            return s * TINY * TINY;
+        }
+    }
+    // 2^(p_h + p_l) = 2^n × 2^(p_h - n + p_l), with n the integer nearest z, ties away from 0, when |z| > 0.5.
+    let mut n: i32 = 0;
+    let mut p_h = p_h;
+    if z_size > 0x3fe0_0000 {
+        let size = z.abs();
+        let whole = size.floor();
+        let nearest = if size - whole >= 0.5 { whole + 1.0 } else { whole };
+        let multiple = if z_negative { -nearest } else { nearest };
+        n = multiple.cast();
+        p_h = p_h - multiple;
+    }
+    let t = without_low(p_l + p_h);
+    let u = t * LG2_H;
+    let v = (p_l - (t - p_h)) * LG2 + t * LG2_L;
+    let z = u + v;
+    let w = v - (z - u);
+    let t = z * z;
+    let t1 = z - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))));
+    let r = (z * t1) / (t1 - 2.0) - (w + z * w);
+    let z = ONE - (r - z);
+    s * scale(z, n)
+}
+
+/// The cube root of `x`.
+pub(crate) fn cbrt(x: Real) -> Real {
+    let word = high(x);
+    let size = word % 0x8000_0000;
+    let sign = word - size;
+    if size >= 0x7ff0_0000 {
+        // The infinities and NaN.
+        return x + x;
+    }
+    if size == 0 && low(x) == 0 {
+        // The zeros.
+        return x;
+    }
+    let ax = with_high(x, size);
+    // A first root to 5 bits, from the high word divided by 3.
+    let t = if size < 0x0010_0000 {
+        // A subnormal number, scaled by 2^54 first.
+        let t = TWO_TO_54 * ax;
+        with_high(t, high(t) / 3 + B2)
+    } else {
+        from_words(size / 3 + B1, 0)
+    };
+    // To 23 bits.
+    let r = t * t / ax;
+    let s = C + r * t;
+    let t = t * (G + F / (s + E + D / s));
+    // Chopped to 20 bits and made larger than the root, a positive number whose high word is below 0x7ff00000.
+    let t = from_words(high(t).wrapping_add(1), 0);
+    // One step of Newton's method, to 53 bits with an error below 0.667 ulps.
+    let s = t * t;
+    let r = ax / s;
+    let w = t + t;
+    let r = (r - t) / (w + r);
+    let t = t + t * r;
+    // The sign back.
+    with_high(t, high(t) | sign)
+}

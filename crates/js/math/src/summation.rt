@@ -1,0 +1,242 @@
+//! `Math.hypot` (§21.3.2.19) and `Math.sumPrecise` (§21.3.2.34).
+//!
+//! hypot scales every value by the one power of two that brings the largest into [1, 2), so that no square
+//! overflows and none that matters underflows, sums the squares in double-double arithmetic, and takes the root with
+//! one Newton step on that sum.
+//!
+//! sumPrecise adds every finite value exactly into one of two fixed-point accumulators, of 34 words with their least
+//! bit worth 2^-1074, the least subnormal: one for the positive values and one for the negative. A double is below
+//! 2^2098 of those units, and fewer than 2^61 values fit in memory, so a sum is below 2^2159 and the 2176 bits never
+//! overflow. The difference is rounded once to the nearest double, ties to even.
+
+use crate::exponential::scale;
+use crate::{
+    INFINITY_BITS, NAN_BITS, NEGATIVE_INFINITY_BITS, NEGATIVE_ZERO_BITS, SIGN, TWO, ZERO_BITS, Real, leading_zeros,
+    magnitude, real,
+};
+
+/// 2^64.
+const BASE: u128 = 0x1_0000_0000_0000_0000;
+/// 2^52, the weight of a double's leading significand bit.
+const LEADING: u64 = 0x0010_0000_0000_0000;
+/// The words of an accumulator.
+const WORDS: usize = 34;
+
+/// The root of the sum of the squares of `values`, as `Math.hypot` gives it.
+pub(crate) fn hypot(values: &[u64]) -> u64 {
+    // An infinity gives +∞, even beside a NaN.
+    for &value in values {
+        if magnitude(value) == INFINITY_BITS {
+            return INFINITY_BITS;
+        }
+    }
+    let mut largest: u64 = 0;
+    for &value in values {
+        let size = magnitude(value);
+        if size > INFINITY_BITS {
+            return NAN_BITS;
+        }
+        if size > largest {
+            largest = size;
+        }
+    }
+    if largest == 0 {
+        // No value, or only zeros.
+        return ZERO_BITS;
+    }
+    // The power of two that brings the largest into [1, 2), or a subnormal largest up by 2^1074.
+    let field = (largest >> 52) % 2048;
+    let shift: i32 = if field == 0 { 1074 } else { 1023 - field as i32 };
+    // The sum of the squares as sum + error, each square exact as square + square_error.
+    let mut sum: Real = 0.0;
+    let mut error: Real = 0.0;
+    for &value in values {
+        let a = scale(real(magnitude(value)), shift);
+        let square = a * a;
+        let square_error = a.mul_add(a, -square);
+        let total = sum + square;
+        let from_square = total - sum;
+        let total_error = (sum - (total - from_square)) + (square - from_square);
+        sum = total;
+        error = error + (total_error + square_error);
+    }
+    let high_part = sum + error;
+    let low_part = error - (high_part - sum);
+    // The root, and one Newton step on the whole sum: root + (sum - root²) / (2 root).
+    let root = high_part.sqrt();
+    let residual = (-root).mul_add(root, high_part) + low_part;
+    let root = root + residual / (TWO * root);
+    scale(root, 0 - shift).to_bits()
+}
+
+/// The state of `Math.sumPrecise`'s loop.
+#[derive(Clone, Copy)]
+enum State {
+    MinusZero,
+    Finite,
+    PlusInfinity,
+    MinusInfinity,
+    NotANumber,
+}
+
+/// The exact sum of `values`, rounded once, as `Math.sumPrecise` gives it.
+pub(crate) fn sum_precise(values: &[u64]) -> u64 {
+    let mut state = State::MinusZero;
+    let mut positive: [u64; 34] = [0; 34];
+    let mut negative: [u64; 34] = [0; 34];
+    for &value in values {
+        let size = magnitude(value);
+        if size > INFINITY_BITS {
+            state = State::NotANumber;
+        } else if value == INFINITY_BITS {
+            state = match state {
+                State::MinusInfinity | State::NotANumber => State::NotANumber,
+                State::MinusZero | State::Finite | State::PlusInfinity => State::PlusInfinity,
+            };
+        } else if value == NEGATIVE_INFINITY_BITS {
+            state = match state {
+                State::PlusInfinity | State::NotANumber => State::NotANumber,
+                State::MinusZero | State::Finite | State::MinusInfinity => State::MinusInfinity,
+            };
+        } else if value != NEGATIVE_ZERO_BITS {
+            match state {
+                State::MinusZero | State::Finite => {
+                    state = State::Finite;
+                    if value >= SIGN {
+                        add(&mut negative, size);
+                    } else {
+                        add(&mut positive, size);
+                    }
+                }
+                State::PlusInfinity | State::MinusInfinity | State::NotANumber => {}
+            }
+        }
+    }
+    match state {
+        State::NotANumber => NAN_BITS,
+        State::PlusInfinity => INFINITY_BITS,
+        State::MinusInfinity => NEGATIVE_INFINITY_BITS,
+        State::MinusZero => NEGATIVE_ZERO_BITS,
+        State::Finite => {
+            if at_least(&positive, &negative) {
+                subtract(&mut positive, &negative);
+                nearest(&positive)
+            } else {
+                subtract(&mut negative, &positive);
+                SIGN | nearest(&negative)
+            }
+        }
+    }
+}
+
+/// Adds the finite double magnitude `size` to an accumulator.
+fn add(limbs: &mut [u64; 34], size: u64)
+    requires { size < 9218868437227405312 }
+{
+    let field = size >> 52;
+    // size is significand × 2^place units of 2^-1074.
+    let significand = if field == 0 { size } else { size % LEADING + LEADING };
+    let place = if field == 0 { 0 } else { field - 1 };
+    let index = (place / 64) as usize;
+    let wide = (significand as u128) << (place % 64);
+    carry_in(limbs, index, (wide % BASE) as u64);
+    carry_in(limbs, index + 1, (wide / BASE) as u64);
+}
+
+/// Adds `value` × 2^(64 × `index`) to an accumulator.
+fn carry_in(limbs: &mut [u64; 34], index: usize, value: u64)
+    requires { index < 34 }
+{
+    let mut i = index;
+    let mut carry = value as u128;
+    while carry != 0 && i < WORDS {
+        let total = limbs[i] as u128 + carry;
+        limbs[i] = (total % BASE) as u64;
+        carry = total / BASE;
+        i += 1;
+    }
+}
+
+/// Whether accumulator `a` is at least accumulator `b`.
+fn at_least(a: &[u64; 34], b: &[u64; 34]) -> bool {
+    let mut i = WORDS;
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+/// Sets accumulator `a` to `a - b`, where `b` is at most `a`.
+fn subtract(a: &mut [u64; 34], b: &[u64; 34]) {
+    let mut borrow: u128 = 0;
+    let mut i = 0;
+    while i < WORDS {
+        let take = b[i] as u128 + borrow;
+        let have = a[i] as u128;
+        if have >= take {
+            a[i] = (have - take) as u64;
+            borrow = 0;
+        } else {
+            a[i] = (have + BASE - take) as u64;
+            borrow = 1;
+        }
+        i += 1;
+    }
+}
+
+/// The 64 bits of an accumulator from bit `start` on, with zeros past its top.
+fn bits_at(limbs: &[u64; 34], start: u64) -> u64
+    requires { start < 2176 }
+{
+    let index = (start / 64) as usize;
+    let offset = start % 64;
+    let low = limbs[index] >> offset;
+    if offset == 0 || index + 1 >= WORDS {
+        return low;
+    }
+    low | (limbs[index + 1] << (64 - offset))
+}
+
+/// Whether any of the lowest `count` bits of an accumulator is set.
+fn any_below(limbs: &[u64; 34], count: u64) -> bool
+    requires { count < 2176 }
+{
+    let whole = (count / 64) as usize;
+    let part = count % 64;
+    let mut i = 0;
+    while i < whole {
+        if limbs[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    part > 0 && (limbs[whole] & (0xffff_ffff_ffff_ffff >> (64 - part))) != 0
+}
+
+/// The bits of the double nearest an accumulator's value, ties to even.
+fn nearest(limbs: &[u64; 34]) -> u64 {
+    let mut top = WORDS;
+    while top > 0 && limbs[top - 1] == 0 {
+        top -= 1;
+    }
+    if top == 0 {
+        return ZERO_BITS;
+    }
+    // The place of the highest set bit.
+    let highest = (top as u64 - 1) * 64 + (63 - leading_zeros(limbs[top - 1]));
+    if highest <= 52 {
+        // Below 2^53 units, the bits of the double are the value itself: a subnormal, or the least binade.
+        return limbs[0];
+    }
+    // The value is mantissa × 2^shift units, plus what is below, with the mantissa of 53 bits.
+    let shift = highest - 52;
+    let mantissa = bits_at(limbs, shift) % 0x0020_0000_0000_0000;
+    let half = bits_at(limbs, shift - 1) % 2 == 1;
+    let rounded = if half && (any_below(limbs, shift - 1) || mantissa % 2 == 1) { mantissa + 1 } else { mantissa };
+    // The leading bit carries into the exponent field: the field is shift + 1.
+    let bits = shift * LEADING + rounded;
+    if bits >= INFINITY_BITS { INFINITY_BITS } else { bits }
+}
