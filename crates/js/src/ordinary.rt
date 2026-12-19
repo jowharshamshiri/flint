@@ -1,0 +1,267 @@
+//! The internal methods of ordinary objects (ECMA-262 §10.1) and of array exotic objects (§10.4.2), with property
+//! descriptors (§6.2.6) and ValidateAndApplyPropertyDescriptor. A getter or setter they reach runs as a call into
+//! user code, under the activation budget.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::heap::Heap;
+use crate::object::Kind;
+use crate::property::{Property, Slot};
+use crate::value::{Ref, Value};
+
+/// A Property Descriptor (§6.2.6): each field present or absent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Descriptor {
+    pub value: Option<Value>,
+    pub writable: Option<bool>,
+    pub get: Option<Value>,
+    pub set: Option<Value>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl Descriptor {
+    pub fn empty() -> Descriptor {
+        Descriptor { value: None, writable: None, get: None, set: None, enumerable: None, configurable: None }
+    }
+
+    /// A data descriptor with every field: what CreateDataProperty defines.
+    pub fn data(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Descriptor {
+        Descriptor {
+            value: Some(value),
+            writable: Some(writable),
+            get: None,
+            set: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    }
+
+    pub fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    pub fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    /// FromPropertyDescriptor's fields of an existing property.
+    pub fn of(property: Property) -> Descriptor {
+        match property.slot {
+            Slot::Data(value, writable) => Descriptor::data(value, writable, property.enumerable, property.configurable),
+            Slot::Accessor(get, set) => Descriptor {
+                value: None,
+                writable: None,
+                get: Some(get),
+                set: Some(set),
+                enumerable: Some(property.enumerable),
+                configurable: Some(property.configurable),
+            },
+        }
+    }
+}
+
+/// ValidateAndApplyPropertyDescriptor (§10.1.6.3): whether `desc` may be applied to a property that is `current`
+/// (None when absent) of an object that is `extensible`, and the property that results.
+pub fn validate(heap: &Heap, extensible: bool, desc: Descriptor, current: Option<Property>) -> Option<Property> {
+    let Some(current) = current else {
+        if !extensible {
+            return None;
+        }
+        let enumerable = desc.enumerable.unwrap_or(false);
+        let configurable = desc.configurable.unwrap_or(false);
+        if desc.is_accessor() {
+            let get = desc.get.unwrap_or(Value::Undefined);
+            let set = desc.set.unwrap_or(Value::Undefined);
+            return Some(Property { slot: Slot::Accessor(get, set), enumerable, configurable });
+        }
+        let value = desc.value.unwrap_or(Value::Undefined);
+        let writable = desc.writable.unwrap_or(false);
+        return Some(Property { slot: Slot::Data(value, writable), enumerable, configurable });
+    };
+    if !current.configurable {
+        if desc.configurable == Some(true) {
+            return None;
+        }
+        if let Some(enumerable) = desc.enumerable {
+            if enumerable != current.enumerable {
+                return None;
+            }
+        }
+        let generic = !desc.is_accessor() && !desc.is_data();
+        if !generic {
+            match current.slot {
+                Slot::Accessor(get, set) => {
+                    if desc.is_data() {
+                        return None;
+                    }
+                    if let Some(g) = desc.get {
+                        if !crate::convert::same_value(heap, g, get) {
+                            return None;
+                        }
+                    }
+                    if let Some(s) = desc.set {
+                        if !crate::convert::same_value(heap, s, set) {
+                            return None;
+                        }
+                    }
+                }
+                Slot::Data(value, writable) => {
+                    if desc.is_accessor() {
+                        return None;
+                    }
+                    if !writable {
+                        if desc.writable == Some(true) {
+                            return None;
+                        }
+                        if let Some(v) = desc.value {
+                            if !crate::convert::same_value(heap, v, value) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Apply: the kind changes only when the descriptor is of the other kind, keeping the attributes.
+    let enumerable = desc.enumerable.unwrap_or(current.enumerable);
+    let configurable = desc.configurable.unwrap_or(current.configurable);
+    let slot = match current.slot {
+        Slot::Data(value, writable) => {
+            if desc.is_accessor() {
+                Slot::Accessor(desc.get.unwrap_or(Value::Undefined), desc.set.unwrap_or(Value::Undefined))
+            } else {
+                Slot::Data(desc.value.unwrap_or(value), desc.writable.unwrap_or(writable))
+            }
+        }
+        Slot::Accessor(get, set) => {
+            if desc.is_data() {
+                Slot::Data(desc.value.unwrap_or(Value::Undefined), desc.writable.unwrap_or(false))
+            } else {
+                Slot::Accessor(desc.get.unwrap_or(get), desc.set.unwrap_or(set))
+            }
+        }
+    };
+    Some(Property { slot, enumerable, configurable })
+}
+
+impl Agent {
+    /// An object's own property, without exotic behaviour (OrdinaryGetOwnProperty, §10.1.5.1), plus the array's
+    /// "length".
+    pub fn ordinary_own(&mut self, o: Ref, key: Key) -> Completion<Option<Property>> {
+        let length_key = self.key(b"length")?;
+        let Some(object) = self.heap.object(o) else { return Err(Abrupt::Defect) };
+        if let Kind::Array(length, writable) = object.kind {
+            if key == length_key {
+                let value = Value::Number(crate::value::from_u32(length));
+                return Ok(Some(Property { slot: Slot::Data(value, writable), enumerable: false, configurable: false }));
+            }
+        }
+        Ok(object.properties.get(key))
+    }
+
+    /// OrdinaryDefineOwnProperty (§10.1.6.1), and an array's (§10.4.2.1) for its indices; its "length" goes
+    /// through ArraySetLength, whose ToNumber the caller has done (`length` is the new length then).
+    pub fn ordinary_define(&mut self, o: Ref, key: Key, desc: Descriptor) -> Completion<bool> {
+        let current = self.ordinary_own(o, key)?;
+        let length_key = self.key(b"length")?;
+        let (extensible, array) = match self.heap.object(o) {
+            Some(object) => (object.extensible, match object.kind {
+                Kind::Array(length, writable) => Some((length, writable)),
+                _ => None,
+            }),
+            None => return Err(Abrupt::Defect),
+        };
+        if let Some((length, length_writable)) = array {
+            if key == length_key {
+                return self.array_set_length(o, desc, length, length_writable);
+            }
+            if let Key::Index(index) = key {
+                if index >= length && !length_writable {
+                    return Ok(false);
+                }
+                let Some(property) = validate(&self.heap, extensible, desc, current) else { return Ok(false) };
+                let grown = match self.heap.object_mut(o) {
+                    Some(object) => {
+                        let grown = object.properties.put(key, property);
+                        if index >= length {
+                            object.kind = Kind::Array(index + 1, length_writable);
+                        }
+                        grown
+                    }
+                    None => return Err(Abrupt::Defect),
+                };
+                self.grew(grown)?;
+                return Ok(true);
+            }
+        }
+        let Some(property) = validate(&self.heap, extensible, desc, current) else { return Ok(false) };
+        let grown = match self.heap.object_mut(o) {
+            Some(object) => object.properties.put(key, property),
+            None => return Err(Abrupt::Defect),
+        };
+        self.grew(grown)?;
+        Ok(true)
+    }
+
+    /// ArraySetLength (§10.4.2.4) with the new length already converted: deletes the elements from the end down,
+    /// stopping at one that is not configurable.
+    fn array_set_length(&mut self, o: Ref, desc: Descriptor, length: u32, writable: bool) -> Completion<bool> {
+        let new_length = match desc.value {
+            Some(Value::Number(bits)) => match crate::value::to_i64_exact(bits) {
+                Some(n) => {
+                    if n < 0 || n > 0xffff_ffff {
+                        return Err(self.error(crate::realm::ErrorKind::Range, b"Invalid array length"));
+                    }
+                    n as u32
+                }
+                None => return Err(self.error(crate::realm::ErrorKind::Range, b"Invalid array length")),
+            },
+            Some(_) => return Err(Abrupt::Defect),
+            None => length,
+        };
+        if desc.configurable == Some(true) || desc.enumerable == Some(true) || desc.is_accessor() {
+            return Ok(false);
+        }
+        if !writable && (desc.writable == Some(true) || new_length != length) {
+            return Ok(false);
+        }
+        let new_writable = desc.writable.unwrap_or(writable);
+        if new_length >= length {
+            let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+            object.kind = Kind::Array(new_length, new_writable);
+            return Ok(true);
+        }
+        // Delete from the end down: the keys at or past the new length, highest first.
+        let keys = match self.heap.object(o) {
+            Some(object) => object.properties.keys(),
+            None => return Err(Abrupt::Defect),
+        };
+        let mut i = keys.len();
+        while i > 0 {
+            i -= 1;
+            let Some(&key) = keys.get(i) else { return Err(Abrupt::Defect) };
+            let Key::Index(index) = key else { continue };
+            if index < new_length {
+                break;
+            }
+            self.charge(1)?;
+            let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+            let configurable = match object.properties.get(key) {
+                Some(property) => property.configurable,
+                None => true,
+            };
+            if !configurable {
+                // The length stops just past the element that could not be deleted.
+                let Some(stop) = index.checked_add(1) else { return Err(Abrupt::Defect) };
+                object.kind = Kind::Array(stop, if desc.writable == Some(false) { false } else { writable });
+                return Ok(false);
+            }
+            object.properties.remove(key);
+        }
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        object.kind = Kind::Array(new_length, new_writable);
+        Ok(true)
+    }
+}

@@ -1,0 +1,349 @@
+//! The internal methods of objects (ECMA-262 §6.1.7.2, table 4), dispatched on the object's kind, and the
+//! operations on objects of §7.3 built on them (Get, Set, CreateDataProperty, DefinePropertyOrThrow, HasProperty,
+//! DeletePropertyOrThrow, ...). A step that reaches a getter, a setter or a trap calls into user code, with the
+//! activation budget `budget`.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::object::Kind;
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::ErrorKind;
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+/// The most prototype links a lookup follows: past it the chain is a defect (SetPrototypeOf refuses cycles).
+pub const MAX_CHAIN: u32 = 1_000_000;
+
+impl Agent {
+    /// [[GetPrototypeOf]] (§10.1.1).
+    pub fn get_prototype_of(&mut self, o: Ref) -> Completion<Value> {
+        match self.heap.object(o) {
+            Some(object) => Ok(object.prototype),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// [[SetPrototypeOf]] (§10.1.2.1 OrdinarySetPrototypeOf): false for a non-extensible object or a cycle.
+    pub fn set_prototype_of(&mut self, o: Ref, prototype: Value) -> Completion<bool> {
+        let (current, extensible) = match self.heap.object(o) {
+            Some(object) => (object.prototype, object.extensible),
+            None => return Err(Abrupt::Defect),
+        };
+        if crate::convert::same_value(&self.heap, current, prototype) {
+            return Ok(true);
+        }
+        if !extensible {
+            return Ok(false);
+        }
+        let mut p = prototype;
+        let mut steps: u32 = 0;
+        while steps < MAX_CHAIN {
+            let Value::Object(r) = p else { break };
+            if r == o {
+                return Ok(false);
+            }
+            p = match self.heap.object(r) {
+                Some(object) => object.prototype,
+                None => return Err(Abrupt::Defect),
+            };
+            steps += 1;
+        }
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        object.prototype = prototype;
+        Ok(true)
+    }
+
+    pub fn is_extensible(&mut self, o: Ref) -> Completion<bool> {
+        match self.heap.object(o) {
+            Some(object) => Ok(object.extensible),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    pub fn prevent_extensions(&mut self, o: Ref) -> Completion<bool> {
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        object.extensible = false;
+        Ok(true)
+    }
+
+    /// [[GetOwnProperty]]: ordinary, with a String object's indices and length (§10.4.3.1).
+    pub fn get_own_property(&mut self, o: Ref, key: Key) -> Completion<Option<Property>> {
+        let primitive = match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::Primitive(Value::String(s)) => Some(s),
+                _ => None,
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if let Some(s) = primitive {
+            if let Some(property) = self.string_own(s, key)? {
+                return Ok(Some(property));
+            }
+        }
+        self.ordinary_own(o, key)
+    }
+
+    /// A String object's own index and length properties (StringGetOwnProperty, §10.4.3.5).
+    fn string_own(&mut self, s: Ref, key: Key) -> Completion<Option<Property>> {
+        let length_key = self.key(b"length")?;
+        let length = match self.heap.string(s) {
+            Some(units) => units.len(),
+            None => return Err(Abrupt::Defect),
+        };
+        if key == length_key {
+            let value = Value::Number(crate::value::from_u64(length as u64));
+            return Ok(Some(Property { slot: Slot::Data(value, false), enumerable: false, configurable: false }));
+        }
+        let Key::Index(i) = key else { return Ok(None) };
+        let unit = match self.heap.string(s) {
+            Some(units) => match units.get(i as usize) {
+                Some(&unit) => unit,
+                None => return Ok(None),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let value = self.string(&[unit])?;
+        Ok(Some(Property { slot: Slot::Data(value, false), enumerable: true, configurable: false }))
+    }
+
+    /// [[DefineOwnProperty]]: a String object's own index and length properties cannot change; the rest is
+    /// ordinary or an array's.
+    pub fn define_own_property(&mut self, o: Ref, key: Key, desc: Descriptor) -> Completion<bool> {
+        let primitive = match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::Primitive(Value::String(s)) => Some(s),
+                _ => None,
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if let Some(s) = primitive {
+            if let Some(current) = self.string_own(s, key)? {
+                // IsCompatiblePropertyDescriptor against a non-configurable, non-writable property.
+                let extensible = self.is_extensible(o)?;
+                return Ok(crate::ordinary::validate(&self.heap, extensible, desc, Some(current)).is_some());
+            }
+        }
+        self.ordinary_define(o, key, desc)
+    }
+
+    /// [[HasProperty]] (§10.1.7.1 OrdinaryHasProperty) along the prototype chain.
+    pub fn has_property(&mut self, o: Ref, key: Key) -> Completion<bool> {
+        let mut at = o;
+        let mut steps: u32 = 0;
+        while steps < MAX_CHAIN {
+            if self.get_own_property(at, key)?.is_some() {
+                return Ok(true);
+            }
+            match self.get_prototype_of(at)? {
+                Value::Object(parent) => at = parent,
+                _ => return Ok(false),
+            }
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// [[Get]] (§10.1.8.1 OrdinaryGet): the property found along the chain, a getter called with `receiver`.
+    pub fn get(&mut self, o: Ref, key: Key, receiver: Value, budget: u32) -> Completion<Value> {
+        let mut at = o;
+        let mut steps: u32 = 0;
+        while steps < MAX_CHAIN {
+            if let Some(property) = self.get_own_property(at, key)? {
+                return match property.slot {
+                    Slot::Data(value, _) => Ok(value),
+                    Slot::Accessor(getter, _) => {
+                        if getter == Value::Undefined {
+                            Ok(Value::Undefined)
+                        } else {
+                            self.call(getter, receiver, &[], budget)
+                        }
+                    }
+                };
+            }
+            match self.get_prototype_of(at)? {
+                Value::Object(parent) => at = parent,
+                _ => return Ok(Value::Undefined),
+            }
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// [[Set]] (§10.1.9.1 OrdinarySet, §10.1.9.2 OrdinarySetWithOwnDescriptor).
+    pub fn set(&mut self, o: Ref, key: Key, value: Value, receiver: Value, budget: u32) -> Completion<bool> {
+        // Find the property along the chain; none means a plain data property on the receiver.
+        let mut at = o;
+        let mut found: Option<Property> = None;
+        let mut steps: u32 = 0;
+        while steps < MAX_CHAIN {
+            if let Some(property) = self.get_own_property(at, key)? {
+                found = Some(property);
+                break;
+            }
+            match self.get_prototype_of(at)? {
+                Value::Object(parent) => at = parent,
+                _ => break,
+            }
+            steps += 1;
+        }
+        let own = found.unwrap_or(Property::plain(Value::Undefined));
+        match own.slot {
+            Slot::Data(_, writable) => {
+                if !writable {
+                    return Ok(false);
+                }
+                let Value::Object(target) = receiver else { return Ok(false) };
+                match self.get_own_property(target, key)? {
+                    Some(existing) => {
+                        let Slot::Data(_, existing_writable) = existing.slot else { return Ok(false) };
+                        if !existing_writable {
+                            return Ok(false);
+                        }
+                        let mut desc = Descriptor::empty();
+                        desc.value = Some(value);
+                        self.define_own_property(target, key, desc)
+                    }
+                    None => self.define_own_property(target, key, Descriptor::data(value, true, true, true)),
+                }
+            }
+            Slot::Accessor(_, setter) => {
+                if setter == Value::Undefined {
+                    return Ok(false);
+                }
+                self.call(setter, receiver, &[value], budget)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// [[Delete]] (§10.1.10.1 OrdinaryDelete).
+    pub fn delete(&mut self, o: Ref, key: Key) -> Completion<bool> {
+        let Some(property) = self.get_own_property(o, key)? else { return Ok(true) };
+        if !property.configurable {
+            return Ok(false);
+        }
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        object.properties.remove(key);
+        Ok(true)
+    }
+
+    /// [[OwnPropertyKeys]] (§10.1.11.1): a String object's indices come first.
+    pub fn own_property_keys(&mut self, o: Ref) -> Completion<Vec<Key>> {
+        let length_key = self.key(b"length")?;
+        let (mut keys, string_length, is_array) = match self.heap.object(o) {
+            Some(object) => {
+                let string_length = match object.kind {
+                    Kind::Primitive(Value::String(s)) => match self.heap.string(s) {
+                        Some(units) => Some(units.len()),
+                        None => return Err(Abrupt::Defect),
+                    },
+                    _ => None,
+                };
+                let is_array = match object.kind {
+                    Kind::Array(_, _) => true,
+                    _ => false,
+                };
+                (object.properties.keys(), string_length, is_array)
+            }
+            None => return Err(Abrupt::Defect),
+        };
+        if let Some(length) = string_length {
+            let mut indices: Vec<Key> = Vec::new();
+            let mut i: usize = 0;
+            while i < length && i < 0xffff_ffff {
+                indices.push(Key::Index(i as u32));
+                i += 1;
+            }
+            // Indices before the other integer keys, then "length" before the strings.
+            let mut out: Vec<Key> = indices;
+            let mut rest: Vec<Key> = Vec::new();
+            for &key in &keys {
+                match key {
+                    Key::Index(_) => out.push(key),
+                    _ => rest.push(key),
+                }
+            }
+            out.push(length_key);
+            out.extend_from_slice(&rest);
+            return Ok(out);
+        }
+        if is_array {
+            // "length" is the array's first string key.
+            let mut at = keys.len();
+            let mut i = 0;
+            while i < keys.len() {
+                if let Some(Key::Index(_)) = keys.get(i) {
+                    i += 1;
+                    continue;
+                }
+                at = i;
+                break;
+            }
+            keys.insert(at, length_key);
+        }
+        Ok(keys)
+    }
+
+    // ---- §7.3
+
+    /// GetV (§7.3.3): a property of any value, a primitive's through its prototype.
+    pub fn get_v(&mut self, value: Value, key: Key, budget: u32) -> Completion<Value> {
+        let o = self.to_object(value)?;
+        self.get(o, key, value, budget)
+    }
+
+    /// Set (§7.3.4) with Throw true.
+    pub fn set_or_throw(&mut self, o: Ref, key: Key, value: Value, budget: u32) -> Completion<()> {
+        if !self.set(o, key, value, Value::Object(o), budget)? {
+            return Err(self.error(ErrorKind::Type, b"Cannot assign to read only property"));
+        }
+        Ok(())
+    }
+
+    /// CreateDataProperty (§7.3.5).
+    pub fn create_data_property(&mut self, o: Ref, key: Key, value: Value) -> Completion<bool> {
+        self.define_own_property(o, key, Descriptor::data(value, true, true, true))
+    }
+
+    /// CreateDataPropertyOrThrow (§7.3.7).
+    pub fn create_data_property_or_throw(&mut self, o: Ref, key: Key, value: Value) -> Completion<()> {
+        if !self.create_data_property(o, key, value)? {
+            return Err(self.error(ErrorKind::Type, b"Cannot define property"));
+        }
+        Ok(())
+    }
+
+    /// DefinePropertyOrThrow (§7.3.8).
+    pub fn define_property_or_throw(&mut self, o: Ref, key: Key, desc: Descriptor) -> Completion<()> {
+        if !self.define_own_property(o, key, desc)? {
+            return Err(self.error(ErrorKind::Type, b"Cannot redefine property"));
+        }
+        Ok(())
+    }
+
+    /// DeletePropertyOrThrow (§7.3.9).
+    pub fn delete_or_throw(&mut self, o: Ref, key: Key) -> Completion<()> {
+        if !self.delete(o, key)? {
+            return Err(self.error(ErrorKind::Type, b"Cannot delete property"));
+        }
+        Ok(())
+    }
+
+    /// ToObject (§7.1.18): an object, or a new wrapper of a primitive; a TypeError for undefined and null.
+    pub fn to_object(&mut self, value: Value) -> Completion<Ref> {
+        let prototype = match value {
+            Value::Object(r) => return Ok(r),
+            Value::Undefined | Value::Null | Value::Empty | Value::Unresolvable | Value::Environment(_) => {
+                return Err(self.error(ErrorKind::Type, b"Cannot convert undefined or null to object"));
+            }
+            Value::Boolean(_) => crate::realm::Intrinsic::BooleanPrototype,
+            Value::Number(_) => crate::realm::Intrinsic::NumberPrototype,
+            Value::String(_) => crate::realm::Intrinsic::StringPrototype,
+            Value::Symbol(_) => crate::realm::Intrinsic::SymbolPrototype,
+            Value::BigInt(_) => crate::realm::Intrinsic::BigIntPrototype,
+        };
+        let prototype = self.intrinsic(prototype);
+        self.object(Kind::Primitive(value), prototype)
+    }
+}

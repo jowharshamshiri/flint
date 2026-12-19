@@ -1,0 +1,484 @@
+//! The property ops: GetValue and PutValue of property references (ECMA-262 §6.2.5.5, §6.2.5.6), `in`, `delete`,
+//! super references (§13.3.7), and the ops of object and array literals (§13.2.4, §13.2.5).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::env::Environment;
+use crate::object::Kind;
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+use js_bytecode::Op;
+
+impl Agent {
+    /// GetValue of a property reference: ToObject of the base, then [[Get]] with the base as receiver.
+    pub fn get_property(&mut self, base: Value, key: Key, budget: u32) -> Completion<Value> {
+        if base.is_nullish() {
+            return Err(self.error(ErrorKind::Type, b"Cannot read properties of undefined or null"));
+        }
+        let o = self.to_object(base)?;
+        self.get(o, key, base, budget)
+    }
+
+    /// PutValue of a property reference (§6.2.5.6 step 3): a failed [[Set]] throws in strict code.
+    pub fn put_property(&mut self, base: Value, key: Key, value: Value, budget: u32) -> Completion<()> {
+        if base.is_nullish() {
+            return Err(self.error(ErrorKind::Type, b"Cannot set properties of undefined or null"));
+        }
+        let o = self.to_object(base)?;
+        let done = self.set(o, key, value, base, budget)?;
+        if !done && self.strict() {
+            return Err(self.error(ErrorKind::Type, b"Cannot assign to read only property"));
+        }
+        Ok(())
+    }
+
+    /// The home object's prototype that a super reference reads from (§9.1.1.3.5 GetSuperBase).
+    fn super_base(&mut self) -> Completion<Value> {
+        let environment = self.frame()?.this_environment;
+        let Value::Environment(r) = environment else { return Err(Abrupt::Defect) };
+        let home = match self.heap.environment(r) {
+            Some(Environment::This { home, .. }) => *home,
+            _ => return Err(Abrupt::Defect),
+        };
+        let Value::Object(h) = home else { return Err(Abrupt::Defect) };
+        self.get_prototype_of(h)
+    }
+
+    /// The `this` of the running function, a ReferenceError while a derived constructor has not called super.
+    pub fn this_value(&mut self) -> Completion<Value> {
+        let environment = self.frame()?.this_environment;
+        let this = self.this_of(environment)?;
+        if this == Value::Empty {
+            return Err(self.error(ErrorKind::Reference, b"Must call super constructor before accessing 'this'"));
+        }
+        Ok(this)
+    }
+
+    /// The property ops.
+    pub fn op_properties(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::GetProperty(id) => {
+                let key = self.constant_key(id)?;
+                let base = self.pop()?;
+                let value = self.get_property(base, key, budget)?;
+                self.push(value)
+            }
+            Op::GetMethod(id) => {
+                let key = self.constant_key(id)?;
+                let base = self.pop()?;
+                let value = self.get_property(base, key, budget)?;
+                self.push(value)?;
+                self.push(base)
+            }
+            Op::GetElement => {
+                let key_value = self.pop()?;
+                let base = self.pop()?;
+                if base.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot read properties of undefined or null"));
+                }
+                let key = self.to_property_key(key_value, budget)?;
+                let value = self.get_property(base, key, budget)?;
+                self.push(value)
+            }
+            Op::GetElementMethod => {
+                let key_value = self.pop()?;
+                let base = self.pop()?;
+                if base.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot read properties of undefined or null"));
+                }
+                let key = self.to_property_key(key_value, budget)?;
+                let value = self.get_property(base, key, budget)?;
+                self.push(value)?;
+                self.push(base)
+            }
+            Op::GetElementForUpdate => {
+                let key_value = self.pop()?;
+                let base = self.pop()?;
+                if base.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot read properties of undefined or null"));
+                }
+                let key = self.to_property_key(key_value, budget)?;
+                let value = self.get_property(base, key, budget)?;
+                let key_value = self.key_value(key)?;
+                self.push(base)?;
+                self.push(key_value)?;
+                self.push(value)
+            }
+            Op::SetProperty(id) => {
+                let key = self.constant_key(id)?;
+                let value = self.pop()?;
+                let base = self.pop()?;
+                self.put_property(base, key, value, budget)?;
+                self.push(value)
+            }
+            Op::SetElement => {
+                let value = self.pop()?;
+                let key_value = self.pop()?;
+                let base = self.pop()?;
+                if base.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot set properties of undefined or null"));
+                }
+                let key = self.to_property_key(key_value, budget)?;
+                self.put_property(base, key, value, budget)?;
+                self.push(value)
+            }
+            Op::DeleteProperty(id) => {
+                let key = self.constant_key(id)?;
+                let base = self.pop()?;
+                let deleted = self.delete_property(base, key)?;
+                self.push(Value::Boolean(deleted))
+            }
+            Op::DeleteElement => {
+                let key_value = self.pop()?;
+                let base = self.pop()?;
+                if base.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot convert undefined or null to object"));
+                }
+                let key = self.to_property_key(key_value, budget)?;
+                let deleted = self.delete_property(base, key)?;
+                self.push(Value::Boolean(deleted))
+            }
+            Op::In => {
+                let object = self.pop()?;
+                let key_value = self.pop()?;
+                let Value::Object(o) = object else {
+                    return Err(self.error(ErrorKind::Type, b"Cannot use 'in' operator to search for a key in a non-object"));
+                };
+                let key = self.to_property_key(key_value, budget)?;
+                let has = self.has_property(o, key)?;
+                self.push(Value::Boolean(has))
+            }
+            Op::ToPropertyKey => {
+                let value = self.pop()?;
+                let key = self.to_property_key(value, budget)?;
+                let key_value = self.key_value(key)?;
+                self.push(key_value)
+            }
+            Op::GetSuper => {
+                let key_value = self.pop()?;
+                let key = self.to_property_key(key_value, budget)?;
+                let this = self.this_value()?;
+                let base = self.super_base()?;
+                let Value::Object(b) = base else {
+                    return Err(self.error(ErrorKind::Type, b"Cannot read properties of null"));
+                };
+                let value = self.get(b, key, this, budget)?;
+                self.push(value)
+            }
+            Op::SetSuper => {
+                let value = self.pop()?;
+                let key_value = self.pop()?;
+                let key = self.to_property_key(key_value, budget)?;
+                let this = self.this_value()?;
+                let base = self.super_base()?;
+                let Value::Object(b) = base else {
+                    return Err(self.error(ErrorKind::Type, b"Cannot set properties of null"));
+                };
+                let done = self.set(b, key, value, this, budget)?;
+                if !done && self.strict() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot assign to read only property"));
+                }
+                self.push(value)
+            }
+            _ => self.op_literals(op, budget),
+        }
+    }
+
+    /// `delete` of a property reference (§13.5.1.2 step 5): a failed [[Delete]] throws in strict code.
+    fn delete_property(&mut self, base: Value, key: Key) -> Completion<bool> {
+        let o = self.to_object(base)?;
+        let deleted = self.delete(o, key)?;
+        if !deleted && self.strict() {
+            return Err(self.error(ErrorKind::Type, b"Cannot delete property"));
+        }
+        Ok(deleted)
+    }
+
+    /// The literal ops.
+    fn op_literals(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::NewObject => {
+                let prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+                let o = self.object(Kind::Ordinary, prototype)?;
+                self.push(Value::Object(o))
+            }
+            Op::NewArray => {
+                let prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+                let o = self.object(Kind::Array(0, true), prototype)?;
+                self.push(Value::Object(o))
+            }
+            Op::DefineProperty(id) => {
+                let key = self.constant_key(id)?;
+                let value = self.pop()?;
+                let Value::Object(o) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                self.create_data_property_or_throw(o, key, value)
+            }
+            Op::DefineElement => {
+                let value = self.pop()?;
+                let key_value = self.pop()?;
+                let key = self.to_property_key(key_value, budget)?;
+                let Value::Object(o) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                self.create_data_property_or_throw(o, key, value)
+            }
+            Op::DefineMethod(id, kind, enumerable) => {
+                let key = self.constant_key(id)?;
+                let function = self.pop()?;
+                let object = self.peek(0)?;
+                self.define_method(object, key, function, kind, enumerable, false)
+            }
+            Op::DefineMethodElement(kind, enumerable) => {
+                let function = self.pop()?;
+                let key_value = self.pop()?;
+                let key = self.to_property_key(key_value, budget)?;
+                let object = self.peek(0)?;
+                self.define_method(object, key, function, kind, enumerable, true)
+            }
+            Op::Append => {
+                let value = self.pop()?;
+                let Value::Object(array) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                self.append(array, value)
+            }
+            Op::AppendHole => {
+                let Value::Object(array) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                let length = match self.heap.object(array) {
+                    Some(object) => match object.kind {
+                        Kind::Array(length, _) => length,
+                        _ => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                };
+                let Some(next) = length.checked_add(1) else {
+                    return Err(self.error(ErrorKind::Range, b"Invalid array length"));
+                };
+                match self.heap.object_mut(array) {
+                    Some(object) => object.kind = Kind::Array(next, true),
+                    None => return Err(Abrupt::Defect),
+                }
+                Ok(())
+            }
+            Op::AppendSpread => {
+                let iterable = self.pop()?;
+                let Value::Object(array) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                self.append_spread(array, iterable, budget)
+            }
+            Op::CopyDataProperties(excluding) => {
+                let excluded = if excluding { self.pop()? } else { Value::Undefined };
+                let source = self.pop()?;
+                let Value::Object(target) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                self.copy_data_properties(target, source, excluded, budget)
+            }
+            Op::SetPrototypeOf => {
+                let value = self.pop()?;
+                let Value::Object(o) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                // `__proto__: v` in a literal sets the prototype only to an object or null (§13.2.5.5).
+                if value.is_object() || value == Value::Null {
+                    self.set_prototype_of(o, value)?;
+                }
+                Ok(())
+            }
+            Op::SetFunctionName => {
+                let key_value = self.pop()?;
+                let function = self.peek(0)?;
+                let key = self.to_property_key(key_value, budget)?;
+                self.set_function_name(function, key, None)
+            }
+            _ => self.op_operators(op, budget),
+        }
+    }
+
+    /// Appends `value` to an array being built.
+    pub fn append(&mut self, array: crate::value::Ref, value: Value) -> Completion<()> {
+        let length = match self.heap.object(array) {
+            Some(object) => match object.kind {
+                Kind::Array(length, _) => length,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if length == u32::MAX {
+            return Err(self.error(ErrorKind::Range, b"Invalid array length"));
+        }
+        self.create_data_property_or_throw(array, Key::Index(length), value)
+    }
+
+    /// DefineMethod's property (§15.4.4, §10.2.8 MakeMethod): the function's home object becomes `object`, its
+    /// name the key's (with "get" or "set" before it for an accessor when `named` asks), and the property is a
+    /// method (kind 0), getter (1) or setter (2).
+    fn define_method(&mut self, object: Value, key: Key, function: Value, kind: u32, enumerable: bool, named: bool)
+        -> Completion<()>
+    {
+        let Value::Object(o) = object else { return Err(Abrupt::Defect) };
+        self.make_method(function, object)?;
+        if named {
+            let prefix: Option<&[u8]> = match kind {
+                1 => Some(b"get"),
+                2 => Some(b"set"),
+                _ => None,
+            };
+            self.set_function_name(function, key, prefix)?;
+        }
+        let desc = match kind {
+            0 => Descriptor::data(function, true, enumerable, true),
+            1 => {
+                let mut desc = Descriptor::empty();
+                desc.get = Some(function);
+                desc.enumerable = Some(enumerable);
+                desc.configurable = Some(true);
+                // An existing setter stays (§10.1.6.3: a partial accessor descriptor keeps the other half).
+                desc
+            }
+            _ => {
+                let mut desc = Descriptor::empty();
+                desc.set = Some(function);
+                desc.enumerable = Some(enumerable);
+                desc.configurable = Some(true);
+                desc
+            }
+        };
+        self.define_property_or_throw(o, key, desc)
+    }
+
+    /// MakeMethod (§10.2.8): the function's [[HomeObject]].
+    pub fn make_method(&mut self, function: Value, home: Value) -> Completion<()> {
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(f) {
+            Some(object) => match &mut object.kind {
+                Kind::Closure(closure) => {
+                    closure.home = home;
+                    Ok(())
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The value a property key stands for: its string, or its symbol.
+    pub fn key_value(&mut self, key: Key) -> Completion<Value> {
+        match key {
+            Key::Symbol(s) => Ok(Value::Symbol(s)),
+            Key::Index(n) => {
+                let digits = crate::atom::index_text(n);
+                self.string(&digits)
+            }
+            Key::String(atom) => {
+                let mut units: std::vec::Vec<u16> = std::vec::Vec::new();
+                match self.atoms.text(atom) {
+                    Some(text) => units.extend_from_slice(text),
+                    None => return Err(Abrupt::Defect),
+                }
+                self.string(&units)
+            }
+        }
+    }
+
+    /// CopyDataProperties (§7.3.25): the source's own enumerable properties, less the excluded keys (an array of
+    /// property key values, or undefined).
+    pub fn copy_data_properties(&mut self, target: crate::value::Ref, source: Value, excluded: Value, budget: u32)
+        -> Completion<()>
+    {
+        if source.is_nullish() {
+            return Ok(());
+        }
+        let from = self.to_object(source)?;
+        let mut excluded_keys: std::vec::Vec<Key> = std::vec::Vec::new();
+        if let Value::Object(list) = excluded {
+            let keys = self.own_property_keys(list)?;
+            for key in keys {
+                if let Key::Index(_) = key {
+                    let value = self.get(list, key, excluded, budget)?;
+                    excluded_keys.push(self.to_property_key(value, budget)?);
+                }
+            }
+        }
+        self.roots.push(Value::Object(from));
+        let keys = match self.own_property_keys(from) {
+            Ok(keys) => keys,
+            Err(abrupt) => {
+                self.roots.pop();
+                return Err(abrupt);
+            }
+        };
+        let mut result = Ok(());
+        for key in keys {
+            if excluded_keys.contains(&key) {
+                continue;
+            }
+            if let Err(abrupt) = self.charge(1) {
+                result = Err(abrupt);
+                break;
+            }
+            let property = match self.get_own_property(from, key) {
+                Ok(property) => property,
+                Err(abrupt) => {
+                    result = Err(abrupt);
+                    break;
+                }
+            };
+            let Some(property) = property else { continue };
+            if !property.enumerable {
+                continue;
+            }
+            let value = match self.get(from, key, Value::Object(from), budget) {
+                Ok(value) => value,
+                Err(abrupt) => {
+                    result = Err(abrupt);
+                    break;
+                }
+            };
+            if let Err(abrupt) = self.create_data_property_or_throw(target, key, value) {
+                result = Err(abrupt);
+                break;
+            }
+        }
+        self.roots.pop();
+        result
+    }
+
+    /// SetFunctionName (§10.2.9): the function's "name", from a property key (a symbol's description in
+    /// brackets, a private name's description) with an optional prefix.
+    pub fn set_function_name(&mut self, function: Value, key: Key, prefix: Option<&[u8]>) -> Completion<()> {
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        let mut units: std::vec::Vec<u16> = std::vec::Vec::new();
+        if let Some(prefix) = prefix {
+            for &byte in prefix {
+                units.push(byte as u16);
+            }
+            units.push(0x20);
+        }
+        match key {
+            Key::Symbol(s) => {
+                let symbol = match self.heap.symbol(s) {
+                    Some(symbol) => symbol,
+                    None => return Err(Abrupt::Defect),
+                };
+                if let Some(description) = symbol.description {
+                    match self.heap.string(description) {
+                        Some(text) => {
+                            if symbol.private {
+                                units.extend_from_slice(text);
+                            } else {
+                                units.push(0x5b);
+                                units.extend_from_slice(text);
+                                units.push(0x5d);
+                            }
+                        }
+                        None => return Err(Abrupt::Defect),
+                    }
+                }
+            }
+            Key::Index(n) => units.extend_from_slice(&crate::atom::index_text(n)),
+            Key::String(atom) => match self.atoms.text(atom) {
+                Some(text) => units.extend_from_slice(text),
+                None => return Err(Abrupt::Defect),
+            },
+        }
+        let name = self.string(&units)?;
+        let name_key = self.key(b"name")?;
+        let Some(object) = self.heap.object_mut(f) else { return Err(Abrupt::Defect) };
+        object.properties.put(name_key, Property { slot: Slot::Data(name, false), enumerable: false, configurable: true });
+        Ok(())
+    }
+}

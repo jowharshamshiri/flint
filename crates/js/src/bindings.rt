@@ -1,0 +1,729 @@
+//! The binding ops: frame locals, scoped environments addressed by hops and slot, and names resolved at run time
+//! through the environment chain (ResolveBinding, §9.4.2, and GetIdentifierReference, §9.1.2.1).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::{Atom, Key};
+use crate::env::{Added, Environment, Lexical};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::run::environment_at;
+use crate::value::{Ref, Value};
+use js_bytecode::{Binding, Op};
+use std::vec::Vec;
+
+/// The most environments a name lookup walks: past it the chain is a defect.
+pub const MAX_ENVIRONMENTS: u32 = 1_000_000;
+
+impl Agent {
+    fn local(&mut self, n: u32) -> Completion<Value> {
+        let frame = self.frame()?;
+        match frame.locals.get(n as usize) {
+            Some(&value) => Ok(value),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    fn set_local(&mut self, n: u32, value: Value) -> Completion<()> {
+        let frame = self.frame()?;
+        match frame.locals.get_mut(n as usize) {
+            Some(slot) => {
+                *slot = value;
+                Ok(())
+            }
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    fn scoped_ref(&mut self, hops: u32) -> Completion<Ref> {
+        let environments = match self.frames.last() {
+            Some(frame) => frame.environments.clone(),
+            None => return Err(Abrupt::Defect),
+        };
+        environment_at(self, &environments, hops)
+    }
+
+    fn slot(&self, environment: Ref, slot: u32) -> Completion<Value> {
+        match self.heap.environment(environment) {
+            Some(Environment::Declarative { slots, .. }) => match slots.get(slot as usize) {
+                Some(&value) => Ok(value),
+                None => Err(Abrupt::Defect),
+            },
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    fn set_slot(&mut self, environment: Ref, slot: u32, value: Value) -> Completion<()> {
+        match self.heap.environment_mut(environment) {
+            Some(Environment::Declarative { slots, .. }) => match slots.get_mut(slot as usize) {
+                Some(place) => {
+                    *place = value;
+                    Ok(())
+                }
+                None => Err(Abrupt::Defect),
+            },
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The ReferenceError of reading or assigning a binding in its TDZ.
+    fn uninitialized(&mut self, name: u32) -> Abrupt {
+        match self.constant_string(name) {
+            Ok(text) => self.error_with_prefix(ErrorKind::Reference, b"Cannot access before initialization: ", text),
+            Err(abrupt) => abrupt,
+        }
+    }
+
+    /// A new declarative environment of the current unit's scope `scope`, its bindings undefined or uninitialized
+    /// as their kinds say.
+    pub fn new_scope(&mut self, unit: u32, scope: u32, outer: Value) -> Completion<Value> {
+        let kinds = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.scopes.get(scope as usize) {
+                Some(template) => template.kinds.clone(),
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let mut slots: Vec<Value> = Vec::new();
+        for kind in &kinds {
+            slots.push(match kind {
+                Binding::Var => Value::Undefined,
+                Binding::Let | Binding::Const | Binding::FunctionName => Value::Empty,
+            });
+        }
+        self.environment(Environment::Declarative { unit, scope, slots, added: Vec::new(), outer })
+    }
+
+    /// The binding ops.
+    pub fn op_bindings(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::GetLocal(n) => {
+                let value = self.local(n)?;
+                self.push(value)
+            }
+            Op::SetLocal(n) => {
+                let value = self.peek(0)?;
+                self.set_local(n, value)
+            }
+            Op::GetLocalChecked(n, name) => {
+                let value = self.local(n)?;
+                if value == Value::Empty {
+                    return Err(self.uninitialized(name));
+                }
+                self.push(value)
+            }
+            Op::CheckLocal(n, name) => {
+                if self.local(n)? == Value::Empty {
+                    return Err(self.uninitialized(name));
+                }
+                Ok(())
+            }
+            Op::PushScope(scope) => {
+                let (unit, outer) = match self.frames.last() {
+                    Some(frame) => (frame.unit, frame.environments.last().copied().unwrap_or(Value::Undefined)),
+                    None => return Err(Abrupt::Defect),
+                };
+                let environment = self.new_scope(unit, scope, outer)?;
+                self.frame()?.environments.push(environment);
+                Ok(())
+            }
+            Op::PushWith => {
+                let value = self.pop()?;
+                let object = self.to_object(value)?;
+                let outer = match self.frames.last() {
+                    Some(frame) => frame.environments.last().copied().unwrap_or(Value::Undefined),
+                    None => return Err(Abrupt::Defect),
+                };
+                let environment = self.environment(Environment::Object { object: Value::Object(object), with: true, outer })?;
+                self.frame()?.environments.push(environment);
+                Ok(())
+            }
+            Op::PopScope => {
+                let frame = self.frame()?;
+                if frame.environments.len() <= 1 {
+                    return Err(Abrupt::Defect);
+                }
+                frame.environments.pop();
+                Ok(())
+            }
+            Op::CopyScope => {
+                // CreatePerIterationEnvironment (§14.7.4.4): a copy of the loop's environment.
+                let current = self.scoped_ref(0)?;
+                let copy = match self.heap.environment(current) {
+                    Some(Environment::Declarative { unit, scope, slots, added, outer }) => Environment::Declarative {
+                        unit: *unit,
+                        scope: *scope,
+                        slots: slots.clone(),
+                        added: added.clone(),
+                        outer: *outer,
+                    },
+                    _ => return Err(Abrupt::Defect),
+                };
+                let environment = self.environment(copy)?;
+                let frame = self.frame()?;
+                match frame.environments.last_mut() {
+                    Some(last) => {
+                        *last = environment;
+                        Ok(())
+                    }
+                    None => Err(Abrupt::Defect),
+                }
+            }
+            Op::GetScoped(hops, slot) => {
+                let environment = self.scoped_ref(hops)?;
+                let value = self.slot(environment, slot)?;
+                self.push(value)
+            }
+            Op::SetScoped(hops, slot) => {
+                let environment = self.scoped_ref(hops)?;
+                let value = self.peek(0)?;
+                self.set_slot(environment, slot, value)
+            }
+            Op::GetScopedChecked(hops, slot, name) => {
+                let environment = self.scoped_ref(hops)?;
+                let value = self.slot(environment, slot)?;
+                if value == Value::Empty {
+                    return Err(self.uninitialized(name));
+                }
+                self.push(value)
+            }
+            Op::CheckScoped(hops, slot, name) => {
+                let environment = self.scoped_ref(hops)?;
+                if self.slot(environment, slot)? == Value::Empty {
+                    return Err(self.uninitialized(name));
+                }
+                Ok(())
+            }
+            Op::ThrowConstAssignment(name) => {
+                let text = self.constant_string(name)?;
+                Err(self.error_with_prefix(ErrorKind::Type, b"Assignment to constant variable: ", text))
+            }
+            _ => self.op_names(op, budget),
+        }
+    }
+
+    /// The atoms of the names of the current unit's scope `scope`, made once.
+    fn scope_names(&mut self, unit: u32, scope: u32) -> Completion<Vec<Atom>> {
+        let Some(loaded) = self.units.get(unit as usize) else { return Err(Abrupt::Defect) };
+        if let Some(Some(names)) = loaded.names.get(scope as usize) {
+            return Ok(names.clone());
+        }
+        let ids = match loaded.unit.scopes.get(scope as usize) {
+            Some(template) => template.names.clone(),
+            None => return Err(Abrupt::Defect),
+        };
+        let mut atoms: Vec<Atom> = Vec::new();
+        for &id in &ids {
+            let text = match self.units.get(unit as usize) {
+                Some(loaded) => match loaded.unit.strings.get(id as usize) {
+                    Some(text) => text.clone(),
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            match self.atoms.intern(&text) {
+                Some(atom) => atoms.push(atom),
+                None => return Err(Abrupt::Heap),
+            }
+        }
+        let Some(loaded) = self.units.get_mut(unit as usize) else { return Err(Abrupt::Defect) };
+        while loaded.names.len() <= scope as usize {
+            loaded.names.push(None);
+        }
+        if let Some(slot) = loaded.names.get_mut(scope as usize) {
+            *slot = Some(atoms.clone());
+        }
+        Ok(atoms)
+    }
+
+    /// The atom of the current unit's string `id`.
+    fn name_atom(&mut self, id: u32) -> Completion<Atom> {
+        let unit = self.frame()?.unit;
+        let text = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.strings.get(id as usize) {
+                Some(text) => text.clone(),
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        match self.atoms.intern(&text) {
+            Some(atom) => Ok(atom),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    /// Whether the environment `environment` has a binding `name` (HasBinding, §9.1.1): a declarative one checks
+    /// its dynamic scope's names and an eval's additions, an object one the object (and a `with` object's
+    /// @@unscopables), the global one its lexical names and its object.
+    fn has_binding(&mut self, environment: Ref, name: Atom, budget: u32) -> Completion<bool> {
+        enum Probe {
+            Declarative(u32, u32, bool),
+            Object(Value, bool),
+            Global(Value),
+            None,
+        }
+        let probe = match self.heap.environment(environment) {
+            Some(Environment::Declarative { unit, scope, added, .. }) => {
+                let mut found = false;
+                for binding in added {
+                    if binding.name == name {
+                        found = true;
+                    }
+                }
+                Probe::Declarative(*unit, *scope, found)
+            }
+            Some(Environment::Object { object, with, .. }) => Probe::Object(*object, *with),
+            Some(Environment::Global { object, lexical, .. }) => {
+                if lexical.contains_key(&name) {
+                    return Ok(true);
+                }
+                Probe::Global(*object)
+            }
+            Some(Environment::This { .. }) | None => Probe::None,
+        };
+        match probe {
+            Probe::Declarative(unit, scope, found) => {
+                if found {
+                    return Ok(true);
+                }
+                let dynamic = match self.units.get(unit as usize) {
+                    Some(loaded) => match loaded.unit.scopes.get(scope as usize) {
+                        Some(template) => template.dynamic,
+                        None => false,
+                    },
+                    None => false,
+                };
+                if !dynamic {
+                    return Ok(false);
+                }
+                let names = self.scope_names(unit, scope)?;
+                Ok(names.contains(&name))
+            }
+            Probe::Object(Value::Object(o), with) => {
+                let key = Key::String(name);
+                if !self.has_property(o, key)? {
+                    return Ok(false);
+                }
+                if !with {
+                    return Ok(true);
+                }
+                // A with object's @@unscopables can hide the name (§9.1.1.2.1 step 4).
+                let unscopables = match self.intrinsic(Intrinsic::SymbolUnscopables) {
+                    Value::Symbol(s) => Key::Symbol(s),
+                    _ => return Err(Abrupt::Defect),
+                };
+                let list = self.get(o, unscopables, Value::Object(o), budget)?;
+                if let Value::Object(u) = list {
+                    let blocked = self.get(u, key, list, budget)?;
+                    if crate::convert::to_boolean(&self.heap, blocked) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Probe::Global(Value::Object(o)) => self.has_property(o, Key::String(name)),
+            _ => Ok(false),
+        }
+    }
+
+    /// ResolveBinding of a name (§9.4.2): the environment that has it, or Unresolvable.
+    pub fn resolve(&mut self, name: Atom, budget: u32) -> Completion<Value> {
+        let mut at = match self.frames.last() {
+            Some(frame) => frame.environments.last().copied().unwrap_or(Value::Undefined),
+            None => return Err(Abrupt::Defect),
+        };
+        let mut steps: u32 = 0;
+        while steps < MAX_ENVIRONMENTS {
+            let Value::Environment(r) = at else { return Ok(Value::Unresolvable) };
+            if self.has_binding(r, name, budget)? {
+                return Ok(at);
+            }
+            at = match self.heap.environment(r) {
+                Some(environment) => environment.outer(),
+                None => return Err(Abrupt::Defect),
+            };
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// GetBindingValue (§9.1.1) of `name` in the environment `base` that has it, or a ReferenceError for an
+    /// unresolvable reference.
+    pub fn binding_value(&mut self, base: Value, name: Atom, strict: bool, budget: u32) -> Completion<Value> {
+        let Value::Environment(r) = base else {
+            return Err(self.reference_error_for(name));
+        };
+        enum Read {
+            Value(Value),
+            Slot(u32, u32),
+            Object(Value),
+        }
+        let read = match self.heap.environment(r) {
+            Some(Environment::Declarative { unit, scope, added, .. }) => {
+                let mut value = None;
+                for binding in added {
+                    if binding.name == name {
+                        value = Some(binding.value);
+                    }
+                }
+                match value {
+                    Some(v) => Read::Value(v),
+                    None => Read::Slot(*unit, *scope),
+                }
+            }
+            Some(Environment::Object { object, .. }) => Read::Object(*object),
+            Some(Environment::Global { object, lexical, .. }) => match lexical.get(&name) {
+                Some(binding) => Read::Value(binding.value),
+                None => Read::Object(*object),
+            },
+            _ => return Err(Abrupt::Defect),
+        };
+        let value = match read {
+            Read::Value(v) => v,
+            Read::Slot(unit, scope) => {
+                let names = self.scope_names(unit, scope)?;
+                let mut position = None;
+                let mut i = 0;
+                while i < names.len() {
+                    if names.get(i) == Some(&name) {
+                        position = Some(i);
+                    }
+                    i += 1;
+                }
+                let Some(i) = position else { return Err(Abrupt::Defect) };
+                let Some(slot) = crate::heap::reference(i) else { return Err(Abrupt::Defect) };
+                self.slot(r, slot)?
+            }
+            Read::Object(Value::Object(o)) => {
+                // An object environment's binding may have been deleted since it was resolved (§9.1.1.2.6).
+                let key = Key::String(name);
+                if !self.has_property(o, key)? {
+                    if strict {
+                        return Err(self.reference_error_for(name));
+                    }
+                    return Ok(Value::Undefined);
+                }
+                return self.get(o, key, Value::Object(o), budget);
+            }
+            Read::Object(_) => return Err(Abrupt::Defect),
+        };
+        if value == Value::Empty {
+            return Err(self.error(ErrorKind::Reference, b"Cannot access a binding before its initialization"));
+        }
+        Ok(value)
+    }
+
+    fn reference_error_for(&mut self, name: Atom) -> Abrupt {
+        let text = match self.atoms.text(name) {
+            Some(text) => {
+                let mut units: Vec<u16> = Vec::new();
+                units.extend_from_slice(text);
+                units
+            }
+            None => Vec::new(),
+        };
+        match self.string(&text) {
+            Ok(value) => self.error_with_suffix(ErrorKind::Reference, value, b" is not defined"),
+            Err(abrupt) => abrupt,
+        }
+    }
+
+    /// SetMutableBinding / PutValue on an environment reference (§9.1.1, §6.2.5.6): an unresolvable one is a
+    /// ReferenceError in strict code and else a property of the global object.
+    pub fn set_binding(&mut self, base: Value, name: Atom, value: Value, strict: bool, budget: u32) -> Completion<()> {
+        let Value::Environment(r) = base else {
+            if strict {
+                return Err(self.reference_error_for(name));
+            }
+            let Value::Object(global) = self.global_this() else { return Err(Abrupt::Defect) };
+            self.set(global, Key::String(name), value, Value::Object(global), budget)?;
+            return Ok(());
+        };
+        enum Write {
+            Added(usize),
+            Slot(u32, u32),
+            Lexical(bool, Value),
+            Object(Value),
+        }
+        let write = match self.heap.environment(r) {
+            Some(Environment::Declarative { unit, scope, added, .. }) => {
+                let mut at = None;
+                let mut i = 0;
+                while i < added.len() {
+                    if let Some(binding) = added.get(i) {
+                        if binding.name == name {
+                            at = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                match at {
+                    Some(i) => Write::Added(i),
+                    None => Write::Slot(*unit, *scope),
+                }
+            }
+            Some(Environment::Object { object, .. }) => Write::Object(*object),
+            Some(Environment::Global { object, lexical, .. }) => match lexical.get(&name) {
+                Some(binding) => Write::Lexical(binding.mutable, binding.value),
+                None => Write::Object(*object),
+            },
+            _ => return Err(Abrupt::Defect),
+        };
+        match write {
+            Write::Added(i) => {
+                if let Some(Environment::Declarative { added, .. }) = self.heap.environment_mut(r) {
+                    if let Some(binding) = added.get_mut(i) {
+                        binding.value = value;
+                    }
+                }
+                Ok(())
+            }
+            Write::Slot(unit, scope) => {
+                let names = self.scope_names(unit, scope)?;
+                let mut position = None;
+                let mut i = 0;
+                while i < names.len() {
+                    if names.get(i) == Some(&name) {
+                        position = Some(i);
+                    }
+                    i += 1;
+                }
+                let Some(i) = position else { return Err(Abrupt::Defect) };
+                let Some(slot) = crate::heap::reference(i) else { return Err(Abrupt::Defect) };
+                let kind = match self.units.get(unit as usize) {
+                    Some(loaded) => match loaded.unit.scopes.get(scope as usize) {
+                        Some(template) => template.kinds.get(i).copied(),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let current = self.slot(r, slot)?;
+                if current == Value::Empty {
+                    return Err(self.error(ErrorKind::Reference, b"Cannot access a binding before its initialization"));
+                }
+                match kind {
+                    Some(Binding::Const) => Err(self.error(ErrorKind::Type, b"Assignment to constant variable")),
+                    Some(Binding::FunctionName) => {
+                        if strict {
+                            Err(self.error(ErrorKind::Type, b"Assignment to constant variable"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => self.set_slot(r, slot, value),
+                }
+            }
+            Write::Lexical(mutable, current) => {
+                if current == Value::Empty {
+                    return Err(self.error(ErrorKind::Reference, b"Cannot access a binding before its initialization"));
+                }
+                if !mutable {
+                    return Err(self.error(ErrorKind::Type, b"Assignment to constant variable"));
+                }
+                if let Some(Environment::Global { lexical, .. }) = self.heap.environment_mut(r) {
+                    lexical.insert(name, Lexical { value, mutable });
+                }
+                Ok(())
+            }
+            Write::Object(Value::Object(o)) => {
+                let key = Key::String(name);
+                // A binding deleted since its resolution is a ReferenceError in strict code (§9.1.1.2.5 step 2).
+                if strict && !self.has_property(o, key)? {
+                    return Err(self.reference_error_for(name));
+                }
+                if !self.set(o, key, value, Value::Object(o), budget)? && strict {
+                    return Err(self.error(ErrorKind::Type, b"Cannot assign to read only property"));
+                }
+                Ok(())
+            }
+            Write::Object(_) => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Whether the code running is strict.
+    pub fn strict(&self) -> bool {
+        match self.frames.last() {
+            Some(frame) => match self.units.get(frame.unit as usize) {
+                Some(loaded) => match loaded.unit.codes.get(frame.code as usize) {
+                    Some(code) => code.strict,
+                    None => false,
+                },
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The ops on names resolved at run time.
+    fn op_names(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::GetName(id) | Op::GetNameOrUndefined(id) => {
+                let name = self.name_atom(id)?;
+                let base = self.resolve(name, budget)?;
+                if base == Value::Unresolvable {
+                    if let Op::GetNameOrUndefined(_) = op {
+                        return self.push(Value::Undefined);
+                    }
+                }
+                let strict = self.strict();
+                let value = self.binding_value(base, name, strict, budget)?;
+                self.push(value)
+            }
+            Op::ResolveName(id) => {
+                let name = self.name_atom(id)?;
+                let base = self.resolve(name, budget)?;
+                self.push(base)
+            }
+            Op::GetNameRef(id) => {
+                let name = self.name_atom(id)?;
+                let base = self.peek(0)?;
+                let strict = self.strict();
+                let value = self.binding_value(base, name, strict, budget)?;
+                self.push(value)
+            }
+            Op::SetNameRef(id) => {
+                let name = self.name_atom(id)?;
+                let value = self.pop()?;
+                let base = self.pop()?;
+                let strict = self.strict();
+                self.set_binding(base, name, value, strict, budget)?;
+                self.push(value)
+            }
+            Op::SetName(id) => {
+                let name = self.name_atom(id)?;
+                let value = self.peek(0)?;
+                let base = self.resolve(name, budget)?;
+                let strict = self.strict();
+                self.set_binding(base, name, value, strict, budget)
+            }
+            Op::InitName(id) => {
+                let name = self.name_atom(id)?;
+                let value = self.peek(0)?;
+                self.initialize_name(name, value, budget)
+            }
+            Op::GetNameForCall(id) => {
+                let name = self.name_atom(id)?;
+                let base = self.resolve(name, budget)?;
+                let strict = self.strict();
+                let value = self.binding_value(base, name, strict, budget)?;
+                // A with object is the call's `this` (§9.1.1.2.10 WithBaseObject); otherwise undefined.
+                let this = match base {
+                    Value::Environment(r) => match self.heap.environment(r) {
+                        Some(Environment::Object { object, with: true, .. }) => *object,
+                        _ => Value::Undefined,
+                    },
+                    _ => Value::Undefined,
+                };
+                self.push(value)?;
+                self.push(this)
+            }
+            Op::DeleteName(id) => {
+                let name = self.name_atom(id)?;
+                let base = self.resolve(name, budget)?;
+                let deleted = self.delete_binding(base, name)?;
+                self.push(Value::Boolean(deleted))
+            }
+            _ => self.op_declarations(op, budget),
+        }
+    }
+
+    /// InitializeBinding of a lexical name of a script, an eval or a module, resolved at run time (§9.1.1.1.4).
+    fn initialize_name(&mut self, name: Atom, value: Value, budget: u32) -> Completion<()> {
+        let mut at = match self.frames.last() {
+            Some(frame) => frame.environments.last().copied().unwrap_or(Value::Undefined),
+            None => return Err(Abrupt::Defect),
+        };
+        let mut steps: u32 = 0;
+        while steps < MAX_ENVIRONMENTS {
+            let Value::Environment(r) = at else { return Err(Abrupt::Defect) };
+            let mut done = false;
+            let mut next = Value::Undefined;
+            match self.heap.environment_mut(r) {
+                Some(Environment::Global { lexical, .. }) => {
+                    if let Some(binding) = lexical.get(&name).copied() {
+                        lexical.insert(name, Lexical { value, mutable: binding.mutable });
+                        done = true;
+                    }
+                }
+                Some(Environment::Declarative { added, outer, .. }) => {
+                    let mut i = 0;
+                    while i < added.len() {
+                        if let Some(binding) = added.get_mut(i) {
+                            if binding.name == name && binding.value == Value::Empty {
+                                binding.value = value;
+                                done = true;
+                            }
+                        }
+                        i += 1;
+                    }
+                    next = *outer;
+                }
+                Some(environment) => next = environment.outer(),
+                None => return Err(Abrupt::Defect),
+            }
+            if done {
+                return Ok(());
+            }
+            if self.has_binding(r, name, budget)? {
+                // A declarative scope that names it holds it by slot.
+                return self.set_binding(Value::Environment(r), name, value, true, budget);
+            }
+            at = next;
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// DeleteBinding (§9.1.1): a deletable binding an eval added, or an object environment's property.
+    fn delete_binding(&mut self, base: Value, name: Atom) -> Completion<bool> {
+        let Value::Environment(r) = base else { return Ok(true) };
+        let object = match self.heap.environment_mut(r) {
+            Some(Environment::Declarative { added, .. }) => {
+                let mut at = None;
+                let mut i = 0;
+                while i < added.len() {
+                    if let Some(binding) = added.get(i) {
+                        if binding.name == name {
+                            at = Some((i, binding.deletable));
+                        }
+                    }
+                    i += 1;
+                }
+                return match at {
+                    Some((i, true)) => {
+                        added.remove(i);
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                };
+            }
+            Some(Environment::Object { object, .. }) => *object,
+            Some(Environment::Global { object, lexical, var_names, .. }) => {
+                if lexical.contains_key(&name) {
+                    return Ok(false);
+                }
+                let mut i = 0;
+                while i < var_names.len() {
+                    if var_names.get(i) == Some(&name) {
+                        var_names.remove(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                *object
+            }
+            _ => return Ok(false),
+        };
+        let Value::Object(o) = object else { return Err(Abrupt::Defect) };
+        self.delete(o, Key::String(name))
+    }
+
+    /// The binding an eval adds to a function's variable environment (§19.2.1.3 step 17.b.ii.1: deletable).
+    pub fn add_binding(&mut self, environment: Ref, name: Atom, value: Value) -> Completion<()> {
+        match self.heap.environment_mut(environment) {
+            Some(Environment::Declarative { added, .. }) => {
+                added.push(Added { name, value, deletable: true });
+                Ok(())
+            }
+            _ => Err(Abrupt::Defect),
+        }
+    }
+}

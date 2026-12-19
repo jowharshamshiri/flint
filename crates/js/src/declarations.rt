@@ -1,0 +1,347 @@
+//! Declaration instantiation of a Script (GlobalDeclarationInstantiation, ECMA-262 §16.1.7, with Annex B.3.2.2)
+//! and of an eval (EvalDeclarationInstantiation, §19.2.1.3, with B.3.2.3), from the declarations the compiler
+//! recorded.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::{Atom, Key};
+use crate::env::{Environment, Lexical};
+use crate::ordinary::Descriptor;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use js_bytecode::{Declarations, Op};
+use std::vec::Vec;
+
+impl Agent {
+    fn declarations(&self, id: u32) -> Completion<Declarations> {
+        let Some(frame) = self.frames.last() else { return Err(Abrupt::Defect) };
+        match self.units.get(frame.unit as usize) {
+            Some(loaded) => match loaded.unit.declarations.get(id as usize) {
+                Some(declarations) => Ok(declarations.clone()),
+                None => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    fn atom_of(&mut self, unit: u32, id: u32) -> Completion<Atom> {
+        let text = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.strings.get(id as usize) {
+                Some(text) => text.clone(),
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        match self.atoms.intern(&text) {
+            Some(atom) => Ok(atom),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    fn global_parts(&self) -> Completion<(Ref, Ref)> {
+        let Value::Environment(env) = self.intrinsic(Intrinsic::GlobalEnvironment) else { return Err(Abrupt::Defect) };
+        let Value::Object(global) = self.global_this() else { return Err(Abrupt::Defect) };
+        Ok((env, global))
+    }
+
+    fn has_lexical_declaration(&self, env: Ref, name: Atom) -> bool {
+        match self.heap.environment(env) {
+            Some(Environment::Global { lexical, .. }) => lexical.contains_key(&name),
+            _ => false,
+        }
+    }
+
+    /// CanDeclareGlobalFunction (§9.1.1.4.16).
+    fn can_declare_global_function(&mut self, global: Ref, name: Atom) -> Completion<bool> {
+        let Some(existing) = self.get_own_property(global, Key::String(name))? else {
+            return self.is_extensible(global);
+        };
+        if existing.configurable {
+            return Ok(true);
+        }
+        Ok(match existing.slot {
+            crate::property::Slot::Data(_, writable) => writable && existing.enumerable,
+            crate::property::Slot::Accessor(_, _) => false,
+        })
+    }
+
+    /// CanDeclareGlobalVar (§9.1.1.4.15).
+    fn can_declare_global_var(&mut self, global: Ref, name: Atom) -> Completion<bool> {
+        if self.get_own_property(global, Key::String(name))?.is_some() {
+            return Ok(true);
+        }
+        self.is_extensible(global)
+    }
+
+    /// CreateGlobalVarBinding (§9.1.1.4.17).
+    fn create_global_var(&mut self, env: Ref, global: Ref, name: Atom, budget: u32) -> Completion<()> {
+        let key = Key::String(name);
+        let exists = self.get_own_property(global, key)?.is_some();
+        if !exists && self.is_extensible(global)? {
+            self.define_property_or_throw(global, key, Descriptor::data(Value::Undefined, true, true, false))?;
+        }
+        let _ = budget;
+        if let Some(Environment::Global { var_names, .. }) = self.heap.environment_mut(env) {
+            if !var_names.contains(&name) {
+                var_names.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// CreateGlobalFunctionBinding (§9.1.1.4.18).
+    fn create_global_function(&mut self, env: Ref, global: Ref, name: Atom, value: Value, budget: u32) -> Completion<()> {
+        let key = Key::String(name);
+        let existing = self.get_own_property(global, key)?;
+        let fixed = match existing {
+            Some(property) => !property.configurable,
+            None => false,
+        };
+        let desc = if fixed {
+            let mut desc = Descriptor::empty();
+            desc.value = Some(value);
+            desc
+        } else {
+            Descriptor::data(value, true, true, false)
+        };
+        self.define_property_or_throw(global, key, desc)?;
+        self.set_or_throw(global, key, value, budget)?;
+        if let Some(Environment::Global { var_names, .. }) = self.heap.environment_mut(env) {
+            if !var_names.contains(&name) {
+                var_names.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// DeclareGlobals: GlobalDeclarationInstantiation of the script's declarations `id`.
+    fn declare_globals(&mut self, id: u32, budget: u32) -> Completion<()> {
+        let declarations = self.declarations(id)?;
+        let unit = self.frame()?.unit;
+        let (env, global) = self.global_parts()?;
+        // Steps 3 to 6: no clash with an existing lexical or restricted global.
+        let mut lexicals: Vec<(Atom, bool)> = Vec::new();
+        for &(name, constant) in &declarations.lexicals {
+            let atom = self.atom_of(unit, name)?;
+            if self.has_lexical_declaration(env, atom) {
+                return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+            }
+            if let Some(existing) = self.get_own_property(global, Key::String(atom))? {
+                if !existing.configurable {
+                    return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+                }
+            }
+            if let Some(Environment::Global { var_names, .. }) = self.heap.environment(env) {
+                if var_names.contains(&atom) {
+                    return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+                }
+            }
+            lexicals.push((atom, constant));
+        }
+        let mut vars: Vec<Atom> = Vec::new();
+        for &name in &declarations.vars {
+            let atom = self.atom_of(unit, name)?;
+            if self.has_lexical_declaration(env, atom) {
+                return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+            }
+            vars.push(atom);
+        }
+        let mut functions: Vec<(Atom, u32)> = Vec::new();
+        for &(name, code) in &declarations.functions {
+            let atom = self.atom_of(unit, name)?;
+            if self.has_lexical_declaration(env, atom) {
+                return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+            }
+            if !self.can_declare_global_function(global, atom)? {
+                return Err(self.error(ErrorKind::Type, b"Cannot declare global function"));
+            }
+            functions.push((atom, code));
+        }
+        for &atom in &vars {
+            if !self.can_declare_global_var(global, atom)? {
+                return Err(self.error(ErrorKind::Type, b"Cannot declare global variable"));
+            }
+        }
+        // Annex B.3.2.2: a block function's var binding, when nothing forbids it.
+        let mut annex_b: Vec<Atom> = Vec::new();
+        for &name in &declarations.annex_b {
+            let atom = self.atom_of(unit, name)?;
+            if declares(&functions, atom) || self.has_lexical_declaration(env, atom) {
+                continue;
+            }
+            if self.can_declare_global_function(global, atom)? {
+                annex_b.push(atom);
+            }
+        }
+        for &(atom, constant) in &lexicals {
+            if let Some(Environment::Global { lexical, .. }) = self.heap.environment_mut(env) {
+                lexical.insert(atom, Lexical { value: Value::Empty, mutable: !constant });
+            }
+        }
+        let scope = self.frame()?.environments.last().copied().unwrap_or(Value::Undefined);
+        for &(atom, code) in &functions {
+            let function = self.make_closure(unit, code, scope)?;
+            self.create_global_function(env, global, atom, function, budget)?;
+        }
+        for &atom in &vars {
+            self.create_global_var(env, global, atom, budget)?;
+        }
+        for &atom in &annex_b {
+            self.create_global_var(env, global, atom, budget)?;
+            self.mark_annex_b(atom)?;
+        }
+        Ok(())
+    }
+
+    /// Records that the running script or eval made the var of an Annex B function, which SetAnnexB assigns.
+    fn mark_annex_b(&mut self, atom: Atom) -> Completion<()> {
+        self.annex_b.push(atom);
+        Ok(())
+    }
+
+    /// The declaration ops.
+    pub fn op_declarations(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::DeclareGlobals(id) => self.declare_globals(id, budget),
+            Op::DeclareEval(id) => self.declare_eval(id, budget),
+            Op::SetAnnexB(name) => {
+                let unit = self.frame()?.unit;
+                let atom = self.atom_of(unit, name)?;
+                if !self.annex_b.contains(&atom) {
+                    return Ok(());
+                }
+                let value = self.peek(0)?;
+                let base = self.resolve(atom, budget)?;
+                self.set_binding(base, atom, value, false, budget)
+            }
+            _ => self.op_properties(op, budget),
+        }
+    }
+
+    /// DeclareEval: EvalDeclarationInstantiation of the eval's declarations `id` (§19.2.1.3), into the variable
+    /// environment the eval runs with: the global one, a function's (by `add_binding`), or, for strict code, the
+    /// eval's own.
+    fn declare_eval(&mut self, id: u32, budget: u32) -> Completion<()> {
+        let declarations = self.declarations(id)?;
+        let unit = self.frame()?.unit;
+        let strict = self.strict();
+        let variable = self.eval_variable_environment()?;
+        let lexical = self.frame()?.environments.last().copied().unwrap_or(Value::Undefined);
+        let mut vars: Vec<Atom> = Vec::new();
+        for &name in &declarations.vars {
+            vars.push(self.atom_of(unit, name)?);
+        }
+        let mut functions: Vec<(Atom, u32)> = Vec::new();
+        for &(name, code) in &declarations.functions {
+            functions.push((self.atom_of(unit, name)?, code));
+        }
+        let mut annex_b: Vec<Atom> = Vec::new();
+        for &name in &declarations.annex_b {
+            annex_b.push(self.atom_of(unit, name)?);
+        }
+        let mut lexicals: Vec<(Atom, bool)> = Vec::new();
+        for &(name, constant) in &declarations.lexicals {
+            lexicals.push((self.atom_of(unit, name)?, constant));
+        }
+        // The eval's lexical declarations live in its own environment, made by the caller of the eval.
+        if let Value::Environment(r) = lexical {
+            if let Some(Environment::Declarative { added, .. }) = self.heap.environment_mut(r) {
+                for &(atom, _) in &lexicals {
+                    added.push(crate::env::Added { name: atom, value: Value::Empty, deletable: false });
+                }
+            }
+        }
+        if strict {
+            // A strict eval's vars and functions are its own.
+            let Value::Environment(own) = variable else { return Err(Abrupt::Defect) };
+            for &atom in &vars {
+                self.add_binding(own, atom, Value::Undefined)?;
+            }
+            for &(atom, code) in &functions {
+                let function = self.make_closure(unit, code, lexical)?;
+                self.add_binding(own, atom, function)?;
+            }
+            return Ok(());
+        }
+        let Value::Environment(var_env) = variable else { return Err(Abrupt::Defect) };
+        let global = match self.heap.environment(var_env) {
+            Some(Environment::Global { object: Value::Object(g), .. }) => Some(*g),
+            _ => None,
+        };
+        // Step 3.a: a var may not cross a lexical declaration of the same name between the eval and its variable
+        // environment (and the global one's lexical names).
+        let mut all: Vec<Atom> = vars.clone();
+        for &(atom, _) in &functions {
+            all.push(atom);
+        }
+        for &atom in &all {
+            if self.eval_var_conflicts(lexical, var_env, atom)? {
+                return Err(self.error(ErrorKind::Syntax, b"Identifier has already been declared"));
+            }
+        }
+        match global {
+            Some(global_object) => {
+                for &(atom, _) in &functions {
+                    if !self.can_declare_global_function(global_object, atom)? {
+                        return Err(self.error(ErrorKind::Type, b"Cannot declare global function"));
+                    }
+                }
+                for &atom in &vars {
+                    if !self.can_declare_global_var(global_object, atom)? {
+                        return Err(self.error(ErrorKind::Type, b"Cannot declare global variable"));
+                    }
+                }
+                for &(atom, code) in &functions {
+                    let function = self.make_closure(unit, code, lexical)?;
+                    self.create_global_function(var_env, global_object, atom, function, budget)?;
+                }
+                for &atom in &vars {
+                    self.create_global_var(var_env, global_object, atom, budget)?;
+                }
+                for &atom in &annex_b {
+                    if self.has_lexical_declaration(var_env, atom) || declares(&functions, atom) {
+                        continue;
+                    }
+                    if self.can_declare_global_function(global_object, atom)? {
+                        self.create_global_var(var_env, global_object, atom, budget)?;
+                        self.mark_annex_b(atom)?;
+                    }
+                }
+            }
+            None => {
+                for &(atom, code) in &functions {
+                    let function = self.make_closure(unit, code, lexical)?;
+                    if !self.has_binding_of(var_env, atom, budget)? {
+                        self.add_binding(var_env, atom, function)?;
+                    } else {
+                        self.set_binding(Value::Environment(var_env), atom, function, false, budget)?;
+                    }
+                }
+                for &atom in &vars {
+                    if !self.has_binding_of(var_env, atom, budget)? {
+                        self.add_binding(var_env, atom, Value::Undefined)?;
+                    }
+                }
+                for &atom in &annex_b {
+                    if declares(&functions, atom) {
+                        continue;
+                    }
+                    if !self.has_binding_of(var_env, atom, budget)? {
+                        self.add_binding(var_env, atom, Value::Undefined)?;
+                    }
+                    self.mark_annex_b(atom)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a function of `functions` is named `atom`.
+fn declares(functions: &[(Atom, u32)], atom: Atom) -> bool {
+    for &(name, _) in functions {
+        if name == atom {
+            return true;
+        }
+    }
+    false
+}

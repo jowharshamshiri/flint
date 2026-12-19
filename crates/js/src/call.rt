@@ -1,0 +1,143 @@
+//! Calling and constructing functions (ECMA-262 §7.3.14 Call, §7.3.15 Construct, §10.2.1 [[Call]], §10.2.2
+//! [[Construct]], §10.4.1 bound functions): the frame of a bytecode function, with its `this` bound as its kind
+//! says (OrdinaryCallBindThis, §10.2.1.2), run to completion over the agent's one stack.
+
+use crate::agent::{Abrupt, Agent, Completion, Frame};
+use crate::env::Environment;
+use crate::object::{Closure, Kind};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+use js_bytecode::Kind as CodeKind;
+use std::vec::Vec;
+
+impl Agent {
+    /// The closure slots and code kind of a function object, if it is a bytecode closure.
+    pub fn closure_of(&self, function: Value) -> Option<(Closure, CodeKind, bool)> {
+        let Value::Object(r) = function else { return None };
+        let object = self.heap.object(r)?;
+        let Kind::Closure(closure) = &object.kind else { return None };
+        let loaded = self.units.get(closure.unit as usize)?;
+        let code = loaded.unit.codes.get(closure.code as usize)?;
+        Some((closure.clone(), code.kind, code.strict))
+    }
+
+    /// The frame of a call to the closure `function`, with `this` bound by OrdinaryCallBindThis and its
+    /// this-environment made (arrows share their maker's).
+    pub fn closure_frame(&mut self, function: Value, this: Value, arguments: &[Value], new_target: Value)
+        -> Completion<Frame>
+    {
+        let Some((closure, kind, strict)) = self.closure_of(function) else { return Err(Abrupt::Defect) };
+        let locals = match self.units.get(closure.unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(closure.code as usize) {
+                Some(code) => code.locals,
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let this_environment = if kind == CodeKind::Arrow {
+            closure.this_environment
+        } else {
+            let bound = if kind == CodeKind::DerivedConstructor {
+                Value::Empty
+            } else if strict {
+                this
+            } else if this.is_nullish() {
+                self.global_this()
+            } else {
+                Value::Object(self.to_object(this)?)
+            };
+            self.environment(Environment::This { this: bound, new_target, function, home: closure.home })?
+        };
+        let mut frame_locals: Vec<Value> = Vec::new();
+        frame_locals.resize(locals as usize, Value::Undefined);
+        let mut frame_arguments: Vec<Value> = Vec::new();
+        frame_arguments.extend_from_slice(arguments);
+        let mut environments: Vec<Value> = Vec::new();
+        environments.push(closure.environment);
+        Ok(Frame {
+            unit: closure.unit,
+            code: closure.code,
+            pc: 0,
+            stack: Vec::new(),
+            locals: frame_locals,
+            environments,
+            this_environment,
+            function,
+            arguments: frame_arguments,
+            constructing: false,
+        })
+    }
+
+    /// The global object's `this` (the global environment's [[GlobalThisValue]]).
+    pub fn global_this(&self) -> Value {
+        self.intrinsic(Intrinsic::GlobalObject)
+    }
+
+    /// The RangeError of a call past the activation limit.
+    pub fn stack_overflow(&mut self) -> Abrupt {
+        self.error(ErrorKind::Range, b"Maximum call stack size exceeded")
+    }
+
+    /// Call (§7.3.14): `function` with `this` and `arguments`, given `budget` activations.
+    pub fn call(&mut self, function: Value, this: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+        if budget == 0 {
+            return Err(self.stack_overflow());
+        }
+        self.charge(1)?;
+        let inner = budget - 1;
+        let Value::Object(r) = function else {
+            return Err(self.error(ErrorKind::Type, b"Value is not a function"));
+        };
+        let kind = match self.heap.object(r) {
+            Some(object) => object.kind.clone(),
+            None => return Err(Abrupt::Defect),
+        };
+        match kind {
+            Kind::Closure(_) => {
+                let Some((_, code_kind, _)) = self.closure_of(function) else { return Err(Abrupt::Defect) };
+                if code_kind == CodeKind::ClassConstructor || code_kind == CodeKind::DerivedConstructor
+                    || code_kind == CodeKind::DefaultConstructor || code_kind == CodeKind::DefaultDerivedConstructor
+                {
+                    return Err(self.error(ErrorKind::Type, b"Class constructor cannot be invoked without 'new'"));
+                }
+                let frame = self.closure_frame(function, this, arguments, Value::Undefined)?;
+                self.run_frame(frame, inner)
+            }
+            Kind::Builtin(builtin, _) => self.call_builtin(builtin, function, this, arguments, Value::Undefined, inner),
+            Kind::Bound(bound) => {
+                let mut all: Vec<Value> = Vec::new();
+                all.extend_from_slice(&bound.arguments);
+                all.extend_from_slice(arguments);
+                self.call(bound.target, bound.this, &all, inner)
+            }
+            _ => Err(self.error(ErrorKind::Type, b"Value is not a function")),
+        }
+    }
+
+    /// Pushes `frame` and runs it until it returns, over the agent's stack.
+    pub fn run_frame(&mut self, frame: Frame, budget: u32) -> Completion<Value> {
+        let base = self.frames.len();
+        self.frames.push(frame);
+        let result = self.run(base, budget);
+        // A throw out of the run leaves no frame of it behind.
+        self.frames.truncate(base);
+        result
+    }
+
+    /// IsConstructor (§7.2.4).
+    pub fn is_constructor(&self, value: Value) -> bool {
+        let Value::Object(r) = value else { return false };
+        let Some(object) = self.heap.object(r) else { return false };
+        match &object.kind {
+            Kind::Closure(_) => match self.closure_of(value) {
+                Some((_, kind, _)) => kind == CodeKind::Normal || kind == CodeKind::ClassConstructor
+                    || kind == CodeKind::DerivedConstructor || kind == CodeKind::DefaultConstructor
+                    || kind == CodeKind::DefaultDerivedConstructor,
+                None => false,
+            },
+            Kind::Builtin(builtin, _) => crate::builtin::is_constructor(*builtin),
+            Kind::Bound(bound) => self.is_constructor(bound.target),
+            _ => false,
+        }
+    }
+}

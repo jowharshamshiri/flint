@@ -1,0 +1,398 @@
+//! The interpreter loop (docs/specification.md D04): it runs the top frame's ops over the agent's one stack of
+//! frames, pushing a frame for a call to bytecode and popping it on return, and unwinds a throw through each frame's
+//! exception handlers. Ops are dispatched to the handler of their family, each a function of its own.
+
+use crate::agent::{Abrupt, Agent, Completion, Frame};
+use crate::atom::Key;
+use crate::env::Environment;
+use crate::realm::ErrorKind;
+use crate::value::{Ref, Value};
+use js_bytecode::Op;
+use std::vec::Vec;
+
+/// The most ops one run executes: a guard that bounds the loop for its proof. Fuel ends any real computation long
+/// before (each backward jump and call costs a step, and straight-line code between them is bounded by the code).
+pub const MAX_TICKS: u64 = 1 << 50;
+
+/// What an op does to the run: go on, or end it with the frame at its base returning a value.
+pub enum Flow {
+    Next,
+    Done(Value),
+}
+
+impl Agent {
+    // ---- The top frame
+
+    pub fn frame(&mut self) -> Completion<&mut Frame> {
+        match self.frames.last_mut() {
+            Some(frame) => Ok(frame),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    pub fn push(&mut self, value: Value) -> Completion<()> {
+        let frame = self.frame()?;
+        frame.stack.push(value);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Completion<Value> {
+        let frame = self.frame()?;
+        match frame.stack.pop() {
+            Some(value) => Ok(value),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The value `n` below the top of the stack.
+    pub fn peek(&mut self, n: u32) -> Completion<Value> {
+        let frame = self.frame()?;
+        let Some(top) = frame.stack.len().checked_sub(1) else { return Err(Abrupt::Defect) };
+        let Some(at) = top.checked_sub(n as usize) else { return Err(Abrupt::Defect) };
+        match frame.stack.get(at) {
+            Some(&value) => Ok(value),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Pops `n` values, in the order they were pushed.
+    pub fn pop_many(&mut self, n: u32) -> Completion<Vec<Value>> {
+        let frame = self.frame()?;
+        let Some(at) = frame.stack.len().checked_sub(n as usize) else { return Err(Abrupt::Defect) };
+        Ok(frame.stack.split_off(at))
+    }
+
+    /// The property key of the current unit's string `id`, interned once.
+    pub fn constant_key(&mut self, id: u32) -> Completion<Key> {
+        let unit = self.frame()?.unit;
+        let Some(loaded) = self.units.get_mut(unit as usize) else { return Err(Abrupt::Defect) };
+        if let Some(Some(key)) = loaded.keys.get(id as usize) {
+            return Ok(*key);
+        }
+        let Some(text) = loaded.unit.strings.get(id as usize) else { return Err(Abrupt::Defect) };
+        let Some(key) = self.atoms.key(text) else { return Err(Abrupt::Heap) };
+        if let Some(slot) = loaded.keys.get_mut(id as usize) {
+            *slot = Some(key);
+        }
+        Ok(key)
+    }
+
+    /// The string value of the current unit's string `id`, made once.
+    pub fn constant_string(&mut self, id: u32) -> Completion<Value> {
+        let unit = self.frame()?.unit;
+        let text = {
+            let Some(loaded) = self.units.get(unit as usize) else { return Err(Abrupt::Defect) };
+            if let Some(Some(r)) = loaded.strings.get(id as usize) {
+                return Ok(Value::String(*r));
+            }
+            match loaded.unit.strings.get(id as usize) {
+                Some(text) => text.clone(),
+                None => return Err(Abrupt::Defect),
+            }
+        };
+        let value = self.string(&text)?;
+        let Value::String(r) = value else { return Err(Abrupt::Defect) };
+        let Some(loaded) = self.units.get_mut(unit as usize) else { return Err(Abrupt::Defect) };
+        if let Some(slot) = loaded.strings.get_mut(id as usize) {
+            *slot = Some(r);
+        }
+        Ok(value)
+    }
+
+    /// The op at the top frame's pc, advancing it.
+    fn fetch(&mut self) -> Completion<Op> {
+        let (unit, code, pc) = match self.frames.last() {
+            Some(frame) => (frame.unit, frame.code, frame.pc),
+            None => return Err(Abrupt::Defect),
+        };
+        let op = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(code as usize) {
+                Some(code) => match code.ops.get(pc as usize) {
+                    Some(&op) => op,
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let frame = self.frame()?;
+        frame.pc = pc + 1;
+        Ok(op)
+    }
+
+    /// Jumps the top frame to `target`; a backward jump costs a step of fuel.
+    pub fn jump_to(&mut self, target: u32) -> Completion<()> {
+        let frame = self.frame()?;
+        let backward = target < frame.pc;
+        frame.pc = target;
+        if backward {
+            self.charge(1)?;
+        }
+        Ok(())
+    }
+
+    // ---- The loop
+
+    /// Runs the frames above `base` until the one at `base` returns, with `budget` activations for the frames this
+    /// run pushes and the calls it makes into builtins.
+    pub fn run(&mut self, base: usize, budget: u32) -> Completion<Value> {
+        let mut ticks: u64 = 0;
+        while ticks < MAX_TICKS {
+            ticks += 1;
+            self.safepoint();
+            let depth = match self.frames.len().checked_sub(base) {
+                Some(depth) => depth,
+                None => return Err(Abrupt::Defect),
+            };
+            if depth == 0 {
+                return Err(Abrupt::Defect);
+            }
+            // The activations this run's frames take are not left for the calls they make.
+            let left = if depth as u64 >= budget as u64 { 0 } else { budget - depth as u32 };
+            let outcome = match self.fetch() {
+                Ok(op) => self.step(op, base, left),
+                Err(abrupt) => Err(abrupt),
+            };
+            match outcome {
+                Ok(Flow::Next) => {}
+                Ok(Flow::Done(value)) => return Ok(value),
+                Err(Abrupt::Throw(value)) => {
+                    if !self.unwind(base, value)? {
+                        return Err(Abrupt::Throw(value));
+                    }
+                }
+                Err(abrupt) => return Err(abrupt),
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// Unwinds a throw of `value` from the top frame: to the innermost handler whose range holds the throwing op
+    /// (the op before the pc), in this frame or the frames above `base` below it. False if none takes it, every
+    /// frame above `base` popped but the base one.
+    fn unwind(&mut self, base: usize, value: Value) -> Completion<bool> {
+        let mut steps: usize = 0;
+        let limit = self.frames.len();
+        while steps <= limit {
+            steps += 1;
+            let (unit, code, pc) = match self.frames.last() {
+                Some(frame) => (frame.unit, frame.code, frame.pc),
+                None => return Err(Abrupt::Defect),
+            };
+            let at = pc.saturating_sub(1);
+            let found = match self.units.get(unit as usize) {
+                Some(loaded) => match loaded.unit.codes.get(code as usize) {
+                    Some(code) => {
+                        let mut found = None;
+                        let mut h = 0;
+                        while h < code.handlers.len() {
+                            if let Some(handler) = code.handlers.get(h) {
+                                if handler.start <= at && at < handler.end {
+                                    found = Some(*handler);
+                                    break;
+                                }
+                            }
+                            h += 1;
+                        }
+                        found
+                    }
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            if let Some(handler) = found {
+                let frame = self.frame()?;
+                frame.stack.truncate(handler.stack as usize);
+                frame.environments.truncate((handler.scopes as usize).saturating_add(1));
+                frame.stack.push(value);
+                frame.pc = handler.target;
+                return Ok(true);
+            }
+            if self.frames.len() <= base + 1 {
+                return Ok(false);
+            }
+            self.frames.pop();
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// Returns `value` from the top frame: to the caller frame's stack, or out of the run at `base`.
+    pub fn return_value(&mut self, value: Value, base: usize) -> Completion<Flow> {
+        let Some(frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
+        let result = self.completed(&frame, value)?;
+        if self.frames.len() <= base {
+            // Keep the base frame popped: run_frame truncates to base.
+            return Ok(Flow::Done(result));
+        }
+        self.push(result)?;
+        Ok(Flow::Next)
+    }
+
+    /// What a finished frame gives its caller: for a [[Construct]], the object returned or else `this`
+    /// (§10.2.2 steps 10 to 12).
+    fn completed(&mut self, frame: &Frame, value: Value) -> Completion<Value> {
+        if !frame.constructing {
+            return Ok(value);
+        }
+        if value.is_object() {
+            return Ok(value);
+        }
+        let this = self.this_of(frame.this_environment)?;
+        let derived = match self.closure_of(frame.function) {
+            Some((_, kind, _)) => kind == js_bytecode::Kind::DerivedConstructor,
+            None => false,
+        };
+        if derived && value != Value::Undefined {
+            return Err(self.error(ErrorKind::Type, b"Derived constructors may only return object or undefined"));
+        }
+        if this == Value::Empty {
+            return Err(self.error(ErrorKind::Reference, b"Must call super constructor before returning"));
+        }
+        Ok(this)
+    }
+
+    /// The `this` of a this-environment (Empty while a derived constructor has not called super).
+    pub fn this_of(&self, environment: Value) -> Completion<Value> {
+        let Value::Environment(r) = environment else { return Err(Abrupt::Defect) };
+        match self.heap.environment(r) {
+            Some(Environment::This { this, .. }) => Ok(*this),
+            Some(Environment::Global { this, .. }) => Ok(*this),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// One op.
+    fn step(&mut self, op: Op, base: usize, budget: u32) -> Completion<Flow> {
+        match op {
+            Op::Return => {
+                let value = self.pop()?;
+                self.return_value(value, base)
+            }
+            Op::Throw => {
+                let value = self.pop()?;
+                Err(Abrupt::Throw(value))
+            }
+            Op::Call(_) | Op::CallSpread | Op::TailCall(_) | Op::TailCallSpread | Op::Construct(_)
+            | Op::ConstructSpread | Op::CallEval(_) | Op::CallEvalSpread | Op::TailCallEval(_)
+            | Op::TailCallEvalSpread | Op::SuperCall(_) | Op::SuperCallSpread => self.op_call(op, base, budget),
+            _ => {
+                self.op_simple(op, budget)?;
+                Ok(Flow::Next)
+            }
+        }
+    }
+
+    /// Every op that neither ends the frame nor pushes one: dispatched to its family.
+    fn op_simple(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::Undefined => self.push(Value::Undefined),
+            Op::Null => self.push(Value::Null),
+            Op::True => self.push(Value::Boolean(true)),
+            Op::False => self.push(Value::Boolean(false)),
+            Op::Empty => self.push(Value::Empty),
+            Op::Number(bits) => self.push(crate::value::number(bits)),
+            Op::String(id) => {
+                let value = self.constant_string(id)?;
+                self.push(value)
+            }
+            Op::Pop => {
+                self.pop()?;
+                Ok(())
+            }
+            Op::Dup => {
+                let value = self.peek(0)?;
+                self.push(value)
+            }
+            Op::Dup2 => {
+                let below = self.peek(1)?;
+                let top = self.peek(0)?;
+                self.push(below)?;
+                self.push(top)
+            }
+            Op::Swap => {
+                let top = self.pop()?;
+                let below = self.pop()?;
+                self.push(top)?;
+                self.push(below)
+            }
+            Op::Rotate3 => {
+                let c = self.pop()?;
+                let b = self.pop()?;
+                let a = self.pop()?;
+                self.push(c)?;
+                self.push(a)?;
+                self.push(b)
+            }
+            Op::Rotate4 => {
+                let d = self.pop()?;
+                let c = self.pop()?;
+                let b = self.pop()?;
+                let a = self.pop()?;
+                self.push(d)?;
+                self.push(a)?;
+                self.push(b)?;
+                self.push(c)
+            }
+            Op::Pick(n) => {
+                let value = self.peek(n)?;
+                self.push(value)
+            }
+            Op::Jump(target) => self.jump_to(target),
+            Op::JumpIfTrue(target) | Op::JumpIfFalse(target) => {
+                let value = self.pop()?;
+                let truthy = crate::convert::to_boolean(&self.heap, value);
+                let want = match op {
+                    Op::JumpIfTrue(_) => true,
+                    _ => false,
+                };
+                if truthy == want { self.jump_to(target) } else { Ok(()) }
+            }
+            Op::JumpIfNullish(target) | Op::JumpIfNotNullish(target) => {
+                let nullish = self.peek(0)?.is_nullish();
+                let want = match op {
+                    Op::JumpIfNullish(_) => true,
+                    _ => false,
+                };
+                if nullish == want { self.jump_to(target) } else { Ok(()) }
+            }
+            Op::JumpIfUndefined(target) | Op::JumpIfNotUndefined(target) => {
+                let undefined = self.peek(0)? == Value::Undefined;
+                let want = match op {
+                    Op::JumpIfUndefined(_) => true,
+                    _ => false,
+                };
+                if undefined == want { self.jump_to(target) } else { Ok(()) }
+            }
+            Op::Debugger => Ok(()),
+            Op::ThrowError(kind, message) => {
+                let text = self.constant_string(message)?;
+                let kind = match kind {
+                    0 => ErrorKind::Reference,
+                    1 => ErrorKind::Type,
+                    _ => ErrorKind::Syntax,
+                };
+                Err(self.error_with(kind, text))
+            }
+            _ => self.op_bindings(op, budget),
+        }
+    }
+}
+
+/// The environment `hops` out from the innermost of a frame's environments.
+pub fn environment_at(agent: &Agent, environments: &[Value], hops: u32) -> Completion<Ref> {
+    let Some(&innermost) = environments.last() else { return Err(Abrupt::Defect) };
+    let mut at = innermost;
+    let mut i: u32 = 0;
+    while i < hops {
+        let Value::Environment(r) = at else { return Err(Abrupt::Defect) };
+        at = match agent.heap.environment(r) {
+            Some(environment) => environment.outer(),
+            None => return Err(Abrupt::Defect),
+        };
+        i += 1;
+    }
+    match at {
+        Value::Environment(r) => Ok(r),
+        _ => Err(Abrupt::Defect),
+    }
+}
