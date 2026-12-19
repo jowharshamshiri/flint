@@ -1,0 +1,382 @@
+//! The wire crate's tests: each refusal of the JSON parser, origins, the configuration's rules, the envelope's
+//! outcomes, the stream splitters, and each violation that a channel detects (T06).
+
+use crate::config;
+use crate::envelope::{self, Lines, Method, Recent};
+use crate::errors::Code;
+use crate::frame::{self, Frames};
+use crate::ipc::{self, Channel, Event, Role, Violation};
+use crate::json::{self, Kind, Refusal};
+use crate::origin;
+use crate::text;
+use std::vec::Vec;
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn refusal(source: &[u8]) -> Option<Refusal> {
+    match json::parse(source) {
+        Ok(_) => None,
+        Err(refusal) => Some(refusal),
+    }
+}
+
+#[test]
+#[partial]
+fn json_accepts_values() {
+    let document = json::parse(b" {\"a\":[1,-2.5e3,true,false,null,\"x\\u00e9\\ud83d\\ude00\"],\"b\":{}} ").ok().unwrap();
+    assert!(document.node(0).unwrap().kind == Kind::Object);
+    assert!(document.node(0).unwrap().count == 2);
+    let a = document.member(0, b"a").unwrap();
+    assert!(document.node(a).unwrap().count == 6);
+    let s = document.element(a, 5).unwrap();
+    assert!(document.text_of(document.node(s).unwrap().span) == "xé😀".as_bytes());
+    assert!(document.member(0, b"b").is_some());
+    assert!(document.member(0, b"c").is_none());
+}
+
+#[test]
+#[partial]
+fn json_refuses_grammar_errors() {
+    let broken: [&[u8]; 16] = [
+        b"", b"{", b"[1,]", b"{\"a\":1,}", b"{\"a\"}", b"01", b"1.", b".5", b"-", b"1e", b"tru", b"\"\\x\"",
+        b"\"a\nb\"", b"NaN", b"Infinity", b"{} {}",
+    ];
+    for source in broken {
+        assert!(refusal(source) == Some(Refusal::Syntax));
+    }
+}
+
+#[test]
+#[partial]
+fn json_refuses_lone_surrogates() {
+    assert!(refusal(b"\"\\ud800\"") == Some(Refusal::Syntax));
+    assert!(refusal(b"\"\\udc00\"") == Some(Refusal::Syntax));
+    assert!(refusal(b"\"\\ud800\\u0041\"") == Some(Refusal::Syntax));
+}
+
+#[test]
+#[partial]
+fn json_refuses_bad_utf8() {
+    let broken: [&[u8]; 5] = [b"\"\xc0\xaf\"", b"\"\xed\xa0\x80\"", b"\"\xf4\x90\x80\x80\"", b"\"\xe2\x82\"", b"\xff"];
+    for source in broken {
+        assert!(refusal(source) == Some(Refusal::Encoding));
+    }
+}
+
+#[test]
+#[partial]
+fn json_refuses_duplicate_keys() {
+    assert!(refusal(b"{\"a\":1,\"a\":2}") == Some(Refusal::DuplicateKey));
+    assert!(refusal(b"{\"a\":1,\"b\":{\"c\":1,\"c\":1}}") == Some(Refusal::DuplicateKey));
+    assert!(refusal(b"{\"a\":1,\"\\u0061\":2}") == Some(Refusal::DuplicateKey));
+    assert!(refusal(b"{\"a\":{\"a\":1},\"b\":[{\"a\":1},{\"a\":2}]}").is_none());
+}
+
+#[test]
+#[partial]
+fn json_finds_a_duplicate_among_many_keys() {
+    let mut source = owned(b"{");
+    let mut i: u64 = 0;
+    while i < 5000 {
+        let mut key = text::Text::new();
+        key.raw(b"\"k");
+        key.number((i * 7919) % 5000);
+        key.raw(b"\":0,");
+        source.extend_from_slice(&key.bytes);
+        i += 1;
+    }
+    source.extend_from_slice(b"\"k4999\":1}");
+    assert!(refusal(&source) == Some(Refusal::DuplicateKey));
+}
+
+#[test]
+#[partial]
+fn json_limits_depth() {
+    let mut deep: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < json::MAX_DEPTH {
+        deep.push(b'[');
+        i += 1;
+    }
+    let mut j = 0;
+    while j < json::MAX_DEPTH {
+        deep.push(b']');
+        j += 1;
+    }
+    assert!(refusal(&deep).is_none());
+    let mut deeper = owned(b"[");
+    deeper.extend_from_slice(&deep);
+    deeper.push(b']');
+    assert!(refusal(&deeper) == Some(Refusal::Depth));
+}
+
+#[test]
+#[partial]
+fn counters_are_canonical() {
+    assert!(text::counter(b"0") == Some(0));
+    assert!(text::counter(b"18446744073709551615") == Some(u64::MAX));
+    assert!(text::counter(b"18446744073709551616").is_none());
+    assert!(text::counter(b"01").is_none());
+    assert!(text::counter(b"").is_none());
+    assert!(text::counter(b"-1").is_none());
+    assert!(text::integer(b"1920", 1, 1920) == Some(1920));
+    assert!(text::integer(b"1921", 1, 1920).is_none());
+    assert!(text::integer(b"1e3", 1, 1920).is_none());
+}
+
+#[test]
+#[partial]
+fn strings_are_escaped() {
+    let mut out = text::Text::new();
+    out.string(b"a\"b\\c\nd\x01\xff");
+    assert!(out.bytes.as_slice() == b"\"a\\\"b\\\\c\\nd\\u0001\xef\xbf\xbd\"");
+}
+
+#[test]
+#[partial]
+fn origins_are_canonical() {
+    let accepted: [&[u8]; 8] = [
+        b"https://127.0.0.1:8443", b"https://example.com", b"https://a-b.example:1", b"http://127.0.0.1",
+        b"http://[::1]:8080", b"https://[2001:db8::1]", b"https://[::]", b"https://[1:0:0:2::3:0]",
+    ];
+    for text in accepted {
+        assert!(origin::parse(text).is_ok());
+    }
+    let refused: [&[u8]; 14] = [
+        b"https://Example.com", b"https://example.com/", b"https://example.com:443", b"http://example.com",
+        b"https://[::0001]", b"https://[0:0::1]", b"https://[1:0:0:2:0:0:3:0]", b"https://256.0.0.1",
+        b"https://1.2.3", b"https://01.2.3.4", b"https://example.com:65536", b"wss://example.com",
+        b"https://ex_ample.com", b"https://[::1]x",
+    ];
+    for text in refused {
+        assert!(origin::parse(text).is_err());
+    }
+    assert!(origin::parse(b"https://example.com:8443").ok().unwrap().port == 8443);
+}
+
+#[test]
+#[partial]
+fn config_defaults_and_rules() {
+    let config = config::validate(b"{\"version\":1,\"allowOrigins\":[\"https://127.0.0.1:8443\"]}").ok().unwrap();
+    assert!(config.viewport == config::DEFAULT_VIEWPORT);
+    assert!(config.timeout_ms == 30000 && config.max_parallel_requests == 8 && config.ca_bundle.is_none());
+    let problem = config::validate(b"{\"version\":1,\"allowOrigins\":[\"https://a.example\",\"https://a.example\"]}");
+    assert!(problem.err().unwrap().field.as_slice() == b"allowOrigins[1]");
+    let problem = config::validate(b"{\"version\":1,\"allowOrigins\":[\"https://a.example\"],\"viewport\":{\"width\":1,\"height\":1081}}");
+    assert!(problem.err().unwrap().field.as_slice() == b"viewport.height");
+    assert!(config::is_pem_bundle(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"));
+    assert!(!config::is_pem_bundle(b"MIIB"));
+}
+
+/// The outcome of a request line: Ok(method) or Err((id, code)).
+fn outcome(line: &[u8], recent: &mut Recent) -> Result<Method, (Option<Vec<u8>>, Code)> {
+    match envelope::parse(owned(line), recent) {
+        Ok(request) => Ok(request.method),
+        Err(rejection) => Err((rejection.id, rejection.code)),
+    }
+}
+
+fn refused_with(result: Result<Method, (Option<Vec<u8>>, Code)>, id: Option<&[u8]>, code: Code) -> bool {
+    match result {
+        Ok(_) => false,
+        Err((got, got_code)) => {
+            let same_id = match (&got, id) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.as_slice() == b,
+                _ => false,
+            };
+            same_id && got_code == code
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn envelope_outcomes() {
+    let mut recent = Recent::new();
+    assert!(outcome(b"{\"id\":\"a\",\"method\":\"info\",\"params\":{}}", &mut recent).ok() == Some(Method::Info));
+    assert!(refused_with(outcome(b"{\"id\":\"a\"", &mut recent), None, Code::InvalidRequest));
+    assert!(refused_with(outcome(b"{\"id\":\"b\",\"id\":\"c\",\"method\":\"info\",\"params\":{}}", &mut recent), None, Code::InvalidRequest));
+    assert!(refused_with(outcome(b"{\"id\":\"a b\",\"method\":\"info\",\"params\":{}}", &mut recent), None, Code::InvalidRequest));
+    assert!(refused_with(outcome(b"{\"id\":\"a\",\"method\":\"info\",\"params\":{}}", &mut recent), Some(b"a"), Code::DuplicateId));
+    assert!(refused_with(outcome(b"{\"id\":\"d\",\"method\":\"fly\",\"params\":{}}", &mut recent), Some(b"d"), Code::InvalidRequest));
+    assert!(refused_with(outcome(b"{\"id\":\"e\",\"method\":\"info\",\"params\":{\"x\":1}}", &mut recent), Some(b"e"), Code::InvalidRequest));
+    assert!(refused_with(outcome(b"{\"id\":\"f\",\"method\":\"text\",\"params\":{\"node\":{\"generation\":\"01\",\"nodeId\":\"2\"}}}", &mut recent), Some(b"f"), Code::InvalidRequest));
+    assert!(outcome(b"{\"id\":\"g\",\"method\":\"text\",\"params\":{\"node\":{\"generation\":\"1\",\"nodeId\":\"2\"}}}", &mut recent).ok() == Some(Method::Text));
+    assert!(outcome(b"{\"id\":\"h\",\"method\":\"evaluate\",\"params\":{\"source\":\"() => 1\",\"args\":[1,{\"a\":[]}]}}", &mut recent).ok() == Some(Method::Evaluate));
+}
+
+#[test]
+#[partial]
+fn duplicate_window_forgets_after_1024() {
+    let mut recent = Recent::new();
+    recent.record(b"first");
+    let mut i: u64 = 0;
+    while i < 1023 {
+        let mut id = text::Text::new();
+        id.number(i);
+        recent.record(&id.bytes);
+        i += 1;
+    }
+    assert!(recent.contains(b"first"));
+    recent.record(b"last");
+    assert!(!recent.contains(b"first"));
+    assert!(recent.contains(b"last"));
+}
+
+#[test]
+#[partial]
+fn lines_split_and_bound() {
+    let mut lines = Lines::new();
+    assert!(lines.push(b"ab\ncd\n\nef"));
+    assert!(lines.next().unwrap().as_slice() == b"ab");
+    assert!(lines.next().unwrap().as_slice() == b"cd");
+    assert!(lines.next().unwrap().as_slice() == b"");
+    assert!(lines.next().is_none());
+    assert!(lines.partial());
+    let mut long = Lines::new();
+    let mut chunk: Vec<u8> = Vec::new();
+    chunk.resize(envelope::MAX_LINE, b'a');
+    assert!(long.push(&chunk));
+    assert!(!long.push(b"a"));
+}
+
+#[test]
+#[partial]
+fn frames_split_and_bound() {
+    let mut frames = Frames::new();
+    let mut stream = frame::frame(b"{}").unwrap();
+    stream.extend_from_slice(&frame::frame(b"[1]").unwrap());
+    assert!(frames.push(&stream[..3]));
+    assert!(frames.next().is_none());
+    assert!(frames.push(&stream[3..]));
+    assert!(frames.next().unwrap().as_slice() == b"{}");
+    assert!(frames.next().unwrap().as_slice() == b"[1]");
+    assert!(frames.between());
+    assert!(!Frames::new().push(&[0, 0, 0, 0]));
+    assert!(!Frames::new().push(&[1, 0, 0, 1]));
+    assert!(frame::body_length([1, 0, 0, 0]) == Some(16777216));
+}
+
+/// A channel to a worker of generation 7 with one request open; returns it and the request's id.
+fn open_channel() -> (Channel, u64) {
+    let mut channel = Channel::new(Role::Worker, 7);
+    let (id, _) = channel.request(b"{\"selfTest\":{}}").unwrap();
+    (channel, id)
+}
+
+fn frame_of(kind: &[u8], id: u64, generation: u64, payload: &[u8]) -> ipc::Frame {
+    let mut body = text::Text::new();
+    body.raw(b"{\"v\":1,\"kind\":");
+    body.string(kind);
+    body.raw(b",\"id\":");
+    body.counter(id);
+    body.raw(b",\"generation\":");
+    body.counter(generation);
+    body.raw(b",\"payload\":");
+    body.raw(payload);
+    body.raw(b"}");
+    ipc::parse(body.bytes).ok().unwrap()
+}
+
+fn violation(channel: &mut Channel, frame: &ipc::Frame) -> Option<Violation> {
+    match channel.receive(frame) {
+        Ok(_) => None,
+        Err(violation) => Some(violation),
+    }
+}
+
+const OK_REPLY: &[u8] = b"{\"ok\":true,\"streamed\":false,\"result\":{}}";
+const STREAMED: &[u8] = b"{\"ok\":true,\"streamed\":true,\"result\":{}}";
+
+#[test]
+#[partial]
+fn channel_accepts_a_reply_and_a_stream() {
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, OK_REPLY)).is_none());
+    assert!(channel.open_requests() == 0);
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, STREAMED)).is_none());
+    assert!(violation(&mut channel, &frame_of(b"chunk", id, 7, b"{\"sequence\":\"0\",\"bytes\":\"AAAA\",\"eof\":false}")).is_none());
+    match channel.receive(&frame_of(b"chunk", id, 7, b"{\"sequence\":\"1\",\"bytes\":\"AA==\",\"eof\":true}")) {
+        Ok(Event::Chunk { id: _, length, eof }) => assert!(length == 1 && eof),
+        _ => assert!(false),
+    }
+    assert!(channel.open_requests() == 0);
+}
+
+#[test]
+#[partial]
+fn channel_refuses_an_unexpected_kind() {
+    let (mut channel, id) = open_channel();
+    let frame = frame_of(b"storageWrite", id, 7, b"{\"origin\":\"https://a.example\",\"storage\":\"local\",\"op\":\"clear\"}");
+    assert!(violation(&mut channel, &frame) == Some(Violation::Kind));
+    assert!(ipc::parse(owned(b"{\"v\":1,\"kind\":\"shout\",\"id\":\"1\",\"generation\":\"7\",\"payload\":{}}")).err() == Some(Violation::Kind));
+}
+
+#[test]
+#[partial]
+fn channel_refuses_an_unexpected_sequence() {
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, STREAMED)).is_none());
+    let frame = frame_of(b"chunk", id, 7, b"{\"sequence\":\"1\",\"bytes\":\"\",\"eof\":true}");
+    assert!(violation(&mut channel, &frame) == Some(Violation::Sequence));
+}
+
+#[test]
+#[partial]
+fn channel_refuses_an_unexpected_id() {
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id + 1, 7, OK_REPLY)) == Some(Violation::Id));
+    let (mut channel, id) = open_channel();
+    let chunk = frame_of(b"chunk", id, 7, b"{\"sequence\":\"0\",\"bytes\":\"\",\"eof\":true}");
+    assert!(violation(&mut channel, &chunk) == Some(Violation::Id));
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, OK_REPLY)).is_none());
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, OK_REPLY)) == Some(Violation::Id));
+}
+
+#[test]
+#[partial]
+fn channel_refuses_an_unexpected_generation() {
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 8, OK_REPLY)) == Some(Violation::Generation));
+}
+
+#[test]
+#[partial]
+fn channel_refuses_unexpected_lengths() {
+    assert!(ipc::parse(Vec::new()).err() == Some(Violation::Length));
+    let (mut channel, id) = open_channel();
+    assert!(violation(&mut channel, &frame_of(b"reply", id, 7, STREAMED)).is_none());
+    // 1 MiB + 3 decoded bytes is over the chunk budget.
+    let mut payload = owned(b"{\"sequence\":\"0\",\"bytes\":\"");
+    let mut big: Vec<u8> = Vec::new();
+    big.resize(1398104, b'A');
+    payload.extend_from_slice(&big);
+    payload.extend_from_slice(b"\",\"eof\":true}");
+    assert!(violation(&mut channel, &frame_of(b"chunk", id, 7, &payload)) == Some(Violation::Budget));
+}
+
+#[test]
+#[partial]
+fn channel_refuses_malformed_frames() {
+    let bodies: [&[u8]; 6] = [
+        b"{\"v\":2,\"kind\":\"reply\",\"id\":\"1\",\"generation\":\"7\",\"payload\":{}}",
+        b"{\"v\":1,\"kind\":\"reply\",\"id\":1,\"generation\":\"7\",\"payload\":{}}",
+        b"{\"v\":1,\"kind\":\"reply\",\"id\":\"1\",\"generation\":\"07\",\"payload\":{}}",
+        b"{\"v\":1,\"kind\":\"reply\",\"id\":\"1\",\"generation\":\"7\",\"payload\":[]}",
+        b"{\"v\":1,\"kind\":\"reply\",\"id\":\"1\",\"generation\":\"7\",\"payload\":{},\"x\":0}",
+        b"{\"v\":1,\"kind\":\"reply\",\"id\":\"1\",\"id\":\"1\",\"generation\":\"7\",\"payload\":{}}",
+    ];
+    for body in bodies {
+        assert!(ipc::parse(owned(body)).err() == Some(Violation::Malformed));
+    }
+    assert!(ipc::base64_length(b"AAA=") == Some(2));
+    assert!(ipc::base64_length(b"A=AA").is_none());
+    assert!(ipc::base64_length(b"AAA").is_none());
+}

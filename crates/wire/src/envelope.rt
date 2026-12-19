@@ -1,0 +1,509 @@
+//! The external protocol's lines (docs/specification.md §8.2; schemas/wire-v1.json): requests, responses, the
+//! ready event, diagnostics, and the window of recent request IDs.
+//!
+//! `parse` checks a request line completely before anything acts on it. A line that is not one JSON object, or
+//! has no valid id, is refused with id null. A request whose id is valid is refused with that id if its method is
+//! unknown, a member is unknown or missing, or a parameter breaks the method's schema.
+
+use crate::errors::{Code, Diagnostic};
+use crate::json::{self, Document, Kind, Node};
+use crate::text::{self, Text};
+use std::vec::Vec;
+
+/// The most bytes that a line may have, without its newline.
+pub const MAX_LINE: usize = 16 * 1024 * 1024;
+/// The longest request id.
+pub const MAX_ID: usize = 64;
+/// How many recent requests a reused id is checked against.
+pub const DUPLICATE_WINDOW: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Info,
+    Navigate,
+    Back,
+    Forward,
+    Reload,
+    Viewport,
+    Query,
+    QueryAll,
+    Text,
+    Attribute,
+    Rect,
+    Click,
+    Type,
+    Key,
+    Scroll,
+    Evaluate,
+    Wait,
+    Screenshot,
+    Console,
+    ExportState,
+    ImportState,
+    Close,
+}
+
+const METHODS: [Method; 22] = [
+    Method::Info,
+    Method::Navigate,
+    Method::Back,
+    Method::Forward,
+    Method::Reload,
+    Method::Viewport,
+    Method::Query,
+    Method::QueryAll,
+    Method::Text,
+    Method::Attribute,
+    Method::Rect,
+    Method::Click,
+    Method::Type,
+    Method::Key,
+    Method::Scroll,
+    Method::Evaluate,
+    Method::Wait,
+    Method::Screenshot,
+    Method::Console,
+    Method::ExportState,
+    Method::ImportState,
+    Method::Close,
+];
+
+impl Method {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Method::Info => b"info",
+            Method::Navigate => b"navigate",
+            Method::Back => b"back",
+            Method::Forward => b"forward",
+            Method::Reload => b"reload",
+            Method::Viewport => b"viewport",
+            Method::Query => b"query",
+            Method::QueryAll => b"queryAll",
+            Method::Text => b"text",
+            Method::Attribute => b"attribute",
+            Method::Rect => b"rect",
+            Method::Click => b"click",
+            Method::Type => b"type",
+            Method::Key => b"key",
+            Method::Scroll => b"scroll",
+            Method::Evaluate => b"evaluate",
+            Method::Wait => b"wait",
+            Method::Screenshot => b"screenshot",
+            Method::Console => b"console",
+            Method::ExportState => b"exportState",
+            Method::ImportState => b"importState",
+            Method::Close => b"close",
+        }
+    }
+
+    pub fn named(name: &[u8]) -> Option<Method> {
+        for method in METHODS {
+            if method.name() == name {
+                return Some(method);
+            }
+        }
+        None
+    }
+}
+
+/// A request that passed every check. `params` is its params object's node in `document`.
+#[derive(Drop)]
+pub struct Request {
+    pub id: Vec<u8>,
+    pub method: Method,
+    pub source: Vec<u8>,
+    pub document: Document,
+    pub params: usize,
+}
+
+/// A refused line: the id to answer with (None for null), the code and the message.
+#[derive(Drop)]
+pub struct Rejection {
+    pub id: Option<Vec<u8>>,
+    pub code: Code,
+    pub message: &'static [u8],
+}
+
+/// Whether `id` is 1 to 64 ASCII letters, digits, hyphens and underscores.
+pub fn is_request_id(id: &[u8]) -> bool {
+    if id.len() == 0 || id.len() > MAX_ID {
+        return false;
+    }
+    for &b in id {
+        let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_';
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// The ids of the last `DUPLICATE_WINDOW` requests that had a valid id.
+#[derive(Drop)]
+pub struct Recent {
+    ids: Vec<[u8; 64]>,
+    lengths: Vec<u8>,
+    next: usize,
+}
+
+impl Recent {
+    pub fn new() -> Recent {
+        Recent { ids: Vec::new(), lengths: Vec::new(), next: 0 }
+    }
+
+    pub fn contains(&self, id: &[u8]) -> bool {
+        let mut i = 0;
+        while i < self.ids.len() && i < self.lengths.len() {
+            let length = self.lengths[i] as usize;
+            if length == id.len() && length <= 64 && &self.ids[i][..length] == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Records an id, forgetting the oldest once the window is full. An id longer than 64 bytes is not recorded.
+    pub fn record(&mut self, id: &[u8]) {
+        if id.len() > 64 {
+            return;
+        }
+        let mut stored = [0u8; 64];
+        let mut i = 0;
+        while i < id.len() {
+            stored[i] = id[i];
+            i += 1;
+        }
+        if self.ids.len() < DUPLICATE_WINDOW {
+            self.ids.push(stored);
+            self.lengths.push(id.len() as u8);
+        } else if self.next < self.ids.len() && self.next < self.lengths.len() {
+            self.ids[self.next] = stored;
+            self.lengths[self.next] = id.len() as u8;
+        }
+        self.next = if self.next + 1 >= DUPLICATE_WINDOW { 0 } else { self.next + 1 };
+    }
+}
+
+fn reject(id: &[u8], message: &'static [u8]) -> Rejection {
+    let mut copy: Vec<u8> = Vec::new();
+    copy.extend_from_slice(id);
+    Rejection { id: Some(copy), code: Code::InvalidRequest, message }
+}
+
+fn malformed(message: &'static [u8]) -> Rejection {
+    Rejection { id: None, code: Code::InvalidRequest, message }
+}
+
+/// The members that a params object may have, and which of them are required.
+struct Shape {
+    allowed: &'static [&'static [u8]],
+    required: &'static [&'static [u8]],
+}
+
+fn shape(method: Method) -> Shape {
+    match method {
+        Method::Info | Method::Back | Method::Forward | Method::Reload | Method::Console | Method::ExportState
+        | Method::Close => Shape { allowed: &[], required: &[] },
+        Method::Navigate => Shape { allowed: &[b"url", b"wait"], required: &[b"url"] },
+        Method::Viewport => Shape { allowed: &[b"width", b"height"], required: &[b"width", b"height"] },
+        Method::Query | Method::QueryAll => Shape { allowed: &[b"selector"], required: &[b"selector"] },
+        Method::Text | Method::Rect | Method::Click => Shape { allowed: &[b"node"], required: &[b"node"] },
+        Method::Attribute => Shape { allowed: &[b"node", b"name"], required: &[b"node", b"name"] },
+        Method::Type => Shape { allowed: &[b"text"], required: &[b"text"] },
+        Method::Key => Shape { allowed: &[b"key"], required: &[b"key"] },
+        Method::Scroll => Shape { allowed: &[b"x", b"y"], required: &[b"x", b"y"] },
+        Method::Evaluate => Shape { allowed: &[b"source", b"args"], required: &[b"source"] },
+        Method::Wait => Shape { allowed: &[b"selector", b"state", b"timeoutMs"], required: &[b"selector", b"state"] },
+        Method::Screenshot => Shape { allowed: &[b"fullPage"], required: &[] },
+        Method::ImportState => Shape { allowed: &[b"snapshot"], required: &[b"snapshot"] },
+    }
+}
+
+/// A member's node, if it has one.
+fn member_node(document: &Document, object: usize, name: &[u8]) -> Option<Node> {
+    document.node(document.member(object, name)?)
+}
+
+/// Whether member `name` of `object` is a string of `low` to `high` bytes (absent counts if `optional`).
+fn string_between(document: &Document, object: usize, name: &[u8], low: usize, high: usize, optional: bool) -> bool {
+    match member_node(document, object, name) {
+        None => optional,
+        Some(node) => {
+            let length = node.span.end.saturating_sub(node.span.start);
+            node.kind == Kind::String && length >= low && length <= high
+        }
+    }
+}
+
+/// Whether member `name` of `object` is one of the strings `choices` (absent counts if `optional`).
+fn one_of(document: &Document, object: usize, name: &[u8], choices: &[&[u8]], optional: bool) -> bool {
+    let Some(at) = document.member(object, name) else { return optional };
+    for &choice in choices {
+        if document.is_string(at, choice) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether member `name` of `object` is an integer from `low` to `high` (absent counts if `optional`).
+fn integer_between(document: &Document, source: &[u8], object: usize, name: &[u8], low: u64, high: u64, optional: bool) -> bool {
+    match member_node(document, object, name) {
+        None => optional,
+        Some(node) => {
+            node.kind == Kind::Number
+                && node.span.start <= node.span.end
+                && node.span.end <= source.len()
+                && text::integer(&source[node.span.start..node.span.end], low, high).is_some()
+        }
+    }
+}
+
+/// Whether member `name` of `object` has kind `kind` (absent counts if `optional`).
+fn has_kind(document: &Document, object: usize, name: &[u8], kind: Kind, optional: bool) -> bool {
+    match member_node(document, object, name) {
+        None => optional,
+        Some(node) => node.kind == kind,
+    }
+}
+
+/// Whether member `name` of `object` is a node handle {generation, nodeId} of two counters.
+fn node_handle(document: &Document, object: usize, name: &[u8]) -> bool {
+    let Some(at) = document.member(object, name) else { return false };
+    let Some(handle) = document.node(at) else { return false };
+    if handle.kind != Kind::Object || document.unknown_member(at, &[b"generation", b"nodeId"]).is_some() {
+        return false;
+    }
+    for field in [b"generation" as &[u8], b"nodeId"] {
+        let Some(node) = member_node(document, at, field) else { return false };
+        if node.kind != Kind::String || text::counter(document.text_of(node.span)).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+const SELECTOR_BYTES: usize = 4096;
+const URL_BYTES: usize = 8192;
+const TYPE_TEXT_BYTES: usize = 65536;
+const SOURCE_BYTES: usize = 262144;
+const ARGS_BYTES: usize = 1048576;
+const KEYS: [&[u8]; 12] = [
+    b"Tab", b"Shift+Tab", b"Enter", b"Escape", b"Backspace", b"Delete", b"ArrowLeft", b"ArrowRight", b"ArrowUp",
+    b"ArrowDown", b"Home", b"End",
+];
+
+/// Checks the params of `method` beyond their members' names; the message says which rule fails.
+fn check_params(method: Method, document: &Document, source: &[u8], p: usize) -> Result<(), &'static [u8]> {
+    let ok = match method {
+        Method::Info | Method::Back | Method::Forward | Method::Reload | Method::Console | Method::ExportState
+        | Method::Close => true,
+        Method::Navigate => {
+            if !string_between(document, p, b"url", 1, URL_BYTES, false) {
+                return Err(b"navigate's url must be a string of 1 to 8192 bytes");
+            }
+            one_of(document, p, b"wait", &[b"domcontentloaded", b"load"], true)
+        }
+        Method::Viewport => {
+            if !integer_between(document, source, p, b"width", 1, 1920, false) {
+                return Err(b"viewport's width must be an integer from 1 to 1920");
+            }
+            if !integer_between(document, source, p, b"height", 1, 1080, false) {
+                return Err(b"viewport's height must be an integer from 1 to 1080");
+            }
+            true
+        }
+        Method::Query | Method::QueryAll => string_between(document, p, b"selector", 0, SELECTOR_BYTES, false),
+        Method::Text | Method::Rect | Method::Click => node_handle(document, p, b"node"),
+        Method::Attribute => {
+            if !node_handle(document, p, b"node") {
+                return Err(b"node must be a handle {generation, nodeId} of two counters");
+            }
+            string_between(document, p, b"name", 1, SELECTOR_BYTES, false)
+        }
+        Method::Type => string_between(document, p, b"text", 0, TYPE_TEXT_BYTES, false),
+        Method::Key => one_of(document, p, b"key", &KEYS, false),
+        Method::Scroll => has_kind(document, p, b"x", Kind::Number, false) && has_kind(document, p, b"y", Kind::Number, false),
+        Method::Evaluate => {
+            if !string_between(document, p, b"source", 1, SOURCE_BYTES, false) {
+                return Err(b"evaluate's source must be a string of 1 to 262144 bytes");
+            }
+            match member_node(document, p, b"args") {
+                None => true,
+                Some(node) => node.kind == Kind::Array && node.span.end.saturating_sub(node.span.start) <= ARGS_BYTES,
+            }
+        }
+        Method::Wait => {
+            string_between(document, p, b"selector", 0, SELECTOR_BYTES, false)
+                && one_of(document, p, b"state", &[b"attached", b"visible", b"hidden"], false)
+                && integer_between(document, source, p, b"timeoutMs", 100, 60000, true)
+        }
+        Method::Screenshot => has_kind(document, p, b"fullPage", Kind::True, true) || has_kind(document, p, b"fullPage", Kind::False, true),
+        Method::ImportState => has_kind(document, p, b"snapshot", Kind::Object, false),
+    };
+    if ok { Ok(()) } else { Err(b"a parameter does not match the method's schema (schemas/wire-v1.json)") }
+}
+
+/// Checks a request line, without its newline. `recent` is consulted for a reused id, and records each valid id.
+pub fn parse(line: Vec<u8>, recent: &mut Recent) -> Result<Request, Rejection> {
+    if line.len() > MAX_LINE {
+        return Err(malformed(b"a line must be at most 16 MiB"));
+    }
+    let document = match json::parse(&line) {
+        Ok(document) => document,
+        Err(json::Refusal::Encoding) => return Err(malformed(b"a line must be UTF-8")),
+        Err(json::Refusal::DuplicateKey) => return Err(malformed(b"a request must not repeat a key in an object")),
+        Err(json::Refusal::Depth) => return Err(malformed(b"a request nests too deeply")),
+        Err(json::Refusal::Syntax) => return Err(malformed(b"a line must be one JSON object")),
+    };
+    let Some(root) = document.node(0) else { return Err(malformed(b"a line must be one JSON object")) };
+    if root.kind != Kind::Object {
+        return Err(malformed(b"a line must be one JSON object"));
+    }
+    let Some(id_node) = member_node(&document, 0, b"id") else {
+        return Err(malformed(b"a request's id must be 1 to 64 letters, digits, hyphens or underscores"));
+    };
+    let id = document.text_of(id_node.span);
+    if id_node.kind != Kind::String || !is_request_id(id) {
+        return Err(malformed(b"a request's id must be 1 to 64 letters, digits, hyphens or underscores"));
+    }
+    if recent.contains(id) {
+        let mut copy: Vec<u8> = Vec::new();
+        copy.extend_from_slice(id);
+        return Err(Rejection { id: Some(copy), code: Code::DuplicateId, message: b"the id was used by a recent request" });
+    }
+    recent.record(id);
+    if document.unknown_member(0, &[b"id", b"method", b"params"]).is_some() {
+        return Err(reject(id, b"a request has only id, method and params"));
+    }
+    let Some(method_node) = member_node(&document, 0, b"method") else { return Err(reject(id, b"a request's method is required")) };
+    if method_node.kind != Kind::String {
+        return Err(reject(id, b"a request's method must be a string"));
+    }
+    let Some(method) = Method::named(document.text_of(method_node.span)) else { return Err(reject(id, b"unknown method")) };
+    let Some(params) = document.member(0, b"params") else { return Err(reject(id, b"a request's params are required")) };
+    let params_object = match document.node(params) {
+        Some(node) => node.kind == Kind::Object,
+        None => false,
+    };
+    if !params_object {
+        return Err(reject(id, b"a request's params must be an object"));
+    }
+    let shape = shape(method);
+    if document.unknown_member(params, shape.allowed).is_some() {
+        return Err(reject(id, b"unknown parameter"));
+    }
+    for &name in shape.required {
+        if document.member(params, name).is_none() {
+            return Err(reject(id, b"a required parameter is missing"));
+        }
+    }
+    if let Err(message) = check_params(method, &document, &line, params) {
+        return Err(reject(id, message));
+    }
+    let mut owned_id: Vec<u8> = Vec::new();
+    owned_id.extend_from_slice(id);
+    Ok(Request { id: owned_id, method, source: line, document, params })
+}
+
+/// `{"id":ID,"ok":true,"result":RESULT}`, where `result` is a JSON object's text.
+pub fn success(id: &[u8], result: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"id\":");
+    out.string(id);
+    out.raw(b",\"ok\":true,\"result\":");
+    out.raw(result);
+    out.raw(b"}");
+    out.bytes
+}
+
+/// `{"id":ID|null,"ok":false,"error":{"code":CODE,"message":MESSAGE}}`.
+pub fn failure(id: Option<&[u8]>, code: Code, message: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"id\":");
+    match id {
+        Some(id) => out.string(id),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",\"ok\":false,\"error\":{\"code\":");
+    out.string(code.name());
+    out.raw(b",\"message\":");
+    out.string(message);
+    out.raw(b"}}");
+    out.bytes
+}
+
+/// `{"event":"ready","version":1,"session":SESSION}`.
+pub fn ready(session: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"event\":\"ready\",\"version\":1,\"session\":");
+    out.string(session);
+    out.raw(b"}");
+    out.bytes
+}
+
+/// A diagnostic line for standard error; `field` is left out when it is empty.
+pub fn diagnostic(code: Diagnostic, field: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"level\":\"error\",\"code\":");
+    out.string(code.name());
+    if field.len() > 0 {
+        out.raw(b",\"field\":");
+        out.string(field);
+    }
+    out.raw(b",\"message\":");
+    out.string(message);
+    out.raw(b"}");
+    out.bytes
+}
+
+/// Splits standard input into lines at `\n`, in order. A line longer than `MAX_LINE` is refused as soon as it is,
+/// without keeping more of it.
+#[derive(Drop)]
+pub struct Lines {
+    line: Vec<u8>,
+    ready: Vec<Vec<u8>>,
+    taken: usize,
+}
+
+impl Lines {
+    pub fn new() -> Lines {
+        Lines { line: Vec::new(), ready: Vec::new(), taken: 0 }
+    }
+
+    /// Whether bytes of an unfinished line are held.
+    pub fn partial(&self) -> bool {
+        self.line.len() > 0
+    }
+
+    /// The next whole line, without its `\n`.
+    pub fn next(&mut self) -> Option<Vec<u8>> {
+        if self.taken >= self.ready.len() {
+            self.ready.clear();
+            self.taken = 0;
+            return None;
+        }
+        let mut line: Vec<u8> = Vec::new();
+        core::mem::swap(&mut line, &mut self.ready[self.taken]);
+        self.taken += 1;
+        Some(line)
+    }
+
+    /// Takes the next bytes. Fails once a line exceeds `MAX_LINE`; the input is then broken.
+    pub fn push(&mut self, data: &[u8]) -> bool {
+        for &b in data {
+            if b == b'\n' {
+                let mut done: Vec<u8> = Vec::new();
+                core::mem::swap(&mut done, &mut self.line);
+                self.ready.push(done);
+            } else {
+                if self.line.len() >= MAX_LINE {
+                    return false;
+                }
+                self.line.push(b);
+            }
+        }
+        true
+    }
+}

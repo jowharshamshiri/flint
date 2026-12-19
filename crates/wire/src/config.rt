@@ -1,0 +1,247 @@
+//! The configuration file of `flint run --config PATH` (docs/specification.md §8.1; schemas/wire-v1.json,
+//! "config"). `validate` checks every rule and names the field that breaks one; nothing is acted on before the
+//! whole file passes.
+
+use crate::json::{self, Document, Kind};
+use crate::origin::{self, Origin};
+use crate::text;
+use std::vec::Vec;
+
+/// The most bytes that the file may have.
+pub const MAX_BYTES: usize = 64 * 1024;
+/// The most bytes that the CA bundle may have.
+pub const MAX_CA_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+/// The most origins that allowOrigins may list.
+pub const MAX_ORIGINS: usize = 64;
+/// The longest caBundle path.
+pub const MAX_PATH_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const DEFAULT_VIEWPORT: Viewport = Viewport { width: 1280, height: 720 };
+pub const DEFAULT_TIMEOUT_MS: u32 = 30000;
+pub const DEFAULT_MAX_PARALLEL_REQUESTS: u32 = 8;
+
+#[derive(Drop)]
+pub struct Config {
+    pub allow_origins: Vec<Origin>,
+    pub viewport: Viewport,
+    pub timeout_ms: u32,
+    pub max_parallel_requests: u32,
+    /// The path as written, resolved by the supervisor against the configuration file's folder.
+    pub ca_bundle: Option<Vec<u8>>,
+}
+
+/// A broken rule: the field that breaks it (empty for the file as a whole), and what the rule is.
+#[derive(Drop)]
+pub struct Problem {
+    pub field: Vec<u8>,
+    pub message: &'static [u8],
+}
+
+fn problem(field: &[u8], message: &'static [u8]) -> Problem {
+    let mut name: Vec<u8> = Vec::new();
+    name.extend_from_slice(field);
+    Problem { field: name, message }
+}
+
+/// The value of member `name` of the object at `object` as an integer from `low` to `high`, or the default if
+/// it is absent.
+fn integer_member(
+    document: &Document,
+    source: &[u8],
+    object: usize,
+    name: &[u8],
+    field: &[u8],
+    low: u64,
+    high: u64,
+    default: u32,
+    message: &'static [u8],
+) -> Result<u32, Problem> {
+    let Some(at) = document.member(object, name) else { return Ok(default) };
+    let Some(node) = document.node(at) else { return Err(problem(field, message)) };
+    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > source.len() {
+        return Err(problem(field, message));
+    }
+    match text::integer(&source[node.span.start..node.span.end], low, high) {
+        Some(value) => {
+            if value <= u32::MAX as u64 { Ok(value as u32) } else { Err(problem(field, message)) }
+        }
+        None => Err(problem(field, message)),
+    }
+}
+
+/// The field name `allowOrigins[n]`.
+fn origin_field(n: usize) -> Vec<u8> {
+    let mut name = text::Text::new();
+    name.raw(b"allowOrigins[");
+    name.number(n as u64);
+    name.raw(b"]");
+    name.bytes
+}
+
+fn origins(document: &Document, list: usize) -> Result<Vec<Origin>, Problem> {
+    let Some(node) = document.node(list) else { return Err(problem(b"allowOrigins", b"allowOrigins is required")) };
+    if node.kind != Kind::Array {
+        return Err(problem(b"allowOrigins", b"allowOrigins must be an array of origins"));
+    }
+    if node.count == 0 || node.count > MAX_ORIGINS {
+        return Err(problem(b"allowOrigins", b"allowOrigins must list 1 to 64 origins"));
+    }
+    let mut origins: Vec<Origin> = Vec::new();
+    let mut n = 0;
+    while n < node.count {
+        let Some(at) = document.element(list, n) else {
+            return Err(problem(b"allowOrigins", b"allowOrigins must be an array of origins"));
+        };
+        let Some(item) = document.node(at) else {
+            return Err(problem(b"allowOrigins", b"allowOrigins must be an array of origins"));
+        };
+        if item.kind != Kind::String {
+            return Err(Problem { field: origin_field(n), message: b"an origin must be a string" });
+        }
+        let parsed = match origin::parse(document.text_of(item.span)) {
+            Ok(parsed) => parsed,
+            Err(refusal) => return Err(Problem { field: origin_field(n), message: refusal.message() }),
+        };
+        for earlier in &origins {
+            if earlier.text.as_slice() == parsed.text.as_slice() {
+                return Err(Problem { field: origin_field(n), message: b"allowOrigins must not repeat an origin" });
+            }
+        }
+        origins.push(parsed);
+        n += 1;
+    }
+    Ok(origins)
+}
+
+fn viewport(document: &Document, source: &[u8], object: usize) -> Result<Viewport, Problem> {
+    let Some(node) = document.node(object) else { return Ok(DEFAULT_VIEWPORT) };
+    if node.kind != Kind::Object {
+        return Err(problem(b"viewport", b"viewport must be an object with width and height"));
+    }
+    if let Some(at) = document.unknown_member(object, &[b"width", b"height"]) {
+        let mut field: Vec<u8> = Vec::new();
+        field.extend_from_slice(b"viewport.");
+        if let Some(member) = document.node(at) {
+            field.extend_from_slice(document.text_of(member.key));
+        }
+        return Err(Problem { field, message: b"viewport has only width and height" });
+    }
+    if document.member(object, b"width").is_none() {
+        return Err(problem(b"viewport.width", b"viewport.width is required"));
+    }
+    if document.member(object, b"height").is_none() {
+        return Err(problem(b"viewport.height", b"viewport.height is required"));
+    }
+    let width = integer_member(
+        document, source, object, b"width", b"viewport.width", 1, 1920, 0,
+        b"viewport.width must be an integer from 1 to 1920",
+    )?;
+    let height = integer_member(
+        document, source, object, b"height", b"viewport.height", 1, 1080, 0,
+        b"viewport.height must be an integer from 1 to 1080",
+    )?;
+    Ok(Viewport { width, height })
+}
+
+/// Checks a configuration file's bytes against every rule of §8.1.
+pub fn validate(source: &[u8]) -> Result<Config, Problem> {
+    if source.len() > MAX_BYTES {
+        return Err(problem(b"", b"the configuration file must be at most 64 KiB"));
+    }
+    let document = match json::parse(source) {
+        Ok(document) => document,
+        Err(json::Refusal::Encoding) => return Err(problem(b"", b"the configuration file must be UTF-8")),
+        Err(json::Refusal::DuplicateKey) => {
+            return Err(problem(b"", b"the configuration file must not repeat a key in an object"));
+        }
+        Err(_) => return Err(problem(b"", b"the configuration file must be one JSON object")),
+    };
+    let Some(root) = document.node(0) else { return Err(problem(b"", b"the configuration file must be one JSON object")) };
+    if root.kind != Kind::Object {
+        return Err(problem(b"", b"the configuration file must be one JSON object"));
+    }
+    let known: [&[u8]; 6] = [b"version", b"allowOrigins", b"viewport", b"timeoutMs", b"maxParallelRequests", b"caBundle"];
+    if let Some(at) = document.unknown_member(0, &known) {
+        let mut field: Vec<u8> = Vec::new();
+        if let Some(member) = document.node(at) {
+            field.extend_from_slice(document.text_of(member.key));
+        }
+        return Err(Problem { field, message: b"the configuration has no such field" });
+    }
+
+    let Some(version) = document.member(0, b"version") else { return Err(problem(b"version", b"version is required")) };
+    let version_ok = match document.node(version) {
+        Some(node) => {
+            node.kind == Kind::Number
+                && node.span.start <= node.span.end
+                && node.span.end <= source.len()
+                && &source[node.span.start..node.span.end] == b"1"
+        }
+        None => false,
+    };
+    if !version_ok {
+        return Err(problem(b"version", b"version must be 1"));
+    }
+
+    let Some(list) = document.member(0, b"allowOrigins") else {
+        return Err(problem(b"allowOrigins", b"allowOrigins is required"));
+    };
+    let allow_origins = origins(&document, list)?;
+
+    let viewport = match document.member(0, b"viewport") {
+        Some(at) => viewport(&document, source, at)?,
+        None => DEFAULT_VIEWPORT,
+    };
+    let timeout_ms = integer_member(
+        &document, source, 0, b"timeoutMs", b"timeoutMs", 100, 60000, DEFAULT_TIMEOUT_MS,
+        b"timeoutMs must be an integer from 100 to 60000",
+    )?;
+    let max_parallel_requests = integer_member(
+        &document, source, 0, b"maxParallelRequests", b"maxParallelRequests", 1, 8, DEFAULT_MAX_PARALLEL_REQUESTS,
+        b"maxParallelRequests must be an integer from 1 to 8",
+    )?;
+
+    let ca_bundle = match document.member(0, b"caBundle") {
+        None => None,
+        Some(at) => {
+            let Some(node) = document.node(at) else { return Err(problem(b"caBundle", b"caBundle must be a path")) };
+            let path = document.text_of(node.span);
+            if node.kind != Kind::String || path.len() == 0 || path.len() > MAX_PATH_BYTES {
+                return Err(problem(b"caBundle", b"caBundle must be a path of 1 to 4096 bytes"));
+            }
+            for &b in path {
+                if b == 0 {
+                    return Err(problem(b"caBundle", b"caBundle must not contain a NUL byte"));
+                }
+            }
+            let mut copy: Vec<u8> = Vec::new();
+            copy.extend_from_slice(path);
+            Some(copy)
+        }
+    };
+
+    Ok(Config { allow_origins, viewport, timeout_ms, max_parallel_requests, ca_bundle })
+}
+
+/// Whether a CA bundle's bytes look like PEM certificates: at least one BEGIN CERTIFICATE line, all of it UTF-8.
+/// The trust decisions themselves are the network helper's.
+pub fn is_pem_bundle(bytes: &[u8]) -> bool {
+    let marker: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    if bytes.len() == 0 || bytes.len() > MAX_CA_BUNDLE_BYTES || !json::is_utf8(bytes) {
+        return false;
+    }
+    let mut at = 0;
+    while at + marker.len() <= bytes.len() {
+        if bytes[at..].starts_with(marker) {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}

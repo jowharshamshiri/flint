@@ -1,0 +1,432 @@
+//! Internal frames and the checks of a channel (docs/specification.md §8.3; schemas/ipc-v1.json).
+//!
+//! The supervisor reads each frame from a child through `Channel::receive`, which checks it against the schema
+//! and against the channel's state before anything acts on it: the kind must be one that the child's role may
+//! send, the generation the channel's own, a reply's or chunk's id that of a request outstanding on the channel,
+//! a chunk's sequence the next of its stream, and its bytes within the chunk and stream budgets. Any failure is a
+//! `Violation`, after which the supervisor ends the child. Every budget is checked before memory is used for it.
+
+use crate::errors::Code;
+use crate::frame;
+use crate::json::{self, Document, Kind, Node};
+use crate::text::{self, Text};
+use std::vec::Vec;
+
+/// The most requests that one side may have open on a channel.
+pub const MAX_OUTSTANDING: usize = 64;
+/// The most decoded bytes in one chunk.
+pub const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+/// The most decoded bytes in one reply's chunks: the surface budget (§11).
+pub const MAX_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    Request,
+    Reply,
+    Chunk,
+    Cancel,
+    StorageRead,
+    StorageWrite,
+    RenderJob,
+    RenderReply,
+    Fatal,
+}
+
+const KINDS: [FrameKind; 9] = [
+    FrameKind::Request,
+    FrameKind::Reply,
+    FrameKind::Chunk,
+    FrameKind::Cancel,
+    FrameKind::StorageRead,
+    FrameKind::StorageWrite,
+    FrameKind::RenderJob,
+    FrameKind::RenderReply,
+    FrameKind::Fatal,
+];
+
+impl FrameKind {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            FrameKind::Request => b"request",
+            FrameKind::Reply => b"reply",
+            FrameKind::Chunk => b"chunk",
+            FrameKind::Cancel => b"cancel",
+            FrameKind::StorageRead => b"storageRead",
+            FrameKind::StorageWrite => b"storageWrite",
+            FrameKind::RenderJob => b"renderJob",
+            FrameKind::RenderReply => b"renderReply",
+            FrameKind::Fatal => b"fatal",
+        }
+    }
+
+    fn named(name: &[u8]) -> Option<FrameKind> {
+        for kind in KINDS {
+            if kind.name() == name {
+                return Some(kind);
+            }
+        }
+        None
+    }
+}
+
+/// The child at the other end of a channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Worker,
+}
+
+impl Role {
+    /// Whether a child of this role may send frames of `kind` (ipc-v1.json, "roles").
+    pub fn may_send(self, kind: FrameKind) -> bool {
+        match self {
+            Role::Worker => kind == FrameKind::Reply || kind == FrameKind::Chunk || kind == FrameKind::Fatal,
+        }
+    }
+}
+
+/// Why a frame ended its child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Violation {
+    /// The header says 0 bytes or more than 16 MiB.
+    Length,
+    /// Not a frame of ipc-v1.json.
+    Malformed,
+    /// A kind that the child's role may not send.
+    Kind,
+    /// An id of no request outstanding on the channel, or not in the state the frame needs.
+    Id,
+    /// A chunk out of its stream's order.
+    Sequence,
+    /// A generation other than the channel's.
+    Generation,
+    /// A chunk over its own budget or its stream's.
+    Budget,
+}
+
+impl Violation {
+    pub fn message(self) -> &'static [u8] {
+        match self {
+            Violation::Length => b"a frame's length was 0 or more than 16 MiB",
+            Violation::Malformed => b"a frame did not match the internal protocol's schema",
+            Violation::Kind => b"a frame's kind is not one that the child may send",
+            Violation::Id => b"a frame's id is not that of an outstanding request",
+            Violation::Sequence => b"a chunk's sequence is not the next of its stream",
+            Violation::Generation => b"a frame's generation is not the child's",
+            Violation::Budget => b"a chunk's bytes exceed the chunk or stream budget",
+        }
+    }
+}
+
+/// A frame that matched the envelope of ipc-v1.json: `payload` is its payload object's node in `document`.
+#[derive(Drop)]
+pub struct Frame {
+    pub kind: FrameKind,
+    pub id: u64,
+    pub generation: u64,
+    pub source: Vec<u8>,
+    pub document: Document,
+    pub payload: usize,
+}
+
+fn counter_of(document: &Document, node: Node) -> Option<u64> {
+    if node.kind != Kind::String {
+        return None;
+    }
+    text::counter(document.text_of(node.span))
+}
+
+fn member_node(document: &Document, object: usize, name: &[u8]) -> Option<Node> {
+    document.node(document.member(object, name)?)
+}
+
+/// Checks a frame's body against the envelope {v:1, kind, id, generation, payload}.
+pub fn parse(body: Vec<u8>) -> Result<Frame, Violation> {
+    if body.len() == 0 || body.len() > frame::MAX_BODY as usize {
+        return Err(Violation::Length);
+    }
+    let Ok(document) = json::parse(&body) else { return Err(Violation::Malformed) };
+    let Some(root) = document.node(0) else { return Err(Violation::Malformed) };
+    if root.kind != Kind::Object || root.count != 5 {
+        return Err(Violation::Malformed);
+    }
+    if document.unknown_member(0, &[b"v", b"kind", b"id", b"generation", b"payload"]).is_some() {
+        return Err(Violation::Malformed);
+    }
+    let Some(v) = member_node(&document, 0, b"v") else { return Err(Violation::Malformed) };
+    if v.kind != Kind::Number || v.span.start > v.span.end || v.span.end > body.len() || &body[v.span.start..v.span.end] != b"1" {
+        return Err(Violation::Malformed);
+    }
+    let Some(kind_node) = member_node(&document, 0, b"kind") else { return Err(Violation::Malformed) };
+    if kind_node.kind != Kind::String {
+        return Err(Violation::Malformed);
+    }
+    let Some(kind) = FrameKind::named(document.text_of(kind_node.span)) else { return Err(Violation::Kind) };
+    let Some(id_node) = member_node(&document, 0, b"id") else { return Err(Violation::Malformed) };
+    let Some(id) = counter_of(&document, id_node) else { return Err(Violation::Malformed) };
+    let Some(generation_node) = member_node(&document, 0, b"generation") else { return Err(Violation::Malformed) };
+    let Some(generation) = counter_of(&document, generation_node) else { return Err(Violation::Malformed) };
+    let Some(payload) = document.member(0, b"payload") else { return Err(Violation::Malformed) };
+    let Some(payload_node) = document.node(payload) else { return Err(Violation::Malformed) };
+    if payload_node.kind != Kind::Object {
+        return Err(Violation::Malformed);
+    }
+    Ok(Frame { kind, id, generation, source: body, document, payload })
+}
+
+/// The decoded length of standard, padded base64 text, or None if it is not that.
+pub fn base64_length(text: &[u8]) -> Option<u64> {
+    if text.len() % 4 != 0 {
+        return None;
+    }
+    let mut padding = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let b = text[at];
+        let digit = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/';
+        if b == b'=' {
+            // Padding is only the last one or two characters.
+            if at + 2 < text.len() {
+                return None;
+            }
+            padding += 1;
+        } else if !digit || padding > 0 {
+            return None;
+        }
+        at += 1;
+    }
+    Some((text.len() / 4 * 3 - padding) as u64)
+}
+
+/// What a valid frame from a child means.
+#[derive(Drop)]
+pub enum Event {
+    /// A reply to request `id`; if `streamed`, chunks follow before the request is done.
+    Reply { id: u64, ok: bool, streamed: bool },
+    /// A chunk of request `id`'s stream with `length` decoded bytes; `eof` ends the stream and the request.
+    Chunk { id: u64, length: u64, eof: bool },
+    /// The child reports that it cannot go on.
+    Fatal { code: Code },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    AwaitingReply,
+    Streaming,
+}
+
+#[derive(Clone, Copy)]
+struct Outstanding {
+    id: u64,
+    stage: Stage,
+    next_sequence: u64,
+    bytes: u64,
+}
+
+/// The supervisor's side of one child's channel.
+#[derive(Drop)]
+pub struct Channel {
+    pub role: Role,
+    pub generation: u64,
+    next_id: u64,
+    outstanding: Vec<Outstanding>,
+}
+
+impl Channel {
+    pub fn new(role: Role, generation: u64) -> Channel {
+        Channel { role, generation, next_id: 1, outstanding: Vec::new() }
+    }
+
+    /// How many of the supervisor's requests are open.
+    pub fn open_requests(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    /// A request frame with a fresh id and `payload` (an object's JSON text), or None if as many requests as
+    /// allowed are open or the frame would be too long. The id is outstanding once this returns.
+    pub fn request(&mut self, payload: &[u8]) -> Option<(u64, Vec<u8>)> {
+        if self.outstanding.len() >= MAX_OUTSTANDING || self.next_id == u64::MAX {
+            return None;
+        }
+        let id = self.next_id;
+        let mut body = Text::new();
+        body.raw(b"{\"v\":1,\"kind\":\"request\",\"id\":");
+        body.counter(id);
+        body.raw(b",\"generation\":");
+        body.counter(self.generation);
+        body.raw(b",\"payload\":");
+        body.raw(payload);
+        body.raw(b"}");
+        let framed = frame::frame(&body.bytes)?;
+        self.next_id = id + 1;
+        self.outstanding.push(Outstanding { id, stage: Stage::AwaitingReply, next_sequence: 0, bytes: 0 });
+        Some((id, framed))
+    }
+
+    fn find(&self, id: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.outstanding.len() {
+            if self.outstanding[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn finish(&mut self, index: usize) {
+        if index < self.outstanding.len() {
+            let last = self.outstanding.len() - 1;
+            self.outstanding.swap(index, last);
+            self.outstanding.pop();
+        }
+    }
+
+    /// Checks a frame from the child; on success the channel's state has moved on and the event says what came.
+    pub fn receive(&mut self, frame: &Frame) -> Result<Event, Violation> {
+        if !self.role.may_send(frame.kind) {
+            return Err(Violation::Kind);
+        }
+        if frame.generation != self.generation {
+            return Err(Violation::Generation);
+        }
+        let document = &frame.document;
+        let p = frame.payload;
+        match frame.kind {
+            FrameKind::Reply => {
+                let Some(index) = self.find(frame.id) else { return Err(Violation::Id) };
+                if self.outstanding[index].stage != Stage::AwaitingReply {
+                    return Err(Violation::Id);
+                }
+                let Some(ok) = member_node(document, p, b"ok") else { return Err(Violation::Malformed) };
+                if ok.kind == Kind::True {
+                    if document.unknown_member(p, &[b"ok", b"streamed", b"result"]).is_some() {
+                        return Err(Violation::Malformed);
+                    }
+                    let Some(streamed) = member_node(document, p, b"streamed") else { return Err(Violation::Malformed) };
+                    let streamed = match streamed.kind {
+                        Kind::True => true,
+                        Kind::False => false,
+                        _ => return Err(Violation::Malformed),
+                    };
+                    let Some(result) = member_node(document, p, b"result") else { return Err(Violation::Malformed) };
+                    if result.kind != Kind::Object {
+                        return Err(Violation::Malformed);
+                    }
+                    if streamed {
+                        self.outstanding[index].stage = Stage::Streaming;
+                    } else {
+                        self.finish(index);
+                    }
+                    Ok(Event::Reply { id: frame.id, ok: true, streamed })
+                } else if ok.kind == Kind::False {
+                    if document.unknown_member(p, &[b"ok", b"error"]).is_some() || error_code(document, p).is_none() {
+                        return Err(Violation::Malformed);
+                    }
+                    self.finish(index);
+                    Ok(Event::Reply { id: frame.id, ok: false, streamed: false })
+                } else {
+                    Err(Violation::Malformed)
+                }
+            }
+            FrameKind::Chunk => {
+                let Some(index) = self.find(frame.id) else { return Err(Violation::Id) };
+                let stream = self.outstanding[index];
+                if stream.stage != Stage::Streaming {
+                    return Err(Violation::Id);
+                }
+                if document.unknown_member(p, &[b"sequence", b"bytes", b"eof"]).is_some() {
+                    return Err(Violation::Malformed);
+                }
+                let Some(sequence) = member_node(document, p, b"sequence") else { return Err(Violation::Malformed) };
+                let Some(sequence) = counter_of(document, sequence) else { return Err(Violation::Malformed) };
+                let Some(bytes) = member_node(document, p, b"bytes") else { return Err(Violation::Malformed) };
+                if bytes.kind != Kind::String {
+                    return Err(Violation::Malformed);
+                }
+                let Some(length) = base64_length(document.text_of(bytes.span)) else { return Err(Violation::Malformed) };
+                let Some(eof) = member_node(document, p, b"eof") else { return Err(Violation::Malformed) };
+                let eof = match eof.kind {
+                    Kind::True => true,
+                    Kind::False => false,
+                    _ => return Err(Violation::Malformed),
+                };
+                if sequence != stream.next_sequence {
+                    return Err(Violation::Sequence);
+                }
+                if length > MAX_CHUNK_BYTES || length > MAX_STREAM_BYTES - stream.bytes.min(MAX_STREAM_BYTES) {
+                    return Err(Violation::Budget);
+                }
+                if eof {
+                    self.finish(index);
+                } else {
+                    self.outstanding[index].next_sequence = sequence.saturating_add(1);
+                    self.outstanding[index].bytes = stream.bytes + length;
+                }
+                Ok(Event::Chunk { id: frame.id, length, eof })
+            }
+            FrameKind::Fatal => {
+                if document.unknown_member(p, &[b"code", b"message"]).is_some() {
+                    return Err(Violation::Malformed);
+                }
+                let Some(code) = error_code(document, p) else { return Err(Violation::Malformed) };
+                Ok(Event::Fatal { code })
+            }
+            _ => Err(Violation::Kind),
+        }
+    }
+}
+
+/// The code of a payload's {code, message}, directly or under `error`.
+fn error_code(document: &Document, payload: usize) -> Option<Code> {
+    let object = match document.member(payload, b"error") {
+        Some(error) => error,
+        None => payload,
+    };
+    let node = document.node(object)?;
+    if node.kind != Kind::Object || document.unknown_member(object, &[b"code", b"message"]).is_some() {
+        return None;
+    }
+    let code = member_node(document, object, b"code")?;
+    let message = member_node(document, object, b"message")?;
+    if code.kind != Kind::String || message.kind != Kind::String {
+        return None;
+    }
+    Code::named(document.text_of(code.span))
+}
+
+/// The launcher's reply to control request `id` of `generation`: Ok(()) on success, Err(None) for its refusal,
+/// Err(Some(_)) for a frame that breaks the protocol.
+pub fn launcher_reply(frame: &Frame, id: u64, generation: u64) -> Result<(), Option<Violation>> {
+    if frame.kind != FrameKind::Reply {
+        return Err(Some(Violation::Kind));
+    }
+    if frame.id != id {
+        return Err(Some(Violation::Id));
+    }
+    if frame.generation != generation {
+        return Err(Some(Violation::Generation));
+    }
+    let document = &frame.document;
+    let Some(ok) = member_node(document, frame.payload, b"ok") else { return Err(Some(Violation::Malformed)) };
+    match ok.kind {
+        Kind::True => Ok(()),
+        Kind::False => Err(None),
+        _ => Err(Some(Violation::Malformed)),
+    }
+}
+
+/// A launcher control request (ipc-v1.json, "Launcher control"): `op` is spawn, attached or terminate.
+pub fn control(id: u64, generation: u64, op: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Text::new();
+    body.raw(b"{\"v\":1,\"kind\":\"request\",\"id\":");
+    body.counter(id);
+    body.raw(b",\"generation\":");
+    body.counter(generation);
+    body.raw(b",\"payload\":{\"op\":");
+    body.string(op);
+    if op == b"spawn" {
+        body.raw(b",\"role\":\"worker\"");
+    }
+    body.raw(b"}}");
+    frame::frame(&body.bytes)
+}
