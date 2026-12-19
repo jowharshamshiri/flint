@@ -42,6 +42,8 @@ grep -qw avx2 /proc/cpuinfo || fail "the processor lacks AVX2, which Rattle's to
 coreutils=$(ls --version | sed -En '1s/.* ([0-9]+)\.([0-9]+)$/\1 \2/p')
 read -r major minor <<< "$coreutils"
 ((major > 8 || (major == 8 && minor >= 31))) || fail "GNU coreutils 8.31 or later is needed"
+read -r major minor < <(git --version | sed -En 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
+((major > 2 || (major == 2 && minor >= 42))) || fail "Git 2.42 or later is needed, for git archive --mtime"
 echo "$(uname -srm), $(nproc) processors, $(awk '/^MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)"
 echo "gcc: $(gcc --version | sed -n 1p)"
 echo "flint: $(git -C "$FLINT_ROOT" rev-parse HEAD)$(git -C "$FLINT_ROOT" diff --quiet HEAD -- . ':!toolchain/rattle' || echo ' (with changes)')"

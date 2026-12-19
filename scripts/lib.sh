@@ -59,7 +59,14 @@ validate_lock() {
       field_problem($e; "build_flags"; (.build_flags | type) == "array" and all(.build_flags[]; type == "string"); "must be a list of strings"),
       field_problem($e; "build_flags"; (.kind as $k | $built | index($k)) == null or (.build_flags | length) > 0; "must say how a \(.kind) is built"),
       field_problem($e; "origin"; .origin == "chosen" or .origin == "toolchain"; "must be chosen or toolchain"),
-      field_problem($e; "commit"; (.commit == null) or (.commit | test("^[0-9a-f]{40}$")); "must be a full commit id")
+      field_problem($e; "commit"; (.commit == null) or (.commit | test("^[0-9a-f]{40}$")); "must be a full commit id"),
+      field_problem($e; "repository"; (.kind != "standard" and .kind != "test-suite") or .repository != null;
+        "must name the Git repository of a snapshot"),
+      field_problem($e; "repository"; .repository == null or (.repository | test("^https://[^ ]+\\.git$"));
+        "must be an https Git URL"),
+      field_problem($e; "url"; .repository == null or .url == .repository; "of a Git snapshot must be its repository"),
+      field_problem($e; "tree"; .repository == null or (.commit != null and (.tree | type) == "string" and (.tree | test("^[0-9a-f]{40}$")));
+        "of a Git snapshot must be its commit'"'"'s full tree id")
     )' "$DEPS_LOCK")
   [ -z "$problems" ] || fail "deps.lock is not valid:
 $problems"
@@ -101,12 +108,56 @@ acquire() {
   mv "$part" "$target"
 }
 
-# Acquires every entry of deps.lock that has a file to fetch.
+# snapshot NAME REPOSITORY COMMIT TREE OUTPUT: writes a Git snapshot as a tar file. A host's generated archives of a
+# commit are not stable (export-subst expands names of branches that move), so a snapshot is the commit's tree,
+# fetched with Git, checked against its id, and written by git archive with no commit (so nothing is substituted)
+# and modification time 0. Git 2.42 or later is needed for --mtime.
+snapshot() {
+  local name=$1 repository=$2 commit=$3 tree=$4 output=$5 mirror attempt
+  mirror=$(mktemp -d "$FLINT_CACHE/downloads/git.XXXXXX")
+  git -C "$mirror" init --quiet --bare
+  for attempt in 1 2 3 4 5; do
+    git -C "$mirror" fetch --quiet --depth 1 --no-tags "$repository" "$commit" && break
+    [ "$attempt" != 5 ] || { rm -rf "$mirror"; fail "could not fetch $commit from $repository"; }
+    sleep $((attempt * 60))
+  done
+  [ "$(git -C "$mirror" rev-parse --verify "$commit^{commit}")" = "$commit" ] ||
+    { rm -rf "$mirror"; fail "$repository has no commit $commit"; }
+  [ "$(git -C "$mirror" rev-parse "$commit^{tree}")" = "$tree" ] ||
+    { rm -rf "$mirror"; fail "$repository's commit $commit does not have the tree $tree that deps.lock records"; }
+  git -C "$mirror" archive --format=tar --mtime='1970-01-01 00:00:00 +0000' --prefix="$name/" "$tree" > "$output" ||
+    { rm -rf "$mirror"; fail "could not write the snapshot of $name"; }
+  rm -rf "$mirror"
+}
+
+# acquire_snapshot NAME REPOSITORY COMMIT TREE SHA256: puts the snapshot into the repository cache, unless it is there,
+# and fails if its SHA-256 is another.
+acquire_snapshot() {
+  local name=$1 sha256=$5 target part got
+  target=$(stored "$sha256")
+  if [ -f "$target" ]; then
+    echo "$sha256  $target" | sha256sum --check --status || fail "the cached snapshot of $name is corrupt: $target"
+    return
+  fi
+  mkdir -p "$(dirname "$target")" "$FLINT_CACHE/downloads"
+  part=$(mktemp "$FLINT_CACHE/downloads/part.XXXXXX")
+  snapshot "$1" "$2" "$3" "$4" "$part"
+  got=$(sha256sum "$part" | cut -d' ' -f1)
+  [ "$got" = "$sha256" ] || { rm -f "$part"; fail "the snapshot of $name has SHA-256 $got, but deps.lock records $sha256"; }
+  mv "$part" "$target"
+}
+
+# Acquires every entry of deps.lock that has a file to fetch: a Git snapshot by its tree, any other by its URL.
 acquire_all() {
-  local name url sha256
-  while IFS=$'\t' read -r name url sha256; do
-    acquire "$url" "$sha256"
-  done < <(lock '.entries[] | select(.kind != "toolchain") | [.name, .url, .sha256] | @tsv')
+  local name url sha256 repository commit tree
+  while IFS=$'\t' read -r name url sha256 repository commit tree; do
+    if [ -n "$repository" ]; then
+      acquire_snapshot "$name" "$repository" "$commit" "$tree" "$sha256"
+    else
+      acquire "$url" "$sha256"
+    fi
+  done < <(lock '.entries[] | select(.kind != "toolchain")
+    | [.name, .url, .sha256, .repository // "", .commit // "", .tree // ""] | @tsv')
 }
 
 # Writes the machine's Bazel settings: the repository cache, the download policy, Bazel's output root and the
