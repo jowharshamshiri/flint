@@ -3,7 +3,8 @@
 # launcher, for isolated_child), reads the frame that it answers with, and checks what the probe reports.
 set -euo pipefail
 
-probe=$1 program=$2 launcher=${3:-}
+# The paths are made whole, since run() starts the program from the test's scratch folder.
+probe=$1 program=$(realpath "$2") launcher=${3:+$(realpath "$3")}
 work=${TEST_TMPDIR:?Bazel sets TEST_TMPDIR}
 fail() { echo "FAIL $probe: $*" >&2; exit 1; }
 

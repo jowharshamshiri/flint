@@ -51,14 +51,16 @@ static void write_file(const char *path, const char *text) {
 }
 
 // The system calls that a proved program may make: those that Rattle's runtime and std make for the probes'
-// operations (memory, threads, signals, descriptors, time, entropy, resource accounting).
+// operations (memory, threads, signals, descriptors, time, entropy, resource accounting). sysinfo, getrlimit and
+// sched_yield are the calls that Rattle's model of Linux reserves for the runtime (logic/linux/calls, left_out);
+// the runtime reads sysinfo as a program starts.
 static const int allowed[] = {
     SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_pwrite64, SYS_close, SYS_fstat, SYS_lseek,
     SYS_mmap, SYS_munmap, SYS_mprotect, SYS_madvise, SYS_brk, SYS_futex, SYS_rt_sigaction, SYS_rt_sigprocmask,
     SYS_rt_sigreturn, SYS_sigaltstack, SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl,
     SYS_getpid, SYS_gettid, SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid, SYS_prctl, SYS_clock_gettime,
     SYS_clock_getres, SYS_clock_nanosleep, SYS_nanosleep, SYS_getrandom, SYS_getrusage, SYS_prlimit64,
-    SYS_sched_getaffinity, SYS_sched_yield, SYS_exit, SYS_exit_group, SYS_tgkill,
+    SYS_sched_getaffinity, SYS_sched_yield, SYS_sysinfo, SYS_getrlimit, SYS_exit, SYS_exit_group, SYS_tgkill,
 };
 
 // Calls that the child must not make, answered with EPERM so that a program sees the refusal.
