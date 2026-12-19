@@ -20,3 +20,7 @@ def flint_runtime(name, supervisor = "//crates/supervisor", worker = "//crates/w
         ]),
         **kwargs
     )
+
+def runtime_files(runtime):
+    """The files of the runtime folder that the `flint_runtime` labelled RUNTIME assembles: data for a test."""
+    return [runtime + "/flint", runtime + "/libexec/flint-supervisor", runtime + "/libexec/flint-worker"]

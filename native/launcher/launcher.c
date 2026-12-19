@@ -94,12 +94,12 @@ static _Noreturn void startup_failed(const char *what) {
 // What the Rattle runtime and std make for the supervisor's and worker's operations: memory, signals, descriptors
 // already open, time, entropy and resource accounting.
 static const int common_allowed[] = {
-    SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_close, SYS_fstat, SYS_lseek, SYS_munmap, SYS_madvise,
+    SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_close, SYS_fstat, SYS_lseek, SYS_munmap, SYS_mremap, SYS_madvise,
     SYS_brk, SYS_futex, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
-    SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl, SYS_getpid, SYS_gettid, SYS_getuid,
+    SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl, SYS_getpid, SYS_getppid, SYS_gettid, SYS_getuid,
     SYS_geteuid, SYS_getgid, SYS_getegid, SYS_prctl, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
     SYS_nanosleep, SYS_getrandom, SYS_getrusage, SYS_prlimit64, SYS_sched_getaffinity, SYS_sched_yield, SYS_poll,
-    SYS_ppoll, SYS_exit, SYS_exit_group, SYS_tgkill,
+    SYS_ppoll, SYS_exit, SYS_exit_group, SYS_tgkill, SYS_sysinfo, SYS_getrlimit,
 };
 
 // What the supervisor needs beyond that: reading the configuration and CA bundle, and the FIFOs of its children.

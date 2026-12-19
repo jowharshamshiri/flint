@@ -2,7 +2,7 @@
 # The harness of flint's lifecycle tests: source it. It runs a runtime folder's `flint` (runtime/package.bzl) as
 # a coprocess and talks JSON Lines to it.
 #
-#   start RUNTIME CONFIG   starts `RUNTIME/flint run --config CONFIG`; FLINT_PID is the launcher's pid
+#   start RUNTIME CONFIG   starts `RUNTIME/flint run --config CONFIG`; LAUNCHER_PID is the launcher's pid
 #   send LINE              writes one line to its standard input
 #   receive                reads one line of its standard output into REPLY, waiting at most 10 s
 #   finish                 closes its input and waits for it; STATUS is its exit status
@@ -33,8 +33,11 @@ config() {
 start() {
   : > "$STDERR_FILE"
   coproc FLINT { exec "$1/flint" run --config "$2" 2> "$STDERR_FILE"; }
-  FLINT_PID=$FLINT_PID
+  LAUNCHER_PID=$FLINT_PID
+  # Bash may drop FLINT once the coprocess ends, so the test keeps copies; the originals are closed, so that
+  # closing FLINT_IN is the end of flint's input.
   exec {FLINT_IN}>&"${FLINT[1]}" {FLINT_OUT}<&"${FLINT[0]}"
+  eval "exec ${FLINT[1]}>&- ${FLINT[0]}<&-"
 }
 
 send() {
@@ -49,7 +52,7 @@ receive() {
 finish() {
   exec {FLINT_IN}>&-
   STATUS=0
-  wait "$FLINT_PID" || STATUS=$?
+  wait "$LAUNCHER_PID" || STATUS=$?
 }
 
 children() {

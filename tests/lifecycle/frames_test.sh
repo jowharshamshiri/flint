@@ -18,7 +18,7 @@ declare -A says=(
 for argument; do
   name=${argument%%=*}
   start_ready "$(runtime "${argument#*=}")" "$work/flint.json"
-  worker=$(worker_of "$FLINT_PID")
+  worker=$(worker_of "$LAUNCHER_PID")
   [ -n "$worker" ] || fail "$name: no worker is running"
   send '{"id":"1","method":"viewport","params":{"width":800,"height":600}}'
   receive

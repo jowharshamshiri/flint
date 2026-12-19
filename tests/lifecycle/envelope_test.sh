@@ -91,13 +91,13 @@ receive
 echo "PASS viewport_applied"
 
 # An oversized line: one bounded error, then the connection closes and every child ends.
-kids=$(children "$FLINT_PID")
+kids=$(children "$LAUNCHER_PID")
 { head -c $((16 * 1024 * 1024 + 1)) /dev/zero | tr '\0' 'a'; } >&"$FLINT_IN" 2> /dev/null || true
 receive
 [ "$REPLY" = '{"id":null,"ok":false,"error":{"code":"INVALID_REQUEST","message":"a line must be at most 16 MiB; the connection is closed"}}' ] ||
   fail "an oversized line was answered $REPLY"
 STATUS=0
-wait "$FLINT_PID" || STATUS=$?
+wait "$LAUNCHER_PID" || STATUS=$?
 [ "$STATUS" = 0 ] || fail "an oversized line ended flint with $STATUS, not 0"
 gone_within 2 $kids || fail "children outlived flint: $kids"
 echo "PASS oversized_line"
