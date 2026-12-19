@@ -1,0 +1,250 @@
+//! The network broker (docs/specification.md §4, §7 Request, D11, F01, F02, F13, §12 S02): every request the
+//! browser makes goes through here. The allowlist authorizes its URL before anything is sent for it, even a DNS
+//! query; its host's addresses must be ones that S02 permits, and the network helper connects to those and no
+//! others; its cookies come from the jar and its response's go into it; and each redirect is authorized again
+//! before it is requested, at most ten in a chain. The helper decides nothing, and every reply of it is checked.
+
+use crate::child::{self, Broken, Child, Launcher};
+use crate::os;
+use policy::allow::Allowlist;
+use policy::host::Host;
+use policy::url::{self, Url};
+use session::cookie::{Context, Jar};
+use session::site;
+use std::vec::Vec;
+use transport::exchange::{self, Destination, Fetch, Header, Method};
+use transport::route::{self, Route};
+use wire::errors::Code;
+use wire::ipc::{Role, Violation};
+
+/// The network helper's generation, for the launcher's names: no document ever has it.
+pub const NETWORK_GENERATION: u64 = u64::MAX;
+
+/// flint's own User-Agent: it says what it is (§2).
+const USER_AGENT: &[u8] = b"flint/1.0.0";
+const ACCEPT_DOCUMENT: &[u8] = b"text/html,application/xhtml+xml,*/*;q=0.8";
+
+/// Why a request did not get a response.
+#[derive(Clone, Copy)]
+pub enum Failure {
+    /// The allowlist or S02 refused it (POLICY_DENIED); nothing was sent for it.
+    Denied(&'static [u8]),
+    /// The exchange failed: TLS_ERROR, NETWORK_ERROR, TIMEOUT or RESOURCE_LIMIT.
+    Failed(Code, &'static [u8]),
+    /// The network helper broke the internal protocol, crashed or missed the deadline.
+    Broken(Broken),
+}
+
+/// The document that a navigation fetched.
+#[derive(Drop)]
+pub struct Fetched {
+    pub url: Url,
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+pub struct Broker {
+    /// The network helper; none after it broke, until `restart`.
+    network: Option<Child>,
+    allow: Allowlist,
+    /// The allowed origins, serialized, as snapshots check them.
+    pub allowed: Vec<Vec<u8>>,
+    pub jar: Jar,
+}
+
+/// Starts a network helper and gives it its trust roots.
+#[unconfined]
+fn helper(launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -> Result<Child, Broken> {
+    let mut network = child::spawn(launcher, NETWORK_GENERATION, Role::Network)?;
+    let reply = match network.request(&exchange::trust_payload(ca_bundle), deadline) {
+        Ok(reply) => reply,
+        Err(broken) => {
+            let _ = child::terminate(launcher, network);
+            return Err(broken);
+        }
+    };
+    if exchange::failure(&reply).is_some() {
+        let _ = child::terminate(launcher, network);
+        return Err(Broken::Refused);
+    }
+    Ok(network)
+}
+
+/// Starts the broker: its network helper, and an allowlist of `allowed`.
+#[unconfined]
+pub fn start(launcher: &mut Launcher, allowed: Vec<Vec<u8>>, ca_bundle: &[u8], deadline: u64) -> Result<Broker, Broken> {
+    let network = helper(launcher, ca_bundle, deadline)?;
+    let mut allow = Allowlist::new();
+    for origin in allowed.as_slice() {
+        allow.add(origin.as_slice());
+    }
+    Ok(Broker { network: Some(network), allow, allowed, jar: Jar::new() })
+}
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+impl Broker {
+    /// Ends the network helper.
+    #[unconfined]
+    pub fn stop(self, launcher: &mut Launcher) -> bool {
+        let Broker { network, allow: _, allowed: _, jar: _ } = self;
+        match network {
+            Some(network) => child::terminate(launcher, network).is_ok(),
+            None => true,
+        }
+    }
+
+    /// Ends the network helper, if it is still there, and starts another, which takes the trust roots again. The
+    /// jar and the allowlist stay.
+    #[unconfined]
+    pub fn restart(&mut self, launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -> bool {
+        if let Some(old) = self.network.take() {
+            if child::terminate(launcher, old).is_err() {
+                return false;
+            }
+        }
+        match helper(launcher, ca_bundle, deadline) {
+            Ok(network) => {
+                // `take` above left none; were one there, it would be ended too.
+                if let Some(stray) = self.network.replace(network) {
+                    let _ = child::terminate(launcher, stray);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The network helper. A request that breaks the helper's protocol takes it away (the caller restarts it).
+    fn helper(&mut self) -> Result<&mut Child, Failure> {
+        match self.network.as_mut() {
+            Some(network) => Ok(network),
+            None => Err(Failure::Broken(Broken::Ended)),
+        }
+    }
+
+    /// The addresses that `url`'s host may be reached at: the literal address itself, or every address that
+    /// resolving the domain gives, each one permitted (§12 S02).
+    #[unconfined]
+    fn addresses(&mut self, url: &Url, deadline: u64) -> Result<Vec<Vec<u8>>, Failure> {
+        let Some(host) = &url.host else { return Err(Failure::Denied(b"the URL has no host")) };
+        let found = match route::route(url) {
+            Some(Route::Literal(address)) => {
+                let mut one = Vec::new();
+                one.push(address);
+                one
+            }
+            Some(Route::Resolve(name)) => {
+                let reply = match self.helper()?.request(&exchange::resolve_payload(name.as_slice()), deadline) {
+                    Ok(reply) => reply,
+                    Err(broken) => return Err(Failure::Broken(broken)),
+                };
+                if let Some(code) = exchange::failure(&reply) {
+                    return Err(Failure::Failed(code, b"the host's name did not resolve"));
+                }
+                match exchange::resolved(&reply) {
+                    Some(addresses) => addresses,
+                    None => return Err(Failure::Broken(Broken::Violation(Violation::Malformed))),
+                }
+            }
+            None => return Err(Failure::Denied(b"the URL's host is not one the network can reach")),
+        };
+        match route::permitted(host, found.as_slice()) {
+            Some(texts) => Ok(texts),
+            None => Err(Failure::Denied(match host {
+                Host::Domain(_) => b"the host resolves to an address that is not public (private, loopback or link-local)",
+                _ => b"the address is link-local, unspecified or multicast",
+            })),
+        }
+    }
+
+    /// Fetches a document for a top-level navigation by the caller: GET, following redirects.
+    #[unconfined]
+    pub fn navigate(&mut self, url: Url, deadline: u64) -> Result<Fetched, Failure> {
+        let mut current = url;
+        let mut method = Method::Get;
+        let mut redirects: u8 = 0;
+        // The caller starts the navigation, as a user would; a redirect from another site makes the rest of the
+        // chain cross-site, for SameSite cookies.
+        let mut chain_same_site = true;
+        loop {
+            if let Err(denial) = self.allow.authorize(&current) {
+                return Err(Failure::Denied(denial.message()));
+            }
+            let addresses = self.addresses(&current, deadline)?;
+            let now = os::now_s();
+            let context = Context { http: true, same_site: chain_same_site, top_level: true, safe_method: method.is_safe() };
+            let mut headers: Vec<Header> = Vec::new();
+            headers.push(Header { name: owned(b"User-Agent"), value: owned(USER_AGENT) });
+            headers.push(Header { name: owned(b"Accept"), value: owned(ACCEPT_DOCUMENT) });
+            let cookies = self.jar.header(&current, now, context);
+            if cookies.len() > 0 {
+                headers.push(Header { name: owned(b"Cookie"), value: cookies });
+            }
+            let Some(source_origin) = current.origin() else { return Err(Failure::Denied(b"the URL has no origin")) };
+            let fetch = Fetch {
+                source_origin,
+                url: current.serialize(false),
+                method,
+                headers,
+                body: Vec::new(),
+                destination: Destination::Document,
+                redirect_count: redirects,
+                deadline_ms: deadline,
+                addresses,
+                max_body: exchange::MAX_BODY_BYTES,
+            };
+            let payload = exchange::fetch_payload(&fetch);
+            let streamed = match self.helper()?.exchange(&payload, deadline, exchange::MAX_BODY_BYTES as usize) {
+                Ok(streamed) => streamed,
+                Err(broken) => return Err(Failure::Broken(broken)),
+            };
+            if let Some(code) = exchange::failure(&streamed.reply) {
+                return Err(Failure::Failed(code, b"the request failed"));
+            }
+            let response = match exchange::response(&streamed.reply) {
+                Ok(response) => response,
+                Err(exchange::Unbelievable::Headers) => {
+                    return Err(Failure::Failed(Code::ResourceLimit, b"the response's headers exceed 64 KiB"));
+                }
+                Err(exchange::Unbelievable::Malformed) => {
+                    return Err(Failure::Broken(Broken::Violation(Violation::Malformed)));
+                }
+            };
+            if let Some(code) = streamed.failed {
+                return Err(Failure::Failed(code, b"the response's body did not arrive whole"));
+            }
+            // Its cookies are stored even if it redirects.
+            for header in response.headers.as_slice() {
+                if route::same_name(header.name.as_slice(), b"set-cookie") {
+                    let _ = self.jar.set(&current, header.value.as_slice(), now, context);
+                }
+            }
+            let location = route::header(response.headers.as_slice(), b"location");
+            let Some(target) = location else {
+                return Ok(Fetched { url: current, status: response.status, body: streamed.body });
+            };
+            if !route::is_redirect(response.status) {
+                return Ok(Fetched { url: current, status: response.status, body: streamed.body });
+            }
+            if redirects >= route::MAX_REDIRECTS {
+                return Err(Failure::Failed(Code::NetworkError, b"the navigation was redirected more than 10 times"));
+            }
+            let mut next = match url::parse(target, Some(&current)) {
+                Ok(next) => next,
+                Err(_) => return Err(Failure::Failed(Code::NetworkError, b"a redirect's Location is not a URL")),
+            };
+            if next.fragment.is_none() {
+                next.fragment = current.fragment.clone();
+            }
+            chain_same_site = chain_same_site && site::same_site(&current, &next);
+            method = route::redirect_method(response.status, method);
+            redirects += 1;
+            current = next;
+        }
+    }
+}

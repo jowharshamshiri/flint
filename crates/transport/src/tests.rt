@@ -1,0 +1,185 @@
+//! The transport crate's tests: base64, the fetch payload, what the helper's replies are taken to mean (and which
+//! are not believed), which addresses a host may be reached at (§12 S02), and redirects.
+
+use crate::base64;
+use crate::exchange::{self, Destination, Fetch, Header, Method, Unbelievable};
+use crate::route::{self, Route};
+use policy::address::Address;
+use policy::host::Host;
+use policy::url;
+use std::vec::Vec;
+use wire::errors::Code;
+use wire::ipc::{self, Frame};
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+#[partial]
+fn frame(kind: &[u8], payload: &[u8]) -> Frame {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"{\"v\":1,\"kind\":\"");
+    body.extend_from_slice(kind);
+    body.extend_from_slice(b"\",\"id\":\"1\",\"generation\":\"0\",\"payload\":");
+    body.extend_from_slice(payload);
+    body.extend_from_slice(b"}");
+    ipc::parse(body).ok().unwrap()
+}
+
+#[test]
+#[partial]
+fn base64_round_trips_and_refuses_what_is_not_canonical() {
+    let mut all = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        all[i] = i as u8;
+        i += 1;
+    }
+    // Every remainder of three: 252, 253, 254, 255 and 256 bytes.
+    assert!(round_trips(&all[..252]) && round_trips(&all[..253]) && round_trips(&all[..254]));
+    assert!(round_trips(&all[..255]) && round_trips(&all[..256]));
+    let mut empty: Vec<u8> = Vec::new();
+    base64::push(&mut empty, b"");
+    assert!(empty.len() == 0 && base64::decode(b"").unwrap().len() == 0);
+    assert!(base64::decode(b"aGk=").unwrap().as_slice() == b"hi");
+    assert!(base64::decode(b"aGl=").is_none());
+    assert!(base64::decode(b"aGk").is_none());
+    assert!(base64::decode(b"a=k=").is_none());
+    assert!(base64::decode(b"aG k").is_none());
+    assert!(base64::decode(b"aGk=aGk=").is_none());
+}
+
+#[test]
+#[partial]
+fn a_fetch_is_written_as_ipc_v1_says() {
+    let mut headers: Vec<Header> = Vec::new();
+    headers.push(Header { name: owned(b"Cookie"), value: owned(b"a=\"1\"") });
+    let mut addresses: Vec<Vec<u8>> = Vec::new();
+    addresses.push(owned(b"127.0.0.1"));
+    addresses.push(owned(b"::1"));
+    let fetch = Fetch {
+        source_origin: owned(b"https://127.0.0.1:8443"),
+        url: owned(b"https://127.0.0.1:8443/a?b"),
+        method: Method::Post,
+        headers,
+        body: owned(b"hi"),
+        destination: Destination::Document,
+        redirect_count: 2,
+        deadline_ms: 12345,
+        addresses,
+        max_body: 1000,
+    };
+    assert!(exchange::fetch_payload(&fetch).as_slice() == b"{\"fetch\":{\"sourceOrigin\":\"https://127.0.0.1:8443\",\"url\":\"https://127.0.0.1:8443/a?b\",\"method\":\"POST\",\"headers\":[[\"Cookie\",\"a=\\\"1\\\"\"]],\"body\":\"aGk=\",\"destination\":\"document\",\"redirectCount\":2,\"deadlineMs\":\"12345\",\"addresses\":[\"127.0.0.1\",\"::1\"],\"maxBodyBytes\":1000}}");
+    assert!(exchange::resolve_payload(b"localhost").as_slice() == b"{\"resolve\":{\"host\":\"localhost\"}}");
+    assert!(exchange::trust_payload(b"pem").as_slice() == b"{\"trust\":{\"bundle\":\"cGVt\"}}");
+}
+
+#[test]
+#[partial]
+fn replies_are_believed_only_as_ipc_v1_says() {
+    let good = frame(b"reply", b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":302,\"url\":\"https://a.example/\",\"headers\":[[\"Location\",\"/b\"],[\"Set-Cookie\",\"a=1\"],[\"set-cookie\",\"b=2\"]]}}");
+    let response = exchange::response(&good).ok().unwrap();
+    assert!(response.status == 302 && response.url.as_slice() == b"https://a.example/");
+    assert!(response.headers.len() == 3);
+    assert!(route::header(response.headers.as_slice(), b"location").unwrap() == b"/b");
+    assert!(route::header(response.headers.as_slice(), b"SET-COOKIE").unwrap() == b"a=1");
+    assert!(route::header(response.headers.as_slice(), b"Content-Type").is_none());
+    // A status outside 100 to 599, a member the schema does not have, a header that is not a pair of strings.
+    let status = frame(b"reply", b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":600,\"url\":\"x\",\"headers\":[]}}");
+    assert!(exchange::response(&status).err() == Some(Unbelievable::Malformed));
+    let extra = frame(b"reply", b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":200,\"url\":\"x\",\"headers\":[],\"body\":\"\"}}");
+    assert!(exchange::response(&extra).err() == Some(Unbelievable::Malformed));
+    let pair = frame(b"reply", b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":200,\"url\":\"x\",\"headers\":[[\"a\",1]]}}");
+    assert!(exchange::response(&pair).err() == Some(Unbelievable::Malformed));
+    let failed = frame(b"reply", b"{\"ok\":false,\"error\":{\"code\":\"TLS_ERROR\",\"message\":\"no\"}}");
+    assert!(exchange::response(&failed).err() == Some(Unbelievable::Malformed));
+    assert!(exchange::failure(&failed) == Some(Code::TlsError));
+    // Headers over 64 KiB.
+    let mut big: Vec<u8> = owned(b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":200,\"url\":\"x\",\"headers\":[[\"X-Big\",\"");
+    let mut i = 0;
+    while i < exchange::MAX_HEADER_BYTES {
+        big.push(b'v');
+        i += 1;
+    }
+    big.extend_from_slice(b"\"]]}}");
+    assert!(exchange::response(&frame(b"reply", big.as_slice())).err() == Some(Unbelievable::Headers));
+    let chunk = frame(b"chunk", b"{\"sequence\":\"0\",\"bytes\":\"aGk=\",\"eof\":true}");
+    assert!(exchange::chunk_bytes(&chunk).unwrap().as_slice() == b"hi");
+}
+
+#[test]
+#[partial]
+fn resolutions_name_addresses_only() {
+    let reply = frame(b"reply", b"{\"ok\":true,\"streamed\":false,\"result\":{\"addresses\":[\"93.184.216.34\",\"2606:2800:220:1:248:1893:25c8:1946\",\"::ffff:10.0.0.1\"]}}");
+    let addresses = exchange::resolved(&reply).unwrap();
+    assert!(addresses.len() == 3);
+    assert!(addresses.as_slice()[0] == Address::V4(0x5db8_d822));
+    assert!(addresses.as_slice()[2] == Address::V6([0, 0, 0, 0, 0, 0xffff, 0x0a00, 1]));
+    // Not addresses, none, or IPv4 written other than dotted decimal.
+    assert!(exchange::resolved(&frame(b"reply", b"{\"ok\":true,\"streamed\":false,\"result\":{\"addresses\":[\"example.com\"]}}")).is_none());
+    assert!(exchange::resolved(&frame(b"reply", b"{\"ok\":true,\"streamed\":false,\"result\":{\"addresses\":[]}}")).is_none());
+    assert!(exchange::resolved(&frame(b"reply", b"{\"ok\":true,\"streamed\":false,\"result\":{\"addresses\":[\"0x7f.1\"]}}")).is_none());
+    assert!(exchange::address_text(Address::V6([0, 0, 0, 0, 0, 0, 0, 1])).as_slice() == b"::1");
+    assert!(exchange::address_text(Address::V4(0x7f00_0001)).as_slice() == b"127.0.0.1");
+}
+
+#[test]
+#[partial]
+fn a_domain_reaches_only_public_addresses() {
+    let domain = Host::Domain(owned(b"example.com"));
+    let public = Address::V4(0x5db8_d822);
+    let private = Address::V4(0x0a00_0001);
+    let mut both: Vec<Address> = Vec::new();
+    both.push(public);
+    both.push(private);
+    // One address that is not public refuses the whole name.
+    assert!(route::permitted(&domain, both.as_slice()).is_none());
+    let mut only_public: Vec<Address> = Vec::new();
+    only_public.push(public);
+    let texts = route::permitted(&domain, only_public.as_slice()).unwrap();
+    assert!(texts.len() == 1);
+    assert!(texts.as_slice()[0].as_slice() == b"93.184.216.34");
+    let mut loopback: Vec<Address> = Vec::new();
+    loopback.push(Address::V4(0x7f00_0001));
+    assert!(route::permitted(&domain, loopback.as_slice()).is_none());
+    // A literal loopback address that the operator allowed is reached at itself.
+    assert!(route::permitted(&Host::Ipv4(0x7f00_0001), loopback.as_slice()).is_some());
+    let empty: Vec<Address> = Vec::new();
+    assert!(route::permitted(&domain, empty.as_slice()).is_none());
+    match route::route(&url::parse(b"https://example.com/", None).ok().unwrap()) {
+        Some(Route::Resolve(name)) => assert!(name.as_slice() == b"example.com"),
+        _ => assert!(false),
+    }
+    match route::route(&url::parse(b"https://[::1]:8443/", None).ok().unwrap()) {
+        Some(Route::Literal(Address::V6(pieces))) => assert!(pieces == [0, 0, 0, 0, 0, 0, 0, 1]),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn redirects_change_method_as_fetch_says() {
+    assert!(route::is_redirect(301) && route::is_redirect(302) && route::is_redirect(303));
+    assert!(route::is_redirect(307) && route::is_redirect(308));
+    assert!(!route::is_redirect(300) && !route::is_redirect(304) && !route::is_redirect(200));
+    assert!(route::redirect_method(303, Method::Post) == Method::Get);
+    assert!(route::redirect_method(303, Method::Put) == Method::Get);
+    assert!(route::redirect_method(303, Method::Head) == Method::Head);
+    assert!(route::redirect_method(302, Method::Post) == Method::Get);
+    assert!(route::redirect_method(301, Method::Post) == Method::Get);
+    assert!(route::redirect_method(302, Method::Put) == Method::Put);
+    assert!(route::redirect_method(307, Method::Post) == Method::Post);
+    assert!(route::redirect_method(308, Method::Post) == Method::Post);
+}
+
+#[partial]
+fn round_trips(bytes: &[u8]) -> bool {
+    let mut text: Vec<u8> = Vec::new();
+    base64::push(&mut text, bytes);
+    match base64::decode(text.as_slice()) {
+        Some(decoded) => decoded.as_slice() == bytes,
+        None => false,
+    }
+}

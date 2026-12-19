@@ -1,0 +1,352 @@
+//! One HTTP exchange through the network helper (docs/specification.md §7 Request, §8.3; schemas/ipc-v1.json): the
+//! fetch request the supervisor sends, and what the helper's replies mean. The helper decides nothing, so every
+//! field of its reply is checked here before it is believed.
+
+use crate::base64;
+use policy::address::Address;
+use policy::host::{self, Host};
+use std::vec::Vec;
+use wire::errors::Code;
+use wire::ipc::Frame;
+use wire::json::{Document, Kind};
+use wire::text::{self, Text};
+
+/// The most bytes of one response's header names and values (§11).
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// The most decoded bytes of one resource (§11).
+pub const MAX_BODY_BYTES: u32 = 16 * 1024 * 1024;
+/// The most addresses that a resolution may give.
+pub const MAX_ADDRESSES: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl Method {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Method::Get => b"GET",
+            Method::Head => b"HEAD",
+            Method::Post => b"POST",
+            Method::Put => b"PUT",
+            Method::Patch => b"PATCH",
+            Method::Delete => b"DELETE",
+            Method::Options => b"OPTIONS",
+        }
+    }
+
+    /// Safe methods (RFC 9110): those that SameSite=Lax cookies go with on a cross-site navigation.
+    pub fn is_safe(self) -> bool {
+        self == Method::Get || self == Method::Head || self == Method::Options
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Document,
+    Script,
+    Style,
+    Image,
+    Font,
+    Fetch,
+}
+
+impl Destination {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Destination::Document => b"document",
+            Destination::Script => b"script",
+            Destination::Style => b"style",
+            Destination::Image => b"image",
+            Destination::Font => b"font",
+            Destination::Fetch => b"fetch",
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Header {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// A fetch for the network helper: the §7 Request record and where to connect.
+#[derive(Drop)]
+pub struct Fetch {
+    pub source_origin: Vec<u8>,
+    /// The URL, serialized without its fragment.
+    pub url: Vec<u8>,
+    pub method: Method,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub destination: Destination,
+    pub redirect_count: u8,
+    /// Monotonic milliseconds.
+    pub deadline_ms: u64,
+    /// The addresses that the URL's host may be reached at, as text; the helper connects to no other.
+    pub addresses: Vec<Vec<u8>>,
+    pub max_body: u32,
+}
+
+/// The request payload of a fetch: `{"fetch":{...}}`.
+pub fn fetch_payload(fetch: &Fetch) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"fetch\":{");
+    out.key(b"sourceOrigin");
+    out.string(fetch.source_origin.as_slice());
+    out.raw(b",");
+    out.key(b"url");
+    out.string(fetch.url.as_slice());
+    out.raw(b",");
+    out.key(b"method");
+    out.string(fetch.method.name());
+    out.raw(b",");
+    out.key(b"headers");
+    out.raw(b"[");
+    let mut first = true;
+    for header in fetch.headers.as_slice() {
+        if !first {
+            out.raw(b",");
+        }
+        first = false;
+        out.raw(b"[");
+        out.string(header.name.as_slice());
+        out.raw(b",");
+        out.string(header.value.as_slice());
+        out.raw(b"]");
+    }
+    out.raw(b"],");
+    out.key(b"body");
+    let mut encoded: Vec<u8> = Vec::new();
+    encoded.push(b'"');
+    base64::push(&mut encoded, fetch.body.as_slice());
+    encoded.push(b'"');
+    out.raw(encoded.as_slice());
+    out.raw(b",");
+    out.key(b"destination");
+    out.string(fetch.destination.name());
+    out.raw(b",");
+    out.key(b"redirectCount");
+    out.number(fetch.redirect_count as u64);
+    out.raw(b",");
+    out.key(b"deadlineMs");
+    out.counter(fetch.deadline_ms);
+    out.raw(b",");
+    out.key(b"addresses");
+    out.raw(b"[");
+    let mut first_address = true;
+    for address in fetch.addresses.as_slice() {
+        if !first_address {
+            out.raw(b",");
+        }
+        first_address = false;
+        out.string(address.as_slice());
+    }
+    out.raw(b"],");
+    out.key(b"maxBodyBytes");
+    out.number(fetch.max_body as u64);
+    out.raw(b"}}");
+    out.bytes
+}
+
+/// The request payload that resolves `host`.
+pub fn resolve_payload(host: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"resolve\":{\"host\":");
+    out.string(host);
+    out.raw(b"}}");
+    out.bytes
+}
+
+/// The request payload that gives the helper its trust roots.
+pub fn trust_payload(bundle: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"{\"trust\":{\"bundle\":\"");
+    base64::push(&mut out, bundle);
+    out.extend_from_slice(b"\"}}");
+    out
+}
+
+/// A response's head, as the helper's reply gives it.
+#[derive(Drop)]
+pub struct Response {
+    pub status: u16,
+    pub url: Vec<u8>,
+    pub headers: Vec<Header>,
+}
+
+/// Why a reply was not believed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unbelievable {
+    /// Not the reply of ipc-v1.json for this request.
+    Malformed,
+    /// Headers over MAX_HEADER_BYTES.
+    Headers,
+}
+
+fn member_node(document: &Document, object: usize, name: &[u8]) -> Option<wire::json::Node> {
+    document.node(document.member(object, name)?)
+}
+
+/// The code of a reply that failed (`ok` false), or of a chunk that ended a stream in an error.
+pub fn failure(frame: &Frame) -> Option<Code> {
+    let document = &frame.document;
+    let error = document.member(frame.payload, b"error")?;
+    let code = document.node(document.member(error, b"code")?)?;
+    if code.kind != Kind::String {
+        return None;
+    }
+    Code::named(document.text_of(code.span))
+}
+
+/// The result object of a reply that succeeded.
+fn result_of(frame: &Frame) -> Option<usize> {
+    let document = &frame.document;
+    let ok = member_node(document, frame.payload, b"ok")?;
+    if ok.kind != Kind::True {
+        return None;
+    }
+    let result = document.member(frame.payload, b"result")?;
+    let node = document.node(result)?;
+    if node.kind != Kind::Object {
+        return None;
+    }
+    Some(result)
+}
+
+/// The head of a fetch's response, from the helper's successful reply.
+pub fn response(frame: &Frame) -> Result<Response, Unbelievable> {
+    let document = &frame.document;
+    let Some(result) = result_of(frame) else { return Err(Unbelievable::Malformed) };
+    if document.unknown_member(result, &[b"status", b"url", b"headers"]).is_some() {
+        return Err(Unbelievable::Malformed);
+    }
+    let Some(status) = member_node(document, result, b"status") else { return Err(Unbelievable::Malformed) };
+    if status.kind != Kind::Number || status.span.start > status.span.end || status.span.end > frame.source.len() {
+        return Err(Unbelievable::Malformed);
+    }
+    let Some(status) = text::integer(&frame.source[status.span.start..status.span.end], 100, 599) else {
+        return Err(Unbelievable::Malformed);
+    };
+    let Some(url) = member_node(document, result, b"url") else { return Err(Unbelievable::Malformed) };
+    if url.kind != Kind::String {
+        return Err(Unbelievable::Malformed);
+    }
+    let Some(list_at) = document.member(result, b"headers") else { return Err(Unbelievable::Malformed) };
+    let Some(list) = document.node(list_at) else { return Err(Unbelievable::Malformed) };
+    if list.kind != Kind::Array {
+        return Err(Unbelievable::Malformed);
+    }
+    let mut headers: Vec<Header> = Vec::new();
+    let mut bytes: usize = 0;
+    let mut n = 0;
+    while n < list.count {
+        let Some(pair_at) = document.element(list_at, n) else { return Err(Unbelievable::Malformed) };
+        let Some(pair) = document.node(pair_at) else { return Err(Unbelievable::Malformed) };
+        if pair.kind != Kind::Array || pair.count != 2 {
+            return Err(Unbelievable::Malformed);
+        }
+        let Some(name_at) = document.element(pair_at, 0) else { return Err(Unbelievable::Malformed) };
+        let Some(value_at) = document.element(pair_at, 1) else { return Err(Unbelievable::Malformed) };
+        let Some(name) = document.node(name_at) else { return Err(Unbelievable::Malformed) };
+        let Some(value) = document.node(value_at) else { return Err(Unbelievable::Malformed) };
+        if name.kind != Kind::String || value.kind != Kind::String {
+            return Err(Unbelievable::Malformed);
+        }
+        let name_text = document.text_of(name.span);
+        let value_text = document.text_of(value.span);
+        bytes = bytes.saturating_add(name_text.len()).saturating_add(value_text.len());
+        if bytes > MAX_HEADER_BYTES {
+            return Err(Unbelievable::Headers);
+        }
+        let mut name_bytes: Vec<u8> = Vec::new();
+        name_bytes.extend_from_slice(name_text);
+        let mut value_bytes: Vec<u8> = Vec::new();
+        value_bytes.extend_from_slice(value_text);
+        headers.push(Header { name: name_bytes, value: value_bytes });
+        n += 1;
+    }
+    let mut url_bytes: Vec<u8> = Vec::new();
+    url_bytes.extend_from_slice(document.text_of(url.span));
+    Ok(Response { status: status as u16, url: url_bytes, headers })
+}
+
+/// The bytes of a chunk, decoded.
+pub fn chunk_bytes(frame: &Frame) -> Option<Vec<u8>> {
+    let document = &frame.document;
+    let bytes = member_node(document, frame.payload, b"bytes")?;
+    if bytes.kind != Kind::String {
+        return None;
+    }
+    base64::decode(document.text_of(bytes.span))
+}
+
+/// The address that the helper's text names: IPv4 dotted decimal or IPv6.
+pub fn address_of(text: &[u8]) -> Option<Address> {
+    let mut bracketed: Vec<u8> = Vec::new();
+    let mut six = false;
+    for &b in text {
+        if b == b':' {
+            six = true;
+        }
+    }
+    if six {
+        bracketed.push(b'[');
+    }
+    bracketed.extend_from_slice(text);
+    if six {
+        bracketed.push(b']');
+    }
+    match host::parse(bracketed.as_slice(), true) {
+        Ok(Host::Ipv4(address)) => {
+            // Only the canonical dotted form, which is what the helper writes.
+            let mut canonical: Vec<u8> = Vec::new();
+            host::push_ipv4(&mut canonical, address);
+            if canonical.as_slice() == text { Some(Address::V4(address)) } else { None }
+        }
+        Ok(Host::Ipv6(pieces)) => Some(Address::V6(pieces)),
+        _ => None,
+    }
+}
+
+/// The addresses of a resolve reply.
+pub fn resolved(frame: &Frame) -> Option<Vec<Address>> {
+    let document = &frame.document;
+    let result = result_of(frame)?;
+    if document.unknown_member(result, &[b"addresses"]).is_some() {
+        return None;
+    }
+    let list_at = document.member(result, b"addresses")?;
+    let list = document.node(list_at)?;
+    if list.kind != Kind::Array || list.count == 0 || list.count > MAX_ADDRESSES {
+        return None;
+    }
+    let mut out: Vec<Address> = Vec::new();
+    let mut n = 0;
+    while n < list.count {
+        let item = document.node(document.element(list_at, n)?)?;
+        if item.kind != Kind::String {
+            return None;
+        }
+        out.push(address_of(document.text_of(item.span))?);
+        n += 1;
+    }
+    Some(out)
+}
+
+/// An address as the helper reads it.
+pub fn address_text(address: Address) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match address {
+        Address::V4(value) => host::push_ipv4(&mut out, value),
+        Address::V6(pieces) => out.extend_from_slice(wire::origin::ipv6_text(pieces).as_slice()),
+    }
+    out
+}

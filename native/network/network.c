@@ -8,6 +8,7 @@
 //   {"trust":{"bundle":BASE64}}      the PEM trust roots for every HTTPS connection; replied {}
 //   {"resolve":{"host":NAME}}        the addresses of a domain; replied {"addresses":[TEXT, ...]}
 //   {"fetch":REQUEST}                one HTTP exchange, connecting only to REQUEST's addresses
+//   {"selfTest":{}}                  what the helper sees of its isolation (flint --self-test)
 //
 // and `cancel`, which ends a fetch. A fetch is replied {"status","url","headers"} when its response's headers are in,
 // then its decoded body follows as chunks, the last with eof true; a failure before the reply is a reply with ok
@@ -26,6 +27,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -684,6 +687,43 @@ static void serve_fetch(uint64_t id, const struct json *fetch) {
   }
 }
 
+// flint --self-test: what the helper sees of its isolation, each a system call's answer (a negative error number
+// for a refusal). Executing "/" fails whatever the filter says, so the check never replaces the helper.
+static long answer_of(long result) { return result < 0 ? -(long)errno : result; }
+
+static void serve_self_test(uint64_t id) {
+  struct text r = {0};
+  puts_text(&r, "{\"pid\":");
+  put_u64(&r, (uint64_t)getpid());
+  puts_text(&r, ",\"parentPid\":");
+  put_u64(&r, (uint64_t)getppid());
+  puts_text(&r, ",\"uid\":");
+  put_u64(&r, (uint64_t)getuid());
+  char number[32];
+  snprintf(number, sizeof number, "%ld", answer_of(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)));
+  puts_text(&r, ",\"noNewPrivs\":");
+  puts_text(&r, number);
+  int opened = open("/etc/passwd", O_RDONLY | O_CLOEXEC);
+  snprintf(number, sizeof number, "%ld", answer_of(opened));
+  if (opened >= 0) close(opened);
+  puts_text(&r, ",\"openPasswd\":");
+  puts_text(&r, number);
+  char *const no_arguments[] = {NULL};
+  snprintf(number, sizeof number, "%ld", answer_of(execve("/", no_arguments, no_arguments)));
+  puts_text(&r, ",\"exec\":");
+  puts_text(&r, number);
+  int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_in any = {.sin_family = AF_INET};
+  long bound = sock < 0 ? answer_of(sock) : answer_of(bind(sock, (struct sockaddr *)&any, sizeof any));
+  if (sock >= 0) close(sock);
+  snprintf(number, sizeof number, "%ld", bound);
+  puts_text(&r, ",\"bind\":");
+  puts_text(&r, number);
+  puts_text(&r, "}");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
 // Serves one frame. A frame that is not a request or cancel of ipc-v1.json ends the helper with status 2: the
 // supervisor sees its channel end.
 static void serve(const char *body, size_t length) {
@@ -715,6 +755,8 @@ static void serve(const char *body, size_t length) {
       serve_trust(id, only);
     } else if (only->key_length == 7 && memcmp(only->key, "resolve", 7) == 0) {
       serve_resolve(id, only);
+    } else if (only->key_length == 8 && memcmp(only->key, "selfTest", 8) == 0) {
+      serve_self_test(id);
     } else if (only->key_length == 5 && memcmp(only->key, "fetch", 5) == 0) {
       serve_fetch(id, only);
     } else {

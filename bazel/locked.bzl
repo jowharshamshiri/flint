@@ -74,6 +74,7 @@ def _locked_impl(mctx):
         "unicode-bidi-class",
         "unicode-joining-type",
         "public-suffix-list",
+        "ca-bundle",
         "zlib",
         "openssl",
         "nghttp2",

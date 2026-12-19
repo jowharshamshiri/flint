@@ -8,11 +8,11 @@ source "$(dirname "$0")/harness.sh"
 rt=$(runtime "$1")
 plain_config "$work/flint.json"
 
-# Starts flint and records its children: the supervisor and the page worker.
+# Starts flint and records its children: the supervisor, the network helper and the page worker.
 begin() {
   start_ready "$rt" "$work/flint.json"
   kids=$(children "$LAUNCHER_PID")
-  [ "$(wc -w <<< "$kids")" = 2 ] || fail "$1: flint has children \"$kids\", not a supervisor and a worker"
+  [ "$(wc -w <<< "$kids")" = 3 ] || fail "$1: flint has children \"$kids\", not a supervisor, a network helper and a worker"
 }
 
 begin end_of_input

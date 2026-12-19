@@ -1,8 +1,9 @@
 # Process model and wire interfaces
 
-Reference for Flint's interfaces: the processes and how they start, the
-protocols between them, and the `wire` crate that every other crate uses to read and write them. The schemas in
-`schemas/` are the normative form of each message; this page says where each is produced and checked.
+Reference for Flint's interfaces: the processes and how they start,
+the protocols between them, the `wire` crate that every other crate uses to read and write them, and the network
+broker and browser state of `policy`, `transport` and `session`. The schemas in `schemas/` are the normative form of
+each message; this page says where each is produced and checked.
 
 ## Processes
 
@@ -10,18 +11,21 @@ protocols between them, and the `wire` crate that every other crate uses to read
 |---|---|---|---|
 | `flint` | C (`native/launcher`) | the operator's process | the operator |
 | `libexec/flint-supervisor` | proved Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
-| `libexec/flint-worker` | proved Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks |
+| `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
+| `libexec/flint-worker` | proved Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
 
-`flint` finds the other two beside it (`runtime/package.bzl` assembles that layout). It passes the supervisor its
-own arguments, standard input, output and error, an empty environment, and:
+`flint` finds the others beside it, and its data in `resources/` (`runtime/package.bzl` assembles that layout). It
+passes the supervisor its own arguments, standard input, output and error, an empty environment, and:
 
 | Descriptor | What it is |
 |---|---|
 | 3 | the launcher's replies (frames), which the supervisor reads |
 | 4 | the supervisor's control requests (frames), which the launcher reads |
 | 5 | the launcher's private folder: a tmpfs reachable through no path, holding the children's FIFOs |
+| 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
 
-A worker gets its input FIFO as descriptor 0, its output FIFO as 1, `/dev/null` as 2, and nothing else.
+A worker or the network helper gets its input FIFO as descriptor 0, its output FIFO as 1, `/dev/null` as 2, and
+nothing else.
 
 What each process may do is in docs/trust-register.md, "The launcher boundary".
 
@@ -64,8 +68,29 @@ which this is.
 
 What a valid request gets depends on the session's state (`crates/supervisor/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
-`navigate`, `importState` and `exportState` answer `UNSUPPORTED` until the network broker and session store
-are part of the build.
+`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). The methods of a document's
+own (`query` to `screenshot`, `console`) answer `UNSUPPORTED` in Ready until the DOM, layout and script are part of the build.
+
+### Navigation and state
+
+`navigate` takes an absolute URL (`INVALID_REQUEST` otherwise) and fetches it through the network broker
+(`crates/supervisor/src/broker.rt`), following up to 10 redirects. The document is committed once all of it has
+arrived: a new generation with a fresh worker, a history entry, and Ready. `back` and `forward` reload the history
+entry before or after (`NO_HISTORY` at either end), and `reload` the current one, each as a new generation.
+
+| A navigation | is answered | and the session |
+|---|---|---|
+| whose URL, or any redirect's, the allowlist refuses: another scheme, credentials, another origin | `POLICY_DENIED`, before anything is sent for that URL | is as it was |
+| to a domain that resolves to any address that is not public, or to a literal address that is link-local, unspecified or multicast (§12 S02) | `POLICY_DENIED` | is as it was |
+| that fails in TLS, in the network, by its deadline, or over a limit | `TLS_ERROR`, `NETWORK_ERROR`, `TIMEOUT` or `RESOURCE_LIMIT` | is Failed, without a document |
+| redirected more than 10 times | `NETWORK_ERROR` | is Failed |
+| that got a response (404 included) | `{url, generation, status}` | is Ready |
+
+Every request carries `User-Agent: flint/1.0.0` and its cookies; every response's `Set-Cookie` is stored, a
+redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.json`): the cookie jar and
+localStorage, in a stable order. `importState` checks the whole snapshot first (version, limits, each origin one
+of `allowOrigins`, each cookie's fields and that an allowed origin could have set it) and replaces the jar and
+localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, naming the field, and nothing changes.
 
 ## Internal protocol (§8.3)
 
@@ -84,7 +109,8 @@ any check is ended through the launcher, and the session becomes Failed (`CHILD_
 | a generation other than the channel's | `Generation` |
 | a chunk over 1 MiB decoded, or a stream over 32 MiB | `Budget` |
 
-A worker may send `reply`, `chunk` and `fatal` (`ipc::Role::Worker`). Later parts add roles and kinds to
+A worker and the network helper may send `reply`, `chunk` and `fatal` (`ipc::Role::Worker`, `Role::Network`); a
+stream's last chunk may carry the `error` it ended in. Later parts add roles and kinds to
 `Role::may_send` and payload checks to `Channel::receive`; nothing else accepts a frame.
 
 ### Launcher control
@@ -94,7 +120,7 @@ ends the run with status 4.
 
 | Request payload | The launcher |
 |---|---|
-| `{"op":"spawn","role":"worker"}` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker on them |
+| `{"op":"spawn","role":"worker"}` or `"network"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, or the network helper, on them |
 | `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends and removes their names |
 | `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it |
 
@@ -110,6 +136,21 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","socket","openRoot"}`, each a system call's answer |
 
 The supervisor sends a viewport command when a worker starts, so the worker knows its surface before the ready line.
+
+### Network helper requests
+
+The network helper's generation is 18446744073709551615 for the launcher; its channel's frames carry generation 0,
+and the supervisor keeps which document asked for each request.
+
+| Payload | Reply result |
+|---|---|
+| `{"trust":{"bundle":BASE64}}` | `{}`: the trust roots for every HTTPS connection (sent once, at start) |
+| `{"resolve":{"host":NAME}}` | `{"addresses":[...]}`: 1 to 32 IPv4 and IPv6 addresses |
+| `{"fetch":{sourceOrigin, url, method, headers, body, destination, redirectCount, deadlineMs, addresses, maxBodyBytes}}` | `{"status","url","headers"}`, streamed: the decoded body follows as chunks |
+| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","openPasswd","exec","bind"}`, each a system call's answer |
+
+A failure before the response is a reply with `ok` false; after it, the last chunk's `error`. `cancel` ends a fetch
+with its last frame. The helper decides nothing (docs/trust-register.md, "The network helper").
 
 ## The `wire` crate
 
@@ -129,3 +170,47 @@ The supervisor sends a viewport command when a worker starts, so the worker know
 Its `#[test]` functions run with `scripts/bazel test //crates/wire:wire_test`; the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
 cases, the lifecycle's signals, and isolation).
+
+## The `policy` crate
+
+`crates/policy` is `#![total]` and proved: URLs and origins, and which requests are allowed (F01, F14, §12 S02).
+
+| Module | Public interface |
+|---|---|
+| `url` | `parse(input, base: Option<&Url>) -> Result<Url, Failure>` (the WHATWG basic URL parser, no state override); `Url {scheme, username, password, host, port, opaque_path, path, query, fragment}`; `serialize(fragment)`, `origin()` (tuple origins; a blob URL's inner origin), `effective_port`, `is_special`, `has_credentials`; `is_special`, `default_port`, `push_decimal` |
+| `host` | `parse(text, special) -> Result<Host, Failure>`; `Host {Domain, Ipv4, Ipv6, Opaque, Empty}`, `serialize`; `push_ipv4` |
+| `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0 (`unicode.rt`, generated from deps.lock by `tables/generate.py`) |
+| `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
+| `address` | `Address {V4, V6}`, `Class`, `class_v4`, `class_v6`, `permits(host, address)`: a domain only at public addresses; a literal address only at itself, never link-local, unspecified or multicast |
+| `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
+
+Tests: `//crates/policy:policy_test`, `//crates/policy:unicode_tables_test`, and `//tests/url:url_test` (WPT's
+urltestdata.json, toascii.json and IdnaTestV2 cases).
+
+## The `transport` crate
+
+`crates/transport` is `#![total]` and proved: the requests the supervisor sends the network helper, what its replies
+mean, and where requests may connect.
+
+| Module | Public interface |
+|---|---|
+| `exchange` | `Fetch`, `fetch_payload`, `resolve_payload`, `trust_payload`; `response(frame) -> Result<Response, Unbelievable>`, `Response {status, url, headers}`, `failure(frame)`, `chunk_bytes(frame)`, `resolved(frame)`, `address_of`, `address_text`; `Method`, `Destination`, `Header`; `MAX_HEADER_BYTES` (64 KiB), `MAX_BODY_BYTES` (16 MiB) |
+| `route` | `route(url) -> Option<Route>` (`Literal` or `Resolve`), `permitted(host, addresses)` (all or none), `header`, `same_name`, `is_redirect`, `redirect_method`, `MAX_REDIRECTS` (10) |
+| `base64` | `decode` (canonical, padded), `push` |
+
+Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:helper_test`.
+
+## The `session` crate
+
+`crates/session` is `#![total]` and proved: the browser state that the supervisor owns (F13).
+
+| Module | Public interface |
+|---|---|
+| `cookie` | `Jar {new, from_parts, set(url, header, now, context) -> Outcome, header(url, now, context), purge}`, `Cookie`, `Context {http, same_site, top_level, safe_method}`, `Outcome {Stored, Ignored, Full}`, `SameSite`, `parse_date`; `MAX_COOKIES` (300), `MAX_NAME_VALUE` (4096), `MAX_AGE` (400 days) |
+| `site` | `suffix_labels`, `is_public_suffix`, `registrable`, `site`, `same_site` over the frozen Public Suffix List (`suffixes.rt`, generated by `tables/generate.py`) |
+| `storage` | `Storage {get, set, remove, clear, length, key, area_size, clear_area}`, `Area {Local, Session}`, `Refusal`; `ORIGIN_QUOTA` (5 MiB), `TOTAL_QUOTA` (16 MiB) |
+| `history` | `History {push, replace, back, forward, current, scroll}`, `Entry`; `MAX_ENTRIES` (100) |
+| `snapshot` | `export(jar, storage) -> Vec<u8>`; `import(document, source, node, allowed, session_size, now) -> Result<(Jar, Storage), Problem>` |
+
+Tests: `//crates/session:session_test`, `//crates/session:suffix_tables_test`; through `flint run`,
+`//tests/navigation:transport_test`, `state_test` and `safety_test` (T01, T05, T06).

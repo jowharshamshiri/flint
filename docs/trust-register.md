@@ -51,7 +51,7 @@ the launcher closes its own ends and removes their names.
 
 | Trusted | Checked by |
 |---|---|
-| The launcher gives the supervisor `no_new_privs`, resource limits, only descriptors 0 to 5, an empty environment and a seccomp filter that refuses the network, process creation and execution, signals to other processes, namespace, mount and filter changes, executable memory and opening a file for writing outside its private folder | Tested, not proved: `flint --self-test` confirms the refusals from inside the supervisor (`supervisor.*` checks; `tests/lifecycle/sandbox_test.sh`) |
+| The launcher gives the supervisor `no_new_privs`, resource limits, only descriptors 0 to 6, an empty environment and a seccomp filter that refuses the network, process creation and execution, signals to other processes, namespace, mount and filter changes, executable memory and opening a file for writing outside its private folder | Tested, not proved: `flint --self-test` confirms the refusals from inside the supervisor (`supervisor.*` checks; `tests/lifecycle/sandbox_test.sh`) |
 | The launcher gives each worker new user, PID, network, mount, IPC, UTS and cgroup namespaces, an empty read-only root, `no_new_privs`, resource limits, only its two FIFOs and `/dev/null`, an empty environment, and a seccomp filter that also refuses every open | Tested, not proved: `flint --self-test` confirms each from inside the proved worker (`worker.*` checks), and `tests/lifecycle/sandbox_test.sh` runs a child in the worker's place that tries a socket, a process, execution, the host's files and executable memory, all refused |
 | The launcher fails closed: if a mechanism is missing it starts nothing and exits 3 | `tests/lifecycle/sandbox_test.sh` runs `flint --self-test` with namespaces, and then seccomp, denied (`tests/children/deny.c`) |
 | The launcher ends every child: on SIGTERM, on the supervisor's end or its broken control frame, and (through `PR_SET_PDEATHSIG`) when it is killed itself | `tests/lifecycle/lifecycle_test.sh` and `frames_test.sh` |
@@ -62,6 +62,27 @@ the launcher closes its own ends and removes their names.
 libcurl, OpenSSL, nghttp2, zlib, libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi, woff2 and brotli (`deps.lock`)
 run only inside the network and codec helpers, outside the proofs and isolated from the supervisor (§3 D08). Their
 outputs are untrusted input to the supervisor and worker (§4, §12).
+
+### The network helper
+
+`native/network` (`libexec/flint-network`) is C over libcurl, OpenSSL, nghttp2 and zlib, built static from
+`deps.lock`'s archives with its flags (`native/network/build_libraries.sh`; curl without proxy, cookie, netrc, HSTS,
+alt-svc, DNS-over-HTTPS or trust-store support). It holds no policy decision: it does what the supervisor's frames
+ask (`schemas/ipc-v1.json`: `trust`, `resolve`, `fetch`, `cancel`) and nothing else. Every decision is the proved
+supervisor side's: which URLs (the allowlist, `crates/policy/src/allow.rt`), which addresses (S02,
+`crates/policy/src/address.rt` and `crates/transport/src/route.rt`), which headers and cookies
+(`crates/session/src/cookie.rt`), which redirects (`crates/supervisor/src/broker.rt`), and the limits. Review of the
+adapter: it parses only the supervisor's frames, follows no redirect, resolves for curl nothing
+(each fetch names its addresses through `CURLOPT_RESOLVE`), reads no environment, and enforces only the limits and
+deadline the fetch gives it.
+
+| Trusted | Checked by |
+|---|---|
+| libcurl and OpenSSL verify a server's chain against the trust roots the supervisor gives, and its host name, for every HTTPS connection, with TLS 1.2 or later | Tested: `tests/network:helper_test` and `tests/navigation:transport_test` see an untrusted chain and a certificate for another host refused with TLS_ERROR, and nothing sent over them |
+| libcurl connects only to the addresses a fetch names, follows no redirect and uses no proxy | Tested: `helper_test` (an address that is not the fixture's reaches nothing; a 302 is returned, not followed), `tests/navigation:safety_test` (proxy variables in flint's environment are not used) |
+| libcurl and zlib decode chunked and gzip bodies and stop at the fetch's body limit | Tested: `helper_test` compares decoded bodies byte for byte and sees a body over its limit end in RESOURCE_LIMIT |
+| The launcher gives the network helper new user, PID, mount, IPC, UTS and cgroup namespaces (the host's network, by design), a read-only root of only the host's resolver files (`/etc/hosts`, `resolv.conf`, `nsswitch.conf`, `host.conf`, `gai.conf`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows Internet sockets but no bind, listen, accept, execution or process creation | Tested, not proved: `flint --self-test` confirms each from inside the helper (`network.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, exec and bind refused) |
+| glibc's statically linked resolver, which reads only those files | The helper's root holds nothing else |
 
 ## The probe launcher
 

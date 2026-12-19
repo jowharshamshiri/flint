@@ -5,7 +5,8 @@
 use crate::os::{self, Fd, Read};
 use std::vec::Vec;
 use wire::frame::Frames;
-use wire::ipc::{self, Channel, Event, Frame, Role, Violation};
+use wire::errors::Code;
+use wire::ipc::{self, Channel, Control, Event, Frame, Role, Violation};
 use wire::text::Text;
 
 /// How long the launcher may take to answer a control request.
@@ -77,7 +78,7 @@ impl Launcher {
 
     /// Sends a control request for `generation` and waits for its reply.
     #[unconfined]
-    pub fn control(&mut self, generation: u64, op: &[u8]) -> Result<(), Broken> {
+    pub fn control(&mut self, generation: u64, op: Control) -> Result<(), Broken> {
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
         let Some(request) = ipc::control(id, generation, op) else { return Err(Broken::Refused) };
@@ -97,8 +98,8 @@ impl Launcher {
     }
 }
 
-/// A worker: its generation, its FIFOs and its channel's state.
-pub struct Worker {
+/// A child (a page worker, or the network helper): its generation, its FIFOs and its channel's state.
+pub struct Child {
     pub generation: u64,
     input: Fd,
     output: Fd,
@@ -115,46 +116,57 @@ fn fifo_name(generation: u64, end: &[u8]) -> Vec<u8> {
     name.bytes
 }
 
-/// Starts a worker of `generation` and connects to it.
+/// Starts a child of `role` for `generation` and connects to it. A worker's channel has its generation; the
+/// network helper serves every generation, and its channel's frames carry generation 0.
 #[unconfined]
-pub fn spawn(launcher: &mut Launcher, generation: u64) -> Result<Worker, Broken> {
-    launcher.control(generation, b"spawn")?;
+pub fn spawn(launcher: &mut Launcher, generation: u64, role: Role) -> Result<Child, Broken> {
+    launcher.control(generation, Control::Spawn(role))?;
     // On a failure the launcher still holds the generation: end it.
     let Some(output) = os::open_fifo(&fifo_name(generation, b"out"), false) else {
-        let _ = launcher.control(generation, b"terminate");
+        let _ = launcher.control(generation, Control::Terminate);
         return Err(Broken::Ended);
     };
     let Some(input) = os::open_fifo(&fifo_name(generation, b"in"), true) else {
         os::close(output);
-        let _ = launcher.control(generation, b"terminate");
+        let _ = launcher.control(generation, Control::Terminate);
         return Err(Broken::Ended);
     };
-    if let Err(broken) = launcher.control(generation, b"attached") {
+    if let Err(broken) = launcher.control(generation, Control::Attached) {
         os::close(output);
         os::close(input);
-        let _ = launcher.control(generation, b"terminate");
+        let _ = launcher.control(generation, Control::Terminate);
         return Err(broken);
     }
-    Ok(Worker {
+    let channel_generation = if role == Role::Network { 0 } else { generation };
+    Ok(Child {
         generation,
         input,
         output,
-        channel: Channel::new(Role::Worker, generation),
+        channel: Channel::new(role, channel_generation),
         frames: Frames::new(),
     })
 }
 
-/// Ends a worker: the launcher kills and reaps it, and its FIFOs are closed.
+/// Ends a child: the launcher kills and reaps it, and its FIFOs are closed.
 #[unconfined]
-pub fn terminate(launcher: &mut Launcher, worker: Worker) -> Result<(), Broken> {
-    let Worker { generation, input, output, channel: _, frames: _ } = worker;
+pub fn terminate(launcher: &mut Launcher, child: Child) -> Result<(), Broken> {
+    let Child { generation, input, output, channel: _, frames: _ } = child;
     os::close(input);
     os::close(output);
-    launcher.control(generation, b"terminate")
+    launcher.control(generation, Control::Terminate)
 }
 
-impl Worker {
-    /// The descriptor to watch for frames that the worker sends unasked.
+/// What a request with a streamed reply came to: its reply's frame, the chunks' decoded bytes, and the code that
+/// its last chunk ended the stream with, if it ended in an error.
+#[derive(Drop)]
+pub struct Streamed {
+    pub reply: Frame,
+    pub body: Vec<u8>,
+    pub failed: Option<Code>,
+}
+
+impl Child {
+    /// The descriptor to watch for frames that the child sends unasked.
     pub fn output_fd(&self) -> u32 {
         self.output.number
     }
@@ -163,11 +175,20 @@ impl Worker {
     /// the chunks of a streamed one. Every frame that arrives meanwhile is checked; the reply's frame is returned.
     #[unconfined]
     pub fn request(&mut self, payload: &[u8], deadline: u64) -> Result<Frame, Broken> {
+        let streamed = self.exchange(payload, deadline, 0)?;
+        Ok(streamed.reply)
+    }
+
+    /// As `request`, keeping up to `max_body` decoded bytes of the chunks; a stream longer than that breaks the
+    /// protocol, as the child was told the limit.
+    #[unconfined]
+    pub fn exchange(&mut self, payload: &[u8], deadline: u64, max_body: usize) -> Result<Streamed, Broken> {
         let Some((id, framed)) = self.channel.request(payload) else { return Err(Broken::Violation(Violation::Id)) };
         if !os::write_all(self.input.number, &framed, deadline) {
             return if os::remaining(deadline) == 0 { Err(Broken::Timeout) } else { Err(Broken::Ended) };
         }
         let mut reply: Option<Frame> = None;
+        let mut body: Vec<u8> = Vec::new();
         loop {
             let frame = next_frame(self.output.number, &mut self.frames, deadline)?;
             match self.channel.receive(&frame) {
@@ -176,17 +197,25 @@ impl Worker {
                         return Err(Broken::Violation(Violation::Id));
                     }
                     if !streamed {
-                        return Ok(frame);
+                        return Ok(Streamed { reply: frame, body, failed: None });
                     }
                     reply = Some(frame);
                 }
-                Ok(Event::Chunk { id: chunked, length: _, eof }) => {
+                Ok(Event::Chunk { id: chunked, length: _, eof, failed }) => {
                     if chunked != id {
                         return Err(Broken::Violation(Violation::Id));
                     }
+                    let Some(bytes) = transport::exchange::chunk_bytes(&frame) else {
+                        return Err(Broken::Violation(Violation::Malformed));
+                    };
+                    if body.len().saturating_add(bytes.len()) > max_body {
+                        return Err(Broken::Violation(Violation::Budget));
+                    }
+                    body.extend_from_slice(&bytes);
                     if eof {
+                        let failed = if failed { transport::exchange::failure(&frame) } else { None };
                         return match reply {
-                            Some(frame) => Ok(frame),
+                            Some(frame) => Ok(Streamed { reply: frame, body, failed }),
                             None => Err(Broken::Violation(Violation::Id)),
                         };
                     }
@@ -197,7 +226,7 @@ impl Worker {
         }
     }
 
-    /// Checks what the worker sent unasked, when its output is ready and no request is open. Anything it sends
+    /// Checks what the child sent unasked, when its output is ready and no request is open. Anything it sends
     /// then is a violation, a fatal report, or the end of its channel; Ok if there was nothing whole to read.
     #[unconfined]
     pub fn unasked(&mut self) -> Result<(), Broken> {

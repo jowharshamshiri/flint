@@ -6,23 +6,26 @@
 //   flint [ARGUMENT...]
 //
 // It starts the proved supervisor, libexec/flint-supervisor beside it, with the same arguments, the caller's
-// standard input, output and error, and three more descriptors:
+// standard input, output and error, and four more descriptors:
 //
 //   3  the launcher's replies, which the supervisor reads
 //   4  the supervisor's control requests, which the launcher reads
 //   5  the launcher's private folder, a detached tmpfs that no path reaches
+//   6  the packaged CA bundle, resources/ca-bundle.pem, read-only
 //
-// The supervisor asks for a child with a control frame (schemas/ipc-v1.json, "Launcher control"); the launcher
-// makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts libexec/flint-worker
-// as an isolated child with the .in FIFO as its standard input and the .out FIFO as its standard output. The
-// supervisor opens the FIFOs through descriptor 5, says that it has, and the launcher then closes its own ends and
-// removes the names. The supervisor asks the launcher to terminate a generation when it retires it, or when the
-// child breaks the protocol.
+// The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
+// launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
+// program, libexec/flint-worker or libexec/flint-network, as an isolated child with the .in FIFO as its standard
+// input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
+// it has, and the launcher then closes its own ends and removes the names. The supervisor asks the launcher to
+// terminate a generation when it retires it, or when the child breaks the protocol.
 //
 // Each child has no_new_privs, resource limits, no descriptor but its own three, and a seccomp filter. A worker
-// also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The
-// filters allow only the system calls of their allowlists, answer the denied calls below with EPERM so that a
-// program sees the refusal, and kill the process for any other call (§12 S01).
+// also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The network
+// helper has the same but for the network, which is the host's, and its read-only root holds only the host's
+// resolver files in /etc; its filter allows Internet sockets but no bind, listen or accept. The filters allow only
+// the system calls of their allowlists, answer the denied calls below with EPERM so that a program sees the
+// refusal, and kill the process for any other call (§12 S01).
 //
 // Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal; 3 if the
 // launcher cannot set up a mechanism that isolation needs, which it names on standard error without starting
@@ -47,7 +50,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -105,6 +110,15 @@ static const int common_allowed[] = {
 // What the supervisor needs beyond that: reading the configuration and CA bundle, and the FIFOs of its children.
 static const int supervisor_allowed[] = {SYS_newfstatat, SYS_statx, SYS_pread64};
 
+// What the network helper needs beyond the common calls: its sockets (socket itself and socketpair are checked
+// apart, by address family), reading the resolver's files, and curl's own wake-up descriptors. It may not bind,
+// listen or accept.
+static const int network_allowed[] = {
+    SYS_connect, SYS_getsockopt, SYS_setsockopt, SYS_getsockname, SYS_getpeername, SYS_sendto, SYS_recvfrom,
+    SYS_sendmsg, SYS_recvmsg, SYS_sendmmsg, SYS_recvmmsg, SYS_shutdown, SYS_fcntl, SYS_newfstatat, SYS_statx,
+    SYS_uname, SYS_eventfd2, SYS_pipe2,
+};
+
 // Refused with EPERM: the network, starting or tracing processes, signalling another process, and changing the
 // namespaces, mounts or filters.
 static const int refused[] = {
@@ -112,13 +126,14 @@ static const int refused[] = {
     SYS_recvfrom, SYS_sendmsg, SYS_recvmsg, SYS_execve, SYS_fork, SYS_vfork, SYS_clone, SYS_clone3, SYS_ptrace,
     SYS_kill, SYS_tkill, SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_seccomp, SYS_open,
     SYS_openat2, SYS_creat, SYS_dup, SYS_dup2, SYS_dup3, SYS_pipe, SYS_pipe2, SYS_mknod, SYS_mknodat,
-    SYS_process_vm_readv, SYS_process_vm_writev, SYS_pidfd_open, SYS_pidfd_getfd,
+    SYS_process_vm_readv, SYS_process_vm_writev, SYS_pidfd_open, SYS_pidfd_getfd, SYS_readlink,
 };
 
-enum role { SUPERVISOR, WORKER };
+enum role { SUPERVISOR, WORKER, NETWORK };
 
 #define COUNT(list) (sizeof(list) / sizeof((list)[0]))
-#define FILTER_SIZE (64 + 2 * (COUNT(common_allowed) + COUNT(supervisor_allowed) + COUNT(refused)))
+#define FILTER_SIZE \
+  (96 + 2 * (COUNT(common_allowed) + COUNT(supervisor_allowed) + COUNT(network_allowed) + COUNT(refused)))
 
 static void install_filter(enum role role) {
   struct sock_filter program[FILTER_SIZE];
@@ -156,11 +171,17 @@ static void install_filter(enum role role) {
   ALLOW;
 
   // openat: a worker opens nothing. The supervisor opens for reading anywhere, and for writing only in the
-  // private folder (its children's FIFOs); it never creates a file.
+  // private folder (its children's FIFOs); it never creates a file. The network helper opens for reading only,
+  // and its root holds nothing but the resolver's files.
   LOAD(nr);
-  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, role == SUPERVISOR ? 8 : 1);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, role == SUPERVISOR ? 8 : role == NETWORK ? 4 : 1);
   if (role == WORKER) {
     REFUSE;
+  } else if (role == NETWORK) {
+    LOAD(args[2]);
+    JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT | O_TRUNC | O_TMPFILE | O_PATH | O_WRONLY | O_RDWR, 0, 1);
+    REFUSE;
+    ALLOW;
   } else {
     LOAD(args[2]);
     JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT | O_TRUNC | O_TMPFILE | O_PATH, 0, 1);
@@ -168,6 +189,30 @@ static void install_filter(enum role role) {
     JUMP(BPF_JMP | BPF_JSET | BPF_K, O_WRONLY | O_RDWR, 0, 3);
     LOAD(args[0]);
     JUMP(BPF_JMP | BPF_JEQ | BPF_K, PRIVATE_FOLDER, 1, 0);
+    REFUSE;
+    ALLOW;
+  }
+
+  if (role == NETWORK) {
+    // Sockets of the Internet families only; a socket pair (curl's wake-up) of the local family only; and of the
+    // ioctls, only FIONREAD (the resolver's).
+    LOAD(nr);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 5);
+    LOAD(args[0]);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0);
+    REFUSE;
+    ALLOW;
+    LOAD(nr);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 4);
+    LOAD(args[0]);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
+    REFUSE;
+    ALLOW;
+    LOAD(nr);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 4);
+    LOAD(args[1]);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIONREAD, 1, 0);
     REFUSE;
     ALLOW;
   }
@@ -180,6 +225,12 @@ static void install_filter(enum role role) {
   if (role == SUPERVISOR) {
     for (size_t i = 0; i < COUNT(supervisor_allowed); i++) {
       JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)supervisor_allowed[i], 0, 1);
+      ALLOW;
+    }
+  }
+  if (role == NETWORK) {
+    for (size_t i = 0; i < COUNT(network_allowed); i++) {
+      JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)network_allowed[i], 0, 1);
       ALLOW;
     }
   }
@@ -251,11 +302,46 @@ static void empty_root(void) {
   }
 }
 
+// The resolver's files, which are all that the network helper's root holds of the host (each read-only, and only
+// if the host has it): what glibc's getaddrinfo reads, statically linked, for names and DNS.
+static const char *const resolver_files[] = {"hosts", "resolv.conf", "nsswitch.conf", "host.conf", "gai.conf"};
+
+// A read-only tmpfs becomes the network helper's root, with /etc holding the host's resolver files bound
+// read-only (a symbolic link, such as systemd's resolv.conf, is followed to its file).
+static void network_root(void) {
+  if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) sandbox_failed("making mounts private");
+  if (mount("flint", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=16k,nr_inodes=16,mode=0755") != 0) {
+    sandbox_failed("mounting the network helper's root");
+  }
+  if (mkdir("/tmp/etc", 0755) != 0) sandbox_failed("making the network helper's /etc");
+  for (size_t i = 0; i < sizeof resolver_files / sizeof resolver_files[0]; i++) {
+    char host[64], inside[64];
+    snprintf(host, sizeof host, "/etc/%s", resolver_files[i]);
+    snprintf(inside, sizeof inside, "/tmp/etc/%s", resolver_files[i]);
+    struct stat found;
+    if (stat(host, &found) != 0 || !S_ISREG(found.st_mode)) continue;
+    int placeholder = open(inside, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+    if (placeholder < 0) sandbox_failed("making a resolver file's place");
+    close(placeholder);
+    if (mount(host, inside, NULL, MS_BIND, NULL) != 0) sandbox_failed("binding a resolver file");
+    if (mount(NULL, inside, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+      sandbox_failed("making a resolver file read-only");
+    }
+  }
+  if (chdir("/tmp") != 0) sandbox_failed("entering the network helper's root");
+  if (syscall(SYS_pivot_root, ".", ".") != 0) sandbox_failed("pivot_root");
+  if (umount2(".", MNT_DETACH) != 0) sandbox_failed("detaching the host's root");
+  if (chdir("/") != 0) sandbox_failed("entering the network helper's root");
+  if (mount(NULL, "/", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+    sandbox_failed("making the network helper's root read-only");
+  }
+}
+
 // Runs in the child after clone3. `fds` are the descriptors it keeps, in order from 0; `alive` is the read end of
 // the launcher's liveness pipe.
 static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, int alive, int *fds, int count,
                              char **argv) {
-  if (role == WORKER) {
+  if (role != SUPERVISOR) {
     char map[64];
     // Root in its own user namespace, mapped to the launcher's user, with no other identity.
     write_file("/proc/self/setgroups", "deny");
@@ -263,7 +349,11 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
     write_file("/proc/self/uid_map", map);
     snprintf(map, sizeof map, "0 %u 1\n", (unsigned)gid);
     write_file("/proc/self/gid_map", map);
-    empty_root();
+    if (role == WORKER) {
+      empty_root();
+    } else {
+      network_root();
+    }
   }
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) sandbox_failed("PR_SET_PDEATHSIG");
   // If the launcher died before that, its end of the pipe is closed, and the child must not run.
@@ -287,9 +377,9 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   limit(RLIMIT_CORE, 0, "RLIMIT_CORE");
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
-  if (role == WORKER) {
-    // A worker writes no file, and its outputs are a FIFO and /dev/null. The supervisor's standard output and
-    // error are the operator's, which may be files.
+  if (role != SUPERVISOR) {
+    // A worker or the network helper writes no file and starts no process; its outputs are a FIFO and
+    // /dev/null. The supervisor's standard output and error are the operator's, which may be files.
     limit(RLIMIT_FSIZE, 0, "RLIMIT_FSIZE");
     limit(RLIMIT_NPROC, 0, "RLIMIT_NPROC");
   }
@@ -309,6 +399,10 @@ static pid_t start(enum role role, int program, int *fds, int count, char **argv
   if (role == WORKER) {
     args.flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS |
                  CLONE_NEWCGROUP;
+  }
+  if (role == NETWORK) {
+    // As a worker, but on the host's network.
+    args.flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP;
   }
   long child = syscall(SYS_clone3, &args, sizeof args);
   if (child < 0) return -1;
@@ -333,6 +427,7 @@ struct child {
 static struct child children[MAX_CHILDREN];
 static pid_t supervisor = 0;
 static int worker_program = -1;
+static int network_program = -1;
 static int devnull = -1;
 static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
@@ -376,8 +471,9 @@ static void end_all_children(void) {
   for (int i = 0; i < MAX_CHILDREN; i++) end_child(&children[i]);
 }
 
-// Spawns a worker of `generation`; returns NULL with errno set if it cannot.
-static const char *spawn_worker(uint64_t generation) {
+// Spawns a child of `role` (a worker or the network helper) for `generation`; returns NULL with errno set if it
+// cannot.
+static const char *spawn_child(uint64_t generation, enum role role) {
   if (find(generation) != NULL) return "the generation already has a child";
   struct child *slot = NULL;
   for (int i = 0; i < MAX_CHILDREN && slot == NULL; i++) {
@@ -405,11 +501,11 @@ static const char *spawn_worker(uint64_t generation) {
     failure = "making the worker's input blocking";
   } else {
     int fds[3] = {child_in, child_out, devnull};
-    static char worker_name[] = "flint-worker";
-    char *argv[] = {worker_name, NULL};
-    pid_t pid = start(WORKER, worker_program, fds, 3, argv);
+    static char worker_name[] = "flint-worker", network_name[] = "flint-network";
+    char *argv[] = {role == WORKER ? worker_name : network_name, NULL};
+    pid_t pid = start(role, role == WORKER ? worker_program : network_program, fds, 3, argv);
     if (pid < 0) {
-      failure = "creating the isolated worker";
+      failure = "creating the isolated child";
     } else {
       slot->pid = pid;
     }
@@ -482,6 +578,7 @@ enum op { SPAWN, ATTACHED, TERMINATE };
 
 struct control {
   enum op op;
+  enum role role;  // for SPAWN
   uint64_t generation;
   char id[24];
   char generation_text[24];
@@ -496,6 +593,10 @@ static bool parse_control(const char *frame, struct control *c) {
   if (!counter(&at, &c->generation, c->generation_text, sizeof c->generation_text)) return false;
   if (!literal(&at, "\",\"payload\":{\"op\":\"")) return false;
   if (literal(&at, "spawn\",\"role\":\"worker\"}}")) {
+    c->op = SPAWN;
+    c->role = WORKER;
+  } else if (literal(&at, "spawn\",\"role\":\"network\"}}")) {
+    c->role = NETWORK;
     c->op = SPAWN;
   } else if (literal(&at, "attached\"}}")) {
     c->op = ATTACHED;
@@ -546,7 +647,7 @@ static enum served serve_control(int from) {
   bool replied = false;
   switch (c.op) {
     case SPAWN: {
-      const char *failure = spawn_worker(c.generation);
+      const char *failure = spawn_child(c.generation, c.role);
       replied = reply(&c, failure, failure == NULL ? 0 : errno);
       break;
     }
@@ -585,6 +686,17 @@ static int open_program(const char *own, const char *name) {
   }
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) startup_failed("opening a program of the package");
+  return fd;
+}
+
+static int open_resource(const char *own, const char *name) {
+  char path[PATH_MAX];
+  if ((size_t)snprintf(path, sizeof path, "%s%s", own, name) >= sizeof path) {
+    errno = ENAMETOOLONG;
+    startup_failed("finding a resource of the package");
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) startup_failed("opening a resource of the package");
   return fd;
 }
 
@@ -660,6 +772,7 @@ int main(int argc, char **argv) {
   own_folder(own, sizeof own);
   int supervisor_program = open_program(own, "flint-supervisor");
   worker_program = open_program(own, "flint-worker");
+  network_program = open_program(own, "flint-network");
   devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
   if (devnull < 0) startup_failed("opening /dev/null");
   for (int i = 0; i < MAX_CHILDREN; i++) children[i] = (struct child){.keep_in = -1, .keep_out = -1};
@@ -682,10 +795,13 @@ int main(int argc, char **argv) {
   if (pipe2(to_supervisor, O_CLOEXEC) != 0 || pipe2(to_launcher, O_CLOEXEC) != 0) {
     startup_failed("making the control pipes");
   }
-  int fds[6] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder};
-  supervisor = start(SUPERVISOR, supervisor_program, fds, 6, argv);
+  // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
+  int bundle = open_resource(own, "resources/ca-bundle.pem");
+  int fds[7] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder, bundle};
+  supervisor = start(SUPERVISOR, supervisor_program, fds, 7, argv);
   if (supervisor < 0) sandbox_failed("starting the supervisor");
   close(supervisor_program);
+  close(bundle);
   close(to_supervisor[0]);
   close(to_launcher[1]);
   replies = to_supervisor[1];
