@@ -20,6 +20,15 @@ pub enum Flow {
     Done(Value),
 }
 
+/// How a throw ends up: a handler of a frame above the base takes it; an async function's frame turns it into its
+/// promise's rejection and returns the promise (to its caller frame, or as the run's value when it was the base);
+/// or no frame above the base takes it.
+pub enum Unwound {
+    Handled,
+    Returned(Flow),
+    Unhandled,
+}
+
 impl Agent {
     // ---- The top frame
 
@@ -156,11 +165,12 @@ impl Agent {
             match outcome {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Done(value)) => return Ok(value),
-                Err(Abrupt::Throw(value)) => {
-                    if !self.unwind(base, value)? {
-                        return Err(Abrupt::Throw(value));
-                    }
-                }
+                Err(Abrupt::Throw(value)) => match self.unwind_throw(base, value)? {
+                    Unwound::Handled => {}
+                    Unwound::Returned(Flow::Next) => {}
+                    Unwound::Returned(Flow::Done(result)) => return Ok(result),
+                    Unwound::Unhandled => return Err(Abrupt::Throw(value)),
+                },
                 Err(abrupt) => return Err(abrupt),
             }
         }
@@ -168,15 +178,16 @@ impl Agent {
     }
 
     /// Unwinds a throw of `value` from the top frame: to the innermost handler whose range holds the throwing op
-    /// (the op before the pc), in this frame or the frames above `base` below it. False if none takes it, every
-    /// frame above `base` popped but the base one.
-    fn unwind(&mut self, base: usize, value: Value) -> Completion<bool> {
+    /// (the op before the pc), in this frame or the frames above `base` below it; an async function's frame that
+    /// none takes rejects its promise and returns it. Every frame above `base` but the base one is popped when no
+    /// frame takes the throw.
+    pub fn unwind_throw(&mut self, base: usize, value: Value) -> Completion<Unwound> {
         let mut steps: usize = 0;
         let limit = self.frames.len();
         while steps <= limit {
             steps += 1;
-            let (unit, code, pc) = match self.frames.last() {
-                Some(frame) => (frame.unit, frame.code, frame.pc),
+            let (unit, code, pc, promise) = match self.frames.last() {
+                Some(frame) => (frame.unit, frame.code, frame.pc, frame.promise),
                 None => return Err(Abrupt::Defect),
             };
             let at = pc.saturating_sub(1);
@@ -206,10 +217,21 @@ impl Agent {
                 frame.environments.truncate((handler.scopes as usize).saturating_add(1));
                 frame.stack.push(value);
                 frame.pc = handler.target;
-                return Ok(true);
+                return Ok(Unwound::Handled);
+            }
+            if promise != Value::Undefined {
+                // AsyncFunctionStart's abrupt completion (§27.7.5.2 step 4.f): reject the promise.
+                self.settle(promise, value, true)?;
+                let Some(frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
+                let _ = frame;
+                if self.frames.len() <= base {
+                    return Ok(Unwound::Returned(Flow::Done(promise)));
+                }
+                self.push(promise)?;
+                return Ok(Unwound::Returned(Flow::Next));
             }
             if self.frames.len() <= base + 1 {
-                return Ok(false);
+                return Ok(Unwound::Unhandled);
             }
             self.frames.pop();
         }
@@ -231,6 +253,11 @@ impl Agent {
     /// What a finished frame gives its caller: for a [[Construct]], the object returned or else `this`
     /// (§10.2.2 steps 10 to 12).
     fn completed(&mut self, frame: &Frame, value: Value) -> Completion<Value> {
+        if frame.promise != Value::Undefined {
+            // An async function's return resolves its promise, which is what its caller gets.
+            self.resolve_promise(frame.promise, value, crate::agent::MAX_ACTIVATIONS)?;
+            return Ok(frame.promise);
+        }
         if !frame.constructing {
             return Ok(value);
         }
@@ -275,6 +302,7 @@ impl Agent {
             Op::Call(_) | Op::CallSpread | Op::TailCall(_) | Op::TailCallSpread | Op::Construct(_)
             | Op::ConstructSpread | Op::CallEval(_) | Op::CallEvalSpread | Op::TailCallEval(_)
             | Op::TailCallEvalSpread | Op::SuperCall(_) | Op::SuperCallSpread => self.op_call(op, base, budget),
+            Op::InitialYield | Op::Yield | Op::YieldDelegate | Op::Await => self.op_suspend_flow(op, base, budget),
             _ => {
                 self.op_simple(op, budget)?;
                 Ok(Flow::Next)
