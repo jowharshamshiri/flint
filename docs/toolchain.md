@@ -1,0 +1,50 @@
+# Changing the toolchain
+
+flint's Rattle toolchain is the fork github.com/jowharshamshiri/rattle, pinned as the submodule `rattle` at
+`toolchain/rattle` (docs/specification.md §3 D10, §16). Its branch `flint` is upstream's commit 3237c149 with flint's
+changes on top. A capability that Rattle lacks is added there, never worked around in flint or by switching language.
+
+## Rules
+
+- Every change to Rattle is a commit on the fork's branch `flint`, pushed there. The fork's `main` stays upstream's.
+- Make the commit in a plain clone of the fork of its own, never in flint's submodule checkout.
+- The fork's commit messages describe Rattle's behaviour.
+- flint pins exactly the commit that the plain clone pushed: the submodule, `RATTLE_COMMIT` in `MODULE.bazel`, and the
+  `rattle` entry of `deps.lock` (its commit, tree and snapshot SHA-256) name the same commit, which
+  `scripts/bootstrap.sh` checks.
+
+## Make a change
+
+1. Clone the fork on its own, outside flint:
+
+   ```sh
+   git clone --branch flint https://github.com/jowharshamshiri/rattle rattle-fork
+   ```
+
+2. Commit the change there, test it against the toolchain it changes, and push the branch:
+
+   ```sh
+   git -C rattle-fork push origin flint
+   ```
+
+3. In flint, move the submodule to that commit and record it:
+
+   ```sh
+   git -C toolchain/rattle fetch origin flint
+   git -C toolchain/rattle checkout <commit>
+   ```
+
+   Set `RATTLE_COMMIT` in `MODULE.bazel` to the commit, and the `rattle` entry of `deps.lock` to the commit, its tree
+   (`git -C toolchain/rattle rev-parse HEAD^{tree}`) and the SHA-256 of
+   `git -C toolchain/rattle archive --format=tar --mtime='1970-01-01 00:00:00 +0000' --prefix=rattle/ <tree>`.
+   If the change alters what the toolchain fetches, run `scripts/lock-toolchain.sh`.
+
+4. Run `scripts/bootstrap.sh`. It rebuilds the compiler only if the change reaches what the bootstrap reads; a change
+   to the recheck, the tests, the examples or the documents keeps it.
+
+## The fork's changes
+
+| Commit | Change |
+|---|---|
+| 59412cf | The bootstrap lets Cargo choose its target directory, and reads each executable's path from Cargo's JSON messages |
+| a5ca670 | The backend recheck takes a claim and crates from outside Rattle's tree (`CLAIMS`, whole crate paths) |
