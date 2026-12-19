@@ -44,8 +44,9 @@ cleanly instead of running on.
 
 Its Unicode tables are generated Rattle source, made by a Python script under `tables/` from deps.lock's
 `@unicode17-*` repositories (property value aliases, UnicodeData, Scripts, ScriptExtensions, PropList,
-DerivedCoreProperties, DerivedBinaryProperties, emoji data and sequences, CaseFolding, SpecialCasing), with an
-`sh_test` that regenerates them and compares, as `crates/js/unicode/tables` does.
+DerivedCoreProperties, DerivedNormalizationProps for Changes_When_NFKC_Casefolded, DerivedBinaryProperties, emoji
+data and sequences, CaseFolding, SpecialCasing), with an `sh_test` that regenerates them and compares, as
+`crates/js/unicode/tables` does.
 
 ## Proof and tests
 

@@ -1,0 +1,369 @@
+//! The nesting productions of the pattern grammar (§22.2.1 and Annex B.1.2): Disjunction, Alternative, Term, Atom
+//! and groups, each compiled to the instructions that match it (§22.2.2) as it is read. Each production that can
+//! nest another takes a depth budget that every nested call lowers, so a nesting deeper than `MAX_DEPTH` fails as
+//! a SyntaxError and never exhausts the stack.
+//!
+//! The instructions of a part are a fragment with relative jumps, so a part can be placed anywhere: an Alternative
+//! inside a lookbehind places its Terms in reverse order, since it matches backward (§22.2.2.3 MatchSequence).
+
+use crate::class::{class, dot, escape_insts, is_class_escape};
+use crate::parse::{
+    braces_at, char_at, char_inst, character_escape, declare_name, decimal, deeper, eat, fail, fold_of, group_name,
+    is_ascii_letter, peek, plus, progressed, quantifier, repeat, set_inst, skip, Mode, Parser, PendingRef, Step,
+};
+use crate::program::{GroupList, Inst};
+use crate::{Error, Problem};
+use std::vec::Vec;
+
+/// Disjunction at `p.at`, up to the `)` that ends it or the end of the pattern: its alternatives, each tried in
+/// turn (MatchTwoAlternatives).
+pub fn disjunction(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, p.at)?;
+    let id = p.at;
+    let mut out: Vec<Inst> = Vec::new();
+    let mut jumps: Vec<usize> = Vec::new();
+    let mut index: usize = 0;
+    p.path.push(Step { disjunction: id, alternative: 0 });
+    let mut item = alternative(p, pattern, mode, d)?;
+    while p.at < pattern.len() {
+        let before = p.at;
+        if !eat(p, pattern, 0x7c) {
+            break;
+        }
+        let Some(ahead) = item.len().checked_add(2) else { return fail(before, Problem::Internal) };
+        out.push(Inst::Split { ahead });
+        out.extend_from_slice(&item);
+        jumps.push(out.len());
+        out.push(Inst::Jump { ahead: 0 });
+        let Some(next) = index.checked_add(1) else { return fail(before, Problem::Internal) };
+        index = next;
+        p.path.pop();
+        p.path.push(Step { disjunction: id, alternative: index });
+        item = alternative(p, pattern, mode, d)?;
+        progressed(p, pattern, before)?;
+    }
+    out.extend_from_slice(&item);
+    p.path.pop();
+    let total = out.len();
+    let mut k = 0;
+    while k < jumps.len() {
+        let jump = jumps[k];
+        if jump < total {
+            if let Some(slot) = out.get_mut(jump) {
+                *slot = Inst::Jump { ahead: total - jump };
+            }
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+/// Alternative at `p.at`: its Terms in sequence, up to `|`, `)` or the end.
+fn alternative(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, p.at)?;
+    let mut out: Vec<Inst> = Vec::new();
+    while p.at < pattern.len() {
+        let before = p.at;
+        let unit = peek(pattern, before);
+        if unit == 0x7c || unit == 0x29 {
+            break;
+        }
+        let item = term(p, pattern, mode, d)?;
+        progressed(p, pattern, before)?;
+        if mode.backward {
+            let mut joined = item;
+            joined.extend_from_slice(&out);
+            out = joined;
+        } else {
+            out.extend_from_slice(&item);
+        }
+    }
+    Ok(out)
+}
+
+/// Fails if a quantifier follows an assertion that cannot be quantified.
+fn assertion_end(p: &Parser, pattern: &[u16], out: Vec<Inst>) -> Result<Vec<Inst>, Error> {
+    let unit = peek(pattern, p.at);
+    if unit == 0x2a || unit == 0x2b || unit == 0x3f || braces_at(pattern, p.at) {
+        return fail(p.at, Problem::NothingToRepeat);
+    }
+    Ok(out)
+}
+
+/// The instructions of a lookaround whose contents are `body`.
+fn lookaround(p: &Parser, body: Vec<Inst>, negative: bool) -> Result<Vec<Inst>, Error> {
+    let mut out = Vec::new();
+    let Some(after) = body.len().checked_add(2) else { return fail(p.at, Problem::Internal) };
+    out.push(Inst::LookStart { negative, after });
+    out.extend_from_slice(&body);
+    out.push(Inst::LookEnd);
+    Ok(out)
+}
+
+/// Moves past the `)` that closes the group whose `(` is at `start`.
+fn close(p: &mut Parser, pattern: &[u16], start: usize) -> Result<(), Error> {
+    if !eat(p, pattern, 0x29) {
+        return fail(start, Problem::UnterminatedGroup);
+    }
+    Ok(())
+}
+
+/// `item`, the instructions of an Atom (or of a QuantifiableAssertion outside Unicode mode) that held the groups
+/// after `groups_before`, with the Quantifier that follows it if there is one.
+fn quantified(p: &mut Parser, pattern: &[u16], item: Vec<Inst>, groups_before: usize) -> Result<Vec<Inst>, Error> {
+    let Some(q) = quantifier(p, pattern)? else { return Ok(item) };
+    if p.groups < groups_before {
+        return fail(p.at, Problem::Internal);
+    }
+    let Some(first) = groups_before.checked_add(1) else { return fail(p.at, Problem::Internal) };
+    let count = p.groups - groups_before;
+    repeat(p, item, first, count, q)
+}
+
+/// Term at `p.at`: an Assertion, or an Atom with an optional Quantifier.
+fn term(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, p.at)?;
+    let start = p.at;
+    let unit = peek(pattern, start);
+    let second = peek(pattern, plus(start, 1));
+    let mut out = Vec::new();
+    if unit == 0x5e {
+        skip(p, 1);
+        out.push(Inst::LineStart { multiline: mode.multiline });
+        return assertion_end(p, pattern, out);
+    }
+    if unit == 0x24 {
+        skip(p, 1);
+        out.push(Inst::LineEnd { multiline: mode.multiline });
+        return assertion_end(p, pattern, out);
+    }
+    if unit == 0x5c && (second == 0x62 || second == 0x42) {
+        skip(p, 2);
+        let extra = mode.ignore_case && p.unicode;
+        out.push(Inst::WordBoundary { negated: second == 0x42, extra });
+        return assertion_end(p, pattern, out);
+    }
+    if unit == 0x28 && second == 0x3f {
+        let third = peek(pattern, plus(start, 2));
+        if third == 0x3d || third == 0x21 {
+            skip(p, 3);
+            let groups_before = p.groups;
+            let inner = Mode { ignore_case: mode.ignore_case, multiline: mode.multiline, dot_all: mode.dot_all, backward: false };
+            let body = disjunction(p, pattern, inner, d)?;
+            close(p, pattern, start)?;
+            let look = lookaround(p, body, third == 0x21)?;
+            if p.unicode {
+                return assertion_end(p, pattern, look);
+            }
+            // Annex B.1.2: QuantifiableAssertion.
+            return quantified(p, pattern, look, groups_before);
+        }
+        let fourth = peek(pattern, plus(start, 3));
+        if third == 0x3c && (fourth == 0x3d || fourth == 0x21) {
+            skip(p, 4);
+            let inner = Mode { ignore_case: mode.ignore_case, multiline: mode.multiline, dot_all: mode.dot_all, backward: true };
+            let body = disjunction(p, pattern, inner, d)?;
+            close(p, pattern, start)?;
+            let look = lookaround(p, body, fourth == 0x21)?;
+            return assertion_end(p, pattern, look);
+        }
+    }
+    let groups_before = p.groups;
+    let item = atom(p, pattern, mode, d)?;
+    quantified(p, pattern, item, groups_before)
+}
+
+/// Atom (or ExtendedAtom outside Unicode mode) at `p.at`.
+fn atom(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, p.at)?;
+    let start = p.at;
+    let unit = peek(pattern, start);
+    let mut out = Vec::new();
+    if unit == 0x2e {
+        skip(p, 1);
+        let set = dot(p, mode);
+        out.push(set_inst(p, mode, &set, false));
+        return Ok(out);
+    }
+    if unit == 0x28 {
+        return group(p, pattern, mode, d);
+    }
+    if unit == 0x5b {
+        return class(p, pattern, mode, d);
+    }
+    if unit == 0x5c {
+        return atom_escape(p, pattern, mode);
+    }
+    if unit == 0x2a || unit == 0x2b || unit == 0x3f {
+        return fail(start, Problem::NothingToRepeat);
+    }
+    if unit == 0x7b {
+        if braces_at(pattern, start) {
+            return fail(start, Problem::NothingToRepeat);
+        }
+        if p.unicode {
+            return fail(start, Problem::LoneSyntaxCharacter);
+        }
+    }
+    if (unit == 0x7d || unit == 0x5d) && p.unicode {
+        return fail(start, Problem::LoneSyntaxCharacter);
+    }
+    if unit == 0x29 {
+        return fail(start, Problem::UnmatchedParenthesis);
+    }
+    let Some((code, width)) = char_at(pattern, start, p.unicode) else { return fail(start, Problem::Internal) };
+    skip(p, width);
+    out.push(char_inst(p, mode, code));
+    Ok(out)
+}
+
+/// A group at `p.at`, its `(`: capturing, named, non-capturing or with modifiers.
+fn group(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, p.at)?;
+    let start = p.at;
+    skip(p, 1);
+    if !eat(p, pattern, 0x3f) {
+        return capturing(p, pattern, mode, d, start);
+    }
+    if eat(p, pattern, 0x3c) {
+        let name = group_name(p, pattern)?;
+        let Some(number) = p.groups.checked_add(1) else { return fail(start, Problem::Internal) };
+        declare_name(p, name, number, start)?;
+        return capturing(p, pattern, mode, d, start);
+    }
+    let inner = modifiers(p, pattern, mode, start)?;
+    let body = disjunction(p, pattern, inner, d)?;
+    close(p, pattern, start)?;
+    Ok(body)
+}
+
+/// The contents of a capturing group whose `(`, and name if it has one, have been read; `start` is its `(`.
+fn capturing(p: &mut Parser, pattern: &[u16], mode: Mode, depth: u32, start: usize) -> Result<Vec<Inst>, Error> {
+    let d = deeper(depth, start)?;
+    let Some(number) = p.groups.checked_add(1) else { return fail(start, Problem::Internal) };
+    p.groups = number;
+    let body = disjunction(p, pattern, mode, d)?;
+    close(p, pattern, start)?;
+    let mut out = Vec::new();
+    out.push(Inst::Open { group: number, backward: mode.backward });
+    out.extend_from_slice(&body);
+    out.push(Inst::Close { group: number, backward: mode.backward });
+    Ok(out)
+}
+
+/// The flags of one RegularExpressionModifiers.
+#[derive(Clone, Copy)]
+struct Modifiers {
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+}
+
+/// RegularExpressionModifiers at `p.at`: each of `i`, `m` and `s` at most once (§22.2.1.1). `start` is the group's
+/// `(`.
+fn modifier_letters(p: &mut Parser, pattern: &[u16], start: usize) -> Result<Modifiers, Error> {
+    let mut found = Modifiers { ignore_case: false, multiline: false, dot_all: false };
+    let mut count: u32 = 0;
+    while count < 4 {
+        let unit = peek(pattern, p.at);
+        if unit == 0x69 {
+            if found.ignore_case {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.ignore_case = true;
+        } else if unit == 0x6d {
+            if found.multiline {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.multiline = true;
+        } else if unit == 0x73 {
+            if found.dot_all {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.dot_all = true;
+        } else {
+            return Ok(found);
+        }
+        skip(p, 1);
+        count += 1;
+    }
+    fail(start, Problem::InvalidModifiers)
+}
+
+/// After `(?`, at `p.at`: `:`, or modifiers to add, an optional `-` and modifiers to remove, then `:`. Returns the
+/// mode of the group's contents (UpdateModifiers, §22.2.2.6). `start` is the group's `(`.
+fn modifiers(p: &mut Parser, pattern: &[u16], mode: Mode, start: usize) -> Result<Mode, Error> {
+    let add = modifier_letters(p, pattern, start)?;
+    let dash = eat(p, pattern, 0x2d);
+    let remove = if dash {
+        modifier_letters(p, pattern, start)?
+    } else {
+        Modifiers { ignore_case: false, multiline: false, dot_all: false }
+    };
+    if !eat(p, pattern, 0x3a) {
+        return fail(start, Problem::InvalidGroup);
+    }
+    let added = add.ignore_case || add.multiline || add.dot_all;
+    let removed = remove.ignore_case || remove.multiline || remove.dot_all;
+    if dash && !added && !removed {
+        return fail(start, Problem::InvalidModifiers);
+    }
+    if (add.ignore_case && remove.ignore_case) || (add.multiline && remove.multiline)
+        || (add.dot_all && remove.dot_all)
+    {
+        return fail(start, Problem::InvalidModifiers);
+    }
+    let ignore_case = if remove.ignore_case { false } else { add.ignore_case || mode.ignore_case };
+    let multiline = if remove.multiline { false } else { add.multiline || mode.multiline };
+    let dot_all = if remove.dot_all { false } else { add.dot_all || mode.dot_all };
+    Ok(Mode { ignore_case, multiline, dot_all, backward: mode.backward })
+}
+
+/// `\` AtomEscape at `p.at` (outside a class), or under Annex B a lone `\` before a `c` that starts no control
+/// escape.
+fn atom_escape(p: &mut Parser, pattern: &[u16], mode: Mode) -> Result<Vec<Inst>, Error> {
+    let start = p.at;
+    skip(p, 1);
+    let unit = peek(pattern, p.at);
+    let mut out = Vec::new();
+    // DecimalEscape: a backreference; outside Unicode mode only to a group that the pattern has (B.1.2).
+    if unit >= 0x31 && unit <= 0x39 {
+        let digits = p.at;
+        let Some(number) = decimal(p, pattern) else { return fail(start, Problem::Internal) };
+        if number <= p.total_groups as u64 {
+            let mut groups = Vec::new();
+            groups.push(number as usize);
+            let list = p.refs.len();
+            p.refs.push(GroupList { groups });
+            out.push(Inst::Backref { list, fold: fold_of(p, mode), backward: mode.backward });
+            return Ok(out);
+        }
+        if p.unicode {
+            return fail(start, Problem::InvalidBackreference);
+        }
+        p.at = digits;
+    }
+    if is_class_escape(p, unit) {
+        return escape_insts(p, pattern, mode, start);
+    }
+    if unit == 0x6b && p.named {
+        skip(p, 1);
+        if !eat(p, pattern, 0x3c) {
+            return fail(start, Problem::InvalidGroupName);
+        }
+        let name = group_name(p, pattern)?;
+        let list = p.refs.len();
+        p.refs.push(GroupList { groups: Vec::new() });
+        p.pending.push(PendingRef { name, at: start, list });
+        out.push(Inst::Backref { list, fold: fold_of(p, mode), backward: mode.backward });
+        return Ok(out);
+    }
+    if unit == 0x63 && !p.unicode && !is_ascii_letter(peek(pattern, plus(p.at, 1))) {
+        // ExtendedAtom :: `\` [lookahead = c]: the backslash itself, and `c` is read next.
+        out.push(char_inst(p, mode, 0x5c));
+        return Ok(out);
+    }
+    let code = character_escape(p, pattern, false)?;
+    out.push(char_inst(p, mode, code));
+    Ok(out)
+}
