@@ -344,3 +344,40 @@ keywords, inheritance, custom properties, media queries, computed values, shorth
 ignored), `//crates/css:color_tables_test`, `//crates/css:ua_sheet_test`, and `//tests/wpt_css:wpt_css_test`, which
 runs the frozen CSS manifest's css-values pages as WPT's parsing and computed-value helpers check them
 (docs/conformance.md).
+
+## The JavaScript engine's crates
+
+The engine of F05 is a set of crates under `crates/js`, each `#![total]` and proved. Source text flows through them
+in this order: `js_lexer` and `js_parser` make a syntax tree with the grammar's early errors; `js_compiler` analyses
+its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
+The leaf crates never call user code: `js_number` (digits to doubles), `js_unicode` (identifier properties),
+`js_regexp`, `js_math`, `js_bigint` (BigInt arithmetic and Number formatting), `js_string` (case mapping and
+normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md says why).
+
+| Crate | Public interface |
+|---|---|
+| `js_parser` | `parse(source, Goals) -> Parsed` (a flat `ast::Ast`, its root, and the lexer's UTF-16 units and digits) or a `SyntaxError` naming where and why; `parse_dynamic_function` for CreateDynamicFunction; `MAX_DEPTH`, the nesting budget |
+| `js_compiler` | `compile(source, ast, root, units, digits, Goal, strict) -> Unit` or a `CompileError` (`Redeclaration`, `UndeclaredExport`, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function |
+| `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
+| `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
+| `js_math` | the Math functions on double bits, typed array float conversions, `sum_precise`, `Random` |
+
+### Limits
+
+Each task (a script, a module's evaluation, a job) runs within docs/specification.md §11's limits, which the `js`
+crate's agent enforces:
+
+| Limit | Value | When it is reached |
+|---|---|---|
+| Fuel | 10,000,000 steps per task | the task stops; no `catch` sees it |
+| Stack | 1,024 function activations at once | a RangeError, which code can catch |
+| Heap | 128 MiB of JavaScript heap | after a collection, the task stops; no `catch` sees it |
+
+A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration),
+and each unit of a builtin's or the regexp matcher's work (an element visited, a code unit scanned, a matcher
+step). The ops between two of these are not charged: there are at most as many as the code has, since only a
+backward jump or a call can run an op again. Every unbounded computation therefore pays for each round it makes,
+which is what the budget bounds, while a loop of a million short iterations costs a million steps rather than ten
+million. Charging one step per op would bound the same computations but spend the budget on straight-line code;
+Test262's generated property-escape tests loop over every code point in script and fit only with the first
+accounting. §11's wall-clock deadline stays authoritative over the fuel.
