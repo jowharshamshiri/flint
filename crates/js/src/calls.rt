@@ -1,0 +1,299 @@
+//! The call ops (ECMA-262 §13.3.6 EvaluateCall, §13.3.5 `new`, §13.3.7.1 `super(...)`, §15.10 tail calls) and
+//! [[Construct]] (§10.2.2): a call to a bytecode function from bytecode pushes its frame on the agent's stack, in
+//! the same loop; every other call runs natively under the activation budget.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::env::Environment;
+use crate::object::Kind;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::run::Flow;
+use crate::value::{Ref, Value};
+use js_bytecode::{Kind as CodeKind, Op};
+use std::vec::Vec;
+
+/// What [[Construct]] dispatches on.
+enum Target {
+    Closure(CodeKind),
+    Builtin(crate::builtin::Builtin),
+    Bound(Value, Vec<Value>),
+}
+
+impl Agent {
+    /// The arguments of a spread call: the elements of the array the code built.
+    fn spread_arguments(&mut self, array: Value) -> Completion<Vec<Value>> {
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let length = match self.heap.object(a) {
+            Some(object) => match object.kind {
+                Kind::Array(length, _) => length,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let mut values: Vec<Value> = Vec::new();
+        let mut i: u32 = 0;
+        while i < length {
+            let value = match self.heap.object(a) {
+                Some(object) => match object.properties.get(crate::atom::Key::Index(i)) {
+                    Some(property) => match property.slot {
+                        crate::property::Slot::Data(value, _) => value,
+                        crate::property::Slot::Accessor(_, _) => return Err(Abrupt::Defect),
+                    },
+                    None => Value::Undefined,
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            values.push(value);
+            i += 1;
+        }
+        Ok(values)
+    }
+
+    /// Whether a call to `function` from bytecode may push its frame in the running loop: a plain or arrow
+    /// function or method, a generator (whose InitialYield hands the generator back), but not a class constructor
+    /// (a TypeError of [[Call]]) or an async function (whose call wraps the frame in a promise).
+    fn pushes_frame(&self, function: Value) -> bool {
+        let Value::Object(r) = function else { return false };
+        let Some(object) = self.heap.object(r) else { return false };
+        let Kind::Closure(closure) = &object.kind else { return false };
+        let Some(loaded) = self.units.get(closure.unit as usize) else { return false };
+        let Some(code) = loaded.unit.codes.get(closure.code as usize) else { return false };
+        !code.is_async
+            && (code.kind == CodeKind::Normal || code.kind == CodeKind::Arrow || code.kind == CodeKind::Method
+                || code.kind == CodeKind::Getter || code.kind == CodeKind::Setter)
+    }
+
+    /// Pushes the frame of a call from bytecode, counting it against the run's activations.
+    fn push_call(&mut self, function: Value, this: Value, arguments: &[Value], base: usize, budget: u32)
+        -> Completion<()>
+    {
+        let depth = self.frames.len().saturating_sub(base);
+        if depth as u64 >= budget as u64 {
+            return Err(self.stack_overflow());
+        }
+        self.charge(1)?;
+        let frame = self.closure_frame(function, this, arguments, Value::Undefined)?;
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    /// The call ops.
+    pub fn op_call(&mut self, op: Op, base: usize, budget: u32) -> Completion<Flow> {
+        match op {
+            Op::Call(n) | Op::TailCall(n) | Op::CallEval(n) | Op::TailCallEval(n) => {
+                let arguments = self.pop_many(n)?;
+                let this = self.pop()?;
+                let callee = self.pop()?;
+                self.invoke(op, callee, this, arguments, base, budget)
+            }
+            Op::CallSpread | Op::TailCallSpread | Op::CallEvalSpread | Op::TailCallEvalSpread => {
+                let array = self.pop()?;
+                let arguments = self.spread_arguments(array)?;
+                let this = self.pop()?;
+                let callee = self.pop()?;
+                self.invoke(op, callee, this, arguments, base, budget)
+            }
+            Op::Construct(n) => {
+                let arguments = self.pop_many(n)?;
+                let callee = self.pop()?;
+                let result = self.construct(callee, &arguments, callee, budget)?;
+                self.push(result)?;
+                Ok(Flow::Next)
+            }
+            Op::ConstructSpread => {
+                let array = self.pop()?;
+                let arguments = self.spread_arguments(array)?;
+                let callee = self.pop()?;
+                let result = self.construct(callee, &arguments, callee, budget)?;
+                self.push(result)?;
+                Ok(Flow::Next)
+            }
+            Op::SuperCall(n) => {
+                let arguments = self.pop_many(n)?;
+                self.super_call(&arguments, budget)?;
+                Ok(Flow::Next)
+            }
+            Op::SuperCallSpread => {
+                let array = self.pop()?;
+                let arguments = self.spread_arguments(array)?;
+                self.super_call(&arguments, budget)?;
+                Ok(Flow::Next)
+            }
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A call op's call: a direct eval, a tail call that replaces the frame, a pushed frame, or a native call.
+    fn invoke(&mut self, op: Op, callee: Value, this: Value, arguments: Vec<Value>, base: usize, budget: u32)
+        -> Completion<Flow>
+    {
+        let eval = match op {
+            Op::CallEval(_) | Op::TailCallEval(_) | Op::CallEvalSpread | Op::TailCallEvalSpread => true,
+            _ => false,
+        };
+        let tail = match op {
+            Op::TailCall(_) | Op::TailCallSpread | Op::TailCallEval(_) | Op::TailCallEvalSpread => true,
+            _ => false,
+        };
+        if eval && crate::convert::same_value(&self.heap, callee, self.intrinsic(Intrinsic::Eval)) {
+            // A direct eval (§13.3.6.1 step 6): with no arguments, undefined.
+            let source = match arguments.get(0) {
+                Some(&value) => value,
+                None => Value::Undefined,
+            };
+            let result = self.direct_eval(source, budget)?;
+            self.push(result)?;
+            return Ok(Flow::Next);
+        }
+        let constructing = match self.frames.last() {
+            Some(frame) => frame.constructing,
+            None => return Err(Abrupt::Defect),
+        };
+        if tail && !constructing && self.pushes_frame(callee) {
+            // PrepareForTailCall: this frame is done; the callee's frame returns to this one's caller.
+            self.charge(1)?;
+            let frame = self.closure_frame(callee, this, &arguments, Value::Undefined)?;
+            let Some(top) = self.frames.last_mut() else { return Err(Abrupt::Defect) };
+            *top = frame;
+            return Ok(Flow::Next);
+        }
+        if self.pushes_frame(callee) {
+            self.push_call(callee, this, &arguments, base, budget)?;
+            return Ok(Flow::Next);
+        }
+        let result = self.call(callee, this, &arguments, budget)?;
+        if tail {
+            return self.return_value(result, base);
+        }
+        self.push(result)?;
+        Ok(Flow::Next)
+    }
+
+    /// OrdinaryCreateFromConstructor (§10.1.13): a new object whose prototype is new.target's "prototype", or the
+    /// fallback intrinsic when that is not an object.
+    pub fn create_from_constructor(&mut self, new_target: Value, fallback: Intrinsic, kind: Kind, budget: u32)
+        -> Completion<Ref>
+    {
+        let prototype = self.prototype_from_constructor(new_target, fallback, budget)?;
+        self.object(kind, prototype)
+    }
+
+    /// GetPrototypeFromConstructor (§10.1.14).
+    pub fn prototype_from_constructor(&mut self, new_target: Value, fallback: Intrinsic, budget: u32) -> Completion<Value> {
+        let Value::Object(c) = new_target else { return Err(Abrupt::Defect) };
+        let key = self.key(b"prototype")?;
+        let prototype = self.get(c, key, new_target, budget)?;
+        if prototype.is_object() {
+            return Ok(prototype);
+        }
+        Ok(self.intrinsic(fallback))
+    }
+
+    /// InitializeInstanceElements (§7.3.34): the constructor's private methods, then its fields, on `o`.
+    pub fn initialize_instance(&mut self, o: Value, constructor: Value, budget: u32) -> Completion<()> {
+        let Some((closure, _, _)) = self.closure_of(constructor) else { return Ok(()) };
+        let Value::Object(target) = o else { return Err(Abrupt::Defect) };
+        for &(name, element) in &closure.private_methods {
+            self.private_add(target, name, element)?;
+        }
+        for &(key, initializer) in &closure.fields {
+            self.define_field(o, key, initializer, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Construct (§7.3.15): `function` as a constructor with `arguments` and `new_target`.
+    pub fn construct(&mut self, function: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+        if !self.is_constructor(function) {
+            return Err(self.error(ErrorKind::Type, b"Value is not a constructor"));
+        }
+        if budget == 0 {
+            return Err(self.stack_overflow());
+        }
+        self.charge(1)?;
+        let inner = budget - 1;
+        let Value::Object(r) = function else { return Err(Abrupt::Defect) };
+        let target = match self.heap.object(r) {
+            Some(object) => match &object.kind {
+                Kind::Closure(_) => match self.closure_of(function) {
+                    Some((_, kind, _)) => Target::Closure(kind),
+                    None => return Err(Abrupt::Defect),
+                },
+                Kind::Builtin(builtin, _) => Target::Builtin(*builtin),
+                Kind::Bound(bound) => Target::Bound(bound.target, bound.arguments.clone()),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        match target {
+            Target::Builtin(builtin) => self.call_builtin(builtin, function, Value::Undefined, arguments, new_target, inner),
+            Target::Bound(bound_target, bound_arguments) => {
+                let mut all: Vec<Value> = bound_arguments;
+                all.extend_from_slice(arguments);
+                let next_target = if crate::convert::same_value(&self.heap, function, new_target) { bound_target } else { new_target };
+                self.construct(bound_target, &all, next_target, inner)
+            }
+            Target::Closure(CodeKind::DefaultDerivedConstructor) => {
+                // The default derived constructor passes its arguments on without iterating them.
+                let parent = self.get_prototype_of(r)?;
+                if !self.is_constructor(parent) {
+                    return Err(self.error(ErrorKind::Type, b"Super constructor is not a constructor"));
+                }
+                let result = self.construct(parent, arguments, new_target, inner)?;
+                self.initialize_instance(result, function, inner)?;
+                Ok(result)
+            }
+            Target::Closure(kind) => {
+                let derived = kind == CodeKind::DerivedConstructor;
+                let this = if derived {
+                    Value::Empty
+                } else {
+                    let o = self.create_from_constructor(new_target, Intrinsic::ObjectPrototype, Kind::Ordinary, inner)?;
+                    Value::Object(o)
+                };
+                if kind == CodeKind::DefaultConstructor {
+                    self.initialize_instance(this, function, inner)?;
+                    return Ok(this);
+                }
+                let mut frame = self.closure_frame(function, this, arguments, new_target)?;
+                frame.constructing = true;
+                if !derived {
+                    // A base class's fields are defined before its constructor's body runs (§10.2.2 step 6.b).
+                    self.roots.push(this);
+                    let initialized = self.initialize_instance(this, function, inner);
+                    self.roots.pop();
+                    initialized?;
+                }
+                self.run_frame(frame, inner)
+            }
+        }
+    }
+
+    /// `super(...)` (§13.3.7.1): constructs the parent with this function's new.target, binds `this`, and
+    /// initializes the instance's elements.
+    fn super_call(&mut self, arguments: &[Value], budget: u32) -> Completion<()> {
+        let environment = self.frame()?.this_environment;
+        let Value::Environment(e) = environment else { return Err(Abrupt::Defect) };
+        let (function, new_target) = match self.heap.environment(e) {
+            Some(Environment::This { function, new_target, .. }) => (*function, *new_target),
+            _ => return Err(Abrupt::Defect),
+        };
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        let parent = self.get_prototype_of(f)?;
+        if !self.is_constructor(parent) {
+            return Err(self.error(ErrorKind::Type, b"Super constructor is not a constructor"));
+        }
+        let result = self.construct(parent, arguments, new_target, budget)?;
+        match self.heap.environment_mut(e) {
+            Some(Environment::This { this, .. }) => {
+                if *this != Value::Empty {
+                    return Err(self.error(ErrorKind::Reference, b"Super constructor may only be called once"));
+                }
+                *this = result;
+            }
+            _ => return Err(Abrupt::Defect),
+        }
+        self.initialize_instance(result, function, budget)?;
+        self.push(result)
+    }
+}
+

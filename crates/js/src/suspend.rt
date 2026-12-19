@@ -1,0 +1,783 @@
+//! Suspending and resuming code (ECMA-262 §27): promises and their jobs (§27.2), Await (§27.7.5.3), async
+//! functions, generators (§27.5) with `yield*` (§15.5.5), and async generators with their request queue (§27.6).
+//! A suspended frame leaves the agent's stack for the object that resumes it: a generator, or an await's
+//! continuation, which the promise reactions of the awaited value resume as jobs.
+
+use crate::agent::{Abrupt, Agent, Completion, Frame, Job};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::object::{Generator, GeneratorState, Kind, Promise, PromiseState, Reaction, Request, Resume};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::run::Flow;
+use crate::value::{Ref, Value};
+use js_bytecode::Op;
+use std::boxed::Box;
+use std::vec::Vec;
+
+impl Agent {
+    // ---- Promises
+
+    /// A new pending promise of %Promise% (the part of NewPromiseCapability that needs no user code).
+    pub fn new_promise(&mut self) -> Completion<Value> {
+        let prototype = self.intrinsic(Intrinsic::PromisePrototype);
+        let state = Promise { state: PromiseState::Pending, result: Value::Undefined, fulfill: Vec::new(), reject: Vec::new(), handled: false };
+        Ok(Value::Object(self.object(Kind::Promise(state), prototype)?))
+    }
+
+    /// CreateResolvingFunctions (§27.2.1.3): the resolve and reject functions of `promise`, sharing one
+    /// [[AlreadyResolved]] record.
+    pub fn resolving_functions(&mut self, promise: Value) -> Completion<(Value, Value)> {
+        let prototype = self.intrinsic(Intrinsic::FunctionPrototype);
+        let record = Value::Object(self.object(Kind::Resolving(false), Value::Null)?);
+        let resolve = self.builtin_function(Builtin::PromiseResolveFunction, &[promise, record], 1, b"")?;
+        let reject = self.builtin_function(Builtin::PromiseRejectFunction, &[promise, record], 1, b"")?;
+        let _ = prototype;
+        Ok((resolve, reject))
+    }
+
+    fn promise_state(&self, promise: Value) -> Completion<(PromiseState, Value)> {
+        let Value::Object(p) = promise else { return Err(Abrupt::Defect) };
+        match self.heap.object(p) {
+            Some(object) => match &object.kind {
+                Kind::Promise(state) => Ok((state.state, state.result)),
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    pub fn is_promise(&self, value: Value) -> bool {
+        let Value::Object(p) = value else { return false };
+        match self.heap.object(p) {
+            Some(object) => match object.kind {
+                Kind::Promise(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// FulfillPromise and RejectPromise (§27.2.1.4, §27.2.1.7): settles a pending promise and queues its
+    /// reactions.
+    pub fn settle(&mut self, promise: Value, value: Value, rejected: bool) -> Completion<()> {
+        let Value::Object(p) = promise else { return Err(Abrupt::Defect) };
+        let reactions = match self.heap.object_mut(p) {
+            Some(object) => match &mut object.kind {
+                Kind::Promise(state) => {
+                    if state.state != PromiseState::Pending {
+                        return Err(Abrupt::Defect);
+                    }
+                    state.state = if rejected { PromiseState::Rejected } else { PromiseState::Fulfilled };
+                    state.result = value;
+                    let fulfill = std::mem::replace(&mut state.fulfill, Vec::new());
+                    let reject = std::mem::replace(&mut state.reject, Vec::new());
+                    if rejected { reject } else { fulfill }
+                }
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        for reaction in reactions {
+            self.jobs.push_back(Job::Reaction(reaction, value));
+        }
+        Ok(())
+    }
+
+    /// The promise resolve function's steps (§27.2.1.3.2) for `promise` and `resolution`.
+    pub fn resolve_promise(&mut self, promise: Value, resolution: Value, budget: u32) -> Completion<()> {
+        if crate::convert::same_value(&self.heap, promise, resolution) {
+            let error = match self.type_error(b"Chaining cycle detected for promise") {
+                Abrupt::Throw(error) => error,
+                limit => return Err(limit),
+            };
+            return self.settle(promise, error, true);
+        }
+        let Value::Object(r) = resolution else { return self.settle(promise, resolution, false) };
+        let then_key = self.key(b"then")?;
+        let then = match self.get(r, then_key, resolution, budget) {
+            Ok(then) => then,
+            Err(Abrupt::Throw(error)) => return self.settle(promise, error, true),
+            Err(limit) => return Err(limit),
+        };
+        if !crate::convert::is_callable(&self.heap, then) {
+            return self.settle(promise, resolution, false);
+        }
+        self.jobs.push_back(Job::Thenable(promise, resolution, then));
+        Ok(())
+    }
+
+    /// PerformPromiseThen (§27.2.5.4.1) with a capability (or none, for an Await) and handlers.
+    pub fn promise_then(&mut self, promise: Value, fulfilled: Value, rejected: Value, capability: (Value, Value, Value))
+        -> Completion<()>
+    {
+        let on_fulfilled = if crate::convert::is_callable(&self.heap, fulfilled) { fulfilled } else { Value::Undefined };
+        let on_rejected = if crate::convert::is_callable(&self.heap, rejected) { rejected } else { Value::Undefined };
+        let (target, resolve, reject) = capability;
+        let fulfill_reaction = Reaction { promise: target, resolve, reject, rejection: false, handler: on_fulfilled };
+        let reject_reaction = Reaction { promise: target, resolve, reject, rejection: true, handler: on_rejected };
+        let (state, result) = self.promise_state(promise)?;
+        let Value::Object(p) = promise else { return Err(Abrupt::Defect) };
+        match state {
+            PromiseState::Pending => {
+                if let Some(object) = self.heap.object_mut(p) {
+                    if let Kind::Promise(s) = &mut object.kind {
+                        s.fulfill.push(fulfill_reaction);
+                        s.reject.push(reject_reaction);
+                        s.handled = true;
+                    }
+                }
+                self.grew(96)
+            }
+            PromiseState::Fulfilled => {
+                self.jobs.push_back(Job::Reaction(fulfill_reaction, result));
+                Ok(())
+            }
+            PromiseState::Rejected => {
+                if let Some(object) = self.heap.object_mut(p) {
+                    if let Kind::Promise(s) = &mut object.kind {
+                        s.handled = true;
+                    }
+                }
+                self.jobs.push_back(Job::Reaction(reject_reaction, result));
+                Ok(())
+            }
+        }
+    }
+
+    /// PromiseResolve(%Promise%, value) (§27.2.4.7.1): the value itself if it is a promise of %Promise%, else a new
+    /// promise resolved with it.
+    pub fn promise_resolve(&mut self, value: Value, budget: u32) -> Completion<Value> {
+        if self.is_promise(value) {
+            let Value::Object(v) = value else { return Err(Abrupt::Defect) };
+            let constructor_key = self.key(b"constructor")?;
+            let constructor = self.get(v, constructor_key, value, budget)?;
+            if constructor == self.intrinsic(Intrinsic::Promise) {
+                return Ok(value);
+            }
+        }
+        let promise = self.new_promise()?;
+        self.resolve_promise(promise, value, budget)?;
+        Ok(promise)
+    }
+
+    /// Runs one job (§27.2.2.1 NewPromiseReactionJob, §27.2.2.2 NewPromiseResolveThenableJob).
+    pub fn run_job(&mut self, job: Job, budget: u32) -> Completion<()> {
+        match job {
+            Job::Reaction(reaction, argument) => {
+                let outcome = if reaction.handler == Value::Undefined {
+                    if reaction.rejection { Err(Abrupt::Throw(argument)) } else { Ok(argument) }
+                } else {
+                    self.call(reaction.handler, Value::Undefined, &[argument], budget)
+                };
+                if reaction.promise == Value::Undefined && reaction.resolve == Value::Undefined {
+                    // An Await's reaction settles no capability.
+                    return match outcome {
+                        Ok(_) | Err(Abrupt::Throw(_)) => Ok(()),
+                        Err(limit) => Err(limit),
+                    };
+                }
+                match outcome {
+                    Ok(value) => {
+                        self.call(reaction.resolve, Value::Undefined, &[value], budget)?;
+                    }
+                    Err(Abrupt::Throw(error)) => {
+                        self.call(reaction.reject, Value::Undefined, &[error], budget)?;
+                    }
+                    Err(limit) => return Err(limit),
+                }
+                Ok(())
+            }
+            Job::Thenable(promise, thenable, then) => {
+                let (resolve, reject) = self.resolving_functions(promise)?;
+                match self.call(then, thenable, &[resolve, reject], budget) {
+                    Ok(_) => Ok(()),
+                    Err(Abrupt::Throw(error)) => {
+                        self.call(reject, Value::Undefined, &[error], budget)?;
+                        Ok(())
+                    }
+                    Err(limit) => Err(limit),
+                }
+            }
+        }
+    }
+
+    /// Runs the job queue until it is empty (the end of a task's microtask checkpoint).
+    pub fn run_jobs(&mut self, budget: u32) -> Completion<()> {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            let Some(job) = self.jobs.pop_front() else { return Ok(()) };
+            self.charge(1)?;
+            self.run_job(job, budget)?;
+            steps += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    // ---- Await and async functions
+
+    /// Await (§27.7.5.3) of the top frame: it leaves the stack for a continuation that the reactions to the
+    /// awaited value resume. Ends the run when the frame was its base, with the frame's promise.
+    fn await_value(&mut self, value: Value, base: usize, budget: u32) -> Completion<Flow> {
+        let promise = self.promise_resolve(value, budget)?;
+        let Some(frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
+        let own_promise = frame.promise;
+        let continuation = Value::Object(self.object(Kind::Continuation(Some(Box::new(frame))), Value::Null)?);
+        let fulfilled = self.builtin_function(Builtin::AwaitFulfilled, &[continuation], 1, b"")?;
+        let rejected = self.builtin_function(Builtin::AwaitRejected, &[continuation], 1, b"")?;
+        self.promise_then(promise, fulfilled, rejected, (Value::Undefined, Value::Undefined, Value::Undefined))?;
+        if self.frames.len() <= base {
+            return Ok(Flow::Done(own_promise));
+        }
+        // An awaiting frame that a bytecode call pushed returns its promise to its caller.
+        self.push(own_promise)?;
+        Ok(Flow::Next)
+    }
+
+    /// Resumes an await's continuation with the value it awaited, or its rejection (the steps of the closures of
+    /// Await, §27.7.5.3 steps 3 and 5).
+    pub fn resume_continuation(&mut self, continuation: Value, value: Value, rejected: bool, budget: u32) -> Completion<()> {
+        let Value::Object(c) = continuation else { return Err(Abrupt::Defect) };
+        let frame = match self.heap.object_mut(c) {
+            Some(object) => match &mut object.kind {
+                Kind::Continuation(frame) => frame.take(),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let Some(frame) = frame else { return Err(Abrupt::Defect) };
+        let base = self.frames.len();
+        self.frames.push(*frame);
+        if rejected {
+            if !self.throw_into(base, value)? {
+                self.frames.truncate(base);
+                return Ok(());
+            }
+        } else {
+            self.push(value)?;
+        }
+        let result = self.run(base, budget);
+        self.frames.truncate(base);
+        match result {
+            Ok(_) | Err(Abrupt::Throw(_)) => Ok(()),
+            Err(limit) => Err(limit),
+        }
+    }
+
+    /// Throws `value` into the top frame at its current op, as a resumption by throw does: true if a handler of
+    /// a frame above `base` takes it; false once an async frame's promise is rejected with it.
+    fn throw_into(&mut self, base: usize, value: Value) -> Completion<bool> {
+        match self.unwind_throw(base, value)? {
+            crate::run::Unwound::Handled => Ok(true),
+            crate::run::Unwound::Returned(_) => Ok(false),
+            crate::run::Unwound::Unhandled => Err(Abrupt::Throw(value)),
+        }
+    }
+
+    // ---- Generators
+
+    /// InitialYield: the generator's frame leaves the stack for a new generator object, which its call returns
+    /// (§27.5.3.1 GeneratorStart, after FunctionDeclarationInstantiation).
+    fn initial_yield(&mut self, base: usize, budget: u32) -> Completion<Flow> {
+        let Some(mut frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
+        let is_async = match self.units.get(frame.unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(frame.code as usize) {
+                Some(code) => code.is_async,
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let fallback = if is_async { Intrinsic::AsyncGeneratorPrototype } else { Intrinsic::GeneratorPrototype };
+        let function = frame.function;
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        let prototype_key = self.key(b"prototype")?;
+        self.roots.push(function);
+        let prototype = self.get(f, prototype_key, function, budget);
+        self.roots.pop();
+        let prototype = match prototype? {
+            Value::Object(p) => Value::Object(p),
+            _ => self.intrinsic(fallback),
+        };
+        let generator = self.object(Kind::Generator(Generator {
+            state: GeneratorState::SuspendedStart,
+            frame: None,
+            is_async,
+            queue: Vec::new(),
+        }), prototype)?;
+        frame.generator = Value::Object(generator);
+        match self.heap.object_mut(generator) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(state) => state.frame = Some(Box::new(frame)),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        }
+        if self.frames.len() <= base {
+            return Ok(Flow::Done(Value::Object(generator)));
+        }
+        self.push(Value::Object(generator))?;
+        Ok(Flow::Next)
+    }
+
+    /// Yield of a sync generator: the frame goes back into its generator, and the run that resumed it ends with
+    /// the value.
+    fn yield_value(&mut self, value: Value, base: usize) -> Completion<Flow> {
+        let Some(frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
+        let Value::Object(g) = frame.generator else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(state) => {
+                    state.frame = Some(Box::new(frame));
+                    state.state = GeneratorState::SuspendedYield;
+                }
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        }
+        if self.frames.len() > base {
+            return Err(Abrupt::Defect);
+        }
+        Ok(Flow::Done(value))
+    }
+
+    /// CreateIterResultObject (§7.4.14).
+    pub fn iter_result(&mut self, value: Value, done: bool) -> Completion<Value> {
+        let prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        let o = self.object(Kind::Ordinary, prototype)?;
+        let value_key = self.key(b"value")?;
+        let done_key = self.key(b"done")?;
+        self.put_own(o, value_key, crate::property::Property::plain(value))?;
+        self.put_own(o, done_key, crate::property::Property::plain(Value::Boolean(done)))?;
+        Ok(Value::Object(o))
+    }
+
+    /// GeneratorResume and GeneratorResumeAbrupt (§27.5.3.3, §27.5.3.4) of a sync generator: the iterator result
+    /// of running it from where it stopped.
+    pub fn generator_resume(&mut self, generator: Value, mode: Resume, value: Value, budget: u32) -> Completion<Value> {
+        let Value::Object(g) = generator else {
+            return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver"));
+        };
+        let state = match self.heap.object(g) {
+            Some(object) => match &object.kind {
+                Kind::Generator(state) if !state.is_async => state.state,
+                _ => return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver")),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        match state {
+            GeneratorState::Executing => return Err(self.error(ErrorKind::Type, b"Generator is already running")),
+            GeneratorState::Completed => {
+                return match mode {
+                    Resume::Next => self.iter_result(Value::Undefined, true),
+                    Resume::Return => self.iter_result(value, true),
+                    Resume::Throw => Err(Abrupt::Throw(value)),
+                };
+            }
+            GeneratorState::SuspendedStart => {
+                if mode != Resume::Next {
+                    self.set_generator_state(g, GeneratorState::Completed)?;
+                    if let Some(object) = self.heap.object_mut(g) {
+                        if let Kind::Generator(s) = &mut object.kind {
+                            s.frame = None;
+                        }
+                    }
+                    return if mode == Resume::Return { self.iter_result(value, true) } else { Err(Abrupt::Throw(value)) };
+                }
+            }
+            _ => {}
+        }
+        let frame = match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(s) => {
+                    s.state = GeneratorState::Executing;
+                    s.frame.take()
+                }
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let Some(frame) = frame else { return Err(Abrupt::Defect) };
+        let delegating = frame.delegate.is_some();
+        let base = self.frames.len();
+        self.frames.push(*frame);
+        let started = state != GeneratorState::SuspendedStart;
+        let result = if started && delegating {
+            // `yield*` takes every kind of resumption itself.
+            let code = match mode {
+                Resume::Next => 0,
+                Resume::Throw => 1,
+                Resume::Return => 2,
+            };
+            match self.push(value).and_then(|_| self.push(Value::Number(crate::value::from_u32(code)))) {
+                Ok(()) => self.run(base, budget),
+                Err(abrupt) => Err(abrupt),
+            }
+        } else if started && mode == Resume::Throw {
+            match self.unwind_throw(base, value) {
+                Ok(crate::run::Unwound::Handled) => self.run(base, budget),
+                Ok(_) => Err(Abrupt::Throw(value)),
+                Err(abrupt) => Err(abrupt),
+            }
+        } else {
+            if started {
+                if let Err(abrupt) = self.push(value) {
+                    return Err(abrupt);
+                }
+                if let Err(abrupt) = self.push(Value::Boolean(mode == Resume::Return)) {
+                    return Err(abrupt);
+                }
+            }
+            self.run(base, budget)
+        };
+        self.frames.truncate(base);
+        let suspended = match self.heap.object(g) {
+            Some(object) => match &object.kind {
+                Kind::Generator(s) => s.frame.is_some(),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if suspended {
+            let raw = match self.heap.object(g) {
+                Some(object) => match &object.kind {
+                    Kind::Generator(s) => match &s.frame {
+                        Some(frame) => frame.delegate.is_some(),
+                        None => false,
+                    },
+                    _ => false,
+                },
+                None => false,
+            };
+            let yielded = result?;
+            // A yield* passes the inner iterator's result object through as it is (§15.5.5 step 7.a.vi).
+            if raw {
+                return Ok(yielded);
+            }
+            return self.iter_result(yielded, false);
+        }
+        self.set_generator_state(g, GeneratorState::Completed)?;
+        let returned = result?;
+        self.iter_result(returned, true)
+    }
+
+    fn set_generator_state(&mut self, g: Ref, state: GeneratorState) -> Completion<()> {
+        match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(s) => {
+                    s.state = state;
+                    Ok(())
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// `yield*` (§15.5.5): [iterable] on the first run, then [received, mode] on each resumption; it calls the
+    /// inner iterator's method for the mode and either suspends with its result (repeating this op when resumed)
+    /// or ends with [value, returning].
+    fn yield_delegate(&mut self, base: usize, budget: u32) -> Completion<Flow> {
+        let delegate = self.frame()?.delegate;
+        let (iterator, next, received, mode) = match delegate {
+            None => {
+                let iterable = self.pop()?;
+                let (iterator, next) = self.get_iterator(iterable, budget)?;
+                self.frame()?.delegate = Some((iterator, next));
+                (iterator, next, Value::Undefined, 0)
+            }
+            Some((iterator, next)) => {
+                let mode = self.pop()?;
+                let received = self.pop()?;
+                let code = match mode {
+                    Value::Number(bits) => crate::number::to_uint32(bits),
+                    _ => return Err(Abrupt::Defect),
+                };
+                (iterator, next, received, code)
+            }
+        };
+        let result = match mode {
+            0 => self.call(next, iterator, &[received], budget),
+            1 => {
+                let throw_key = self.key(b"throw")?;
+                let method = self.get_method(iterator, throw_key, budget)?;
+                if method == Value::Undefined {
+                    // The inner iterator has no throw: close it and throw a TypeError (§15.5.5 step 7.b.iii).
+                    self.frame()?.delegate = None;
+                    self.iterator_close(iterator, budget)?;
+                    return Err(self.error(ErrorKind::Type, b"The iterator does not provide a 'throw' method"));
+                }
+                self.call(method, iterator, &[received], budget)
+            }
+            _ => {
+                let return_key = self.key(b"return")?;
+                let method = self.get_method(iterator, return_key, budget)?;
+                if method == Value::Undefined {
+                    self.frame()?.delegate = None;
+                    self.push(received)?;
+                    self.push(Value::Boolean(true))?;
+                    return Ok(Flow::Next);
+                }
+                self.call(method, iterator, &[received], budget)
+            }
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(abrupt) => {
+                self.frame()?.delegate = None;
+                return Err(abrupt);
+            }
+        };
+        if !result.is_object() {
+            self.frame()?.delegate = None;
+            return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        }
+        let done_key = self.key(b"done")?;
+        let Value::Object(r) = result else { return Err(Abrupt::Defect) };
+        let done = self.get(r, done_key, result, budget)?;
+        if crate::convert::to_boolean(&self.heap, done) {
+            self.frame()?.delegate = None;
+            let value_key = self.key(b"value")?;
+            let value = self.get(r, value_key, result, budget)?;
+            self.push(value)?;
+            self.push(Value::Boolean(mode == 2))?;
+            return Ok(Flow::Next);
+        }
+        // Suspend, yielding the result object itself; the resumption runs this op again.
+        let frame = self.frame()?;
+        frame.pc = frame.pc.saturating_sub(1);
+        self.yield_value(result, base)
+    }
+
+    /// The ops that suspend or end a frame in other ways.
+    pub fn op_suspend(&mut self, op: Op, budget: u32) -> Completion<()> {
+        let _ = (op, budget);
+        Err(Abrupt::Defect)
+    }
+
+    /// The suspending ops, which end or leave the run: dispatched from `step` with the run's base.
+    pub fn op_suspend_flow(&mut self, op: Op, base: usize, budget: u32) -> Completion<Flow> {
+        match op {
+            Op::InitialYield => self.initial_yield(base, budget),
+            Op::Yield => {
+                let value = self.pop()?;
+                if self.is_async_generator_frame() {
+                    return self.async_generator_yield(value, base, budget);
+                }
+                self.yield_value(value, base)
+            }
+            Op::YieldDelegate => self.yield_delegate(base, budget),
+            Op::Await => {
+                let value = self.pop()?;
+                self.await_value(value, base, budget)
+            }
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    fn is_async_generator_frame(&self) -> bool {
+        match self.frames.last() {
+            Some(frame) => match frame.generator {
+                Value::Object(g) => match self.heap.object(g) {
+                    Some(object) => match &object.kind {
+                        Kind::Generator(state) => state.is_async,
+                        _ => false,
+                    },
+                    None => false,
+                },
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    // ---- Async generators
+
+    /// AsyncGeneratorEnqueue and AsyncGeneratorResumeNext's start (§27.6.3.2, §27.6.3.9): queues a request and
+    /// returns its promise, running the generator if it is not already.
+    pub fn async_generator_enqueue(&mut self, generator: Value, mode: Resume, value: Value, budget: u32) -> Completion<Value> {
+        let promise = self.new_promise()?;
+        let valid = match generator {
+            Value::Object(g) => match self.heap.object(g) {
+                Some(object) => match &object.kind {
+                    Kind::Generator(state) => state.is_async,
+                    _ => false,
+                },
+                None => false,
+            },
+            _ => false,
+        };
+        if !valid {
+            let error = match self.type_error(b"AsyncGenerator method called on incompatible receiver") {
+                Abrupt::Throw(error) => error,
+                limit => return Err(limit),
+            };
+            self.settle(promise, error, true)?;
+            return Ok(promise);
+        }
+        let Value::Object(g) = generator else { return Err(Abrupt::Defect) };
+        let idle = match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(state) => {
+                    state.queue.push(Request { mode, value, promise });
+                    state.state != GeneratorState::Executing && state.state != GeneratorState::AwaitingReturn
+                }
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if idle {
+            self.async_generator_drain(g, budget)?;
+        }
+        Ok(promise)
+    }
+
+    /// Settles the head request of an async generator with an iterator result or a rejection, and moves on.
+    fn async_generator_complete(&mut self, g: Ref, value: Value, done: bool, rejected: bool) -> Completion<()> {
+        let request = match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Generator(state) => {
+                    if state.queue.len() == 0 {
+                        return Err(Abrupt::Defect);
+                    }
+                    state.queue.remove(0)
+                }
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if rejected {
+            return self.settle(request.promise, value, true);
+        }
+        let result = self.iter_result(value, done)?;
+        self.settle(request.promise, result, false)
+    }
+
+    /// AsyncGeneratorDrainQueue and AsyncGeneratorResumeNext (§27.6.3.10): serves the queue's requests while the
+    /// generator is not running: completed ones at once, return() of a completed one by awaiting its value, the
+    /// rest by resuming the frame.
+    pub fn async_generator_drain(&mut self, g: Ref, budget: u32) -> Completion<()> {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            let (state, head) = match self.heap.object(g) {
+                Some(object) => match &object.kind {
+                    Kind::Generator(s) => (s.state, s.queue.get(0).copied()),
+                    _ => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            let Some(request) = head else { return Ok(()) };
+            if state == GeneratorState::Executing || state == GeneratorState::AwaitingReturn {
+                return Ok(());
+            }
+            let mut current = state;
+            if current == GeneratorState::SuspendedStart && request.mode != Resume::Next {
+                // An abrupt resumption before the start completes the generator (§27.6.3.9 step 9).
+                if let Some(object) = self.heap.object_mut(g) {
+                    if let Kind::Generator(s) = &mut object.kind {
+                        s.state = GeneratorState::Completed;
+                        s.frame = None;
+                    }
+                }
+                current = GeneratorState::Completed;
+            }
+            if current == GeneratorState::Completed {
+                match request.mode {
+                    Resume::Next => self.async_generator_complete(g, Value::Undefined, true, false)?,
+                    Resume::Throw => self.async_generator_complete(g, request.value, true, true)?,
+                    Resume::Return => {
+                        // AsyncGeneratorAwaitReturn (§27.6.3.11).
+                        self.set_generator_state(g, GeneratorState::AwaitingReturn)?;
+                        let promise = match self.promise_resolve(request.value, budget) {
+                            Ok(promise) => promise,
+                            Err(Abrupt::Throw(error)) => {
+                                self.set_generator_state(g, GeneratorState::Completed)?;
+                                self.async_generator_complete(g, error, true, true)?;
+                                continue;
+                            }
+                            Err(limit) => return Err(limit),
+                        };
+                        let fulfilled = self.builtin_function(Builtin::AsyncGeneratorReturnFulfilled, &[Value::Object(g)], 1, b"")?;
+                        let rejected = self.builtin_function(Builtin::AsyncGeneratorReturnRejected, &[Value::Object(g)], 1, b"")?;
+                        self.promise_then(promise, fulfilled, rejected, (Value::Undefined, Value::Undefined, Value::Undefined))?;
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            // Resume the frame with the request.
+            let frame = match self.heap.object_mut(g) {
+                Some(object) => match &mut object.kind {
+                    Kind::Generator(s) => {
+                        s.state = GeneratorState::Executing;
+                        s.frame.take()
+                    }
+                    _ => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            let Some(frame) = frame else { return Err(Abrupt::Defect) };
+            let base = self.frames.len();
+            let delegating = frame.delegate.is_some();
+            self.frames.push(*frame);
+            let outcome = if current == GeneratorState::SuspendedStart {
+                self.run(base, budget)
+            } else if delegating {
+                let code: u32 = match request.mode {
+                    Resume::Next => 0,
+                    Resume::Throw => 1,
+                    Resume::Return => 2,
+                };
+                match self.push(request.value).and_then(|_| self.push(Value::Number(crate::value::from_u32(code)))) {
+                    Ok(()) => self.run(base, budget),
+                    Err(abrupt) => Err(abrupt),
+                }
+            } else if request.mode == Resume::Throw {
+                match self.unwind_throw(base, request.value) {
+                    Ok(crate::run::Unwound::Handled) => self.run(base, budget),
+                    Ok(_) => Err(Abrupt::Throw(request.value)),
+                    Err(abrupt) => Err(abrupt),
+                }
+            } else {
+                match self.push(request.value).and_then(|_| self.push(Value::Boolean(request.mode == Resume::Return))) {
+                    Ok(()) => self.run(base, budget),
+                    Err(abrupt) => Err(abrupt),
+                }
+            };
+            self.frames.truncate(base);
+            let (suspended, awaiting) = match self.heap.object(g) {
+                Some(object) => match &object.kind {
+                    Kind::Generator(s) => (s.frame.is_some(), s.state == GeneratorState::Executing),
+                    _ => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            if !suspended && awaiting {
+                // The frame awaits inside a continuation: the await's resumption goes on draining.
+                match outcome {
+                    Ok(_) | Err(Abrupt::Throw(_)) => return Ok(()),
+                    Err(limit) => return Err(limit),
+                }
+            }
+            if !suspended {
+                self.set_generator_state(g, GeneratorState::Completed)?;
+                match outcome {
+                    Ok(value) => self.async_generator_complete(g, value, true, false)?,
+                    Err(Abrupt::Throw(error)) => self.async_generator_complete(g, error, true, true)?,
+                    Err(limit) => return Err(limit),
+                }
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// AsyncGeneratorYield (§27.6.3.8) after the value is awaited: settles the head request with the value, and
+    /// either keeps running for the next queued request or suspends.
+    fn async_generator_yield(&mut self, value: Value, base: usize, budget: u32) -> Completion<Flow> {
+        let generator = self.frame()?.generator;
+        let Value::Object(g) = generator else { return Err(Abrupt::Defect) };
+        let flow = self.yield_value(value, base)?;
+        self.async_generator_complete(g, value, false, false)?;
+        let _ = budget;
+        Ok(flow)
+    }
+}
