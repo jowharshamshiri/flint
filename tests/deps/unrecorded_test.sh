@@ -27,10 +27,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A workspace like flint's, with its module, lock, settings and toolchain.
+# A workspace like flint's, with its module, both lock files, settings and toolchain.
 copy() {
   rm -rf "$scratch"/{*,.[!.]*}
-  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$scratch"
+  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$scratch"
   ln -s "$FLINT_ROOT/toolchain" "$scratch/toolchain"
 }
 
