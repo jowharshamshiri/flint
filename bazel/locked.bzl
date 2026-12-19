@@ -233,6 +233,8 @@ def _locked_impl(mctx):
         "unicode-normalization-properties",
         "unicode-bidi-class",
         "unicode-joining-type",
+        "unicode17-data",
+        "unicode17-derived-core-properties",
         "public-suffix-list",
         "ca-bundle",
         "zlib",
