@@ -1,0 +1,266 @@
+//! The supervisor's system calls: descriptors that it was given or opened, the monotonic clock and entropy.
+//! Every wait has a deadline; nothing here blocks without one, but writes to its own standard streams.
+
+use std::os::linux;
+use std::vec::Vec;
+
+pub const STDIN: u32 = 0;
+pub const STDOUT: u32 = 1;
+pub const STDERR: u32 = 2;
+/// The launcher's replies.
+pub const CONTROL_REPLIES: u32 = 3;
+/// The supervisor's control requests.
+pub const CONTROL_REQUESTS: u32 = 4;
+/// The launcher's private folder, which holds the children's FIFOs.
+pub const PRIVATE_FOLDER: u32 = 5;
+
+const EINTR: isize = -4;
+const EAGAIN: isize = -11;
+const O_RDONLY: u32 = 0;
+const O_WRONLY: u32 = 1;
+const O_NOCTTY: u32 = 0x100;
+const O_NONBLOCK: u32 = 0x800;
+const O_CLOEXEC: u32 = 0x80000;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const CLOCK_MONOTONIC: u32 = 1;
+pub const POLLIN: u16 = 1;
+pub const POLLOUT: u16 = 4;
+pub const POLLERR: u16 = 8;
+pub const POLLHUP: u16 = 16;
+
+/// Milliseconds of the monotonic clock.
+#[unconfined]
+pub fn now_ms() -> u64 {
+    let mut time = [0u8; 16];
+    if linux::clock_gettime(CLOCK_MONOTONIC, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let nanos = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000)
+}
+
+/// Milliseconds from now to `deadline`, at most a day; 0 once it has passed.
+#[unconfined]
+pub fn remaining(deadline: u64) -> u32 {
+    let now = now_ms();
+    if now >= deadline {
+        return 0;
+    }
+    let left = deadline - now;
+    if left > 86_400_000 { 86_400_000 } else { left as u32 }
+}
+
+/// Waits until one of `fds` is ready for `events` or `timeout_ms` passes. Returns each one's revents; all 0 on
+/// a timeout. A failed poll is reported as POLLERR on every descriptor.
+#[unconfined]
+pub fn poll(fds: &[(u32, u16)], timeout_ms: u32) -> Vec<u16> {
+    let mut answer: Vec<u16> = Vec::new();
+    if fds.len() == 0 || fds.len() > 16 {
+        return answer;
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    for &(fd, events) in fds {
+        buffer.extend_from_slice(&fd.to_le_bytes());
+        buffer.extend_from_slice(&events.to_le_bytes());
+        buffer.extend_from_slice(&[0, 0]);
+    }
+    let result = loop {
+        let result = linux::poll(&mut buffer, fds.len() as u32, timeout_ms);
+        if result != EINTR {
+            break result;
+        }
+    };
+    let mut i = 0;
+    while i < fds.len() {
+        if result < 0 {
+            answer.push(POLLERR);
+        } else if i * 8 + 7 < buffer.len() {
+            answer.push(u16::from_le_bytes([buffer[i * 8 + 6], buffer[i * 8 + 7]]));
+        } else {
+            answer.push(0);
+        }
+        i += 1;
+    }
+    answer
+}
+
+/// Writes all of `bytes`, waiting for room when the descriptor is non-blocking. False on an error, or if the
+/// deadline passes first.
+#[unconfined]
+pub fn write_all(fd: u32, bytes: &[u8], deadline: u64) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(fd, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written == EAGAIN {
+            let left = remaining(deadline);
+            if left == 0 {
+                return false;
+            }
+            let ready = poll(&[(fd, POLLOUT)], left);
+            if ready.len() != 1 || ready[0] & (POLLERR | POLLHUP) != 0 {
+                return false;
+            }
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+/// Writes a line to standard output or error: `bytes` and a newline. Standard streams wait as long as their
+/// reader makes them.
+#[unconfined]
+pub fn line(fd: u32, bytes: &[u8]) -> bool {
+    let mut whole: Vec<u8> = Vec::new();
+    whole.extend_from_slice(bytes);
+    whole.push(b'\n');
+    write_all(fd, &whole, u64::MAX)
+}
+
+/// How a read ended.
+pub enum Read {
+    /// So many bytes, at the start of the buffer.
+    Bytes(usize),
+    /// Nothing is there now (a non-blocking descriptor).
+    Nothing,
+    End,
+    Failed,
+}
+
+#[unconfined]
+pub fn read(fd: u32, buffer: &mut [u8]) -> Read {
+    loop {
+        let got = linux::read(fd, buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == EAGAIN {
+            return Read::Nothing;
+        }
+        if got == 0 {
+            return Read::End;
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return Read::Failed;
+        }
+        return Read::Bytes(got as usize);
+    }
+}
+
+/// `path` with its terminating zero, if it is at most 4095 bytes without one and has none inside.
+pub fn c_path(path: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 || path.len() > 4095 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for &b in path {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A descriptor that the supervisor opened, closed by `close`.
+pub struct Fd {
+    pub number: u32,
+}
+
+#[unconfined]
+pub fn close(fd: Fd) {
+    let Fd { number } = fd;
+    unsafe { linux::close(number) };
+}
+
+/// Opens `path` (relative to the working folder) for reading.
+#[unconfined]
+fn open_read(path: &[u8]) -> Option<Fd> {
+    let Some(c) = c_path(path) else { return None };
+    let answer = linux::openat(AT_FDCWD, &c, O_RDONLY | O_CLOEXEC | O_NOCTTY, 0);
+    if answer < 0 || answer > 0x7fff_ffff {
+        return None;
+    }
+    Some(Fd { number: answer as u32 })
+}
+
+/// Why a file could not be read.
+pub enum FileError {
+    Unreadable,
+    TooLarge,
+}
+
+/// Reads a whole file, refusing it as soon as it has more than `max` bytes.
+#[unconfined]
+pub fn read_file(path: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+    let Some(fd) = open_read(path) else { return Err(FileError::Unreadable) };
+    let mut content: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    let outcome = loop {
+        match read(fd.number, &mut buffer) {
+            Read::Bytes(count) => {
+                if content.len() + count > max {
+                    break Err(FileError::TooLarge);
+                }
+                content.extend_from_slice(&buffer[..count]);
+            }
+            Read::End => break Ok(()),
+            Read::Nothing | Read::Failed => break Err(FileError::Unreadable),
+        }
+    };
+    close(fd);
+    match outcome {
+        Ok(()) => Ok(content),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens a FIFO of the private folder: for reading or writing, never blocking.
+#[unconfined]
+pub fn open_fifo(name: &[u8], write: bool) -> Option<Fd> {
+    let Some(c) = c_path(name) else { return None };
+    let access = if write { O_WRONLY } else { O_RDONLY };
+    let answer = linux::openat(PRIVATE_FOLDER, &c, access | O_NONBLOCK | O_CLOEXEC | O_NOCTTY, 0);
+    if answer < 0 || answer > 0x7fff_ffff {
+        return None;
+    }
+    Some(Fd { number: answer as u32 })
+}
+
+/// 16 random bytes as 32 lowercase hexadecimal digits: a session id (§7).
+#[unconfined]
+pub fn session_id() -> Option<Vec<u8>> {
+    let mut random = [0u8; 16];
+    let mut filled = 0;
+    while filled < 16 {
+        let got = linux::getrandom(random.split_at_mut(filled).1, 0);
+        if got == EINTR {
+            continue;
+        }
+        if got <= 0 || got as usize > 16 - filled {
+            return None;
+        }
+        filled += got as usize;
+    }
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = Vec::new();
+    for &b in &random {
+        out.push(digits[(b / 16) as usize]);
+        out.push(digits[(b % 16) as usize]);
+    }
+    Some(out)
+}
+
+/// Exits the process at once with `status`.
+#[unconfined]
+pub fn exit(status: u8) -> ! {
+    linux::exit_group(status)
+}

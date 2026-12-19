@@ -1,0 +1,202 @@
+//! flint's page worker (docs/specification.md §4, §7, §8.3): the sandboxed process that owns the page. The launcher
+//! starts it isolated, with the supervisor's frames on standard input and its own on standard output.
+//!
+//! It serves requests one at a time. `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` sets the
+//! size of its surface; `{"selfTest":{}}` reports what it sees of its isolation. A frame that is not a request
+//! from the supervisor of its own generation, or a request that it does not know, ends it with status 2: the
+//! supervisor sees its channel end. It ends with 0 when its input ends between frames.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux;
+use std::vec::Vec;
+use wire::frame::{self, Frames};
+use wire::ipc::{self, FrameKind};
+use wire::json::Kind;
+use wire::text::{self, Text};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const EINTR: isize = -4;
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const PR_GET_NO_NEW_PRIVS: u32 = 39;
+
+/// The surface that the page is laid out and painted on.
+#[derive(Clone, Copy)]
+struct Surface {
+    width: u32,
+    height: u32,
+}
+
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(OUTPUT, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+/// Sends a reply frame for request `id` with `payload`.
+#[unconfined]
+fn reply(id: u64, generation: u64, payload: &[u8]) -> bool {
+    let mut body = Text::new();
+    body.raw(b"{\"v\":1,\"kind\":\"reply\",\"id\":");
+    body.counter(id);
+    body.raw(b",\"generation\":");
+    body.counter(generation);
+    body.raw(b",\"payload\":");
+    body.raw(payload);
+    body.raw(b"}");
+    match frame::frame(&body.bytes) {
+        Some(framed) => write_all(&framed),
+        None => false,
+    }
+}
+
+/// What the worker sees of its isolation.
+#[unconfined]
+fn self_test() -> Vec<u8> {
+    let socket = linux::socket(AF_INET, SOCK_STREAM, 0);
+    let open_root = linux::openat(0xffff_ff9c, b"/\0", 0x100 | 0x80000, 0);
+    let mut result = Text::new();
+    let fields: [(&[u8], isize); 6] = [
+        (b"pid", linux::getpid()),
+        (b"parentPid", linux::getppid()),
+        (b"uid", linux::getuid()),
+        (b"noNewPrivs", linux::prctl_get_no_new_privs(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)),
+        (b"socket", socket),
+        (b"openRoot", open_root),
+    ];
+    result.raw(b"{\"ok\":true,\"streamed\":false,\"result\":{");
+    let mut first = true;
+    for (name, value) in fields {
+        if !first {
+            result.raw(b",");
+        }
+        first = false;
+        result.key(name);
+        if value < 0 {
+            result.raw(b"-");
+            result.number(value.unsigned_abs() as u64);
+        } else {
+            result.number(value as u64);
+        }
+    }
+    result.raw(b"}}");
+    result.bytes
+}
+
+/// The integer member `name` of `object`, from `low` to `high`.
+fn integer(frame: &ipc::Frame, object: usize, name: &[u8], low: u64, high: u64) -> Option<u32> {
+    let document = &frame.document;
+    let node = document.node(document.member(object, name)?)?;
+    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
+        return None;
+    }
+    let value = text::integer(&frame.source[node.span.start..node.span.end], low, high)?;
+    Some(value as u32)
+}
+
+/// The surface that a viewport command asks for, if the request is exactly one.
+fn viewport(frame: &ipc::Frame) -> Option<Surface> {
+    let document = &frame.document;
+    let p = frame.payload;
+    if document.unknown_member(p, &[b"command"]).is_some() {
+        return None;
+    }
+    let command = document.member(p, b"command")?;
+    if document.unknown_member(command, &[b"method", b"params"]).is_some() {
+        return None;
+    }
+    if !document.is_string(document.member(command, b"method")?, b"viewport") {
+        return None;
+    }
+    let params = document.member(command, b"params")?;
+    if document.unknown_member(params, &[b"width", b"height"]).is_some() {
+        return None;
+    }
+    let width = integer(frame, params, b"width", 1, 1920)?;
+    let height = integer(frame, params, b"height", 1, 1080)?;
+    Some(Surface { width, height })
+}
+
+/// Whether the request is exactly `{"selfTest":{}}`.
+fn is_self_test(frame: &ipc::Frame) -> bool {
+    let document = &frame.document;
+    let Some(node) = document.node(frame.payload) else { return false };
+    let Some(at) = document.member(frame.payload, b"selfTest") else { return false };
+    match document.node(at) {
+        Some(inner) => node.count == 1 && inner.kind == Kind::Object && inner.count == 0,
+        None => false,
+    }
+}
+
+/// Serves one request; false if it breaks the protocol, after which the worker ends.
+#[unconfined]
+fn serve(frame: ipc::Frame, generation: &mut Option<u64>, surface: &mut Surface) -> bool {
+    if frame.kind != FrameKind::Request {
+        return false;
+    }
+    // The first request fixes the worker's generation; every later frame must carry it.
+    match *generation {
+        Some(own) => {
+            if own != frame.generation {
+                return false;
+            }
+        }
+        None => *generation = Some(frame.generation),
+    }
+    if let Some(wanted) = viewport(&frame) {
+        *surface = wanted;
+        let mut payload = Text::new();
+        payload.raw(b"{\"ok\":true,\"streamed\":false,\"result\":{\"width\":");
+        payload.number(surface.width as u64);
+        payload.raw(b",\"height\":");
+        payload.number(surface.height as u64);
+        payload.raw(b"}}");
+        return reply(frame.id, frame.generation, &payload.bytes);
+    }
+    if is_self_test(&frame) {
+        return reply(frame.id, frame.generation, &self_test());
+    }
+    false
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut frames = Frames::new();
+    let mut generation: Option<u64> = None;
+    let mut surface = Surface { width: 1280, height: 720 };
+    let mut buffer = [0u8; 65536];
+    loop {
+        let got = linux::read(INPUT, &mut buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == 0 {
+            return if frames.between() { 0 } else { 2 };
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return 1;
+        }
+        if !frames.push(&buffer[..got as usize]) {
+            return 2;
+        }
+        while let Some(body) = frames.next() {
+            let Ok(frame) = ipc::parse(body) else { return 2 };
+            if !serve(frame, &mut generation, &mut surface) {
+                return 2;
+            }
+        }
+    }
+}

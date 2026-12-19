@@ -1,0 +1,400 @@
+//! `flint run --config PATH` (docs/specification.md §7, §8.1, §8.2): validates the configuration, starts the page
+//! worker, writes the ready line and serves one request at a time until close or the end of input.
+//!
+//! The supervisor watches standard input and the worker's output together, so a worker that sends anything
+//! unasked is checked and ended at once. A command that needs the worker waits for its reply until the session's
+//! timeoutMs; a worker that breaks the internal protocol, crashes or misses the deadline is ended through the
+//! launcher, the command fails with PROCESS_CRASH or TIMEOUT, and the session is Failed.
+
+use crate::child::{self, Broken, Launcher, Worker};
+use crate::os::{self, Read};
+use crate::state::{self, Admission, State};
+use crate::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
+use std::vec::Vec;
+use wire::config::{self, Config, Viewport};
+use wire::envelope::{self, Lines, Method, Recent, Request};
+use wire::errors::{Code, Diagnostic};
+use wire::json::Kind;
+use wire::text::{self, Text};
+
+/// The worker's generation while no document has been committed; navigation starts the next.
+const IDLE_GENERATION: u64 = 0;
+
+pub struct Session {
+    id: Vec<u8>,
+    state: State,
+    viewport: Viewport,
+    timeout_ms: u32,
+    launcher: Launcher,
+    worker: Option<Worker>,
+    /// The CA bundle's bytes, for the network helper (§8.1: read only at startup, passed as bytes).
+    ca_bundle: Option<Vec<u8>>,
+}
+
+/// The folder part of `path`, with its slash; empty for a bare name.
+fn folder_of(path: &[u8]) -> &[u8] {
+    let mut end = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            end = i + 1;
+        }
+        i += 1;
+    }
+    &path[..end]
+}
+
+/// Reads and checks the CA bundle that the configuration names, relative to the configuration's folder.
+#[unconfined]
+fn ca_bundle(config_path: &[u8], configured: &Option<Vec<u8>>) -> Result<Option<Vec<u8>>, u8> {
+    let Some(path) = configured else { return Ok(None) };
+    let mut full: Vec<u8> = Vec::new();
+    if path.len() > 0 && path[0] != b'/' {
+        full.extend_from_slice(folder_of(config_path));
+    }
+    full.extend_from_slice(path);
+    if full.len() > 4095 {
+        return Err(fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"caBundle", b"caBundle's resolved path is longer than 4095 bytes"));
+    }
+    match os::read_file(&full, config::MAX_CA_BUNDLE_BYTES) {
+        Ok(bytes) => {
+            if !config::is_pem_bundle(&bytes) {
+                return Err(fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"caBundle", b"caBundle must be a PEM file of CA certificates"));
+            }
+            Ok(Some(bytes))
+        }
+        Err(os::FileError::TooLarge) => Err(fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"caBundle", b"caBundle must be at most 4 MiB")),
+        Err(os::FileError::Unreadable) => Err(fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"caBundle", b"caBundle cannot be read")),
+    }
+}
+
+/// The worker's command payload for a viewport of this size.
+fn viewport_command(viewport: Viewport) -> Vec<u8> {
+    let mut payload = Text::new();
+    payload.raw(b"{\"command\":{\"method\":\"viewport\",\"params\":{\"width\":");
+    payload.number(viewport.width as u64);
+    payload.raw(b",\"height\":");
+    payload.number(viewport.height as u64);
+    payload.raw(b"}}}");
+    payload.bytes
+}
+
+/// The integer member `name` of object `object` in a frame, from 1 to 1920.
+fn dimension(frame: &wire::ipc::Frame, object: usize, name: &[u8]) -> Option<u64> {
+    let document = &frame.document;
+    let node = document.node(document.member(object, name)?)?;
+    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
+        return None;
+    }
+    text::integer(&frame.source[node.span.start..node.span.end], 1, 1920)
+}
+
+/// Whether a reply frame succeeded with a result of exactly {width, height} of `viewport`.
+fn confirms(frame: &wire::ipc::Frame, viewport: Viewport) -> bool {
+    let document = &frame.document;
+    let Some(ok) = document.member(frame.payload, b"ok") else { return false };
+    let Some(ok) = document.node(ok) else { return false };
+    if ok.kind != Kind::True {
+        return false;
+    }
+    let Some(result) = document.member(frame.payload, b"result") else { return false };
+    if document.unknown_member(result, &[b"width", b"height"]).is_some() {
+        return false;
+    }
+    dimension(frame, result, b"width") == Some(viewport.width as u64)
+        && dimension(frame, result, b"height") == Some(viewport.height as u64)
+}
+
+/// The worker's refusal code, if its reply was one.
+fn refusal(frame: &wire::ipc::Frame) -> Option<Code> {
+    let document = &frame.document;
+    let error = document.member(frame.payload, b"error")?;
+    let code = document.node(document.member(error, b"code")?)?;
+    if code.kind != Kind::String {
+        return None;
+    }
+    Code::named(document.text_of(code.span))
+}
+
+/// What became of a command that needed the worker.
+enum Asked {
+    Done,
+    Refused(Code),
+    Broke(Broken),
+}
+
+/// Resizes the worker's surface.
+#[unconfined]
+fn resize(worker: &mut Worker, viewport: Viewport, timeout_ms: u32) -> Asked {
+    let deadline = os::now_ms().saturating_add(timeout_ms as u64);
+    match worker.request(&viewport_command(viewport), deadline) {
+        Ok(frame) => {
+            if confirms(&frame, viewport) {
+                Asked::Done
+            } else {
+                match refusal(&frame) {
+                    Some(code) => Asked::Refused(code),
+                    None => Asked::Broke(Broken::Violation(wire::ipc::Violation::Malformed)),
+                }
+            }
+        }
+        Err(broken) => Asked::Broke(broken),
+    }
+}
+
+/// Ends the worker after it broke, failed or missed a deadline; the session is Failed. False if the launcher could
+/// not end it, after which the supervisor cannot go on.
+#[unconfined]
+fn retire(session: &mut Session, broken: Broken) -> bool {
+    let mut message = Text::new();
+    message.raw(b"the page worker was ended: ");
+    message.raw(broken.message());
+    os::line(os::STDERR, &envelope::diagnostic(Diagnostic::ChildTerminated, b"", &message.bytes));
+    session.state = State::Failed;
+    match session.worker.take() {
+        Some(worker) => child::terminate(&mut session.launcher, worker).is_ok(),
+        None => true,
+    }
+}
+
+/// The value of a request's integer parameter, which `envelope::parse` has checked.
+fn integer_param(request: &Request, name: &[u8]) -> u64 {
+    let document = &request.document;
+    let Some(at) = document.member(request.params, name) else { return 0 };
+    let Some(node) = document.node(at) else { return 0 };
+    if node.span.start > node.span.end || node.span.end > request.source.len() {
+        return 0;
+    }
+    match text::integer(&request.source[node.span.start..node.span.end], 0, u32::MAX as u64) {
+        Some(value) => value,
+        None => 0,
+    }
+}
+
+fn info(session: &Session) -> Vec<u8> {
+    let mut result = Text::new();
+    result.raw(b"{\"version\":");
+    result.string(crate::VERSION);
+    result.raw(b",\"protocol\":1,\"session\":");
+    result.string(&session.id);
+    result.raw(b",\"state\":");
+    result.string(session.state.name());
+    result.raw(b",\"url\":null,\"generation\":null,\"viewport\":{\"width\":");
+    result.number(session.viewport.width as u64);
+    result.raw(b",\"height\":");
+    result.number(session.viewport.height as u64);
+    result.raw(b"}}");
+    result.bytes
+}
+
+/// What handling a request came to: the response line, whether the session closes, and whether the supervisor
+/// can go on.
+struct Handled {
+    response: Vec<u8>,
+    close: bool,
+    fatal: bool,
+}
+
+fn answer(response: Vec<u8>) -> Handled {
+    Handled { response, close: false, fatal: false }
+}
+
+#[unconfined]
+fn handle(session: &mut Session, request: Request) -> Handled {
+    let id = &request.id;
+    match state::admit(session.state, request.method) {
+        Admission::Refuse(code) => {
+            let message: &[u8] = match code {
+                Code::NoHistory => b"there is no history to move through",
+                Code::NoDocument => b"no document is committed",
+                _ => b"the session does not accept this method now",
+            };
+            return answer(envelope::failure(Some(id), code, message));
+        }
+        Admission::Run => {}
+    }
+    match request.method {
+        Method::Info => answer(envelope::success(id, &info(session))),
+        Method::Close => {
+            session.state = State::Closed;
+            Handled { response: envelope::success(id, b"{}"), close: true, fatal: false }
+        }
+        Method::Viewport => {
+            let wanted = Viewport {
+                width: integer_param(&request, b"width") as u32,
+                height: integer_param(&request, b"height") as u32,
+            };
+            let asked = match session.worker.as_mut() {
+                Some(worker) => resize(worker, wanted, session.timeout_ms),
+                None => Asked::Done,
+            };
+            match asked {
+                Asked::Done => {
+                    session.viewport = wanted;
+                    let mut result = Text::new();
+                    result.raw(b"{\"width\":");
+                    result.number(wanted.width as u64);
+                    result.raw(b",\"height\":");
+                    result.number(wanted.height as u64);
+                    result.raw(b"}");
+                    answer(envelope::success(id, &result.bytes))
+                }
+                Asked::Refused(code) => answer(envelope::failure(Some(id), code, b"the page worker refused the viewport")),
+                Asked::Broke(broken) => {
+                    let fatal = !retire(session, broken);
+                    let (code, message): (Code, &[u8]) = match broken {
+                        Broken::Timeout => (Code::Timeout, b"the page worker missed the deadline and was ended"),
+                        Broken::Violation(_) => (Code::ProcessCrash, b"the page worker broke the internal protocol and was ended"),
+                        _ => (Code::ProcessCrash, b"the page worker crashed"),
+                    };
+                    Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
+                }
+            }
+        }
+        // Navigation and state snapshots need the network broker and session store.
+        Method::Navigate | Method::ImportState | Method::ExportState => answer(envelope::failure(
+            Some(id),
+            Code::Unsupported,
+            b"this build has no network broker or session store",
+        )),
+        _ => answer(envelope::failure(Some(id), Code::NoDocument, b"no document is committed")),
+    }
+}
+
+/// Ends the worker and returns `status`; 4 if the launcher could not end it.
+#[unconfined]
+fn shut_down(session: Session, status: u8) -> u8 {
+    let Session { id: _, state: _, viewport: _, timeout_ms: _, mut launcher, worker, ca_bundle: _ } = session;
+    match worker {
+        Some(worker) => {
+            if child::terminate(&mut launcher, worker).is_ok() { status } else { EXIT_FATAL }
+        }
+        None => status,
+    }
+}
+
+/// Starts a session from a validated configuration: the worker, its surface, the ready line.
+#[unconfined]
+fn start(config: Config, ca_bundle: Option<Vec<u8>>) -> Result<Session, u8> {
+    let Some(id) = os::session_id() else {
+        return Err(fail(EXIT_STARTUP, Diagnostic::Startup, b"", b"no entropy for the session id"));
+    };
+    let mut launcher = Launcher::new();
+    let mut worker = match child::spawn(&mut launcher, IDLE_GENERATION) {
+        Ok(worker) => worker,
+        Err(broken) => return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message())),
+    };
+    match resize(&mut worker, config.viewport, config.timeout_ms) {
+        Asked::Done => {}
+        _ => {
+            let _ = child::terminate(&mut launcher, worker);
+            return Err(fail(EXIT_STARTUP, Diagnostic::Startup, b"", b"the page worker did not take its surface"));
+        }
+    }
+    Ok(Session {
+        id,
+        state: State::Idle,
+        viewport: config.viewport,
+        timeout_ms: config.timeout_ms,
+        launcher,
+        worker: Some(worker),
+        ca_bundle,
+    })
+}
+
+#[unconfined]
+pub fn run(path: &[u8]) -> u8 {
+    let source = match os::read_file(path, config::MAX_BYTES) {
+        Ok(source) => source,
+        Err(os::FileError::TooLarge) => {
+            return fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"", b"the configuration file must be at most 64 KiB");
+        }
+        Err(os::FileError::Unreadable) => {
+            return fail(EXIT_INVALID, Diagnostic::InvalidConfig, b"", b"the configuration file cannot be read");
+        }
+    };
+    let config = match config::validate(&source) {
+        Ok(config) => config,
+        Err(problem) => return fail(EXIT_INVALID, Diagnostic::InvalidConfig, &problem.field, problem.message),
+    };
+    let ca = match ca_bundle(path, &config.ca_bundle) {
+        Ok(bytes) => bytes,
+        Err(status) => return status,
+    };
+    let mut session = match start(config, ca) {
+        Ok(session) => session,
+        Err(status) => return status,
+    };
+    if !os::line(os::STDOUT, &envelope::ready(&session.id)) {
+        return shut_down(session, EXIT_OK);
+    }
+    serve(session)
+}
+
+/// Serves requests until close, the end of input, an oversized line, or a fault that ends the supervisor.
+#[unconfined]
+fn serve(mut session: Session) -> u8 {
+    let mut lines = Lines::new();
+    let mut recent = Recent::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        // The worker's output is watched too, so that anything it sends unasked is checked at once.
+        let watched = match session.worker.as_ref() {
+            Some(worker) => os::poll(&[(os::STDIN, os::POLLIN), (worker.output_fd(), os::POLLIN)], 60_000),
+            None => os::poll(&[(os::STDIN, os::POLLIN)], 60_000),
+        };
+        if watched.len() > 1 && watched[1] != 0 {
+            let checked = match session.worker.as_mut() {
+                Some(worker) => worker.unasked(),
+                None => Ok(()),
+            };
+            if let Err(broken) = checked {
+                if !retire(&mut session, broken) {
+                    let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"the launcher could not end a child");
+                    return shut_down(session, status);
+                }
+            }
+        }
+        if watched.len() == 0 || watched[0] == 0 {
+            continue;
+        }
+        let count = match os::read(os::STDIN, &mut buffer) {
+            Read::Bytes(count) => count,
+            Read::Nothing => continue,
+            Read::End | Read::Failed => {
+                if lines.partial() {
+                    os::line(os::STDOUT, &envelope::failure(None, Code::InvalidRequest, b"the input ended inside a line"));
+                }
+                return shut_down(session, EXIT_OK);
+            }
+        };
+        if !lines.push(&buffer[..count]) {
+            os::line(
+                os::STDOUT,
+                &envelope::failure(None, Code::InvalidRequest, b"a line must be at most 16 MiB; the connection is closed"),
+            );
+            // §8.2 defines this close; the caller learns why from the error line, so it is an orderly end (§8.1: 0).
+            return shut_down(session, EXIT_OK);
+        }
+        while let Some(line) = lines.next() {
+            let handled = match envelope::parse(line, &mut recent) {
+                Ok(request) => handle(&mut session, request),
+                Err(rejection) => {
+                    let id = match &rejection.id {
+                        Some(id) => Some(id.as_slice()),
+                        None => None,
+                    };
+                    answer(envelope::failure(id, rejection.code, rejection.message))
+                }
+            };
+            let written = os::line(os::STDOUT, &handled.response);
+            if handled.fatal {
+                let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"the launcher could not end a child");
+                return shut_down(session, status);
+            }
+            if handled.close || !written {
+                return shut_down(session, EXIT_OK);
+            }
+        }
+    }
+}

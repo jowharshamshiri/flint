@@ -1,0 +1,135 @@
+//! `flint --self-test` (docs/specification.md §8.1, §12 S01, §13 "Deploy"): checks, without any network, that the
+//! executables run and that isolation holds, from inside each process. It exits 0 only if every check passes,
+//! printing one JSON object of the checks; otherwise it names the first failed check on standard error and exits
+//! 3. If the launcher could not set up a mechanism, it has already failed closed with 3 before this runs.
+
+use crate::child::{self, Launcher};
+use crate::os;
+use crate::{fail, EXIT_OK, EXIT_STARTUP};
+use std::os::linux;
+use std::vec::Vec;
+use wire::errors::Diagnostic;
+use wire::json::Kind;
+use wire::text::{self, Text};
+
+const EPERM: isize = -1;
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const PR_GET_NO_NEW_PRIVS: u32 = 39;
+const SELF_TEST_MS: u64 = 5000;
+
+/// One check: its name and whether it held.
+struct Check {
+    name: &'static [u8],
+    held: bool,
+}
+
+/// The supervisor's own sandbox: no network, no file opened for writing outside its private folder, no new
+/// privileges.
+#[unconfined]
+fn supervisor_checks(checks: &mut Vec<Check>) {
+    checks.push(Check { name: b"supervisor.socketRefused", held: linux::socket(AF_INET, SOCK_STREAM, 0) == EPERM });
+    let answer = linux::openat(0xffff_ff9c, b"/dev/null\0", 0x1 | 0x100 | 0x80000, 0);
+    checks.push(Check { name: b"supervisor.writeRefused", held: answer == EPERM });
+    if answer >= 0 && answer <= 0x7fff_ffff {
+        os::close(os::Fd { number: answer as u32 });
+    }
+    checks.push(Check {
+        name: b"supervisor.noNewPrivs",
+        held: linux::prctl_get_no_new_privs(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1,
+    });
+}
+
+/// Member `name` of the worker's result: an integer, which may be negative.
+fn reported(frame: &wire::ipc::Frame, result: usize, name: &[u8]) -> Option<i64> {
+    let document = &frame.document;
+    let node = document.node(document.member(result, name)?)?;
+    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
+        return None;
+    }
+    let digits = &frame.source[node.span.start..node.span.end];
+    if digits.len() > 1 && digits[0] == b'-' {
+        let value = text::integer(&digits[1..], 0, 4095)?;
+        return Some(-(value as i64));
+    }
+    let value = text::integer(digits, 0, 0x7fff_ffff)?;
+    Some(value as i64)
+}
+
+/// A worker's isolation, as it reports from inside: its own PID and user namespaces (pid 1, uid 0, no parent
+/// that it can see), no_new_privs, and EPERM for a socket and for opening the root folder.
+#[unconfined]
+fn worker_checks(checks: &mut Vec<Check>) -> bool {
+    let mut launcher = Launcher::new();
+    let mut worker = match child::spawn(&mut launcher, 0) {
+        Ok(worker) => worker,
+        Err(_) => {
+            checks.push(Check { name: b"worker.started", held: false });
+            return false;
+        }
+    };
+    checks.push(Check { name: b"worker.started", held: true });
+    let deadline = os::now_ms().saturating_add(SELF_TEST_MS);
+    let answered = worker.request(b"{\"selfTest\":{}}", deadline);
+    let ended = child::terminate(&mut launcher, worker).is_ok();
+    let Ok(frame) = answered else {
+        checks.push(Check { name: b"worker.answered", held: false });
+        return false;
+    };
+    let result = frame.document.member(frame.payload, b"result");
+    let Some(result) = result else {
+        checks.push(Check { name: b"worker.answered", held: false });
+        return false;
+    };
+    checks.push(Check { name: b"worker.answered", held: true });
+    let expected: [(&'static [u8], &'static [u8], i64); 6] = [
+        (b"worker.pidNamespace", b"pid", 1),
+        (b"worker.parentHidden", b"parentPid", 0),
+        (b"worker.userNamespace", b"uid", 0),
+        (b"worker.noNewPrivs", b"noNewPrivs", 1),
+        (b"worker.socketRefused", b"socket", -1),
+        (b"worker.openRefused", b"openRoot", -1),
+    ];
+    for (name, field, value) in expected {
+        checks.push(Check { name, held: reported(&frame, result, field) == Some(value) });
+    }
+    checks.push(Check { name: b"worker.ended", held: ended });
+    true
+}
+
+#[unconfined]
+pub fn run() -> u8 {
+    let mut checks: Vec<Check> = Vec::new();
+    supervisor_checks(&mut checks);
+    worker_checks(&mut checks);
+    let mut summary = Text::new();
+    summary.raw(b"{\"selfTest\":");
+    let mut failed: Option<&'static [u8]> = None;
+    for check in &checks {
+        if !check.held && failed.is_none() {
+            failed = Some(check.name);
+        }
+    }
+    summary.string(if failed.is_none() { b"passed" } else { b"failed" });
+    summary.raw(b",\"checks\":{");
+    let mut first = true;
+    for check in &checks {
+        if !first {
+            summary.raw(b",");
+        }
+        first = false;
+        summary.key(check.name);
+        summary.boolean(check.held);
+    }
+    summary.raw(b"}}");
+    os::line(os::STDOUT, &summary.bytes);
+    match failed {
+        None => EXIT_OK,
+        Some(name) => {
+            let mut message = Text::new();
+            message.raw(b"a self-test check failed: ");
+            message.raw(name);
+            fail(EXIT_STARTUP, Diagnostic::SelfTest, b"", &message.bytes)
+        }
+    }
+}

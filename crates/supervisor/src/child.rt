@@ -1,0 +1,228 @@
+//! The supervisor's children, through the launcher (docs/trust-register.md, "The launcher boundary"; schemas/
+//! ipc-v1.json). The launcher starts and ends them; the supervisor talks to each over its two FIFOs and checks
+//! every frame that it reads with `wire::ipc::Channel` before acting on it.
+
+use crate::os::{self, Fd, Read};
+use std::vec::Vec;
+use wire::frame::Frames;
+use wire::ipc::{self, Channel, Event, Frame, Role, Violation};
+use wire::text::Text;
+
+/// How long the launcher may take to answer a control request.
+const CONTROL_MS: u64 = 5000;
+
+/// Why talking to a child or the launcher failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Broken {
+    /// The frame broke the internal protocol.
+    Violation(Violation),
+    /// The child's output ended, or a read or write failed: it crashed or was killed.
+    Ended,
+    /// The deadline passed.
+    Timeout,
+    /// The launcher refused the request.
+    Refused,
+}
+
+impl Broken {
+    pub fn message(self) -> &'static [u8] {
+        match self {
+            Broken::Violation(violation) => violation.message(),
+            Broken::Ended => b"the child's channel ended",
+            Broken::Timeout => b"the child did not answer before the command's deadline",
+            Broken::Refused => b"the launcher could not start the child",
+        }
+    }
+}
+
+/// The launcher's control channel.
+#[derive(Drop)]
+pub struct Launcher {
+    next_id: u64,
+    frames: Frames,
+}
+
+/// Reads frames from `fd` until there is one, or the deadline passes.
+#[unconfined]
+fn next_frame(fd: u32, frames: &mut Frames, deadline: u64) -> Result<Frame, Broken> {
+    let mut buffer = [0u8; 65536];
+    loop {
+        if let Some(body) = frames.next() {
+            return match ipc::parse(body) {
+                Ok(frame) => Ok(frame),
+                Err(violation) => Err(Broken::Violation(violation)),
+            };
+        }
+        let left = os::remaining(deadline);
+        let ready = os::poll(&[(fd, os::POLLIN)], left);
+        if ready.len() != 1 {
+            return Err(Broken::Ended);
+        }
+        if ready[0] == 0 {
+            return Err(Broken::Timeout);
+        }
+        match os::read(fd, &mut buffer) {
+            Read::Bytes(count) => {
+                if !frames.push(&buffer[..count]) {
+                    return Err(Broken::Violation(Violation::Length));
+                }
+            }
+            Read::Nothing => {}
+            Read::End | Read::Failed => return Err(Broken::Ended),
+        }
+    }
+}
+
+impl Launcher {
+    pub fn new() -> Launcher {
+        Launcher { next_id: 1, frames: Frames::new() }
+    }
+
+    /// Sends a control request for `generation` and waits for its reply.
+    #[unconfined]
+    pub fn control(&mut self, generation: u64, op: &[u8]) -> Result<(), Broken> {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        let Some(request) = ipc::control(id, generation, op) else { return Err(Broken::Refused) };
+        let deadline = os::now_ms().saturating_add(CONTROL_MS);
+        if !os::write_all(os::CONTROL_REQUESTS, &request, deadline) {
+            return Err(Broken::Ended);
+        }
+        let frame = next_frame(os::CONTROL_REPLIES, &mut self.frames, deadline)?;
+        if let Some(_) = self.frames.next() {
+            return Err(Broken::Violation(Violation::Id));
+        }
+        match ipc::launcher_reply(&frame, id, generation) {
+            Ok(()) => Ok(()),
+            Err(None) => Err(Broken::Refused),
+            Err(Some(violation)) => Err(Broken::Violation(violation)),
+        }
+    }
+}
+
+/// A worker: its generation, its FIFOs and its channel's state.
+pub struct Worker {
+    pub generation: u64,
+    input: Fd,
+    output: Fd,
+    channel: Channel,
+    frames: Frames,
+}
+
+fn fifo_name(generation: u64, end: &[u8]) -> Vec<u8> {
+    let mut name = Text::new();
+    name.raw(b"w");
+    name.number(generation);
+    name.raw(b".");
+    name.raw(end);
+    name.bytes
+}
+
+/// Starts a worker of `generation` and connects to it.
+#[unconfined]
+pub fn spawn(launcher: &mut Launcher, generation: u64) -> Result<Worker, Broken> {
+    launcher.control(generation, b"spawn")?;
+    // On a failure the launcher still holds the generation: end it.
+    let Some(output) = os::open_fifo(&fifo_name(generation, b"out"), false) else {
+        let _ = launcher.control(generation, b"terminate");
+        return Err(Broken::Ended);
+    };
+    let Some(input) = os::open_fifo(&fifo_name(generation, b"in"), true) else {
+        os::close(output);
+        let _ = launcher.control(generation, b"terminate");
+        return Err(Broken::Ended);
+    };
+    if let Err(broken) = launcher.control(generation, b"attached") {
+        os::close(output);
+        os::close(input);
+        let _ = launcher.control(generation, b"terminate");
+        return Err(broken);
+    }
+    Ok(Worker {
+        generation,
+        input,
+        output,
+        channel: Channel::new(Role::Worker, generation),
+        frames: Frames::new(),
+    })
+}
+
+/// Ends a worker: the launcher kills and reaps it, and its FIFOs are closed.
+#[unconfined]
+pub fn terminate(launcher: &mut Launcher, worker: Worker) -> Result<(), Broken> {
+    let Worker { generation, input, output, channel: _, frames: _ } = worker;
+    os::close(input);
+    os::close(output);
+    launcher.control(generation, b"terminate")
+}
+
+impl Worker {
+    /// The descriptor to watch for frames that the worker sends unasked.
+    pub fn output_fd(&self) -> u32 {
+        self.output.number
+    }
+
+    /// Sends a request with `payload` (an object's JSON text) and waits until the deadline for its reply, and for
+    /// the chunks of a streamed one. Every frame that arrives meanwhile is checked; the reply's frame is returned.
+    #[unconfined]
+    pub fn request(&mut self, payload: &[u8], deadline: u64) -> Result<Frame, Broken> {
+        let Some((id, framed)) = self.channel.request(payload) else { return Err(Broken::Violation(Violation::Id)) };
+        if !os::write_all(self.input.number, &framed, deadline) {
+            return if os::remaining(deadline) == 0 { Err(Broken::Timeout) } else { Err(Broken::Ended) };
+        }
+        let mut reply: Option<Frame> = None;
+        loop {
+            let frame = next_frame(self.output.number, &mut self.frames, deadline)?;
+            match self.channel.receive(&frame) {
+                Ok(Event::Reply { id: replied, ok: _, streamed }) => {
+                    if replied != id || reply.is_some() {
+                        return Err(Broken::Violation(Violation::Id));
+                    }
+                    if !streamed {
+                        return Ok(frame);
+                    }
+                    reply = Some(frame);
+                }
+                Ok(Event::Chunk { id: chunked, length: _, eof }) => {
+                    if chunked != id {
+                        return Err(Broken::Violation(Violation::Id));
+                    }
+                    if eof {
+                        return match reply {
+                            Some(frame) => Ok(frame),
+                            None => Err(Broken::Violation(Violation::Id)),
+                        };
+                    }
+                }
+                Ok(Event::Fatal { code: _ }) => return Err(Broken::Ended),
+                Err(violation) => return Err(Broken::Violation(violation)),
+            }
+        }
+    }
+
+    /// Checks what the worker sent unasked, when its output is ready and no request is open. Anything it sends
+    /// then is a violation, a fatal report, or the end of its channel; Ok if there was nothing whole to read.
+    #[unconfined]
+    pub fn unasked(&mut self) -> Result<(), Broken> {
+        let mut buffer = [0u8; 65536];
+        match os::read(self.output.number, &mut buffer) {
+            Read::Bytes(count) => {
+                if !self.frames.push(&buffer[..count]) {
+                    return Err(Broken::Violation(Violation::Length));
+                }
+            }
+            Read::Nothing => {}
+            Read::End | Read::Failed => return Err(Broken::Ended),
+        }
+        let Some(body) = self.frames.next() else { return Ok(()) };
+        let frame = match ipc::parse(body) {
+            Ok(frame) => frame,
+            Err(violation) => return Err(Broken::Violation(violation)),
+        };
+        match self.channel.receive(&frame) {
+            Ok(Event::Fatal { code: _ }) => Err(Broken::Ended),
+            Ok(_) => Err(Broken::Violation(Violation::Id)),
+            Err(violation) => Err(Broken::Violation(violation)),
+        }
+    }
+}
