@@ -988,7 +988,7 @@ impl TreeBuilder {
     pub(crate) fn html_attributes(tag: &Tag) -> Vec<DomAttribute> {
         let mut out: Vec<DomAttribute> = Vec::new();
         for a in &tag.attributes {
-            out.push(DomAttribute { namespace: Namespace::None, prefix: None, local: utf16(&a.name), value: utf16(&a.value) });
+            out.push(DomAttribute::new(Namespace::None, None, utf16(&a.name), utf16(&a.value)));
         }
         out
     }
@@ -1123,6 +1123,150 @@ impl TreeBuilder {
         }
         dom.document_data_mut(self.document)?.mode = mode;
         Ok(())
+    }
+
+    // ----- Template patching -----
+
+    /// "Resolve a parser context namespace" given `node`.
+    pub(crate) fn resolve_parser_context_namespace(&self, dom: &Dom, node: NodeId) -> Result<ContentNamespace, Exception> {
+        let mut node = node;
+        if let dom::node::Kind::Fragment { host } = &dom.node(node)?.kind {
+            match host {
+                Some(h) => node = *h,
+                None => return Ok(ContentNamespace::Html),
+            }
+        }
+        let Some(e) = dom.node(node)?.element() else { return Ok(ContentNamespace::Html) };
+        if e.is_html(b"template") {
+            return Ok(match self.template_state(node) {
+                Some(t) => t.content_namespace,
+                None => ContentNamespace::Html,
+            });
+        }
+        if self.is_html_integration_point(dom, node)? {
+            return Ok(ContentNamespace::Html);
+        }
+        Ok(match e.namespace {
+            Namespace::Svg => ContentNamespace::Svg,
+            Namespace::MathMl => ContentNamespace::MathMl,
+            _ => ContentNamespace::Html,
+        })
+    }
+
+    /// "Find markers" given `scope` and `marker_name`: the start and end ProcessingInstruction markers, if any.
+    pub(crate) fn find_markers(dom: &Dom, scope: NodeId, marker_name: &[u16]) -> Result<(Option<NodeId>, Option<NodeId>), Exception> {
+        let wanted_attribute = name::ascii(b"name");
+        for d in dom.subtree(scope)? {
+            if d == scope {
+                continue;
+            }
+            let target = match &dom.node(d)?.kind {
+                dom::node::Kind::ProcessingInstruction { target, .. } => name::copy(target),
+                _ => continue,
+            };
+            match dom.pi_get_attribute(d, &wanted_attribute)? {
+                Some(v) if name::is_same(&v, marker_name) => {}
+                _ => continue,
+            }
+            if name::is(&target, b"marker") {
+                return Ok((Some(d), Some(d)));
+            }
+            if name::is(&target, b"start") {
+                let mut nesting: usize = 0;
+                let mut sibling = dom.next_sibling(d)?;
+                let mut fuel = dom.live() + 1;
+                while let Some(s) = sibling {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    if let dom::node::Kind::ProcessingInstruction { target: t, .. } = &dom.node(s)?.kind {
+                        if name::is(t, b"start") {
+                            nesting += 1;
+                        }
+                        if name::is(t, b"end") {
+                            if nesting == 0 {
+                                return Ok((Some(d), Some(s)));
+                            }
+                            nesting -= 1;
+                        }
+                    }
+                    sibling = dom.next_sibling(s)?;
+                }
+                return Ok((Some(d), None));
+            }
+        }
+        Ok((None, None))
+    }
+
+    /// "Prepare content patching" given `scope` and `template`: whether the template patches the markers' range.
+    pub(crate) fn prepare_content_patching(&mut self, dom: &mut Dom, scope: NodeId, template: NodeId) -> Result<bool, Exception> {
+        let Some(marker_name) = dom.attribute_value(template, b"for")? else { return Err(Exception::Corrupt) };
+        if marker_name.len() == 0 {
+            return Ok(false);
+        }
+        let (start, end) = TreeBuilder::find_markers(dom, scope, &marker_name)?;
+        let Some(start) = start else { return Ok(false) };
+        let Some(start_parent) = dom.node(start)?.parent else { return Err(Exception::Corrupt) };
+        let mut patch_target = start_parent;
+        if let dom::node::Kind::Fragment { host: None } = &dom.node(patch_target)?.kind {
+            match self.context {
+                Some(c) => patch_target = c,
+                None => return Ok(false),
+            }
+        }
+        if self.is_ns(dom, patch_target, Namespace::MathMl, b"annotation-xml")? || self.is_mathml_text_integration_point(dom, patch_target)? {
+            return Ok(false);
+        }
+        let namespace = self.resolve_parser_context_namespace(dom, patch_target)?;
+        match self.template_state_mut(template) {
+            Some(state) => {
+                state.insertion_target = Some(start_parent);
+                state.start_marker = Some(start);
+                state.end_marker = end;
+                state.content_namespace = namespace;
+            }
+            None => return Err(Exception::Corrupt),
+        }
+        if end == Some(start) {
+            return Ok(true);
+        }
+        let mut removed: Vec<NodeId> = Vec::new();
+        let mut current = dom.next_sibling(start)?;
+        let mut fuel = dom.live() + 1;
+        while let Some(c) = current {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if Some(c) == end {
+                break;
+            }
+            removed.push(c);
+            current = dom.next_sibling(c)?;
+        }
+        for n in removed {
+            if dom.node(n)?.parent.is_some() {
+                dom.remove(n, false)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `node` is the body element of its node document: the first child of the document element that is
+    /// a body or frameset element.
+    pub(crate) fn is_body_element(&self, dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+        let document = dom.node(node)?.document;
+        let Some(root) = dom.document_element(document)? else { return Ok(false) };
+        if !self.is_html(dom, root, b"html")? {
+            return Ok(false);
+        }
+        for &c in &dom.node(root)?.children {
+            if self.is_html_in(dom, c, &[b"body", b"frameset"])? {
+                return Ok(c == node);
+            }
+        }
+        Ok(false)
     }
 
     // ----- The adoption agency algorithm -----

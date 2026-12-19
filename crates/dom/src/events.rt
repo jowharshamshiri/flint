@@ -1,0 +1,479 @@
+//! Events (DOM Standard, "Events"): event listener lists, and dispatch with its path, phases and flags.
+//!
+//! An event target is a node or one of the host's objects (Window, XMLHttpRequest and the like), which the host
+//! names by a number. Listener callbacks are the host's too, named by a number; dispatch calls them through
+//! `Host`, which gets the store mutably for each call, so a listener may change the tree as it runs. "Get the
+//! parent", activation behavior and the legacy activation steps are also the host's: the HTML Standard defines
+//! them for Window and its elements.
+//!
+//! Each listener has an id. A dispatch takes a snapshot of a target's listener ids ("a clone of the event
+//! listener list"); a listener removed meanwhile is no longer in the list, which is its "removed" flag.
+
+use crate::name::{self, DomString};
+use crate::node::{Dom, Exception, NodeId, MAX_DEPTH};
+use std::vec::Vec;
+
+/// An EventTarget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Node(NodeId),
+    /// An object of the host's, by the number the host gives it.
+    Host(u64),
+}
+
+#[derive(Clone, Drop)]
+pub struct Listener {
+    pub id: u64,
+    pub event_type: DomString,
+    /// The host's callback.
+    pub callback: u64,
+    pub capture: bool,
+    pub passive: bool,
+    pub once: bool,
+}
+
+/// The phases of `eventPhase`.
+pub const NONE: u16 = 0;
+pub const CAPTURING_PHASE: u16 = 1;
+pub const AT_TARGET: u16 = 2;
+pub const BUBBLING_PHASE: u16 = 3;
+
+#[derive(Clone, Drop)]
+pub struct PathItem {
+    pub invocation_target: Target,
+    pub shadow_adjusted_target: Option<Target>,
+    pub related_target: Option<Target>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Event {
+    pub event_type: DomString,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub composed: bool,
+    pub is_trusted: bool,
+    /// Whether the event is a MouseEvent (activation behavior runs for a MouseEvent named click).
+    pub is_mouse_event: bool,
+    pub time_stamp: f64,
+    pub target: Option<Target>,
+    pub related_target: Option<Target>,
+    pub current_target: Option<Target>,
+    pub event_phase: u16,
+    pub stop_propagation: bool,
+    pub stop_immediate_propagation: bool,
+    pub canceled: bool,
+    pub in_passive_listener: bool,
+    pub initialized: bool,
+    pub dispatching: bool,
+    pub path: Vec<PathItem>,
+}
+
+impl Event {
+    /// A new event of `event_type`, initialized as the Event constructor does.
+    pub fn new(event_type: DomString, bubbles: bool, cancelable: bool, composed: bool, time_stamp: f64) -> Event {
+        Event {
+            event_type,
+            bubbles,
+            cancelable,
+            composed,
+            is_trusted: false,
+            is_mouse_event: false,
+            time_stamp,
+            target: None,
+            related_target: None,
+            current_target: None,
+            event_phase: NONE,
+            stop_propagation: false,
+            stop_immediate_propagation: false,
+            canceled: false,
+            in_passive_listener: false,
+            initialized: true,
+            dispatching: false,
+            path: Vec::new(),
+        }
+    }
+
+    /// "Set the canceled flag": preventDefault() and returnValue = false.
+    pub fn set_canceled(&mut self) {
+        if self.cancelable && !self.in_passive_listener {
+            self.canceled = true;
+        }
+    }
+
+    /// `initEvent(type, bubbles, cancelable)`.
+    pub fn init(&mut self, event_type: DomString, bubbles: bool, cancelable: bool) {
+        if self.dispatching {
+            return;
+        }
+        self.initialized = true;
+        self.stop_propagation = false;
+        self.stop_immediate_propagation = false;
+        self.canceled = false;
+        self.is_trusted = false;
+        self.target = None;
+        self.event_type = event_type;
+        self.bubbles = bubbles;
+        self.cancelable = cancelable;
+    }
+
+    /// `composedPath()`, without shadow trees: the path's invocation targets, from the target outwards.
+    pub fn composed_path(&self) -> Vec<Target> {
+        let mut out: Vec<Target> = Vec::new();
+        let mut i = 0;
+        while i < self.path.len() {
+            out.push(self.path[i].invocation_target);
+            i += 1;
+        }
+        out
+    }
+}
+
+/// What dispatch needs of the host.
+pub trait Host {
+    /// "Get the parent" of a host object for the event (for a Window, null; nodes are the store's own).
+    fn parent_of_host_object(&mut self, dom: &Dom, object: u64, event: &Event) -> Option<Target>;
+    /// "Get the parent" of a document for the event: its Window, unless the event is a load event.
+    fn parent_of_document(&mut self, dom: &Dom, document: NodeId, event: &Event) -> Option<Target>;
+    fn has_activation_behavior(&self, dom: &Dom, target: Target) -> bool;
+    fn legacy_pre_activation(&mut self, dom: &mut Dom, target: Target);
+    fn legacy_canceled_activation(&mut self, dom: &mut Dom, target: Target);
+    fn activation_behavior(&mut self, dom: &mut Dom, target: Target, event: &mut Event);
+    /// Whether a listener of `callback` may run for `current` (its global and the target's are fully active).
+    fn may_run(&self, dom: &Dom, callback: u64, current: Target) -> bool;
+    /// Calls the listener's callback ("call a user object's operation" handleEvent). An exception it throws is
+    /// the host's to report; the store's own failures come back as Err.
+    fn call(&mut self, dom: &mut Dom, callback: u64, event: &mut Event) -> Result<(), Exception>;
+}
+
+/// The listeners of every target that has some.
+#[derive(Drop)]
+pub struct Listeners {
+    lists: Vec<(Target, Vec<Listener>)>,
+    next_id: u64,
+}
+
+impl Listeners {
+    pub fn new() -> Listeners {
+        Listeners { lists: Vec::new(), next_id: 1 }
+    }
+}
+
+fn same(a: &[u16], b: &[u16]) -> bool {
+    name::is_same(a, b)
+}
+
+/// The legacy event types of "invoke".
+fn legacy_type(event_type: &[u16]) -> Option<&'static [u8]> {
+    if name::is(event_type, b"animationend") {
+        Some(b"webkitAnimationEnd")
+    } else if name::is(event_type, b"animationiteration") {
+        Some(b"webkitAnimationIteration")
+    } else if name::is(event_type, b"animationstart") {
+        Some(b"webkitAnimationStart")
+    } else if name::is(event_type, b"transitionend") {
+        Some(b"webkitTransitionEnd")
+    } else {
+        None
+    }
+}
+
+impl Dom {
+    fn listener_list(&self, target: Target) -> Option<&Vec<Listener>> {
+        for (t, list) in &self.listeners.lists {
+            if *t == target {
+                return Some(list);
+            }
+        }
+        None
+    }
+
+    /// "The default passive value" of `event_type` on `target`: true for touch and wheel events on a window, a
+    /// document, its document element or its body. `body` is the document's body element, which the HTML
+    /// Standard defines; the host gives it.
+    pub fn default_passive(&self, event_type: &[u16], target: Target, body: Option<NodeId>) -> Result<bool, Exception> {
+        let kind = name::is(event_type, b"touchstart") || name::is(event_type, b"touchmove") || name::is(event_type, b"wheel")
+            || name::is(event_type, b"mousewheel");
+        if !kind {
+            return Ok(false);
+        }
+        match target {
+            Target::Host(_) => Ok(true),
+            Target::Node(n) => {
+                let document = self.node(n)?.document;
+                if n == document {
+                    return Ok(true);
+                }
+                if self.document_element(document)? == Some(n) {
+                    return Ok(true);
+                }
+                Ok(body == Some(n))
+            }
+        }
+    }
+
+    /// "Add an event listener". `passive` is None when the options do not say; it then takes the default
+    /// passive value. Returns the listener's id, or None if an equal listener is there already.
+    pub fn add_event_listener(&mut self, target: Target, event_type: DomString, callback: u64, capture: bool,
+        passive: Option<bool>, once: bool, body: Option<NodeId>) -> Result<Option<u64>, Exception>
+    {
+        if let Target::Node(n) = target {
+            self.node(n)?;
+        }
+        let passive = match passive {
+            Some(p) => p,
+            None => self.default_passive(&event_type, target, body)?,
+        };
+        if let Some(list) = self.listener_list(target) {
+            for l in list {
+                if same(&l.event_type, &event_type) && l.callback == callback && l.capture == capture {
+                    return Ok(None);
+                }
+            }
+        }
+        let id = self.listeners.next_id;
+        self.listeners.next_id += 1;
+        let listener = Listener { id, event_type, callback, capture, passive, once };
+        let mut i = 0;
+        while i < self.listeners.lists.len() {
+            if self.listeners.lists[i].0 == target {
+                self.listeners.lists[i].1.push(listener);
+                return Ok(Some(id));
+            }
+            i += 1;
+        }
+        let mut list: Vec<Listener> = Vec::new();
+        list.push(listener);
+        self.listeners.lists.push((target, list));
+        Ok(Some(id))
+    }
+
+    /// `removeEventListener(type, callback, capture)`.
+    pub fn remove_event_listener(&mut self, target: Target, event_type: &[u16], callback: u64, capture: bool) {
+        let mut i = 0;
+        while i < self.listeners.lists.len() {
+            if self.listeners.lists[i].0 == target {
+                let list = &mut self.listeners.lists[i].1;
+                let mut j = 0;
+                while j < list.len() {
+                    if same(&list[j].event_type, event_type) && list[j].callback == callback && list[j].capture == capture {
+                        list.remove(j);
+                        return;
+                    }
+                    j += 1;
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Removes the listener with `id` from `target` ("remove an event listener").
+    pub fn remove_listener_by_id(&mut self, target: Target, id: u64) {
+        let mut i = 0;
+        while i < self.listeners.lists.len() {
+            if self.listeners.lists[i].0 == target {
+                let list = &mut self.listeners.lists[i].1;
+                let mut j = 0;
+                while j < list.len() {
+                    if list[j].id == id {
+                        list.remove(j);
+                        return;
+                    }
+                    j += 1;
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// "Remove all event listeners" of a target.
+    pub fn remove_all_event_listeners(&mut self, target: Target) {
+        let mut i = 0;
+        while i < self.listeners.lists.len() {
+            if self.listeners.lists[i].0 == target {
+                self.listeners.lists.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// The listener with `id` on `target`, if it is still there.
+    fn listener(&self, target: Target, id: u64) -> Option<Listener> {
+        let list = self.listener_list(target)?;
+        for l in list {
+            if l.id == id {
+                return Some(l.clone());
+            }
+        }
+        None
+    }
+
+    /// The parent of `target` in the event path ("get the parent").
+    fn event_parent<H: Host>(&self, host: &mut H, target: Target, event: &Event) -> Result<Option<Target>, Exception> {
+        match target {
+            Target::Host(object) => Ok(host.parent_of_host_object(self, object, event)),
+            Target::Node(n) => {
+                let node = self.node(n)?;
+                if node.is_document() {
+                    return Ok(host.parent_of_document(self, n, event));
+                }
+                Ok(node.parent.map(Target::Node))
+            }
+        }
+    }
+}
+
+/// "Dispatch" `event` to `target`. Returns false if the event was canceled.
+pub fn dispatch<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, target: Target, legacy_target_override: bool)
+    -> Result<bool, Exception>
+{
+    if event.dispatching || !event.initialized {
+        return Err(Exception::InvalidState);
+    }
+    event.dispatching = true;
+    let target_override = if legacy_target_override {
+        match target {
+            Target::Host(object) => match host.parent_of_host_object(dom, object, event) {
+                Some(t) => t,
+                None => target,
+            },
+            Target::Node(_) => target,
+        }
+    } else {
+        target
+    };
+    let mut activation_target: Option<Target> = None;
+    let related_target = event.related_target;
+    event.path = Vec::new();
+    event.path.push(PathItem { invocation_target: target, shadow_adjusted_target: Some(target_override), related_target });
+    let is_activation_event = event.is_mouse_event && name::is(&event.event_type, b"click");
+    if is_activation_event && host.has_activation_behavior(dom, target) {
+        activation_target = Some(target);
+    }
+    // Without shadow trees, every parent (a Window, or a node, whose root is the target's) is appended with no
+    // shadow-adjusted target, and becomes the activation target only for a bubbling event.
+    let mut parent = dom.event_parent(host, target, event)?;
+    let mut fuel = MAX_DEPTH + 4;
+    while let Some(p) = parent {
+        if fuel == 0 {
+            return Err(Exception::Corrupt);
+        }
+        fuel -= 1;
+        if is_activation_event && event.bubbles && activation_target.is_none() && host.has_activation_behavior(dom, p) {
+            activation_target = Some(p);
+        }
+        event.path.push(PathItem { invocation_target: p, shadow_adjusted_target: None, related_target });
+        parent = dom.event_parent(host, p, event)?;
+    }
+    if let Some(a) = activation_target {
+        host.legacy_pre_activation(dom, a);
+    }
+    // Capturing: the path from the outside in.
+    let mut i = event.path.len();
+    while i > 0 {
+        i -= 1;
+        event.event_phase = if event.path[i].shadow_adjusted_target.is_some() { AT_TARGET } else { CAPTURING_PHASE };
+        invoke(dom, host, event, i, true)?;
+    }
+    // Bubbling: the path from the inside out.
+    let mut i = 0;
+    while i < event.path.len() {
+        if event.path[i].shadow_adjusted_target.is_some() {
+            event.event_phase = AT_TARGET;
+        } else {
+            if !event.bubbles {
+                i += 1;
+                continue;
+            }
+            event.event_phase = BUBBLING_PHASE;
+        }
+        invoke(dom, host, event, i, false)?;
+        i += 1;
+    }
+    event.event_phase = NONE;
+    event.current_target = None;
+    event.path = Vec::new();
+    event.dispatching = false;
+    event.stop_propagation = false;
+    event.stop_immediate_propagation = false;
+    if let Some(a) = activation_target {
+        if !event.canceled {
+            host.activation_behavior(dom, a, event);
+        } else {
+            host.legacy_canceled_activation(dom, a);
+        }
+    }
+    Ok(!event.canceled)
+}
+
+/// "Invoke" the listeners of path item `index` for the capturing phase (`capturing`) or the bubbling one.
+fn invoke<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, index: usize, capturing: bool) -> Result<(), Exception> {
+    // The target is that of the nearest item at or before this one that has a shadow-adjusted target.
+    let mut t = index;
+    loop {
+        if event.path[t].shadow_adjusted_target.is_some() || t == 0 {
+            break;
+        }
+        t -= 1;
+    }
+    event.target = event.path[t].shadow_adjusted_target;
+    event.related_target = event.path[index].related_target;
+    if event.stop_propagation {
+        return Ok(());
+    }
+    let current = event.path[index].invocation_target;
+    event.current_target = Some(current);
+    let mut snapshot: Vec<u64> = Vec::new();
+    if let Some(list) = dom.listener_list(current) {
+        for l in list {
+            snapshot.push(l.id);
+        }
+    }
+    let found = inner_invoke(dom, host, event, current, &snapshot, capturing)?;
+    if !found && event.is_trusted {
+        if let Some(legacy) = legacy_type(&event.event_type) {
+            let original = name::copy(&event.event_type);
+            event.event_type = name::ascii(legacy);
+            inner_invoke(dom, host, event, current, &snapshot, capturing)?;
+            event.event_type = original;
+        }
+    }
+    Ok(())
+}
+
+/// "Inner invoke".
+fn inner_invoke<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, current: Target, snapshot: &[u64], capturing: bool)
+    -> Result<bool, Exception>
+{
+    let mut found = false;
+    for &id in snapshot {
+        let Some(listener) = dom.listener(current, id) else { continue };
+        if !same(&event.event_type, &listener.event_type) {
+            continue;
+        }
+        found = true;
+        if capturing && !listener.capture {
+            continue;
+        }
+        if !capturing && listener.capture {
+            continue;
+        }
+        if listener.once {
+            dom.remove_listener_by_id(current, id);
+        }
+        if !host.may_run(dom, listener.callback, current) {
+            continue;
+        }
+        if listener.passive {
+            event.in_passive_listener = true;
+        }
+        host.call(dom, listener.callback, event)?;
+        event.in_passive_listener = false;
+        if event.stop_immediate_propagation {
+            break;
+        }
+    }
+    Ok(found)
+}

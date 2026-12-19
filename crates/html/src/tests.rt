@@ -1,0 +1,265 @@
+//! The html crate's tests (docs/specification.md T01): the parser's ordering (scripts in order, document.write at
+//! the insertion point, nested writes), incremental input split anywhere, the input stream's decoding and
+//! newlines, fragment contexts, serialization, template patching and the depth limit. WPT's html5lib cases run
+//! in tests/html5lib.
+
+use crate::elements::Elements;
+use crate::markup;
+use crate::parser::{self, Parser, Yield};
+use dom::name::{self, DomString, Namespace};
+use dom::node::{Dom, Exception, NodeId};
+use std::vec::Vec;
+
+fn s(text: &[u8]) -> DomString {
+    name::ascii(text)
+}
+
+/// Parses `chunks` as one document, feeding them in turn; scripts are reported done at once.
+#[partial]
+fn parse_chunks(dom: &mut Dom, chunks: &[&[u8]]) -> NodeId {
+    let document = dom.create_document(true, b"text/html").ok().unwrap();
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    for chunk in chunks {
+        parser.feed(chunk);
+        loop {
+            match parser.run(dom, &mut elements).ok().unwrap() {
+                Yield::NeedInput => break,
+                Yield::Script(_) => parser.script_done().ok().unwrap(),
+                Yield::Done => break,
+            }
+        }
+    }
+    parser.end();
+    loop {
+        match parser.run(dom, &mut elements).ok().unwrap() {
+            Yield::Done => return document,
+            Yield::Script(_) => parser.script_done().ok().unwrap(),
+            Yield::NeedInput => assert!(false),
+        }
+    }
+}
+
+#[partial]
+fn markup_of(dom: &Dom, node: NodeId) -> DomString {
+    markup::serialize_children(dom, node, true).ok().unwrap()
+}
+
+#[test]
+#[partial]
+fn input_split_anywhere_parses_the_same() {
+    let document: &[u8] = b"<!DOCTYPE html>\r\n<title>A &amp; B</title><p class=x>caf\xc3\xa9 \xf0\x9f\x98\x80 &notin; &#x41;<!-- c --><?pi a?>\r\n<table><tr><td>1</table>";
+    let mut whole = Dom::new();
+    let d = parse_chunks(&mut whole, &[document]);
+    let expected = markup_of(&whole, d);
+    let mut split = 1;
+    while split < document.len() {
+        let mut dom = Dom::new();
+        let parsed = parse_chunks(&mut dom, &[&document[..split], &document[split..]]);
+        assert!(markup_of(&dom, parsed) == expected);
+        split += 1;
+    }
+    // Byte by byte.
+    let mut bytes: Vec<&[u8]> = Vec::new();
+    let mut i = 0;
+    while i < document.len() {
+        bytes.push(&document[i..i + 1]);
+        i += 1;
+    }
+    let mut dom = Dom::new();
+    let parsed = parse_chunks(&mut dom, &bytes);
+    assert!(markup_of(&dom, parsed) == expected);
+}
+
+#[test]
+#[partial]
+fn the_input_stream_decodes_and_normalizes() {
+    let mut dom = Dom::new();
+    // A BOM is dropped; an ill-formed sequence is U+FFFD and the byte that ended it is read again; CR and CR LF
+    // become LF.
+    let d = parse_chunks(&mut dom, &[b"\xef\xbb\xbf<p>a\xf0\x9fA\xffb\rc\r\nd"]);
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let body = dom.node(html).ok().unwrap().children[1];
+    let text = dom.descendant_text_content(body).ok().unwrap();
+    let mut expected: DomString = s(b"a");
+    expected.push(0xFFFD);
+    expected.push(0x41);
+    expected.push(0xFFFD);
+    expected.extend_from_slice(&s(b"b\nc\nd"));
+    assert!(text == expected);
+}
+
+#[test]
+#[partial]
+fn scripts_yield_in_order_with_the_tree_up_to_them() {
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok().unwrap();
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    parser.feed(b"<p>one<script>first</script><p>two<script>second</script><p>three");
+    parser.end();
+    let mut seen: Vec<DomString> = Vec::new();
+    loop {
+        match parser.run(&mut dom, &mut elements).ok().unwrap() {
+            Yield::Script(script) => {
+                seen.push(dom.child_text_content(script).ok().unwrap());
+                // At the first script, nothing after it has been parsed yet.
+                if seen.len() == 1 {
+                    let all = markup_of(&dom, document);
+                    assert!(!contains(&all, &s(b"two")));
+                }
+                parser.script_done().ok().unwrap();
+            }
+            Yield::Done => break,
+            Yield::NeedInput => assert!(false),
+        }
+    }
+    assert!(seen == [s(b"first"), s(b"second")]);
+}
+
+fn contains(haystack: &[u16], needle: &[u16]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if name::is_same(&haystack[i..i + needle.len()], needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+#[partial]
+fn document_write_inserts_at_the_insertion_point() {
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok().unwrap();
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    // With no script running there is no insertion point: writing would open the document, out of profile.
+    assert!(parser.write(&s(b"x")).err() == Some(Exception::NotSupported));
+    parser.feed(b"<body><script>outer</script><p>after</p>");
+    parser.end();
+    let mut scripts = 0;
+    loop {
+        match parser.run(&mut dom, &mut elements).ok().unwrap() {
+            Yield::Script(_) => {
+                scripts += 1;
+                // The outer script writes markup with a script of its own, which writes too.
+                parser.write(&s(b"<b>w</b><script>inner</script>")).ok().unwrap();
+                loop {
+                    match parser.run_nested(&mut dom, &mut elements).ok().unwrap() {
+                        Yield::Script(_) => {
+                            scripts += 1;
+                            parser.write(&s(b"<i>n</i>")).ok().unwrap();
+                            assert!(parser.run_nested(&mut dom, &mut elements).ok().unwrap() == Yield::NeedInput);
+                            parser.script_done().ok().unwrap();
+                        }
+                        Yield::NeedInput => break,
+                        Yield::Done => assert!(false),
+                    }
+                }
+                parser.script_done().ok().unwrap();
+            }
+            Yield::Done => break,
+            Yield::NeedInput => assert!(false),
+        }
+    }
+    assert!(scripts == 2);
+    let html = dom.document_element(document).ok().unwrap().unwrap();
+    let body = dom.node(html).ok().unwrap().children[1];
+    assert!(markup_of(&dom, body) == s(b"<script>outer</script><b>w</b><script>inner</script><i>n</i><p>after</p>"));
+}
+
+#[test]
+#[partial]
+fn fragments_parse_in_their_context() {
+    let mut dom = Dom::new();
+    let mut elements = Elements::new();
+    let d = dom.create_html_document(None).ok().unwrap();
+    let title = dom.create_element(d, Namespace::Html, None, s(b"title")).ok().unwrap();
+    let f = parser::parse_fragment(&mut dom, &mut elements, title, &s(b"<b>x</b>"), true).ok().unwrap();
+    assert!(dom.node(f).ok().unwrap().children.len() == 1);
+    assert!(dom.text_content(f).ok().unwrap().unwrap() == s(b"<b>x</b>"));
+    let table = dom.create_element(d, Namespace::Html, None, s(b"table")).ok().unwrap();
+    assert!(markup::set_inner_html(&mut dom, &mut elements, table, &s(b"<td>1"), true).is_ok());
+    assert!(markup_of(&dom, table) == s(b"<tbody><tr><td>1</td></tr></tbody>"));
+}
+
+#[test]
+#[partial]
+fn serialization_escapes_as_the_standard_says() {
+    let mut dom = Dom::new();
+    let mut elements = Elements::new();
+    let d = dom.create_html_document(None).ok().unwrap();
+    let div = dom.create_element(d, Namespace::Html, None, s(b"div")).ok().unwrap();
+    assert!(dom.set_attribute(div, &s(b"title"), s(b"\"&<>")).is_ok());
+    let mut text = s(b"a&b<c>");
+    text.push(0xA0);
+    let t = dom.create_text(d, text).ok().unwrap();
+    assert!(dom.append_child(t, div).is_ok());
+    let br = dom.create_element(d, Namespace::Html, None, s(b"br")).ok().unwrap();
+    assert!(dom.append_child(br, div).is_ok());
+    assert!(markup::outer_html(&dom, div, true).ok().unwrap()
+        == s(b"<div title=\"&quot;&amp;&lt;&gt;\">a&amp;b&lt;c&gt;&nbsp;<br></div>"));
+    // outerHTML set and insertAdjacentHTML.
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let body = dom.node(html).ok().unwrap().children[1];
+    assert!(dom.append_child(div, body).is_ok());
+    assert!(markup::set_outer_html(&mut dom, &mut elements, div, &s(b"<p>1</p><p>2</p>"), true).is_ok());
+    assert!(markup_of(&dom, body) == s(b"<p>1</p><p>2</p>"));
+    let first = dom.node(body).ok().unwrap().children[0];
+    assert!(markup::insert_adjacent_html(&mut dom, &mut elements, first, &s(b"afterend"), &s(b"<i>x</i>"), true).is_ok());
+    assert!(markup_of(&dom, body) == s(b"<p>1</p><i>x</i><p>2</p>"));
+    assert!(markup::insert_adjacent_html(&mut dom, &mut elements, first, &s(b"inside"), &s(b"x"), true).err() == Some(Exception::Syntax));
+}
+
+#[test]
+#[partial]
+fn a_template_patches_its_markers() {
+    let mut dom = Dom::new();
+    let d = parse_chunks(&mut dom, &[b"<div id=t><?start name=\"x\"?>old<?end?></div><template for=x>new <b>content</b></template><p>after"]);
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let body = dom.node(html).ok().unwrap().children[1];
+    assert!(markup_of(&dom, body) == s(b"<div id=\"t\">new <b>content</b></div><p>after</p>"));
+    // A marker that names nothing leaves the template an ordinary one.
+    let mut other = Dom::new();
+    let d = parse_chunks(&mut other, &[b"<template for=nothing>x</template>"]);
+    let html = other.document_element(d).ok().unwrap().unwrap();
+    let head = other.node(html).ok().unwrap().children[0];
+    assert!(markup_of(&other, head) == s(b"<template for=\"nothing\">x</template>"));
+}
+
+#[test]
+#[partial]
+fn nesting_past_the_depth_limit_stops_the_parse() {
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok().unwrap();
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    let mut markup: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 300 {
+        markup.extend_from_slice(b"<div>");
+        i += 1;
+    }
+    parser.feed(&markup);
+    parser.end();
+    assert!(parser.run(&mut dom, &mut elements).err() == Some(Exception::ResourceLimit));
+}
+
+#[test]
+#[partial]
+fn a_declared_encoding_is_reported() {
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok().unwrap();
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    parser.feed(b"<meta charset=windows-1252><p>x");
+    parser.end();
+    assert!(parser.run(&mut dom, &mut elements).ok().unwrap() == Yield::Done);
+    let label: Vec<u32> = Vec::from([0x77, 0x69, 0x6E, 0x64, 0x6F, 0x77, 0x73, 0x2D, 0x31, 0x32, 0x35, 0x32]);
+    assert!(parser.declared_encoding == Some(label));
+}

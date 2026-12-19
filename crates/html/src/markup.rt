@@ -1,0 +1,330 @@
+//! Markup in and out of the DOM (HTML Standard, "Serializing HTML fragments", "Dynamic markup insertion": the
+//! innerHTML and outerHTML properties, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe).
+//!
+//! XML documents are outside the profile (docs/conformance.md, `xml-documents`): their serialization and the XML
+//! fragment parser are not implemented, and these methods throw NotSupported on an XML document rather than
+//! treat it as HTML.
+
+use crate::elements::Elements;
+use crate::parser::{self, Parser, Yield};
+use dom::name::{self, DomString, Namespace};
+use dom::node::{Dom, Exception, Kind, NodeId};
+use std::vec::Vec;
+
+/// The element types whose serialization has no children and no end tag.
+const SERIALIZES_AS_VOID: [&[u8]; 18] = [
+    b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"source", b"track", b"wbr",
+    b"basefont", b"bgsound", b"frame", b"keygen", b"param",
+];
+
+const RAW_TEXT_PARENTS: [&[u8]; 7] = [b"style", b"script", b"xmp", b"iframe", b"noembed", b"noframes", b"plaintext"];
+
+fn serializes_as_void(dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+    let Some(e) = dom.node(node)?.element() else { return Ok(false) };
+    if !e.namespace.is_html() {
+        return Ok(false);
+    }
+    for &l in &SERIALIZES_AS_VOID {
+        if name::is(&e.local, l) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// "Escaping a string", in attribute mode or not.
+fn escape(out: &mut DomString, text: &[u16], attribute_mode: bool) {
+    for &u in text {
+        match u {
+            0x26 => out.extend_from_slice(&name::ascii(b"&amp;")),
+            0xA0 => out.extend_from_slice(&name::ascii(b"&nbsp;")),
+            0x3C => out.extend_from_slice(&name::ascii(b"&lt;")),
+            0x3E => out.extend_from_slice(&name::ascii(b"&gt;")),
+            0x22 if attribute_mode => out.extend_from_slice(&name::ascii(b"&quot;")),
+            _ => out.push(u),
+        }
+    }
+}
+
+/// An attribute's serialized name.
+fn attribute_name(out: &mut DomString, a: &dom::node::Attribute) {
+    match &a.namespace {
+        Namespace::None => out.extend_from_slice(&a.local),
+        Namespace::Xml => {
+            out.extend_from_slice(&name::ascii(b"xml:"));
+            out.extend_from_slice(&a.local);
+        }
+        Namespace::Xmlns => {
+            if !name::is(&a.local, b"xmlns") {
+                out.extend_from_slice(&name::ascii(b"xmlns:"));
+            }
+            out.extend_from_slice(&a.local);
+        }
+        Namespace::XLink => {
+            out.extend_from_slice(&name::ascii(b"xlink:"));
+            out.extend_from_slice(&a.local);
+        }
+        _ => out.extend_from_slice(&a.qualified_name()),
+    }
+}
+
+/// The HTML fragment serialization algorithm: the serialization of `node`'s children (a template's contents'
+/// children). `scripting` says whether scripting is enabled for the node, for noscript.
+pub fn serialize_children(dom: &Dom, node: NodeId, scripting: bool) -> Result<DomString, Exception> {
+    if serializes_as_void(dom, node)? {
+        return Ok(Vec::new());
+    }
+    let root = match dom.node(node)?.element() {
+        Some(e) if e.is_html(b"template") => match e.template_contents {
+            Some(c) => c,
+            None => return Err(Exception::Corrupt),
+        },
+        _ => node,
+    };
+    let mut children: Vec<NodeId> = Vec::new();
+    children.extend_from_slice(&dom.node(root)?.children);
+    serialize_list(dom, &children, scripting)
+}
+
+/// The serialization of the nodes in `nodes` and their descendants, as the children of a node serialize.
+fn serialize_list(dom: &Dom, nodes: &[NodeId], scripting: bool) -> Result<DomString, Exception> {
+    let mut out: DomString = Vec::new();
+    // Work items: a node to open, or the end tag to close after an element's children.
+    let mut work: Vec<(NodeId, bool)> = Vec::new();
+    let mut i = nodes.len();
+    while i > 0 {
+        i -= 1;
+        work.push((nodes[i], false));
+    }
+    let mut fuel = dom.live() * 2 + 2;
+    while let Some((current, closing)) = work.pop() {
+        if fuel == 0 {
+            return Err(Exception::Corrupt);
+        }
+        fuel -= 1;
+        let n = dom.node(current)?;
+        match &n.kind {
+            Kind::Element(e) => {
+                let tag = if e.namespace.is_html() || e.namespace == Namespace::MathMl || e.namespace == Namespace::Svg {
+                    name::copy(&e.local)
+                } else {
+                    e.qualified_name()
+                };
+                if closing {
+                    out.extend_from_slice(&name::ascii(b"</"));
+                    out.extend_from_slice(&tag);
+                    out.push(0x3E);
+                    continue;
+                }
+                out.push(0x3C);
+                out.extend_from_slice(&tag);
+                for a in &e.attributes {
+                    out.push(0x20);
+                    attribute_name(&mut out, a);
+                    out.extend_from_slice(&name::ascii(b"=\""));
+                    escape(&mut out, &a.value, true);
+                    out.push(0x22);
+                }
+                out.push(0x3E);
+                if serializes_as_void(dom, current)? {
+                    continue;
+                }
+                work.push((current, true));
+                let children_of = match e.template_contents {
+                    Some(c) if e.is_html(b"template") => c,
+                    _ => current,
+                };
+                push_children(dom, children_of, &mut work)?;
+            }
+            Kind::Text(data) => {
+                let literal = match n.parent {
+                    Some(p) => {
+                        let mut raw = false;
+                        if let Some(pe) = dom.node(p)?.element() {
+                            if pe.namespace.is_html() {
+                                for &l in &RAW_TEXT_PARENTS {
+                                    if name::is(&pe.local, l) {
+                                        raw = true;
+                                    }
+                                }
+                                if scripting && name::is(&pe.local, b"noscript") {
+                                    raw = true;
+                                }
+                            }
+                        }
+                        raw
+                    }
+                    None => false,
+                };
+                if literal {
+                    out.extend_from_slice(data);
+                } else {
+                    escape(&mut out, data, false);
+                }
+            }
+            Kind::Comment(data) => {
+                out.extend_from_slice(&name::ascii(b"<!--"));
+                out.extend_from_slice(data);
+                out.extend_from_slice(&name::ascii(b"-->"));
+            }
+            Kind::ProcessingInstruction { target, data, .. } => {
+                out.extend_from_slice(&name::ascii(b"<?"));
+                out.extend_from_slice(target);
+                out.push(0x20);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&name::ascii(b"?>"));
+            }
+            Kind::Doctype { name: doctype_name, .. } => {
+                out.extend_from_slice(&name::ascii(b"<!DOCTYPE "));
+                out.extend_from_slice(doctype_name);
+                out.push(0x3E);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Pushes the children of `node` so that the first is taken first.
+fn push_children(dom: &Dom, node: NodeId, work: &mut Vec<(NodeId, bool)>) -> Result<(), Exception> {
+    let children = &dom.node(node)?.children;
+    let mut i = children.len();
+    while i > 0 {
+        i -= 1;
+        work.push((children[i], false));
+    }
+    Ok(())
+}
+
+fn is_html_document(dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+    let n = dom.node(node)?;
+    let document = if n.is_document() { node } else { n.document };
+    Ok(dom.document_data(document)?.html)
+}
+
+/// The fragment serializing algorithm steps: HTML serialization for a node of an HTML document.
+pub fn fragment_serialize(dom: &Dom, node: NodeId, scripting: bool) -> Result<DomString, Exception> {
+    if !is_html_document(dom, node)? {
+        return Err(Exception::NotSupported);
+    }
+    serialize_children(dom, node, scripting)
+}
+
+/// `innerHTML`, got.
+pub fn inner_html(dom: &Dom, node: NodeId, scripting: bool) -> Result<DomString, Exception> {
+    fragment_serialize(dom, node, scripting)
+}
+
+/// `outerHTML`, got: the serialization of a node whose only child is `element`.
+pub fn outer_html(dom: &Dom, element: NodeId, scripting: bool) -> Result<DomString, Exception> {
+    if !is_html_document(dom, element)? {
+        return Err(Exception::NotSupported);
+    }
+    serialize_list(dom, &[element], scripting)
+}
+
+/// The fragment parsing algorithm steps: HTML fragment parsing for a context in an HTML document.
+fn fragment_parse(dom: &mut Dom, elements: &mut Elements, context: NodeId, markup: &[u16], scripting: bool) -> Result<NodeId, Exception> {
+    if !is_html_document(dom, context)? {
+        return Err(Exception::NotSupported);
+    }
+    parser::parse_fragment(dom, elements, context, markup, scripting)
+}
+
+/// `innerHTML`, set (and `setHTMLUnsafe`, which without shadow roots and sanitizer does the same).
+pub fn set_inner_html(dom: &mut Dom, elements: &mut Elements, node: NodeId, markup: &[u16], scripting: bool) -> Result<(), Exception> {
+    let context = if dom.node(node)?.is_element() {
+        node
+    } else {
+        // A DocumentFragment or Document target parses in the context of a body element.
+        let document = dom.node(node)?.document;
+        dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?
+    };
+    let fragment = fragment_parse(dom, elements, context, markup, scripting)?;
+    let target = match dom.node(node)?.element() {
+        Some(e) if e.is_html(b"template") => match e.template_contents {
+            Some(c) => c,
+            None => return Err(Exception::Corrupt),
+        },
+        _ => node,
+    };
+    dom.replace_all(Some(fragment), target)?;
+    elements.process(dom, &[])
+}
+
+/// `outerHTML`, set.
+pub fn set_outer_html(dom: &mut Dom, elements: &mut Elements, element: NodeId, markup: &[u16], scripting: bool) -> Result<(), Exception> {
+    let Some(parent) = dom.node(element)?.parent else { return Ok(()) };
+    if dom.node(parent)?.is_document() {
+        return Err(Exception::NoModificationAllowed);
+    }
+    let context = if dom.node(parent)?.is_fragment() {
+        let document = dom.node(element)?.document;
+        dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?
+    } else {
+        parent
+    };
+    let fragment = fragment_parse(dom, elements, context, markup, scripting)?;
+    dom.replace(element, fragment, parent)?;
+    elements.process(dom, &[])
+}
+
+/// `insertAdjacentHTML(position, text)`.
+pub fn insert_adjacent_html(dom: &mut Dom, elements: &mut Elements, element: NodeId, position: &[u16], markup: &[u16], scripting: bool)
+    -> Result<(), Exception>
+{
+    let lowered = name::ascii_lowercase(position);
+    let before_begin = name::is(&lowered, b"beforebegin");
+    let after_end = name::is(&lowered, b"afterend");
+    let after_begin = name::is(&lowered, b"afterbegin");
+    let before_end = name::is(&lowered, b"beforeend");
+    if !(before_begin || after_end || after_begin || before_end) {
+        return Err(Exception::Syntax);
+    }
+    let mut context = if before_begin || after_end {
+        match dom.node(element)?.parent {
+            Some(p) if !dom.node(p)?.is_document() => p,
+            _ => return Err(Exception::NoModificationAllowed),
+        }
+    } else {
+        element
+    };
+    let html_root_of_html_document = match dom.node(context)?.element() {
+        Some(e) => e.is_html(b"html") && is_html_document(dom, context)?,
+        None => true,
+    };
+    if !dom.node(context)?.is_element() || html_root_of_html_document {
+        let document = dom.node(element)?.document;
+        context = dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?;
+    }
+    let fragment = fragment_parse(dom, elements, context, markup, scripting)?;
+    if before_begin {
+        let Some(parent) = dom.node(element)?.parent else { return Ok(()) };
+        dom.pre_insert(fragment, parent, Some(element))?;
+    } else if after_begin {
+        let first = dom.first_child(element)?;
+        dom.pre_insert(fragment, element, first)?;
+    } else if before_end {
+        dom.pre_insert(fragment, element, None)?;
+    } else {
+        let Some(parent) = dom.node(element)?.parent else { return Ok(()) };
+        let next = dom.next_sibling(element)?;
+        dom.pre_insert(fragment, parent, next)?;
+    }
+    elements.process(dom, &[])
+}
+
+/// `Document.parseHTMLUnsafe(html)`: a new HTML document parsed from the string, scripts not run.
+pub fn parse_html_unsafe(dom: &mut Dom, elements: &mut Elements, markup: &[u16]) -> Result<NodeId, Exception> {
+    let document = dom.create_document(true, b"text/html")?;
+    let mut parser = Parser::for_document(document, false);
+    parser.input.feed_chars(&parser::code_points(markup));
+    parser.end();
+    loop {
+        match parser.run(dom, elements)? {
+            Yield::Done => return Ok(document),
+            Yield::Script(_) => parser.script_done()?,
+            Yield::NeedInput => return Err(Exception::Corrupt),
+        }
+    }
+}
