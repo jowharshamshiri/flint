@@ -74,6 +74,10 @@ def _locked_impl(mctx):
         "unicode-bidi-class",
         "unicode-joining-type",
         "public-suffix-list",
+        "zlib",
+        "openssl",
+        "nghttp2",
+        "curl",
     ]:
         entry = _entry(lock, name)
         http_file(name = name, urls = [entry["url"]], sha256 = entry["sha256"], downloaded_file_path = "downloaded")
