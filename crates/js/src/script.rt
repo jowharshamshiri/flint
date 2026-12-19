@@ -1,0 +1,217 @@
+//! Running source text: a Script (ScriptEvaluation, ECMA-262 §16.1.6) and eval (PerformEval, §19.2.1.1), from
+//! parsing and compiling to the frame that runs the unit and the jobs it queues.
+
+use crate::agent::{Abrupt, Agent, Completion, Frame, Loaded, MAX_ACTIVATIONS};
+use crate::env::Environment;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+use js_compiler::{CompileError, Goal, Problem};
+use js_parser::Goals;
+use std::vec::Vec;
+
+/// What the parser's and compiler's refusals become.
+fn compile_error(error: CompileError) -> (ErrorKind, &'static [u8]) {
+    match error.problem {
+        Problem::Redeclaration => (ErrorKind::Syntax, b"Identifier has already been declared"),
+        Problem::UndeclaredExport => (ErrorKind::Syntax, b"Export of an undeclared name"),
+        Problem::TooDeep => (ErrorKind::Range, b"The source is nested too deeply"),
+        Problem::Limit => (ErrorKind::Range, b"The source is too large"),
+        Problem::Internal => (ErrorKind::Syntax, b"The source could not be compiled"),
+    }
+}
+
+impl Agent {
+    /// Parses and compiles `source` as `goal` and loads its unit: its index, or the SyntaxError (or RangeError,
+    /// for nesting and size limits) to throw.
+    pub fn load(&mut self, source: &[u8], goals: Goals, goal: Goal, strict: bool) -> Completion<u32> {
+        let parsed = match js_parser::parse(source, goals) {
+            Ok(parsed) => parsed,
+            Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid or unexpected token")),
+        };
+        let unit = match js_compiler::compile(source, &parsed.ast, parsed.root, &parsed.units, &parsed.digits, goal, strict) {
+            Ok(unit) => unit,
+            Err(error) => {
+                let (kind, message) = compile_error(error);
+                return Err(self.error(kind, message));
+            }
+        };
+        let strings = unit.strings.len();
+        let mut keys: Vec<Option<crate::atom::Key>> = Vec::new();
+        keys.resize(strings, None);
+        let mut cells: Vec<Option<crate::value::Ref>> = Vec::new();
+        cells.resize(strings, None);
+        let Some(index) = crate::heap::reference(self.units.len()) else { return Err(Abrupt::Heap) };
+        self.units.push(Loaded { unit, keys, strings: cells, names: Vec::new(), templates: Vec::new() });
+        Ok(index)
+    }
+
+    /// A frame of a unit's top-level code running in `environment`.
+    fn top_frame(&self, unit: u32, environment: Value, this_environment: Value, variable: Value) -> Completion<Frame> {
+        let locals = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(0) {
+                Some(code) => code.locals,
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let mut frame_locals: Vec<Value> = Vec::new();
+        frame_locals.resize(locals as usize, Value::Undefined);
+        let mut environments: Vec<Value> = Vec::new();
+        environments.push(environment);
+        Ok(Frame {
+            unit,
+            code: 0,
+            pc: 0,
+            stack: Vec::new(),
+            locals: frame_locals,
+            environments,
+            this_environment,
+            function: Value::Undefined,
+            arguments: Vec::new(),
+            constructing: false,
+            promise: Value::Undefined,
+            generator: Value::Undefined,
+            delegate: None,
+            variable,
+        })
+    }
+
+    /// ScriptEvaluation (§16.1.6) of `source`, then the jobs it queued: its completion value.
+    pub fn evaluate_script(&mut self, source: &[u8]) -> Completion<Value> {
+        let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+        let unit = self.load(source, goals, Goal::Script, false)?;
+        let global = self.intrinsic(Intrinsic::GlobalEnvironment);
+        let frame = self.top_frame(unit, global, global, global)?;
+        let value = self.run_frame(frame, MAX_ACTIVATIONS)?;
+        self.run_jobs(MAX_ACTIVATIONS)?;
+        Ok(value)
+    }
+
+    /// PerformEval (§19.2.1.1) for an indirect eval: global code, not strict unless its own directive says so.
+    pub fn indirect_eval(&mut self, source: Value, budget: u32) -> Completion<Value> {
+        let Value::String(s) = source else { return Ok(source) };
+        let text = self.utf8_of(s)?;
+        let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+        let unit = self.load(&text, goals, Goal::Eval, false)?;
+        let global = self.intrinsic(Intrinsic::GlobalEnvironment);
+        let lexical = self.environment(Environment::Declarative {
+            unit,
+            scope: u32::MAX,
+            slots: Vec::new(),
+            added: Vec::new(),
+            outer: global,
+        })?;
+        let strict_eval = self.unit_strict(unit)?;
+        let variable = if strict_eval { lexical } else { global };
+        let frame = self.top_frame(unit, lexical, global, variable)?;
+        self.run_frame(frame, budget)
+    }
+
+    /// PerformEval for a direct eval from the running frame: its strictness, its environments and its `this`.
+    pub fn direct_eval(&mut self, source: Value, budget: u32) -> Completion<Value> {
+        let Value::String(s) = source else { return Ok(source) };
+        let text = self.utf8_of(s)?;
+        let strict_caller = self.strict();
+        let (outer, this_environment, caller_variable) = match self.frames.last() {
+            Some(frame) => (frame.environments.last().copied().unwrap_or(Value::Undefined), frame.this_environment, frame.variable),
+            None => return Err(Abrupt::Defect),
+        };
+        // The contexts that the caller's function allows the eval (§19.2.1.1 steps 6 and 7).
+        let (in_function, in_method, in_derived, in_field) = self.eval_context(this_environment)?;
+        let goals = Goals {
+            module: false,
+            strict: strict_caller,
+            new_target: in_function,
+            super_call: in_derived,
+            super_property: in_method,
+            no_arguments: in_field,
+        };
+        let unit = self.load(&text, goals, Goal::Eval, strict_caller)?;
+        let lexical = self.environment(Environment::Declarative {
+            unit,
+            scope: u32::MAX,
+            slots: Vec::new(),
+            added: Vec::new(),
+            outer,
+        })?;
+        let strict_eval = strict_caller || self.unit_strict(unit)?;
+        let variable = if strict_eval { lexical } else { caller_variable };
+        let frame = self.top_frame(unit, lexical, this_environment, variable)?;
+        self.run_frame(frame, budget)
+    }
+
+    /// The function contexts of a this-environment: in a non-arrow function, in a method (with a home object), in
+    /// a derived constructor, in a class field initializer.
+    fn eval_context(&self, this_environment: Value) -> Completion<(bool, bool, bool, bool)> {
+        let Value::Environment(r) = this_environment else { return Err(Abrupt::Defect) };
+        let (function, home) = match self.heap.environment(r) {
+            Some(Environment::This { function, home, .. }) => (*function, *home),
+            _ => return Ok((false, false, false, false)),
+        };
+        let kind = match self.closure_of(function) {
+            Some((_, kind, _)) => kind,
+            None => return Ok((true, home.is_object(), false, false)),
+        };
+        let derived = kind == js_bytecode::Kind::DerivedConstructor;
+        let field = kind == js_bytecode::Kind::ClassFieldInitializer;
+        Ok((true, home.is_object(), derived, field))
+    }
+
+    fn unit_strict(&self, unit: u32) -> Completion<bool> {
+        match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(0) {
+                Some(code) => Ok(code.strict),
+                None => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The UTF-8 bytes of a string value, for the parser; a lone surrogate becomes U+FFFD, which no source text
+    /// can hold.
+    pub fn utf8_of(&self, s: crate::value::Ref) -> Completion<Vec<u8>> {
+        let Some(units) = self.heap.string(s) else { return Err(Abrupt::Defect) };
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < units.len() {
+            let Some(&unit) = units.get(i) else { break };
+            let mut code = unit as u32;
+            if unit >= 0xd800 && unit <= 0xdbff {
+                if let Some(&low) = units.get(i + 1) {
+                    if low >= 0xdc00 && low <= 0xdfff {
+                        code = 0x10000 + (((unit as u32) - 0xd800) << 10) + ((low as u32) - 0xdc00);
+                        i += 1;
+                    } else {
+                        code = 0xfffd;
+                    }
+                } else {
+                    code = 0xfffd;
+                }
+            } else if unit >= 0xdc00 && unit <= 0xdfff {
+                code = 0xfffd;
+            }
+            push_utf8(&mut out, code);
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// Appends the UTF-8 encoding of a code point.
+fn push_utf8(out: &mut Vec<u8>, code: u32) {
+    if code < 0x80 {
+        out.push(code as u8);
+    } else if code < 0x800 {
+        out.push((0xc0 | (code >> 6)) as u8);
+        out.push((0x80 | (code & 0x3f)) as u8);
+    } else if code < 0x10000 {
+        out.push((0xe0 | (code >> 12)) as u8);
+        out.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (code & 0x3f)) as u8);
+    } else {
+        out.push((0xf0 | ((code >> 18) & 0x07)) as u8);
+        out.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+        out.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (code & 0x3f)) as u8);
+    }
+}
