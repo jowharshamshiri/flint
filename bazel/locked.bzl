@@ -42,6 +42,28 @@ filegroup(
 )
 """
 
+_C_TOOLCHAIN_BUILD = """
+# The C toolchain that every native program is built with (deps.lock: c-toolchain), read by bazel/native.bzl. Its
+# debugger, the Python that the debugger embeds, and its documentation are left out.
+filegroup(
+    name = "toolchain",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "bin/*gdb*",
+            "lib/python3*/**",
+            "lib/libpython*",
+            "share/**",
+            "**/* *",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+# The compiler driver, by which bazel/native.bzl finds the toolchain's folder.
+exports_files(["bin/x86_64-buildroot-linux-gnu-gcc"], visibility = ["//visibility:public"])
+"""
+
 def _locked_impl(mctx):
     lock = json.decode(mctx.read(Label("//:deps.lock")))
 
@@ -52,6 +74,15 @@ def _locked_impl(mctx):
         sha256 = python["sha256"],
         strip_prefix = "python",
         build_file_content = _PYTHON_BUILD,
+    )
+
+    c_toolchain = _entry(lock, "c-toolchain")
+    http_archive(
+        name = "c-toolchain",
+        urls = [c_toolchain["url"]],
+        sha256 = c_toolchain["sha256"],
+        strip_prefix = c_toolchain["version"],
+        build_file_content = _C_TOOLCHAIN_BUILD,
     )
 
     wpt = _entry(lock, "wpt")

@@ -695,8 +695,7 @@ static void serve_fetch(uint64_t id, const struct json *fetch) {
 
 // flint --self-test: what the helper sees of its isolation, each a system call's answer (a negative error number
 // for a refusal). Executing "/" fails whatever the filter says, so the check never replaces the helper. Reading a
-// link is asked of the kernel directly in both its forms, as glibc's start-up asks it (readlink up to glibc 2.36,
-// readlinkat from 2.37), whichever glibc the helper was linked with.
+// link is asked of the kernel directly, in both its forms: readlinkat, which glibc's start-up makes, and readlink.
 static long answer_of(long result) { return result < 0 ? -(long)errno : result; }
 
 static void serve_self_test(uint64_t id) {

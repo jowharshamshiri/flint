@@ -12,6 +12,7 @@ this register does not hold.
 | Upstream's own trusted base and known holes | `toolchain/rattle/rattle/docs/THREAT_MODEL.md` ("What is trusted", "Known holes") and `toolchain/rattle/antt/README.md` ("Trusted base") | Read with each change of the pinned commit (§12 S05) |
 | The compiler executable | `toolchain/rattle/rattle/build/rattle`, which statically links AnTT and musl and has no theorem of its own | The bootstrap's stages 4 and 5 match byte for byte; each probe's verdict is rechecked with AnTT alone and its proved MIR compiled by the bootstrap backend, whose executable then passes the probe's test (`scripts/recheck.sh`, docs/probes.md) |
 | AnTT's Rust implementation and the Rust toolchain that builds it | antt's `rust-toolchain.toml` (nightly-2026-08-15), installed by QuickRust in compat mode for Cargo, and by rules_rust from SHA-256-pinned archives for Bazel | `deps.lock` records each archive's SHA-256; `scripts/bootstrap.sh` checks the installed `rustc` and `cargo` versions |
+| The C toolchain of the native programs: GCC 15.3.0, binutils 2.45.1, glibc 2.44 and Linux 5.10.269's headers | `deps.lock`'s `c-toolchain` (Bootlin's stable Buildroot toolchain x86-64--glibc--stable-2026.08-1), Bazel's `@c-toolchain`; `bazel/native.bzl` builds the launcher, the probe launcher, the network helper and its libraries, and the test children with it alone, statically linked against its glibc | Its archive's SHA-256. Every native program's build ends with `bazel/native.sh check`, which refuses a program whose `.comment` holds the record of any compiler but the pinned GCC (an object of the host's compiler or C library) or that is dynamically linked; `tests/build:native_test` shows each refusal. Nothing a native program holds depends on the host that builds it: one commit builds the same bytes on every host |
 | Every other input of the build | `deps.lock` | Each file is checked by its SHA-256 into the repository cache, and every Bazel build runs with downloads blocked (`bazel/downloads.cfg`); `tests/deps/unrecorded_test.sh` shows the refusal |
 | Unicode 18.0.0's data, as the tables of `crates/policy/src/unicode.rt` | `deps.lock`'s `unicode-*` entries (the IDNA Mapping Table, UnicodeData, DerivedNormalizationProps, DerivedBidiClass, DerivedJoiningType), turned into Rattle constants by `crates/policy/tables/generate.py` | `//crates/policy:unicode_tables_test` regenerates the tables from the locked files and compares; WPT's toascii.json and IdnaTestV2 cases run against the result (`//tests/url:url_test`) |
 | Python, for tests only | `deps.lock`'s `python` entry (CPython from python-build-standalone), Bazel's `@python`; it runs the fixtures, drivers and table generator, and nothing of it enters flint | Its archive's SHA-256; no test uses the host's Python |
@@ -51,6 +52,12 @@ the launcher closes its own ends and removes their names. Until then it holds a 
 child that reads before its supervisor has attached waits, rather than finding no writer and the end of its input
 (`tests/lifecycle:late_attach_test`).
 
+The supervisor and the worker link no C library: they are static position-independent Rattle executables whose
+entry is Rattle's own start-up (`toolchain/rattle/rattle/compiler/backend/runtime/src/launch.rt`), which makes
+`sysinfo`, `getrlimit`, `rt_sigprocmask` and `rt_sigaction` before `main`, each allowed by every child's filter
+(measured outside the sandbox with gdb's `catch syscall`). The one sandboxed child with a C library is the network
+helper, whose glibc start-up is under "The network helper" below.
+
 | Trusted | Checked by |
 |---|---|
 | The launcher gives the supervisor `no_new_privs`, resource limits, only descriptors 0 to 6, an empty environment and a seccomp filter that refuses the network, process creation and execution, signals to other processes, namespace, mount and filter changes, executable memory and opening a file for writing outside its private folder | Tested, not proved: `flint --self-test` confirms the refusals from inside the supervisor (`supervisor.*` checks; `tests/lifecycle/sandbox_test.sh`) |
@@ -78,15 +85,19 @@ adapter: it parses only the supervisor's frames, follows no redirect, resolves f
 (each fetch names its addresses through `CURLOPT_RESOLVE`), reads no environment, and enforces only the limits and
 deadline the fetch gives it.
 
-The helper links the build host's static glibc (`bazel/native.bzl`, `gcc -static`), so the system calls its start-up
-makes are that glibc's. Before `main`, `_dl_non_dynamic_init` asks `_dl_get_origin` for the program's folder
-(`$ORIGIN`), which reads the link `/proc/self/exe`: with `readlink` up to glibc 2.36, and with `readlinkat` from
-glibc 2.37 (Debian 13 has 2.41). The filter refuses both with EPERM (`refused` in `native/launcher/launcher.c`),
-as it refuses them to every child, rather than allowing them: glibc takes the refusal as "origin unknown" and goes
-on, the helper never needs the answer (it loads nothing by `$ORIGIN`), and a refusal tells the helper nothing
-about the host's files. Killing the process instead, as the filter does for a call it does not name, would end
-the helper before `main` on a host whose glibc is 2.37 or later. `flint --self-test` asks for both calls itself,
-whichever glibc is linked, and checks EPERM (`network.readlinkRefused`, `network.readlinkatRefused`).
+The helper links the pinned toolchain's static glibc 2.44 (`deps.lock`'s `c-toolchain`, `bazel/native.bzl`), so
+the system calls its start-up makes are that glibc's, the same on every host that builds it. Before `main` it makes
+`brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`, `getrandom` (twice), `prlimit64`, `readlinkat`
+and `mprotect` (`PROT_READ`, for RELRO); then `curl_global_init` makes `futex`, `getpid`, `getrandom`, `eventfd2`
+and one `socket(AF_INET6, SOCK_DGRAM)`, curl's test for IPv6 (measured outside the sandbox with gdb's
+`catch syscall`). The filter allows each of them but `readlinkat`, `mprotect` only without `PROT_EXEC` and `socket`
+only of the Internet families. The `readlinkat` is `_dl_non_dynamic_init` asking `_dl_get_origin` for the program's
+folder (`$ORIGIN`) by reading the link `/proc/self/exe`. The filter refuses it with EPERM (`refused` in
+`native/launcher/launcher.c`), and `readlink`, its older form, too, as it refuses both to every child, rather than
+allowing them: glibc takes the refusal as "origin unknown" and goes on, the helper never needs the answer (it loads
+nothing by `$ORIGIN`), and a refusal tells the helper nothing about the host's files. Killing the process instead,
+as the filter does for a call it does not name, would end the helper before `main`. `flint --self-test` asks for
+both calls itself and checks EPERM (`network.readlinkRefused`, `network.readlinkatRefused`).
 
 | Trusted | Checked by |
 |---|---|
@@ -94,7 +105,7 @@ whichever glibc is linked, and checks EPERM (`network.readlinkRefused`, `network
 | libcurl connects only to the addresses a fetch names, follows no redirect and uses no proxy | Tested: `helper_test` (an address that is not the fixture's reaches nothing; a 302 is returned, not followed), `tests/navigation:safety_test` (proxy variables in flint's environment are not used) |
 | libcurl and zlib decode chunked and gzip bodies and stop at the fetch's body limit | Tested: `helper_test` compares decoded bodies byte for byte and sees a body over its limit end in RESOURCE_LIMIT |
 | The launcher gives the network helper new user, PID, mount, IPC, UTS and cgroup namespaces (the host's network, by design), a read-only root of only the host's resolver files (`/etc/hosts`, `resolv.conf`, `nsswitch.conf`, `host.conf`, `gai.conf`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows Internet sockets but no bind, listen, accept, execution, process creation or reading a link | Tested, not proved: `flint --self-test` confirms each from inside the helper (`network.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, exec, bind, `readlink` and `readlinkat` refused) |
-| glibc's statically linked resolver, which reads only those files | The helper's root holds nothing else |
+| The resolver of the pinned glibc 2.44, statically linked, which reads only those files | The helper's root holds nothing else |
 
 ## The probe launcher
 

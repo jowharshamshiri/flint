@@ -1,58 +1,91 @@
-"""Building the network helper: its locked libraries into one prefix, then the helper against them."""
+"""Building flint's native programs with the pinned C toolchain (deps.lock: c-toolchain) and nothing of the host's.
+
+Every native program is compiled and linked statically by the toolchain's GCC against its own glibc and Linux
+headers, and then checked by bazel/check_native.sh, which refuses a program that holds code of any other compiler or
+C library, or that is dynamically linked. No action runs a compiler of the host: its PATH names only the host's
+tools that configure scripts need (make, sed, perl), and every compiler, assembler, linker and archiver comes from
+the toolchain by its target-prefixed name. Anything that records a time records 1970-01-01 (SOURCE_DATE_EPOCH), so
+that one commit builds the same bytes on every host.
+"""
+
+# The prefix of the toolchain's programs: the target that autoconf, zlib and OpenSSL are told to build for.
+TARGET = "x86_64-buildroot-linux-gnu"
+
+# The environment of every native action.
+_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "TZ": "UTC",
+    "SOURCE_DATE_EPOCH": "0",
+}
+
+_TOOLCHAIN_ATTRS = {
+    "_toolchain": attr.label(default = "@c-toolchain//:toolchain"),
+    "_gcc": attr.label(default = "@c-toolchain//:bin/x86_64-buildroot-linux-gnu-gcc", allow_single_file = True),
+    "_native": attr.label(default = "//bazel:native.sh", executable = True, cfg = "exec", allow_single_file = True),
+}
 
 def _libraries_impl(ctx):
     prefix = ctx.actions.declare_directory(ctx.label.name)
     archives = [ctx.file.zlib, ctx.file.openssl, ctx.file.nghttp2, ctx.file.curl]
     ctx.actions.run(
         outputs = [prefix],
-        inputs = archives,
-        executable = ctx.executable._build,
-        arguments = [prefix.path] + [archive.path for archive in archives],
+        inputs = depset(archives + [ctx.file._build], transitive = [ctx.attr._toolchain.files]),
+        executable = ctx.executable._native,
+        arguments = ["libraries", ctx.file._gcc.dirname, TARGET, ctx.file._build.path, prefix.path] +
+                    [archive.path for archive in archives],
+        env = _ENV,
         mnemonic = "NativeLibraries",
-        use_default_shell_env = True,
         progress_message = "Building zlib, OpenSSL, nghttp2 and curl for %{label}",
     )
     return [DefaultInfo(files = depset([prefix]))]
 
 native_libraries = rule(
     implementation = _libraries_impl,
-    doc = "zlib, OpenSSL, nghttp2 and libcurl from deps.lock's archives, built static into one prefix.",
-    attrs = {
+    doc = "zlib, OpenSSL, nghttp2 and libcurl from deps.lock's archives, built static into one prefix by the pinned toolchain.",
+    attrs = dict(_TOOLCHAIN_ATTRS, **{
         "zlib": attr.label(allow_single_file = True, mandatory = True),
         "openssl": attr.label(allow_single_file = True, mandatory = True),
         "nghttp2": attr.label(allow_single_file = True, mandatory = True),
         "curl": attr.label(allow_single_file = True, mandatory = True),
-        "_build": attr.label(default = "//native/network:build_libraries.sh", executable = True, cfg = "exec", allow_single_file = True),
-    },
+        "_build": attr.label(default = "//native/network:build_libraries.sh", allow_single_file = True),
+    }),
 )
 
-def _helper_impl(ctx):
+def _binary_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name)
-    prefix = ctx.file.libraries
-    sources = [f for f in ctx.files.srcs if f.extension == "c"]
-    command = " ".join([
-        "gcc -std=c11 -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -static",
-        "-DCURL_STATICLIB -I{prefix}/include -I{here}".format(prefix = prefix.path, here = ctx.label.package),
-        " ".join([s.path for s in sources]),
-        "{prefix}/lib/libcurl.a {prefix}/lib/libnghttp2.a {prefix}/lib/libssl.a {prefix}/lib/libcrypto.a".format(prefix = prefix.path),
-        "{prefix}/lib/libz.a -lpthread -ldl -o {out}".format(prefix = prefix.path, out = out.path),
-    ])
-    ctx.actions.run_shell(
+    inputs = list(ctx.files.srcs)
+    includes = []
+    archives = []
+    if ctx.file.libraries:
+        prefix = ctx.file.libraries.path
+        inputs.append(ctx.file.libraries)
+        includes = ["-I{}/include".format(prefix)]
+        archives = ["{}/lib/{}".format(prefix, archive) for archive in ctx.attr.archives]
+    elif ctx.attr.archives:
+        fail("archives are named, but no libraries prefix holds them")
+    sources = [f.path for f in ctx.files.srcs if f.extension == "c"]
+    ctx.actions.run(
         outputs = [out],
-        inputs = ctx.files.srcs + [prefix],
-        command = command,
-        mnemonic = "NetworkHelper",
-        use_default_shell_env = True,
-        progress_message = "Linking %{label}",
+        inputs = depset(inputs, transitive = [ctx.attr._toolchain.files]),
+        executable = ctx.executable._native,
+        arguments = ["binary", ctx.file._gcc.dirname, TARGET, out.path] + ctx.attr.copts + includes + sources +
+                    archives + ctx.attr.linkopts,
+        env = _ENV,
+        mnemonic = "NativeBinary",
+        progress_message = "Building %{label} with the pinned C toolchain",
     )
     return [DefaultInfo(files = depset([out]), executable = out)]
 
-network_helper = rule(
-    implementation = _helper_impl,
-    doc = "The network helper, statically linked against native_libraries.",
+native_binary = rule(
+    implementation = _binary_impl,
+    doc = "A native program, compiled and linked statically by the pinned toolchain, and checked to hold nothing else.",
     executable = True,
-    attrs = {
+    attrs = dict(_TOOLCHAIN_ATTRS, **{
         "srcs": attr.label_list(allow_files = [".c", ".h"], mandatory = True),
-        "libraries": attr.label(allow_single_file = True, mandatory = True),
-    },
+        "copts": attr.string_list(doc = "Flags for compiling; -static is always given."),
+        "linkopts": attr.string_list(doc = "Flags for linking, after the sources and archives."),
+        "libraries": attr.label(allow_single_file = True, doc = "A native_libraries prefix, whose include folder is searched."),
+        "archives": attr.string_list(doc = "The archives of the libraries prefix's lib folder to link, in order."),
+    }),
 )

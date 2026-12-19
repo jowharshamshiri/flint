@@ -1,0 +1,72 @@
+#!/bin/bash
+# The actions of bazel/native.bzl, each with the pinned C toolchain (deps.lock: c-toolchain), whose programs are in
+# BIN under the prefix TARGET:
+#
+#   native.sh binary BIN TARGET OUT FLAG...          compiles and links OUT statically with FLAG..., then checks it
+#   native.sh libraries BIN TARGET SCRIPT PREFIX ARCHIVE...
+#                                                    runs a libraries build script with the toolchain first in PATH
+#   native.sh check BIN TARGET PROGRAM               refuses PROGRAM unless the toolchain alone built it, statically
+#
+# The check reads the .comment section, where GCC records its own name and version in every object it compiles, and
+# a C library's objects record the compiler that built them: a program holds code of the pinned GCC and glibc only
+# if its .comment holds the pinned GCC's record and no other. It also refuses an interpreter or a needed shared
+# library, which would run the host's C library.
+set -euo pipefail
+
+fail() {
+  echo "flint: $*" >&2
+  exit 1
+}
+
+# The records of .comment, one a line.
+comments() {
+  "$readelf" --string-dump=.comment "$1" 2> /dev/null | sed -En 's/^ *\[ *[0-9a-f]+\] +//p' | sort -u
+}
+
+check() {
+  local program=$1 headers expected found stranger work
+  headers=$("$readelf" --file-header --program-headers --dynamic --wide "$program" 2> /dev/null) ||
+    fail "$program is not an ELF program"
+  ! grep -qE '^ +INTERP ' <<< "$headers" ||
+    fail "$program is dynamically linked: it would run with the host's C library, not the pinned toolchain's"
+  ! grep -q '(NEEDED)' <<< "$headers" ||
+    fail "$program needs shared libraries: it would run with the host's, not the pinned toolchain's"
+  # The pinned GCC's record, from an object it compiles now.
+  work=$(mktemp -d "${TMPDIR:-/tmp}/flint-check.XXXXXX")
+  trap 'rm -rf "$work"' RETURN
+  echo 'int flint_check;' > "$work/empty.c"
+  "$gcc" -c "$work/empty.c" -o "$work/empty.o"
+  expected=$(comments "$work/empty.o")
+  [ -n "$expected" ] || fail "the pinned toolchain's GCC records nothing in .comment"
+  found=$(comments "$program")
+  grep -qxF "$expected" <<< "$found" || fail "$program holds no code of the pinned toolchain ($expected)"
+  stranger=$(grep -vxF "$expected" <<< "$found" || true)
+  [ -z "$stranger" ] ||
+    fail "$program holds code that another compiler or C library built, not the pinned toolchain ($expected): $(paste -sd ';' <<< "$stranger")"
+}
+
+[ $# -ge 3 ] || fail "usage: native.sh binary|libraries|check BIN TARGET ..."
+action=$1 bin=$(realpath "$2") target=$3
+shift 3
+gcc=$bin/$target-gcc readelf=$bin/$target-readelf
+[ -x "$gcc" ] && [ -x "$readelf" ] || fail "$bin holds no $target-gcc and $target-readelf"
+
+case $action in
+  binary)
+    out=$1
+    shift
+    "$gcc" -static "$@" -o "$out"
+    check "$out"
+    ;;
+  libraries)
+    script=$1
+    shift
+    PATH=$bin:$PATH bash "$script" "$target" "$@"
+    ;;
+  check)
+    check "$1"
+    ;;
+  *)
+    fail "unknown action $action"
+    ;;
+esac
