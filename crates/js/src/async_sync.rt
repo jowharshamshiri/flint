@@ -1,0 +1,147 @@
+//! GetIterator with kind async (ECMA-262 §7.4.2) and the async-from-sync iterator objects it makes of a sync
+//! iterable (§27.1.6: CreateAsyncFromSyncIterator, %AsyncFromSyncIteratorPrototype%'s next, return and throw, and
+//! AsyncFromSyncIteratorContinuation).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::object::Kind;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+
+impl Agent {
+    /// GetIterator(value, async): the @@asyncIterator method's iterator, or an async-from-sync wrapper of the
+    /// @@iterator one: [iterator, next].
+    pub fn get_async_iterator(&mut self, value: Value, budget: u32) -> Completion<(Value, Value)> {
+        let async_key = match self.intrinsic(Intrinsic::SymbolAsyncIterator) {
+            Value::Symbol(s) => Key::Symbol(s),
+            _ => return Err(Abrupt::Defect),
+        };
+        let method = self.get_method(value, async_key, budget)?;
+        if method != Value::Undefined {
+            return self.iterator_from(value, method, budget);
+        }
+        let (iterator, next) = self.get_iterator(value, budget)?;
+        let prototype = self.intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype);
+        let wrapper = Value::Object(self.object(Kind::AsyncFromSync(iterator, next), prototype)?);
+        let next_key = self.key(b"next")?;
+        let Value::Object(w) = wrapper else { return Err(Abrupt::Defect) };
+        let wrapper_next = self.get(w, next_key, wrapper, budget)?;
+        Ok((wrapper, wrapper_next))
+    }
+
+    /// A new promise of %Promise% with its resolving functions: a capability the engine makes for itself.
+    fn capability(&mut self) -> Completion<(Value, Value, Value)> {
+        let promise = self.new_promise()?;
+        let (resolve, reject) = self.resolving_functions(promise)?;
+        Ok((promise, resolve, reject))
+    }
+
+    /// Rejects the capability's promise with what an abrupt completion threw; a limit passes on.
+    fn reject_with(&mut self, capability: (Value, Value, Value), abrupt: Abrupt) -> Completion<Value> {
+        match abrupt {
+            Abrupt::Throw(error) => {
+                self.settle(capability.0, error, true)?;
+                Ok(capability.0)
+            }
+            limit => Err(limit),
+        }
+    }
+
+    /// %AsyncFromSyncIteratorPrototype%'s next, return and throw (§27.1.6.2.1 to .3).
+    pub fn async_from_sync(&mut self, builtin: Builtin, this: Value, value: Value, budget: u32) -> Completion<Value> {
+        let capability = self.capability()?;
+        let (iterator, next) = match this {
+            Value::Object(o) => match self.heap.object(o) {
+                Some(object) => match object.kind {
+                    Kind::AsyncFromSync(iterator, next) => (iterator, next),
+                    _ => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            },
+            _ => return Err(Abrupt::Defect),
+        };
+        let result = match builtin {
+            Builtin::AsyncFromSyncNext => match self.call(next, iterator, &[value], budget) {
+                Ok(result) => result,
+                Err(abrupt) => return self.reject_with(capability, abrupt),
+            },
+            Builtin::AsyncFromSyncReturn => {
+                let return_key = self.key(b"return")?;
+                let method = match self.get_method(iterator, return_key, budget) {
+                    Ok(method) => method,
+                    Err(abrupt) => return self.reject_with(capability, abrupt),
+                };
+                if method == Value::Undefined {
+                    let done = self.iter_result(value, true)?;
+                    self.settle(capability.0, done, false)?;
+                    return Ok(capability.0);
+                }
+                match self.call(method, iterator, &[value], budget) {
+                    Ok(result) => result,
+                    Err(abrupt) => return self.reject_with(capability, abrupt),
+                }
+            }
+            _ => {
+                let throw_key = self.key(b"throw")?;
+                let method = match self.get_method(iterator, throw_key, budget) {
+                    Ok(method) => method,
+                    Err(abrupt) => return self.reject_with(capability, abrupt),
+                };
+                if method == Value::Undefined {
+                    // The sync iterator is closed, and the protocol violation is a TypeError (step 7).
+                    if let Err(abrupt) = self.iterator_close(iterator, budget) {
+                        return self.reject_with(capability, abrupt);
+                    }
+                    let error = self.type_error(b"The iterator does not provide a 'throw' method");
+                    return self.reject_with(capability, error);
+                }
+                match self.call(method, iterator, &[value], budget) {
+                    Ok(result) => result,
+                    Err(abrupt) => return self.reject_with(capability, abrupt),
+                }
+            }
+        };
+        if !result.is_object() {
+            let error = self.error(ErrorKind::Type, b"Iterator result is not an object");
+            return self.reject_with(capability, error);
+        }
+        let close_on_rejection = builtin != Builtin::AsyncFromSyncReturn;
+        self.async_from_sync_continuation(result, capability, iterator, close_on_rejection, budget)
+    }
+
+    /// AsyncFromSyncIteratorContinuation (§27.1.6.4).
+    fn async_from_sync_continuation(&mut self, result: Value, capability: (Value, Value, Value), iterator: Value,
+        close_on_rejection: bool, budget: u32) -> Completion<Value>
+    {
+        let Value::Object(r) = result else { return Err(Abrupt::Defect) };
+        let done_key = self.key(b"done")?;
+        let done_value = match self.get(r, done_key, result, budget) {
+            Ok(value) => value,
+            Err(abrupt) => return self.reject_with(capability, abrupt),
+        };
+        let done = crate::convert::to_boolean(&self.heap, done_value);
+        let value_key = self.key(b"value")?;
+        let value = match self.get(r, value_key, result, budget) {
+            Ok(value) => value,
+            Err(abrupt) => return self.reject_with(capability, abrupt),
+        };
+        let wrapper = match self.promise_resolve(value, budget) {
+            Ok(wrapper) => wrapper,
+            Err(abrupt) => {
+                if !done && close_on_rejection {
+                    let _ = self.iterator_close_throw(iterator, budget);
+                }
+                return self.reject_with(capability, abrupt);
+            }
+        };
+        let fulfilled = self.builtin_function(Builtin::AsyncFromSyncUnwrap, &[Value::Boolean(done)], 1, b"")?;
+        let rejected = if done || !close_on_rejection {
+            Value::Undefined
+        } else {
+            self.builtin_function(Builtin::AsyncFromSyncCloseRethrow, &[iterator], 1, b"")?
+        };
+        self.promise_then(wrapper, fulfilled, rejected, capability)?;
+        Ok(capability.0)
+    }
+}
