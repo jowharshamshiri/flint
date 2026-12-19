@@ -650,6 +650,11 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   } else if (memcmp(method, "POST", 5) == 0 || memcmp(method, "PUT", 4) == 0 || memcmp(method, "PATCH", 6) == 0 ||
              memcmp(method, "DELETE", 7) == 0 || memcmp(method, "OPTIONS", 8) == 0) {
     set = curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, method) == CURLE_OK;
+    // curl sends a request again, unasked, if a connection it reused turns out closed (F02: no transparent retry
+    // of a request that is not idempotent): POST and PATCH never reuse one.
+    if (set && (memcmp(method, "POST", 5) == 0 || memcmp(method, "PATCH", 6) == 0)) {
+      set = curl_easy_setopt(e, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK;
+    }
     if (set && (body_length > 0 || memcmp(method, "POST", 5) == 0 || memcmp(method, "PUT", 4) == 0 ||
                 memcmp(method, "PATCH", 6) == 0)) {
       set = curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length) == CURLE_OK &&

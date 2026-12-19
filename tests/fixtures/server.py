@@ -24,6 +24,7 @@ Routes:
     /cookies?set=H&set=H...  200, a Set-Cookie header for each H
     /echo                    200, application/json: the method, path, headers and body (base64) it got
     /big?size=N              200, N bytes of "x"
+    /drop                    no response: the connection closes once the request is read
 """
 
 import base64
@@ -111,6 +112,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "body": base64.b64encode(body).decode("ascii"),
             }
             self.send(200, json.dumps(answer).encode("utf-8"), [("Content-Type", "application/json")])
+        elif path == "/drop":
+            self.close_connection = True
         elif path == "/big":
             self.send(200, b"x" * int(query["size"][0]), [("Content-Type", "text/plain")])
         else:

@@ -189,6 +189,13 @@ def main():
         reply, _, _ = helper.exchange(fetch(f"{https}/ok", ["127.0.0.1"], headers=[("X-Bad", "a\r\nInjected: 1")]))
         check(not reply["ok"] and reply["error"]["code"] == "INVALID_REQUEST", "a header with CR or LF is refused")
 
+        # A POST is never sent twice: over a connection that is closed without a response it fails, where curl would
+        # send it again on a fresh connection had it gone over a reused one (F02).
+        helper.exchange(fetch(f"{https}/ok", ["127.0.0.1"]))
+        reply, _, _ = helper.exchange(fetch(f"{https}/drop", ["127.0.0.1"], method="POST", body=b"once"))
+        check(not reply["ok"] and reply["error"]["code"] == "NETWORK_ERROR", "a POST that gets no response fails")
+        check(len(requests(log, "/drop")) == 1, "a POST that gets no response is not sent again")
+
         # Cancelling a fetch ends it with one last frame.
         id_ = helper.send("request", fetch(f"{https}/big?size=16000000", ["127.0.0.1"]))
         helper.send("cancel", {}, id_)
