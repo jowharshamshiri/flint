@@ -1,0 +1,262 @@
+//! The own properties of an object (ECMA-262 §6.1.7.1, §10.1.11): data and accessor properties with their
+//! attributes, kept so that OrdinaryOwnPropertyKeys can list them in its order (array indices ascending, then
+//! strings and then symbols in the order they were created).
+
+use crate::atom::Key;
+use crate::value::Value;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// A property's value part: a data property's value and whether it is writable, or an accessor's getter and
+/// setter (each a function object or undefined).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Data(Value, bool),
+    Accessor(Value, Value),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Property {
+    pub slot: Slot,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl Property {
+    /// A writable, enumerable, configurable data property: what assignment and CreateDataProperty make.
+    pub fn plain(value: Value) -> Property {
+        Property { slot: Slot::Data(value, true), enumerable: true, configurable: true }
+    }
+
+    /// A writable, non-enumerable, configurable data property: how builtins' methods are defined (§18).
+    pub fn method(value: Value) -> Property {
+        Property { slot: Slot::Data(value, true), enumerable: false, configurable: true }
+    }
+
+    /// A non-writable, non-enumerable, non-configurable data property.
+    pub fn fixed(value: Value) -> Property {
+        Property { slot: Slot::Data(value, false), enumerable: false, configurable: false }
+    }
+
+    pub fn is_plain(&self) -> bool {
+        match self.slot {
+            Slot::Data(_, writable) => writable && self.enumerable && self.configurable,
+            Slot::Accessor(_, _) => false,
+        }
+    }
+}
+
+/// The most elements kept dense: past it, an index property goes to the map, so that a sparse array costs what
+/// its properties do.
+pub const DENSE_LIMIT: u32 = 1 << 24;
+
+/// An object's own properties. Index properties that are plain data properties stand in `dense` (a hole is
+/// `Value::Empty`); every other property stands in `entries`, in creation order (a deleted one leaves None), with
+/// `index` mapping each key to its entry.
+#[derive(Drop)]
+pub struct Properties {
+    pub dense: Vec<Value>,
+    pub entries: Vec<Option<(Key, Property)>>,
+    pub index: HashMap<Key, usize>,
+    /// How many entries are deleted, to compact them when they are many.
+    pub deleted: usize,
+}
+
+impl Properties {
+    pub fn new() -> Properties {
+        Properties { dense: Vec::new(), entries: Vec::new(), index: HashMap::new(), deleted: 0 }
+    }
+
+    /// The property of `key`, if the object has one.
+    pub fn get(&self, key: Key) -> Option<Property> {
+        if let Key::Index(i) = key {
+            if let Some(&value) = self.dense.get(i as usize) {
+                if value != Value::Empty {
+                    return Some(Property::plain(value));
+                }
+            }
+        }
+        let at = match self.index.get(&key) {
+            Some(&at) => at,
+            None => return None,
+        };
+        match self.entries.get(at) {
+            Some(Some((_, property))) => Some(*property),
+            _ => None,
+        }
+    }
+
+    pub fn has(&self, key: Key) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Sets the property of `key` to `property`, adding it if the object has none (whose validity the caller has
+    /// decided, as ValidateAndApplyPropertyDescriptor does). Returns the change in the bytes the properties take.
+    pub fn put(&mut self, key: Key, property: Property) -> usize {
+        if let Key::Index(i) = key {
+            let at = i as usize;
+            if property.is_plain() && !self.index.contains_key(&key) {
+                let value = match property.slot {
+                    Slot::Data(value, _) => value,
+                    Slot::Accessor(_, _) => Value::Undefined,
+                };
+                if at < self.dense.len() {
+                    if let Some(slot) = self.dense.get_mut(at) {
+                        *slot = value;
+                    }
+                    return 0;
+                }
+                if at == self.dense.len() && i < DENSE_LIMIT {
+                    self.dense.push(value);
+                    return 16;
+                }
+            }
+            // Not plain, or past the dense elements: any dense element of this index moves to the map.
+            if at < self.dense.len() {
+                if let Some(slot) = self.dense.get_mut(at) {
+                    *slot = Value::Empty;
+                }
+            }
+        }
+        if let Some(&at) = self.index.get(&key) {
+            if let Some(entry) = self.entries.get_mut(at) {
+                *entry = Some((key, property));
+            }
+            return 0;
+        }
+        let at = self.entries.len();
+        self.entries.push(Some((key, property)));
+        self.index.insert(key, at);
+        64
+    }
+
+    /// Removes the property of `key`, if any. True if there was one.
+    pub fn remove(&mut self, key: Key) -> bool {
+        if let Key::Index(i) = key {
+            let at = i as usize;
+            if let Some(slot) = self.dense.get_mut(at) {
+                if *slot != Value::Empty {
+                    *slot = Value::Empty;
+                    if at + 1 == self.dense.len() {
+                        self.trim_dense();
+                    }
+                    return true;
+                }
+            }
+        }
+        let at = match self.index.remove(&key) {
+            Some(at) => at,
+            None => return false,
+        };
+        if let Some(entry) = self.entries.get_mut(at) {
+            *entry = None;
+        }
+        self.deleted = self.deleted.saturating_add(1);
+        if self.deleted > 32 && self.deleted.saturating_mul(2) > self.entries.len() {
+            self.compact();
+        }
+        true
+    }
+
+    /// Drops trailing holes from the dense elements.
+    fn trim_dense(&mut self) {
+        while self.dense.len() > 0 {
+            if self.dense.last() != Some(&Value::Empty) {
+                return;
+            }
+            self.dense.pop();
+        }
+    }
+
+    /// Rebuilds the entries without the deleted ones, keeping their order.
+    fn compact(&mut self) {
+        let old = std::mem::replace(&mut self.entries, Vec::new());
+        self.index = HashMap::new();
+        self.deleted = 0;
+        for entry in old {
+            if let Some((key, property)) = entry {
+                let at = self.entries.len();
+                self.entries.push(Some((key, property)));
+                self.index.insert(key, at);
+            }
+        }
+    }
+
+    /// The keys in OrdinaryOwnPropertyKeys's order: indices ascending, then strings, then symbols, each kind in
+    /// creation order.
+    pub fn keys(&self) -> Vec<Key> {
+        let mut indices: Vec<u32> = Vec::new();
+        let count = dense_count(self.dense.len());
+        let mut i: u32 = 0;
+        while i < count {
+            if let Some(&value) = self.dense.get(at(i)) {
+                if value != Value::Empty {
+                    indices.push(i);
+                }
+            }
+            i += 1;
+        }
+        let mut strings: Vec<Key> = Vec::new();
+        let mut symbols: Vec<Key> = Vec::new();
+        let mut e = 0;
+        while e < self.entries.len() {
+            if let Some(Some((key, _))) = self.entries.get(e) {
+                match *key {
+                    Key::Index(n) => indices.push(n),
+                    Key::String(_) => strings.push(*key),
+                    Key::Symbol(_) => symbols.push(*key),
+                }
+            }
+            e += 1;
+        }
+        // Dense and sparse indices never repeat each other: one sort puts them in order.
+        indices.sort_unstable();
+        let mut keys: Vec<Key> = Vec::new();
+        for &n in &indices {
+            keys.push(Key::Index(n));
+        }
+        keys.extend_from_slice(&strings);
+        keys.extend_from_slice(&symbols);
+        keys
+    }
+
+    /// Every value the properties hold, for the collector: data values, getters and setters, and symbol keys.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for &value in &self.dense {
+            if value != Value::Empty {
+                out.push(value);
+            }
+        }
+        for entry in &self.entries {
+            if let Some((key, property)) = entry {
+                if let Key::Symbol(r) = *key {
+                    out.push(Value::Symbol(r));
+                }
+                match property.slot {
+                    Slot::Data(value, _) => out.push(value),
+                    Slot::Accessor(get, set) => {
+                        out.push(get);
+                        out.push(set);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes the properties take, for the heap budget.
+    pub fn bytes(&self) -> usize {
+        self.dense.len().saturating_mul(16).saturating_add(self.entries.len().saturating_mul(64))
+    }
+}
+
+/// The count of dense elements as a u32, which DENSE_LIMIT bounds.
+fn dense_count(length: usize) -> u32 {
+    if length > DENSE_LIMIT as usize {
+        return DENSE_LIMIT;
+    }
+    length as u32
+}
+
+fn at(i: u32) -> usize {
+    i as usize
+}
