@@ -150,14 +150,16 @@ acquire_snapshot() {
 # Acquires every entry of deps.lock that has a file to fetch: a Git snapshot by its tree, any other by its URL.
 acquire_all() {
   local name url sha256 repository commit tree
-  while IFS=$'\t' read -r name url sha256 repository commit tree; do
+  # Fields are split at the unit separator, not at tabs: Bash folds a run of tabs, which would shift a field past
+  # an empty one (an entry that has a commit but no repository).
+  while IFS=$'\x1f' read -r name url sha256 repository commit tree; do
     if [ -n "$repository" ]; then
       acquire_snapshot "$name" "$repository" "$commit" "$tree" "$sha256"
     else
       acquire "$url" "$sha256"
     fi
   done < <(lock '.entries[] | select(.kind != "toolchain")
-    | [.name, .url, .sha256, .repository // "", .commit // "", .tree // ""] | @tsv')
+    | [.name, .url, .sha256, .repository // "", .commit // "", .tree // ""] | join("\u001f")')
 }
 
 # Writes the machine's Bazel settings: the repository cache, the download policy, Bazel's output root and the
