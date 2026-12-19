@@ -1,0 +1,203 @@
+//! The agent (ECMA-262 §9.7): the engine's whole state for one session — the heap, the atoms, the compiled units,
+//! the realm's intrinsics, the stack of frames being run, the task's fuel, and the roots that builtins hold while
+//! user code runs — with the limits of docs/specification.md §11.
+//!
+//! Fuel. A task starts with `FUEL` steps. A step is charged for each call or construct, each backward jump
+//! (every loop iteration), and each unit of a builtin's or the regexp matcher's work (an element visited, a
+//! matcher step), so that every unbounded computation pays as it goes; a straight run of ops between them is not
+//! charged, being bounded by the code's length. When the fuel runs out the task stops with `Abrupt::Fuel`, which no
+//! `catch` sees.
+//!
+//! Stack. At most `MAX_ACTIVATIONS` function activations exist at once; one more is a RangeError, which code can
+//! catch. Calls from bytecode to bytecode push frames on one stack without native recursion; a call from a
+//! builtin or an abstract operation into user code runs a nested loop over the same stack, with the activations
+//! left as its explicit budget, which is also what proves that the nesting ends.
+//!
+//! Heap. Allocation past the 128 MiB budget, after a collection, stops the task with `Abrupt::Heap`. The agent
+//! collects only at safepoints between ops, when every live value is reachable from its roots: the frames, the
+//! units, the realm, the jobs, and `roots`, where a builtin keeps what it holds across a call into user code.
+
+use crate::atom::{Atom, Atoms, Key};
+use crate::env::Environment;
+use crate::heap::{Cell, Heap, Refusal, Symbol};
+use crate::object::{Kind, Object};
+use crate::value::{Ref, Value};
+use js_bytecode::Unit;
+use std::vec::Vec;
+
+/// The fuel of a task (§11: per task bytecode fuel 10 million steps).
+pub const FUEL: u64 = 10_000_000;
+
+/// The most function activations at once (§11: stack depth 1024 activations).
+pub const MAX_ACTIVATIONS: u32 = 1024;
+
+/// Why a computation did not complete normally: a thrown value, or a limit that ends the task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Abrupt {
+    Throw(Value),
+    /// The task's fuel ran out.
+    Fuel,
+    /// The heap's budget would be passed.
+    Heap,
+    /// The engine reached a state that its own invariants rule out (a defect of the engine, not of the script):
+    /// the task stops rather than go on from it.
+    Defect,
+}
+
+pub type Completion<T> = Result<T, Abrupt>;
+
+/// A compiled unit as the agent runs it: the unit, and its strings as property keys and as string cells, each
+/// made when first used.
+#[derive(Drop)]
+pub struct Loaded {
+    pub unit: Unit,
+    pub keys: Vec<Option<Key>>,
+    pub strings: Vec<Option<Ref>>,
+    /// For each scope of the unit, its names as atoms, for lookups by name.
+    pub names: Vec<Option<Vec<Atom>>>,
+}
+
+/// An activation of a bytecode function.
+#[derive(Drop)]
+pub struct Frame {
+    pub unit: u32,
+    pub code: u32,
+    /// The index of the next op.
+    pub pc: u32,
+    pub stack: Vec<Value>,
+    pub locals: Vec<Value>,
+    /// The environments the frame has, innermost last: its closure's environment first.
+    pub environments: Vec<Value>,
+    /// The this-environment of the activation (§9.4.3 GetThisEnvironment), or the global environment.
+    pub this_environment: Value,
+    pub function: Value,
+    pub arguments: Vec<Value>,
+    /// For a [[Construct]] of a base constructor: the object `this` is; the frame's result is it unless the code
+    /// returns an object.
+    pub constructing: bool,
+}
+
+impl Frame {
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.extend_from_slice(&self.stack);
+        out.extend_from_slice(&self.locals);
+        out.extend_from_slice(&self.environments);
+        out.push(self.this_environment);
+        out.push(self.function);
+        out.extend_from_slice(&self.arguments);
+    }
+}
+
+#[derive(Drop)]
+pub struct Agent {
+    pub heap: Heap,
+    pub atoms: Atoms,
+    pub units: Vec<Loaded>,
+    /// The realm's intrinsics, by `Intrinsic`.
+    pub intrinsics: Vec<Value>,
+    pub frames: Vec<Frame>,
+    pub fuel: u64,
+    /// Values a builtin holds across a call into user code, which the collector keeps.
+    pub roots: Vec<Value>,
+}
+
+impl Agent {
+    /// Charges `steps` of fuel.
+    pub fn charge(&mut self, steps: u64) -> Completion<()> {
+        if self.fuel < steps {
+            self.fuel = 0;
+            return Err(Abrupt::Fuel);
+        }
+        self.fuel -= steps;
+        Ok(())
+    }
+
+    /// Allocates a cell, collecting no garbage (collection happens at safepoints).
+    pub fn alloc(&mut self, cell: Cell) -> Completion<Ref> {
+        match self.heap.alloc(cell) {
+            Ok(r) => Ok(r),
+            Err(Refusal::HeapLimit) => Err(Abrupt::Heap),
+        }
+    }
+
+    /// Counts the bytes a cell grew by.
+    pub fn grew(&mut self, bytes: usize) -> Completion<()> {
+        match self.heap.grow(bytes) {
+            Ok(()) => Ok(()),
+            Err(Refusal::HeapLimit) => Err(Abrupt::Heap),
+        }
+    }
+
+    pub fn string(&mut self, units: &[u16]) -> Completion<Value> {
+        let mut copy: Vec<u16> = Vec::new();
+        copy.extend_from_slice(units);
+        Ok(Value::String(self.alloc(Cell::String(copy))?))
+    }
+
+    pub fn ascii(&mut self, word: &[u8]) -> Completion<Value> {
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in word {
+            units.push(byte as u16);
+        }
+        Ok(Value::String(self.alloc(Cell::String(units))?))
+    }
+
+    pub fn symbol(&mut self, description: Option<Ref>, private: bool) -> Completion<Value> {
+        Ok(Value::Symbol(self.alloc(Cell::Symbol(Symbol { description, private }))?))
+    }
+
+    pub fn object(&mut self, kind: Kind, prototype: Value) -> Completion<Ref> {
+        self.alloc(Cell::Object(Object::new(kind, prototype)))
+    }
+
+    pub fn environment(&mut self, environment: Environment) -> Completion<Value> {
+        Ok(Value::Environment(self.alloc(Cell::Environment(environment))?))
+    }
+
+    /// The key of an ASCII name, interning it.
+    pub fn key(&mut self, word: &[u8]) -> Completion<Key> {
+        match self.atoms.ascii(word) {
+            Some(key) => Ok(key),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    /// The key that a string value names, interning it.
+    pub fn key_of_string(&mut self, r: Ref) -> Completion<Key> {
+        let mut units: Vec<u16> = Vec::new();
+        match self.heap.string(r) {
+            Some(text) => units.extend_from_slice(text),
+            None => return Err(Abrupt::Defect),
+        }
+        match self.atoms.key(&units) {
+            Some(key) => Ok(key),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    /// Every root of the heap: the units' strings, the intrinsics, the frames, and the builtins' roots.
+    pub fn trace_roots(&self) -> Vec<Value> {
+        let mut roots: Vec<Value> = Vec::new();
+        for loaded in &self.units {
+            for string in &loaded.strings {
+                if let Some(r) = string {
+                    roots.push(Value::String(*r));
+                }
+            }
+        }
+        roots.extend_from_slice(&self.intrinsics);
+        for frame in &self.frames {
+            frame.trace(&mut roots);
+        }
+        roots.extend_from_slice(&self.roots);
+        roots
+    }
+
+    /// Collects garbage if the heap asks for it: a safepoint, where everything live is reachable from the roots.
+    pub fn safepoint(&mut self) {
+        if self.heap.wants_collection() {
+            let roots = self.trace_roots();
+            self.heap.collect(&roots);
+        }
+    }
+}
