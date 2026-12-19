@@ -19,7 +19,8 @@ def _members_impl(rctx):
     rctx.delete("snapshot.tar")
     if result.return_code != 0:
         fail("could not extract {} from the snapshot of {}: {}".format(rctx.attr.members, rctx.attr.url, result.stderr))
-    rctx.file("BUILD.bazel", 'exports_files(glob(["**"]), visibility = ["//visibility:public"])\n')
+    rctx.file("BUILD.bazel", 'exports_files(glob(["**"]), visibility = ["//visibility:public"])\n' +
+                             'filegroup(name = "files", srcs = glob(["**"]), visibility = ["//visibility:public"])\n')
 
 # Members of a Git snapshot of deps.lock.
 snapshot_members = repository_rule(
@@ -63,6 +64,21 @@ def _locked_impl(mctx):
             "wpt/url/resources/toascii.json",
             "wpt/url/resources/IdnaTestV2.json",
             "wpt/url/resources/IdnaTestV2-removed.json",
+            # HTML parsing and DOM core (tests/profiles/wpt), and the part of WPT's own tools that says which of
+            # their files are tests.
+            "wpt/dom",
+            "wpt/domparsing",
+            "wpt/html/syntax",
+            "wpt/html/webappapis/dynamic-markup-insertion",
+            "wpt/html/dom/elements/global-attributes",
+            "wpt/tools/__init__.py",
+            "wpt/tools/gitignore",
+            "wpt/tools/manifest",
+            "wpt/tools/metadata",
+            "wpt/tools/third_party/atomicwrites",
+            "wpt/tools/third_party/html5lib",
+            "wpt/tools/third_party/six",
+            "wpt/tools/third_party/webencodings",
         ],
     )
 
