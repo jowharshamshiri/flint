@@ -1,0 +1,1337 @@
+//! Expressions (ECMA-262 §13): primary expressions and literals, templates, member, call and optional chains,
+//! `new`, `super` and `import`, unary, update, binary and logical operators by precedence, conditional,
+//! assignment, `yield` and arrow functions, with the cover grammars that turn literals into patterns.
+
+use crate::ast::{self, Op, Tag};
+use crate::{Context, Message, NONE, Parser, SyntaxError, advance, check_identifier, continue_template, deeper,
+    eat, expect, fail, function, identifier_node, is_punct, is_word, peek, progressed, relex_regexp, span_is,
+    token_is_word};
+use js_lexer::{Kind, Punct, Span, Token};
+use std::vec::Vec;
+
+/// Expression: assignment expressions separated by commas.
+pub fn expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let first = assignment(p, source, ctx, d, false)?;
+    if !is_punct(&p.token, Punct::Comma) {
+        return Ok(first);
+    }
+    let mut items: Vec<usize> = Vec::new();
+    items.push(first);
+    while is_punct(&p.token, Punct::Comma) {
+        let before = p.lexer.at;
+        advance(p, source)?;
+        items.push(assignment(p, source, ctx, d, false)?);
+        progressed(p, source, before)?;
+    }
+    let list = p.ast.add_list(&items);
+    Ok(p.ast.add(ast::node(Tag::Sequence, start, p.previous_end, list, 0, 0, 0, 0)))
+}
+
+/// Whether the current token begins no AssignmentExpression, so that a `yield` before it has no operand.
+fn ends_operand(p: &Parser) -> bool {
+    match p.token.kind {
+        Kind::End => true,
+        Kind::Punct(punct) => {
+            punct == Punct::RightParen || punct == Punct::RightBracket || punct == Punct::RightBrace
+                || punct == Punct::Comma || punct == Punct::Semicolon || punct == Punct::Colon
+                || punct == Punct::Question
+        }
+        Kind::TemplateMiddle | Kind::TemplateTail => true,
+        _ => is_word(p, b"in") || is_word(p, b"of"),
+    }
+}
+
+/// The operator of an assignment token, if it is one.
+fn assignment_operator(token: &Token) -> Option<Op> {
+    let Kind::Punct(punct) = token.kind else { return None };
+    match punct {
+        Punct::Assign => Some(Op::Assign),
+        Punct::PlusAssign => Some(Op::Add),
+        Punct::MinusAssign => Some(Op::Subtract),
+        Punct::StarAssign => Some(Op::Multiply),
+        Punct::SlashAssign => Some(Op::Divide),
+        Punct::PercentAssign => Some(Op::Remainder),
+        Punct::StarStarAssign => Some(Op::Exponent),
+        Punct::ShiftLeftAssign => Some(Op::ShiftLeft),
+        Punct::ShiftRightAssign => Some(Op::ShiftRight),
+        Punct::ShiftRightUnsignedAssign => Some(Op::ShiftRightUnsigned),
+        Punct::AmpersandAssign => Some(Op::BitAnd),
+        Punct::BarAssign => Some(Op::BitOr),
+        Punct::CaretAssign => Some(Op::BitXor),
+        Punct::AmpersandAmpersandAssign => Some(Op::And),
+        Punct::BarBarAssign => Some(Op::Or),
+        Punct::QuestionQuestionAssign => Some(Op::Coalesce),
+        _ => None,
+    }
+}
+
+/// Records the first `yield` or `await` expression of what is being read.
+fn note_yield_or_await(p: &mut Parser, at: usize) {
+    if p.first_yield_or_await == NONE || at < p.first_yield_or_await {
+        p.first_yield_or_await = at;
+    }
+}
+
+/// AssignmentExpression: an arrow function, a yield expression, or a conditional expression, which an
+/// assignment operator may follow. With `cover`, the expression is an element of a literal or a parenthesized
+/// list that may yet become a pattern or arrow parameters, so an initializer that only a pattern allows
+/// (`{a = 1}`) is left for the enclosing expression to judge; without it, such an initializer is an error here.
+pub fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, cover: bool) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    if ctx.yield_expression && is_word(p, b"yield") {
+        return yield_expression(p, source, ctx, d);
+    }
+    // `x => …` and `async x => …`.
+    if p.token.kind == Kind::Identifier {
+        let next = peek(p, source)?;
+        if is_punct(&next, Punct::Arrow) && !next.newline_before {
+            let name = p.token;
+            advance(p, source)?;
+            return function::arrow_from_identifier(p, source, ctx, d, &name, false, start);
+        }
+        if is_word(p, b"async") && next.kind == Kind::Identifier && !next.newline_before
+            && !token_is_word(p, &next, b"function")
+        {
+            let saved_at = p.lexer.at;
+            let saved_token = p.token;
+            let saved_previous = p.previous_end;
+            advance(p, source)?;
+            let name = p.token;
+            let after = peek(p, source)?;
+            if is_punct(&after, Punct::Arrow) && !after.newline_before {
+                advance(p, source)?;
+                return function::arrow_from_identifier(p, source, ctx, d, &name, true, start);
+            }
+            // Not an arrow (`async in o`): read `async` as an identifier again.
+            p.lexer.at = saved_at;
+            p.token = saved_token;
+            p.previous_end = saved_previous;
+        }
+    }
+    let outer_yield = p.first_yield_or_await;
+    let outer_cover = p.first_cover_initializer;
+    let outer_await_word = p.first_await_word;
+    p.first_yield_or_await = NONE;
+    p.first_cover_initializer = NONE;
+    p.first_await_word = NONE;
+    let left = conditional(p, source, ctx, d)?;
+    let inner_yield = p.first_yield_or_await;
+    let inner_cover = p.first_cover_initializer;
+    let inner_await_word = p.first_await_word;
+    if is_punct(&p.token, Punct::Arrow) {
+        let Some(node) = p.ast.get(left) else { return fail(start, Message::Unexpected) };
+        let is_cover = node.start == start && node.end == p.previous_end
+            && (node.tag == Tag::Parenthesized || (node.tag == Tag::Call && node.flags & ARROW_COVER != 0));
+        if !is_cover || p.token.newline_before {
+            return fail(p.token.start, Message::Unexpected);
+        }
+        if inner_yield != NONE {
+            return fail(inner_yield, Message::YieldOrAwait);
+        }
+        let is_async = node.tag == Tag::Call;
+        if is_async && inner_await_word != NONE {
+            // An async arrow's parameters are read with [+Await]: `await` names nothing there.
+            return fail(inner_await_word, Message::YieldOrAwait);
+        }
+        p.first_yield_or_await = outer_yield;
+        p.first_cover_initializer = outer_cover;
+        p.first_await_word = outer_await_word;
+        return function::arrow_from_cover(p, source, ctx, d, left, start);
+    }
+    if let Some(op) = assignment_operator(&p.token) {
+        if op == Op::Assign {
+            to_assignment_target(p, left, ctx)?;
+        } else {
+            require_simple_target(p, left, ctx)?;
+            if inner_cover != NONE {
+                return fail(inner_cover, Message::Initializer);
+            }
+        }
+        advance(p, source)?;
+        p.first_yield_or_await = inner_yield;
+        let right = assignment(p, source, ctx, d, false)?;
+        p.first_yield_or_await = minimum(outer_yield, p.first_yield_or_await);
+        p.first_cover_initializer = outer_cover;
+        p.first_await_word = minimum(outer_await_word, inner_await_word);
+        return Ok(p.ast.add(ast::node(Tag::Assign, start, p.previous_end, left, right, 0, 0, op as u32)));
+    }
+    if inner_cover != NONE && !cover {
+        // An initializer in an object literal is valid only once the literal becomes a pattern.
+        return fail(inner_cover, Message::Initializer);
+    }
+    p.first_yield_or_await = minimum(outer_yield, inner_yield);
+    p.first_cover_initializer = minimum(outer_cover, if cover { inner_cover } else { NONE });
+    p.first_await_word = minimum(outer_await_word, inner_await_word);
+    Ok(left)
+}
+
+fn minimum(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// A Call node that may yet be `async (…) =>`.
+pub const ARROW_COVER: u32 = 0x10;
+/// A Parenthesized node that only an arrow's parameters allow: `()`, a trailing comma, or a rest element.
+pub const ARROW_ONLY: u32 = 0x20;
+
+/// YieldExpression (§15.5): in a generator, outside its parameters.
+fn yield_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    if ctx.in_parameters {
+        return fail(start, Message::YieldOrAwait);
+    }
+    note_yield_or_await(p, start);
+    advance(p, source)?;
+    if p.token.newline_before {
+        return Ok(p.ast.add(ast::node(Tag::Yield, start, p.previous_end, 0, 0, 0, 0, 0)));
+    }
+    let delegate = eat(p, source, Punct::Star)?;
+    if !delegate && ends_operand(p) {
+        return Ok(p.ast.add(ast::node(Tag::Yield, start, p.previous_end, 0, 0, 0, 0, 0)));
+    }
+    let argument = assignment(p, source, ctx, d, false)?;
+    let flags = if delegate { ast::YIELD_DELEGATE } else { 0 };
+    Ok(p.ast.add(ast::node(Tag::Yield, start, p.previous_end, argument, 0, 0, 0, flags)))
+}
+
+/// ConditionalExpression.
+fn conditional(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let test = binary(p, source, ctx, d, 0)?;
+    if !is_punct(&p.token, Punct::Question) {
+        return Ok(test);
+    }
+    advance(p, source)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    let consequent = assignment(p, source, with_in, d, false)?;
+    expect(p, source, Punct::Colon)?;
+    let alternate = assignment(p, source, ctx, d, false)?;
+    Ok(p.ast.add(ast::node(Tag::Conditional, start, p.previous_end, test, consequent, alternate, 0, 0)))
+}
+
+/// The binary operator of the current token and its precedence, if it is one that `ctx` allows.
+fn binary_operator(p: &Parser, ctx: Context) -> Option<(Op, u32)> {
+    if is_word(p, b"in") {
+        return if ctx.in_operator { Some((Op::In, 8)) } else { None };
+    }
+    if is_word(p, b"instanceof") {
+        return Some((Op::Instanceof, 8));
+    }
+    let Kind::Punct(punct) = p.token.kind else { return None };
+    match punct {
+        Punct::QuestionQuestion => Some((Op::Coalesce, 1)),
+        Punct::BarBar => Some((Op::Or, 2)),
+        Punct::AmpersandAmpersand => Some((Op::And, 3)),
+        Punct::Bar => Some((Op::BitOr, 4)),
+        Punct::Caret => Some((Op::BitXor, 5)),
+        Punct::Ampersand => Some((Op::BitAnd, 6)),
+        Punct::Equal => Some((Op::Equal, 7)),
+        Punct::NotEqual => Some((Op::NotEqual, 7)),
+        Punct::StrictEqual => Some((Op::StrictEqual, 7)),
+        Punct::StrictNotEqual => Some((Op::StrictNotEqual, 7)),
+        Punct::Less => Some((Op::Less, 8)),
+        Punct::Greater => Some((Op::Greater, 8)),
+        Punct::LessEqual => Some((Op::LessEqual, 8)),
+        Punct::GreaterEqual => Some((Op::GreaterEqual, 8)),
+        Punct::ShiftLeft => Some((Op::ShiftLeft, 9)),
+        Punct::ShiftRight => Some((Op::ShiftRight, 9)),
+        Punct::ShiftRightUnsigned => Some((Op::ShiftRightUnsigned, 9)),
+        Punct::Plus => Some((Op::Add, 10)),
+        Punct::Minus => Some((Op::Subtract, 10)),
+        Punct::Star => Some((Op::Multiply, 11)),
+        Punct::Slash => Some((Op::Divide, 11)),
+        Punct::Percent => Some((Op::Remainder, 11)),
+        Punct::StarStar => Some((Op::Exponent, 12)),
+        _ => None,
+    }
+}
+
+fn tag_of(p: &Parser, index: usize) -> Tag {
+    match p.ast.get(index) {
+        Some(node) => node.tag,
+        None => Tag::Nothing,
+    }
+}
+
+fn op_of(p: &Parser, index: usize) -> u32 {
+    match p.ast.get(index) {
+        Some(node) => node.flags,
+        None => 0,
+    }
+}
+
+/// The binary and logical operators whose precedence is above `minimum`, by precedence climbing; `**` is right
+/// associative.
+fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let mut left = if p.token.kind == Kind::PrivateName {
+        // `#x in o` (§13.10): a private name stands only before `in`.
+        let name = private_name_reference(p, source)?;
+        if !is_word(p, b"in") || !ctx.in_operator || minimum >= 8 {
+            return fail(start, Message::Unexpected);
+        }
+        advance(p, source)?;
+        let right = binary(p, source, ctx, d, 8)?;
+        p.ast.add(ast::node(Tag::PrivateIn, start, p.previous_end, name, right, 0, 0, 0))
+    } else {
+        unary(p, source, ctx, d)?
+    };
+    loop {
+        let before = p.lexer.at;
+        let Some((op, precedence)) = binary_operator(p, ctx) else { return Ok(left) };
+        if precedence <= minimum && !(op == Op::Exponent && minimum == 12) {
+            return Ok(left);
+        }
+        if op == Op::Exponent && (tag_of(p, left) == Tag::Unary || tag_of(p, left) == Tag::Await) {
+            // ExponentiationExpression: the base is an UpdateExpression, so a unary one needs parentheses.
+            return fail(p.token.start, Message::Mixing);
+        }
+        advance(p, source)?;
+        let right_minimum = if op == Op::Exponent { 11 } else { precedence };
+        let right = binary(p, source, ctx, d, right_minimum)?;
+        let is_logical = op == Op::And || op == Op::Or || op == Op::Coalesce;
+        if is_logical {
+            let left_logical = tag_of(p, left) == Tag::Logical;
+            let right_logical = tag_of(p, right) == Tag::Logical;
+            let coalesce = Op::Coalesce as u32;
+            let mixes = if op == Op::Coalesce {
+                (left_logical && op_of(p, left) != coalesce) || (right_logical && op_of(p, right) != coalesce)
+            } else {
+                (left_logical && op_of(p, left) == coalesce) || (right_logical && op_of(p, right) == coalesce)
+            };
+            if mixes {
+                return fail(start, Message::Mixing);
+            }
+        }
+        let tag = if is_logical { Tag::Logical } else { Tag::Binary };
+        left = p.ast.add(ast::node(tag, start, p.previous_end, left, right, 0, 0, op as u32));
+        progressed(p, source, before)?;
+    }
+}
+
+/// UnaryExpression, `await` included.
+fn unary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let op = if is_word(p, b"delete") {
+        Some(Op::Delete)
+    } else if is_word(p, b"void") {
+        Some(Op::Void)
+    } else if is_word(p, b"typeof") {
+        Some(Op::Typeof)
+    } else if is_punct(&p.token, Punct::Plus) {
+        Some(Op::Positive)
+    } else if is_punct(&p.token, Punct::Minus) {
+        Some(Op::Negative)
+    } else if is_punct(&p.token, Punct::Tilde) {
+        Some(Op::BitNot)
+    } else if is_punct(&p.token, Punct::Bang) {
+        Some(Op::Not)
+    } else {
+        None
+    };
+    if let Some(op) = op {
+        advance(p, source)?;
+        let operand = unary(p, source, ctx, d)?;
+        if op == Op::Delete && ctx.strict && is_identifier_reference(p, operand) {
+            return fail(start, Message::StrictDelete);
+        }
+        if op == Op::Delete && is_private_reference(p, operand) {
+            return fail(start, Message::Unexpected);
+        }
+        return Ok(p.ast.add(ast::node(Tag::Unary, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+    }
+    if is_word(p, b"await") && (ctx.await_expression || ctx.static_block) {
+        if ctx.static_block || ctx.in_parameters {
+            return fail(start, Message::YieldOrAwait);
+        }
+        note_yield_or_await(p, start);
+        advance(p, source)?;
+        let operand = unary(p, source, ctx, d)?;
+        return Ok(p.ast.add(ast::node(Tag::Await, start, p.previous_end, operand, 0, 0, 0, 0)));
+    }
+    update(p, source, ctx, d)
+}
+
+/// Whether `index` is an identifier reference, through parentheses.
+fn is_identifier_reference(p: &Parser, index: usize) -> bool {
+    let mut at = index;
+    let mut steps: u32 = 0;
+    while steps < 10_000 {
+        match p.ast.get(at) {
+            Some(node) => {
+                if node.tag == Tag::Identifier {
+                    return true;
+                }
+                if node.tag != Tag::Parenthesized {
+                    return false;
+                }
+                at = node.a;
+            }
+            None => return false,
+        }
+        steps += 1;
+    }
+    false
+}
+
+/// Whether `index` is a private member expression, through parentheses (`delete this.#x`).
+fn is_private_reference(p: &Parser, index: usize) -> bool {
+    let mut at = index;
+    let mut steps: u32 = 0;
+    while steps < 10_000 {
+        match p.ast.get(at) {
+            Some(node) => {
+                if node.tag == Tag::PrivateMember {
+                    return true;
+                }
+                if node.tag == Tag::OptionalChain {
+                    return chain_ends_private(p, node.a);
+                }
+                if node.tag != Tag::Parenthesized {
+                    return false;
+                }
+                at = node.a;
+            }
+            None => return false,
+        }
+        steps += 1;
+    }
+    false
+}
+
+fn chain_ends_private(p: &Parser, index: usize) -> bool {
+    tag_of(p, index) == Tag::PrivateMember
+}
+
+/// UpdateExpression: `++` or `--` before or after a left-hand side expression.
+fn update(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    if is_punct(&p.token, Punct::PlusPlus) || is_punct(&p.token, Punct::MinusMinus) {
+        let op = if is_punct(&p.token, Punct::PlusPlus) { Op::PreIncrement } else { Op::PreDecrement };
+        advance(p, source)?;
+        let operand = unary(p, source, ctx, d)?;
+        require_simple_target(p, operand, ctx)?;
+        return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+    }
+    let operand = left_hand_side(p, source, ctx, d)?;
+    if (is_punct(&p.token, Punct::PlusPlus) || is_punct(&p.token, Punct::MinusMinus)) && !p.token.newline_before {
+        let op = if is_punct(&p.token, Punct::PlusPlus) { Op::PostIncrement } else { Op::PostDecrement };
+        require_simple_target(p, operand, ctx)?;
+        advance(p, source)?;
+        return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+    }
+    Ok(operand)
+}
+
+/// Checks that `index` is a simple assignment target (§13.15.1): an identifier that strict code may assign, or a
+/// property reference that is not in an optional chain, through parentheses.
+pub fn require_simple_target(p: &Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
+    let mut at = index;
+    let mut steps: u32 = 0;
+    while steps < 10_000 {
+        let Some(node) = p.ast.get(at) else { return fail(0, Message::InvalidTarget) };
+        match node.tag {
+            Tag::Identifier => {
+                let span = Span { start: node.a, end: node.b };
+                if ctx.strict && (span_is(&p.lexer.units, span, b"eval") || span_is(&p.lexer.units, span, b"arguments")) {
+                    return fail(node.start, Message::StrictEvalOrArguments);
+                }
+                return Ok(());
+            }
+            Tag::Member | Tag::ComputedMember | Tag::PrivateMember => return Ok(()),
+            Tag::Parenthesized => {
+                if node.flags & ARROW_ONLY != 0 {
+                    return fail(node.start, Message::InvalidTarget);
+                }
+                at = node.a;
+            }
+            _ => return fail(node.start, Message::InvalidTarget),
+        }
+        steps += 1;
+    }
+    fail(0, Message::TooDeep)
+}
+
+/// Turns the expression `index`, the left of `=` or of a for-in or for-of head, into an assignment target: a
+/// simple target, or an array or object literal read again as an AssignmentPattern (§13.15.5).
+pub fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
+    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    match node.tag {
+        Tag::Array | Tag::Object => to_pattern(p, index, ctx, false, MAX_PATTERN_DEPTH),
+        Tag::Parenthesized => {
+            // A parenthesized pattern is not a target; a parenthesized simple target is.
+            let inner = node.a;
+            let inner_tag = tag_of(p, inner);
+            if inner_tag == Tag::Array || inner_tag == Tag::Object {
+                return fail(node.start, Message::InvalidTarget);
+            }
+            require_simple_target(p, index, ctx)
+        }
+        _ => require_simple_target(p, index, ctx),
+    }
+}
+
+/// How deep patterns may nest when they are read again.
+pub const MAX_PATTERN_DEPTH: u32 = 3000;
+
+/// Rewrites the literal `index` in place as a pattern: an ArrayPattern or ObjectPattern whose elements are
+/// targets with defaults, rest elements last. `binding` asks for a BindingPattern, whose targets are names;
+/// otherwise targets may be any simple assignment target.
+pub fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
+    let d = deeper(depth, 0)?;
+    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    match node.tag {
+        Tag::Array => {
+            if let Some(slot) = p.ast.nodes.get_mut(index) {
+                slot.tag = Tag::ArrayPattern;
+            }
+            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+            let mut i = 0;
+            while i < count {
+                let element = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+                if element != ast::NOTHING {
+                    if tag_of(p, element) == Tag::Spread {
+                        if i + 1 != count || node.flags & ast::TRAILING_COMMA != 0 {
+                            return fail(node.start, Message::Rest);
+                        }
+                        to_rest(p, element, ctx, binding, d)?;
+                    } else {
+                        to_element(p, element, ctx, binding, d)?;
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        Tag::Object => {
+            if let Some(slot) = p.ast.nodes.get_mut(index) {
+                slot.tag = Tag::ObjectPattern;
+            }
+            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+            let mut i = 0;
+            while i < count {
+                let property = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+                let Some(prop) = p.ast.get(property) else { return fail(node.start, Message::InvalidTarget) };
+                let kind = prop.flags & 0xff;
+                if kind == ast::PROPERTY_SPREAD {
+                    if i + 1 != count {
+                        return fail(prop.start, Message::Rest);
+                    }
+                    // `...rest` in an object pattern takes a name, or for assignment a simple target.
+                    if binding {
+                        if tag_of(p, prop.a) != Tag::Identifier {
+                            return fail(prop.start, Message::InvalidTarget);
+                        }
+                        check_binding_name(p, prop.a, ctx)?;
+                    } else {
+                        require_simple_target(p, prop.a, ctx)?;
+                    }
+                } else if kind == ast::PROPERTY_INIT || kind == ast::PROPERTY_PROTO {
+                    if prop.flags & ast::PROPERTY_COVER_INITIALIZED != 0 {
+                        // `{a = 1}`: the shorthand's value is the Assign that becomes its default.
+                        to_element(p, prop.b, ctx, binding, d)?;
+                    } else if prop.flags & ast::PROPERTY_SHORTHAND != 0 {
+                        if binding {
+                            check_binding_name(p, prop.b, ctx)?;
+                        } else {
+                            require_simple_target(p, prop.b, ctx)?;
+                        }
+                    } else {
+                        to_element(p, prop.b, ctx, binding, d)?;
+                    }
+                    if let Some(slot) = p.ast.nodes.get_mut(property) {
+                        slot.flags = (slot.flags & !0xff) | ast::PROPERTY_INIT;
+                    }
+                } else {
+                    return fail(prop.start, Message::InvalidTarget);
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        _ => fail(node.start, Message::InvalidTarget),
+    }
+}
+
+/// A pattern's element: a target, or a target with a default (`x = 1`), which becomes an AssignmentPattern.
+pub fn to_element(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
+    let d = deeper(depth, 0)?;
+    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    if node.tag == Tag::Assign && node.flags == Op::Assign as u32 {
+        to_target(p, node.a, ctx, binding, d)?;
+        if let Some(slot) = p.ast.nodes.get_mut(index) {
+            slot.tag = Tag::AssignmentPattern;
+        }
+        return Ok(());
+    }
+    if node.tag == Tag::AssignmentPattern {
+        return Ok(());
+    }
+    to_target(p, index, ctx, binding, d)
+}
+
+/// A pattern's target: a nested pattern, or a name (binding) or simple target (assignment).
+pub fn to_target(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
+    let d = deeper(depth, 0)?;
+    let tag = tag_of(p, index);
+    if tag == Tag::Array || tag == Tag::Object {
+        return to_pattern(p, index, ctx, binding, d);
+    }
+    if tag == Tag::ArrayPattern || tag == Tag::ObjectPattern {
+        return Ok(());
+    }
+    if binding {
+        if tag != Tag::Identifier {
+            return fail(0, Message::InvalidTarget);
+        }
+        return check_binding_name(p, index, ctx);
+    }
+    if tag == Tag::Parenthesized {
+        let inner = match p.ast.get(index) {
+            Some(node) => node.a,
+            None => return fail(0, Message::InvalidTarget),
+        };
+        let inner_tag = tag_of(p, inner);
+        if inner_tag == Tag::Array || inner_tag == Tag::Object {
+            return fail(0, Message::InvalidTarget);
+        }
+    }
+    require_simple_target(p, index, ctx)
+}
+
+/// A rest element (`...x`): a target without a default.
+pub fn to_rest(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
+    let d = deeper(depth, 0)?;
+    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    if tag_of(p, node.a) == Tag::Assign {
+        return fail(node.start, Message::Rest);
+    }
+    to_target(p, node.a, ctx, binding, d)?;
+    if let Some(slot) = p.ast.nodes.get_mut(index) {
+        slot.tag = Tag::RestElement;
+    }
+    Ok(())
+}
+
+/// Checks that the Identifier node `index` may be bound in `ctx`.
+pub fn check_binding_name(p: &Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
+    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    if node.tag != Tag::Identifier {
+        return fail(node.start, Message::InvalidTarget);
+    }
+    let token = Token {
+        kind: Kind::Identifier,
+        start: node.start,
+        end: node.end,
+        newline_before: false,
+        escaped: node.flags & ast::ESCAPED != 0,
+        legacy: false,
+        cooked: true,
+        value: Span { start: node.a, end: node.b },
+        raw: js_lexer::EMPTY,
+        number: 0,
+        radix: 10,
+    };
+    check_identifier(p, &token, ctx, true)
+}
+
+/// A private name in an expression (`this.#x`, `#x in o`): records its use, to be checked against the private
+/// names that enclosing classes declare.
+pub fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
+    let token = p.token;
+    if p.class_depth == 0 {
+        return fail(token.start, Message::UndeclaredPrivateName);
+    }
+    p.private_uses.push(crate::PrivateUse { name: token.value, at: token.start, class_depth: p.class_depth });
+    let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.value.start, token.value.end,
+        0, 0, 0));
+    advance(p, source)?;
+    Ok(name)
+}
+
+/// LeftHandSideExpression: `new`, `super`, `import`, or a primary expression, then member accesses, calls,
+/// tagged templates and optional chains.
+fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let mut object = if is_word(p, b"new") {
+        new_expression(p, source, ctx, d)?
+    } else if is_word(p, b"super") {
+        super_expression(p, source, ctx, true)?
+    } else if is_word(p, b"import") {
+        import_expression(p, source, ctx, d)?
+    } else {
+        primary(p, source, ctx, d)?
+    };
+    let mut chained = false;
+    let is_async_word = tag_of(p, object) == Tag::Identifier
+        && span_is(&p.lexer.units, node_span(p, object), b"async")
+        && !is_escaped(p, object);
+    let mut first_call = true;
+    loop {
+        let before = p.lexer.at;
+        if is_punct(&p.token, Punct::Dot) {
+            advance(p, source)?;
+            object = member_name(p, source, object, start, 0)?;
+        } else if is_punct(&p.token, Punct::QuestionDot) {
+            chained = true;
+            advance(p, source)?;
+            if is_punct(&p.token, Punct::LeftParen) {
+                let list = arguments(p, source, ctx, d)?;
+                object = p.ast.add(ast::node(Tag::Call, start, p.previous_end, object, list, 0, 0, ast::OPTIONAL));
+            } else if is_punct(&p.token, Punct::LeftBracket) {
+                advance(p, source)?;
+                let mut with_in = ctx;
+                with_in.in_operator = true;
+                let property = expression(p, source, with_in, d)?;
+                expect(p, source, Punct::RightBracket)?;
+                object = p.ast.add(ast::node(Tag::ComputedMember, start, p.previous_end, object, property, 0, 0,
+                    ast::OPTIONAL));
+            } else if p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead {
+                return fail(p.token.start, Message::Unexpected);
+            } else {
+                object = member_name(p, source, object, start, ast::OPTIONAL)?;
+            }
+        } else if is_punct(&p.token, Punct::LeftBracket) {
+            advance(p, source)?;
+            let mut with_in = ctx;
+            with_in.in_operator = true;
+            let property = expression(p, source, with_in, d)?;
+            expect(p, source, Punct::RightBracket)?;
+            object = p.ast.add(ast::node(Tag::ComputedMember, start, p.previous_end, object, property, 0, 0, 0));
+        } else if is_punct(&p.token, Punct::LeftParen) {
+            let newline = p.token.newline_before;
+            let list = if is_async_word && first_call && !chained && !newline {
+                // `async (…)` may yet be an async arrow's parameters: read them as a cover.
+                function::arrow_cover_arguments(p, source, ctx, d)?
+            } else {
+                arguments(p, source, ctx, d)?
+            };
+            let flags = if is_async_word && first_call && !chained && !newline { ARROW_COVER } else { 0 };
+            object = p.ast.add(ast::node(Tag::Call, start, p.previous_end, object, list, 0, 0, flags));
+            first_call = false;
+            progressed(p, source, before)?;
+            continue;
+        } else if p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead {
+            if chained {
+                return fail(p.token.start, Message::Unexpected);
+            }
+            let template = template_literal(p, source, ctx, d, true)?;
+            object = p.ast.add(ast::node(Tag::TaggedTemplate, start, p.previous_end, object, template, 0, 0, 0));
+        } else {
+            break;
+        }
+        first_call = false;
+        progressed(p, source, before)?;
+    }
+    if chained {
+        object = p.ast.add(ast::node(Tag::OptionalChain, start, p.previous_end, object, 0, 0, 0, 0));
+    }
+    Ok(object)
+}
+
+fn node_span(p: &Parser, index: usize) -> Span {
+    match p.ast.get(index) {
+        Some(node) => Span { start: node.a, end: node.b },
+        None => js_lexer::EMPTY,
+    }
+}
+
+/// After `.` or `?.`: an IdentifierName or a private name.
+fn member_name(p: &mut Parser, source: &[u8], object: usize, start: usize, flags: u32) -> Result<usize, SyntaxError> {
+    if p.token.kind == Kind::PrivateName {
+        let name = private_name_reference(p, source)?;
+        return Ok(p.ast.add(ast::node(Tag::PrivateMember, start, p.previous_end, object, name, 0, 0, flags)));
+    }
+    if p.token.kind != Kind::Identifier {
+        return fail(p.token.start, Message::Unexpected);
+    }
+    let name = p.token.value;
+    advance(p, source)?;
+    Ok(p.ast.add(ast::node(Tag::Member, start, p.previous_end, object, name.start, name.end, 0, flags)))
+}
+
+/// Arguments: `(`, assignment expressions and spreads separated by commas, a trailing comma, `)`.
+pub fn arguments(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    expect(p, source, Punct::LeftParen)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    let mut items: Vec<usize> = Vec::new();
+    while !is_punct(&p.token, Punct::RightParen) {
+        let before = p.lexer.at;
+        let start = p.token.start;
+        if eat(p, source, Punct::Ellipsis)? {
+            let argument = assignment(p, source, with_in, d, false)?;
+            items.push(p.ast.add(ast::node(Tag::Spread, start, p.previous_end, argument, 0, 0, 0, 0)));
+        } else {
+            items.push(assignment(p, source, with_in, d, false)?);
+        }
+        if !is_punct(&p.token, Punct::RightParen) {
+            expect(p, source, Punct::Comma)?;
+        }
+        progressed(p, source, before)?;
+    }
+    advance(p, source)?;
+    Ok(p.ast.add_list(&items))
+}
+
+/// `new`: `new.target`, or `new` and a member expression with or without arguments.
+fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    advance(p, source)?;
+    if is_punct(&p.token, Punct::Dot) {
+        advance(p, source)?;
+        if !is_word(p, b"target") {
+            return fail(p.token.start, Message::Unexpected);
+        }
+        if !ctx.new_target {
+            return fail(start, Message::NewTarget);
+        }
+        advance(p, source)?;
+        return Ok(p.ast.add(ast::leaf(Tag::NewTarget, start, p.previous_end)));
+    }
+    let callee_start = p.token.start;
+    let mut callee = if is_word(p, b"new") {
+        new_expression(p, source, ctx, d)?
+    } else if is_word(p, b"super") {
+        super_expression(p, source, ctx, false)?
+    } else if is_word(p, b"import") {
+        let after = peek(p, source)?;
+        if !is_punct(&after, Punct::Dot) {
+            // `new import(…)` is not a constructor call.
+            return fail(p.token.start, Message::Unexpected);
+        }
+        import_expression(p, source, ctx, d)?
+    } else {
+        primary(p, source, ctx, d)?
+    };
+    loop {
+        let before = p.lexer.at;
+        if is_punct(&p.token, Punct::Dot) {
+            advance(p, source)?;
+            callee = member_name(p, source, callee, callee_start, 0)?;
+        } else if is_punct(&p.token, Punct::LeftBracket) {
+            advance(p, source)?;
+            let mut with_in = ctx;
+            with_in.in_operator = true;
+            let property = expression(p, source, with_in, d)?;
+            expect(p, source, Punct::RightBracket)?;
+            callee = p.ast.add(ast::node(Tag::ComputedMember, callee_start, p.previous_end, callee, property, 0, 0, 0));
+        } else if p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead {
+            let template = template_literal(p, source, ctx, d, true)?;
+            callee = p.ast.add(ast::node(Tag::TaggedTemplate, callee_start, p.previous_end, callee, template, 0, 0, 0));
+        } else if is_punct(&p.token, Punct::QuestionDot) {
+            return fail(p.token.start, Message::Unexpected);
+        } else {
+            break;
+        }
+        progressed(p, source, before)?;
+    }
+    let list = if is_punct(&p.token, Punct::LeftParen) { arguments(p, source, ctx, d)? } else { NONE };
+    Ok(p.ast.add(ast::node(Tag::New, start, p.previous_end, callee, list, 0, 0, 0)))
+}
+
+/// `super`: a call (`super(…)`, in a derived constructor) or a property (`super.x`, `super[x]`, in a method).
+fn super_expression(p: &mut Parser, source: &[u8], ctx: Context, call_allowed: bool) -> Result<usize, SyntaxError> {
+    let start = p.token.start;
+    advance(p, source)?;
+    if is_punct(&p.token, Punct::LeftParen) {
+        if !call_allowed || !ctx.super_call {
+            return fail(start, Message::Super);
+        }
+        return Ok(p.ast.add(ast::leaf(Tag::Super, start, p.previous_end)));
+    }
+    if is_punct(&p.token, Punct::Dot) || is_punct(&p.token, Punct::LeftBracket) {
+        if !ctx.super_property {
+            return fail(start, Message::Super);
+        }
+        if is_punct(&p.token, Punct::Dot) {
+            let after = peek(p, source)?;
+            if after.kind == Kind::PrivateName {
+                // `super.#x` is not allowed.
+                return fail(after.start, Message::Super);
+            }
+        }
+        return Ok(p.ast.add(ast::leaf(Tag::Super, start, p.previous_end)));
+    }
+    fail(start, Message::Super)
+}
+
+/// `import.meta` (in a module) or `import(specifier[, options])`.
+fn import_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    if p.token.escaped {
+        return fail(start, Message::EscapedKeyword);
+    }
+    advance(p, source)?;
+    if is_punct(&p.token, Punct::Dot) {
+        advance(p, source)?;
+        if !is_word(p, b"meta") {
+            return fail(p.token.start, Message::Unexpected);
+        }
+        if !ctx.module {
+            return fail(start, Message::ImportMeta);
+        }
+        advance(p, source)?;
+        return Ok(p.ast.add(ast::leaf(Tag::ImportMeta, start, p.previous_end)));
+    }
+    expect(p, source, Punct::LeftParen)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    let specifier = assignment(p, source, with_in, d, false)?;
+    let mut options = ast::NOTHING;
+    if eat(p, source, Punct::Comma)? {
+        if !is_punct(&p.token, Punct::RightParen) {
+            options = assignment(p, source, with_in, d, false)?;
+            eat(p, source, Punct::Comma)?;
+        }
+    }
+    expect(p, source, Punct::RightParen)?;
+    Ok(p.ast.add(ast::node(Tag::ImportCall, start, p.previous_end, specifier, options, 0, 0, 0)))
+}
+
+/// PrimaryExpression.
+fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let token = p.token;
+    match token.kind {
+        Kind::Identifier => {
+            if !token.escaped {
+                if is_word(p, b"this") {
+                    advance(p, source)?;
+                    return Ok(p.ast.add(ast::leaf(Tag::This, start, p.previous_end)));
+                }
+                if is_word(p, b"null") {
+                    advance(p, source)?;
+                    return Ok(p.ast.add(ast::leaf(Tag::Null, start, p.previous_end)));
+                }
+                if is_word(p, b"true") {
+                    advance(p, source)?;
+                    return Ok(p.ast.add(ast::leaf(Tag::True, start, p.previous_end)));
+                }
+                if is_word(p, b"false") {
+                    advance(p, source)?;
+                    return Ok(p.ast.add(ast::leaf(Tag::False, start, p.previous_end)));
+                }
+                if is_word(p, b"function") {
+                    return function::function_expression(p, source, ctx, d, false, start);
+                }
+                if is_word(p, b"class") {
+                    return function::class(p, source, ctx, d, false);
+                }
+                if is_word(p, b"async") {
+                    let next = peek(p, source)?;
+                    if token_is_word(p, &next, b"function") && !next.newline_before {
+                        advance(p, source)?;
+                        return function::function_expression(p, source, ctx, d, true, start);
+                    }
+                }
+                if is_word(p, b"let") && ctx.strict {
+                    return fail(start, Message::ReservedWord);
+                }
+            }
+            check_identifier(p, &token, ctx, false)?;
+            if span_is(&p.lexer.units, token.value, b"await") && p.first_await_word == NONE {
+                p.first_await_word = start;
+            }
+            advance(p, source)?;
+            Ok(identifier_node(p, &token))
+        }
+        Kind::Number => {
+            if token.legacy && ctx.strict {
+                return fail(start, Message::StrictOctal);
+            }
+            advance(p, source)?;
+            Ok(p.ast.add(ast::node(Tag::Number, start, p.previous_end, token.number as usize, 0, 0, 0, 0)))
+        }
+        Kind::BigInt => {
+            advance(p, source)?;
+            Ok(p.ast.add(ast::node(Tag::BigInt, start, p.previous_end, token.value.start, token.value.end,
+                token.radix as usize, 0, 0)))
+        }
+        Kind::String => {
+            if token.legacy && ctx.strict {
+                return fail(start, Message::StrictOctal);
+            }
+            advance(p, source)?;
+            Ok(string_node(p, &token))
+        }
+        Kind::NoSubstitutionTemplate | Kind::TemplateHead => template_literal(p, source, ctx, d, false),
+        Kind::Punct(Punct::Slash) | Kind::Punct(Punct::SlashAssign) => {
+            relex_regexp(p, source)?;
+            let regexp = p.token;
+            advance(p, source)?;
+            Ok(p.ast.add(ast::node(Tag::RegExp, start, p.previous_end, regexp.value.start, regexp.value.end,
+                regexp.raw.start, regexp.raw.end, 0)))
+        }
+        Kind::Punct(Punct::LeftBracket) => array_literal(p, source, ctx, d),
+        Kind::Punct(Punct::LeftBrace) => object_literal(p, source, ctx, d),
+        Kind::Punct(Punct::LeftParen) => parenthesized(p, source, ctx, d),
+        _ => fail(start, Message::Unexpected),
+    }
+}
+
+/// A String node for a string literal token.
+pub fn string_node(p: &mut Parser, token: &Token) -> usize {
+    let mut flags = 0;
+    if token.escaped {
+        flags = flags | ast::STRING_ESCAPED;
+    }
+    if token.legacy {
+        flags = flags | ast::STRING_LEGACY;
+    }
+    p.ast.add(ast::node(Tag::String, token.start, token.end, token.value.start, token.value.end, 0, 0, flags))
+}
+
+/// `(` Expression `)`, or what may yet be an arrow function's parameters: `()`, a trailing comma, a rest element.
+fn parenthesized(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    advance(p, source)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    if is_punct(&p.token, Punct::RightParen) {
+        advance(p, source)?;
+        let list = p.ast.add_list(&[]);
+        let empty = p.ast.add(ast::node(Tag::Sequence, start, p.previous_end, list, 0, 0, 0, 0));
+        return Ok(p.ast.add(ast::node(Tag::Parenthesized, start, p.previous_end, empty, 0, 0, 0, ARROW_ONLY)));
+    }
+    let mut items: Vec<usize> = Vec::new();
+    let mut arrow_only = false;
+    let inner_start = p.token.start;
+    loop {
+        let before = p.lexer.at;
+        let item_start = p.token.start;
+        if eat(p, source, Punct::Ellipsis)? {
+            // A rest element: a name or a pattern, last, and only in an arrow's parameters.
+            let target = binding_target_expression(p, source, with_in, d)?;
+            items.push(p.ast.add(ast::node(Tag::Spread, item_start, p.previous_end, target, 0, 0, 0, 0)));
+            arrow_only = true;
+            if !is_punct(&p.token, Punct::RightParen) {
+                return fail(p.token.start, Message::Rest);
+            }
+            break;
+        }
+        items.push(assignment(p, source, with_in, d, true)?);
+        if !is_punct(&p.token, Punct::Comma) {
+            break;
+        }
+        advance(p, source)?;
+        if is_punct(&p.token, Punct::RightParen) {
+            arrow_only = true;
+            break;
+        }
+        progressed(p, source, before)?;
+    }
+    expect(p, source, Punct::RightParen)?;
+    let inner = if items.len() == 1 && !arrow_only {
+        items[0]
+    } else {
+        let list = p.ast.add_list(&items);
+        p.ast.add(ast::node(Tag::Sequence, inner_start, p.previous_end, list, 0, 0, 0, 0))
+    };
+    let flags = if arrow_only { ARROW_ONLY } else { 0 };
+    Ok(p.ast.add(ast::node(Tag::Parenthesized, start, p.previous_end, inner, 0, 0, 0, flags)))
+}
+
+/// The target of a rest element in a cover: a name, an array or an object literal.
+pub fn binding_target_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    if is_punct(&p.token, Punct::LeftBracket) {
+        return array_literal(p, source, ctx, d);
+    }
+    if is_punct(&p.token, Punct::LeftBrace) {
+        return object_literal(p, source, ctx, d);
+    }
+    let token = p.token;
+    if token.kind != Kind::Identifier {
+        return fail(token.start, Message::Unexpected);
+    }
+    check_identifier(p, &token, ctx, false)?;
+    advance(p, source)?;
+    Ok(identifier_node(p, &token))
+}
+
+/// ArrayLiteral: elements, holes and spreads.
+fn array_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    advance(p, source)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    let mut items: Vec<usize> = Vec::new();
+    let mut trailing = false;
+    while !is_punct(&p.token, Punct::RightBracket) {
+        let before = p.lexer.at;
+        if is_punct(&p.token, Punct::Comma) {
+            advance(p, source)?;
+            items.push(ast::NOTHING);
+            progressed(p, source, before)?;
+            continue;
+        }
+        let item_start = p.token.start;
+        if eat(p, source, Punct::Ellipsis)? {
+            let argument = assignment(p, source, with_in, d, true)?;
+            items.push(p.ast.add(ast::node(Tag::Spread, item_start, p.previous_end, argument, 0, 0, 0, 0)));
+        } else {
+            items.push(assignment(p, source, with_in, d, true)?);
+        }
+        trailing = false;
+        if !is_punct(&p.token, Punct::RightBracket) {
+            expect(p, source, Punct::Comma)?;
+            trailing = true;
+        }
+        progressed(p, source, before)?;
+    }
+    advance(p, source)?;
+    let list = p.ast.add_list(&items);
+    let flags = if trailing { ast::TRAILING_COMMA } else { 0 };
+    Ok(p.ast.add(ast::node(Tag::Array, start, p.previous_end, list, 0, 0, 0, flags)))
+}
+
+/// A PropertyName: an identifier name, a string, a number, a BigInt, or `[` a computed key `]`. Returns the key
+/// node and whether it is computed.
+pub fn property_name(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<(usize, bool), SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let token = p.token;
+    match token.kind {
+        Kind::Identifier => {
+            advance(p, source)?;
+            Ok((identifier_node(p, &token), false))
+        }
+        Kind::String => {
+            if token.legacy && ctx.strict {
+                return fail(token.start, Message::StrictOctal);
+            }
+            advance(p, source)?;
+            Ok((string_node(p, &token), false))
+        }
+        Kind::Number => {
+            if token.legacy && ctx.strict {
+                return fail(token.start, Message::StrictOctal);
+            }
+            advance(p, source)?;
+            Ok((p.ast.add(ast::node(Tag::Number, token.start, token.end, token.number as usize, 0, 0, 0, 0)), false))
+        }
+        Kind::BigInt => {
+            advance(p, source)?;
+            Ok((p.ast.add(ast::node(Tag::BigInt, token.start, token.end, token.value.start, token.value.end,
+                token.radix as usize, 0, 0)), false))
+        }
+        Kind::Punct(Punct::LeftBracket) => {
+            advance(p, source)?;
+            let mut with_in = ctx;
+            with_in.in_operator = true;
+            let key = assignment(p, source, with_in, d, false)?;
+            expect(p, source, Punct::RightBracket)?;
+            Ok((key, true))
+        }
+        _ => fail(token.start, Message::Unexpected),
+    }
+}
+
+/// Whether the current token may begin a property name.
+fn begins_property_name(p: &Parser) -> bool {
+    match p.token.kind {
+        Kind::Identifier | Kind::String | Kind::Number | Kind::BigInt | Kind::Punct(Punct::LeftBracket) => true,
+        Kind::PrivateName => true,
+        _ => false,
+    }
+}
+
+/// ObjectLiteral: properties, shorthands, methods, accessors and spreads; a shorthand with an initializer is
+/// recorded as valid only if the literal becomes a pattern.
+fn object_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    advance(p, source)?;
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    let mut items: Vec<usize> = Vec::new();
+    let mut proto_seen = false;
+    while !is_punct(&p.token, Punct::RightBrace) {
+        let before = p.lexer.at;
+        let property_start = p.token.start;
+        if eat(p, source, Punct::Ellipsis)? {
+            let argument = assignment(p, source, with_in, d, true)?;
+            items.push(p.ast.add(ast::node(Tag::Property, property_start, p.previous_end, argument, 0, 0, 0,
+                ast::PROPERTY_SPREAD)));
+        } else {
+            let property = object_property(p, source, with_in, d, &mut proto_seen)?;
+            items.push(property);
+        }
+        if !is_punct(&p.token, Punct::RightBrace) {
+            expect(p, source, Punct::Comma)?;
+        }
+        progressed(p, source, before)?;
+    }
+    advance(p, source)?;
+    let list = p.ast.add_list(&items);
+    Ok(p.ast.add(ast::node(Tag::Object, start, p.previous_end, list, 0, 0, 0, 0)))
+}
+
+/// One property of an object literal, other than a spread.
+fn object_property(
+    p: &mut Parser,
+    source: &[u8],
+    ctx: Context,
+    depth: u32,
+    proto_seen: &mut bool,
+) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let first = p.token;
+    let mut is_async = false;
+    let mut generator = false;
+    let mut accessor = 0;
+    if first.kind == Kind::Identifier && !first.escaped {
+        let next = peek(p, source)?;
+        let next_begins_name = match next.kind {
+            Kind::Identifier | Kind::String | Kind::Number | Kind::BigInt | Kind::PrivateName => true,
+            Kind::Punct(Punct::LeftBracket) => true,
+            Kind::Punct(Punct::Star) => true,
+            _ => false,
+        };
+        if next_begins_name {
+            if is_word(p, b"get") && !is_punct(&next, Punct::Star) {
+                accessor = ast::PROPERTY_GET;
+                advance(p, source)?;
+            } else if is_word(p, b"set") && !is_punct(&next, Punct::Star) {
+                accessor = ast::PROPERTY_SET;
+                advance(p, source)?;
+            } else if is_word(p, b"async") && !next.newline_before {
+                is_async = true;
+                advance(p, source)?;
+            }
+        }
+    }
+    if is_punct(&p.token, Punct::Star) {
+        if accessor != 0 {
+            return fail(p.token.start, Message::Unexpected);
+        }
+        generator = true;
+        advance(p, source)?;
+    }
+    if p.token.kind == Kind::PrivateName {
+        return fail(p.token.start, Message::Unexpected);
+    }
+    let key_token = p.token;
+    let (key, computed) = property_name(p, source, ctx, d)?;
+    let computed_flag = if computed { ast::PROPERTY_COMPUTED } else { 0 };
+    if accessor != 0 || is_async || generator || is_punct(&p.token, Punct::LeftParen) {
+        let mut flags = ast::FUNCTION_METHOD;
+        if is_async {
+            flags = flags | ast::FUNCTION_ASYNC;
+        }
+        if generator {
+            flags = flags | ast::FUNCTION_GENERATOR;
+        }
+        if accessor == ast::PROPERTY_GET {
+            flags = flags | ast::FUNCTION_GETTER;
+        }
+        if accessor == ast::PROPERTY_SET {
+            flags = flags | ast::FUNCTION_SETTER;
+        }
+        let method = function::method(p, source, ctx, d, flags, start, false)?;
+        let kind = if accessor != 0 { accessor } else { ast::PROPERTY_METHOD };
+        return Ok(p.ast.add(ast::node(Tag::Property, start, p.previous_end, key, method, 0, 0, kind | computed_flag)));
+    }
+    if is_punct(&p.token, Punct::Colon) {
+        advance(p, source)?;
+        let value = assignment(p, source, ctx, d, true)?;
+        let is_proto = !computed && key_token.kind != Kind::Number && key_token.kind != Kind::BigInt
+            && span_is(&p.lexer.units, key_token.value, b"__proto__");
+        let kind = if is_proto { ast::PROPERTY_PROTO } else { ast::PROPERTY_INIT };
+        if is_proto {
+            if *proto_seen && p.first_cover_initializer == NONE {
+                // A second `__proto__:` is an error unless the literal becomes a pattern (§13.2.5.1).
+                p.first_cover_initializer = start;
+            }
+            *proto_seen = true;
+        }
+        return Ok(p.ast.add(ast::node(Tag::Property, start, p.previous_end, key, value, 0, 0, kind | computed_flag)));
+    }
+    // A shorthand: an IdentifierReference, with an initializer only in a pattern.
+    if key_token.kind != Kind::Identifier || computed {
+        return fail(key_token.start, Message::Unexpected);
+    }
+    check_identifier(p, &key_token, ctx, false)?;
+    let value = identifier_node(p, &key_token);
+    if is_punct(&p.token, Punct::Assign) {
+        if p.first_cover_initializer == NONE {
+            p.first_cover_initializer = p.token.start;
+        }
+        advance(p, source)?;
+        let initializer = assignment(p, source, ctx, d, false)?;
+        let assign = p.ast.add(ast::node(Tag::Assign, start, p.previous_end, value, initializer, 0, 0,
+            Op::Assign as u32));
+        return Ok(p.ast.add(ast::node(Tag::Property, start, p.previous_end, key, assign, 0, 0,
+            ast::PROPERTY_INIT | ast::PROPERTY_SHORTHAND | ast::PROPERTY_COVER_INITIALIZED)));
+    }
+    Ok(p.ast.add(ast::node(Tag::Property, start, p.previous_end, key, value, 0, 0,
+        ast::PROPERTY_INIT | ast::PROPERTY_SHORTHAND)))
+}
+
+/// A TemplateLiteral: its parts and substitutions. An escape that is not valid is an error unless `tagged`.
+pub fn template_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, tagged: bool) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let mut quasis: Vec<usize> = Vec::new();
+    let mut expressions: Vec<usize> = Vec::new();
+    let mut with_in = ctx;
+    with_in.in_operator = true;
+    loop {
+        let before = p.lexer.at;
+        let part = p.token;
+        if !part.cooked && !tagged {
+            return fail(part.start, Message::TemplateEscape);
+        }
+        let flags = if part.cooked { ast::TEMPLATE_COOKED } else { 0 };
+        quasis.push(p.ast.add(ast::node(Tag::TemplateElement, part.start, part.end, part.value.start,
+            part.value.end, part.raw.start, part.raw.end, flags)));
+        if part.kind == Kind::NoSubstitutionTemplate || part.kind == Kind::TemplateTail {
+            advance(p, source)?;
+            break;
+        }
+        if part.kind != Kind::TemplateHead && part.kind != Kind::TemplateMiddle {
+            return fail(part.start, Message::Unexpected);
+        }
+        advance(p, source)?;
+        expressions.push(expression(p, source, with_in, d)?);
+        if !is_punct(&p.token, Punct::RightBrace) {
+            return fail(p.token.start, Message::Unexpected);
+        }
+        continue_template(p, source)?;
+        progressed(p, source, before)?;
+    }
+    let quasi_list = p.ast.add_list(&quasis);
+    let expression_list = p.ast.add_list(&expressions);
+    Ok(p.ast.add(ast::node(Tag::Template, start, p.previous_end, quasi_list, expression_list, 0, 0, 0)))
+}
+
+/// Whether the node `index` is an identifier written with an escape.
+fn is_escaped(p: &Parser, index: usize) -> bool {
+    match p.ast.get(index) {
+        Some(node) => node.flags & ast::ESCAPED != 0,
+        None => false,
+    }
+}
+
+/// LeftHandSideExpression, for a class heritage.
+pub fn left_hand_side_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    left_hand_side(p, source, ctx, d)
+}
