@@ -147,6 +147,40 @@ acquire_snapshot() {
   mv "$part" "$target"
 }
 
+# Whether the git on PATH is 2.42 or later, which git archive --mtime needs.
+git_is_recent() {
+  local major minor
+  read -r major minor < <(git --version | sed -En 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
+  ((major > 2 || (major == 2 && minor >= 42)))
+}
+
+# Puts deps.lock's git first on PATH, building it into TOOLS/git from its release tarball (checked by its SHA-256)
+# with deps.lock's build flags, unless TOOLS/git holds that build already. Fails if the result is not 2.42 or later.
+use_built_git() {
+  local entry='.entries[] | select(.name == "git" and .kind == "tool")' sha256 version work
+  sha256=$(lock "$entry | .sha256") || fail "deps.lock has no tool entry named git"
+  version=$(lock "$entry | .version")
+  if [ "$(cat "$TOOLS/git/.sha256" 2> /dev/null)" != "$sha256" ]; then
+    need make xz
+    acquire "$(lock "$entry | .url")" "$sha256"
+    local flags
+    mapfile -t flags < <(lock "$entry | .build_flags[]")
+    mkdir -p "$FLINT_CACHE/downloads"
+    work=$(mktemp -d "$FLINT_CACHE/downloads/git-build.XXXXXX")
+    tar -xJf "$(stored "$sha256")" -C "$work" || { rm -rf "$work"; fail "could not unpack git $version"; }
+    rm -rf "$TOOLS/git"
+    if ! make -C "$work/git-$version" -j"$(nproc)" prefix="$TOOLS/git" "${flags[@]}" install > "$work/build.log" 2>&1; then
+      tail -n 40 "$work/build.log" >&2
+      rm -rf "$work" "$TOOLS/git"
+      fail "building git $version failed"
+    fi
+    rm -rf "$work"
+    echo "$sha256" > "$TOOLS/git/.sha256"
+  fi
+  export PATH=$TOOLS/git/bin:$PATH
+  git_is_recent || fail "$TOOLS/git/bin/git is $(git --version), not 2.42 or later"
+}
+
 # Acquires every entry of deps.lock that has a file to fetch: a Git snapshot by its tree, any other by its URL.
 acquire_all() {
   local name url sha256 repository commit tree
