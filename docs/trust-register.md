@@ -50,3 +50,17 @@ framed pipe (§3 D07), so no proved build takes a foreign contract as an axiom.
 libcurl, OpenSSL, nghttp2, zlib, libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi, woff2 and brotli (`deps.lock`)
 run only inside the network and codec helpers, outside the proofs and isolated from the supervisor (§3 D08). Their
 outputs are untrusted input to the supervisor and worker (§4, §12).
+
+## The probe launcher
+
+The isolated-child probe (`tests/probes/isolated_child`) is started by `native/probe_launcher`, minimal C
+outside the proofs that runs one proved Rattle program as an isolated child: it creates new user, PID, network,
+mount, IPC, UTS and cgroup namespaces, sets `no_new_privs`, the resource limits and a seccomp filter, closes every
+descriptor but 0, 1 and 2, and executes the program. Its filter allows the calls that Rattle's runtime and `std` make
+for the probes, among them `sysinfo` and `getrlimit`, which Rattle's model reserves for the runtime (`left_out`,
+above); it answers the network and process calls with EPERM and kills the process for any other.
+
+| Trusted | Checked by |
+|---|---|
+| The probe launcher creates the namespaces, `no_new_privs` and the seccomp filter before it executes the child | Tested, not proved: the isolated-child probe reports, from inside the proved child, process id 1, user id 0, `no_new_privs` set and `socket` refused (`tests/probes/check.sh`) |
+| It fails closed: if a mechanism is missing it runs nothing and exits 3 | Read in its source (`failed`), not yet tested |

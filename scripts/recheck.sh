@@ -62,6 +62,6 @@ for probe; do
 
   echo "== $probe: its test, against the rechecked executable"
   launcher=
-  [ "$probe" != isolated_child ] || launcher=$bin/native/launcher/launcher
+  [ "$probe" != isolated_child ] || launcher=$bin/native/probe_launcher/probe_launcher
   TEST_TMPDIR=$(mktemp -d -p "$out") "$FLINT_ROOT/tests/probes/check.sh" "$probe" "$out/$probe" $launcher
 done
