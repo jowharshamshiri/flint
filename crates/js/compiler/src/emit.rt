@@ -1,0 +1,476 @@
+//! The emitter: the state of the unit being compiled and of each function in it, and the shared steps of code
+//! generation — strings, scopes, jumps, and reading and writing a resolved name.
+
+use crate::scope::{Analysis, DeclKind, NONE, Resolution, ScopeKind};
+use crate::{CompileError, Problem, fail};
+use js_bytecode::{Binding, Code, Handler, Kind, Op, Scope, Unit};
+use js_lexer::Span;
+use js_parser::ast::{Ast, Node};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// A jump whose target is not yet known: the index of its op.
+pub type Patch = usize;
+
+/// A statement that `break` or `continue` may leave: its label set, and the jumps to patch at its end and at its
+/// continuation, with the heap scopes and the stack it was entered with.
+#[derive(Drop)]
+pub struct Target {
+    /// The label names (spans) that name it, empty for an unlabelled loop or switch.
+    pub labels: Vec<Span>,
+    /// Whether it is an iteration (continue may target it) or a switch or labelled block (break only).
+    pub iteration: bool,
+    pub breaks: Vec<Patch>,
+    pub continues: Vec<Patch>,
+    pub scopes: u32,
+    pub stack: u32,
+    /// How many `finally` regions were open when it was entered.
+    pub finally_depth: usize,
+}
+
+/// An open `finally` (or an iterator to close): what a jump out of it must run first.
+#[derive(Clone, Copy)]
+pub enum Exit {
+    /// A finally block, the AST node of its block, and the heap scopes and stack at its try statement.
+    Finally(usize, u32, u32),
+    /// A for-of loop's iterator, held on the stack as [iterator, next] at that depth: close it.
+    Iterator(u32, bool),
+}
+
+#[derive(Drop)]
+pub struct FunctionState {
+    pub code: Code,
+    /// The scope of the function (or script, module, eval).
+    pub scope: usize,
+    /// Heap environments pushed since the function began.
+    pub scopes: u32,
+    /// The operand stack depth now.
+    pub stack: u32,
+    pub targets: Vec<Target>,
+    pub exits: Vec<Exit>,
+    /// Labels waiting for the statement they label.
+    pub pending_labels: Vec<Span>,
+    /// The next free frame local past the analysis's bindings, for temporaries.
+    pub next_local: u32,
+}
+
+#[derive(Drop)]
+pub struct Emitter<'a> {
+    pub ast: &'a Ast,
+    pub units: &'a [u16],
+    pub analysis: &'a Analysis,
+    pub unit: Unit,
+    pub strings: HashMap<Vec<u16>, u32>,
+    pub functions: Vec<FunctionState>,
+    /// For each analysis scope that lives on the heap: its bytecode scope id.
+    pub scope_ids: Vec<u32>,
+    /// The code id each Function node compiles to, once it is allocated.
+    pub code_ids: Vec<u32>,
+}
+
+pub fn internal<T>() -> Result<T, CompileError> {
+    fail(0, Problem::Internal)
+}
+
+pub fn new_code(kind: Kind, strict: bool) -> Code {
+    Code {
+        ops: Vec::new(),
+        handlers: Vec::new(),
+        kind,
+        strict,
+        is_async: false,
+        generator: false,
+        name: u32::MAX,
+        length: 0,
+        locals: 0,
+        scope: u32::MAX,
+        source_start: 0,
+        source_end: 0,
+        stack: 0,
+    }
+}
+
+impl<'a> Emitter<'a> {
+    pub fn node(&self, index: usize) -> Result<Node, CompileError> {
+        match self.ast.get(index) {
+            Some(node) => Ok(node),
+            None => internal(),
+        }
+    }
+
+    pub fn count(&self, list: usize) -> Result<usize, CompileError> {
+        match self.ast.count(list) {
+            Some(count) => Ok(count),
+            None => internal(),
+        }
+    }
+
+    pub fn item(&self, list: usize, i: usize) -> Result<usize, CompileError> {
+        match self.ast.item(list, i) {
+            Some(item) => Ok(item),
+            None => internal(),
+        }
+    }
+
+    /// The id of the string of `units`, adding it once.
+    pub fn string_of(&mut self, units: &[u16]) -> u32 {
+        let mut key: Vec<u16> = Vec::new();
+        key.extend_from_slice(units);
+        if let Some(&id) = self.strings.get(&key) {
+            return id;
+        }
+        let id = self.unit.strings.len() as u32;
+        self.unit.strings.push(key.clone());
+        self.strings.insert(key, id);
+        id
+    }
+
+    /// The id of the string that a span of the lexer's units holds.
+    pub fn string_of_span(&mut self, span: Span) -> Result<u32, CompileError> {
+        if span.end < span.start || span.end > self.units.len() {
+            return internal();
+        }
+        let mut units: Vec<u16> = Vec::new();
+        let mut at = span.start;
+        while at < span.end {
+            match self.units.get(at) {
+                Some(&unit) => units.push(unit),
+                None => return internal(),
+            }
+            at += 1;
+        }
+        Ok(self.string_of(&units))
+    }
+
+    /// The id of the ASCII string `word`.
+    pub fn string_of_ascii(&mut self, word: &[u8]) -> u32 {
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in word {
+            units.push(byte as u16);
+        }
+        self.string_of(&units)
+    }
+
+    pub fn current(&mut self) -> Result<&mut FunctionState, CompileError> {
+        match self.functions.last_mut() {
+            Some(state) => Ok(state),
+            None => internal(),
+        }
+    }
+
+    pub fn position(&self) -> usize {
+        match self.functions.last() {
+            Some(state) => state.code.ops.len(),
+            None => 0,
+        }
+    }
+
+    /// Emits `op`, tracking the stack depth by `effect` (values pushed minus values popped).
+    pub fn emit(&mut self, op: Op, effect: i32) -> Result<usize, CompileError> {
+        let state = self.current()?;
+        state.code.ops.push(op);
+        let stack = state.stack as i64 + effect as i64;
+        if stack < 0 || stack > u32::MAX as i64 {
+            return internal();
+        }
+        state.stack = stack as u32;
+        if state.stack > state.code.stack {
+            state.code.stack = state.stack;
+        }
+        Ok(state.code.ops.len() - 1)
+    }
+
+    /// Emits a jump op with a target to patch, as `make(0)`, and returns its patch.
+    pub fn jump(&mut self, op: Op, effect: i32) -> Result<Patch, CompileError> {
+        self.emit(op, effect)
+    }
+
+    /// Points the jump at `patch` to the current position.
+    pub fn patch_here(&mut self, patch: Patch) -> Result<(), CompileError> {
+        let here = self.position() as u32;
+        self.patch_to(patch, here)
+    }
+
+    pub fn patch_to(&mut self, patch: Patch, target: u32) -> Result<(), CompileError> {
+        let state = self.current()?;
+        let Some(op) = state.code.ops.get_mut(patch) else { return internal() };
+        *op = match *op {
+            Op::Jump(_) => Op::Jump(target),
+            Op::JumpIfTrue(_) => Op::JumpIfTrue(target),
+            Op::JumpIfFalse(_) => Op::JumpIfFalse(target),
+            Op::JumpIfNullish(_) => Op::JumpIfNullish(target),
+            Op::JumpIfNotNullish(_) => Op::JumpIfNotNullish(target),
+            Op::JumpIfUndefined(_) => Op::JumpIfUndefined(target),
+            Op::JumpIfNotUndefined(_) => Op::JumpIfNotUndefined(target),
+            Op::IteratorStep(_) => Op::IteratorStep(target),
+            Op::ForInNext(_) => Op::ForInNext(target),
+            _ => return internal(),
+        };
+        Ok(())
+    }
+
+    /// Sets the tracked stack depth, at a join where it is known.
+    pub fn set_stack(&mut self, depth: u32) -> Result<(), CompileError> {
+        let state = self.current()?;
+        state.stack = depth;
+        Ok(())
+    }
+
+    pub fn stack(&self) -> u32 {
+        match self.functions.last() {
+            Some(state) => state.stack,
+            None => 0,
+        }
+    }
+
+    /// A fresh frame local for a temporary.
+    pub fn temporary(&mut self) -> Result<u32, CompileError> {
+        let state = self.current()?;
+        let local = state.next_local;
+        state.next_local = local + 1;
+        if state.next_local > state.code.locals {
+            state.code.locals = state.next_local;
+        }
+        Ok(local)
+    }
+
+    pub fn add_handler(&mut self, handler: Handler) -> Result<(), CompileError> {
+        let state = self.current()?;
+        state.code.handlers.push(handler);
+        Ok(())
+    }
+
+    /// The bytecode scope of the analysis scope `scope`, made once: its names and binding kinds.
+    pub fn scope_id(&mut self, scope: usize) -> Result<u32, CompileError> {
+        if let Some(&id) = self.scope_ids.get(scope) {
+            if id != u32::MAX {
+                return Ok(id);
+            }
+        }
+        let Some(info) = self.analysis.scopes.get(scope) else { return internal() };
+        let decls = info.decls.clone();
+        let dynamic = info.dynamic;
+        let mut names: Vec<u32> = Vec::new();
+        let mut kinds: Vec<Binding> = Vec::new();
+        let mut k = 0;
+        while k < decls.len() {
+            let decl = decls[k];
+            names.push(self.string_of_span(decl.name)?);
+            kinds.push(match decl.kind {
+                DeclKind::Let | DeclKind::Class | DeclKind::BlockFunction | DeclKind::CatchParameter
+                | DeclKind::Import => Binding::Let,
+                DeclKind::Const => Binding::Const,
+                DeclKind::SelfName => Binding::FunctionName,
+                DeclKind::Var | DeclKind::Function | DeclKind::Parameter | DeclKind::Arguments => Binding::Var,
+                DeclKind::Private => Binding::Const,
+            });
+            k += 1;
+        }
+        let id = self.unit.scopes.len() as u32;
+        self.unit.scopes.push(Scope { names, kinds, dynamic });
+        while self.scope_ids.len() <= scope {
+            self.scope_ids.push(u32::MAX);
+        }
+        if let Some(slot) = self.scope_ids.get_mut(scope) {
+            *slot = id;
+        }
+        Ok(id)
+    }
+
+    /// Whether the analysis scope `scope` has a heap environment that the code pushes.
+    pub fn pushes(&self, scope: usize) -> bool {
+        match self.analysis.scopes.get(scope) {
+            Some(info) => {
+                info.heap && info.kind != ScopeKind::Script && info.kind != ScopeKind::Eval
+                    && !self.is_global_lexical(scope)
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `scope` is a script's top-level lexical scope, which is the global lexical environment.
+    pub fn is_global_lexical(&self, scope: usize) -> bool {
+        let Some(info) = self.analysis.scopes.get(scope) else { return false };
+        if info.kind != ScopeKind::Block || info.node != NONE {
+            return false;
+        }
+        match self.analysis.scopes.get(info.parent) {
+            Some(parent) => parent.kind == ScopeKind::Script,
+            None => false,
+        }
+    }
+
+    /// Enters the analysis scope `scope`: pushes its environment if it has one.
+    pub fn enter_scope(&mut self, scope: usize) -> Result<(), CompileError> {
+        if scope == NONE || !self.pushes(scope) {
+            return Ok(());
+        }
+        let id = self.scope_id(scope)?;
+        self.emit(Op::PushScope(id), 0)?;
+        let state = self.current()?;
+        state.scopes += 1;
+        Ok(())
+    }
+
+    pub fn leave_scope(&mut self, scope: usize) -> Result<(), CompileError> {
+        if scope == NONE || !self.pushes(scope) {
+            return Ok(());
+        }
+        self.emit(Op::PopScope, 0)?;
+        let state = self.current()?;
+        if state.scopes == 0 {
+            return internal();
+        }
+        state.scopes -= 1;
+        Ok(())
+    }
+
+    /// The number of pushed environments from `from` out to `to` (exclusive): the hops of a scoped access.
+    pub fn hops(&self, from: usize, to: usize) -> Result<u32, CompileError> {
+        let mut hops: u32 = 0;
+        let mut at = from;
+        let mut steps = 0;
+        while at != to && at != NONE && steps < 1_000_000 {
+            if self.pushes(at) {
+                hops += 1;
+            }
+            at = match self.analysis.scopes.get(at) {
+                Some(info) => info.parent,
+                None => return internal(),
+            };
+            steps += 1;
+        }
+        if at != to {
+            return internal();
+        }
+        Ok(hops)
+    }
+
+    /// Pushes the value of the identifier reference `index` (which stands in `scope`): from its frame local or
+    /// environment slot, with a TDZ check for a lexical binding, or by name.
+    pub fn load_name(&mut self, index: usize, scope: usize, for_typeof: bool) -> Result<(), CompileError> {
+        let node = self.node(index)?;
+        let name = Span { start: node.a, end: node.b };
+        match self.resolution(index)? {
+            Resolution::Binding(declared, k) => self.load_binding(declared, k, scope, name),
+            Resolution::Dynamic | Resolution::Unresolved => {
+                let id = self.string_of_span(name)?;
+                let op = if for_typeof { Op::GetNameOrUndefined(id) } else { Op::GetName(id) };
+                self.emit(op, 1)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn resolution(&self, index: usize) -> Result<Resolution, CompileError> {
+        match self.analysis.resolution.get(index) {
+            Some(&resolution) => Ok(resolution),
+            None => internal(),
+        }
+    }
+
+    /// Pushes the value of binding `k` of scope `declared`, read from `scope`.
+    pub fn load_binding(&mut self, declared: usize, k: usize, scope: usize, name: Span) -> Result<(), CompileError> {
+        let Some(info) = self.analysis.scopes.get(declared) else { return internal() };
+        let Some(decl) = info.decls.get(k) else { return internal() };
+        let decl = *decl;
+        let checked = needs_check(decl.kind) || self.parameter_in_tdz(declared, decl.kind);
+        let name_id = self.string_of_span(name)?;
+        if self.pushes(declared) {
+            let hops = self.hops(scope, declared)?;
+            let op = if checked { Op::GetScopedChecked(hops, decl.slot, name_id) } else { Op::GetScoped(hops, decl.slot) };
+            self.emit(op, 1)?;
+        } else {
+            let op = if checked { Op::GetLocalChecked(decl.slot, name_id) } else { Op::GetLocal(decl.slot) };
+            self.emit(op, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a parameter may be read before it is initialized: when parameters have expressions, each is in its
+    /// TDZ until bound (§10.2.11 step 20 with hasParameterExpressions).
+    fn parameter_in_tdz(&self, declared: usize, kind: DeclKind) -> bool {
+        if kind != DeclKind::Parameter {
+            return false;
+        }
+        let Some(info) = self.analysis.scopes.get(declared) else { return false };
+        match self.ast.get(info.node) {
+            Some(node) => node.flags & js_parser::ast::FUNCTION_SIMPLE_PARAMETERS == 0,
+            None => false,
+        }
+    }
+
+    /// Stores the value on top of the stack (keeping it) into the identifier reference `index`: a TDZ check for a
+    /// lexical binding, a TypeError for a const, or an assignment by name. `initialize` is a declaration's own
+    /// initialization, which needs no check.
+    pub fn store_name(&mut self, index: usize, scope: usize, initialize: bool) -> Result<(), CompileError> {
+        let node = self.node(index)?;
+        let name = Span { start: node.a, end: node.b };
+        match self.resolution(index)? {
+            Resolution::Binding(declared, k) => self.store_binding(declared, k, scope, name, initialize),
+            Resolution::Dynamic | Resolution::Unresolved => {
+                let id = self.string_of_span(name)?;
+                if initialize {
+                    // A declaration resolved by name: a var or function of a script or a non-strict eval, which
+                    // its declaration instantiation has made.
+                    self.emit(Op::SetName(id), 0)?;
+                } else {
+                    self.emit(Op::SetName(id), 0)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn store_binding(
+        &mut self,
+        declared: usize,
+        k: usize,
+        scope: usize,
+        name: Span,
+        initialize: bool,
+    ) -> Result<(), CompileError> {
+        let Some(info) = self.analysis.scopes.get(declared) else { return internal() };
+        let Some(decl) = info.decls.get(k) else { return internal() };
+        let decl = *decl;
+        let name_id = self.string_of_span(name)?;
+        let heap = self.pushes(declared);
+        let hops = if heap { self.hops(scope, declared)? } else { 0 };
+        if !initialize {
+            if needs_check(decl.kind) {
+                let op = if heap { Op::CheckScoped(hops, decl.slot, name_id) } else { Op::CheckLocal(decl.slot, name_id) };
+                self.emit(op, 0)?;
+            }
+            if decl.kind == DeclKind::Const || decl.kind == DeclKind::Private {
+                self.emit(Op::ThrowConstAssignment(name_id), 0)?;
+                return Ok(());
+            }
+            if decl.kind == DeclKind::SelfName {
+                // A function expression's own name: assignments are ignored, or a TypeError in strict code.
+                let strict = self.strict_code();
+                if strict {
+                    self.emit(Op::ThrowConstAssignment(name_id), 0)?;
+                }
+                return Ok(());
+            }
+        }
+        let op = if heap { Op::SetScoped(hops, decl.slot) } else { Op::SetLocal(decl.slot) };
+        self.emit(op, 0)?;
+        Ok(())
+    }
+}
+
+/// Whether reading or assigning the binding needs a TDZ check.
+pub fn needs_check(kind: DeclKind) -> bool {
+    kind == DeclKind::Let || kind == DeclKind::Const || kind == DeclKind::Class || kind == DeclKind::Import
+}
+
+impl<'a> Emitter<'a> {
+    /// Whether the function being compiled is strict code.
+    pub fn strict_code(&self) -> bool {
+        match self.functions.last() {
+            Some(state) => state.code.strict,
+            None => false,
+        }
+    }
+}

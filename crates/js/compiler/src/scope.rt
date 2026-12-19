@@ -1,0 +1,1410 @@
+//! Scope analysis: the scopes of a parsed source and their declarations, the early errors that declarations decide
+//! (ECMA-262 §8.2 LexicallyDeclaredNames and VarDeclaredNames rules of each production, Annex B.3.2 to B.3.4), the
+//! binding each identifier reference resolves to, and where each binding lives at run time.
+//!
+//! A binding lives in its function's frame unless a nested function captures it, or a direct `eval` or a `with`
+//! can reach it by name; then its scope's bindings live in a heap environment, which the code pushes on entry. A
+//! reference that resolves to no binding of the source is resolved by name at run time (a global, or what an eval
+//! or a `with` provides).
+
+use crate::{CompileError, Problem, fail};
+use js_lexer::Span;
+use js_parser::ast::{self, Ast, Node, Tag};
+use js_parser::{deeper, same_name, span_is};
+use std::vec::Vec;
+
+pub const NONE: usize = usize::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeclKind {
+    Var,
+    Let,
+    Const,
+    Class,
+    /// A function declaration at a function's, script's or module's top level: var-scoped.
+    Function,
+    /// A function declaration in a block: lexical, and in non-strict code also a var by Annex B.3.3.
+    BlockFunction,
+    Parameter,
+    CatchParameter,
+    /// A function or class expression's own name, in its own scope.
+    SelfName,
+    Import,
+    /// A function's `arguments`.
+    Arguments,
+    /// A class's private name, in its class scope; identifier references never resolve to one.
+    Private,
+}
+
+#[derive(Clone, Copy)]
+pub struct Decl {
+    pub name: Span,
+    pub kind: DeclKind,
+    pub at: usize,
+    /// The node that declares it: the function or class node of a function or class, the name node otherwise.
+    pub node: usize,
+    /// Its slot in the scope's environment, or its frame local.
+    pub slot: u32,
+    pub captured: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScopeKind {
+    Script,
+    Module,
+    Eval,
+    /// A function's parameters, `arguments`, its own name for expressions, and its vars unless parameters have
+    /// expressions.
+    Function,
+    /// The vars of a function whose parameters have expressions (§10.2.11 step 28).
+    FunctionBody,
+    Block,
+    Catch,
+    /// A class's own name and its private names.
+    Class,
+    /// A for statement's `let` and `const` bindings.
+    For,
+    Switch,
+    /// A `with` statement's object.
+    With,
+    /// A class field initializer's or static block's own function.
+    Initializer,
+}
+
+#[derive(Clone)]
+pub struct ScopeInfo {
+    pub kind: ScopeKind,
+    pub parent: usize,
+    /// The innermost function (or script, module, eval, initializer) scope that holds this one.
+    pub function: usize,
+    pub node: usize,
+    pub decls: Vec<Decl>,
+    /// Var names that hoist through this scope from inside it, with where each stands.
+    pub var_through: Vec<(Span, usize)>,
+    pub strict: bool,
+    /// Whether its bindings live in a heap environment.
+    pub heap: bool,
+    /// Whether code can reach its bindings by name at run time (a direct eval or a `with` inside).
+    pub dynamic: bool,
+    /// For a function scope: whether the function contains a direct eval, or a `with`, anywhere in it or its
+    /// arrows.
+    pub has_eval: bool,
+    /// For a function, script, module, eval or initializer scope: the scope of its body's vars (itself, or a
+    /// FunctionBody scope) and of its top-level lexical declarations.
+    pub var_scope: usize,
+    pub lexical: usize,
+    pub has_with: bool,
+    pub uses_arguments: bool,
+    pub uses_this: bool,
+    /// For a function scope: frame locals that the code allocates, past the bindings.
+    pub locals: u32,
+}
+
+/// What an identifier reference resolves to: a declaration (scope and index), or a name looked up at run time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Unresolved,
+    Binding(usize, usize),
+    Dynamic,
+}
+
+#[derive(Drop)]
+pub struct Analysis {
+    pub scopes: Vec<ScopeInfo>,
+    /// For each node: the scope it opens (functions, blocks, …), or NONE.
+    pub opens: Vec<usize>,
+    /// For each identifier reference node: the scope it stands in, or NONE.
+    pub reference_scope: Vec<usize>,
+    pub resolution: Vec<Resolution>,
+    /// For each Annex B.3.3 block function: (block scope, decl index, function scope var decl index).
+    pub annex_b: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Whether a function node's parameters have an expression (a default, or a computed key in a pattern) or a
+/// pattern: then they are not simple.
+fn simple(flags: u32) -> bool {
+    flags & ast::FUNCTION_SIMPLE_PARAMETERS != 0
+}
+
+struct Walker<'a> {
+    ast: &'a Ast,
+    units: &'a [u16],
+    analysis: Analysis,
+}
+
+fn node_of(ast: &Ast, index: usize) -> Result<Node, CompileError> {
+    match ast.get(index) {
+        Some(node) => Ok(node),
+        None => fail(0, Problem::Internal),
+    }
+}
+
+fn count_of(ast: &Ast, list: usize) -> Result<usize, CompileError> {
+    match ast.count(list) {
+        Some(count) => Ok(count),
+        None => fail(0, Problem::Internal),
+    }
+}
+
+fn item_of(ast: &Ast, list: usize, i: usize) -> Result<usize, CompileError> {
+    match ast.item(list, i) {
+        Some(item) => Ok(item),
+        None => fail(0, Problem::Internal),
+    }
+}
+
+fn span_of(node: &Node) -> Span {
+    Span { start: node.a, end: node.b }
+}
+
+impl<'a> Walker<'a> {
+    fn new_scope(&mut self, kind: ScopeKind, parent: usize, node: usize, strict: bool) -> usize {
+        let function = if kind == ScopeKind::Script || kind == ScopeKind::Module || kind == ScopeKind::Eval
+            || kind == ScopeKind::Function || kind == ScopeKind::Initializer
+        {
+            self.analysis.scopes.len()
+        } else {
+            match self.analysis.scopes.get(parent) {
+                Some(scope) => scope.function,
+                None => self.analysis.scopes.len(),
+            }
+        };
+        self.analysis.scopes.push(ScopeInfo {
+            kind,
+            parent,
+            function,
+            node,
+            decls: Vec::new(),
+            var_through: Vec::new(),
+            strict,
+            heap: false,
+            dynamic: false,
+            has_eval: false,
+            var_scope: NONE,
+            lexical: NONE,
+            has_with: false,
+            uses_arguments: false,
+            uses_this: false,
+            locals: 0,
+        });
+        let index = self.analysis.scopes.len() - 1;
+        if let Some(slot) = self.analysis.opens.get_mut(node) {
+            if *slot == NONE {
+                *slot = index;
+            }
+        }
+        index
+    }
+
+    fn scope_kind(&self, scope: usize) -> ScopeKind {
+        match self.analysis.scopes.get(scope) {
+            Some(info) => info.kind,
+            None => ScopeKind::Script,
+        }
+    }
+
+    fn strict(&self, scope: usize) -> bool {
+        match self.analysis.scopes.get(scope) {
+            Some(info) => info.strict,
+            None => false,
+        }
+    }
+
+    fn function_of(&self, scope: usize) -> usize {
+        match self.analysis.scopes.get(scope) {
+            Some(info) => info.function,
+            None => NONE,
+        }
+    }
+
+    /// Adds a declaration to `scope`. Two lexical declarations of a name clash, except two plain function
+    /// declarations in a non-strict block (Annex B.3.2.4); a lexical and a var-scoped one clash; two var-scoped
+    /// ones are one binding, which a later function declaration gives its value.
+    fn declare(&mut self, scope: usize, name: Span, kind: DeclKind, at: usize, node: usize) -> Result<(), CompileError> {
+        let units = self.units;
+        let strict = self.strict(scope);
+        let Some(info) = self.analysis.scopes.get_mut(scope) else { return fail(at, Problem::Internal) };
+        let mut i = 0;
+        while i < info.decls.len() {
+            let other = info.decls[i];
+            if same_name(units, other.name, name) {
+
+                let sloppy_functions = !strict && kind == DeclKind::BlockFunction && other.kind == DeclKind::BlockFunction;
+                if (is_lexical(kind) || is_lexical(other.kind)) && !sloppy_functions {
+                    return fail(at, Problem::Redeclaration);
+                }
+                if kind == DeclKind::Function || kind == DeclKind::BlockFunction {
+                    info.decls[i].kind = kind;
+                    info.decls[i].node = node;
+                    info.decls[i].at = at;
+                }
+                return Ok(());
+            }
+            i += 1;
+        }
+        info.decls.push(Decl { name, kind, at, node, slot: 0, captured: false });
+        Ok(())
+    }
+
+    /// Declares a var-scoped name from `scope`: it is recorded in each block on the way to the function scope (for
+    /// the clash with their lexical declarations) and declared there.
+    fn declare_var(&mut self, scope: usize, name: Span, at: usize, node: usize, kind: DeclKind) -> Result<(), CompileError> {
+        let target = self.var_scope(scope);
+        let mut at_scope = scope;
+        let mut steps = 0;
+        while at_scope != target && at_scope != NONE && steps < 1_000_000 {
+            let parent = match self.analysis.scopes.get_mut(at_scope) {
+                Some(info) => {
+                    info.var_through.push((name, at));
+                    info.parent
+                }
+                None => NONE,
+            };
+            at_scope = parent;
+            steps += 1;
+        }
+        if let Some(info) = self.analysis.scopes.get_mut(target) {
+            info.var_through.push((name, at));
+        }
+        self.declare(target, name, kind, at, node)
+    }
+
+    /// The scope that receives the var declarations made in `scope`: the function's body scope if its
+    /// parameters have expressions, else the function, script, module or eval scope.
+    fn var_scope(&self, scope: usize) -> usize {
+        let mut at = scope;
+        let mut steps = 0;
+        while at != NONE && steps < 1_000_000 {
+            let Some(info) = self.analysis.scopes.get(at) else { return NONE };
+            match info.kind {
+                ScopeKind::Script | ScopeKind::Module | ScopeKind::Eval | ScopeKind::FunctionBody
+                | ScopeKind::Initializer => return at,
+                ScopeKind::Function => {
+                    return at;
+                }
+                _ => at = info.parent,
+            }
+            steps += 1;
+        }
+        NONE
+    }
+
+    /// The bound names of a binding target, declared in `scope` as `kind` (var-scoped kinds hoist).
+    fn declare_target(&mut self, scope: usize, target: usize, kind: DeclKind, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, target)?;
+        match node.tag {
+            Tag::Identifier => {
+                if kind == DeclKind::Var {
+                    self.declare_var(scope, span_of(&node), node.start, target, kind)
+                } else {
+                    self.declare(scope, span_of(&node), kind, node.start, target)
+                }
+            }
+            Tag::AssignmentPattern => {
+                self.declare_target(scope, node.a, kind, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::RestElement => self.declare_target(scope, node.a, kind, d),
+            Tag::ArrayPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let item = item_of(self.ast, node.a, i)?;
+                    if item != ast::NOTHING {
+                        self.declare_target(scope, item, kind, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::ObjectPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let item = item_of(self.ast, node.a, i)?;
+                    let property = node_of(self.ast, item)?;
+                    if property.flags & 0xff == ast::PROPERTY_SPREAD {
+                        self.declare_target(scope, property.a, kind, d)?;
+                    } else {
+                        if property.flags & ast::PROPERTY_COMPUTED != 0 {
+                            self.walk(property.a, scope, d)?;
+                        }
+                        self.declare_target(scope, property.b, kind, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => fail(node.start, Problem::Internal),
+        }
+    }
+
+    /// Records an identifier reference node in `scope`.
+    fn reference(&mut self, index: usize, scope: usize) -> Result<(), CompileError> {
+        let node = node_of(self.ast, index)?;
+        if let Some(slot) = self.analysis.reference_scope.get_mut(index) {
+            *slot = scope;
+        }
+        if span_is(self.units, span_of(&node), b"arguments") {
+            let function = self.arguments_function(scope);
+            if let Some(info) = self.analysis.scopes.get_mut(function) {
+                info.uses_arguments = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The function whose `arguments` a reference in `scope` means: the nearest non-arrow function.
+    fn arguments_function(&self, scope: usize) -> usize {
+        let mut at = self.function_of(scope);
+        let mut steps = 0;
+        while at != NONE && steps < 1_000_000 {
+            let Some(info) = self.analysis.scopes.get(at) else { return NONE };
+            if info.kind != ScopeKind::Function {
+                return NONE;
+            }
+            let arrow = match self.ast.get(info.node) {
+                Some(node) => node.flags & ast::FUNCTION_ARROW != 0,
+                None => false,
+            };
+            if !arrow {
+                return at;
+            }
+            at = match self.analysis.scopes.get(info.parent) {
+                Some(parent) => parent.function,
+                None => NONE,
+            };
+            steps += 1;
+        }
+        NONE
+    }
+
+    /// Walks the list `list` of nodes in `scope`.
+    fn walk_list(&mut self, list: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let count = count_of(self.ast, list)?;
+        let mut i = 0;
+        while i < count {
+            let item = item_of(self.ast, list, i)?;
+            if item != ast::NOTHING {
+                self.walk(item, scope, d)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Declares the hoisted and lexical declarations of a statement list directly in `scope` (its top-level
+    /// functions as `top_kind`), before the statements are walked.
+    fn declare_statements(&mut self, list: usize, scope: usize, top_kind: DeclKind, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let count = count_of(self.ast, list)?;
+        let mut i = 0;
+        while i < count {
+            let item = item_of(self.ast, list, i)?;
+            self.declare_statement(item, scope, top_kind, d)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The declaration that a statement of a list makes in its scope, if any.
+    fn declare_statement(&mut self, index: usize, scope: usize, top_kind: DeclKind, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, index)?;
+        match node.tag {
+            Tag::VariableDeclaration => {
+                if node.flags != ast::DECLARE_VAR {
+                    let kind = if node.flags == ast::DECLARE_CONST { DeclKind::Const } else { DeclKind::Let };
+                    let count = count_of(self.ast, node.a)?;
+                    let mut i = 0;
+                    while i < count {
+                        let declarator = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                        self.declare_names(scope, declarator.a, kind, d)?;
+                        i += 1;
+                    }
+                }
+                Ok(())
+            }
+            Tag::Function => {
+                if node.flags & ast::FUNCTION_DECLARATION != 0 && node.a != ast::NOTHING {
+                    let name = node_of(self.ast, node.a)?;
+                    let plain = node.flags & (ast::FUNCTION_ASYNC | ast::FUNCTION_GENERATOR) == 0;
+                    let kind = if top_kind == DeclKind::BlockFunction && (!plain || self.strict(scope)) {
+                        DeclKind::Let
+                    } else {
+                        top_kind
+                    };
+                    let kind = if kind == DeclKind::Let { DeclKind::BlockFunction } else { kind };
+                    self.declare(scope, span_of(&name), kind, name.start, index)?;
+                }
+                Ok(())
+            }
+            Tag::Class => {
+                if node.flags == 1 {
+                    if node.a != ast::NOTHING {
+                        let name = node_of(self.ast, node.a)?;
+                        self.declare(scope, span_of(&name), DeclKind::Class, name.start, index)?;
+                    }
+                }
+                Ok(())
+            }
+            Tag::ExportDeclaration | Tag::ExportDefault => self.declare_statement(node.a, scope, top_kind, d),
+            Tag::Import => {
+                let count = count_of(self.ast, node.b)?;
+                let mut i = 0;
+                while i < count {
+                    let specifier = node_of(self.ast, item_of(self.ast, node.b, i)?)?;
+                    let local = node_of(self.ast, specifier.b)?;
+                    self.declare(scope, span_of(&local), DeclKind::Import, local.start, specifier.b)?;
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Declares the names of a lexical declaration's target, without walking its initializers.
+    fn declare_names(&mut self, scope: usize, target: usize, kind: DeclKind, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, target)?;
+        match node.tag {
+            Tag::Identifier => self.declare(scope, span_of(&node), kind, node.start, target),
+            Tag::AssignmentPattern | Tag::RestElement => self.declare_names(scope, node.a, kind, d),
+            Tag::ArrayPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let item = item_of(self.ast, node.a, i)?;
+                    if item != ast::NOTHING {
+                        self.declare_names(scope, item, kind, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::ObjectPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let property = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                    let value = if property.flags & 0xff == ast::PROPERTY_SPREAD { property.a } else { property.b };
+                    self.declare_names(scope, value, kind, d)?;
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => fail(node.start, Problem::Internal),
+        }
+    }
+
+    /// Walks the binding target of a lexical declaration whose names are already declared: its defaults and
+    /// computed keys are expressions.
+    fn walk_target(&mut self, target: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, target)?;
+        match node.tag {
+            Tag::Identifier => Ok(()),
+            Tag::AssignmentPattern => {
+                self.walk_target(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::RestElement => self.walk_target(node.a, scope, d),
+            Tag::ArrayPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let item = item_of(self.ast, node.a, i)?;
+                    if item != ast::NOTHING {
+                        self.walk_target(item, scope, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::ObjectPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let property = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                    if property.flags & 0xff == ast::PROPERTY_SPREAD {
+                        self.walk_target(property.a, scope, d)?;
+                    } else {
+                        if property.flags & ast::PROPERTY_COMPUTED != 0 {
+                            self.walk(property.a, scope, d)?;
+                        }
+                        self.walk_target(property.b, scope, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => fail(node.start, Problem::Internal),
+        }
+    }
+
+    /// Walks an assignment target (the left of `=`, a for-in/of head): its identifiers are references.
+    fn walk_assignment_target(&mut self, target: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, target)?;
+        match node.tag {
+            Tag::AssignmentPattern => {
+                self.walk_assignment_target(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::RestElement => self.walk_assignment_target(node.a, scope, d),
+            Tag::ArrayPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let item = item_of(self.ast, node.a, i)?;
+                    if item != ast::NOTHING {
+                        self.walk_assignment_target(item, scope, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::ObjectPattern => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let property = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                    if property.flags & 0xff == ast::PROPERTY_SPREAD {
+                        self.walk_assignment_target(property.a, scope, d)?;
+                    } else {
+                        if property.flags & ast::PROPERTY_COMPUTED != 0 {
+                            self.walk(property.a, scope, d)?;
+                        }
+                        self.walk_assignment_target(property.b, scope, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => self.walk(target, scope, d),
+        }
+    }
+
+    /// Checks a block-like scope once its declarations are all known: no lexical name may also be a var name
+    /// declared in it or hoisted through it.
+    fn check_lexical_vs_var(&self, scope: usize) -> Result<(), CompileError> {
+        let Some(info) = self.analysis.scopes.get(scope) else { return fail(0, Problem::Internal) };
+        let mut i = 0;
+        while i < info.decls.len() {
+            let decl = info.decls[i];
+            if is_lexical(decl.kind) {
+                let mut k = 0;
+                while k < info.var_through.len() {
+                    let (name, at) = info.var_through[k];
+                    if same_name(self.units, decl.name, name) {
+                        let annex_b_catch = false;
+                        if !annex_b_catch {
+                            return fail(at, Problem::Redeclaration);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Walks a statement list that is a block's or a function body's: declares its lexical declarations in
+    /// `scope`, walks its statements, then checks the scope.
+    fn walk_body(&mut self, list: usize, scope: usize, top_kind: DeclKind, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        self.declare_statements(list, scope, top_kind, d)?;
+        self.walk_list(list, scope, d)?;
+        self.check_lexical_vs_var(scope)
+    }
+
+    /// Walks the node `index` in `scope`, opening the scopes it opens and recording its declarations and
+    /// references.
+    pub fn walk(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        if index == ast::NOTHING {
+            return Ok(());
+        }
+        let node = node_of(self.ast, index)?;
+        match node.tag {
+            Tag::Identifier => self.reference(index, scope),
+            Tag::This | Tag::Super | Tag::NewTarget => {
+                let function = self.function_of(scope);
+                if let Some(info) = self.analysis.scopes.get_mut(function) {
+                    info.uses_this = true;
+                }
+                Ok(())
+            }
+            Tag::Number | Tag::BigInt | Tag::String | Tag::RegExp | Tag::Null | Tag::True | Tag::False
+            | Tag::ImportMeta | Tag::Empty | Tag::Debugger | Tag::TemplateElement | Tag::PrivateName
+            | Tag::Break | Tag::Continue | Tag::Nothing => Ok(()),
+            Tag::Template => {
+                self.walk_list(node.b, scope, d)
+            }
+            Tag::TaggedTemplate => {
+                self.walk(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::Array | Tag::Sequence => self.walk_list(node.a, scope, d),
+            Tag::Object => self.walk_list(node.a, scope, d),
+            Tag::Property => {
+                let kind = node.flags & 0xff;
+                if kind == ast::PROPERTY_SPREAD {
+                    return self.walk(node.a, scope, d);
+                }
+                if node.flags & ast::PROPERTY_COMPUTED != 0 {
+                    self.walk(node.a, scope, d)?;
+                }
+                self.walk(node.b, scope, d)
+            }
+            Tag::ArrayPattern | Tag::ObjectPattern | Tag::AssignmentPattern | Tag::RestElement => {
+                self.walk_assignment_target(index, scope, d)
+            }
+            Tag::Assign => {
+                self.walk_assignment_target(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::Unary | Tag::Update | Tag::Spread | Tag::Await | Tag::Parenthesized | Tag::Throw
+            | Tag::ExpressionStatement | Tag::OptionalChain => self.walk(node.a, scope, d),
+            Tag::Yield | Tag::Return => self.walk(node.a, scope, d),
+            Tag::Binary | Tag::Logical | Tag::ComputedMember | Tag::PrivateIn | Tag::ImportCall => {
+                self.walk(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::Member | Tag::PrivateMember => self.walk(node.a, scope, d),
+            Tag::Conditional | Tag::If => {
+                self.walk(node.a, scope, d)?;
+                self.walk(node.b, scope, d)?;
+                self.walk(node.c, scope, d)
+            }
+            Tag::Call | Tag::New => {
+                self.walk(node.a, scope, d)?;
+                if node.b != NONE {
+                    self.walk_list(node.b, scope, d)?;
+                }
+                if node.tag == Tag::Call {
+                    self.note_direct_eval(&node, scope)?;
+                }
+                Ok(())
+            }
+            Tag::Function => self.walk_function(index, scope, d),
+            Tag::Class => self.walk_class(index, scope, d),
+            Tag::VariableDeclaration => {
+                let count = count_of(self.ast, node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let declarator = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                    if node.flags == ast::DECLARE_VAR {
+                        self.declare_target(scope, declarator.a, DeclKind::Var, d)?;
+                    } else {
+                        self.walk_target(declarator.a, scope, d)?;
+                    }
+                    self.walk(declarator.b, scope, d)?;
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::Declarator => fail(node.start, Problem::Internal),
+            Tag::Block => {
+                let block = self.new_scope(ScopeKind::Block, scope, index, self.strict(scope));
+                self.walk_body(node.a, block, DeclKind::BlockFunction, d)
+            }
+            Tag::StaticBlock => self.walk_list(node.a, scope, d),
+            Tag::Script | Tag::Module => self.walk_list(node.a, scope, d),
+            Tag::For => {
+                let head = self.new_scope(ScopeKind::For, scope, index, self.strict(scope));
+                self.declare_head(node.a, head, d)?;
+                self.walk(node.a, head, d)?;
+                self.walk(node.b, head, d)?;
+                self.walk(node.c, head, d)?;
+                self.walk(node.d, head, d)?;
+                self.check_lexical_vs_var(head)
+            }
+            Tag::ForIn | Tag::ForOf => {
+                let head = self.new_scope(ScopeKind::For, scope, index, self.strict(scope));
+                let left = node_of(self.ast, node.a)?;
+                if left.tag == Tag::VariableDeclaration {
+                    self.declare_head(node.a, head, d)?;
+                    self.walk(node.a, head, d)?;
+                } else {
+                    self.walk_assignment_target(node.a, scope, d)?;
+                }
+                // The iterated expression is evaluated with the head's bindings in their TDZ.
+                self.walk(node.b, head, d)?;
+                self.walk(node.c, head, d)?;
+                self.check_lexical_vs_var(head)
+            }
+            Tag::While | Tag::DoWhile => {
+                self.walk(node.a, scope, d)?;
+                self.walk(node.b, scope, d)
+            }
+            Tag::With => {
+                self.walk(node.a, scope, d)?;
+                let function = self.function_of(scope);
+                if let Some(info) = self.analysis.scopes.get_mut(function) {
+                    info.has_with = true;
+                }
+                let with = self.new_scope(ScopeKind::With, scope, index, false);
+                self.walk(node.b, with, d)
+            }
+            Tag::Switch => {
+                self.walk(node.a, scope, d)?;
+                let block = self.new_scope(ScopeKind::Switch, scope, index, self.strict(scope));
+                let count = count_of(self.ast, node.b)?;
+                let mut i = 0;
+                while i < count {
+                    let case = node_of(self.ast, item_of(self.ast, node.b, i)?)?;
+                    self.declare_statements(case.b, block, DeclKind::BlockFunction, d)?;
+                    i += 1;
+                }
+                let mut i = 0;
+                while i < count {
+                    let case = node_of(self.ast, item_of(self.ast, node.b, i)?)?;
+                    self.walk(case.a, block, d)?;
+                    self.walk_list(case.b, block, d)?;
+                    i += 1;
+                }
+                self.check_lexical_vs_var(block)
+            }
+            Tag::Case => fail(node.start, Problem::Internal),
+            Tag::Labeled => self.walk(node.b, scope, d),
+            Tag::Try => {
+                self.walk(node.a, scope, d)?;
+                if node.c != ast::NOTHING {
+                    let catch = self.new_scope(ScopeKind::Catch, scope, index, self.strict(scope));
+                    if node.b != ast::NOTHING {
+                        self.declare_target(catch, node.b, DeclKind::CatchParameter, d)?;
+                    }
+                    let handler = node_of(self.ast, node.c)?;
+                    // The catch block's own lexical declarations may not repeat the parameter's names.
+                    let block = self.new_scope(ScopeKind::Block, catch, node.c, self.strict(scope));
+                    self.declare_statements(handler.a, block, DeclKind::BlockFunction, d)?;
+                    self.check_catch(catch, block, node.b)?;
+                    self.walk_list(handler.a, block, d)?;
+                    self.check_lexical_vs_var(block)?;
+                    self.check_catch_vars(catch, node.b)?;
+                }
+                self.walk(node.d, scope, d)
+            }
+            Tag::Import => Ok(()),
+            Tag::ExportNamed | Tag::ExportAll => {
+                if node.tag == Tag::ExportNamed && node.b == ast::NOTHING {
+                    // `export { x }`: each local name is a reference of the module.
+                    let count = count_of(self.ast, node.a)?;
+                    let mut i = 0;
+                    while i < count {
+                        let specifier = node_of(self.ast, item_of(self.ast, node.a, i)?)?;
+                        self.reference(specifier.a, scope)?;
+                        i += 1;
+                    }
+                }
+                Ok(())
+            }
+            Tag::ExportDefault | Tag::ExportDeclaration => self.walk(node.a, scope, d),
+            Tag::ClassMember | Tag::ImportSpecifier | Tag::ExportSpecifier | Tag::ImportAttribute => {
+                fail(node.start, Problem::Internal)
+            }
+        }
+    }
+
+    /// A call `eval(…)` through the plain name `eval` may be a direct eval: every scope it can see then keeps its
+    /// bindings by name.
+    fn note_direct_eval(&mut self, call: &Node, scope: usize) -> Result<(), CompileError> {
+        let callee = node_of(self.ast, call.a)?;
+        if callee.tag == Tag::Identifier && span_is(self.units, span_of(&callee), b"eval") {
+            let function = self.function_of(scope);
+            if let Some(info) = self.analysis.scopes.get_mut(function) {
+                info.has_eval = true;
+                info.uses_arguments = true;
+                info.uses_this = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// A for statement's head declaration: `let` and `const` bind in the head scope; `var` hoists.
+    fn declare_head(&mut self, init: usize, head: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        if init == ast::NOTHING {
+            return Ok(());
+        }
+        let node = node_of(self.ast, init)?;
+        if node.tag == Tag::VariableDeclaration && node.flags != ast::DECLARE_VAR {
+            self.declare_statement(init, head, DeclKind::Let, d)?;
+        }
+        Ok(())
+    }
+
+    /// The catch parameter's names may not be lexically declared again in its block.
+    fn check_catch(&self, catch: usize, block: usize, parameter: usize) -> Result<(), CompileError> {
+        let _ = parameter;
+        let (Some(catch_info), Some(block_info)) = (self.analysis.scopes.get(catch), self.analysis.scopes.get(block)) else {
+            return fail(0, Problem::Internal);
+        };
+        let mut i = 0;
+        while i < block_info.decls.len() {
+            let decl = block_info.decls[i];
+            if is_lexical(decl.kind) {
+                let mut k = 0;
+                while k < catch_info.decls.len() {
+                    if same_name(self.units, catch_info.decls[k].name, decl.name) {
+                        return fail(decl.at, Problem::Redeclaration);
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A var in a catch block may repeat a simple catch parameter's name (Annex B.3.4) but not a pattern's, and
+    /// not as a for-of head (§B.3.4).
+    fn check_catch_vars(&self, catch: usize, parameter: usize) -> Result<(), CompileError> {
+        let Some(info) = self.analysis.scopes.get(catch) else { return fail(0, Problem::Internal) };
+        let simple_parameter = match self.ast.get(parameter) {
+            Some(node) => node.tag == Tag::Identifier,
+            None => true,
+        };
+        if simple_parameter {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < info.decls.len() {
+            let decl = info.decls[i];
+            let mut k = 0;
+            while k < info.var_through.len() {
+                let (name, at) = info.var_through[k];
+                if same_name(self.units, decl.name, name) {
+                    return fail(at, Problem::Redeclaration);
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A function: its scope, its own name for an expression, its parameters, `arguments`, its body.
+    fn walk_function(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, index)?;
+        let strict = node.flags & ast::FUNCTION_STRICT != 0;
+        let mut outer = scope;
+        if node.flags & ast::FUNCTION_EXPRESSION != 0 && node.a != ast::NOTHING {
+            // A named function expression binds its name in a scope of its own, around the function's.
+            let name_scope = self.new_scope(ScopeKind::Block, scope, node.a, strict);
+            let name = node_of(self.ast, node.a)?;
+            self.declare(name_scope, span_of(&name), DeclKind::SelfName, name.start, index)?;
+            outer = name_scope;
+        }
+        let kind = if node.flags & ast::FUNCTION_CLASS_FIELD_INIT != 0 { ScopeKind::Initializer } else { ScopeKind::Function };
+        let function = self.new_scope(kind, outer, index, strict);
+        // Parameters.
+        let count = count_of(self.ast, node.b)?;
+        let mut i = 0;
+        while i < count {
+            let parameter = item_of(self.ast, node.b, i)?;
+            self.declare_names(function, parameter, DeclKind::Parameter, d)?;
+            i += 1;
+        }
+        let mut i = 0;
+        while i < count {
+            let parameter = item_of(self.ast, node.b, i)?;
+            self.walk_target(parameter, function, d)?;
+            i += 1;
+        }
+        // The body: an expression, or statements whose vars go to the function scope, or to a scope of their own
+        // when the parameters have expressions, and whose lexical declarations go to a block scope.
+        if node.flags & ast::FUNCTION_EXPRESSION_BODY != 0 {
+            return self.walk_list(node.c, function, d);
+        }
+        let var_scope = if simple(node.flags) { function } else {
+            self.new_scope(ScopeKind::FunctionBody, function, NONE, strict)
+        };
+        let lexical = self.new_scope(ScopeKind::Block, var_scope, NONE, strict);
+        if let Some(info) = self.analysis.scopes.get_mut(function) {
+            info.var_scope = var_scope;
+            info.lexical = lexical;
+        }
+        // Top-level function declarations are var-scoped; the rest of the lexical declarations go to `lexical`.
+        self.declare_top_level(node.c, lexical, var_scope, d)?;
+        self.walk_list(node.c, lexical, d)?;
+        self.check_lexical_vs_var(lexical)?;
+        self.check_parameters_vs_lexical(function, lexical)
+    }
+
+    /// Declares a function body's, script's or module's statements: top-level function declarations in
+    /// `var_scope` as Function, and the lexical declarations in `lexical`.
+    fn declare_top_level(&mut self, list: usize, lexical: usize, var_scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let count = count_of(self.ast, list)?;
+        let mut i = 0;
+        while i < count {
+            let item = item_of(self.ast, list, i)?;
+            let mut node = node_of(self.ast, item)?;
+            let mut target = item;
+            if node.tag == Tag::ExportDeclaration || node.tag == Tag::ExportDefault {
+                target = node.a;
+                node = node_of(self.ast, target)?;
+            }
+            if node.tag == Tag::Function && node.flags & ast::FUNCTION_DECLARATION != 0 {
+                if node.a != ast::NOTHING {
+                    let name = node_of(self.ast, node.a)?;
+                    let kind = if self.scope_kind(var_scope) == ScopeKind::Module { DeclKind::Let } else { DeclKind::Function };
+                    let kind = if kind == DeclKind::Let { DeclKind::BlockFunction } else { kind };
+                    if kind == DeclKind::Function {
+                        self.declare_var(lexical, span_of(&name), name.start, target, DeclKind::Function)?;
+                    } else {
+                        self.declare(lexical, span_of(&name), kind, name.start, target)?;
+                    }
+                }
+            } else {
+                self.declare_statement(item, lexical, DeclKind::Let, d)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// No parameter name may be lexically declared again at the top of the body.
+    fn check_parameters_vs_lexical(&self, function: usize, lexical: usize) -> Result<(), CompileError> {
+        let (Some(parameters), Some(body)) = (self.analysis.scopes.get(function), self.analysis.scopes.get(lexical)) else {
+            return fail(0, Problem::Internal);
+        };
+        let mut i = 0;
+        while i < body.decls.len() {
+            let decl = body.decls[i];
+            let mut k = 0;
+            while k < parameters.decls.len() {
+                let parameter = parameters.decls[k];
+                if parameter.kind == DeclKind::Parameter && same_name(self.units, parameter.name, decl.name) {
+                    return fail(decl.at, Problem::Redeclaration);
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A class: its scope holds its own name (for its body) and its private names; its heritage is evaluated in
+    /// that scope with the name in its TDZ.
+    fn walk_class(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth, 0).map_err_problem()?;
+        let node = node_of(self.ast, index)?;
+        let class = self.new_scope(ScopeKind::Class, scope, index, true);
+        if node.a != ast::NOTHING {
+            let name = node_of(self.ast, node.a)?;
+            self.declare(class, span_of(&name), DeclKind::Const, name.start, index)?;
+        }
+        self.walk(node.b, class, d)?;
+        let count = count_of(self.ast, node.c)?;
+        let mut i = 0;
+        let mut p = 0;
+        while p < count {
+            let member = node_of(self.ast, item_of(self.ast, node.c, p)?)?;
+            if member.flags & ast::MEMBER_PRIVATE != 0 {
+                let key = node_of(self.ast, member.a)?;
+                self.declare(class, span_of(&key), DeclKind::Private, key.start, member.a)?;
+            }
+            p += 1;
+        }
+        while i < count {
+            let member = node_of(self.ast, item_of(self.ast, node.c, i)?)?;
+            if member.flags & ast::MEMBER_COMPUTED != 0 {
+                self.walk(member.a, class, d)?;
+            }
+            if member.flags & 0xff == ast::MEMBER_STATIC_BLOCK {
+                let block = node_of(self.ast, member.b)?;
+                let initializer = self.new_scope(ScopeKind::Initializer, class, member.b, true);
+                let lexical = self.new_scope(ScopeKind::Block, initializer, NONE, true);
+                if let Some(info) = self.analysis.scopes.get_mut(initializer) {
+                    info.var_scope = initializer;
+                    info.lexical = lexical;
+                }
+                self.declare_top_level(block.a, lexical, initializer, d)?;
+                self.walk_list(block.a, lexical, d)?;
+                self.check_lexical_vs_var(lexical)?;
+            } else {
+                self.walk(member.b, class, d)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn is_lexical(kind: DeclKind) -> bool {
+    kind == DeclKind::Let || kind == DeclKind::Const || kind == DeclKind::Class || kind == DeclKind::BlockFunction
+        || kind == DeclKind::Import || kind == DeclKind::CatchParameter || kind == DeclKind::SelfName
+}
+
+trait ProblemResult<T> {
+    fn map_err_problem(self) -> Result<T, CompileError>;
+}
+
+impl<T> ProblemResult<T> for Result<T, js_parser::SyntaxError> {
+    fn map_err_problem(self) -> Result<T, CompileError> {
+        match self {
+            Ok(value) => Ok(value),
+            Err(error) => fail(error.at, Problem::TooDeep),
+        }
+    }
+}
+
+/// What the root of the source is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    Script,
+    Module,
+    /// An eval's script: its var declarations go to the caller's var environment unless it is strict.
+    Eval,
+    /// A dynamic function's source, whose root is the Function node.
+    Function,
+}
+
+/// Analyzes the source whose root node is `root`: its scopes, their early errors, and where every binding lives.
+pub fn analyze(ast: &Ast, units: &[u16], root: usize, goal: Goal, strict: bool) -> Result<Analysis, CompileError> {
+    let count = ast.nodes.len();
+    let mut opens: Vec<usize> = Vec::new();
+    let mut reference_scope: Vec<usize> = Vec::new();
+    let mut resolution: Vec<Resolution> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        opens.push(NONE);
+        reference_scope.push(NONE);
+        resolution.push(Resolution::Unresolved);
+        i += 1;
+    }
+    let mut walker = Walker {
+        ast,
+        units,
+        analysis: Analysis { scopes: Vec::new(), opens, reference_scope, resolution, annex_b: Vec::new() },
+    };
+    let root_node = node_of(ast, root)?;
+    let kind = match goal {
+        Goal::Script | Goal::Function => ScopeKind::Script,
+        Goal::Module => ScopeKind::Module,
+        Goal::Eval => ScopeKind::Eval,
+    };
+    let top = walker.new_scope(kind, NONE, root, strict || goal == Goal::Module);
+    if goal == Goal::Function {
+        walker.walk(root, top, crate::MAX_DEPTH)?;
+    } else {
+        let lexical = walker.new_scope(ScopeKind::Block, top, NONE, strict || goal == Goal::Module);
+        if let Some(info) = walker.analysis.scopes.get_mut(top) {
+            info.var_scope = top;
+            info.lexical = lexical;
+        }
+        walker.declare_top_level(root_node.a, lexical, top, crate::MAX_DEPTH)?;
+        walker.walk_list(root_node.a, lexical, crate::MAX_DEPTH)?;
+        walker.check_lexical_vs_var(lexical)?;
+    }
+    annex_b(&mut walker)?;
+    resolve(&mut walker)?;
+    allocate(&mut walker.analysis, ast)?;
+    let Walker { ast: _, units: _, analysis } = walker;
+    Ok(analysis)
+}
+
+/// Annex B.3.3: in non-strict code, a plain function declared in a block also gets a var binding in its function
+/// (or script, or eval) when such a var would clash with no lexical declaration on the way and no parameter.
+fn annex_b(walker: &mut Walker) -> Result<(), CompileError> {
+    let mut s = 0;
+    while s < walker.analysis.scopes.len() {
+        let (kind, strict, parent, decl_count) = match walker.analysis.scopes.get(s) {
+            Some(info) => (info.kind, info.strict, info.parent, info.decls.len()),
+            None => return fail(0, Problem::Internal),
+        };
+        let is_block = kind == ScopeKind::Block || kind == ScopeKind::Switch;
+        if is_block && !strict && parent != NONE {
+            let var_scope = walker.var_scope(s);
+            let mut k = 0;
+            while k < decl_count {
+                let decl = match walker.analysis.scopes.get(s) {
+                    Some(info) => info.decls[k],
+                    None => return fail(0, Problem::Internal),
+                };
+                let plain = match walker.ast.get(decl.node) {
+                    Some(node) => node.tag == Tag::Function && node.flags & (ast::FUNCTION_ASYNC | ast::FUNCTION_GENERATOR) == 0,
+                    None => false,
+                };
+                // Only a block's own declaration: the top-level lexical scope of a function holds none.
+                let in_block = opens_node(&walker.analysis, s);
+                if decl.kind == DeclKind::BlockFunction && plain && in_block && hoistable(walker, s, var_scope, decl.name) {
+                    let var_index = declare_annex_b_var(walker, var_scope, decl)?;
+                    walker.analysis.annex_b.push((s, k, var_scope, var_index));
+                }
+                k += 1;
+            }
+        }
+        s += 1;
+    }
+    Ok(())
+}
+
+/// Whether `var name` in the block `block` would hoist to `var_scope` with no clash: no lexical declaration of it
+/// in a scope between them (a simple catch parameter does not clash, Annex B.3.4), and no parameter of that name.
+fn hoistable(walker: &Walker, block: usize, var_scope: usize, name: Span) -> bool {
+    let mut at = match walker.analysis.scopes.get(block) {
+        Some(info) => info.parent,
+        None => return false,
+    };
+    let mut steps = 0;
+    while at != NONE && steps < 1_000_000 {
+        let Some(info) = walker.analysis.scopes.get(at) else { return false };
+        let mut k = 0;
+        while k < info.decls.len() {
+            let decl = info.decls[k];
+            if same_name(walker.units, decl.name, name) {
+                let simple_catch = decl.kind == DeclKind::CatchParameter && match walker.ast.get(decl.node) {
+                    Some(node) => node.tag == Tag::Identifier,
+                    None => false,
+                };
+                if decl.kind == DeclKind::Parameter || (is_lexical(decl.kind) && !simple_catch) {
+                    return false;
+                }
+            }
+            k += 1;
+        }
+        if at == var_scope {
+            // The function scope's parameters, when the vars have a scope of their own.
+            if info.kind == ScopeKind::FunctionBody {
+                return hoistable_past_parameters(walker, info.parent, name);
+            }
+            return true;
+        }
+        at = info.parent;
+        steps += 1;
+    }
+    false
+}
+
+fn hoistable_past_parameters(walker: &Walker, function: usize, name: Span) -> bool {
+    let Some(info) = walker.analysis.scopes.get(function) else { return false };
+    let mut k = 0;
+    while k < info.decls.len() {
+        if info.decls[k].kind == DeclKind::Parameter && same_name(walker.units, info.decls[k].name, name) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The var binding of an Annex B.3.3 function in `var_scope`: an existing var-scoped one of that name, or a new
+/// Var. Returns its index.
+fn declare_annex_b_var(walker: &mut Walker, var_scope: usize, decl: Decl) -> Result<usize, CompileError> {
+    let units = walker.units;
+    let Some(info) = walker.analysis.scopes.get_mut(var_scope) else { return fail(decl.at, Problem::Internal) };
+    let mut k = 0;
+    while k < info.decls.len() {
+        if same_name(units, info.decls[k].name, decl.name) && !is_lexical(info.decls[k].kind) {
+            return Ok(k);
+        }
+        k += 1;
+    }
+    info.decls.push(Decl { name: decl.name, kind: DeclKind::Var, at: decl.at, node: decl.node, slot: 0, captured: false });
+    Ok(info.decls.len() - 1)
+}
+
+/// Whether the function-like scope `scope` lets a non-strict direct eval add vars to it.
+fn adds_eval_vars(info: &ScopeInfo) -> bool {
+    info.has_eval && !info.strict
+}
+
+/// Resolves each identifier reference to its declaration, marking the declarations that a nested function
+/// captures, or to a lookup by name at run time where a `with`, a non-strict eval or the global scope may answer.
+fn resolve(walker: &mut Walker) -> Result<(), CompileError> {
+    let count = walker.analysis.reference_scope.len();
+    let mut index = 0;
+    while index < count {
+        let scope = walker.analysis.reference_scope[index];
+        if scope != NONE {
+            let node = node_of(walker.ast, index)?;
+            let name = span_of(&node);
+            let found = resolve_name(walker, scope, name)?;
+            if let Some(slot) = walker.analysis.resolution.get_mut(index) {
+                *slot = found;
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn resolve_name(walker: &mut Walker, scope: usize, name: Span) -> Result<Resolution, CompileError> {
+    let is_arguments = span_is(walker.units, name, b"arguments");
+    let mut at = scope;
+    let mut crossed = false;
+    let mut steps = 0;
+    while at != NONE && steps < 1_000_000 {
+        let (kind, parent, decl_count, is_arrow, eval_vars) = match walker.analysis.scopes.get(at) {
+            Some(info) => {
+                let arrow = match walker.ast.get(info.node) {
+                    Some(node) => node.tag == Tag::Function && node.flags & ast::FUNCTION_ARROW != 0,
+                    None => false,
+                };
+                (info.kind, info.parent, info.decls.len(), arrow, adds_eval_vars(info))
+            }
+            None => return fail(0, Problem::Internal),
+        };
+        if kind == ScopeKind::With {
+            return Ok(Resolution::Dynamic);
+        }
+        if kind == ScopeKind::Script || kind == ScopeKind::Eval {
+            return Ok(Resolution::Dynamic);
+        }
+        let mut k = 0;
+        while k < decl_count {
+            let decl = match walker.analysis.scopes.get(at) {
+                Some(info) => info.decls[k],
+                None => return fail(0, Problem::Internal),
+            };
+            if decl.kind != DeclKind::Private && same_name(walker.units, decl.name, name) {
+                // The top-level lexical scope of a script is the global lexical environment.
+                let global_lexical = match walker.analysis.scopes.get(parent) {
+                    Some(info) => info.kind == ScopeKind::Script || info.kind == ScopeKind::Eval,
+                    None => false,
+                } && kind == ScopeKind::Block && !opens_node(&walker.analysis, at);
+                if global_lexical {
+                    return Ok(Resolution::Dynamic);
+                }
+                if crossed {
+                    if let Some(info) = walker.analysis.scopes.get_mut(at) {
+                        info.decls[k].captured = true;
+                    }
+                }
+                return Ok(Resolution::Binding(at, k));
+            }
+            k += 1;
+        }
+        if kind == ScopeKind::Function && is_arguments && !is_arrow {
+            // The function's own `arguments` object.
+            let Some(info) = walker.analysis.scopes.get_mut(at) else { return fail(0, Problem::Internal) };
+            info.uses_arguments = true;
+            info.decls.push(Decl { name, kind: DeclKind::Arguments, at: 0, node: NONE, slot: 0, captured: crossed });
+            return Ok(Resolution::Binding(at, info.decls.len() - 1));
+        }
+        if (kind == ScopeKind::Function || kind == ScopeKind::FunctionBody || kind == ScopeKind::Initializer) && eval_vars {
+            return Ok(Resolution::Dynamic);
+        }
+        if kind == ScopeKind::Function || kind == ScopeKind::Initializer {
+            crossed = true;
+        }
+        at = parent;
+        steps += 1;
+    }
+    Ok(Resolution::Dynamic)
+}
+
+/// Decides which scopes live on the heap and gives every binding its slot: a heap scope's bindings in declaration
+/// order, the others frame locals of their function.
+fn allocate(analysis: &mut Analysis, ast: &Ast) -> Result<(), CompileError> {
+    // A `with` or a direct eval reaches every scope around it by name.
+    let count = analysis.scopes.len();
+    let mut s = 0;
+    while s < count {
+        let reaches = match analysis.scopes.get(s) {
+            Some(info) => {
+                let function_reaches = match analysis.scopes.get(info.function) {
+                    Some(function) => function.has_eval || function.has_with,
+                    None => false,
+                };
+                info.kind == ScopeKind::With || function_reaches
+            }
+            None => false,
+        };
+        if reaches {
+            let mut at = s;
+            let mut steps = 0;
+            while at != NONE && steps < 1_000_000 {
+                let parent = match analysis.scopes.get_mut(at) {
+                    Some(info) => {
+                        info.dynamic = true;
+                        info.heap = true;
+                        info.parent
+                    }
+                    None => NONE,
+                };
+                at = parent;
+                steps += 1;
+            }
+        }
+        s += 1;
+    }
+    let mut s = 0;
+    while s < count {
+        let mapped_arguments = match analysis.scopes.get(s) {
+            Some(info) => info.kind == ScopeKind::Function && info.uses_arguments && !info.strict
+                && match ast.get(info.node) {
+                    Some(node) => node.flags & ast::FUNCTION_SIMPLE_PARAMETERS != 0 && node.flags & ast::FUNCTION_ARROW == 0,
+                    None => false,
+                },
+            None => false,
+        };
+        let Some(info) = analysis.scopes.get_mut(s) else { return fail(0, Problem::Internal) };
+        let mut captured = false;
+        let mut k = 0;
+        while k < info.decls.len() {
+            if info.decls[k].captured {
+                captured = true;
+            }
+            k += 1;
+        }
+        let mut has_private = false;
+        let mut k = 0;
+        while k < info.decls.len() {
+            if info.decls[k].kind == DeclKind::Private {
+                has_private = true;
+            }
+            k += 1;
+        }
+        if captured || mapped_arguments || has_private || info.kind == ScopeKind::Module {
+            info.heap = true;
+        }
+        s += 1;
+    }
+    // Slots: a heap scope numbers its own; the rest take their function's next frame locals.
+    let mut s = 0;
+    while s < count {
+        let (heap, function) = match analysis.scopes.get(s) {
+            Some(info) => (info.heap, info.function),
+            None => return fail(0, Problem::Internal),
+        };
+        let decls = match analysis.scopes.get(s) {
+            Some(info) => info.decls.len(),
+            None => 0,
+        };
+        let mut k = 0;
+        while k < decls {
+            let slot = if heap {
+                k as u32
+            } else {
+                let Some(owner) = analysis.scopes.get_mut(function) else { return fail(0, Problem::Internal) };
+                let local = owner.locals;
+                owner.locals = local + 1;
+                local
+            };
+            if let Some(info) = analysis.scopes.get_mut(s) {
+                info.decls[k].slot = slot;
+            }
+            k += 1;
+        }
+        s += 1;
+    }
+    Ok(())
+}
+
+/// Whether the scope `scope` is opened by a node of the source (a block, not a body's top level).
+fn opens_node(analysis: &Analysis, scope: usize) -> bool {
+    match analysis.scopes.get(scope) {
+        Some(info) => info.node != NONE,
+        None => false,
+    }
+}

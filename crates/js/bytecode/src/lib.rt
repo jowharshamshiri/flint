@@ -1,0 +1,412 @@
+//! The bytecode of the JavaScript engine: what the compiler emits and the interpreter runs (docs/specification.md
+//! §9 F05, D04: no JIT). A unit holds the code of a Script, Module, eval or dynamic function and of every function
+//! nested in it, and the constants they share.
+//!
+//! The machine is a stack machine. A frame has its locals (parameters, temporaries, and the bindings that no closure
+//! captures and no `eval` or `with` can reach) and an operand stack; captured and dynamically reachable bindings
+//! live in environments on the heap, which `PushScope` creates from a scope's template. Each op below gives its
+//! operands and its effect on the stack, written `[before] → [after]` for the top of the stack. An op that may run
+//! user code (a getter, a proxy trap, `valueOf`) is marked (user).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    // ---- Values
+    /// [] → [undefined], and likewise for the others.
+    Undefined,
+    Null,
+    True,
+    False,
+    /// [] → [the empty marker]: an array hole, or a binding before its initialization.
+    Empty,
+    /// [] → [the Number with these bits].
+    Number(u64),
+    /// [] → [the unit's string `id`].
+    String(u32),
+    /// [] → [the unit's BigInt `id`].
+    BigInt(u32),
+    /// [] → [a new RegExp object of the unit's literal `id`].
+    RegExp(u32),
+    /// [] → [the template object of the unit's template `id`, made once per realm].
+    TemplateObject(u32),
+    /// [] → [a closure of the unit's code `id` over the current environment].
+    Closure(u32),
+
+    // ---- Stack
+    Pop,
+    /// [a] → [a, a]
+    Dup,
+    /// [a, b] → [a, b, a, b]
+    Dup2,
+    /// [a, b] → [b, a]
+    Swap,
+    /// [a, b, c] → [c, a, b]
+    Rotate3,
+    /// [a, b, c, d] → [d, a, b, c]
+    Rotate4,
+    /// [… x0 … xn] → [… x0 … xn, x0]: a copy of the value `n` below the top.
+    Pick(u32),
+
+    // ---- Bindings
+    /// [] → [local `n`]
+    GetLocal(u32),
+    /// [v] → [v], and local `n` = v.
+    SetLocal(u32),
+    /// [] → [local `n`], or a ReferenceError naming string `name` if it is not yet initialized.
+    GetLocalChecked(u32, u32),
+    /// Throws a ReferenceError naming string `name` if local `n` is not yet initialized.
+    CheckLocal(u32, u32),
+    /// Pushes a new environment of the unit's scope `id`, its bindings empty or undefined as the scope says.
+    PushScope(u32),
+    PopScope,
+    /// Replaces the current environment by a copy of it: a for loop's next iteration of its `let` bindings.
+    CopyScope,
+    /// [] → [slot `slot` of the environment `hops` out].
+    GetScoped(u32, u32),
+    /// [v] → [v], and that slot = v.
+    SetScoped(u32, u32),
+    /// As GetScoped, or a ReferenceError naming string `name` if the binding is not yet initialized.
+    GetScopedChecked(u32, u32, u32),
+    /// Throws a ReferenceError naming string `name` if that binding is not yet initialized.
+    CheckScoped(u32, u32, u32),
+    /// [] → [the value of the name string `name`, resolved through the environments at run time] (user).
+    GetName(u32),
+    /// [] → [the value of name `name`, or undefined if it resolves to nothing] (for `typeof`) (user).
+    GetNameOrUndefined(u32),
+    /// [v] → [v], and assigns name `name` (user); a strict unit throws if it resolves to nothing.
+    SetName(u32),
+    /// [] → [delete name `name`].
+    DeleteName(u32),
+    /// [] → [function, this]: name `name` for a call, with its `with` object as `this` (user).
+    GetNameForCall(u32),
+    /// [] → [] Throws a TypeError for an assignment to the constant named string `name`.
+    ThrowConstAssignment(u32),
+
+    // ---- Declarations
+    /// GlobalDeclarationInstantiation (§16.1.7) of the unit's declarations `id`.
+    DeclareGlobals(u32),
+    /// EvalDeclarationInstantiation (§19.2.1.3) of the unit's declarations `id`.
+    DeclareEval(u32),
+
+    // ---- Properties
+    /// [object] → [object.name] (user).
+    GetProperty(u32),
+    /// [object] → [object, object.name] (user): a method and its receiver.
+    GetMethod(u32),
+    /// [object, key] → [object[key]] (user).
+    GetElement,
+    /// [object, key] → [object, object[key]] (user).
+    GetElementMethod,
+    /// [object, value] → [value], and object.name = value (user).
+    SetProperty(u32),
+    /// [object, key, value] → [value], and object[key] = value (user).
+    SetElement,
+    /// [object] → [delete object.name] (user).
+    DeleteProperty(u32),
+    /// [object, key] → [delete object[key]] (user).
+    DeleteElement,
+    /// [key, object] → [key in object] (user).
+    In,
+    /// [value] → [ToPropertyKey(value)] (user).
+    ToPropertyKey,
+    /// [object] → [object.#name], name string `name` resolved in the class environments (user: none, but throws).
+    GetPrivate(u32),
+    /// [object, value] → [value], and object.#name = value.
+    SetPrivate(u32),
+    /// [object] → [#name in object].
+    PrivateIn(u32),
+    /// [this] → [] Adds the private field or method of the class member `id` to `this`, from the current class.
+    AddPrivate(u32),
+    /// [super key] → [the home object's prototype's property, with `this` as the receiver] (user).
+    GetSuper,
+    /// [super key, value] → [value] (user).
+    SetSuper,
+
+    // ---- Literals
+    /// [] → [a new ordinary object].
+    NewObject,
+    /// [] → [a new empty array].
+    NewArray,
+    /// [object, value] → [object], defining object.name as a data property.
+    DefineField(u32),
+    /// [object, key, value] → [object], defining object[key] as a data property.
+    DefineElement,
+    /// [object, function] → [object], defining a getter (`kind` 1), setter (2) or method (0) named `name`, enumerable
+    /// as the flag `enumerable` says.
+    DefineMethod(u32, u32, bool),
+    /// [object, key, function] → [object], the same with a computed key.
+    DefineMethodElement(u32, bool),
+    /// [array, value] → [array], appending.
+    Append,
+    /// [array] → [array], appending a hole.
+    AppendHole,
+    /// [array, iterable] → [array], appending what the iterable yields (user).
+    AppendSpread,
+    /// [object, source] → [object], copying the source's own enumerable properties, less the strings and symbols
+    /// that the array `excluded` holds if it is not undefined: [object, source, excluded] → [object] when `excluding`
+    /// (user).
+    CopyDataProperties(bool),
+    /// [object, value] → [object]: `__proto__: value` in a literal.
+    SetPrototypeOf,
+    /// [function, key] → [function]: SetFunctionName from a computed key, with the prefix `prefix` (0 none, 1
+    /// "get", 2 "set").
+    SetFunctionName(u32),
+    /// [function, object] → [function]: makes `object` the function's home object, for `super`.
+    SetHomeObject,
+
+    // ---- Classes
+    /// [heritage or empty] → [constructor, prototype]: ClassDefinitionEvaluation's start (§15.7.14) with the
+    /// constructor code `id` (u32::MAX for a default one), whose `derived` says if there is a heritage (user).
+    CreateClass(u32, bool),
+    /// [constructor] → [constructor]: records the class element initializer function on the stack under it:
+    /// [constructor, initializer] → [constructor], to run on each instance as it is constructed.
+    SetFieldInitializer,
+    /// [constructor] → [] Ends the class: its private methods and brand.
+    FinishClass,
+
+    // ---- Calls
+    /// [callee, this, a1 … an] → [result] (user).
+    Call(u32),
+    /// [callee, this, array] → [result] (user).
+    CallSpread,
+    /// As Call, in a tail position of strict code: the frame is replaced (§15.10).
+    TailCall(u32),
+    /// [callee, a1 … an] → [result]: `new` (user).
+    Construct(u32),
+    /// [callee, array] → [result] (user).
+    ConstructSpread,
+    /// [a1 … an] → [result]: `super(…)` in a derived constructor, binding `this` (user).
+    SuperCall(u32),
+    /// [array] → [result] (user).
+    SuperCallSpread,
+    /// [callee, this, a1 … an] → [result]: a direct eval if the callee is %eval%, else a plain call (user).
+    CallEval(u32),
+    /// [specifier, options] → [promise]: `import(…)`.
+    ImportCall,
+    /// [value] → returns from the frame.
+    Return,
+    /// [value] → throws.
+    Throw,
+    /// Throws a ReferenceError (`kind` 0), TypeError (1) or SyntaxError (2) with the message string `message`.
+    ThrowError(u32, u32),
+
+    // ---- Operators
+    /// [a, b] → [a op b] (user, by ToPrimitive and the like).
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Exponent,
+    ShiftLeft,
+    ShiftRight,
+    ShiftRightUnsigned,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Equal,
+    NotEqual,
+    StrictEqual,
+    StrictNotEqual,
+    Less,
+    Greater,
+    LessEqual,
+    GreaterEqual,
+    /// [value, target] → [value instanceof target] (user).
+    Instanceof,
+    /// [a] → [op a] (user).
+    Negate,
+    BitNot,
+    /// [a] → [ToNumber(a)] (user).
+    ToNumber,
+    /// [a] → [ToNumeric(a)] (user).
+    ToNumeric,
+    /// [a] → [ToNumeric(a) + 1] and [ToNumeric(a) - 1] (user).
+    Increment,
+    Decrement,
+    Not,
+    Typeof,
+    /// [a] → [ToString(a)] (user).
+    ToStringValue,
+    /// [a] → [ToObject(a)], a TypeError for undefined and null.
+    ToObject,
+    /// [a] → [a], a TypeError naming string `name` if a is undefined or null.
+    RequireObjectCoercible(u32),
+
+    // ---- Control
+    Jump(u32),
+    /// [v] → [] and jumps if v is truthy / falsy.
+    JumpIfTrue(u32),
+    JumpIfFalse(u32),
+    /// [v] → [v] and jumps if v is undefined or null / is not.
+    JumpIfNullish(u32),
+    JumpIfNotNullish(u32),
+    /// [v] → [v] and jumps if v is undefined / is not.
+    JumpIfUndefined(u32),
+    JumpIfNotUndefined(u32),
+
+    // ---- Iteration
+    /// [object] → [iterator, next] (user).
+    GetIterator,
+    /// [object] → [iterator, next], async or from a sync one (user).
+    GetAsyncIterator,
+    /// [iterator, next] → [iterator, next, result] (user); a TypeError if the result is not an object.
+    IteratorNext,
+    /// [iterator, next, result] → [iterator, next, value], and jumps to `done` if result.done is true (user).
+    IteratorStep(u32),
+    /// [iterator, next] → [] Calls iterator.return, if any (user).
+    IteratorClose,
+    /// [object] → [enumerator]: for-in's key enumeration (user, through a proxy).
+    ForInStart,
+    /// [enumerator] → [enumerator, key], or jumps to `done` with [enumerator] (user).
+    ForInNext(u32),
+
+    // ---- Functions and generators
+    /// [] → [this], a ReferenceError if a derived constructor's `this` is not yet bound.
+    This,
+    /// [] → [new.target]
+    NewTarget,
+    /// [] → [import.meta]
+    ImportMeta,
+    /// [] → [the function being run]
+    Callee,
+    /// [] → [an arguments object]: `mapped` for sloppy functions with simple parameters.
+    Arguments(bool),
+    /// [] → [an array of the arguments from index `n` on].
+    RestArguments(u32),
+    /// [] → [argument `n`, or undefined].
+    Argument(u32),
+    /// [] → [a new private name with the description string `name`].
+    NewPrivateName(u32),
+    /// [] → [the computed key `n` of the class whose instance initializer is running].
+    FieldKey(u32),
+    /// [object, name] → [object.#name] (a TypeError if it has no such private element; user: a getter).
+    GetPrivateValue,
+    /// [object, name, value] → [value] (user: a setter).
+    SetPrivateValue,
+    /// [name, object] → [#name in object].
+    PrivateInValue,
+    /// [object, name, value] → []: adds a private field (a TypeError if already there).
+    AddPrivateField,
+    /// [object, name, function] → []: adds a private method (`kind` 0), getter (1) or setter (2), or for `kind`
+    /// 3 records it on the class to add to each instance.
+    AddPrivateMethod(u32),
+    /// [object, key, value] → []: CreateDataPropertyOrThrow, for a public class field.
+    DefineClassField,
+    /// [value] → [received]: suspends a generator, yielding value; resumes with what next/throw/return gives.
+    Yield,
+    /// [iterable] → [result]: `yield*` (user).
+    YieldDelegate,
+    /// [value] → [resolved value]: suspends an async function until the promise settles (user).
+    Await,
+    /// Suspends a new generator before its body runs.
+    InitialYield,
+    Debugger,
+}
+
+/// What a scope's binding starts as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// `var`, parameters, functions: undefined.
+    Var,
+    /// `let` and `class`: empty until initialized.
+    Let,
+    /// `const`: empty until initialized, and read-only after.
+    Const,
+    /// A function expression's own name: read-only, assignments ignored or thrown in strict code.
+    FunctionName,
+}
+
+/// A scope whose bindings live in a heap environment: their names (string ids) and kinds, in slot order.
+#[derive(Clone)]
+pub struct Scope {
+    pub names: Vec<u32>,
+    pub kinds: Vec<Binding>,
+    /// Whether `eval` or `with` can reach it by name, so names are kept for lookups at run time.
+    pub dynamic: bool,
+}
+
+/// An exception handler: a throw from an op in [start, end) jumps to `target`, with the operand stack cut to
+/// `stack` values and the environment chain to `scopes` environments above the frame's first.
+#[derive(Clone, Copy)]
+pub struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    pub stack: u32,
+    pub scopes: u32,
+}
+
+/// The kind of a function's code, from the `ast::FUNCTION_*` flags it was compiled from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Script,
+    Module,
+    Eval,
+    Normal,
+    Arrow,
+    Method,
+    Getter,
+    Setter,
+    ClassConstructor,
+    DerivedConstructor,
+    ClassFieldInitializer,
+    StaticBlock,
+}
+
+/// One function's code.
+#[derive(Clone)]
+pub struct Code {
+    pub ops: Vec<Op>,
+    pub handlers: Vec<Handler>,
+    pub kind: Kind,
+    pub strict: bool,
+    pub is_async: bool,
+    pub generator: bool,
+    /// The name string of the function, or u32::MAX.
+    pub name: u32,
+    /// The number of formal parameters before the first default or rest (its `length`).
+    pub length: u32,
+    pub locals: u32,
+    /// The scope that holds the function's own bindings if any are captured, or u32::MAX.
+    pub scope: u32,
+    /// The source text span of the function, for Function.prototype.toString.
+    pub source_start: u32,
+    pub source_end: u32,
+    /// The most operand stack values the code holds at once.
+    pub stack: u32,
+}
+
+/// A declaration of a Script or eval for its instantiation: var names, function declarations (name and code id),
+/// and lexical names with whether each is const.
+#[derive(Clone)]
+pub struct Declarations {
+    pub vars: Vec<u32>,
+    pub functions: Vec<(u32, u32)>,
+    pub lexicals: Vec<(u32, bool)>,
+}
+
+/// A template's strings: raw, and cooked (`None` where an escape was not valid).
+#[derive(Clone)]
+pub struct Template {
+    pub raw: Vec<u32>,
+    pub cooked: Vec<Option<u32>>,
+}
+
+/// A compiled unit: the code of the top-level source (`codes[0]`) and of every function in it, with the constants.
+#[derive(Clone)]
+pub struct Unit {
+    pub codes: Vec<Code>,
+    pub strings: Vec<Vec<u16>>,
+    /// BigInt literals: digit values most significant first, and their radix.
+    pub bigints: Vec<(Vec<u8>, u32)>,
+    /// RegExp literals: pattern and flags strings.
+    pub regexps: Vec<(u32, u32)>,
+    pub templates: Vec<Template>,
+    pub scopes: Vec<Scope>,
+    pub declarations: Vec<Declarations>,
+}
