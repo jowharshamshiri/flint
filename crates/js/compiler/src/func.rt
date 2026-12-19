@@ -1,0 +1,546 @@
+//! Code generation for functions and classes: closures, each function's own code with its declaration
+//! instantiation (ECMA-262 §10.2.11), class definitions (§15.7.14) and static blocks.
+
+use crate::emit::{Emitter, Name, Store, internal, new_code, new_state};
+use crate::scope::{DeclKind, NONE, ScopeKind};
+use crate::{CompileError, deeper, index32};
+use js_bytecode::{Code, Kind, Op};
+use js_lexer::Span;
+use js_parser::ast::{self, Tag};
+use std::vec::Vec;
+
+/// A static element of a class, defined after the class binding is initialized: a field (its member node and the
+/// local holding its key) or a static block (its member node).
+#[derive(Clone, Copy)]
+enum Static {
+    Field(usize, u32),
+    Block(usize),
+}
+
+fn function_kind(flags: u32) -> Kind {
+    if flags & ast::FUNCTION_ARROW != 0 {
+        Kind::Arrow
+    } else if flags & ast::FUNCTION_CLASS_FIELD_INIT != 0 {
+        Kind::ClassFieldInitializer
+    } else if flags & ast::FUNCTION_CONSTRUCTOR != 0 {
+        if flags & ast::FUNCTION_DERIVED != 0 { Kind::DerivedConstructor } else { Kind::ClassConstructor }
+    } else if flags & ast::FUNCTION_GETTER != 0 {
+        Kind::Getter
+    } else if flags & ast::FUNCTION_SETTER != 0 {
+        Kind::Setter
+    } else if flags & ast::FUNCTION_METHOD != 0 {
+        Kind::Method
+    } else {
+        Kind::Normal
+    }
+}
+
+impl<'a> Emitter<'a> {
+    /// Reserves a code id, to be filled when the code is compiled.
+    fn reserve_code(&mut self) -> Result<u32, CompileError> {
+        let id = index32(self.unit.codes.len())?;
+        self.unit.codes.push(new_code(Kind::Normal, true));
+        Ok(id)
+    }
+
+    fn store_code(&mut self, id: u32, code: Code) -> Result<(), CompileError> {
+        let Some(slot) = self.unit.codes.get_mut(id as usize) else { return internal() };
+        *slot = code;
+        Ok(())
+    }
+
+    /// Pushes a closure of the Function node `index`, which stands in `scope`, named by NamedEvaluation's `name`
+    /// when it has none of its own. A named function expression's own name gets an environment of its own around
+    /// the closure (§15.2.5) when anything captures it.
+    pub fn closure(&mut self, index: usize, scope: usize, name: Name, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let static_name = match name {
+            Name::Static(id) => Some(id),
+            _ => None,
+        };
+        let own_name = if node.a != ast::NOTHING { Some(self.name_of(node.a)?) } else { static_name };
+        let name_scope = if node.flags & ast::FUNCTION_EXPRESSION != 0 && node.a != ast::NOTHING { self.opens(node.a) } else { NONE };
+        let id = self.function(index, own_name, None, d)?;
+        if name_scope != NONE && self.pushes(name_scope) {
+            self.enter_scope(name_scope)?;
+            self.emit(Op::Closure(id), 1)?;
+            self.store_binding(name_scope, 0, name_scope, Store::Lexical)?;
+            self.leave_scope(name_scope)?;
+        } else {
+            self.emit(Op::Closure(id), 1)?;
+        }
+        if name == Name::Computed && node.a == ast::NOTHING {
+            self.emit(Op::Pick(1), 1)?;
+            self.emit(Op::SetFunctionName, -1)?;
+        }
+        Ok(())
+    }
+
+    /// The number of formal parameters before the first one with a default or a rest (ExpectedArgumentCount).
+    fn expected_arguments(&self, list: usize) -> Result<u32, CompileError> {
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let parameter = self.node(self.item(list, i)?)?;
+            if parameter.tag == Tag::AssignmentPattern || parameter.tag == Tag::RestElement {
+                return index32(i);
+            }
+            i += 1;
+        }
+        index32(count)
+    }
+
+    /// Compiles the Function node `index` into a code of the unit and returns its id. `name` is its name string;
+    /// `source` overrides its source text span (a class constructor's is the class's).
+    pub fn function(&mut self, index: usize, name: Option<u32>, source: Option<Span>, depth: u32) -> Result<u32, CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let flags = node.flags;
+        let scope = self.opens(index);
+        if scope == NONE {
+            return internal();
+        }
+        let (locals, var_scope, lexical) = match self.analysis.scopes.get(scope) {
+            Some(info) => (info.locals, info.var_scope, info.lexical),
+            None => return internal(),
+        };
+        let id = self.reserve_code()?;
+        let mut code = new_code(function_kind(flags), flags & ast::FUNCTION_STRICT != 0);
+        code.is_async = flags & ast::FUNCTION_ASYNC != 0;
+        code.generator = flags & ast::FUNCTION_GENERATOR != 0;
+        code.name = match name {
+            Some(name) => name,
+            None => u32::MAX,
+        };
+        code.length = self.expected_arguments(node.b)?;
+        let span = match source {
+            Some(span) => span,
+            None => Span { start: node.start, end: node.end },
+        };
+        code.source_start = index32(span.start)?;
+        code.source_end = index32(span.end)?;
+        self.functions.push(new_state(code, scope, locals));
+        self.function_body(index, scope, var_scope, lexical, d)?;
+        let Some(state) = self.functions.pop() else { return internal() };
+        let crate::emit::FunctionState { code, scope: _, scopes: _, stack: _, targets: _, exits: _, pending_labels: _,
+            next_local: _, return_local: _, completion: _ } = state;
+        self.store_code(id, code)?;
+        Ok(id)
+    }
+
+    /// FunctionDeclarationInstantiation and the body.
+    fn function_body(&mut self, index: usize, scope: usize, var_scope: usize, lexical: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let flags = node.flags;
+        let strict = flags & ast::FUNCTION_STRICT != 0;
+        let simple = flags & ast::FUNCTION_SIMPLE_PARAMETERS != 0;
+        let arrow = flags & ast::FUNCTION_ARROW != 0;
+        if self.has_env(scope) {
+            let id = self.scope_id(scope)?;
+            let state = self.current()?;
+            state.code.scope = id;
+        }
+        self.enter_scope(scope)?;
+        if !self.has_env(scope) && !simple {
+            // Frame-local parameters start in their TDZ when parameters have expressions.
+            let count = match self.analysis.scopes.get(scope) {
+                Some(info) => info.decls.len(),
+                None => return internal(),
+            };
+            let mut k = 0;
+            while k < count {
+                let decl = self.decl(scope, k)?;
+                if decl.kind == DeclKind::Parameter {
+                    self.emit(Op::Empty, 1)?;
+                    self.store_local(decl.slot)?;
+                }
+                k += 1;
+            }
+        }
+        // `arguments` (§10.2.11 step 22): mapped for non-strict functions with simple parameters.
+        let count = match self.analysis.scopes.get(scope) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(scope, k)?;
+            if decl.kind == DeclKind::Arguments && !arrow {
+                let mapped = !strict && simple && self.has_env(scope);
+                if mapped {
+                    let slots = self.parameter_slots(node.b, scope)?;
+                    let state = self.current()?;
+                    state.code.parameter_slots = slots;
+                }
+                self.emit(Op::Arguments(mapped), 1)?;
+                self.store_binding(scope, k, scope, Store::Lexical)?;
+                self.emit(Op::Pop, -1)?;
+            }
+            k += 1;
+        }
+        self.parameters(node.b, scope, simple, d)?;
+        if var_scope != NONE && var_scope != scope {
+            // The vars of a function whose parameters have expressions: those named like a parameter start with
+            // its value (§10.2.11 step 28.f).
+            self.enter_scope(var_scope)?;
+            let count = match self.analysis.scopes.get(var_scope) {
+                Some(info) => info.decls.len(),
+                None => return internal(),
+            };
+            let mut k = 0;
+            while k < count {
+                let decl = self.decl(var_scope, k)?;
+                if decl.kind == DeclKind::Var {
+                    let parameters = match self.analysis.scopes.get(scope) {
+                        Some(info) => info.decls.len(),
+                        None => return internal(),
+                    };
+                    let mut p = 0;
+                    while p < parameters {
+                        let parameter = self.decl(scope, p)?;
+                        if (parameter.kind == DeclKind::Parameter || parameter.kind == DeclKind::Arguments)
+                            && js_parser::same_name(self.units, parameter.name, decl.name)
+                        {
+                            self.load_binding(scope, p, var_scope)?;
+                            self.store_binding(var_scope, k, var_scope, Store::Lexical)?;
+                            self.emit(Op::Pop, -1)?;
+                        }
+                        p += 1;
+                    }
+                }
+                k += 1;
+            }
+        }
+        if node.flags & ast::FUNCTION_EXPRESSION_BODY != 0 {
+            if flags & ast::FUNCTION_GENERATOR != 0 {
+                return internal();
+            }
+            let body = self.item(node.c, 0)?;
+            if flags & ast::FUNCTION_CLASS_FIELD_INIT != 0 && self.is_anonymous_definition(body)? {
+                // A field's anonymous function or class is named by the field (§15.7.10 step 1.a).
+                self.emit(Op::FieldInitializerName, 1)?;
+                self.named(body, scope, Name::Computed, d)?;
+                self.emit(Op::Swap, 0)?;
+                self.emit(Op::Pop, -1)?;
+            } else {
+                self.expression(body, scope, d)?;
+            }
+            self.emit(Op::Return, -1)?;
+            return Ok(());
+        }
+        let body_scope = if lexical == NONE { scope } else { lexical };
+        self.enter_scope(body_scope)?;
+        if var_scope != NONE {
+            self.hoist_functions(var_scope, body_scope, d)?;
+        }
+        if body_scope != var_scope {
+            self.hoist_functions(body_scope, body_scope, d)?;
+        }
+        if flags & ast::FUNCTION_GENERATOR != 0 {
+            self.emit(Op::InitialYield, 0)?;
+        }
+        self.statements(node.c, body_scope, d)?;
+        self.emit(Op::Undefined, 1)?;
+        self.emit(Op::Return, -1)?;
+        Ok(())
+    }
+
+    /// For a mapped `arguments` object: each formal parameter's slot in the function's environment, u32::MAX for
+    /// one that a later parameter of the same name hides.
+    fn parameter_slots(&self, list: usize, scope: usize) -> Result<Vec<u32>, CompileError> {
+        let count = self.count(list)?;
+        let mut slots: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < count {
+            let parameter = self.node(self.item(list, i)?)?;
+            if parameter.tag != Tag::Identifier {
+                return internal();
+            }
+            let name = Span { start: parameter.a, end: parameter.b };
+            let k = self.find_decl(scope, name)?;
+            slots.push(self.decl(scope, k)?.slot);
+            // An earlier parameter of the same name is hidden by this one.
+            let mut j = 0;
+            while j < i {
+                let earlier = self.node(self.item(list, j)?)?;
+                if js_parser::same_name(self.units, Span { start: earlier.a, end: earlier.b }, name) {
+                    if let Some(slot) = slots.get_mut(j) {
+                        *slot = u32::MAX;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(slots)
+    }
+
+    /// Binds the formal parameters (IteratorBindingInitialization of the formals, §10.2.11 steps 25 to 27).
+    fn parameters(&mut self, list: usize, scope: usize, simple: bool, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.item(list, i)?;
+            let parameter = self.node(item)?;
+            let position = index32(i)?;
+            if simple {
+                self.emit(Op::Argument(position), 1)?;
+                self.store_name(item, scope, Store::Lexical)?;
+                self.emit(Op::Pop, -1)?;
+            } else if parameter.tag == Tag::RestElement {
+                self.emit(Op::RestArguments(position), 1)?;
+                self.bind_pattern(parameter.a, scope, Store::Lexical, d)?;
+            } else if parameter.tag == Tag::AssignmentPattern {
+                self.emit(Op::Argument(position), 1)?;
+                self.default_value(parameter.a, parameter.b, scope, d)?;
+                self.bind_pattern(parameter.a, scope, Store::Lexical, d)?;
+            } else {
+                self.emit(Op::Argument(position), 1)?;
+                self.bind_pattern(item, scope, Store::Lexical, d)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Compiles a class static block (the StaticBlock node `index`) into a code of the unit: a method of the class
+    /// with no parameters, called once with the class as `this`.
+    fn static_block(&mut self, index: usize, depth: u32) -> Result<u32, CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let scope = self.opens(index);
+        let (locals, lexical) = match self.analysis.scopes.get(scope) {
+            Some(info) => (info.locals, info.lexical),
+            None => return internal(),
+        };
+        let id = self.reserve_code()?;
+        let mut code = new_code(Kind::StaticBlock, true);
+        code.source_start = index32(node.start)?;
+        code.source_end = index32(node.end)?;
+        self.functions.push(new_state(code, scope, locals));
+        if self.has_env(scope) {
+            let scope_id = self.scope_id(scope)?;
+            let state = self.current()?;
+            state.code.scope = scope_id;
+        }
+        self.enter_scope(scope)?;
+        let body = if lexical == NONE { scope } else { lexical };
+        self.enter_scope(body)?;
+        self.hoist_functions(scope, body, d)?;
+        if body != scope {
+            self.hoist_functions(body, body, d)?;
+        }
+        self.statements(node.a, body, d)?;
+        self.emit(Op::Undefined, 1)?;
+        self.emit(Op::Return, -1)?;
+        let Some(state) = self.functions.pop() else { return internal() };
+        let crate::emit::FunctionState { code, scope: _, scopes: _, stack: _, targets: _, exits: _, pending_labels: _,
+            next_local: _, return_local: _, completion: _ } = state;
+        self.store_code(id, code)?;
+        Ok(id)
+    }
+
+    /// Pushes a class (§15.7.14 ClassDefinitionEvaluation): its scope with its own name and private names, the
+    /// heritage, the constructor and prototype, the elements in order, the binding of its name, then the static
+    /// fields and blocks in order.
+    pub fn class(&mut self, index: usize, scope: usize, name: Name, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let class_scope = self.opens(index);
+        if class_scope == NONE || self.scope_kind(class_scope)? != ScopeKind::Class {
+            return internal();
+        }
+        let class_name = if node.a != ast::NOTHING {
+            Some(self.name_of(node.a)?)
+        } else {
+            match name {
+                Name::Static(id) => Some(id),
+                _ => None,
+            }
+        };
+        self.enter_scope(class_scope)?;
+        // Each private name of the body is a new Private Name.
+        let count = match self.analysis.scopes.get(class_scope) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(class_scope, k)?;
+            if decl.kind == DeclKind::Private {
+                let description = self.decl_name(class_scope, k)?;
+                self.emit(Op::NewPrivateName(description), 1)?;
+                self.store_binding(class_scope, k, class_scope, Store::Lexical)?;
+                self.emit(Op::Pop, -1)?;
+            }
+            k += 1;
+        }
+        if node.b == ast::NOTHING {
+            self.emit(Op::Empty, 1)?;
+        } else {
+            self.expression(node.b, class_scope, d)?;
+        }
+        // The constructor: the class's own, or the default one, with the class's source text.
+        let members = self.count(node.c)?;
+        let class_span = Span { start: node.start, end: node.end };
+        let derived = node.b != ast::NOTHING;
+        let mut constructor = u32::MAX;
+        let mut m = 0;
+        while m < members {
+            let member = self.node(self.item(node.c, m)?)?;
+            if member.flags & 0xff == ast::MEMBER_CONSTRUCTOR {
+                constructor = self.function(member.b, class_name, Some(class_span), d)?;
+            }
+            m += 1;
+        }
+        if constructor == u32::MAX {
+            let id = self.reserve_code()?;
+            let kind = if derived { Kind::DefaultDerivedConstructor } else { Kind::DefaultConstructor };
+            let mut code = new_code(kind, true);
+            code.name = match class_name {
+                Some(name) => name,
+                None => u32::MAX,
+            };
+            code.source_start = index32(class_span.start)?;
+            code.source_end = index32(class_span.end)?;
+            self.store_code(id, code)?;
+            constructor = id;
+        }
+        if name == Name::Computed && node.a == ast::NOTHING {
+            self.emit(Op::CreateClassComputed(constructor, derived), 1)?;
+        } else {
+            let name_id = match class_name {
+                Some(name) => name,
+                None => u32::MAX,
+            };
+            self.emit(Op::CreateClass(constructor, derived, name_id), 1)?;
+        }
+        // [constructor, prototype]: the elements.
+        let mut statics: Vec<Static> = Vec::new();
+        let mut m = 0;
+        while m < members {
+            let item = self.item(node.c, m)?;
+            let member = self.node(item)?;
+            let kind = member.flags & 0xff;
+            let is_static = member.flags & ast::MEMBER_STATIC != 0;
+            let computed = member.flags & ast::MEMBER_COMPUTED != 0;
+            let private = member.flags & ast::MEMBER_PRIVATE != 0;
+            if kind == ast::MEMBER_CONSTRUCTOR {
+                m += 1;
+                continue;
+            }
+            if kind == ast::MEMBER_STATIC_BLOCK {
+                statics.push(Static::Block(item));
+                m += 1;
+                continue;
+            }
+            if kind == ast::MEMBER_FIELD {
+                if is_static {
+                    self.field_key(member.a, class_scope, computed, private, d)?;
+                    let local = self.temporary()?;
+                    self.store_local(local)?;
+                    statics.push(Static::Field(item, local));
+                } else {
+                    self.emit(Op::Pick(1), 1)?;
+                    self.emit(Op::Pick(1), 1)?;
+                    self.field_key(member.a, class_scope, computed, private, d)?;
+                    self.initializer(member.b, class_scope, d)?;
+                    self.emit(Op::RecordField, -4)?;
+                }
+                m += 1;
+                continue;
+            }
+            let method_kind: u32 = if kind == ast::MEMBER_GETTER { 1 } else if kind == ast::MEMBER_SETTER { 2 } else { 0 };
+            if private {
+                let description = self.name_of(member.a)?;
+                if is_static {
+                    self.emit(Op::Pick(1), 1)?;
+                    self.private_name(member.a, class_scope)?;
+                    self.closure(member.b, class_scope, Name::Static(description), d)?;
+                    self.emit(Op::AddPrivateMethod(method_kind), -3)?;
+                } else {
+                    self.emit(Op::Pick(1), 1)?;
+                    self.emit(Op::Pick(1), 1)?;
+                    self.private_name(member.a, class_scope)?;
+                    self.closure(member.b, class_scope, Name::Static(description), d)?;
+                    self.emit(Op::RecordPrivateMethod(method_kind), -4)?;
+                }
+                m += 1;
+                continue;
+            }
+            self.emit(Op::Pick(if is_static { 1 } else { 0 }), 1)?;
+            match self.static_key(member.a, computed)? {
+                Some(key) => {
+                    self.closure(member.b, class_scope, Name::Static(key), d)?;
+                    self.emit(Op::DefineMethod(key, method_kind, false), -1)?;
+                }
+                None => {
+                    self.dynamic_key(member.a, class_scope, d)?;
+                    self.closure(member.b, class_scope, Name::None, d)?;
+                    self.emit(Op::DefineMethodElement(method_kind, false), -2)?;
+                }
+            }
+            self.emit(Op::Pop, -1)?;
+            m += 1;
+        }
+        // The class's own name in its scope.
+        if node.a != ast::NOTHING {
+            let own = self.node(node.a)?;
+            let k = self.find_decl(class_scope, Span { start: own.a, end: own.b })?;
+            self.emit(Op::Pick(1), 1)?;
+            self.store_binding(class_scope, k, class_scope, Store::Lexical)?;
+            self.emit(Op::Pop, -1)?;
+        }
+        // The static fields and blocks, in order.
+        let mut s = 0;
+        while s < statics.len() {
+            match statics[s] {
+                Static::Field(item, local) => {
+                    let member = self.node(item)?;
+                    self.emit(Op::Pick(1), 1)?;
+                    self.emit(Op::GetLocal(local), 1)?;
+                    self.initializer(member.b, class_scope, d)?;
+                    self.emit(Op::DefineClassField, -3)?;
+                }
+                Static::Block(item) => {
+                    let member = self.node(item)?;
+                    self.emit(Op::Pick(1), 1)?;
+                    let id = self.static_block(member.b, d)?;
+                    self.emit(Op::Closure(id), 1)?;
+                    self.emit(Op::RunStaticBlock, -2)?;
+                }
+            }
+            s += 1;
+        }
+        self.emit(Op::Pop, -1)?;
+        self.leave_scope(class_scope)
+    }
+
+    /// Pushes a field's key: its private name, its name, or its computed key.
+    fn field_key(&mut self, key: usize, scope: usize, computed: bool, private: bool, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        if private {
+            return self.private_name(key, scope);
+        }
+        match self.static_key(key, computed)? {
+            Some(name) => {
+                self.emit(Op::String(name), 1)?;
+                Ok(())
+            }
+            None => self.dynamic_key(key, scope, d),
+        }
+    }
+
+    /// Pushes a field's initializer function, or undefined for a field without one.
+    fn initializer(&mut self, function: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        if function == ast::NOTHING {
+            self.emit(Op::Undefined, 1)?;
+            return Ok(());
+        }
+        self.closure(function, scope, Name::None, d)
+    }
+}

@@ -1,0 +1,319 @@
+//! Code generation for destructuring (ECMA-262 §8.6.2 BindingInitialization and §13.15.5 destructuring
+//! assignment): binding or assigning a value to a pattern of targets, with defaults, rest elements, and the
+//! iterator protocol of array patterns, which closes the iterator when the pattern ends early or throws.
+
+use crate::emit::{Emitter, Name, Patch, Store, internal};
+use crate::expr::Reference;
+use crate::{CompileError, deeper};
+use js_bytecode::Op;
+use js_parser::ast::{self, Tag};
+
+impl<'a> Emitter<'a> {
+    /// Evaluates a target's reference before its value (§13.15.5.5 step 1, §8.6.3 for bindings): a pattern has
+    /// none, a declaration's name resolves (for `var` by name, at run time), an assignment target is evaluated.
+    pub fn prepare_target(&mut self, target: usize, scope: usize, mode: Store, depth: u32) -> Result<Option<Reference>, CompileError> {
+        let d = deeper(depth)?;
+        let inner = self.unparenthesized(target)?;
+        let node = self.node(inner)?;
+        if node.tag == Tag::ArrayPattern || node.tag == Tag::ObjectPattern {
+            return Ok(None);
+        }
+        if mode == Store::Assign {
+            return Ok(Some(self.reference(inner, scope, d)?));
+        }
+        if node.tag != Tag::Identifier {
+            return internal();
+        }
+        let parts = self.prepare_name(inner, mode)?;
+        Ok(Some(Reference::Name(inner, parts)))
+    }
+
+    /// With a prepared target's parts and then its value on the stack: stores the value and pops it, or binds a
+    /// pattern target to it.
+    pub fn finish_target(&mut self, target: usize, reference: Option<Reference>, scope: usize, mode: Store, depth: u32)
+        -> Result<(), CompileError>
+    {
+        let d = deeper(depth)?;
+        match reference {
+            Some(reference) => {
+                self.write_reference(reference, mode)?;
+                self.emit(Op::Pop, -1)?;
+                Ok(())
+            }
+            None => {
+                let inner = self.unparenthesized(target)?;
+                self.bind_pattern(inner, scope, mode, d)
+            }
+        }
+    }
+
+    /// With a value on the stack that may be undefined: replaces undefined by the default `default`, which an
+    /// anonymous function or class takes the name of `target` from.
+    pub fn default_value(&mut self, target: usize, default: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let skip = self.jump(Op::JumpIfNotUndefined(0), 0)?;
+        self.emit(Op::Pop, -1)?;
+        let inner = self.unparenthesized(target)?;
+        let name = if self.node(inner)?.tag == Tag::Identifier { self.name_for(inner, default)? } else { Name::None };
+        self.named(default, scope, name, d)?;
+        self.patch_here(skip)
+    }
+
+    /// Binds or assigns the value on top of the stack to `target` (consuming it): a pattern, or a simple target
+    /// whose reference is evaluated after the value (as for-in and for-of heads and catch parameters do).
+    pub fn bind_pattern(&mut self, target: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let inner = self.unparenthesized(target)?;
+        let node = self.node(inner)?;
+        match node.tag {
+            Tag::ArrayPattern => self.array_pattern(inner, scope, mode, d),
+            Tag::ObjectPattern => self.object_pattern(inner, scope, mode, d),
+            _ => {
+                let reference = self.prepare_target(inner, scope, mode, d)?;
+                let parts = match reference {
+                    Some(reference) => reference.parts(),
+                    None => return internal(),
+                };
+                // [value, parts…] → [parts…, value].
+                match parts {
+                    0 => {}
+                    1 => {
+                        self.emit(Op::Swap, 0)?;
+                    }
+                    2 => {
+                        self.emit(Op::Rotate3, 0)?;
+                        self.emit(Op::Rotate3, 0)?;
+                    }
+                    _ => return internal(),
+                }
+                self.finish_target(inner, reference, scope, mode, d)
+            }
+        }
+    }
+
+    fn object_pattern(&mut self, index: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let count = self.count(node.a)?;
+        let base = match self.stack().checked_sub(1) {
+            Some(base) => base,
+            None => return internal(),
+        };
+        self.emit(Op::RequireObjectCoercible(u32::MAX), 0)?;
+        let mut has_rest = false;
+        if count > 0 {
+            let last = self.node(self.item(node.a, count - 1)?)?;
+            has_rest = last.flags & 0xff == ast::PROPERTY_SPREAD;
+        }
+        // With a rest element, the keys taken so far are kept in an array, which it excludes.
+        let extra: u32 = if has_rest { 1 } else { 0 };
+        if has_rest {
+            self.emit(Op::NewArray, 1)?;
+        }
+        let mut i = 0;
+        while i < count {
+            let property = self.node(self.item(node.a, i)?)?;
+            if property.flags & 0xff == ast::PROPERTY_SPREAD {
+                let reference = self.prepare_target(property.a, scope, mode, d)?;
+                let parts = match reference {
+                    Some(reference) => reference.parts(),
+                    None => return internal(),
+                };
+                // [object, excluded, parts…] → […, rest]: a new object with the source's other own properties.
+                self.emit(Op::NewObject, 1)?;
+                self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
+                self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
+                self.emit(Op::CopyDataProperties(true), -2)?;
+                self.finish_target(property.a, reference, scope, mode, d)?;
+                i += 1;
+                continue;
+            }
+            let computed = property.flags & ast::PROPERTY_COMPUTED != 0;
+            let element = property.b;
+            let element_node = self.node(element)?;
+            let (target, default) = if element_node.tag == Tag::AssignmentPattern {
+                (element_node.a, element_node.b)
+            } else {
+                (element, ast::NOTHING)
+            };
+            match self.static_key(property.a, computed)? {
+                Some(name) => {
+                    if has_rest {
+                        self.emit(Op::String(name), 1)?;
+                        self.emit(Op::Append, -1)?;
+                    }
+                    let reference = self.prepare_target(target, scope, mode, d)?;
+                    let parts = match reference {
+                        Some(reference) => reference.parts(),
+                        None => 0,
+                    };
+                    self.emit(Op::Pick(crate::plus(parts, extra)?), 1)?;
+                    self.emit(Op::GetProperty(name), 0)?;
+                    if default != ast::NOTHING {
+                        self.default_value(target, default, scope, d)?;
+                    }
+                    self.finish_target(target, reference, scope, mode, d)?;
+                }
+                None => {
+                    self.dynamic_key(property.a, scope, d)?;
+                    if has_rest {
+                        // [object, excluded, key] → the key appended to the excluded keys.
+                        self.emit(Op::Pick(1), 1)?;
+                        self.emit(Op::Pick(1), 1)?;
+                        self.emit(Op::Append, -1)?;
+                        self.emit(Op::Pop, -1)?;
+                    }
+                    let reference = self.prepare_target(target, scope, mode, d)?;
+                    let parts = match reference {
+                        Some(reference) => reference.parts(),
+                        None => 0,
+                    };
+                    self.emit(Op::Pick(crate::plus(crate::plus(parts, 1)?, extra)?), 1)?;
+                    self.emit(Op::Pick(crate::plus(parts, 1)?), 1)?;
+                    self.emit(Op::GetElement, -1)?;
+                    if default != ast::NOTHING {
+                        self.default_value(target, default, scope, d)?;
+                    }
+                    self.finish_target(target, reference, scope, mode, d)?;
+                    self.emit(Op::Pop, -1)?;
+                }
+            }
+            i += 1;
+        }
+        self.pop_to(base)
+    }
+
+    /// The step of an array pattern that takes the iterator's next value, with [iterator, next] `under` values
+    /// below the top: pushes the value, or undefined once the iterator is done, keeping `done` up to date.
+    fn next_element(&mut self, done: u32, under: u32) -> Result<(), CompileError> {
+        let start = self.stack();
+        self.emit(Op::GetLocal(done), 1)?;
+        let exhausted = self.jump(Op::JumpIfTrue(0), -1)?;
+        // If next() or the result throws, the iterator counts as done and is not closed.
+        self.emit(Op::True, 1)?;
+        self.store_local(done)?;
+        self.emit(Op::Pick(crate::plus(under, 1)?), 1)?;
+        self.emit(Op::Pick(crate::plus(under, 1)?), 1)?;
+        self.emit(Op::IteratorNext, 1)?;
+        self.emit(Op::ThrowIfNotObject, 0)?;
+        let end = self.jump(Op::IteratorStep(0), 0)?;
+        self.emit(Op::False, 1)?;
+        self.store_local(done)?;
+        self.emit(Op::Rotate3, 0)?;
+        self.emit(Op::Pop, -1)?;
+        self.emit(Op::Pop, -1)?;
+        let have = self.jump(Op::Jump(0), 0)?;
+        self.patch_here(end)?;
+        self.set_stack(crate::plus(start, 2)?)?;
+        self.emit(Op::Pop, -1)?;
+        self.emit(Op::Pop, -1)?;
+        self.patch_here(exhausted)?;
+        self.set_stack(start)?;
+        self.emit(Op::Undefined, 1)?;
+        self.patch_here(have)
+    }
+
+    fn array_pattern(&mut self, index: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let count = self.count(node.a)?;
+        let done = self.temporary()?;
+        self.emit(Op::GetIterator, 1)?;
+        let iterator_depth = self.stack();
+        let scopes = self.scopes();
+        self.emit(Op::False, 1)?;
+        self.store_local(done)?;
+        let start = self.position();
+        let mut i = 0;
+        while i < count {
+            let element = self.item(node.a, i)?;
+            if element == ast::NOTHING {
+                self.next_element(done, 0)?;
+                self.emit(Op::Pop, -1)?;
+                i += 1;
+                continue;
+            }
+            let element_node = self.node(element)?;
+            if element_node.tag == Tag::RestElement {
+                let target = element_node.a;
+                let reference = self.prepare_target(target, scope, mode, d)?;
+                let parts = match reference {
+                    Some(reference) => reference.parts(),
+                    None => 0,
+                };
+                self.emit(Op::NewArray, 1)?;
+                let looped = self.here()?;
+                let before = self.stack();
+                self.emit(Op::GetLocal(done), 1)?;
+                let finished = self.jump(Op::JumpIfTrue(0), -1)?;
+                self.emit(Op::True, 1)?;
+                self.store_local(done)?;
+                self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
+                self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
+                self.emit(Op::IteratorNext, 1)?;
+                self.emit(Op::ThrowIfNotObject, 0)?;
+                let end = self.jump(Op::IteratorStep(0), 0)?;
+                self.emit(Op::False, 1)?;
+                self.store_local(done)?;
+                self.emit(Op::Rotate3, 0)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::Append, -1)?;
+                self.emit(Op::Jump(looped), 0)?;
+                self.patch_here(end)?;
+                self.set_stack(crate::plus(before, 2)?)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::Pop, -1)?;
+                self.patch_here(finished)?;
+                self.set_stack(before)?;
+                self.finish_target(target, reference, scope, mode, d)?;
+                i += 1;
+                continue;
+            }
+            let (target, default) = if element_node.tag == Tag::AssignmentPattern {
+                (element_node.a, element_node.b)
+            } else {
+                (element, ast::NOTHING)
+            };
+            let reference = self.prepare_target(target, scope, mode, d)?;
+            let parts = match reference {
+                Some(reference) => reference.parts(),
+                None => 0,
+            };
+            self.next_element(done, parts)?;
+            if default != ast::NOTHING {
+                self.default_value(target, default, scope, d)?;
+            }
+            self.finish_target(target, reference, scope, mode, d)?;
+            i += 1;
+        }
+        let end = self.position();
+        // The pattern ended: close the iterator unless it is done.
+        self.emit(Op::GetLocal(done), 1)?;
+        let no_close = self.jump(Op::JumpIfTrue(0), -1)?;
+        self.emit(Op::IteratorClose, -2)?;
+        let mut after: [Patch; 2] = [0, 0];
+        after[0] = self.jump(Op::Jump(0), 0)?;
+        self.patch_here(no_close)?;
+        self.set_stack(iterator_depth)?;
+        self.emit(Op::Pop, -1)?;
+        self.emit(Op::Pop, -1)?;
+        after[1] = self.jump(Op::Jump(0), 0)?;
+        // A throw from inside the pattern closes the iterator unless it is done, and goes on.
+        let handler = self.position();
+        self.add_handler(start, end, handler, iterator_depth, scopes)?;
+        self.set_stack(crate::plus(iterator_depth, 1)?)?;
+        self.emit(Op::GetLocal(done), 1)?;
+        let rethrow = self.jump(Op::JumpIfTrue(0), -1)?;
+        self.emit(Op::IteratorCloseThrow, -3)?;
+        self.patch_here(rethrow)?;
+        self.set_stack(crate::plus(iterator_depth, 1)?)?;
+        self.emit(Op::Throw, -1)?;
+        self.patch_all_here(&after)?;
+        match iterator_depth.checked_sub(2) {
+            Some(base) => self.set_stack(base),
+            None => internal(),
+        }
+    }
+}
+

@@ -1,0 +1,1138 @@
+//! Code generation for expressions (ECMA-262 §13): each leaves exactly one value on the stack.
+
+use crate::emit::{Emitter, Name, Patch, Store, internal};
+use crate::scope::{DeclKind, NONE, Resolution, ScopeKind};
+use crate::{CompileError, deeper};
+use js_bytecode::Op;
+use js_lexer::Span;
+use js_parser::ast::{self, Op as AstOp, Tag};
+use std::vec::Vec;
+
+/// What an optional chain leaves: its value, a function and its `this` for a call, or the result of `delete`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Chain {
+    Value,
+    Call,
+    Delete,
+}
+
+/// How a reference is held on the stack while it is read and written: what kind it is and how many values it
+/// keeps under the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reference {
+    /// An identifier reference node; a name resolved at run time keeps its base (1 value), a binding none.
+    Name(usize, u32),
+    /// object (1).
+    Property(u32),
+    /// object, key (2).
+    Element,
+    /// object, private name (2).
+    Private,
+    /// super key (1).
+    Super,
+}
+
+impl Reference {
+    pub fn parts(&self) -> u32 {
+        match self {
+            Reference::Name(_, parts) => *parts,
+            Reference::Property(_) => 1,
+            Reference::Element => 2,
+            Reference::Private => 2,
+            Reference::Super => 1,
+        }
+    }
+}
+
+fn binary_op(op: u32) -> Option<Op> {
+    let table: [(AstOp, Op); 22] = [
+        (AstOp::Add, Op::Add),
+        (AstOp::Subtract, Op::Subtract),
+        (AstOp::Multiply, Op::Multiply),
+        (AstOp::Divide, Op::Divide),
+        (AstOp::Remainder, Op::Remainder),
+        (AstOp::Exponent, Op::Exponent),
+        (AstOp::ShiftLeft, Op::ShiftLeft),
+        (AstOp::ShiftRight, Op::ShiftRight),
+        (AstOp::ShiftRightUnsigned, Op::ShiftRightUnsigned),
+        (AstOp::BitAnd, Op::BitAnd),
+        (AstOp::BitOr, Op::BitOr),
+        (AstOp::BitXor, Op::BitXor),
+        (AstOp::Less, Op::Less),
+        (AstOp::Greater, Op::Greater),
+        (AstOp::LessEqual, Op::LessEqual),
+        (AstOp::GreaterEqual, Op::GreaterEqual),
+        (AstOp::Equal, Op::Equal),
+        (AstOp::NotEqual, Op::NotEqual),
+        (AstOp::StrictEqual, Op::StrictEqual),
+        (AstOp::StrictNotEqual, Op::StrictNotEqual),
+        (AstOp::In, Op::In),
+        (AstOp::Instanceof, Op::Instanceof),
+    ];
+    let mut i = 0;
+    while i < 22 {
+        let (from, to) = table[i];
+        if from as u32 == op {
+            return Some(to);
+        }
+        i += 1;
+    }
+    None
+}
+
+impl<'a> Emitter<'a> {
+    /// Pushes the value of the expression `index`, which stands in `scope`.
+    pub fn expression(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        self.named(index, scope, Name::None, d)
+    }
+
+    /// Strips parentheses.
+    pub fn unparenthesized(&self, index: usize) -> Result<usize, CompileError> {
+        let mut at = index;
+        let mut steps: u32 = 0;
+        while steps < 100_000 {
+            let node = self.node(at)?;
+            if node.tag != Tag::Parenthesized {
+                return Ok(at);
+            }
+            at = node.a;
+            steps += 1;
+        }
+        internal()
+    }
+
+    /// IsAnonymousFunctionDefinition (§8.4.3): a function, arrow or class without a name of its own, through
+    /// parentheses.
+    pub fn is_anonymous_definition(&self, index: usize) -> Result<bool, CompileError> {
+        let inner = self.unparenthesized(index)?;
+        let node = self.node(inner)?;
+        match node.tag {
+            Tag::Function => Ok(node.a == ast::NOTHING && node.flags & ast::FUNCTION_METHOD == 0),
+            Tag::Class => Ok(node.a == ast::NOTHING),
+            _ => Ok(false),
+        }
+    }
+
+    /// The name NamedEvaluation gives a definition assigned to the identifier `target`.
+    pub fn name_for(&mut self, target: usize, value: usize) -> Result<Name, CompileError> {
+        if !self.is_anonymous_definition(value)? {
+            return Ok(Name::None);
+        }
+        let node = self.node(target)?;
+        if node.tag != Tag::Identifier {
+            return Ok(Name::None);
+        }
+        Ok(Name::Static(self.name_of(target)?))
+    }
+
+    /// Pushes the value of the expression `index`, an anonymous function or class being named `name` by
+    /// NamedEvaluation (§8.4.5) when it is one.
+    pub fn named(&mut self, index: usize, scope: usize, name: Name, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Identifier => self.load_name(index, scope, false),
+            Tag::Number => {
+                self.emit(Op::Number(node.a as u64), 1)?;
+                Ok(())
+            }
+            Tag::String => {
+                let id = self.string_of_span(Span { start: node.a, end: node.b })?;
+                self.emit(Op::String(id), 1)?;
+                Ok(())
+            }
+            Tag::BigInt => {
+                let id = self.bigint(node.a, node.b, node.c)?;
+                self.emit(Op::BigInt(id), 1)?;
+                Ok(())
+            }
+            Tag::RegExp => {
+                // A RegExp literal's body and flags are spans of the source text (the lexer's token).
+                let pattern = self.string_of_source(Span { start: node.a, end: node.b })?;
+                let flags = self.string_of_source(Span { start: node.c, end: node.d })?;
+                let id = crate::index32(self.unit.regexps.len())?;
+                self.unit.regexps.push((pattern, flags));
+                self.emit(Op::RegExp(id), 1)?;
+                Ok(())
+            }
+            Tag::Template => self.template(index, scope, d),
+            Tag::TaggedTemplate => self.tagged_template(index, scope, d),
+            Tag::Null => self.simple(Op::Null),
+            Tag::True => self.simple(Op::True),
+            Tag::False => self.simple(Op::False),
+            Tag::This => self.simple(Op::This),
+            Tag::NewTarget => self.simple(Op::NewTarget),
+            Tag::ImportMeta => self.simple(Op::ImportMeta),
+            Tag::Array => self.array(index, scope, d),
+            Tag::Object => self.object(index, scope, d),
+            Tag::Function => self.closure(index, scope, name, d),
+            Tag::Class => self.class(index, scope, name, d),
+            Tag::Parenthesized => self.named(node.a, scope, name, d),
+            Tag::Unary => self.unary(index, scope, d),
+            Tag::Update => self.update(index, scope, d),
+            Tag::Binary => {
+                let Some(op) = binary_op(node.flags) else { return internal() };
+                self.expression(node.a, scope, d)?;
+                self.expression(node.b, scope, d)?;
+                self.emit(op, -1)?;
+                Ok(())
+            }
+            Tag::PrivateIn => {
+                self.private_name(node.a, scope)?;
+                self.expression(node.b, scope, d)?;
+                self.emit(Op::PrivateInValue, -1)?;
+                Ok(())
+            }
+            Tag::Logical => self.logical(index, scope, d),
+            Tag::Assign => self.assign(index, scope, d),
+            Tag::Conditional => {
+                self.expression(node.a, scope, d)?;
+                let otherwise = self.jump(Op::JumpIfFalse(0), -1)?;
+                let base = self.stack();
+                self.expression(node.b, scope, d)?;
+                let end = self.jump(Op::Jump(0), 0)?;
+                self.patch_here(otherwise)?;
+                self.set_stack(base)?;
+                self.expression(node.c, scope, d)?;
+                self.patch_here(end)
+            }
+            Tag::Sequence => {
+                let count = self.count(node.a)?;
+                if count == 0 {
+                    return internal();
+                }
+                let mut i = 0;
+                while i < count {
+                    let item = self.item(node.a, i)?;
+                    self.expression(item, scope, d)?;
+                    if i + 1 < count {
+                        self.emit(Op::Pop, -1)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::Call => self.call(index, scope, d),
+            Tag::New => {
+                self.expression(node.a, scope, d)?;
+                match self.arguments(node.b, scope, d)? {
+                    Some(count) => self.emit_counts(Op::Construct(count), crate::plus(count, 1)?, 1)?,
+                    None => self.emit(Op::ConstructSpread, -1)?,
+                };
+                Ok(())
+            }
+            Tag::Member | Tag::ComputedMember | Tag::PrivateMember => {
+                let reference = self.reference(index, scope, d)?;
+                self.read_reference(reference, false)
+            }
+            Tag::OptionalChain => self.optional_chain(index, scope, Chain::Value, d),
+            Tag::Yield => self.yield_expression(index, scope, d),
+            Tag::Await => {
+                self.expression(node.a, scope, d)?;
+                self.emit_await()
+            }
+            Tag::ImportCall => {
+                self.expression(node.a, scope, d)?;
+                if node.b == ast::NOTHING {
+                    self.emit(Op::Undefined, 1)?;
+                } else {
+                    self.expression(node.b, scope, d)?;
+                }
+                self.emit(Op::ImportCall, -1)?;
+                Ok(())
+            }
+            _ => internal(),
+        }
+    }
+
+    fn simple(&mut self, op: Op) -> Result<(), CompileError> {
+        self.emit(op, 1)?;
+        Ok(())
+    }
+
+    /// Adds a BigInt literal's digits (`digits[start..end]` of the lexer) and radix to the unit.
+    fn bigint(&mut self, start: usize, end: usize, radix: usize) -> Result<u32, CompileError> {
+        if end < start || end > self.digits.len() || radix > 36 {
+            return internal();
+        }
+        let mut digits: Vec<u8> = Vec::new();
+        let mut at = start;
+        while at < end {
+            match self.digits.get(at) {
+                Some(&digit) => digits.push(digit),
+                None => return internal(),
+            }
+            at += 1;
+        }
+        let id = crate::index32(self.unit.bigints.len())?;
+        self.unit.bigints.push((digits, radix as u32));
+        Ok(id)
+    }
+
+    /// Pushes the private name that the PrivateName node `name` refers to from `scope`: the binding of its class
+    /// scope that declares it.
+    pub fn private_name(&mut self, name: usize, scope: usize) -> Result<(), CompileError> {
+        let node = self.node(name)?;
+        let span = Span { start: node.a, end: node.b };
+        let mut at = scope;
+        let mut steps: u32 = 0;
+        while at != NONE && steps < 1_000_000 {
+            let (kind, parent, count) = match self.analysis.scopes.get(at) {
+                Some(info) => (info.kind, info.parent, info.decls.len()),
+                None => return internal(),
+            };
+            if kind == ScopeKind::Class {
+                let mut k = 0;
+                while k < count {
+                    let decl = self.decl(at, k)?;
+                    if decl.kind == DeclKind::Private && js_parser::same_name(self.units, decl.name, span) {
+                        return self.load_binding(at, k, scope);
+                    }
+                    k += 1;
+                }
+            }
+            at = parent;
+            steps += 1;
+        }
+        internal()
+    }
+
+    // ---- Literals
+
+    fn template(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let quasis = self.count(node.a)?;
+        let expressions = self.count(node.b)?;
+        if expressions.checked_add(1) != Some(quasis) {
+            return internal();
+        }
+        let first = self.item(node.a, 0)?;
+        self.cooked(first)?;
+        let mut i = 0;
+        while i < expressions {
+            let expression = self.item(node.b, i)?;
+            self.expression(expression, scope, d)?;
+            self.emit(Op::ToStringValue, 0)?;
+            self.emit(Op::Add, -1)?;
+            let quasi = self.item(node.a, i + 1)?;
+            self.cooked(quasi)?;
+            self.emit(Op::Add, -1)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Pushes the cooked string of a TemplateElement of an untagged template, whose escapes are all valid.
+    fn cooked(&mut self, element: usize) -> Result<(), CompileError> {
+        let node = self.node(element)?;
+        if node.flags & ast::TEMPLATE_COOKED == 0 {
+            return internal();
+        }
+        let id = self.string_of_span(Span { start: node.a, end: node.b })?;
+        self.emit(Op::String(id), 1)?;
+        Ok(())
+    }
+
+    fn tagged_template(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.callee(node.a, scope, d)?;
+        let template = self.node(node.b)?;
+        let quasis = self.count(template.a)?;
+        let mut raw: Vec<u32> = Vec::new();
+        let mut cooked: Vec<Option<u32>> = Vec::new();
+        let mut i = 0;
+        while i < quasis {
+            let quasi = self.node(self.item(template.a, i)?)?;
+            raw.push(self.string_of_span(Span { start: quasi.c, end: quasi.d })?);
+            if quasi.flags & ast::TEMPLATE_COOKED != 0 {
+                cooked.push(Some(self.string_of_span(Span { start: quasi.a, end: quasi.b })?));
+            } else {
+                cooked.push(None);
+            }
+            i += 1;
+        }
+        let id = crate::index32(self.unit.templates.len())?;
+        self.unit.templates.push(js_bytecode::Template { raw, cooked });
+        self.emit(Op::TemplateObject(id), 1)?;
+        let expressions = self.count(template.b)?;
+        let mut i = 0;
+        while i < expressions {
+            let expression = self.item(template.b, i)?;
+            self.expression(expression, scope, d)?;
+            i += 1;
+        }
+        let Some(count) = expressions.checked_add(1) else { return internal() };
+        let count = crate::index32(count)?;
+        self.emit_counts(Op::Call(count), crate::plus(count, 2)?, 1)?;
+        Ok(())
+    }
+
+    fn array(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.emit(Op::NewArray, 1)?;
+        let count = self.count(node.a)?;
+        let mut i = 0;
+        while i < count {
+            let element = self.item(node.a, i)?;
+            if element == ast::NOTHING {
+                self.emit(Op::AppendHole, 0)?;
+            } else {
+                let inner = self.node(element)?;
+                if inner.tag == Tag::Spread {
+                    self.expression(inner.a, scope, d)?;
+                    self.emit(Op::AppendSpread, -1)?;
+                } else {
+                    self.expression(element, scope, d)?;
+                    self.emit(Op::Append, -1)?;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A property name that is a name known now: an identifier or a string. Numbers and computed keys are
+    /// evaluated at run time.
+    pub fn static_key(&mut self, key: usize, computed: bool) -> Result<Option<u32>, CompileError> {
+        if computed {
+            return Ok(None);
+        }
+        let node = self.node(key)?;
+        match node.tag {
+            Tag::Identifier | Tag::String => Ok(Some(self.string_of_span(Span { start: node.a, end: node.b })?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Pushes a property key evaluated at run time: a computed key's ToPropertyKey, or a numeric literal's value.
+    pub fn dynamic_key(&mut self, key: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        self.expression(key, scope, d)?;
+        self.emit(Op::ToPropertyKey, 0)?;
+        Ok(())
+    }
+
+    fn object(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.emit(Op::NewObject, 1)?;
+        let count = self.count(node.a)?;
+        let mut i = 0;
+        while i < count {
+            let property = self.node(self.item(node.a, i)?)?;
+            let kind = property.flags & 0xff;
+            let computed = property.flags & ast::PROPERTY_COMPUTED != 0;
+            if kind == ast::PROPERTY_SPREAD {
+                self.expression(property.a, scope, d)?;
+                self.emit(Op::CopyDataProperties(false), -1)?;
+            } else if kind == ast::PROPERTY_PROTO {
+                self.expression(property.b, scope, d)?;
+                self.emit(Op::SetPrototypeOf, -1)?;
+            } else if kind == ast::PROPERTY_INIT {
+                match self.static_key(property.a, computed)? {
+                    Some(name) => {
+                        let value_name = if self.is_anonymous_definition(property.b)? { Name::Static(name) } else { Name::None };
+                        self.named(property.b, scope, value_name, d)?;
+                        self.emit(Op::DefineProperty(name), -1)?;
+                    }
+                    None => {
+                        self.dynamic_key(property.a, scope, d)?;
+                        let value_name = if self.is_anonymous_definition(property.b)? { Name::Computed } else { Name::None };
+                        self.named(property.b, scope, value_name, d)?;
+                        self.emit(Op::DefineElement, -2)?;
+                    }
+                }
+            } else {
+                // A method, getter or setter.
+                let method_kind = if kind == ast::PROPERTY_GET { 1 } else if kind == ast::PROPERTY_SET { 2 } else { 0 };
+                match self.static_key(property.a, computed)? {
+                    Some(name) => {
+                        self.closure(property.b, scope, Name::Static(name), d)?;
+                        self.emit(Op::DefineMethod(name, method_kind, true), -1)?;
+                    }
+                    None => {
+                        self.dynamic_key(property.a, scope, d)?;
+                        self.closure(property.b, scope, Name::None, d)?;
+                        self.emit(Op::DefineMethodElement(method_kind, true), -2)?;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    // ---- Operators
+
+    fn unary(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let op = node.flags;
+        if op == AstOp::Delete as u32 {
+            return self.delete(node.a, scope, d);
+        }
+        if op == AstOp::Typeof as u32 {
+            let operand = self.unparenthesized(node.a)?;
+            if self.node(operand)?.tag == Tag::Identifier {
+                self.load_name(operand, scope, true)?;
+            } else {
+                self.expression(node.a, scope, d)?;
+            }
+            self.emit(Op::Typeof, 0)?;
+            return Ok(());
+        }
+        self.expression(node.a, scope, d)?;
+        if op == AstOp::Void as u32 {
+            self.emit(Op::Pop, -1)?;
+            self.emit(Op::Undefined, 1)?;
+        } else if op == AstOp::Positive as u32 {
+            self.emit(Op::ToNumber, 0)?;
+        } else if op == AstOp::Negative as u32 {
+            self.emit(Op::Negate, 0)?;
+        } else if op == AstOp::BitNot as u32 {
+            self.emit(Op::BitNot, 0)?;
+        } else if op == AstOp::Not as u32 {
+            self.emit(Op::Not, 0)?;
+        } else {
+            return internal();
+        }
+        Ok(())
+    }
+
+    /// `delete` (§13.5.1.2): of a property, a name resolved at run time, or anything else (true).
+    fn delete(&mut self, operand: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let target = self.unparenthesized(operand)?;
+        let node = self.node(target)?;
+        match node.tag {
+            Tag::Identifier => {
+                match self.resolution(target)? {
+                    Resolution::Binding(_, _) => {
+                        self.emit(Op::False, 1)?;
+                    }
+                    Resolution::Dynamic | Resolution::Unresolved => {
+                        let id = self.name_of(target)?;
+                        self.emit(Op::DeleteName(id), 1)?;
+                    }
+                }
+                Ok(())
+            }
+            Tag::Member | Tag::ComputedMember => {
+                let object = self.node(node.a)?;
+                if object.tag == Tag::Super {
+                    // `delete super.x` evaluates the reference and throws a ReferenceError (§13.5.1.2 step 4).
+                    self.reference(target, scope, d)?;
+                    let message = self.string_of_ascii(b"Unsupported reference to 'super'")?;
+                    self.emit(Op::ThrowError(0, message), 0)?;
+                    self.emit(Op::Pop, -1)?;
+                    self.emit(Op::True, 1)?;
+                    return Ok(());
+                }
+                self.expression(node.a, scope, d)?;
+                if node.tag == Tag::Member {
+                    let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                    self.emit(Op::DeleteProperty(name), 0)?;
+                } else {
+                    self.expression(node.b, scope, d)?;
+                    self.emit(Op::DeleteElement, -1)?;
+                }
+                Ok(())
+            }
+            Tag::OptionalChain => self.optional_chain(target, scope, Chain::Delete, d),
+            _ => {
+                self.expression(operand, scope, d)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::True, 1)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn logical(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.expression(node.a, scope, d)?;
+        let end = self.short_circuit(node.flags)?;
+        self.emit(Op::Pop, -1)?;
+        self.expression(node.b, scope, d)?;
+        self.patch_here(end)
+    }
+
+    /// With the left value on the stack: jumps to the end keeping it when the operator `op` (And, Or, Coalesce)
+    /// is decided by it; falls through with it otherwise.
+    fn short_circuit(&mut self, op: u32) -> Result<Patch, CompileError> {
+        if op == AstOp::Coalesce as u32 {
+            return self.jump(Op::JumpIfNotNullish(0), 0);
+        }
+        self.emit(Op::Dup, 1)?;
+        if op == AstOp::And as u32 {
+            self.jump(Op::JumpIfFalse(0), -1)
+        } else if op == AstOp::Or as u32 {
+            self.jump(Op::JumpIfTrue(0), -1)
+        } else {
+            internal()
+        }
+    }
+
+    // ---- References
+
+    /// Evaluates the reference parts of a member expression or an identifier (§13.3.2, §13.3.7), leaving them on
+    /// the stack.
+    pub fn reference(&mut self, index: usize, scope: usize, depth: u32) -> Result<Reference, CompileError> {
+        let d = deeper(depth)?;
+        let target = self.unparenthesized(index)?;
+        let node = self.node(target)?;
+        match node.tag {
+            Tag::Identifier => {
+                let parts = self.prepare_name(target, Store::Assign)?;
+                Ok(Reference::Name(target, parts))
+            }
+            Tag::Member => {
+                let object = self.node(node.a)?;
+                let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                if object.tag == Tag::Super {
+                    self.emit(Op::String(name), 1)?;
+                    return Ok(Reference::Super);
+                }
+                self.expression(node.a, scope, d)?;
+                Ok(Reference::Property(name))
+            }
+            Tag::ComputedMember => {
+                let object = self.node(node.a)?;
+                if object.tag == Tag::Super {
+                    // GetThisBinding comes before the key (§13.3.7.1).
+                    self.emit(Op::This, 1)?;
+                    self.emit(Op::Pop, -1)?;
+                    self.expression(node.b, scope, d)?;
+                    self.emit(Op::ToPropertyKey, 0)?;
+                    return Ok(Reference::Super);
+                }
+                self.expression(node.a, scope, d)?;
+                self.expression(node.b, scope, d)?;
+                Ok(Reference::Element)
+            }
+            Tag::PrivateMember => {
+                self.expression(node.a, scope, d)?;
+                self.private_name(node.b, scope)?;
+                Ok(Reference::Private)
+            }
+            _ => internal(),
+        }
+    }
+
+    /// GetValue of a reference whose parts are on the stack: consumes them, or with `keep` keeps them under the
+    /// value (for a compound assignment, converting an element's key once).
+    pub fn read_reference(&mut self, reference: Reference, keep: bool) -> Result<(), CompileError> {
+        match reference {
+            Reference::Name(target, parts) => {
+                if parts == 0 {
+                    let scope = self.reference_scope(target)?;
+                    return self.load_name(target, scope, false);
+                }
+                let id = self.name_of(target)?;
+                if keep {
+                    self.emit(Op::GetNameRef(id), 1)?;
+                } else {
+                    self.emit(Op::GetNameRef(id), 1)?;
+                    self.emit(Op::Swap, 0)?;
+                    self.emit(Op::Pop, -1)?;
+                }
+                Ok(())
+            }
+            Reference::Property(name) => {
+                if keep {
+                    self.emit(Op::Dup, 1)?;
+                }
+                self.emit(Op::GetProperty(name), 0)?;
+                Ok(())
+            }
+            Reference::Element => {
+                if keep {
+                    self.emit(Op::GetElementForUpdate, 1)?;
+                } else {
+                    self.emit(Op::GetElement, -1)?;
+                }
+                Ok(())
+            }
+            Reference::Private => {
+                if keep {
+                    self.emit(Op::Dup2, 2)?;
+                }
+                self.emit(Op::GetPrivateValue, -1)?;
+                Ok(())
+            }
+            Reference::Super => {
+                if keep {
+                    self.emit(Op::Dup, 1)?;
+                }
+                self.emit(Op::GetSuper, 0)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// PutValue of the value on top of the stack into a reference whose parts are under it: consumes the parts
+    /// and leaves the value.
+    pub fn write_reference(&mut self, reference: Reference, mode: Store) -> Result<(), CompileError> {
+        match reference {
+            Reference::Name(target, _) => {
+                let scope = self.reference_scope(target)?;
+                self.store_name(target, scope, mode)
+            }
+            Reference::Property(name) => {
+                self.emit(Op::SetProperty(name), -1)?;
+                Ok(())
+            }
+            Reference::Element => {
+                self.emit(Op::SetElement, -2)?;
+                Ok(())
+            }
+            Reference::Private => {
+                self.emit(Op::SetPrivateValue, -2)?;
+                Ok(())
+            }
+            Reference::Super => {
+                self.emit(Op::SetSuper, -1)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The scope an identifier reference stands in, from the analysis.
+    pub fn reference_scope(&self, index: usize) -> Result<usize, CompileError> {
+        let scope = match self.analysis.reference_scope.get(index) {
+            Some(&scope) => scope,
+            None => return internal(),
+        };
+        if scope == NONE {
+            return internal();
+        }
+        Ok(scope)
+    }
+
+    /// Moves the value on top of the stack under the `parts` values below it, dropping them: [parts…, value] →
+    /// [value].
+    pub fn drop_under(&mut self, parts: u32) -> Result<(), CompileError> {
+        match parts {
+            0 => Ok(()),
+            1 => {
+                self.emit(Op::Swap, 0)?;
+                self.emit(Op::Pop, -1)?;
+                Ok(())
+            }
+            2 => {
+                self.emit(Op::Rotate3, 0)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::Pop, -1)?;
+                Ok(())
+            }
+            _ => internal(),
+        }
+    }
+
+    fn assign(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        // An Assign node's flags are its operator: Assign, or the binary or logical one of `op=`.
+        let operator = node.flags;
+        let target = self.unparenthesized(node.a)?;
+        let target_node = self.node(target)?;
+        if operator == AstOp::Assign as u32 {
+            // Plain assignment.
+            if target_node.tag == Tag::ArrayPattern || target_node.tag == Tag::ObjectPattern {
+                self.expression(node.b, scope, d)?;
+                self.emit(Op::Dup, 1)?;
+                return self.bind_pattern(target, scope, Store::Assign, d);
+            }
+            let reference = self.reference(target, scope, d)?;
+            let name = if target_node.tag == Tag::Identifier { self.name_for(target, node.b)? } else { Name::None };
+            self.named(node.b, scope, name, d)?;
+            return self.write_reference(reference, Store::Assign);
+        }
+        let reference = self.reference(target, scope, d)?;
+        self.read_reference(reference, true)?;
+        let parts = reference.parts();
+        if operator == AstOp::And as u32 || operator == AstOp::Or as u32 || operator == AstOp::Coalesce as u32 {
+            let short = self.short_circuit(operator)?;
+            self.emit(Op::Pop, -1)?;
+            let name = if target_node.tag == Tag::Identifier { self.name_for(target, node.b)? } else { Name::None };
+            self.named(node.b, scope, name, d)?;
+            self.write_reference(reference, Store::Assign)?;
+            let end = self.jump(Op::Jump(0), 0)?;
+            self.patch_here(short)?;
+            let joined = self.stack();
+            self.set_stack(crate::plus(joined, parts)?)?;
+            self.drop_under(parts)?;
+            return self.patch_here(end);
+        }
+        let Some(op) = binary_op(operator) else { return internal() };
+        self.expression(node.b, scope, d)?;
+        self.emit(op, -1)?;
+        self.write_reference(reference, Store::Assign)
+    }
+
+    fn update(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let op = node.flags;
+        let prefix = op == AstOp::PreIncrement as u32 || op == AstOp::PreDecrement as u32;
+        let increment = op == AstOp::PreIncrement as u32 || op == AstOp::PostIncrement as u32;
+        let step = if increment { Op::Increment } else { Op::Decrement };
+        let reference = self.reference(node.a, scope, d)?;
+        self.read_reference(reference, true)?;
+        let parts = reference.parts();
+        if prefix {
+            self.emit(step, 0)?;
+            return self.write_reference(reference, Store::Assign);
+        }
+        // Postfix: the old value, converted by ToNumeric, is the result.
+        self.emit(Op::ToNumeric, 0)?;
+        self.emit(Op::Dup, 1)?;
+        match parts {
+            0 => {}
+            1 => {
+                self.emit(Op::Rotate3, 0)?;
+            }
+            2 => {
+                self.emit(Op::Rotate4, 0)?;
+            }
+            _ => return internal(),
+        }
+        self.emit(step, 0)?;
+        self.write_reference(reference, Store::Assign)?;
+        self.emit(Op::Pop, -1)?;
+        Ok(())
+    }
+
+    // ---- Calls
+
+    /// Pushes the arguments of a call: each value, returning their count, or one array of them all when one is
+    /// spread (None).
+    pub fn arguments(&mut self, list: usize, scope: usize, depth: u32) -> Result<Option<u32>, CompileError> {
+        let d = deeper(depth)?;
+        let count = self.count(list)?;
+        let mut spread = false;
+        let mut i = 0;
+        while i < count {
+            let argument = self.node(self.item(list, i)?)?;
+            if argument.tag == Tag::Spread {
+                spread = true;
+            }
+            i += 1;
+        }
+        if !spread {
+            let mut i = 0;
+            while i < count {
+                let argument = self.item(list, i)?;
+                self.expression(argument, scope, d)?;
+                i += 1;
+            }
+            return Ok(Some(crate::index32(count)?));
+        }
+        self.emit(Op::NewArray, 1)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.item(list, i)?;
+            let argument = self.node(item)?;
+            if argument.tag == Tag::Spread {
+                self.expression(argument.a, scope, d)?;
+                self.emit(Op::AppendSpread, -1)?;
+            } else {
+                self.expression(item, scope, d)?;
+                self.emit(Op::Append, -1)?;
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// Pushes a callee and its `this` value: [function, this] (§13.3.6.1 EvaluateCall's thisValue).
+    pub fn callee(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let target = self.unparenthesized(index)?;
+        let node = self.node(target)?;
+        match node.tag {
+            Tag::Identifier => {
+                match self.resolution(target)? {
+                    Resolution::Binding(_, _) => {
+                        self.load_name(target, scope, false)?;
+                        self.emit(Op::Undefined, 1)?;
+                    }
+                    Resolution::Dynamic | Resolution::Unresolved => {
+                        let id = self.name_of(target)?;
+                        self.emit(Op::GetNameForCall(id), 2)?;
+                    }
+                }
+                Ok(())
+            }
+            Tag::Member | Tag::ComputedMember => {
+                let object = self.node(node.a)?;
+                if object.tag == Tag::Super {
+                    let reference = self.reference(target, scope, d)?;
+                    self.read_reference(reference, false)?;
+                    self.emit(Op::This, 1)?;
+                    return Ok(());
+                }
+                self.expression(node.a, scope, d)?;
+                if node.tag == Tag::Member {
+                    let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                    self.emit(Op::GetMethod(name), 1)?;
+                } else {
+                    self.expression(node.b, scope, d)?;
+                    self.emit(Op::GetElementMethod, 0)?;
+                }
+                Ok(())
+            }
+            Tag::PrivateMember => {
+                self.expression(node.a, scope, d)?;
+                self.emit(Op::Dup, 1)?;
+                self.private_name(node.b, scope)?;
+                self.emit(Op::GetPrivateValue, -1)?;
+                self.emit(Op::Swap, 0)?;
+                Ok(())
+            }
+            Tag::OptionalChain => self.optional_chain(target, scope, Chain::Call, d),
+            _ => {
+                self.expression(index, scope, d)?;
+                self.emit(Op::Undefined, 1)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn call(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let callee = self.node(node.a)?;
+        if callee.tag == Tag::Super {
+            match self.arguments(node.b, scope, d)? {
+                Some(count) => self.emit_counts(Op::SuperCall(count), count, 1)?,
+                None => self.emit(Op::SuperCallSpread, 0)?,
+            };
+            return Ok(());
+        }
+        // A direct eval: the callee is the plain identifier `eval` (§13.3.6.1 step 6).
+        let direct_eval = callee.tag == Tag::Identifier
+            && js_parser::span_is(self.units, Span { start: callee.a, end: callee.b }, b"eval");
+        self.callee(node.a, scope, d)?;
+        self.finish_call(node.b, scope, direct_eval, d)
+    }
+
+    /// With [function, this] on the stack: the arguments of `list` and the call.
+    fn finish_call(&mut self, list: usize, scope: usize, direct_eval: bool, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        match self.arguments(list, scope, d)? {
+            Some(count) => {
+                let op = if direct_eval { Op::CallEval(count) } else { Op::Call(count) };
+                self.emit_counts(op, crate::plus(count, 2)?, 1)?;
+            }
+            None => {
+                let op = if direct_eval { Op::CallEvalSpread } else { Op::CallSpread };
+                self.emit(op, -2)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Optional chains
+
+    /// An optional chain (§13.3.9): each `?.` whose base is undefined or null jumps to a landing pad that drops
+    /// what the chain had pushed and leaves undefined (for a call, undefined and undefined; for delete, true).
+    pub fn optional_chain(&mut self, index: usize, scope: usize, mode: Chain, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let base = self.stack();
+        let mut pads: Vec<(Patch, u32)> = Vec::new();
+        match mode {
+            Chain::Value => self.chain_value(node.a, scope, &mut pads, d)?,
+            Chain::Call => self.chain_callee(node.a, scope, &mut pads, d)?,
+            Chain::Delete => self.chain_delete(node.a, scope, &mut pads, d)?,
+        }
+        if pads.len() == 0 {
+            return Ok(());
+        }
+        let results: u32 = if mode == Chain::Call { 2 } else { 1 };
+        let mut ends: Vec<Patch> = Vec::new();
+        ends.push(self.jump(Op::Jump(0), 0)?);
+        let mut i = 0;
+        while i < pads.len() {
+            let (patch, at) = pads[i];
+            self.patch_here(patch)?;
+            self.set_stack(at)?;
+            self.pop_to(base)?;
+            match mode {
+                Chain::Value => {
+                    self.emit(Op::Undefined, 1)?;
+                }
+                Chain::Call => {
+                    self.emit(Op::Undefined, 1)?;
+                    self.emit(Op::Undefined, 1)?;
+                }
+                Chain::Delete => {
+                    self.emit(Op::True, 1)?;
+                }
+            }
+            if i + 1 < pads.len() {
+                ends.push(self.jump(Op::Jump(0), 0)?);
+            }
+            i += 1;
+        }
+        self.patch_all_here(&ends)?;
+        self.set_stack(crate::plus(base, results)?)
+    }
+
+    /// After a chain link's base is pushed: if the link is optional, jumps to a pad when the base is nullish.
+    fn optional_check(&mut self, flags: u32, pads: &mut Vec<(Patch, u32)>) -> Result<(), CompileError> {
+        if flags & ast::OPTIONAL != 0 {
+            let at = self.stack();
+            let patch = self.jump(Op::JumpIfNullish(0), 0)?;
+            pads.push((patch, at));
+        }
+        Ok(())
+    }
+
+    fn chain_value(&mut self, index: usize, scope: usize, pads: &mut Vec<(Patch, u32)>, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Member => {
+                if self.node(node.a)?.tag == Tag::Super {
+                    return self.expression(index, scope, d);
+                }
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                self.emit(Op::GetProperty(name), 0)?;
+                Ok(())
+            }
+            Tag::ComputedMember => {
+                if self.node(node.a)?.tag == Tag::Super {
+                    return self.expression(index, scope, d);
+                }
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                self.expression(node.b, scope, d)?;
+                self.emit(Op::GetElement, -1)?;
+                Ok(())
+            }
+            Tag::PrivateMember => {
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                self.private_name(node.b, scope)?;
+                self.emit(Op::GetPrivateValue, -1)?;
+                Ok(())
+            }
+            Tag::Call => {
+                if self.node(node.a)?.tag == Tag::Super {
+                    return self.expression(index, scope, d);
+                }
+                self.chain_callee(node.a, scope, pads, d)?;
+                if node.flags & ast::OPTIONAL != 0 {
+                    // `f?.()`: the callee is checked, under its `this`.
+                    self.emit(Op::Swap, 0)?;
+                    self.optional_check(node.flags, pads)?;
+                    self.emit(Op::Swap, 0)?;
+                }
+                self.finish_call(node.b, scope, false, d)
+            }
+            Tag::OptionalChain => self.chain_value(node.a, scope, pads, d),
+            _ => self.expression(index, scope, d),
+        }
+    }
+
+    fn chain_callee(&mut self, index: usize, scope: usize, pads: &mut Vec<(Patch, u32)>, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Member | Tag::ComputedMember | Tag::PrivateMember => {
+                if self.node(node.a)?.tag == Tag::Super {
+                    return self.callee(index, scope, d);
+                }
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                if node.tag == Tag::Member {
+                    let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                    self.emit(Op::GetMethod(name), 1)?;
+                } else if node.tag == Tag::ComputedMember {
+                    self.expression(node.b, scope, d)?;
+                    self.emit(Op::GetElementMethod, 0)?;
+                } else {
+                    self.emit(Op::Dup, 1)?;
+                    self.private_name(node.b, scope)?;
+                    self.emit(Op::GetPrivateValue, -1)?;
+                    self.emit(Op::Swap, 0)?;
+                }
+                Ok(())
+            }
+            Tag::OptionalChain => self.chain_callee(node.a, scope, pads, d),
+            _ => {
+                self.chain_value(index, scope, pads, d)?;
+                self.emit(Op::Undefined, 1)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn chain_delete(&mut self, index: usize, scope: usize, pads: &mut Vec<(Patch, u32)>, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Member => {
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                let name = self.string_of_span(Span { start: node.b, end: node.c })?;
+                self.emit(Op::DeleteProperty(name), 0)?;
+                Ok(())
+            }
+            Tag::ComputedMember => {
+                self.chain_value(node.a, scope, pads, d)?;
+                self.optional_check(node.flags, pads)?;
+                self.expression(node.b, scope, d)?;
+                self.emit(Op::DeleteElement, -1)?;
+                Ok(())
+            }
+            _ => {
+                self.chain_value(index, scope, pads, d)?;
+                self.emit(Op::Pop, -1)?;
+                self.emit(Op::True, 1)?;
+                Ok(())
+            }
+        }
+    }
+
+    // ---- Generators
+
+    fn yield_expression(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let delegate = node.flags & ast::YIELD_DELEGATE != 0;
+        if node.a == ast::NOTHING {
+            self.emit(Op::Undefined, 1)?;
+        } else {
+            self.expression(node.a, scope, d)?;
+        }
+        if delegate {
+            self.emit(Op::YieldDelegate, 1)?;
+        } else {
+            if self.is_async_generator() {
+                // AsyncGeneratorYield awaits the value first (§27.6.3.8).
+                self.emit_await()?;
+            }
+            self.emit(Op::Yield, 1)?;
+        }
+        // [received, returning]: a return() resumption returns the value through the finally blocks.
+        let resume = self.jump(Op::JumpIfFalse(0), -1)?;
+        let depth_here = self.stack();
+        if self.is_async_generator() && !delegate {
+            self.emit_await()?;
+        }
+        self.emit_return()?;
+        self.patch_here(resume)?;
+        self.set_stack(depth_here)
+    }
+}
+

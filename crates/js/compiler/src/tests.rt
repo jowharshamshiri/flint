@@ -1,0 +1,372 @@
+//! The js_compiler crate's tests: early errors that need the whole source's scopes, what a script's
+//! instantiation and a module's linking receive, and that every unit it emits is well formed.
+
+use crate::{CompileError, Goal, Problem, compile};
+use js_bytecode::{Export, Op, Unit};
+use js_parser::{Goals, parse};
+use std::vec::Vec;
+
+fn goals(module: bool) -> Goals {
+    Goals { module, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false }
+}
+
+#[partial]
+fn compiled(source: &[u8], goal: Goal) -> Result<Unit, CompileError> {
+    let module = goal == Goal::Module;
+    let parsed = match parse(source, goals(module)) {
+        Ok(parsed) => parsed,
+        Err(_) => panic!("the test's source does not parse"),
+    };
+    compile(source, &parsed.ast, parsed.root, &parsed.units, &parsed.digits, goal, false)
+}
+
+#[partial]
+fn refused(source: &[u8], goal: Goal) -> Option<Problem> {
+    match compiled(source, goal) {
+        Ok(_) => None,
+        Err(error) => Some(error.problem),
+    }
+}
+
+/// The unit's string `id`.
+#[partial]
+fn string(unit: &Unit, id: u32) -> Vec<u16> {
+    match unit.strings.get(id as usize) {
+        Some(units) => units.clone(),
+        None => panic!("the unit has no such string"),
+    }
+}
+
+/// The UTF-16 units of an ASCII word.
+#[partial]
+fn ascii(word: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &byte in word {
+        out.push(byte as u16);
+    }
+    out
+}
+
+/// Whether every code of the unit is well formed: each jump and handler lands inside its code, each constant,
+/// scope, code and local it names exists, and the stack it records covers each handler's depth and the thrown
+/// value.
+#[partial]
+fn well_formed(unit: &Unit) -> bool {
+    for code in &unit.codes {
+        let length = code.ops.len();
+        for op in &code.ops {
+            let fine = match *op {
+                Op::Jump(t) | Op::JumpIfTrue(t) | Op::JumpIfFalse(t) | Op::JumpIfNullish(t) | Op::JumpIfNotNullish(t)
+                | Op::JumpIfUndefined(t) | Op::JumpIfNotUndefined(t) | Op::IteratorStep(t) | Op::ForInNext(t) => {
+                    (t as usize) <= length
+                }
+                Op::String(id) | Op::GetName(id) | Op::SetName(id) | Op::InitName(id) | Op::ResolveName(id)
+                | Op::GetProperty(id) | Op::SetProperty(id) | Op::GetMethod(id) | Op::DefineProperty(id) => {
+                    (id as usize) < unit.strings.len()
+                }
+                Op::Closure(id) => (id as usize) < unit.codes.len(),
+                Op::PushScope(id) => (id as usize) < unit.scopes.len(),
+                Op::GetLocal(n) | Op::SetLocal(n) => n < code.locals,
+                Op::BigInt(id) => (id as usize) < unit.bigints.len(),
+                Op::RegExp(id) => (id as usize) < unit.regexps.len(),
+                Op::TemplateObject(id) => (id as usize) < unit.templates.len(),
+                _ => true,
+            };
+            if !fine {
+                return false;
+            }
+        }
+        for handler in &code.handlers {
+            if handler.start > handler.end || handler.end as usize > length || handler.target as usize >= length
+                || handler.stack >= code.stack
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+#[partial]
+fn redeclarations_are_refused() {
+    assert!(refused(b"let a; var a;", Goal::Script) == Some(Problem::Redeclaration));
+    assert!(refused(b"{ let a; { var a; } }", Goal::Script) == Some(Problem::Redeclaration));
+    assert!(refused(b"function f(a) { let a; }", Goal::Script) == Some(Problem::Redeclaration));
+    assert!(refused(b"try {} catch (e) { let e; }", Goal::Script) == Some(Problem::Redeclaration));
+    assert!(refused(b"switch (x) { case 1: let a; case 2: const a = 1; }", Goal::Script) == Some(Problem::Redeclaration));
+}
+
+#[test]
+#[partial]
+fn sloppy_block_functions_may_repeat() {
+    assert!(refused(b"{ function f() {} function f() {} }", Goal::Script).is_none());
+    assert!(refused(b"'use strict'; { function f() {} function f() {} }", Goal::Script) == Some(Problem::Redeclaration));
+    assert!(refused(b"try {} catch (e) { var e; }", Goal::Script).is_none());
+}
+
+#[test]
+#[partial]
+fn an_export_of_an_undeclared_name_is_refused() {
+    assert!(refused(b"export { missing };", Goal::Module) == Some(Problem::UndeclaredExport));
+    assert!(refused(b"let here; export { here as there };", Goal::Module).is_none());
+}
+
+#[test]
+#[partial]
+fn a_script_declares_its_vars_functions_and_lexicals() {
+    let unit = match compiled(b"var a, b; function f() {} let c; const d = 1; class E {} { function g() {} }", Goal::Script) {
+        Ok(unit) => unit,
+        Err(_) => panic!("the script compiles"),
+    };
+    let declarations = match unit.declarations.get(0) {
+        Some(declarations) => declarations,
+        None => panic!("a script has its declarations"),
+    };
+    let mut vars: Vec<Vec<u16>> = Vec::new();
+    for &id in &declarations.vars {
+        vars.push(string(&unit, id));
+    }
+    assert!(vars.len() == 2 && vars[0] == ascii(b"a") && vars[1] == ascii(b"b"));
+    let mut functions: Vec<Vec<u16>> = Vec::new();
+    for &(name, _) in &declarations.functions {
+        functions.push(string(&unit, name));
+    }
+    assert!(functions.len() == 1 && functions[0] == ascii(b"f"));
+    let mut lexicals: Vec<(Vec<u16>, bool)> = Vec::new();
+    for &(name, constant) in &declarations.lexicals {
+        lexicals.push((string(&unit, name), constant));
+    }
+    assert!(lexicals.len() == 3);
+    assert!(lexicals[0] == (ascii(b"c"), false) && lexicals[1] == (ascii(b"d"), true) && lexicals[2] == (ascii(b"E"), false));
+    // Annex B.3.2.2: g may get a var binding when the script is instantiated.
+    let mut annex_b: Vec<Vec<u16>> = Vec::new();
+    for &name in &declarations.annex_b {
+        annex_b.push(string(&unit, name));
+    }
+    assert!(annex_b.len() == 1 && annex_b[0] == ascii(b"g"));
+    let first = match unit.codes.get(0) {
+        Some(code) => match code.ops.get(0) {
+            Some(&Op::DeclareGlobals(id)) => id == 0,
+            _ => false,
+        },
+        None => false,
+    };
+    assert!(first);
+}
+
+#[test]
+#[partial]
+fn a_module_records_its_imports_and_exports() {
+    let source = b"import d, { x as y } from 'm'; import * as ns from 'n'; export { y, ns }; export let v = 1; \
+        export * from 'm'; export { z as w } from 'o'; export default 3;";
+    let unit = match compiled(source, Goal::Module) {
+        Ok(unit) => unit,
+        Err(_) => panic!("the module compiles"),
+    };
+    let module = match &unit.module {
+        Some(module) => module,
+        None => panic!("a module has a record"),
+    };
+    // 'm' is requested once, by both statements that name it.
+    let mut specifiers: Vec<Vec<u16>> = Vec::new();
+    for request in &module.requests {
+        specifiers.push(string(&unit, request.specifier));
+    }
+    assert!(specifiers.len() == 3 && specifiers[0] == ascii(b"m") && specifiers[1] == ascii(b"n") && specifiers[2] == ascii(b"o"));
+    let mut imported: Vec<Option<Vec<u16>>> = Vec::new();
+    for import in &module.imports {
+        imported.push(match import.name {
+            Some(name) => Some(string(&unit, name)),
+            None => None,
+        });
+    }
+    assert!(imported.len() == 3 && imported[0] == Some(ascii(b"default")) && imported[1] == Some(ascii(b"x")));
+    assert!(imported[2].is_none());
+    // Re-exporting an import is an indirect export; a namespace import is exported as a local binding.
+    let mut indirect: Vec<u32> = Vec::new();
+    let mut local: Vec<u32> = Vec::new();
+    let mut star: Vec<u32> = Vec::new();
+    for &export in &module.exports {
+        match export {
+            Export::Indirect(name, _, _) => indirect.push(name),
+            Export::Local(name, _) => local.push(name),
+            Export::Star(request) => star.push(request),
+        }
+    }
+    assert!(indirect.len() == 2 && local.len() == 3 && star.len() == 1);
+    assert!(string(&unit, indirect[0]) == ascii(b"y") && string(&unit, indirect[1]) == ascii(b"w"));
+    assert!(star[0] == 0);
+}
+
+/// Compiles a script, which has to succeed and be well formed.
+#[partial]
+fn well_formed_script(source: &[u8]) -> bool {
+    match compiled(source, Goal::Script) {
+        Ok(unit) => well_formed(&unit),
+        Err(_) => false,
+    }
+}
+
+#[test]
+#[partial]
+fn literals_and_operators_compile_well_formed() {
+    assert!(well_formed_script(b"var o = { a: 1, [k]: function () {}, get g() { return 1 }, ...s, __proto__: null }; \
+        o.a += 1; o[k] ??= 2; delete o.a; typeof q; void 0; x = y ? z : w; a?.b?.[c]?.(d); `t${a}u`; tag`x${1}`; \
+        /re/g; 10n;"));
+}
+
+#[test]
+#[partial]
+fn loops_and_switch_compile_well_formed() {
+    assert!(well_formed_script(b"for (let i = 0; i < 3; i++) { if (i) continue; else break; } for (const k in o) {} \
+        for (var v of a) {} l: while (x) { do { break l; } while (y) } \
+        switch (x) { case 1: f(); default: g(); case 2: h(); }"));
+}
+
+#[test]
+#[partial]
+fn try_and_parameters_compile_well_formed() {
+    assert!(well_formed_script(b"try { a() } catch ({ m, n: [p = 1, ...q] }) { b() } finally { c() } \
+        function f(a, b = a, ...c) { try { return a } finally { g() } } with (o) { x = 1 }"));
+}
+
+#[test]
+#[partial]
+fn generators_and_async_compile_well_formed() {
+    assert!(well_formed_script(b"function* gen() { const x = yield 1; yield* x; try { yield 2 } finally { return 3 } } \
+        async function af() { await p; for await (const v of s) { if (v) break; } } \
+        async function* ag() { yield await p; }"));
+}
+
+#[test]
+#[partial]
+fn classes_compile_well_formed() {
+    assert!(well_formed_script(b"class A extends B { #p = 1; static #q() {} static s = this; [k] = () => this; \
+        static { this.t = 1; } constructor() { super(); this.#p++; } get #g() { return 1 } \
+        m() { return super.m() + (#p in this); } }"));
+}
+
+#[test]
+#[partial]
+fn destructuring_and_arrows_compile_well_formed() {
+    assert!(well_formed_script(b"let [a, , b = 2, ...c] = d; ({ e, f: { g }, ...h } = i); [j.k, l[m]] = n; \
+        var { o = function () {} } = p; label: { break label; } (function named() { named = 1; })(); x => x; \
+        async (y) => await y;"));
+}
+
+#[test]
+#[partial]
+fn arguments_eval_and_spread_compile_well_formed() {
+    assert!(well_formed_script(b"function args(a, b) { arguments[0] = b; return a; } \
+        function shadow(a, b) { 'use strict'; return arguments; } eval('x'); (0, eval)('y'); \
+        function nt() { return new.target } f(...a, b); new C(...d);"));
+}
+
+#[test]
+#[partial]
+fn annex_b_functions_compile_well_formed() {
+    assert!(well_formed_script(b"if (x) function annex() {} { function inner() {} } \
+        switch (s) { case 0: function inSwitch() {} }"));
+}
+
+#[test]
+#[partial]
+fn a_module_compiles_well_formed_and_awaits() {
+    let unit = match compiled(b"import x from 'm'; export default class { m() { return x } } await x; \
+        export function f() {}", Goal::Module) {
+        Ok(unit) => unit,
+        Err(_) => panic!("the module compiles"),
+    };
+    assert!(well_formed(&unit));
+    // A module that awaits at its top level is async.
+    let awaits = match unit.codes.get(0) {
+        Some(code) => code.is_async,
+        None => false,
+    };
+    assert!(awaits);
+}
+
+#[test]
+#[partial]
+fn object_literal_compiles_well_formed() {
+    assert!(well_formed_script(b"var o = { a: 1, [k]: function () {}, get g() { return 1 }, ...s, __proto__: null };"));
+}
+
+#[test]
+#[partial]
+fn compound_assignment_compiles_well_formed() {
+    assert!(well_formed_script(b"o.a += 1; o[k] ??= 2;"));
+}
+
+#[test]
+#[partial]
+fn unary_operators_compiles_well_formed() {
+    assert!(well_formed_script(b"delete o.a; typeof q; void 0;"));
+}
+
+#[test]
+#[partial]
+fn conditional_and_optional_chain_compiles_well_formed() {
+    assert!(well_formed_script(b"x = y ? z : w; a?.b?.[c]?.(d);"));
+}
+
+#[test]
+#[partial]
+fn templates_compiles_well_formed() {
+    assert!(well_formed_script(b"`t${a}u`; tag`x${1}`;"));
+}
+
+#[test]
+#[partial]
+fn regexp_literal_compiles_well_formed() {
+    assert!(well_formed_script(b"/re/g;"));
+}
+
+#[test]
+#[partial]
+fn bigint_literal_compiles_well_formed() {
+    assert!(well_formed_script(b"10n;"));
+}
+
+#[test]
+#[partial]
+fn generator_compiles_well_formed() {
+    assert!(well_formed_script(b"function* gen() { const x = yield 1; yield* x; try { yield 2 } finally { return 3 } }"));
+}
+
+#[test]
+#[partial]
+fn async_function_compiles_well_formed() {
+    assert!(well_formed_script(b"async function af() { await p; for await (const v of s) { if (v) break; } }"));
+}
+
+#[test]
+#[partial]
+fn async_generator_compiles_well_formed() {
+    assert!(well_formed_script(b"async function* ag() { yield await p; }"));
+}
+
+#[test]
+#[partial]
+fn plain_await_compiles_well_formed() {
+    assert!(well_formed_script(b"async function a() { await p; }"));
+}
+
+#[test]
+#[partial]
+fn for_await_compiles_well_formed() {
+    assert!(well_formed_script(b"async function b() { for await (const v of s) {} }"));
+}
+
+#[test]
+#[partial]
+fn for_await_break_compiles_well_formed() {
+    assert!(well_formed_script(b"async function c() { for await (const v of s) { break; } }"));
+}
+
+#[test]
+#[partial]
+fn for_of_break_compiles_well_formed() {
+    assert!(well_formed_script(b"function d() { for (const v of s) { break; } }"));
+}

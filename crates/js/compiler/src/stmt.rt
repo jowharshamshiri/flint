@@ -1,0 +1,606 @@
+//! Code generation for statements and declarations (ECMA-262 §14), with the completion value that a script or an
+//! eval returns.
+
+use crate::emit::{Action, Emitter, Exit, Finally, Name, Patch, Store, TargetKind, THROW, internal, small_number};
+use crate::scope::{DeclKind, NONE};
+use crate::{CompileError, deeper};
+use js_bytecode::Op;
+use js_lexer::Span;
+use js_parser::ast::{self, Tag};
+use std::vec::Vec;
+
+impl<'a> Emitter<'a> {
+    /// The statements of `list`, standing in `scope`.
+    pub fn statements(&mut self, list: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.item(list, i)?;
+            self.statement(item, scope, d)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The index of the declaration of `name` in `scope`.
+    pub fn find_decl(&self, scope: usize, name: Span) -> Result<usize, CompileError> {
+        let Some(info) = self.analysis.scopes.get(scope) else { return internal() };
+        let mut k = 0;
+        while k < info.decls.len() {
+            let Some(decl) = info.decls.get(k) else { return internal() };
+            if decl.kind != DeclKind::Private && js_parser::same_name(self.units, decl.name, name) {
+                return Ok(k);
+            }
+            k += 1;
+        }
+        internal()
+    }
+
+    /// Instantiates the function declarations of `scope` (hoisting, §10.2.11 step 36, §14.2.3 step 3.b): each
+    /// closure is made in the current environment and stored in its binding, the last of a name winning.
+    pub fn hoist_functions(&mut self, scope: usize, from: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let count = match self.analysis.scopes.get(scope) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(scope, k)?;
+            if decl.kind == DeclKind::Function || decl.kind == DeclKind::BlockFunction {
+                let node = self.node(decl.node)?;
+                if node.tag == Tag::Function && node.flags & ast::FUNCTION_DECLARATION != 0 {
+                    self.closure(decl.node, from, Name::None, d)?;
+                    let mode = if decl.kind == DeclKind::BlockFunction { Store::Lexical } else { Store::Var };
+                    self.store_declared(scope, k, from, mode)?;
+                    self.emit(Op::Pop, -1)?;
+                }
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+
+    /// A block's statements in its own scope (§14.2.2).
+    pub fn block(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let inner = self.opens(index);
+        let inner = if inner == NONE { scope } else { inner };
+        self.enter_scope(inner)?;
+        self.hoist_functions(inner, inner, d)?;
+        self.statements(node.a, inner, d)?;
+        self.leave_scope(inner)
+    }
+
+    pub fn statement(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Empty | Tag::Import | Tag::ExportNamed | Tag::ExportAll => Ok(()),
+            Tag::Debugger => {
+                self.emit(Op::Debugger, 0)?;
+                Ok(())
+            }
+            Tag::ExpressionStatement => {
+                self.expression(node.a, scope, d)?;
+                self.complete()
+            }
+            Tag::VariableDeclaration => self.variable_declaration(index, scope, d),
+            Tag::Function => self.function_declaration(index, scope),
+            Tag::Class => self.class_declaration(index, scope, d),
+            Tag::Block => self.block(index, scope, d),
+            Tag::If => {
+                self.complete_undefined()?;
+                self.expression(node.a, scope, d)?;
+                let otherwise = self.jump(Op::JumpIfFalse(0), -1)?;
+                self.statement(node.b, scope, d)?;
+                if node.c == ast::NOTHING {
+                    return self.patch_here(otherwise);
+                }
+                let end = self.jump(Op::Jump(0), 0)?;
+                self.patch_here(otherwise)?;
+                self.statement(node.c, scope, d)?;
+                self.patch_here(end)
+            }
+            Tag::While => {
+                self.complete_undefined()?;
+                self.begin_target(TargetKind::Loop)?;
+                let top = self.here()?;
+                self.expression(node.a, scope, d)?;
+                let exit = self.jump(Op::JumpIfFalse(0), -1)?;
+                self.statement(node.b, scope, d)?;
+                self.emit(Op::Jump(top), 0)?;
+                self.patch_continues(top)?;
+                self.patch_here(exit)?;
+                self.end_target()
+            }
+            Tag::DoWhile => {
+                self.complete_undefined()?;
+                self.begin_target(TargetKind::Loop)?;
+                let top = self.here()?;
+                self.statement(node.b, scope, d)?;
+                let test = self.here()?;
+                self.patch_continues(test)?;
+                self.expression(node.a, scope, d)?;
+                self.emit(Op::JumpIfTrue(top), -1)?;
+                self.end_target()
+            }
+            Tag::For => self.for_statement(index, scope, d),
+            Tag::ForIn | Tag::ForOf => self.for_in_of(index, scope, d),
+            Tag::Labeled => {
+                let label = self.node(node.a)?;
+                let state = self.current()?;
+                state.pending_labels.push(Span { start: label.a, end: label.b });
+                let body = self.node(node.b)?;
+                match body.tag {
+                    Tag::For | Tag::ForIn | Tag::ForOf | Tag::While | Tag::DoWhile | Tag::Switch | Tag::Labeled => {
+                        self.statement(node.b, scope, d)
+                    }
+                    _ => {
+                        self.begin_target(TargetKind::Label)?;
+                        self.statement(node.b, scope, d)?;
+                        self.end_target()
+                    }
+                }
+            }
+            Tag::Break | Tag::Continue => {
+                let label = if node.a == ast::NOTHING {
+                    None
+                } else {
+                    let label = self.node(node.a)?;
+                    Some(Span { start: label.a, end: label.b })
+                };
+                let is_continue = node.tag == Tag::Continue;
+                let target = self.find_target(label, is_continue)?;
+                let action = if is_continue { Action::Continue(target) } else { Action::Break(target) };
+                self.exit_to(action)
+            }
+            Tag::Return => {
+                if node.a == ast::NOTHING {
+                    self.emit(Op::Undefined, 1)?;
+                } else {
+                    self.expression(node.a, scope, d)?;
+                    if self.is_async_generator() {
+                        self.emit_await()?;
+                    }
+                }
+                self.emit_return()
+            }
+            Tag::Throw => {
+                self.expression(node.a, scope, d)?;
+                self.emit(Op::Throw, -1)?;
+                Ok(())
+            }
+            Tag::Try => self.try_statement(index, scope, d),
+            Tag::Switch => self.switch_statement(index, scope, d),
+            Tag::With => {
+                self.complete_undefined()?;
+                self.expression(node.a, scope, d)?;
+                self.emit(Op::PushWith, -1)?;
+                let scopes = self.scopes();
+                let Some(inside) = scopes.checked_add(1) else { return internal() };
+                self.set_scopes(inside)?;
+                let with = self.opens(index);
+                if with == NONE {
+                    return internal();
+                }
+                self.statement(node.b, with, d)?;
+                self.emit(Op::PopScope, 0)?;
+                self.set_scopes(scopes)
+            }
+            Tag::ExportDeclaration => self.statement(node.a, scope, d),
+            Tag::ExportDefault => self.export_default(index, scope, d),
+            _ => internal(),
+        }
+    }
+
+    /// `var`, `let` and `const` declarations (§14.3.1.2, §14.3.2.1).
+    pub fn variable_declaration(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let mode = if node.flags == ast::DECLARE_VAR { Store::Var } else { Store::Lexical };
+        let count = self.count(node.a)?;
+        let mut i = 0;
+        while i < count {
+            let declarator = self.node(self.item(node.a, i)?)?;
+            if declarator.b == ast::NOTHING && mode == Store::Var {
+                i += 1;
+                continue;
+            }
+            let target = self.node(declarator.a)?;
+            if target.tag == Tag::Identifier {
+                let reference = self.prepare_target(declarator.a, scope, mode, d)?;
+                if declarator.b == ast::NOTHING {
+                    self.emit(Op::Undefined, 1)?;
+                } else {
+                    let name = self.name_for(declarator.a, declarator.b)?;
+                    self.named(declarator.b, scope, name, d)?;
+                }
+                self.finish_target(declarator.a, reference, scope, mode, d)?;
+            } else {
+                self.expression(declarator.b, scope, d)?;
+                self.bind_pattern(declarator.a, scope, mode, d)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A function declaration where it stands: hoisted already, except that in a block of non-strict code Annex
+    /// B.3.3 copies its binding to the var of the same name when the declaration is evaluated.
+    fn function_declaration(&mut self, index: usize, scope: usize) -> Result<(), CompileError> {
+        let entries = self.analysis.annex_b.clone();
+        let mut i = 0;
+        while i < entries.len() {
+            let (block, k, var_scope, var_index) = entries[i];
+            if block == scope && self.decl(block, k)?.node == index {
+                self.load_binding(block, k, scope)?;
+                let kind = self.scope_kind(var_scope)?;
+                if kind == crate::scope::ScopeKind::Script || kind == crate::scope::ScopeKind::Eval {
+                    // Whether the var exists is decided when the script or eval is instantiated.
+                    let name = self.decl_name(var_scope, var_index)?;
+                    self.emit(Op::SetAnnexB(name), 0)?;
+                } else {
+                    self.store_declared(var_scope, var_index, scope, Store::Var)?;
+                }
+                self.emit(Op::Pop, -1)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn class_declaration(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let name = self.node(node.a)?;
+        self.class(index, scope, Name::None, d)?;
+        let k = self.find_decl(scope, Span { start: name.a, end: name.b })?;
+        self.store_declared(scope, k, scope, Store::Lexical)?;
+        self.emit(Op::Pop, -1)?;
+        Ok(())
+    }
+
+    /// `export default`: a named declaration is declared already; an anonymous function was instantiated with the
+    /// module; an anonymous class or an expression is evaluated, named "default", into the `*default*` binding.
+    fn export_default(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let value = self.node(node.a)?;
+        if value.tag == Tag::Function && value.flags & ast::FUNCTION_DECLARATION != 0 {
+            return Ok(());
+        }
+        if value.tag == Tag::Class && value.a != ast::NOTHING {
+            return self.class_declaration(node.a, scope, d);
+        }
+        let name = if self.is_anonymous_definition(node.a)? { Name::Static(self.string_of_ascii(b"default")?) } else { Name::None };
+        self.named(node.a, scope, name, d)?;
+        self.store_default(scope)?;
+        self.emit(Op::Pop, -1)?;
+        Ok(())
+    }
+
+    /// Stores the value on top of the stack (keeping it) into the module's `*default*` binding, the slot after the
+    /// declarations of its lexical scope.
+    pub fn store_default(&mut self, scope: usize) -> Result<(), CompileError> {
+        let lexical = self.default_scope;
+        let slot = match self.analysis.scopes.get(lexical) {
+            Some(info) => crate::index32(info.decls.len())?,
+            None => return internal(),
+        };
+        let hops = self.hops(scope, lexical)?;
+        self.emit(Op::SetScoped(hops, slot), 0)?;
+        Ok(())
+    }
+
+    fn for_statement(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.complete_undefined()?;
+        let head = self.opens(index);
+        let head = if head == NONE { scope } else { head };
+        self.enter_scope(head)?;
+        // A heap environment of `let` bindings is copied for each iteration (CreatePerIterationEnvironment), so
+        // that each closure sees its own.
+        let mut per_iteration = false;
+        if node.a != ast::NOTHING {
+            let init = self.node(node.a)?;
+            if init.tag == Tag::VariableDeclaration {
+                per_iteration = init.flags == ast::DECLARE_LET && self.pushes(head);
+                self.variable_declaration(node.a, head, d)?;
+            } else {
+                self.expression(node.a, head, d)?;
+                self.emit(Op::Pop, -1)?;
+            }
+        }
+        self.begin_target(TargetKind::Loop)?;
+        if per_iteration {
+            self.emit(Op::CopyScope, 0)?;
+        }
+        let top = self.here()?;
+        let mut exit: Option<Patch> = None;
+        if node.b != ast::NOTHING {
+            self.expression(node.b, head, d)?;
+            exit = Some(self.jump(Op::JumpIfFalse(0), -1)?);
+        }
+        self.statement(node.d, head, d)?;
+        let next = self.here()?;
+        self.patch_continues(next)?;
+        if per_iteration {
+            self.emit(Op::CopyScope, 0)?;
+        }
+        if node.c != ast::NOTHING {
+            self.expression(node.c, head, d)?;
+            self.emit(Op::Pop, -1)?;
+        }
+        self.emit(Op::Jump(top), 0)?;
+        if let Some(exit) = exit {
+            self.patch_here(exit)?;
+        }
+        self.end_target()?;
+        self.leave_scope(head)
+    }
+
+    /// for-in, for-of and for-await-of (§14.7.5): the head's expression with the head's bindings in their TDZ,
+    /// then for each value a fresh environment of the bindings, the binding or assignment, and the body.
+    fn for_in_of(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        let is_of = node.tag == Tag::ForOf;
+        let is_async = node.flags & ast::FOR_AWAIT != 0;
+        self.complete_undefined()?;
+        let head = self.opens(index);
+        let head = if head == NONE { scope } else { head };
+        let left = self.node(node.a)?;
+        let declaration = left.tag == Tag::VariableDeclaration;
+        let lexical = declaration && left.flags != ast::DECLARE_VAR;
+        // The target: a declaration's single declarator, or an assignment target.
+        let (target, mode, target_scope) = if declaration {
+            let declarator = self.node(self.item(left.a, 0)?)?;
+            if !is_of && declarator.b != ast::NOTHING {
+                // Annex B.3.5: `for (var x = init in o)` assigns the initializer first.
+                let reference = self.prepare_target(declarator.a, scope, Store::Var, d)?;
+                let name = self.name_for(declarator.a, declarator.b)?;
+                self.named(declarator.b, scope, name, d)?;
+                self.finish_target(declarator.a, reference, scope, Store::Var, d)?;
+            }
+            let mode = if lexical { Store::Lexical } else { Store::Var };
+            (declarator.a, mode, if lexical { head } else { scope })
+        } else {
+            (node.a, Store::Assign, scope)
+        };
+        // The target opens before the iterable is pushed: `break` leaves with the stack as it was before it.
+        self.begin_target(TargetKind::Loop)?;
+        let base = self.stack();
+        if lexical {
+            self.enter_scope(head)?;
+            self.expression(node.b, head, d)?;
+            self.leave_scope(head)?;
+        } else {
+            self.expression(node.b, scope, d)?;
+        }
+        if is_of {
+            self.emit(if is_async { Op::GetAsyncIterator } else { Op::GetIterator }, 1)?;
+            let held = self.stack();
+            let state = self.current()?;
+            state.exits.push(Exit::Iterator(held, is_async));
+        } else {
+            self.emit(Op::ForInStart, 0)?;
+        }
+        self.set_continue_point()?;
+        let held = self.stack();
+        let scopes = self.scopes();
+        let top = self.here()?;
+        let done = if is_of {
+            self.emit(Op::IteratorNext, 1)?;
+            if is_async {
+                self.emit_await()?;
+            }
+            self.emit(Op::ThrowIfNotObject, 0)?;
+            self.jump(Op::IteratorStep(0), 0)?
+        } else {
+            self.jump(Op::ForInNext(0), 1)?
+        };
+        let start = self.position();
+        if lexical {
+            self.enter_scope(head)?;
+        }
+        self.bind_pattern(target, target_scope, mode, d)?;
+        let body_scope = if lexical { head } else { scope };
+        self.statement(node.c, body_scope, d)?;
+        if lexical {
+            self.leave_scope(head)?;
+        }
+        let end = self.position();
+        self.emit(Op::Jump(top), 0)?;
+        self.patch_continues(top)?;
+        if is_of {
+            // A throw from the binding or the body closes the iterator, and goes on.
+            let handler = self.position();
+            self.add_handler(start, end, handler, held, scopes)?;
+            self.set_stack(crate::plus(held, 1)?)?;
+            if is_async {
+                self.async_iterator_close_throw()?;
+            } else {
+                self.emit(Op::IteratorCloseThrow, -3)?;
+            }
+        }
+        self.patch_here(done)?;
+        self.set_stack(held)?;
+        self.pop_to(base)?;
+        if is_of {
+            let state = self.current()?;
+            match state.exits.pop() {
+                Some(Exit::Iterator(_, _)) => {}
+                _ => return internal(),
+            }
+        }
+        self.end_target()
+    }
+
+    /// try, catch and finally (§14.15.3). A `finally` block runs on every way out of the try statement: the
+    /// completion code in its local says which, and the dispatch after the block goes on with it.
+    fn try_statement(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.complete_undefined()?;
+        let stack = self.stack();
+        let scopes = self.scopes();
+        let has_catch = node.c != ast::NOTHING;
+        let has_finally = node.d != ast::NOTHING;
+        let mut kind_local = u32::MAX;
+        let mut value_local = u32::MAX;
+        if has_finally {
+            kind_local = self.temporary()?;
+            value_local = self.temporary()?;
+            let state = self.current()?;
+            state.exits.push(Exit::Finally(Finally {
+                kind: kind_local,
+                value: value_local,
+                scopes,
+                stack,
+                jumps: Vec::new(),
+                pending: Vec::new(),
+            }));
+        }
+        let start = self.position();
+        self.block(node.a, scope, d)?;
+        if has_catch {
+            let over = self.jump(Op::Jump(0), 0)?;
+            let end = self.position();
+            let handler = self.position();
+            self.add_handler(start, end, handler, stack, scopes)?;
+            self.set_stack(crate::plus(stack, 1)?)?;
+            let catch = self.opens(index);
+            if catch == NONE {
+                return internal();
+            }
+            self.enter_scope(catch)?;
+            if node.b == ast::NOTHING {
+                self.emit(Op::Pop, -1)?;
+            } else {
+                self.bind_pattern(node.b, catch, Store::Lexical, d)?;
+            }
+            self.block(node.c, catch, d)?;
+            self.leave_scope(catch)?;
+            self.patch_here(over)?;
+        }
+        if !has_finally {
+            return Ok(());
+        }
+        self.emit(Op::Number(0), 1)?;
+        self.store_local(kind_local)?;
+        let normal = self.jump(Op::Jump(0), 0)?;
+        let end = self.position();
+        let handler = self.position();
+        self.add_handler(start, end, handler, stack, scopes)?;
+        self.set_stack(crate::plus(stack, 1)?)?;
+        self.store_local(value_local)?;
+        self.emit(Op::Number(small_number(THROW)), 1)?;
+        self.store_local(kind_local)?;
+        self.patch_here(normal)?;
+        let finally = {
+            let state = self.current()?;
+            match state.exits.pop() {
+                Some(Exit::Finally(f)) => f,
+                _ => return internal(),
+            }
+        };
+        let Finally { kind: _, value: _, scopes: _, stack: _, jumps, pending } = finally;
+        self.patch_all_here(&jumps)?;
+        // The block's own completion value is dropped when it completes normally.
+        let completion = match self.functions.last() {
+            Some(state) => state.completion,
+            None => return internal(),
+        };
+        let saved = if completion != u32::MAX {
+            let saved = self.temporary()?;
+            self.emit(Op::GetLocal(completion), 1)?;
+            self.store_local(saved)?;
+            saved
+        } else {
+            u32::MAX
+        };
+        self.block(node.d, scope, d)?;
+        if saved != u32::MAX {
+            self.emit(Op::GetLocal(saved), 1)?;
+            self.store_local(completion)?;
+        }
+        // Dispatch: a throw rethrows; each pending action goes on; normal completion falls through.
+        self.emit(Op::GetLocal(kind_local), 1)?;
+        self.emit(Op::Number(small_number(THROW)), 1)?;
+        self.emit(Op::StrictEqual, -1)?;
+        let not_throw = self.jump(Op::JumpIfFalse(0), -1)?;
+        self.emit(Op::GetLocal(value_local), 1)?;
+        self.emit(Op::Throw, -1)?;
+        self.patch_here(not_throw)?;
+        let mut i = 0;
+        while i < pending.len() {
+            let action = pending[i];
+            let Some(code) = i.checked_add(2) else { return internal() };
+            let code = crate::index32(code)?;
+            self.emit(Op::GetLocal(kind_local), 1)?;
+            self.emit(Op::Number(small_number(code)), 1)?;
+            self.emit(Op::StrictEqual, -1)?;
+            let other = self.jump(Op::JumpIfFalse(0), -1)?;
+            self.exit_to(action)?;
+            self.patch_here(other)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// switch (§14.12.4): the discriminant in a local, the case tests in order, then the bodies.
+    fn switch_statement(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        self.complete_undefined()?;
+        self.expression(node.a, scope, d)?;
+        let discriminant = self.temporary()?;
+        self.store_local(discriminant)?;
+        let block = self.opens(index);
+        let block = if block == NONE { scope } else { block };
+        self.enter_scope(block)?;
+        self.hoist_functions(block, block, d)?;
+        self.begin_target(TargetKind::Switch)?;
+        let count = self.count(node.b)?;
+        let mut entries: Vec<Patch> = Vec::new();
+        let mut default_case = usize::MAX;
+        let mut i = 0;
+        while i < count {
+            let case = self.node(self.item(node.b, i)?)?;
+            if case.a == ast::NOTHING {
+                default_case = i;
+                entries.push(0);
+            } else {
+                self.emit(Op::GetLocal(discriminant), 1)?;
+                self.expression(case.a, block, d)?;
+                self.emit(Op::StrictEqual, -1)?;
+                entries.push(self.jump(Op::JumpIfTrue(0), -1)?);
+            }
+            i += 1;
+        }
+        let no_match = self.jump(Op::Jump(0), 0)?;
+        if default_case == usize::MAX {
+            let state = self.current()?;
+            let Some(target) = state.targets.last_mut() else { return internal() };
+            target.breaks.push(no_match);
+        }
+        let mut i = 0;
+        while i < count {
+            let case = self.node(self.item(node.b, i)?)?;
+            if i == default_case {
+                self.patch_here(no_match)?;
+            } else {
+                let Some(&entry) = entries.get(i) else { return internal() };
+                self.patch_here(entry)?;
+            }
+            self.statements(case.b, block, d)?;
+            i += 1;
+        }
+        self.end_target()?;
+        self.leave_scope(block)
+    }
+}

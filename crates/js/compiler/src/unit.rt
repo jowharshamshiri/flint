@@ -1,0 +1,488 @@
+//! Compiling a whole source: a Script, a Module, an eval's script or a dynamic function, with what its
+//! instantiation reads (ECMA-262 §16.1.7, §16.2.1.6, §19.2.1.3).
+
+use crate::emit::{Emitter, internal, new_code, new_state};
+use crate::scope::{Analysis, DeclKind, Goal, NONE, Resolution, analyze};
+use crate::{CompileError, Problem, deeper, fail, index32};
+use js_bytecode::{Declarations, Export, Import, Kind, Module, Op, Place, Request, Unit};
+use js_lexer::Span;
+use js_parser::ast::{self, Ast, Tag};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// Compiles the parsed `source` whose root node is `root` (`units` and `digits` are its lexer's) into a unit:
+/// `codes[0]` is the script's, module's or eval's code, or for `Goal::Function` the dynamic function's.
+pub fn compile(source: &[u8], ast: &Ast, root: usize, units: &[u16], digits: &[u8], goal: Goal, strict: bool)
+    -> Result<Unit, CompileError>
+{
+    let analysis = analyze(ast, units, root, goal, strict)?;
+    let mut emitter = Emitter {
+        ast,
+        source,
+        units,
+        digits,
+        analysis: &analysis,
+        unit: Unit {
+            codes: Vec::new(),
+            strings: Vec::new(),
+            bigints: Vec::new(),
+            regexps: Vec::new(),
+            templates: Vec::new(),
+            scopes: Vec::new(),
+            declarations: Vec::new(),
+            module: None,
+        },
+        strings: HashMap::new(),
+        functions: Vec::new(),
+        scope_ids: Vec::new(),
+        default_scope: NONE,
+    };
+    let depth = crate::MAX_DEPTH;
+    match goal {
+        Goal::Function => {
+            let id = emitter.function(root, None, None, depth)?;
+            if id != 0 {
+                return internal();
+            }
+        }
+        Goal::Script | Goal::Eval => emitter.script(root, goal, depth)?,
+        Goal::Module => emitter.module(root, depth)?,
+    }
+    let Emitter { ast: _, source: _, units: _, digits: _, analysis: _, unit, strings: _, functions: _, scope_ids: _, default_scope: _ } = emitter;
+    Ok(unit)
+}
+
+fn top_scopes(analysis: &Analysis) -> Result<(usize, usize, u32), CompileError> {
+    match analysis.scopes.get(0) {
+        Some(info) => Ok((info.var_scope, info.lexical, info.locals)),
+        None => fail(0, Problem::Internal),
+    }
+}
+
+impl<'a> Emitter<'a> {
+    /// A Script or an eval's script: its declarations for the instantiation, then its statements, returning their
+    /// completion value.
+    fn script(&mut self, root: usize, goal: Goal, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(root)?;
+        let (var_scope, lexical, locals) = top_scopes(self.analysis)?;
+        let id = index32(self.unit.codes.len())?;
+        if id != 0 {
+            return internal();
+        }
+        let kind = if goal == Goal::Eval { Kind::Eval } else { Kind::Script };
+        let strict = match self.analysis.scopes.get(0) {
+            Some(info) => info.strict,
+            None => return internal(),
+        };
+        self.unit.codes.push(new_code(kind, strict));
+        let mut code = new_code(kind, strict);
+        code.source_start = index32(node.start)?;
+        code.source_end = index32(node.end)?;
+        self.functions.push(new_state(code, 0, locals));
+        let declarations = self.declarations(var_scope, lexical, d)?;
+        let declarations_id = index32(self.unit.declarations.len())?;
+        self.unit.declarations.push(declarations);
+        let op = if goal == Goal::Eval { Op::DeclareEval(declarations_id) } else { Op::DeclareGlobals(declarations_id) };
+        self.emit(op, 0)?;
+        let completion = self.temporary()?;
+        let state = self.current()?;
+        state.completion = completion;
+        self.emit(Op::Undefined, 1)?;
+        self.store_local(completion)?;
+        self.statements(node.a, lexical, d)?;
+        self.emit(Op::GetLocal(completion), 1)?;
+        self.emit(Op::Return, -1)?;
+        self.finish_top()
+    }
+
+    fn finish_top(&mut self) -> Result<(), CompileError> {
+        let Some(state) = self.functions.pop() else { return internal() };
+        let crate::emit::FunctionState { code, scope: _, scopes: _, stack: _, targets: _, exits: _, pending_labels: _,
+            next_local: _, return_local: _, completion: _ } = state;
+        let Some(slot) = self.unit.codes.get_mut(0) else { return internal() };
+        *slot = code;
+        Ok(())
+    }
+
+    /// The declarations of a script or eval: its vars, its functions (compiled now), its lexical names, and the
+    /// names that Annex B may give a var.
+    fn declarations(&mut self, var_scope: usize, lexical: usize, depth: u32) -> Result<Declarations, CompileError> {
+        let d = deeper(depth)?;
+        let mut declarations = Declarations { vars: Vec::new(), functions: Vec::new(), lexicals: Vec::new(), annex_b: Vec::new() };
+        let count = match self.analysis.scopes.get(var_scope) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(var_scope, k)?;
+            let name = self.decl_name(var_scope, k)?;
+            match decl.kind {
+                DeclKind::Var => {
+                    let declared_by = self.node(decl.node)?;
+                    if declared_by.tag == Tag::Function {
+                        declarations.annex_b.push(name);
+                    } else {
+                        declarations.vars.push(name);
+                    }
+                }
+                DeclKind::Function => {
+                    let code = self.function(decl.node, Some(name), None, d)?;
+                    declarations.functions.push((name, code));
+                }
+                _ => return internal(),
+            }
+            k += 1;
+        }
+        let count = match self.analysis.scopes.get(lexical) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(lexical, k)?;
+            let name = self.decl_name(lexical, k)?;
+            declarations.lexicals.push((name, decl.kind == DeclKind::Const));
+            k += 1;
+        }
+        Ok(declarations)
+    }
+
+    /// A Module: its record for linking, then its statements.
+    fn module(&mut self, root: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(root)?;
+        let (var_scope, lexical, locals) = top_scopes(self.analysis)?;
+        if self.needs_default_binding(node.a)? {
+            self.default_scope = lexical;
+        }
+        self.unit.codes.push(new_code(Kind::Module, true));
+        let mut code = new_code(Kind::Module, true);
+        code.source_start = index32(node.start)?;
+        code.source_end = index32(node.end)?;
+        self.functions.push(new_state(code, 0, locals));
+        let var_scope_id = self.scope_id(var_scope)?;
+        let lexical_scope_id = self.scope_id(lexical)?;
+        let mut module = Module {
+            var_scope: var_scope_id,
+            lexical_scope: lexical_scope_id,
+            requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            functions: Vec::new(),
+        };
+        self.imports(node.a, lexical, &mut module)?;
+        self.exports(node.a, var_scope, lexical, &mut module, d)?;
+        // The functions that InitializeEnvironment instantiates.
+        let count = match self.analysis.scopes.get(lexical) {
+            Some(info) => info.decls.len(),
+            None => return internal(),
+        };
+        let mut k = 0;
+        while k < count {
+            let decl = self.decl(lexical, k)?;
+            if decl.kind == DeclKind::BlockFunction {
+                let name = self.decl_name(lexical, k)?;
+                let code = self.function(decl.node, Some(name), None, d)?;
+                module.functions.push((Place { lexical: true, slot: decl.slot }, code));
+            }
+            k += 1;
+        }
+        let items = self.count(node.a)?;
+        let mut i = 0;
+        while i < items {
+            let item = self.node(self.item(node.a, i)?)?;
+            if item.tag == Tag::ExportDefault {
+                let value = self.node(item.a)?;
+                if value.tag == Tag::Function && value.flags & ast::FUNCTION_DECLARATION != 0 && value.a == ast::NOTHING {
+                    let name = self.string_of_ascii(b"default")?;
+                    let code = self.function(item.a, Some(name), None, d)?;
+                    let slot = self.default_slot()?;
+                    module.functions.push((Place { lexical: true, slot }, code));
+                }
+            }
+            i += 1;
+        }
+        self.unit.module = Some(module);
+        self.statements(node.a, lexical, d)?;
+        self.emit(Op::Undefined, 1)?;
+        self.emit(Op::Return, -1)?;
+        self.finish_top()
+    }
+
+    /// Whether the module's default export is an expression or an anonymous declaration, which binds `*default*`.
+    fn needs_default_binding(&self, list: usize) -> Result<bool, CompileError> {
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.node(self.item(list, i)?)?;
+            if item.tag == Tag::ExportDefault {
+                let value = self.node(item.a)?;
+                let named_declaration = (value.tag == Tag::Function && value.flags & ast::FUNCTION_DECLARATION != 0
+                    || value.tag == Tag::Class) && value.a != ast::NOTHING;
+                return Ok(!named_declaration);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn default_slot(&self) -> Result<u32, CompileError> {
+        match self.analysis.scopes.get(self.default_scope) {
+            Some(info) => index32(info.decls.len()),
+            None => internal(),
+        }
+    }
+
+    /// The request for a module specifier string node and its attributes list, added once (§16.2.1.3).
+    fn request(&mut self, specifier: usize, attributes: usize, module: &mut Module) -> Result<u32, CompileError> {
+        let specifier_node = self.node(specifier)?;
+        let specifier_id = self.string_of_span(Span { start: specifier_node.a, end: specifier_node.b })?;
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        if attributes != ast::NOTHING {
+            let count = self.count(attributes)?;
+            let mut i = 0;
+            while i < count {
+                let attribute = self.node(self.item(attributes, i)?)?;
+                let key = self.name_of(attribute.a)?;
+                let value = self.name_of(attribute.b)?;
+                pairs.push((key, value));
+                i += 1;
+            }
+        }
+        let mut r = 0;
+        while r < module.requests.len() {
+            let Some(existing) = module.requests.get(r) else { return internal() };
+            if existing.specifier == specifier_id && same_attributes(&existing.attributes, &pairs) {
+                return index32(r);
+            }
+            r += 1;
+        }
+        let id = index32(module.requests.len())?;
+        module.requests.push(Request { specifier: specifier_id, attributes: pairs });
+        Ok(id)
+    }
+
+    fn place(&self, scope: usize, k: usize, var_scope_is: usize) -> Result<Place, CompileError> {
+        let decl = self.decl(scope, k)?;
+        Ok(Place { lexical: scope != var_scope_is, slot: decl.slot })
+    }
+
+    /// The module's import entries.
+    fn imports(&mut self, list: usize, lexical: usize, module: &mut Module) -> Result<(), CompileError> {
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.node(self.item(list, i)?)?;
+            if item.tag == Tag::Import {
+                let request = self.request(item.a, item.c, module)?;
+                let specifiers = self.count(item.b)?;
+                let mut s = 0;
+                while s < specifiers {
+                    let specifier = self.node(self.item(item.b, s)?)?;
+                    let local = self.node(specifier.b)?;
+                    let k = self.find_decl(lexical, Span { start: local.a, end: local.b })?;
+                    let place = Place { lexical: true, slot: self.decl(lexical, k)?.slot };
+                    let name = if specifier.flags == ast::IMPORT_NAMESPACE {
+                        None
+                    } else if specifier.flags == ast::IMPORT_DEFAULT {
+                        Some(self.string_of_ascii(b"default")?)
+                    } else {
+                        Some(self.name_of(specifier.a)?)
+                    };
+                    module.imports.push(Import { request, name, place });
+                    s += 1;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The module's export entries (§16.2.1.6.1 ParseModule steps 10 to 12): an export of an imported binding
+    /// re-exports it, unless it is a namespace import.
+    fn exports(&mut self, list: usize, var_scope: usize, lexical: usize, module: &mut Module, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let count = self.count(list)?;
+        let mut i = 0;
+        while i < count {
+            let item = self.node(self.item(list, i)?)?;
+            match item.tag {
+                Tag::ExportAll => {
+                    let request = self.request(item.a, item.c, module)?;
+                    if item.b == ast::NOTHING {
+                        module.exports.push(Export::Star(request));
+                    } else {
+                        let exported = self.name_of(item.b)?;
+                        module.exports.push(Export::Indirect(exported, request, None));
+                    }
+                }
+                Tag::ExportNamed => {
+                    let specifiers = self.count(item.a)?;
+                    if item.b != ast::NOTHING {
+                        let request = self.request(item.b, item.c, module)?;
+                        let mut s = 0;
+                        while s < specifiers {
+                            let specifier = self.node(self.item(item.a, s)?)?;
+                            let imported = self.name_of(specifier.a)?;
+                            let exported = self.name_of(specifier.b)?;
+                            module.exports.push(Export::Indirect(exported, request, Some(imported)));
+                            s += 1;
+                        }
+                    } else {
+                        let mut s = 0;
+                        while s < specifiers {
+                            let specifier_index = self.item(item.a, s)?;
+                            let specifier = self.node(specifier_index)?;
+                            let exported = self.name_of(specifier.b)?;
+                            let (scope, k) = match self.resolution(specifier.a)? {
+                                Resolution::Binding(scope, k) => (scope, k),
+                                _ => {
+                                    let local = self.node(specifier.a)?;
+                                    return fail(local.start, Problem::UndeclaredExport);
+                                }
+                            };
+                            if scope != var_scope && scope != lexical {
+                                return internal();
+                            }
+                            let decl = self.decl(scope, k)?;
+                            let place = self.place(scope, k, var_scope)?;
+                            let mut entry = Export::Local(exported, place);
+                            if decl.kind == DeclKind::Import {
+                                let mut m = 0;
+                                while m < module.imports.len() {
+                                    let Some(&import) = module.imports.get(m) else { return internal() };
+                                    if import.place == place {
+                                        if let Some(name) = import.name {
+                                            entry = Export::Indirect(exported, import.request, Some(name));
+                                        }
+                                    }
+                                    m += 1;
+                                }
+                            }
+                            module.exports.push(entry);
+                            s += 1;
+                        }
+                    }
+                }
+                Tag::ExportDeclaration => {
+                    let mut names: Vec<usize> = Vec::new();
+                    self.declared_names(item.a, &mut names, d)?;
+                    let mut n = 0;
+                    while n < names.len() {
+                        let name_node = self.node(names[n])?;
+                        let span = Span { start: name_node.a, end: name_node.b };
+                        let exported = self.string_of_span(span)?;
+                        let (scope, k) = match self.find_decl(lexical, span) {
+                            Ok(k) => (lexical, k),
+                            Err(_) => (var_scope, self.find_decl(var_scope, span)?),
+                        };
+                        let place = self.place(scope, k, var_scope)?;
+                        module.exports.push(Export::Local(exported, place));
+                        n += 1;
+                    }
+                }
+                Tag::ExportDefault => {
+                    let exported = self.string_of_ascii(b"default")?;
+                    let value = self.node(item.a)?;
+                    let named_declaration = (value.tag == Tag::Function && value.flags & ast::FUNCTION_DECLARATION != 0
+                        || value.tag == Tag::Class) && value.a != ast::NOTHING;
+                    let place = if named_declaration {
+                        let name_node = self.node(value.a)?;
+                        let span = Span { start: name_node.a, end: name_node.b };
+                        let k = self.find_decl(lexical, span)?;
+                        self.place(lexical, k, var_scope)?
+                    } else {
+                        Place { lexical: true, slot: self.default_slot()? }
+                    };
+                    module.exports.push(Export::Local(exported, place));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The identifier nodes a declaration binds (BoundNames of a variable statement, function or class).
+    fn declared_names(&self, index: usize, names: &mut Vec<usize>, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        let node = self.node(index)?;
+        match node.tag {
+            Tag::Identifier => {
+                names.push(index);
+                Ok(())
+            }
+            Tag::Function | Tag::Class => {
+                if node.a == ast::NOTHING {
+                    return internal();
+                }
+                names.push(node.a);
+                Ok(())
+            }
+            Tag::VariableDeclaration => {
+                let count = self.count(node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let declarator = self.node(self.item(node.a, i)?)?;
+                    self.declared_names(declarator.a, names, d)?;
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::AssignmentPattern | Tag::RestElement => self.declared_names(node.a, names, d),
+            Tag::ArrayPattern => {
+                let count = self.count(node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let element = self.item(node.a, i)?;
+                    if element != ast::NOTHING {
+                        self.declared_names(element, names, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            Tag::ObjectPattern => {
+                let count = self.count(node.a)?;
+                let mut i = 0;
+                while i < count {
+                    let property = self.node(self.item(node.a, i)?)?;
+                    if property.flags & 0xff == ast::PROPERTY_SPREAD {
+                        self.declared_names(property.a, names, d)?;
+                    } else {
+                        self.declared_names(property.b, names, d)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            _ => internal(),
+        }
+    }
+}
+
+/// ModuleRequestsEqual's attributes (§16.2.1.3.1): the same (key, value) pairs, in any order.
+fn same_attributes(left: &[(u32, u32)], right: &[(u32, u32)]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        let mut found = false;
+        let mut j = 0;
+        while j < right.len() {
+            if left[i] == right[j] {
+                found = true;
+            }
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
