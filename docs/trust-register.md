@@ -35,14 +35,24 @@ no proved Rattle program makes them, and `std` has no wrapper for them
 ## The launcher boundary
 
 Starting and isolating processes is therefore the native launcher's (`native/launcher`, §4, §5 "narrow launcher
-adapter", §6 "bounded OS adapter", §3 D08). It is minimal C, outside the proofs: it creates the namespaces, sets
-`no_new_privs`, installs the seccomp filter, sets the resource limits, makes the pipes, and executes a proved Rattle
-program as the isolated child. No Rattle program calls into it: the supervisor asks it for a fresh worker over a
-framed pipe (§3 D07), so no proved build takes a foreign contract as an axiom.
+adapter", §6 "bounded OS adapter", §3 D08). It is minimal C, outside the proofs, and it is the `flint` executable
+itself: it starts the proved supervisor (`libexec/flint-supervisor`) with the operator's arguments and streams, and
+starts and ends each isolated page worker (`libexec/flint-worker`) when the supervisor asks over a framed control
+pipe (`schemas/ipc-v1.json`, "Launcher control"). It parses no argument and no configuration, and it reads only
+exact canonical control frames. No Rattle program calls into it, so no proved build takes a foreign contract as an
+axiom.
+
+Rattle can neither receive a descriptor nor start a process, so the launcher connects a worker through two FIFOs in
+its private folder: a tmpfs mounted with `fsmount` in the launcher's own user and mount namespaces and never
+attached to a path, which the supervisor reaches only through descriptor 5. Once the supervisor has opened them,
+the launcher closes its own ends and removes their names.
 
 | Trusted | Checked by |
 |---|---|
-| The launcher creates the namespaces, `no_new_privs`, the seccomp filter and the limits that it claims, before it executes the child | Tested, not proved: the isolated-child probe (`tests/probes`) confirms each from inside the proved child, and the launcher's own tests check that it fails closed when a mechanism is missing (§12 S01) |
+| The launcher gives the supervisor `no_new_privs`, resource limits, only descriptors 0 to 5, an empty environment and a seccomp filter that refuses the network, process creation and execution, signals to other processes, namespace, mount and filter changes, executable memory and opening a file for writing outside its private folder | Tested, not proved: `flint --self-test` confirms the refusals from inside the supervisor (`supervisor.*` checks; `tests/lifecycle/sandbox_test.sh`) |
+| The launcher gives each worker new user, PID, network, mount, IPC, UTS and cgroup namespaces, an empty read-only root, `no_new_privs`, resource limits, only its two FIFOs and `/dev/null`, an empty environment, and a seccomp filter that also refuses every open | Tested, not proved: `flint --self-test` confirms each from inside the proved worker (`worker.*` checks), and `tests/lifecycle/sandbox_test.sh` runs a child in the worker's place that tries a socket, a process, execution, the host's files and executable memory, all refused |
+| The launcher fails closed: if a mechanism is missing it starts nothing and exits 3 | `tests/lifecycle/sandbox_test.sh` runs `flint --self-test` with namespaces, and then seccomp, denied (`tests/children/deny.c`) |
+| The launcher ends every child: on SIGTERM, on the supervisor's end or its broken control frame, and (through `PR_SET_PDEATHSIG`) when it is killed itself | `tests/lifecycle/lifecycle_test.sh` and `frames_test.sh` |
 | The kernel enforces namespaces, seccomp and `no_new_privs` as documented | The kernel of §2 D02, and the independent review of §12 S06 |
 
 ## Foreign libraries

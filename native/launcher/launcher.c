@@ -1,182 +1,733 @@
-// flint's launcher: the bounded OS adapter of docs/specification.md §4, §5 and §6. It starts a proved Rattle program
-// as an isolated child, which Rattle cannot do itself (docs/trust-register.md, "The launcher boundary").
+// flint's launcher: the executable that an operator runs as `flint`, and the bounded OS adapter of
+// docs/specification.md §4, §5 and §6. It starts and isolates processes, which no proved Rattle program can do
+// (docs/trust-register.md, "The launcher boundary"), and decides nothing else: it parses no argument and no
+// configuration, and it reads only the frames of its control protocol.
 //
-//   launcher PROGRAM [ARGUMENT...]
+//   flint [ARGUMENT...]
 //
-// The child gets new user, PID, network, mount, IPC, UTS and cgroup namespaces; no_new_privs; resource limits; no
-// descriptors but 0, 1 and 2; and a seccomp filter that allows only the system calls of the allowlist below, answers
-// the network and process calls of the denylist with EPERM, and kills the process for any other. The launcher passes
-// its own standard input and output to the child, so the caller's pipes are the child's framed channel, and it ends
-// the child if it dies itself. It exits with the child's status, or 128 and the signal's number.
+// It starts the proved supervisor, libexec/flint-supervisor beside it, with the same arguments, the caller's
+// standard input, output and error, and three more descriptors:
 //
-// It fails closed (§12 S01): if any mechanism is unavailable, it says which on standard error and exits 3 without
-// running the program. Invalid arguments exit 2.
+//   3  the launcher's replies, which the supervisor reads
+//   4  the supervisor's control requests, which the launcher reads
+//   5  the launcher's private folder, a detached tmpfs that no path reaches
+//
+// The supervisor asks for a child with a control frame (schemas/ipc-v1.json, "Launcher control"); the launcher
+// makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts libexec/flint-worker
+// as an isolated child with the .in FIFO as its standard input and the .out FIFO as its standard output. The
+// supervisor opens the FIFOs through descriptor 5, says that it has, and the launcher then closes its own ends and
+// removes the names. The supervisor asks the launcher to terminate a generation when it retires it, or when the
+// child breaks the protocol.
+//
+// Each child has no_new_privs, resource limits, no descriptor but its own three, and a seccomp filter. A worker
+// also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The
+// filters allow only the system calls of their allowlists, answer the denied calls below with EPERM so that a
+// program sees the refusal, and kill the process for any other call (§12 S01).
+//
+// Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal; 3 if the
+// launcher cannot set up a mechanism that isolation needs, which it names on standard error without starting
+// anything; 128 + the signal's number after SIGTERM, SIGINT or SIGHUP, once every child has ended. If the launcher
+// itself is killed, each child is killed by the kernel (PR_SET_PDEATHSIG).
 
 #define _GNU_SOURCE
 #include <errno.h>
-#include <poll.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/mount.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-// The descriptor that holds the program while the launcher executes it. It is close-on-exec, so the program never
-// has it, and the filter allows execveat only on it.
-#define PROGRAM_FD 1000
+// The supervisor's private folder descriptor (above), and the descriptor that holds a program while it is
+// executed. PROGRAM_FD is close-on-exec, so no program has it, and each filter allows execveat only on it.
+enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 
-static void failed(const char *what) {
-  fprintf(stderr, "{\"error\":\"STARTUP\",\"message\":\"launcher: %s: %s\"}\n", what, strerror(errno));
+// A control frame is short; anything longer is a broken supervisor.
+#define MAX_CONTROL_FRAME 512
+#define MAX_CHILDREN 8
+
+// ---------------------------------------------------------------------------------------------------------------
+// Diagnostics: one JSON line on standard error (wire-v1.json, "diagnostic"), with no host path.
+
+static void diagnose(const char *code, const char *what, int error) {
+  if (error != 0) {
+    fprintf(stderr, "{\"level\":\"error\",\"code\":\"%s\",\"message\":\"launcher: %s: %s\"}\n", code, what,
+            strerror(error));
+  } else {
+    fprintf(stderr, "{\"level\":\"error\",\"code\":\"%s\",\"message\":\"launcher: %s\"}\n", code, what);
+  }
+}
+
+// Fails closed: a mechanism that isolation needs is missing.
+static _Noreturn void sandbox_failed(const char *what) {
+  diagnose("SANDBOX", what, errno);
   _exit(3);
 }
 
-static void write_file(const char *path, const char *text) {
-  int fd = open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0) failed(path);
-  size_t length = strlen(text);
-  if (write(fd, text, length) != (ssize_t)length) failed(path);
-  if (close(fd) != 0) failed(path);
+static _Noreturn void startup_failed(const char *what) {
+  diagnose("STARTUP", what, errno);
+  _exit(3);
 }
 
-// The system calls that a proved program may make: those that Rattle's runtime and std make for the probes'
-// operations (memory, threads, signals, descriptors, time, entropy, resource accounting).
-static const int allowed[] = {
-    SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_pwrite64, SYS_close, SYS_fstat, SYS_lseek,
-    SYS_mmap, SYS_munmap, SYS_mprotect, SYS_madvise, SYS_brk, SYS_futex, SYS_rt_sigaction, SYS_rt_sigprocmask,
-    SYS_rt_sigreturn, SYS_sigaltstack, SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl,
-    SYS_getpid, SYS_gettid, SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid, SYS_prctl, SYS_clock_gettime,
-    SYS_clock_getres, SYS_clock_nanosleep, SYS_nanosleep, SYS_getrandom, SYS_getrusage, SYS_prlimit64,
-    SYS_sched_getaffinity, SYS_sched_yield, SYS_exit, SYS_exit_group, SYS_tgkill,
+// ---------------------------------------------------------------------------------------------------------------
+// The seccomp filters.
+
+// What the Rattle runtime and std make for the supervisor's and worker's operations: memory, signals, descriptors
+// already open, time, entropy and resource accounting.
+static const int common_allowed[] = {
+    SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_close, SYS_fstat, SYS_lseek, SYS_munmap, SYS_madvise,
+    SYS_brk, SYS_futex, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
+    SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl, SYS_getpid, SYS_gettid, SYS_getuid,
+    SYS_geteuid, SYS_getgid, SYS_getegid, SYS_prctl, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
+    SYS_nanosleep, SYS_getrandom, SYS_getrusage, SYS_prlimit64, SYS_sched_getaffinity, SYS_sched_yield, SYS_poll,
+    SYS_ppoll, SYS_exit, SYS_exit_group, SYS_tgkill,
 };
 
-// Calls that the child must not make, answered with EPERM so that a program sees the refusal.
+// What the supervisor needs beyond that: reading the configuration and CA bundle, and the FIFOs of its children.
+static const int supervisor_allowed[] = {SYS_newfstatat, SYS_statx, SYS_pread64};
+
+// Refused with EPERM: the network, starting or tracing processes, signalling another process, and changing the
+// namespaces, mounts or filters.
 static const int refused[] = {
     SYS_socket, SYS_socketpair, SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4, SYS_sendto,
-    SYS_recvfrom, SYS_open, SYS_openat, SYS_openat2, SYS_execve, SYS_fork, SYS_vfork, SYS_clone, SYS_clone3,
-    SYS_ptrace, SYS_kill, SYS_unshare, SYS_setns, SYS_mount, SYS_seccomp,
+    SYS_recvfrom, SYS_sendmsg, SYS_recvmsg, SYS_execve, SYS_fork, SYS_vfork, SYS_clone, SYS_clone3, SYS_ptrace,
+    SYS_kill, SYS_tkill, SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_seccomp, SYS_open,
+    SYS_openat2, SYS_creat, SYS_dup, SYS_dup2, SYS_dup3, SYS_pipe, SYS_pipe2, SYS_mknod, SYS_mknodat,
+    SYS_process_vm_readv, SYS_process_vm_writev, SYS_pidfd_open, SYS_pidfd_getfd,
 };
 
-#define COUNT(list) (sizeof(list) / sizeof((list)[0]))
+enum role { SUPERVISOR, WORKER };
 
-static void install_filter(void) {
-  struct sock_filter program[16 + 2 * (COUNT(allowed) + COUNT(refused))];
+#define COUNT(list) (sizeof(list) / sizeof((list)[0]))
+#define FILTER_SIZE (64 + 2 * (COUNT(common_allowed) + COUNT(supervisor_allowed) + COUNT(refused)))
+
+static void install_filter(enum role role) {
+  struct sock_filter program[FILTER_SIZE];
   size_t n = 0;
 #define STEP(code, k) program[n++] = (struct sock_filter)BPF_STMT(code, k)
 #define JUMP(code, k, yes, no) program[n++] = (struct sock_filter)BPF_JUMP(code, k, yes, no)
+#define LOAD(field) STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define ALLOW STEP(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+#define REFUSE STEP(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+#define KILL STEP(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)
   // Only x86-64's own calls: another architecture's numbers, or x32's, kill the process.
-  STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+  LOAD(arch);
   JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
-  STEP(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-  STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+  KILL;
+  LOAD(nr);
   JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1);
-  STEP(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-  // The launcher's own execveat of the program, on PROGRAM_FD with an empty path. Another call goes on to the lists.
+  KILL;
+
+  // execveat only for the launcher's own execution of the program: on PROGRAM_FD with an empty path.
   JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 0, 6);
-  STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+  LOAD(args[0]);
   JUMP(BPF_JMP | BPF_JEQ | BPF_K, PROGRAM_FD, 0, 2);
-  STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[4]));
+  LOAD(args[4]);
   JUMP(BPF_JMP | BPF_JEQ | BPF_K, AT_EMPTY_PATH, 1, 0);
-  STEP(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-  STEP(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-  STEP(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-  for (size_t i = 0; i < COUNT(allowed); i++) {
-    JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)allowed[i], 0, 1);
-    STEP(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  KILL;
+  ALLOW;
+
+  // mmap and mprotect never make memory executable: the program's own code is mapped by execveat.
+  LOAD(nr);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 1, 0);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 4);
+  LOAD(args[2]);
+  JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1);
+  REFUSE;
+  ALLOW;
+
+  // openat: a worker opens nothing. The supervisor opens for reading anywhere, and for writing only in the
+  // private folder (its children's FIFOs); it never creates a file.
+  LOAD(nr);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, role == SUPERVISOR ? 8 : 1);
+  if (role == WORKER) {
+    REFUSE;
+  } else {
+    LOAD(args[2]);
+    JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT | O_TRUNC | O_TMPFILE | O_PATH, 0, 1);
+    REFUSE;
+    JUMP(BPF_JMP | BPF_JSET | BPF_K, O_WRONLY | O_RDWR, 0, 3);
+    LOAD(args[0]);
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, PRIVATE_FOLDER, 1, 0);
+    REFUSE;
+    ALLOW;
+  }
+
+  LOAD(nr);
+  for (size_t i = 0; i < COUNT(common_allowed); i++) {
+    JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)common_allowed[i], 0, 1);
+    ALLOW;
+  }
+  if (role == SUPERVISOR) {
+    for (size_t i = 0; i < COUNT(supervisor_allowed); i++) {
+      JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)supervisor_allowed[i], 0, 1);
+      ALLOW;
+    }
   }
   for (size_t i = 0; i < COUNT(refused); i++) {
     JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)refused[i], 0, 1);
-    STEP(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    REFUSE;
   }
-  STEP(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+  KILL;
 #undef STEP
 #undef JUMP
+#undef LOAD
+#undef ALLOW
+#undef REFUSE
+#undef KILL
   struct sock_fprog filter = {.len = (unsigned short)n, .filter = program};
-  if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &filter) != 0) failed("seccomp");
+  if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &filter) != 0) {
+    sandbox_failed("installing the seccomp filter");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Starting a child.
+
+static void write_file(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) sandbox_failed(path);
+  size_t length = strlen(text);
+  if (write(fd, text, length) != (ssize_t)length) sandbox_failed(path);
+  if (close(fd) != 0) sandbox_failed(path);
 }
 
 static void limit(int resource, rlim_t value, const char *name) {
   struct rlimit it = {.rlim_cur = value, .rlim_max = value};
-  if (setrlimit(resource, &it) != 0) failed(name);
+  if (setrlimit(resource, &it) != 0) sandbox_failed(name);
 }
 
-// Runs in the child, in its new namespaces, as PID 1 of its PID namespace.
-static void become_isolated(uid_t uid, gid_t gid, int program, int alive, char **argv) {
-  char map[64];
-  // The child is root in its user namespace, mapped to the caller's own user, and has no other identity.
-  write_file("/proc/self/setgroups", "deny");
-  snprintf(map, sizeof map, "0 %u 1\n", (unsigned)uid);
-  write_file("/proc/self/uid_map", map);
-  snprintf(map, sizeof map, "0 %u 1\n", (unsigned)gid);
-  write_file("/proc/self/gid_map", map);
-  // Nothing it mounts reaches the caller's mount namespace.
-  if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) failed("making mounts private");
-  if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) failed("PR_SET_PDEATHSIG");
+// Moves descriptor `from` to `to`, which it must not already be.
+static void place(int from, int to, const char *what) {
+  if (from == to) return;
+  if (dup2(from, to) != to) sandbox_failed(what);
+  if (close(from) != 0) sandbox_failed(what);
+}
+
+// Puts each of `count` descriptors at its target (0, 1, 2, ...), whatever numbers they start at: first above
+// every target, then down.
+static void arrange(int *fds, int count) {
+  for (int i = 0; i < count; i++) {
+    int moved = fcntl(fds[i], F_DUPFD, 64);
+    if (moved < 0) sandbox_failed("arranging the child's descriptors");
+    fds[i] = moved;
+  }
+  for (int i = 0; i < count; i++) {
+    if (dup2(fds[i], i) != i) sandbox_failed("arranging the child's descriptors");
+  }
+}
+
+// An empty, read-only tmpfs becomes the worker's root, so no host path is left to it.
+static void empty_root(void) {
+  if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) sandbox_failed("making mounts private");
+  if (mount("flint", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=4,mode=0500") != 0) {
+    sandbox_failed("mounting the worker's root");
+  }
+  if (chdir("/tmp") != 0) sandbox_failed("entering the worker's root");
+  if (syscall(SYS_pivot_root, ".", ".") != 0) sandbox_failed("pivot_root");
+  if (umount2(".", MNT_DETACH) != 0) sandbox_failed("detaching the host's root");
+  if (chdir("/") != 0) sandbox_failed("entering the worker's root");
+  if (mount(NULL, "/", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+    sandbox_failed("making the worker's root read-only");
+  }
+}
+
+// Runs in the child after clone3. `fds` are the descriptors it keeps, in order from 0; `alive` is the read end of
+// the launcher's liveness pipe.
+static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, int alive, int *fds, int count,
+                             char **argv) {
+  if (role == WORKER) {
+    char map[64];
+    // Root in its own user namespace, mapped to the launcher's user, with no other identity.
+    write_file("/proc/self/setgroups", "deny");
+    snprintf(map, sizeof map, "0 %u 1\n", (unsigned)uid);
+    write_file("/proc/self/uid_map", map);
+    snprintf(map, sizeof map, "0 %u 1\n", (unsigned)gid);
+    write_file("/proc/self/gid_map", map);
+    empty_root();
+  }
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) sandbox_failed("PR_SET_PDEATHSIG");
   // If the launcher died before that, its end of the pipe is closed, and the child must not run.
   struct pollfd parent = {.fd = alive, .events = POLLIN};
   if (poll(&parent, 1, 0) != 0) {
     errno = ESRCH;
-    failed("the launcher ended before its child started");
+    sandbox_failed("the launcher ended before its child started");
   }
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) failed("PR_SET_NO_NEW_PRIVS");
-  if (prctl(PR_SET_DUMPABLE, 0) != 0) failed("PR_SET_DUMPABLE");
-  if (dup2(program, PROGRAM_FD) != PROGRAM_FD) failed("placing the program's descriptor");
-  if (fcntl(PROGRAM_FD, F_SETFD, FD_CLOEXEC) != 0) failed("closing the program's descriptor on exec");
-  if (syscall(SYS_close_range, 3, PROGRAM_FD - 1, 0) != 0) failed("closing inherited descriptors");
-  if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) failed("closing inherited descriptors");
+  sigset_t none;
+  sigemptyset(&none);
+  if (sigprocmask(SIG_SETMASK, &none, NULL) != 0) sandbox_failed("unblocking signals");
+  // A supervisor whose caller has gone sees EPIPE and ends cleanly, rather than dying of SIGPIPE.
+  if (role == SUPERVISOR && signal(SIGPIPE, SIG_IGN) == SIG_ERR) sandbox_failed("ignoring SIGPIPE");
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) sandbox_failed("PR_SET_NO_NEW_PRIVS");
+  if (prctl(PR_SET_DUMPABLE, 0) != 0) sandbox_failed("PR_SET_DUMPABLE");
+  place(program, PROGRAM_FD, "placing the program's descriptor");
+  if (fcntl(PROGRAM_FD, F_SETFD, FD_CLOEXEC) != 0) sandbox_failed("closing the program's descriptor on exec");
+  arrange(fds, count);
+  if (syscall(SYS_close_range, (unsigned)count, PROGRAM_FD - 1, 0) != 0) sandbox_failed("closing descriptors");
+  if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
   limit(RLIMIT_CORE, 0, "RLIMIT_CORE");
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
-  limit(RLIMIT_FSIZE, 0, "RLIMIT_FSIZE");
-  install_filter();
+  if (role == WORKER) {
+    // A worker writes no file, and its outputs are a FIFO and /dev/null. The supervisor's standard output and
+    // error are the operator's, which may be files.
+    limit(RLIMIT_FSIZE, 0, "RLIMIT_FSIZE");
+    limit(RLIMIT_NPROC, 0, "RLIMIT_NPROC");
+  }
+  install_filter(role);
   static char *const no_environment[] = {NULL};
   syscall(SYS_execveat, PROGRAM_FD, "", argv, no_environment, AT_EMPTY_PATH);
-  failed("executing the program");
+  startup_failed("executing the program");
+}
+
+static int alive_pipe[2] = {-1, -1};
+static uid_t launcher_uid;
+static gid_t launcher_gid;
+
+// Starts `program` as a child of `role` with descriptors `fds` as its 0, 1, 2...; returns its pid.
+static pid_t start(enum role role, int program, int *fds, int count, char **argv) {
+  struct clone_args args = {.exit_signal = SIGCHLD};
+  if (role == WORKER) {
+    args.flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS |
+                 CLONE_NEWCGROUP;
+  }
+  long child = syscall(SYS_clone3, &args, sizeof args);
+  if (child < 0) return -1;
+  if (child == 0) {
+    close(alive_pipe[1]);
+    become(role, launcher_uid, launcher_gid, program, alive_pipe[0], fds, count, argv);
+  }
+  return (pid_t)child;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The children.
+
+struct child {
+  pid_t pid;  // 0 once reaped
+  uint64_t generation;
+  int keep_in;   // the launcher's reader of w<generation>.in, until the supervisor has attached
+  int keep_out;  // the launcher's reader of w<generation>.out, until then
+  bool named;    // whether the FIFOs still have names
+};
+
+static struct child children[MAX_CHILDREN];
+static pid_t supervisor = 0;
+static int worker_program = -1;
+static int devnull = -1;
+static int folder = -1;   // the private folder
+static int replies = -1;  // the write end of the supervisor's descriptor 3
+
+static struct child *find(uint64_t generation) {
+  for (int i = 0; i < MAX_CHILDREN; i++) {
+    if (children[i].pid != 0 && children[i].generation == generation) return &children[i];
+  }
+  return NULL;
+}
+
+static void fifo_name(char *name, size_t size, uint64_t generation, const char *end) {
+  snprintf(name, size, "w%llu.%s", (unsigned long long)generation, end);
+}
+
+static void forget_names(struct child *c) {
+  char name[32];
+  if (c->keep_in >= 0) close(c->keep_in);
+  if (c->keep_out >= 0) close(c->keep_out);
+  c->keep_in = c->keep_out = -1;
+  if (c->named) {
+    fifo_name(name, sizeof name, c->generation, "in");
+    unlinkat(folder, name, 0);
+    fifo_name(name, sizeof name, c->generation, "out");
+    unlinkat(folder, name, 0);
+    c->named = false;
+  }
+}
+
+// Kills and reaps one child.
+static void end_child(struct child *c) {
+  if (c->pid == 0) return;
+  kill(c->pid, SIGKILL);
+  while (waitpid(c->pid, NULL, 0) < 0 && errno == EINTR) {
+  }
+  c->pid = 0;
+  forget_names(c);
+}
+
+static void end_all_children(void) {
+  for (int i = 0; i < MAX_CHILDREN; i++) end_child(&children[i]);
+}
+
+// Spawns a worker of `generation`; returns NULL with errno set if it cannot.
+static const char *spawn_worker(uint64_t generation) {
+  if (find(generation) != NULL) return "the generation already has a child";
+  struct child *slot = NULL;
+  for (int i = 0; i < MAX_CHILDREN && slot == NULL; i++) {
+    if (children[i].pid == 0) slot = &children[i];
+  }
+  if (slot == NULL) return "too many children";
+  char in[32], out[32];
+  fifo_name(in, sizeof in, generation, "in");
+  fifo_name(out, sizeof out, generation, "out");
+  if (mknodat(folder, in, S_IFIFO | 0600, 0) != 0) return "making the worker's input FIFO";
+  if (mknodat(folder, out, S_IFIFO | 0600, 0) != 0) {
+    unlinkat(folder, in, 0);
+    return "making the worker's output FIFO";
+  }
+  *slot = (struct child){.pid = 0, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true};
+  // Readers first, so that the writers' opens do not wait; the worker's standard input is a reader of .in.
+  int child_in = openat(folder, in, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  slot->keep_in = openat(folder, in, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  slot->keep_out = openat(folder, out, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  int child_out = openat(folder, out, O_WRONLY | O_CLOEXEC);
+  const char *failure = NULL;
+  if (child_in < 0 || slot->keep_in < 0 || slot->keep_out < 0 || child_out < 0) {
+    failure = "opening the worker's FIFOs";
+  } else if (fcntl(child_in, F_SETFL, 0) != 0) {
+    failure = "making the worker's input blocking";
+  } else {
+    int fds[3] = {child_in, child_out, devnull};
+    static char worker_name[] = "flint-worker";
+    char *argv[] = {worker_name, NULL};
+    pid_t pid = start(WORKER, worker_program, fds, 3, argv);
+    if (pid < 0) {
+      failure = "creating the isolated worker";
+    } else {
+      slot->pid = pid;
+    }
+  }
+  int saved = errno;
+  if (child_in >= 0) close(child_in);
+  if (child_out >= 0) close(child_out);
+  if (failure != NULL) {
+    forget_names(slot);
+    errno = saved;
+  }
+  return failure;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The control protocol: exactly the canonical frames that the supervisor writes (schemas/ipc-v1.json).
+
+// Reads exactly `size` bytes; false at the end of input or on an error.
+static bool read_exactly(int fd, char *buffer, size_t size) {
+  size_t done = 0;
+  while (done < size) {
+    ssize_t got = read(fd, buffer + done, size - done);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) return false;
+    done += (size_t)got;
+  }
+  return true;
+}
+
+static bool write_exactly(int fd, const char *buffer, size_t size) {
+  size_t done = 0;
+  while (done < size) {
+    ssize_t put = write(fd, buffer + done, size - done);
+    if (put < 0 && errno == EINTR) continue;
+    if (put <= 0) return false;
+    done += (size_t)put;
+  }
+  return true;
+}
+
+// Matches a literal at *at and moves past it.
+static bool literal(const char **at, const char *text) {
+  size_t length = strlen(text);
+  if (strncmp(*at, text, length) != 0) return false;
+  *at += length;
+  return true;
+}
+
+// Matches a canonical decimal counter (wire-v1.json "counter") and moves past it.
+static bool counter(const char **at, uint64_t *value, char *text, size_t text_size) {
+  const char *start = *at;
+  uint64_t n = 0;
+  size_t digits = 0;
+  while (**at >= '0' && **at <= '9') {
+    unsigned digit = (unsigned)(**at - '0');
+    if (digits == 1 && n == 0) return false;
+    if (n > (UINT64_MAX - digit) / 10) return false;
+    n = n * 10 + digit;
+    digits++;
+    (*at)++;
+  }
+  if (digits == 0 || digits >= text_size) return false;
+  memcpy(text, start, digits);
+  text[digits] = '\0';
+  *value = n;
+  return true;
+}
+
+enum op { SPAWN, ATTACHED, TERMINATE };
+
+struct control {
+  enum op op;
+  uint64_t generation;
+  char id[24];
+  char generation_text[24];
+};
+
+static bool parse_control(const char *frame, struct control *c) {
+  const char *at = frame;
+  uint64_t id;
+  if (!literal(&at, "{\"v\":1,\"kind\":\"request\",\"id\":\"")) return false;
+  if (!counter(&at, &id, c->id, sizeof c->id)) return false;
+  if (!literal(&at, "\",\"generation\":\"")) return false;
+  if (!counter(&at, &c->generation, c->generation_text, sizeof c->generation_text)) return false;
+  if (!literal(&at, "\",\"payload\":{\"op\":\"")) return false;
+  if (literal(&at, "spawn\",\"role\":\"worker\"}}")) {
+    c->op = SPAWN;
+  } else if (literal(&at, "attached\"}}")) {
+    c->op = ATTACHED;
+  } else if (literal(&at, "terminate\"}}")) {
+    c->op = TERMINATE;
+  } else {
+    return false;
+  }
+  return *at == '\0';
+}
+
+static bool reply(const struct control *c, const char *failure, int error) {
+  char body[MAX_CONTROL_FRAME + 64];
+  int length;
+  if (failure == NULL) {
+    length = snprintf(body, sizeof body,
+                      "{\"v\":1,\"kind\":\"reply\",\"id\":\"%s\",\"generation\":\"%s\",\"payload\":"
+                      "{\"ok\":true,\"streamed\":false,\"result\":{}}}",
+                      c->id, c->generation_text);
+  } else {
+    length = snprintf(body, sizeof body,
+                      "{\"v\":1,\"kind\":\"reply\",\"id\":\"%s\",\"generation\":\"%s\",\"payload\":"
+                      "{\"ok\":false,\"error\":{\"code\":\"INTERNAL\",\"message\":\"launcher: %s: %s\"}}}",
+                      c->id, c->generation_text, failure, strerror(error));
+  }
+  if (length < 0 || (size_t)length >= sizeof body) return false;
+  unsigned char header[4] = {0, 0, (unsigned char)(length >> 8), (unsigned char)length};
+  return write_exactly(replies, (const char *)header, 4) && write_exactly(replies, body, (size_t)length);
+}
+
+enum served { SERVED, ENDED, BROKEN };
+
+// Serves one control frame. ENDED: the supervisor closed its requests between frames. BROKEN: it broke the
+// protocol, or a pipe failed.
+static enum served serve_control(int from) {
+  unsigned char header[4];
+  ssize_t first = read(from, header, 1);
+  if (first == 0) return ENDED;
+  if (first != 1 || !read_exactly(from, (char *)header + 1, 3)) return BROKEN;
+  uint32_t length = (uint32_t)header[0] << 24 | (uint32_t)header[1] << 16 | (uint32_t)header[2] << 8 | header[3];
+  if (length == 0 || length > MAX_CONTROL_FRAME) return BROKEN;
+  char frame[MAX_CONTROL_FRAME + 1];
+  if (!read_exactly(from, frame, length)) return BROKEN;
+  frame[length] = '\0';
+  struct control c;
+  if (!parse_control(frame, &c)) return BROKEN;
+  struct child *child = find(c.generation);
+  bool replied = false;
+  switch (c.op) {
+    case SPAWN: {
+      const char *failure = spawn_worker(c.generation);
+      replied = reply(&c, failure, failure == NULL ? 0 : errno);
+      break;
+    }
+    case ATTACHED:
+      // A child that has already ended was reaped, which removed its names; the supervisor sees its channel end.
+      if (child != NULL) forget_names(child);
+      replied = reply(&c, NULL, 0);
+      break;
+    case TERMINATE:
+      // A child that has already ended has nothing left to end.
+      if (child != NULL) end_child(child);
+      replied = reply(&c, NULL, 0);
+      break;
+  }
+  return replied ? SERVED : BROKEN;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Setup and the main loop.
+
+// The folder that holds the launcher's executable, with a trailing slash.
+static void own_folder(char *path, size_t size) {
+  ssize_t length = readlink("/proc/self/exe", path, size - 1);
+  if (length <= 0 || (size_t)length >= size - 1) startup_failed("finding the launcher's own folder");
+  path[length] = '\0';
+  char *slash = strrchr(path, '/');
+  if (slash == NULL) startup_failed("finding the launcher's own folder");
+  slash[1] = '\0';
+}
+
+static int open_program(const char *own, const char *name) {
+  char path[PATH_MAX];
+  if ((size_t)snprintf(path, sizeof path, "%slibexec/%s", own, name) >= sizeof path) {
+    errno = ENAMETOOLONG;
+    startup_failed("finding a program of the package");
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) startup_failed("opening a program of the package");
+  return fd;
+}
+
+// The launcher's own user and mount namespaces hold the private folder: a tmpfs that is never attached to any
+// path, reached only through its descriptor, and gone with the last process that holds it.
+static int private_folder(void) {
+  launcher_uid = getuid();
+  launcher_gid = getgid();
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) sandbox_failed("creating the launcher's namespaces");
+  char map[64];
+  write_file("/proc/self/setgroups", "deny");
+  snprintf(map, sizeof map, "%u %u 1\n", (unsigned)launcher_uid, (unsigned)launcher_uid);
+  write_file("/proc/self/uid_map", map);
+  snprintf(map, sizeof map, "%u %u 1\n", (unsigned)launcher_gid, (unsigned)launcher_gid);
+  write_file("/proc/self/gid_map", map);
+  int context = (int)syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
+  if (context < 0) sandbox_failed("fsopen tmpfs");
+  if (syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "size", "64k", 0) != 0 ||
+      syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "nr_inodes", "64", 0) != 0 ||
+      syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "mode", "0700", 0) != 0 ||
+      syscall(SYS_fsconfig, context, FSCONFIG_CMD_CREATE, NULL, NULL, 0) != 0) {
+    sandbox_failed("configuring the private folder");
+  }
+  int mounted = (int)syscall(SYS_fsmount, context, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
+                                                                        MOUNT_ATTR_NOEXEC);
+  if (mounted < 0) sandbox_failed("mounting the private folder");
+  close(context);
+  return mounted;
+}
+
+static int exit_code_of(int status) {
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return 4;
+}
+
+// Ends every child and exits with `code`.
+static _Noreturn void finish(int code) {
+  if (supervisor != 0) {
+    kill(supervisor, SIGKILL);
+    while (waitpid(supervisor, NULL, 0) < 0 && errno == EINTR) {
+    }
+    supervisor = 0;
+  }
+  end_all_children();
+  _exit(code);
+}
+
+// Reaps the children that have ended. If the supervisor has, the run is over.
+static void reap(void) {
+  for (;;) {
+    int status;
+    pid_t pid = waitpid(-1, &status, WNOHANG);
+    if (pid <= 0) return;
+    if (pid == supervisor) {
+      supervisor = 0;
+      if (!WIFEXITED(status)) diagnose("FATAL", "the supervisor was killed by a signal", 0);
+      finish(exit_code_of(status));
+    }
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+      if (children[i].pid == pid) {
+        children[i].pid = 0;
+        forget_names(&children[i]);
+      }
+    }
+  }
 }
 
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    fprintf(stderr, "{\"error\":\"INVALID_ARGUMENTS\",\"message\":\"usage: launcher PROGRAM [ARGUMENT...]\"}\n");
-    return 2;
+  (void)argc;
+  // Descriptors 3 and above are the launcher's own from here on.
+  if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
+  char own[PATH_MAX];
+  own_folder(own, sizeof own);
+  int supervisor_program = open_program(own, "flint-supervisor");
+  worker_program = open_program(own, "flint-worker");
+  devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (devnull < 0) startup_failed("opening /dev/null");
+  for (int i = 0; i < MAX_CHILDREN; i++) children[i] = (struct child){.keep_in = -1, .keep_out = -1};
+
+  // Signals come through a signalfd; each child unblocks them before it executes its program.
+  sigset_t handled;
+  sigemptyset(&handled);
+  sigaddset(&handled, SIGCHLD);
+  sigaddset(&handled, SIGTERM);
+  sigaddset(&handled, SIGINT);
+  sigaddset(&handled, SIGHUP);
+  sigaddset(&handled, SIGPIPE);
+  if (sigprocmask(SIG_BLOCK, &handled, NULL) != 0) startup_failed("blocking signals");
+  int signals = signalfd(-1, &handled, SFD_CLOEXEC);
+  if (signals < 0) startup_failed("signalfd");
+
+  folder = private_folder();
+  if (pipe2(alive_pipe, O_CLOEXEC) != 0) startup_failed("making the liveness pipe");
+  int to_supervisor[2], to_launcher[2];
+  if (pipe2(to_supervisor, O_CLOEXEC) != 0 || pipe2(to_launcher, O_CLOEXEC) != 0) {
+    startup_failed("making the control pipes");
   }
-  int program = open(argv[1], O_RDONLY | O_CLOEXEC);
-  if (program < 0) {
-    fprintf(stderr, "{\"error\":\"INVALID_ARGUMENTS\",\"message\":\"launcher: %s: %s\"}\n", argv[1], strerror(errno));
-    return 2;
+  int fds[6] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder};
+  supervisor = start(SUPERVISOR, supervisor_program, fds, 6, argv);
+  if (supervisor < 0) sandbox_failed("starting the supervisor");
+  close(supervisor_program);
+  close(to_supervisor[0]);
+  close(to_launcher[1]);
+  replies = to_supervisor[1];
+  int requests = to_launcher[0];
+
+  struct pollfd watched[2] = {{.fd = signals, .events = POLLIN}, {.fd = requests, .events = POLLIN}};
+  for (;;) {
+    if (poll(watched, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      diagnose("FATAL", "poll", errno);
+      finish(4);
+    }
+    if (watched[0].revents & POLLIN) {
+      struct signalfd_siginfo info;
+      if (read(signals, &info, sizeof info) != (ssize_t)sizeof info) {
+        diagnose("FATAL", "reading a signal", errno);
+        finish(4);
+      }
+      switch (info.ssi_signo) {
+        case SIGCHLD:
+          reap();
+          break;
+        case SIGPIPE:
+          break;
+        default:
+          finish(128 + (int)info.ssi_signo);
+      }
+    }
+    if (watched[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+      switch (serve_control(requests)) {
+        case SERVED:
+          break;
+        case ENDED:
+          // The supervisor directs no child any more; it exits next.
+          end_all_children();
+          close(requests);
+          watched[1].fd = -1;
+          break;
+        case BROKEN:
+          diagnose("FATAL", "the supervisor broke the control protocol", 0);
+          finish(4);
+      }
+    }
   }
-  // The child watches the read end: it sees the launcher's end close if the launcher dies.
-  int alive[2];
-  if (pipe2(alive, O_CLOEXEC) != 0) failed("making the liveness pipe");
-  uid_t uid = getuid();
-  gid_t gid = getgid();
-  struct clone_args args = {
-      .flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS |
-               CLONE_NEWCGROUP,
-      .exit_signal = SIGCHLD,
-  };
-  long child = syscall(SYS_clone3, &args, sizeof args);
-  if (child < 0) failed("creating the isolated child");
-  if (child == 0) {
-    close(alive[1]);
-    become_isolated(uid, gid, program, alive[0], argv + 1);
-  }
-  close(program);
-  close(alive[0]);
-  int status;
-  while (waitpid((pid_t)child, &status, 0) < 0) {
-    if (errno != EINTR) failed("waiting for the child");
-  }
-  if (WIFEXITED(status)) return WEXITSTATUS(status);
-  return 128 + WTERMSIG(status);
 }
