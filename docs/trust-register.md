@@ -47,7 +47,9 @@ axiom.
 Rattle can neither receive a descriptor nor start a process, so the launcher connects a worker through two FIFOs in
 its private folder: a tmpfs mounted with `fsmount` in the launcher's own user and mount namespaces and never
 attached to a path, which the supervisor reaches only through descriptor 5. Once the supervisor has opened them,
-the launcher closes its own ends and removes their names.
+the launcher closes its own ends and removes their names. Until then it holds a writer of the child's input FIFO, so a
+child that reads before its supervisor has attached waits, rather than finding no writer and the end of its input
+(`tests/lifecycle:late_attach_test`).
 
 | Trusted | Checked by |
 |---|---|

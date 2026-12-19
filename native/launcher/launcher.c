@@ -419,7 +419,7 @@ static pid_t start(enum role role, int program, int *fds, int count, char **argv
 struct child {
   pid_t pid;  // 0 once reaped
   uint64_t generation;
-  int keep_in;   // the launcher's reader of w<generation>.in, until the supervisor has attached
+  int keep_in;   // the launcher's writer of w<generation>.in, until the supervisor has attached
   int keep_out;  // the launcher's reader of w<generation>.out, until then
   bool named;    // whether the FIFOs still have names
 };
@@ -489,9 +489,12 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     return "making the worker's output FIFO";
   }
   *slot = (struct child){.pid = 0, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true};
-  // Readers first, so that the writers' opens do not wait; the worker's standard input is a reader of .in.
+  // Readers first, so that the writers' opens do not wait: the child's standard input is a reader of .in. Until the
+  // supervisor has opened its own end, the launcher holds a writer of .in, so that the child's first read waits for
+  // the supervisor rather than finding no writer and the end of its input; and a reader of .out, so that the child's
+  // writes do not fail.
   int child_in = openat(folder, in, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  slot->keep_in = openat(folder, in, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  slot->keep_in = openat(folder, in, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
   slot->keep_out = openat(folder, out, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   int child_out = openat(folder, out, O_WRONLY | O_CLOEXEC);
   const char *failure = NULL;

@@ -121,7 +121,7 @@ ends the run with status 4.
 | Request payload | The launcher |
 |---|---|
 | `{"op":"spawn","role":"worker"}` or `"network"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, or the network helper, on them |
-| `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends and removes their names |
+| `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends (a writer of `.in`, which kept the child's reads waiting, and a reader of `.out`) and removes their names |
 | `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it |
 
 Each reply, on descriptor 3, is `{"ok":true,"streamed":false,"result":{}}` or `{"ok":false,"error":{...}}`, with
