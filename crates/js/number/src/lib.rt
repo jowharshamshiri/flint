@@ -1,0 +1,212 @@
+//! Exact conversions between text and IEEE 754 binary64 values for the JavaScript engine (ECMA-262 §6.1.6.1,
+//! §12.9.3, §7.1.4.1): a numeric literal's or a string's mathematical value, rounded to the nearest double, ties to
+//! even. Every step is integer arithmetic on `big::Big`, so no float operation rounds on the way.
+//!
+//! | Module | What it holds |
+//! |---|---|
+//! | `big` | natural numbers of any size |
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod big;
+
+use big::Big;
+
+/// The bits of +Infinity.
+pub const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
+
+/// The decimal digits that decide the double nearest a decimal: a double's exact decimal expansion has at most 767
+/// significant digits, so digits after the 800th change the result only by whether any of them is not zero.
+const SIGNIFICANT: usize = 800;
+
+/// The most digits that a conversion takes, 2^30: more than any source or string within the limits of §11.
+pub const MAX_DIGITS: usize = 1 << 30;
+
+/// The largest exponent that `decimal` takes as it is, 2^40. Beyond it, with at most `MAX_DIGITS` digits, every
+/// value is 0 or Infinity, and so it is for the exponent clamped to it.
+pub const EXPONENT_LIMIT: i64 = 1 << 40;
+
+/// 10^0 to 10^8.
+const POWERS_OF_TEN: [u32; 9] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
+
+/// Sets `value` to `value × 10^power`.
+fn times_power_of_ten(value: &mut Big, power: u64) {
+    let mut left = power;
+    while left >= 9 {
+        value.mul_add(1_000_000_000, 0);
+        left -= 9;
+    }
+    value.mul_add(POWERS_OF_TEN[left as usize], 0);
+}
+
+/// One.
+fn one() -> Big {
+    let mut value = Big::zero();
+    value.mul_add(1, 1);
+    value
+}
+
+/// The double nearest `numerator / denominator` (ties to even), as bits, where neither is zero. None if the
+/// quotient does not have the 55 or 56 bits that its scaling gives it, which would be a defect of this crate.
+fn nearest(numerator: Big, denominator: Big) -> Option<u64> {
+    let numerator_bits = numerator.bit_length() as i128;
+    let denominator_bits = denominator.bit_length() as i128;
+    // Scale so that the quotient lies in [2^54, 2^56).
+    let scale = 55 - (numerator_bits - denominator_bits);
+    let mut top = numerator;
+    let mut bottom = denominator;
+    if scale >= 0 {
+        top = top.shifted(scale as u128);
+    } else {
+        bottom = bottom.shifted((0 - scale) as u128);
+    }
+    let (q, inexact) = big::quotient(&mut top, &bottom, 57);
+    let mut width: u32 = 0;
+    while width < 64 && (q >> width) != 0 {
+        width += 1;
+    }
+    let length = width as i128;
+    if length < 55 || length > 56 {
+        return None;
+    }
+    // The value is q × 2^-scale, so its binary exponent is length - 1 - scale.
+    let exponent = length - 1 - scale;
+    if exponent > 1023 {
+        return Some(INFINITY_BITS);
+    }
+    // The bits of q below the 53 of a normal significand, or more below a subnormal one.
+    let mut cut = length - 53;
+    if exponent < -1022 {
+        cut = cut + (-1022 - exponent);
+    }
+    if cut > 60 {
+        // The value is below 2^-1078, nearer 0 than the least subnormal.
+        return Some(0);
+    }
+    let cut = cut as u64;
+    let mut mantissa = q >> cut;
+    let below = q - (mantissa << cut);
+    let half = 1u64 << (cut - 1);
+    if below > half || (below == half && (inexact || mantissa % 2 == 1)) {
+        mantissa += 1;
+    }
+    // A normal significand holds its leading bit at 2^52, which the biased exponent's field then adds: so it is
+    // exponent + 1022 there. Rounding up to 2^53, or a subnormal one up to 2^52, carries into the field.
+    let biased: u64 = if exponent < -1022 { 0 } else { (exponent + 1022) as u64 };
+    let bits = (biased << 52) + mantissa;
+    if bits >= INFINITY_BITS {
+        return Some(INFINITY_BITS);
+    }
+    Some(bits)
+}
+
+/// The bits of the double nearest `digits × 10^exponent`, where `digits` are decimal digit values (0 to 9), most
+/// significant first. An exponent beyond `EXPONENT_LIMIT` either way is clamped to it, which changes no result. None
+/// if a digit is above 9.
+pub fn decimal(digits: &[u8], exponent: i64) -> Option<u64>
+    requires { length digits.now ≤ 1073741824 }
+{
+    let mut i = 0;
+    while i < digits.len() {
+        if digits[i] > 9 {
+            return None;
+        }
+        i += 1;
+    }
+    let exponent = if exponent > EXPONENT_LIMIT {
+        EXPONENT_LIMIT
+    } else if exponent < 0 - EXPONENT_LIMIT {
+        0 - EXPONENT_LIMIT
+    } else {
+        exponent
+    };
+    let mut first = 0;
+    while first < digits.len() && digits[first] == 0 {
+        first += 1;
+    }
+    let mut last = digits.len();
+    while last > first && digits[last - 1] == 0 {
+        last -= 1;
+    }
+    if first == last {
+        return Some(0);
+    }
+    // The value is digits[first..last] × 10^scaled.
+    let mut scaled = exponent + (digits.len() - last) as i64;
+    let mut count = last - first;
+    let mut sticky = false;
+    if count > SIGNIFICANT {
+        let mut k = first + SIGNIFICANT;
+        while k < last {
+            if digits[k] != 0 {
+                sticky = true;
+            }
+            k += 1;
+        }
+        scaled = scaled + (count - SIGNIFICANT) as i64;
+        count = SIGNIFICANT;
+    }
+    // The value lies in [10^(count + scaled - 1), 10^(count + scaled)).
+    let magnitude = count as i64 + scaled;
+    if magnitude > 310 {
+        return Some(INFINITY_BITS);
+    }
+    if magnitude <= -324 {
+        return Some(0);
+    }
+    let mut value = Big::zero();
+    let mut k = first;
+    while k < first + count {
+        value.mul_add(10, digits[k] as u32);
+        k += 1;
+    }
+    if sticky {
+        // A digit 1 after the 800th stands for the nonzero digits that were cut.
+        value.mul_add(10, 1);
+        scaled = scaled - 1;
+    }
+    if scaled >= 0 {
+        times_power_of_ten(&mut value, scaled as u64);
+        nearest(value, one())
+    } else {
+        let mut denominator = one();
+        times_power_of_ten(&mut denominator, (0 - scaled) as u64);
+        nearest(value, denominator)
+    }
+}
+
+/// The bits of the double nearest the integer whose digit values in `radix` (2 to 36) are `digits`, most
+/// significant first. None if a digit is not below the radix.
+pub fn integer(digits: &[u8], radix: u32) -> Option<u64>
+    requires { (2 ≤ radix) × (radix ≤ 36) }
+{
+    let mut value = Big::zero();
+    let mut i = 0;
+    while i < digits.len() {
+        let digit = digits[i] as u32;
+        if digit >= radix {
+            return None;
+        }
+        value.mul_add(radix, digit);
+        if value.bit_length() > 1024 {
+            // At least 2^1024, past the largest double and its rounding range; only digit checks remain.
+            let mut k = i + 1;
+            while k < digits.len() {
+                if digits[k] as u32 >= radix {
+                    return None;
+                }
+                k += 1;
+            }
+            return Some(INFINITY_BITS);
+        }
+        i += 1;
+    }
+    if value.is_zero() {
+        return Some(0);
+    }
+    nearest(value, one())
+}
+
+#[cfg(test)]
+mod tests;
