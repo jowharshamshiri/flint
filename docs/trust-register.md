@@ -13,6 +13,8 @@ this register does not hold.
 | The compiler executable | `toolchain/rattle/rattle/build/rattle`, which statically links AnTT and musl and has no theorem of its own | The bootstrap's stages 4 and 5 match byte for byte; each probe's verdict is rechecked with AnTT alone and its proved MIR compiled by the bootstrap backend, whose executable then passes the probe's test (`scripts/recheck.sh`, docs/probes.md) |
 | AnTT's Rust implementation and the Rust toolchain that builds it | antt's `rust-toolchain.toml` (nightly-2026-08-15), installed by QuickRust in compat mode for Cargo, and by rules_rust from SHA-256-pinned archives for Bazel | `deps.lock` records each archive's SHA-256; `scripts/bootstrap.sh` checks the installed `rustc` and `cargo` versions |
 | Every other input of the build | `deps.lock` | Each file is checked by its SHA-256 into the repository cache, and every Bazel build runs with downloads blocked (`bazel/downloads.cfg`); `tests/deps/unrecorded_test.sh` shows the refusal |
+| Unicode 18.0.0's data, as the tables of `crates/policy/src/unicode.rt` | `deps.lock`'s `unicode-*` entries (the IDNA Mapping Table, UnicodeData, DerivedNormalizationProps, DerivedBidiClass, DerivedJoiningType), turned into Rattle constants by `crates/policy/tables/generate.py` | `//crates/policy:unicode_tables_test` regenerates the tables from the locked files and compares; WPT's toascii.json and IdnaTestV2 cases run against the result (`//tests/url:url_test`) |
+| Python, for tests only | `deps.lock`'s `python` entry (CPython from python-build-standalone), Bazel's `@python`; it runs the fixtures, drivers and table generator, and nothing of it enters flint | Its archive's SHA-256; no test uses the host's Python |
 
 ## What the proof model leaves out
 

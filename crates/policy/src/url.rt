@@ -1,0 +1,760 @@
+//! URLs (WHATWG URL, "URLs"): the basic URL parser, the URL serializer and origins.
+//!
+//! The parser is the standard's state machine written as one function per group of states. Each function reads
+//! forward from where the one before it stopped, so the parser reads its input once; where a state backs up over
+//! what it read (the authority state, and the file host state at a drive letter), the function looks ahead
+//! instead and gives the same result. No state override is taken: the URL API's setters, which need one, are the
+//! web API's.
+//!
+//! A path is kept as its serialization: an opaque path as it is, and a list of segments as each segment preceded
+//! by `/`. No segment holds `/`, so the list is recovered from the text.
+
+use crate::host;
+use crate::host::Host;
+use crate::percent;
+use crate::percent::Set;
+use std::vec::Vec;
+
+#[derive(Clone, Drop)]
+pub struct Url {
+    /// Lowercase ASCII.
+    pub scheme: Vec<u8>,
+    pub username: Vec<u8>,
+    pub password: Vec<u8>,
+    pub host: Option<Host>,
+    /// Never the scheme's default port.
+    pub port: Option<u16>,
+    /// Whether the path is opaque (one string) rather than a list of segments.
+    pub opaque_path: bool,
+    pub path: Vec<u8>,
+    pub query: Option<Vec<u8>>,
+    pub fragment: Option<Vec<u8>>,
+}
+
+/// Why a string is not a URL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// No scheme, and no base URL it could be relative to.
+    Relative,
+    Host(host::Failure),
+    /// A port that is not a decimal number below 65536.
+    Port,
+    /// Credentials followed by no host.
+    Credentials,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+/// Whether `scheme` is a special scheme.
+pub fn is_special(scheme: &[u8]) -> bool {
+    same(scheme, b"http") || same(scheme, b"https") || same(scheme, b"ws") || same(scheme, b"wss")
+        || same(scheme, b"ftp") || same(scheme, b"file")
+}
+
+/// The default port of `scheme`.
+pub fn default_port(scheme: &[u8]) -> Option<u16> {
+    if same(scheme, b"http") || same(scheme, b"ws") {
+        Some(80)
+    } else if same(scheme, b"https") || same(scheme, b"wss") {
+        Some(443)
+    } else if same(scheme, b"ftp") {
+        Some(21)
+    } else {
+        None
+    }
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn is_slash(b: u8, special: bool) -> bool {
+    b == b'/' || (special && b == b'\\')
+}
+
+/// A Windows drive letter: an ASCII letter, then `:` or `|`.
+fn is_drive_letter(text: &[u8]) -> bool
+    ensures { result ≡ true → length text.now ≡ 2 }
+{
+    text.len() == 2 && is_alpha(text[0]) && (text[1] == b':' || text[1] == b'|')
+}
+
+fn is_normalized_drive_letter(text: &[u8]) -> bool {
+    text.len() == 2 && is_alpha(text[0]) && text[1] == b':'
+}
+
+/// Whether `text` from `at` starts with a Windows drive letter.
+fn starts_with_drive_letter(text: &[u8], at: usize) -> bool {
+    if at > text.len() || text.len() - at < 2 || !is_drive_letter(&text[at..at + 2]) {
+        return false;
+    }
+    if at + 2 == text.len() {
+        return true;
+    }
+    let next = text[at + 2];
+    next == b'/' || next == b'\\' || next == b'?' || next == b'#'
+}
+
+/// `.` or `%2e`, of either case.
+fn is_single_dot(segment: &[u8]) -> bool {
+    if segment.len() == 1 {
+        return segment[0] == b'.';
+    }
+    segment.len() == 3 && segment[0] == b'%' && segment[1] == b'2' && lower(segment[2]) == b'e'
+}
+
+fn is_dot_at(segment: &[u8], at: usize) -> Option<usize> {
+    if at < segment.len() && segment[at] == b'.' {
+        return Some(at + 1);
+    }
+    if at < segment.len() && segment.len() - at >= 3 && segment[at] == b'%' && segment[at + 1] == b'2' && lower(segment[at + 2]) == b'e' {
+        return Some(at + 3);
+    }
+    None
+}
+
+/// `..`, `.%2e`, `%2e.` or `%2e%2e`, of either case.
+fn is_double_dot(segment: &[u8]) -> bool {
+    let Some(first) = is_dot_at(segment, 0) else { return false };
+    let Some(second) = is_dot_at(segment, first) else { return false };
+    second == segment.len()
+}
+
+/// Removes leading and trailing C0 controls and spaces, and every tab and newline.
+fn clean(input: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    while start < input.len() && input[start] <= b' ' {
+        start += 1;
+    }
+    let mut end = input.len();
+    while end > start && input[end - 1] <= b' ' {
+        end -= 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = start;
+    while at < end {
+        let b = input[at];
+        if b != b'\t' && b != b'\n' && b != b'\r' {
+            out.push(b);
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Where the scheme's `:` is, if `text` starts with a scheme.
+fn scheme_end(text: &[u8]) -> Option<usize>
+    ensures { (c : ℕ) → result ≡ Some c → c < length text.now }
+{
+    if text.len() == 0 || !is_alpha(text[0]) {
+        return None;
+    }
+    let mut at = 1;
+    while at < text.len() {
+        let b = text[at];
+        if b == b':' {
+            return Some(at);
+        }
+        if !(is_alpha(b) || (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.') {
+            return None;
+        }
+        at += 1;
+    }
+    None
+}
+
+fn skip_slashes(text: &[u8], at: usize) -> usize
+    ensures { (at ≤ result) × (at ≤ length text.now → result ≤ length text.now) }
+{
+    let mut at = at;
+    while at < text.len() && (text[at] == b'/' || text[at] == b'\\') {
+        at += 1;
+    }
+    at
+}
+
+impl Url {
+    fn empty() -> Url {
+        Url {
+            scheme: Vec::new(),
+            username: Vec::new(),
+            password: Vec::new(),
+            host: None,
+            port: None,
+            opaque_path: false,
+            path: Vec::new(),
+            query: None,
+            fragment: None,
+        }
+    }
+
+    pub fn is_special(&self) -> bool {
+        is_special(self.scheme.as_slice())
+    }
+
+    fn is_file(&self) -> bool {
+        same(self.scheme.as_slice(), b"file")
+    }
+
+    /// Whether the username or the password is not empty.
+    pub fn has_credentials(&self) -> bool {
+        self.username.len() > 0 || self.password.len() > 0
+    }
+
+    /// Whether a list path has exactly one segment.
+    fn one_segment(&self) -> bool {
+        let path = self.path.as_slice();
+        if path.len() == 0 {
+            return false;
+        }
+        let mut i = 1;
+        while i < path.len() {
+            if path[i] == b'/' {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The first segment of a list path.
+    fn first_segment(&self) -> &[u8] {
+        let path = self.path.as_slice();
+        if path.len() == 0 {
+            return path;
+        }
+        let mut end = 1;
+        while end < path.len() && path[end] != b'/' {
+            end += 1;
+        }
+        &path[1..end]
+    }
+
+    /// Shortens the path: removes its last segment, unless it is a `file` URL's only segment, a drive letter.
+    fn shorten_path(&mut self) {
+        if self.is_file() && self.one_segment() && is_normalized_drive_letter(self.first_segment()) {
+            return;
+        }
+        let mut end = self.path.len();
+        while end > 0 && self.path[end - 1] != b'/' {
+            end -= 1;
+        }
+        if end > 0 {
+            self.path.truncate(end - 1);
+        }
+    }
+
+    fn copy_authority(&mut self, base: &Url) {
+        self.username = base.username.clone();
+        self.password = base.password.clone();
+        self.host = base.host.clone();
+        self.port = base.port;
+    }
+}
+
+/// The fragment state, to the end.
+fn fragment(text: &[u8], at: usize, url: &mut Url) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut p = at;
+    while p < text.len() {
+        percent::push(&mut out, Set::Fragment, text[p]);
+        p += 1;
+    }
+    url.fragment = Some(out);
+}
+
+/// The query state, up to a `#`.
+fn query(text: &[u8], at: usize, url: &mut Url) {
+    let set = if url.is_special() { Set::SpecialQuery } else { Set::Query };
+    let mut out: Vec<u8> = Vec::new();
+    let mut p = at;
+    while p < text.len() {
+        if text[p] == b'#' {
+            url.query = Some(out);
+            fragment(text, p + 1, url);
+            return;
+        }
+        percent::push(&mut out, set, text[p]);
+        p += 1;
+    }
+    url.query = Some(out);
+}
+
+/// The opaque path state.
+fn opaque_path(text: &[u8], at: usize, url: &mut Url) {
+    url.opaque_path = true;
+    let mut p = at;
+    while p < text.len() {
+        let b = text[p];
+        if b == b'?' {
+            query(text, p + 1, url);
+            return;
+        }
+        if b == b'#' {
+            fragment(text, p + 1, url);
+            return;
+        }
+        if b == b' ' {
+            if p + 1 < text.len() && (text[p + 1] == b'?' || text[p + 1] == b'#') {
+                url.path.extend_from_slice(b"%20");
+            } else {
+                url.path.push(b' ');
+            }
+        } else {
+            percent::push(&mut url.path, Set::C0Control, b);
+        }
+        p += 1;
+    }
+}
+
+/// The path state, from the start of a segment.
+fn path(text: &[u8], at: usize, url: &mut Url) {
+    let special = url.is_special();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut p = at;
+    while p <= text.len() {
+        let ends = p == text.len() || is_slash(text[p], special) || text[p] == b'?' || text[p] == b'#';
+        if ends {
+            let slash = p < text.len() && is_slash(text[p], special);
+            if is_double_dot(buffer.as_slice()) {
+                url.shorten_path();
+                if !slash {
+                    url.path.push(b'/');
+                }
+            } else if is_single_dot(buffer.as_slice()) {
+                if !slash {
+                    url.path.push(b'/');
+                }
+            } else {
+                if url.is_file() && url.path.len() == 0 && is_drive_letter(buffer.as_slice()) {
+                    buffer[1] = b':';
+                }
+                url.path.push(b'/');
+                url.path.extend_from_slice(buffer.as_slice());
+            }
+            buffer.truncate(0);
+            if p == text.len() {
+                return;
+            }
+            if text[p] == b'?' {
+                query(text, p + 1, url);
+                return;
+            }
+            if text[p] == b'#' {
+                fragment(text, p + 1, url);
+                return;
+            }
+        } else {
+            percent::push(&mut buffer, Set::Path, text[p]);
+        }
+        p += 1;
+    }
+}
+
+/// The path start state.
+fn path_start(text: &[u8], at: usize, url: &mut Url) {
+    if url.is_special() {
+        if at < text.len() && (text[at] == b'/' || text[at] == b'\\') {
+            path(text, at + 1, url);
+        } else {
+            path(text, at, url);
+        }
+    } else if at < text.len() {
+        if text[at] == b'?' {
+            query(text, at + 1, url);
+        } else if text[at] == b'#' {
+            fragment(text, at + 1, url);
+        } else if text[at] == b'/' {
+            path(text, at + 1, url);
+        } else {
+            path(text, at, url);
+        }
+    }
+}
+
+/// A port's digits, capped at 65536.
+fn port_number(digits: &[u8]) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 65536 }
+{
+    let mut value: u32 = 0;
+    for &b in digits {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = value * 10 + (b - b'0') as u32;
+        if value > 65536 {
+            value = 65536;
+        }
+    }
+    Some(value)
+}
+
+/// The host and port states over `text[start..end]`.
+fn host_and_port(text: &[u8], start: usize, end: usize, url: &mut Url) -> Result<(), Failure>
+    requires { (start ≤ end) × (end ≤ length text.now) }
+{
+    let special = url.is_special();
+    let mut colon = end;
+    let mut inside = false;
+    let mut i = start;
+    while i < end {
+        let b = text[i];
+        if b == b'[' {
+            inside = true;
+        } else if b == b']' {
+            inside = false;
+        } else if b == b':' && !inside {
+            colon = i;
+            break;
+        }
+        i += 1;
+    }
+    if colon == start && (colon < end || special) {
+        return Err(Failure::Host(host::Failure::Missing));
+    }
+    match host::parse(&text[start..colon], special) {
+        Ok(parsed) => url.host = Some(parsed),
+        Err(failure) => return Err(Failure::Host(failure)),
+    }
+    if colon < end {
+        let digits = &text[colon + 1..end];
+        if digits.len() > 0 {
+            let Some(value) = port_number(digits) else { return Err(Failure::Port) };
+            if value > 65535 {
+                return Err(Failure::Port);
+            }
+            let port = value as u16;
+            url.port = if default_port(url.scheme.as_slice()) == Some(port) { None } else { Some(port) };
+        }
+    }
+    Ok(())
+}
+
+/// The authority state and what follows it.
+fn authority(text: &[u8], at: usize, url: &mut Url) -> Result<(), Failure>
+    requires { at ≤ length text.now }
+{
+    let special = url.is_special();
+    let mut end = at;
+    while end < text.len() && !(is_slash(text[end], special) || text[end] == b'?' || text[end] == b'#') {
+        end += 1;
+    }
+    // Everything before the last `@` is credentials; the first `:` in them ends the username.
+    let mut at_sign = end;
+    let mut i = at;
+    while i < end {
+        if text[i] == b'@' {
+            at_sign = i;
+        }
+        i += 1;
+    }
+    let mut start = at;
+    if at_sign < end {
+        let mut password = false;
+        let mut j = at;
+        while j < at_sign {
+            let b = text[j];
+            if b == b':' && !password {
+                password = true;
+            } else if password {
+                percent::push(&mut url.password, Set::Userinfo, b);
+            } else {
+                percent::push(&mut url.username, Set::Userinfo, b);
+            }
+            j += 1;
+        }
+        start = at_sign + 1;
+        if start == end {
+            return Err(Failure::Credentials);
+        }
+    }
+    host_and_port(text, start, end, url)?;
+    path_start(text, end, url);
+    Ok(())
+}
+
+/// The file host state.
+fn file_host(text: &[u8], at: usize, url: &mut Url) -> Result<(), Failure>
+    requires { at ≤ length text.now }
+{
+    let mut end = at;
+    while end < text.len() && !(text[end] == b'/' || text[end] == b'\\' || text[end] == b'?' || text[end] == b'#') {
+        end += 1;
+    }
+    let buffer = &text[at..end];
+    if is_drive_letter(buffer) {
+        // The drive letter is the path's first segment, not a host.
+        path(text, at, url);
+        return Ok(());
+    }
+    if buffer.len() == 0 {
+        url.host = Some(Host::Empty);
+    } else {
+        let parsed = match host::parse(buffer, true) {
+            Ok(parsed) => parsed,
+            Err(failure) => return Err(Failure::Host(failure)),
+        };
+        let localhost = match &parsed {
+            Host::Domain(name) => same(name.as_slice(), b"localhost"),
+            _ => false,
+        };
+        url.host = Some(if localhost { Host::Empty } else { parsed });
+    }
+    path_start(text, end, url);
+    Ok(())
+}
+
+/// The file state and the file slash state.
+fn file(text: &[u8], at: usize, url: &mut Url, base: Option<&Url>) -> Result<(), Failure>
+    requires { at ≤ length text.now }
+{
+    url.scheme.truncate(0);
+    url.scheme.extend_from_slice(b"file");
+    url.host = Some(Host::Empty);
+    let file_base = match base {
+        Some(b) => b.is_file(),
+        None => false,
+    };
+    if at < text.len() && (text[at] == b'/' || text[at] == b'\\') {
+        // The file slash state.
+        let next = at + 1;
+        if next < text.len() && (text[next] == b'/' || text[next] == b'\\') {
+            return file_host(text, next + 1, url);
+        }
+        if let Some(b) = base {
+            if file_base {
+                url.host = b.host.clone();
+                if !starts_with_drive_letter(text, next) && is_normalized_drive_letter(b.first_segment()) {
+                    url.path.push(b'/');
+                    url.path.extend_from_slice(b.first_segment());
+                }
+            }
+        }
+        path(text, next, url);
+        return Ok(());
+    }
+    if let Some(b) = base {
+        if file_base {
+            url.host = b.host.clone();
+            url.path = b.path.clone();
+            url.query = b.query.clone();
+            if at < text.len() && text[at] == b'?' {
+                query(text, at + 1, url);
+            } else if at < text.len() && text[at] == b'#' {
+                fragment(text, at + 1, url);
+            } else if at < text.len() {
+                url.query = None;
+                if starts_with_drive_letter(text, at) {
+                    url.path.truncate(0);
+                } else {
+                    url.shorten_path();
+                }
+                path(text, at, url);
+            }
+            return Ok(());
+        }
+    }
+    path(text, at, url);
+    Ok(())
+}
+
+/// The relative state and the relative slash state; the URL has its base's scheme.
+fn relative(text: &[u8], at: usize, url: &mut Url, base: &Url) -> Result<(), Failure>
+    requires { at ≤ length text.now }
+{
+    let special = url.is_special();
+    if at < text.len() && is_slash(text[at], special) {
+        let next = at + 1;
+        if next < text.len() && is_slash(text[next], special) {
+            let start = if special { skip_slashes(text, next) } else { next + 1 };
+            return authority(text, start, url);
+        }
+        url.copy_authority(base);
+        path(text, next, url);
+        return Ok(());
+    }
+    url.copy_authority(base);
+    url.path = base.path.clone();
+    url.query = base.query.clone();
+    if at < text.len() && text[at] == b'?' {
+        query(text, at + 1, url);
+    } else if at < text.len() && text[at] == b'#' {
+        fragment(text, at + 1, url);
+    } else if at < text.len() {
+        url.query = None;
+        url.shorten_path();
+        path(text, at, url);
+    }
+    Ok(())
+}
+
+/// The basic URL parser, without a state override, for UTF-8 input.
+pub fn parse(input: &[u8], base: Option<&Url>) -> Result<Url, Failure> {
+    let cleaned = clean(input);
+    let text = cleaned.as_slice();
+    let mut url = Url::empty();
+    let Some(colon) = scheme_end(text) else {
+        // The no scheme state.
+        let Some(b) = base else { return Err(Failure::Relative) };
+        if b.opaque_path {
+            if text.len() == 0 || text[0] != b'#' {
+                return Err(Failure::Relative);
+            }
+            url.scheme = b.scheme.clone();
+            url.opaque_path = true;
+            url.path = b.path.clone();
+            url.query = b.query.clone();
+            fragment(text, 1, &mut url);
+            return Ok(url);
+        }
+        if b.is_file() {
+            file(text, 0, &mut url, base)?;
+        } else {
+            url.scheme = b.scheme.clone();
+            relative(text, 0, &mut url, b)?;
+        }
+        return Ok(url);
+    };
+    let mut i = 0;
+    while i < colon {
+        url.scheme.push(lower(text[i]));
+        i += 1;
+    }
+    let at = colon + 1;
+    if url.is_file() {
+        file(text, at, &mut url, base)?;
+        return Ok(url);
+    }
+    if url.is_special() {
+        if let Some(b) = base {
+            if same(b.scheme.as_slice(), url.scheme.as_slice())
+                && !(at + 1 < text.len() && text[at] == b'/' && text[at + 1] == b'/')
+            {
+                relative(text, at, &mut url, b)?;
+                return Ok(url);
+            }
+        }
+        authority(text, skip_slashes(text, at), &mut url)?;
+        return Ok(url);
+    }
+    if at < text.len() && text[at] == b'/' {
+        if at + 1 < text.len() && text[at + 1] == b'/' {
+            authority(text, at + 2, &mut url)?;
+        } else {
+            path(text, at + 1, &mut url);
+        }
+        return Ok(url);
+    }
+    opaque_path(text, at, &mut url);
+    Ok(url)
+}
+
+/// Appends the decimal form of `value`.
+pub fn push_decimal(out: &mut Vec<u8>, value: u16) {
+    // A u16 has at most five digits, the last of them written first.
+    let mut digits = [0u8; 5];
+    digits[0] = b'0' + (value % 10) as u8;
+    let mut count = 1;
+    let mut rest = value / 10;
+    while rest > 0 && count < 5 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest = rest / 10;
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+impl Url {
+    /// The URL serializer.
+    pub fn serialize(&self, fragment: bool) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(self.scheme.as_slice());
+        out.push(b':');
+        match &self.host {
+            Some(h) => {
+                out.extend_from_slice(b"//");
+                if self.has_credentials() {
+                    out.extend_from_slice(self.username.as_slice());
+                    if self.password.len() > 0 {
+                        out.push(b':');
+                        out.extend_from_slice(self.password.as_slice());
+                    }
+                    out.push(b'@');
+                }
+                h.serialize(&mut out);
+                if let Some(port) = self.port {
+                    out.push(b':');
+                    push_decimal(&mut out, port);
+                }
+            }
+            None => {
+                let path = self.path.as_slice();
+                if !self.opaque_path && path.len() >= 2 && path[0] == b'/' && path[1] == b'/' {
+                    out.extend_from_slice(b"/.");
+                }
+            }
+        }
+        out.extend_from_slice(self.path.as_slice());
+        if let Some(q) = &self.query {
+            out.push(b'?');
+            out.extend_from_slice(q.as_slice());
+        }
+        if fragment {
+            if let Some(f) = &self.fragment {
+                out.push(b'#');
+                out.extend_from_slice(f.as_slice());
+            }
+        }
+        out
+    }
+
+    /// The serialization of a tuple origin (http, https, ws, wss, ftp).
+    fn tuple_origin(&self) -> Option<Vec<u8>> {
+        if !(self.is_special() && !self.is_file()) {
+            return None;
+        }
+        let Some(h) = &self.host else { return None };
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(self.scheme.as_slice());
+        out.extend_from_slice(b"://");
+        h.serialize(&mut out);
+        if let Some(port) = self.port {
+            out.push(b':');
+            push_decimal(&mut out, port);
+        }
+        Some(out)
+    }
+
+    /// The serialization of the URL's origin, if it is a tuple origin: an http, https, ws, wss or ftp URL's own, or
+    /// a blob URL's whose path is an http or https URL. Any other URL has an opaque origin, which serializes as
+    /// `null` and is the same as no other; this is `None`. A `file` URL's origin is opaque, as the standard leaves
+    /// it to the implementation. The blob URL store is the web API's: an entry there names its origin itself.
+    pub fn origin(&self) -> Option<Vec<u8>> {
+        if same(self.scheme.as_slice(), b"blob") {
+            let Ok(inner) = parse(self.path.as_slice(), None) else { return None };
+            let scheme = inner.scheme.as_slice();
+            if same(scheme, b"http") || same(scheme, b"https") {
+                return inner.tuple_origin();
+            }
+            return None;
+        }
+        self.tuple_origin()
+    }
+
+    /// The effective port: the port, or the scheme's default.
+    pub fn effective_port(&self) -> Option<u16> {
+        match self.port {
+            Some(port) => Some(port),
+            None => default_port(self.scheme.as_slice()),
+        }
+    }
+}

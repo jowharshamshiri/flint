@@ -1,0 +1,763 @@
+//! Unicode IDNA Compatibility Processing (UTS #46 revision 36, Unicode 18.0.0): ToASCII as the URL standard's
+//! domain to ASCII runs it for a domain that is not ASCII, with CheckHyphens false, CheckBidi true, CheckJoiners
+//! true, UseSTD3ASCIIRules false, Transitional_Processing false, VerifyDnsLength false and IgnoreInvalidPunycode
+//! false. Its steps: map each code point by the IDNA Mapping Table, normalize to NFC, break into labels at full
+//! stops, decode `xn--` labels from Punycode (RFC 3492), check each label's validity (including RFC 5892's ContextJ
+//! rules and, in a bidi domain name, RFC 5893's), and encode each label that is not ASCII as `xn--` and Punycode.
+//! Any error fails the whole domain. The tables are crates/policy/src/unicode.rt.
+
+use crate::unicode;
+use std::vec::Vec;
+use wire::json;
+
+const S_BASE: u32 = 0xac00;
+const L_BASE: u32 = 0x1100;
+const V_BASE: u32 = 0x1161;
+const T_BASE: u32 = 0x11a7;
+const L_COUNT: u32 = 19;
+const V_COUNT: u32 = 21;
+const T_COUNT: u32 = 28;
+const N_COUNT: u32 = 588;
+const S_COUNT: u32 = 11172;
+
+const VIRAMA: u8 = 9;
+const ZWNJ: u32 = 0x200c;
+const ZWJ: u32 = 0x200d;
+
+/// The index of the last entry of `starts` that is at most `code`, or 0 if there is none.
+fn range_of(starts: &[u32], code: u32) -> usize
+    requires { 0 < length starts.now }
+    ensures { result < length starts.now }
+{
+    let mut low = 0;
+    let mut high = starts.len();
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if starts[middle] <= code {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The index of `key` in the sorted `keys`, if it is there.
+fn index_of(keys: &[u64], key: u64) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Some i → i < length keys.now }
+{
+    let mut low = 0;
+    let mut high = keys.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if keys[middle] == key {
+            return Some(middle);
+        }
+        if keys[middle] < key {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    None
+}
+
+// Each lookup checks that its tables are not empty and of one length, as unicode_tables_test checks that the
+// generator makes them; were they not, the lookup gives `None` and the domain fails.
+
+/// The value of the range of `starts` that holds `code`.
+fn lookup(starts: &[u32], values: &[u8], code: u32) -> Option<u8> {
+    if starts.len() == 0 || values.len() != starts.len() {
+        return None;
+    }
+    Some(values[range_of(starts, code)])
+}
+
+/// The IDNA Mapping Table's range that holds `code`, if the table is consistent.
+fn idna_range(code: u32) -> Option<usize> {
+    let starts: &[u32] = &unicode::IDNA_STARTS;
+    if starts.len() == 0 {
+        return None;
+    }
+    Some(range_of(starts, code))
+}
+
+fn idna_status(code: u32) -> Option<u8> {
+    lookup(&unicode::IDNA_STARTS, &unicode::IDNA_STATUS, code)
+}
+
+fn properties(code: u32) -> Option<u8> {
+    lookup(&unicode::PROPERTY_STARTS, &unicode::PROPERTY_VALUES, code)
+}
+
+fn bidi(code: u32) -> Option<u8> {
+    Some(properties(code)? % 16)
+}
+
+fn joining(code: u32) -> Option<u8> {
+    Some(properties(code)? / 16 % 8)
+}
+
+fn is_mark(code: u32) -> Option<bool> {
+    Some(properties(code)? >= 128)
+}
+
+fn combining_class(code: u32) -> Option<u8> {
+    lookup(&unicode::COMBINING_STARTS, &unicode::COMBINING_VALUES, code)
+}
+
+/// The code points of UTF-8 `bytes`, or `None` if they are not UTF-8.
+fn decode_utf8(bytes: &[u8]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let n = json::utf8_sequence(bytes, at)?;
+        let first = bytes[at] as u32;
+        let code = if n == 1 {
+            first
+        } else if n == 2 {
+            (first % 32) * 64 + bytes[at + 1] as u32 % 64
+        } else if n == 3 {
+            (first % 16) * 4096 + (bytes[at + 1] as u32 % 64) * 64 + bytes[at + 2] as u32 % 64
+        } else {
+            (first % 8) * 262144 + (bytes[at + 1] as u32 % 64) * 4096 + (bytes[at + 2] as u32 % 64) * 64
+                + bytes[at + 3] as u32 % 64
+        };
+        out.push(code);
+        at += n;
+    }
+    Some(out)
+}
+
+/// The Map step. `None` only if the table were inconsistent.
+fn map(codes: &[u32]) -> Option<Vec<u32>> {
+    let statuses: &[u8] = &unicode::IDNA_STATUS;
+    let offsets: &[u16] = &unicode::IDNA_OFFSET;
+    let lengths: &[u8] = &unicode::IDNA_LENGTH;
+    let data: &[u32] = &unicode::IDNA_MAPPINGS;
+    let mut out: Vec<u32> = Vec::new();
+    for &code in codes {
+        let range = idna_range(code)?;
+        if range >= statuses.len() || range >= offsets.len() || range >= lengths.len() {
+            return None;
+        }
+        let status = statuses[range];
+        if status == unicode::IGNORED {
+            continue;
+        }
+        if status != unicode::MAPPED {
+            out.push(code);
+            continue;
+        }
+        let offset = offsets[range] as usize;
+        let count = lengths[range] as usize;
+        if offset + count > data.len() {
+            return None;
+        }
+        let mut i = 0;
+        while i < count {
+            out.push(data[offset + i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Appends the full canonical decomposition of each code point. `None` only if the table were inconsistent.
+fn decompose(codes: &[u32]) -> Option<Vec<u32>> {
+    let offsets: &[u16] = &unicode::DECOMPOSE_OFFSET;
+    let lengths: &[u8] = &unicode::DECOMPOSE_LENGTH;
+    let data: &[u32] = &unicode::DECOMPOSE_DATA;
+    let mut out: Vec<u32> = Vec::new();
+    for &code in codes {
+        if code >= S_BASE && code < S_BASE + S_COUNT {
+            let s = code - S_BASE;
+            out.push(L_BASE + s / N_COUNT);
+            out.push(V_BASE + s % N_COUNT / T_COUNT);
+            if s % T_COUNT != 0 {
+                out.push(T_BASE + s % T_COUNT);
+            }
+            continue;
+        }
+        let starts: &[u32] = &unicode::DECOMPOSE_CODES;
+        if starts.len() == 0 {
+            return None;
+        }
+        let found = range_of(starts, code);
+        if found >= offsets.len() || found >= lengths.len() {
+            return None;
+        }
+        if starts[found] != code {
+            out.push(code);
+            continue;
+        }
+        let offset = offsets[found] as usize;
+        let count = lengths[found] as usize;
+        if offset + count > data.len() {
+            return None;
+        }
+        let mut i = 0;
+        while i < count {
+            out.push(data[offset + i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The canonical ordering algorithm: each run of non-starters sorted by combining class, stably. `classes` holds
+/// each code point's class, and is sorted with it.
+fn reorder(codes: &mut Vec<u32>, classes: &mut Vec<u8>)
+    requires { length codes.old ≡ length classes.old }
+    ensures { length codes.new ≡ length classes.new }
+{
+    let n = codes.len();
+    let mut i = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && classes[j] != 0 && classes[j - 1] > classes[j] {
+            let code = codes[j];
+            codes[j] = codes[j - 1];
+            codes[j - 1] = code;
+            let class = classes[j];
+            classes[j] = classes[j - 1];
+            classes[j - 1] = class;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// The primary composite of `first` and `second`, if they have one.
+fn compose_pair(first: u32, second: u32) -> Option<u32> {
+    if first >= L_BASE && first < L_BASE + L_COUNT && second >= V_BASE && second < V_BASE + V_COUNT {
+        return Some(S_BASE + ((first - L_BASE) * V_COUNT + (second - V_BASE)) * T_COUNT);
+    }
+    if first >= S_BASE && first < S_BASE + S_COUNT && (first - S_BASE) % T_COUNT == 0 && second > T_BASE
+        && second < T_BASE + T_COUNT
+    {
+        return Some(first + (second - T_BASE));
+    }
+    if first >= 0x20_0000 || second >= 0x20_0000 {
+        return None;
+    }
+    let values: &[u32] = &unicode::COMPOSE_VALUES;
+    let found = index_of(&unicode::COMPOSE_PAIRS, (first as u64) * 0x20_0000 + second as u64)?;
+    if found >= values.len() {
+        return None;
+    }
+    Some(values[found])
+}
+
+/// The canonical composition algorithm, over code points in canonical order with their classes.
+fn compose(codes: &[u32], classes: &[u8]) -> Vec<u32>
+    requires { length codes.now ≡ length classes.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut starter = 0;
+    let mut has_starter = false;
+    let mut last_class: u8 = 0;
+    let mut i = 0;
+    while i < codes.len() {
+        let code = codes[i];
+        let class = classes[i];
+        let mut composed = false;
+        if has_starter && starter < out.len() {
+            // A code point is blocked from the starter by one between them of its class or higher.
+            if out.len() == starter + 1 || last_class < class {
+                if let Some(composite) = compose_pair(out[starter], code) {
+                    out[starter] = composite;
+                    composed = true;
+                }
+            }
+        }
+        if !composed {
+            if class == 0 {
+                starter = out.len();
+                has_starter = true;
+            }
+            last_class = class;
+            out.push(code);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Normalization Form C.
+fn nfc(codes: &[u32]) -> Option<Vec<u32>> {
+    let mut decomposed = decompose(codes)?;
+    let mut classes: Vec<u8> = Vec::new();
+    for &code in decomposed.as_slice() {
+        classes.push(combining_class(code)?);
+    }
+    if classes.len() != decomposed.len() {
+        return None;
+    }
+    reorder(&mut decomposed, &mut classes);
+    Some(compose(decomposed.as_slice(), classes.as_slice()))
+}
+
+fn same_codes(a: &[u32], b: &[u32]) -> bool {
+    a == b
+}
+
+/// RFC 5892 Appendix A's ContextJ rules for each ZERO WIDTH NON-JOINER and ZERO WIDTH JOINER of `label`.
+fn joiners_allowed(label: &[u32]) -> bool {
+    let mut i = 0;
+    while i < label.len() {
+        let code = label[i];
+        if code == ZWNJ || code == ZWJ {
+            let after_virama = i > 0 && combining_class(label[i - 1]) == Some(VIRAMA);
+            if !after_virama {
+                if code == ZWJ {
+                    return false;
+                }
+                // (Joining_Type:{L,D})(Joining_Type:T)* ZWNJ (Joining_Type:T)*(Joining_Type:{R,D})
+                let mut left = false;
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    let Some(kind) = joining(label[j]) else { return false };
+                    if kind != unicode::JOINING_T {
+                        left = kind == unicode::JOINING_L || kind == unicode::JOINING_D;
+                        break;
+                    }
+                }
+                let mut right = false;
+                let mut k = i + 1;
+                while k < label.len() {
+                    let Some(kind) = joining(label[k]) else { return false };
+                    if kind != unicode::JOINING_T {
+                        right = kind == unicode::JOINING_R || kind == unicode::JOINING_D;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !(left && right) {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `label` has a right-to-left code point (Bidi_Class R, AL or AN), which makes its domain a bidi domain
+/// name.
+fn is_rtl(label: &[u32]) -> Option<bool> {
+    for &code in label {
+        let class = bidi(code)?;
+        if class == unicode::BIDI_R || class == unicode::BIDI_AL || class == unicode::BIDI_AN {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The six conditions of RFC 5893 section 2, for a label of a bidi domain name.
+fn bidi_allowed(label: &[u32]) -> bool {
+    if label.len() == 0 {
+        return true;
+    }
+    let Some(first) = bidi(label[0]) else { return false };
+    let rtl = first == unicode::BIDI_R || first == unicode::BIDI_AL;
+    if !rtl && first != unicode::BIDI_L {
+        return false;
+    }
+    let mut european = false;
+    let mut arabic = false;
+    let mut last = first;
+    for &code in label {
+        let Some(class) = bidi(code) else { return false };
+        let allowed = if rtl {
+            class == unicode::BIDI_R || class == unicode::BIDI_AL || class == unicode::BIDI_AN
+                || class == unicode::BIDI_EN || class == unicode::BIDI_ES || class == unicode::BIDI_CS
+                || class == unicode::BIDI_ET || class == unicode::BIDI_ON || class == unicode::BIDI_BN
+                || class == unicode::BIDI_NSM
+        } else {
+            class == unicode::BIDI_L || class == unicode::BIDI_EN || class == unicode::BIDI_ES
+                || class == unicode::BIDI_CS || class == unicode::BIDI_ET || class == unicode::BIDI_ON
+                || class == unicode::BIDI_BN || class == unicode::BIDI_NSM
+        };
+        if !allowed {
+            return false;
+        }
+        if class == unicode::BIDI_EN {
+            european = true;
+        }
+        if class == unicode::BIDI_AN {
+            arabic = true;
+        }
+        if class != unicode::BIDI_NSM {
+            last = class;
+        }
+    }
+    if rtl {
+        (last == unicode::BIDI_R || last == unicode::BIDI_AL || last == unicode::BIDI_EN || last == unicode::BIDI_AN)
+            && !(european && arabic)
+    } else {
+        last == unicode::BIDI_L || last == unicode::BIDI_EN
+    }
+}
+
+fn starts_xn(label: &[u32]) -> bool
+    ensures { result ≡ true → 4 ≤ length label.now }
+{
+    label.len() >= 4 && label[0] == 0x78 && label[1] == 0x6e && label[2] == 0x2d && label[3] == 0x2d
+}
+
+/// The validity criteria of UTS #46 section 4.1, for Nontransitional Processing with CheckHyphens false and
+/// CheckJoiners true; CheckBidi is the caller's, since it depends on the whole domain.
+fn valid(label: &[u32]) -> bool {
+    if label.len() == 0 {
+        return true;
+    }
+    let Some(normalized) = nfc(label) else { return false };
+    if !same_codes(normalized.as_slice(), label) {
+        return false;
+    }
+    if starts_xn(label) || is_mark(label[0]) != Some(false) {
+        return false;
+    }
+    for &code in label {
+        if code == 0x2e {
+            return false;
+        }
+        let Some(status) = idna_status(code) else { return false };
+        if status != unicode::VALID && status != unicode::DEVIATION {
+            return false;
+        }
+    }
+    joiners_allowed(label)
+}
+
+const BASE: u32 = 36;
+const T_MIN: u32 = 1;
+const T_MAX: u32 = 26;
+const SKEW: u32 = 38;
+const DAMP: u32 = 700;
+const INITIAL_BIAS: u32 = 72;
+const INITIAL_N: u32 = 128;
+
+/// RFC 3492's bias adaptation.
+fn adapt(delta: u32, points: u32, first: bool) -> u32
+    requires { 0 < points }
+    ensures { result ≤ 400 }
+{
+    let mut delta = if first { delta / DAMP } else { delta / 2 };
+    delta += delta / points;
+    let mut k: u32 = 0;
+    // 455 * 35 ^ 7 exceeds 2 ^ 32, so seven rounds always bring delta to 455 or less; the count only bounds k.
+    let mut rounds: u32 = 0;
+    while delta > (BASE - T_MIN) * T_MAX / 2 && rounds < 8 {
+        delta /= BASE - T_MIN;
+        k += BASE;
+        rounds += 1;
+    }
+    if delta > (BASE - T_MIN) * T_MAX / 2 {
+        delta = (BASE - T_MIN) * T_MAX / 2;
+    }
+    k + (BASE * delta) / (delta + SKEW)
+}
+
+/// The threshold of digit position `k` for `bias`.
+fn threshold(k: u32, bias: u32) -> u32
+    requires { bias ≤ 400 }
+    ensures { (1 ≤ result) × (result ≤ 26) }
+{
+    if k <= bias + T_MIN {
+        T_MIN
+    } else if k >= bias + T_MAX {
+        T_MAX
+    } else {
+        k - bias
+    }
+}
+
+/// A Punycode digit's value.
+fn digit_value(b: u8) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v < 36 }
+{
+    if b >= b'a' && b <= b'z' {
+        Some((b - b'a') as u32)
+    } else if b >= b'A' && b <= b'Z' {
+        Some((b - b'A') as u32)
+    } else if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32 + 26)
+    } else {
+        None
+    }
+}
+
+/// The digit for a value below 36.
+fn digit(value: u32) -> u8
+    requires { value < 36 }
+{
+    if value < 26 { b'a' + value as u8 } else { b'0' + (value - 26) as u8 }
+}
+
+/// Inserts `code` at `at` in `codes`.
+fn insert(codes: &mut Vec<u32>, at: usize, code: u32) {
+    codes.push(code);
+    let mut i = codes.len() - 1;
+    while i > at {
+        codes[i] = codes[i - 1];
+        i -= 1;
+    }
+    if i < codes.len() {
+        codes[i] = code;
+    }
+}
+
+/// RFC 3492's decoding of an ASCII label's Punycode, or `None` if it is not Punycode.
+fn punycode_decode(input: &[u8]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut delimiter = 0;
+    let mut has_delimiter = false;
+    let mut d = 0;
+    while d < input.len() {
+        if input[d] == b'-' {
+            delimiter = d;
+            has_delimiter = true;
+        }
+        d += 1;
+    }
+    let mut at = 0;
+    if has_delimiter && delimiter > 0 {
+        while at < delimiter {
+            if input[at] >= 0x80 {
+                return None;
+            }
+            out.push(input[at] as u32);
+            at += 1;
+        }
+        at = delimiter + 1;
+    }
+    let mut n = INITIAL_N;
+    let mut i: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    while at < input.len() {
+        let old_i = i;
+        let mut w: u32 = 1;
+        let mut k = BASE;
+        let begin = at;
+        let mut done = false;
+        while !done {
+            if at >= input.len() {
+                return None;
+            }
+            let value = digit_value(input[at])?;
+            at += 1;
+            i = i.checked_add(value.checked_mul(w)?)?;
+            let t = threshold(k, bias);
+            if value < t {
+                done = true;
+            } else {
+                w = w.checked_mul(BASE - t)?;
+                // Once k passes bias + T_MAX the threshold stays T_MAX, so k need not grow further.
+                if k < bias + T_MAX {
+                    k += BASE;
+                }
+            }
+        }
+        let count = out.len() + 1;
+        if count > 0xffff_ffff {
+            return None;
+        }
+        let points = count as u32;
+        bias = adapt(i - old_i, points, old_i == 0);
+        n = n.checked_add(i / points)?;
+        i %= points;
+        if n > 0x10_ffff || (n >= 0xd800 && n <= 0xdfff) || n < INITIAL_N {
+            return None;
+        }
+        insert(&mut out, i as usize, n);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// RFC 3492's encoding of a label's code points as Punycode.
+fn punycode_encode(input: &[u32]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    for &code in input {
+        if code < 0x80 {
+            out.push(code as u8);
+        }
+    }
+    if out.len() >= 0xffff_ffff || input.len() >= 0xffff_ffff {
+        return None;
+    }
+    let basic = out.len() as u32;
+    let total = input.len() as u32;
+    if basic > 0 {
+        out.push(b'-');
+    }
+    let mut n = INITIAL_N;
+    let mut delta: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    // How many code points are handled: the basic ones, then each as it is encoded.
+    let mut h = basic;
+    while h < total {
+        // The smallest code point not yet handled.
+        let mut m: u32 = 0x11_0000;
+        for &code in input {
+            if code >= n && code < m {
+                m = code;
+            }
+        }
+        if m == 0x11_0000 {
+            return None;
+        }
+        delta = delta.checked_add((m - n).checked_mul(h.checked_add(1)?)?)?;
+        n = m;
+        let before = h;
+        for &code in input {
+            if code < n {
+                delta = delta.checked_add(1)?;
+            }
+            if code == n {
+                let mut q = delta;
+                let mut k = BASE;
+                let mut t = threshold(k, bias);
+                while q >= t {
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    if k < bias + T_MAX {
+                        k += BASE;
+                    }
+                    t = threshold(k, bias);
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h.checked_add(1)?, h == basic);
+                delta = 0;
+                h = h.checked_add(1)?;
+            }
+        }
+        if h == before {
+            return None;
+        }
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
+    }
+    Some(out)
+}
+
+/// The bytes of `codes` if each is ASCII.
+fn ascii_bytes(codes: &[u32]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    for &code in codes {
+        if code >= 0x80 {
+            return None;
+        }
+        out.push(code as u8);
+    }
+    Some(out)
+}
+
+fn is_ascii(codes: &[u32]) -> bool {
+    for &code in codes {
+        if code >= 0x80 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the tables are what the generator makes: no range table empty, and the tables of one kind of one
+/// length. to_ascii fails if they are not, so the checks that each lookup repeats (which the proofs need) never
+/// decide anything.
+fn tables_consistent() -> bool {
+    let idna = unicode::IDNA_STARTS.len();
+    let properties = unicode::PROPERTY_STARTS.len();
+    let combining = unicode::COMBINING_STARTS.len();
+    let decompose = unicode::DECOMPOSE_CODES.len();
+    idna > 0
+        && unicode::IDNA_STATUS.len() == idna
+        && unicode::IDNA_OFFSET.len() == idna
+        && unicode::IDNA_LENGTH.len() == idna
+        && properties > 0
+        && unicode::PROPERTY_VALUES.len() == properties
+        && combining > 0
+        && unicode::COMBINING_VALUES.len() == combining
+        && decompose > 0
+        && unicode::DECOMPOSE_OFFSET.len() == decompose
+        && unicode::DECOMPOSE_LENGTH.len() == decompose
+        && unicode::COMPOSE_VALUES.len() == unicode::COMPOSE_PAIRS.len()
+}
+
+/// UTS #46 ToASCII of a UTF-8 domain, or `None` if it records an error.
+pub fn to_ascii(domain: &[u8]) -> Option<Vec<u8>> {
+    if !tables_consistent() {
+        return None;
+    }
+    let codes = decode_utf8(domain)?;
+    let mapped = map(codes.as_slice())?;
+    let normalized = nfc(mapped.as_slice())?;
+    let text = normalized.as_slice();
+
+    // The labels, with `xn--` labels decoded: each as where it starts and ends in `text`, and its code points.
+    let mut labels: Vec<Vec<u32>> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut bidi_domain = false;
+    let mut start = 0;
+    let mut at = 0;
+    while at <= text.len() {
+        if at == text.len() || text[at] == 0x2e {
+            let label = &text[start..at];
+            let mut codes: Vec<u32> = Vec::new();
+            if starts_xn(label) {
+                // A label in Punycode is ASCII after its prefix, and decodes to one that is not.
+                let ascii = ascii_bytes(label.split_at(4).1)?;
+                codes = punycode_decode(ascii.as_slice())?;
+                if codes.len() == 0 || is_ascii(codes.as_slice()) {
+                    return None;
+                }
+            } else {
+                codes.extend_from_slice(label);
+            }
+            if !valid(codes.as_slice()) {
+                return None;
+            }
+            if is_rtl(codes.as_slice())? {
+                bidi_domain = true;
+            }
+            labels.push(codes);
+            starts.push(start);
+            ends.push(at);
+            start = at + 1;
+        }
+        at += 1;
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut index = 0;
+    while index < labels.len() && index < starts.len() && index < ends.len() {
+        let codes = labels[index].as_slice();
+        if bidi_domain && !bidi_allowed(codes) {
+            return None;
+        }
+        if index > 0 {
+            out.push(b'.');
+        }
+        let start = starts[index];
+        let end = ends[index];
+        if end > text.len() || start > end {
+            return None;
+        }
+        let original = &text[start..end];
+        match ascii_bytes(original) {
+            Some(bytes) => out.extend_from_slice(bytes.as_slice()),
+            None => {
+                out.extend_from_slice(b"xn--");
+                let encoded = punycode_encode(codes)?;
+                out.extend_from_slice(encoded.as_slice());
+            }
+        }
+        index += 1;
+    }
+    Some(out)
+}

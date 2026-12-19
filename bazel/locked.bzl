@@ -1,0 +1,82 @@
+"""Repositories of deps.lock's entries, for the builds and tests that use them.
+
+Each comes from the repository cache by the SHA-256 that deps.lock records (bazel/downloads.cfg lets nothing be
+downloaded), so a repository here is exactly the file that scripts/bootstrap.sh acquired and checked.
+"""
+
+load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
+
+def _entry(lock, name):
+    for entry in lock["entries"]:
+        if entry["name"] == name:
+            return entry
+    fail("deps.lock has no entry named " + name)
+
+def _members_impl(rctx):
+    # The snapshot is a tar of the commit's tree; only the members named are kept.
+    rctx.download(url = rctx.attr.url, sha256 = rctx.attr.sha256, output = "snapshot.tar")
+    result = rctx.execute(["tar", "-xf", "snapshot.tar"] + rctx.attr.members)
+    rctx.delete("snapshot.tar")
+    if result.return_code != 0:
+        fail("could not extract {} from the snapshot of {}: {}".format(rctx.attr.members, rctx.attr.url, result.stderr))
+    rctx.file("BUILD.bazel", 'exports_files(glob(["**"]), visibility = ["//visibility:public"])\n')
+
+# Members of a Git snapshot of deps.lock.
+snapshot_members = repository_rule(
+    implementation = _members_impl,
+    attrs = {
+        "url": attr.string(mandatory = True),
+        "sha256": attr.string(mandatory = True),
+        "members": attr.string_list(mandatory = True),
+    },
+)
+
+_PYTHON_BUILD = """
+# CPython for test fixtures and drivers (deps.lock: python). Its own tests and tools are left out.
+filegroup(
+    name = "python",
+    srcs = ["bin/python3"],
+    data = glob(["lib/**"], exclude = ["lib/python3*/test/**", "lib/python3*/idlelib/**", "lib/python3*/tkinter/**", "lib/python3*/turtledemo/**", "**/* *"]),
+    visibility = ["//visibility:public"],
+)
+"""
+
+def _locked_impl(mctx):
+    lock = json.decode(mctx.read(Label("//:deps.lock")))
+
+    python = _entry(lock, "python")
+    http_archive(
+        name = "python",
+        urls = [python["url"]],
+        sha256 = python["sha256"],
+        strip_prefix = "python",
+        build_file_content = _PYTHON_BUILD,
+    )
+
+    wpt = _entry(lock, "wpt")
+    snapshot_members(
+        name = "wpt",
+        url = wpt["url"],
+        sha256 = wpt["sha256"],
+        members = [
+            "wpt/url/resources/urltestdata.json",
+            "wpt/url/resources/toascii.json",
+            "wpt/url/resources/IdnaTestV2.json",
+            "wpt/url/resources/IdnaTestV2-removed.json",
+        ],
+    )
+
+    # Single data files, each as @NAME//file:downloaded.
+    for name in [
+        "unicode-idna-mapping",
+        "unicode-data",
+        "unicode-normalization-properties",
+        "unicode-bidi-class",
+        "unicode-joining-type",
+    ]:
+        entry = _entry(lock, name)
+        http_file(name = name, urls = [entry["url"]], sha256 = entry["sha256"], downloaded_file_path = "downloaded")
+
+    return mctx.extension_metadata(reproducible = True)
+
+locked = module_extension(implementation = _locked_impl)
