@@ -1,0 +1,611 @@
+//! State snapshots, version 1 (docs/specification.md §7 Snapshot, §8.2 exportState and importState;
+//! schemas/snapshot-v1.json): cookies and localStorage, and nothing else.
+//!
+//! `export` writes a snapshot in a stable order: cookies by (domain, path, name, creation order), origins by their
+//! serialization, entries by key. `import` checks a whole snapshot before it builds anything: its version, every limit,
+//! that each origin is an allowed one, and each cookie's fields and scope (a cookie must be one that an allowed origin
+//! could have set). It gives the new cookie jar and localStorage, or the first problem; the caller replaces its state
+//! only with the former, so a refused snapshot changes nothing. A cookie that has expired by `now` is checked, then
+//! left out.
+
+use crate::cookie::{self, Cookie, Jar, SameSite};
+use crate::site;
+use crate::storage::{self, Area, Storage};
+use policy::host::Host;
+use policy::url;
+use std::vec::Vec;
+use wire::json::{Document, Kind};
+use wire::origin;
+use wire::text::{self, Text};
+
+pub const MAX_ORIGINS: usize = 64;
+/// The largest expiry that a snapshot may give: 2^53 - 1, the largest integer that every JSON reader keeps exactly.
+pub const MAX_EXPIRY: u64 = 9007199254740991;
+
+/// Why a snapshot was refused: the field (`snapshot.cookies[2].domain`), and what is wrong with it.
+#[derive(Drop)]
+pub struct Problem {
+    pub field: Vec<u8>,
+    pub message: &'static [u8],
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Whether cookie `a` sorts before `b`: by domain, path, name, then creation order.
+fn cookie_before(a: &Cookie, b: &Cookie) -> bool {
+    if !same(a.domain.as_slice(), b.domain.as_slice()) {
+        return storage::before(a.domain.as_slice(), b.domain.as_slice());
+    }
+    if !same(a.path.as_slice(), b.path.as_slice()) {
+        return storage::before(a.path.as_slice(), b.path.as_slice());
+    }
+    if !same(a.name.as_slice(), b.name.as_slice()) {
+        return storage::before(a.name.as_slice(), b.name.as_slice());
+    }
+    a.creation < b.creation
+}
+
+/// The indices of `count` things in the order that `first` picks: each time, the first of those left.
+fn order_cookies(cookies: &[Cookie]) -> Vec<usize> {
+    let mut used: Vec<bool> = Vec::new();
+    let mut u = 0;
+    while u < cookies.len() {
+        used.push(false);
+        u += 1;
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut round = 0;
+    while round < cookies.len() {
+        let mut best = cookies.len();
+        let mut i = 0;
+        while i < cookies.len() && i < used.len() {
+            if !used[i] && (best >= cookies.len() || cookie_before(&cookies[i], &cookies[best])) {
+                best = i;
+            }
+            i += 1;
+        }
+        if best < used.len() {
+            used[best] = true;
+            out.push(best);
+        }
+        round += 1;
+    }
+    out
+}
+
+fn order_origins(origins: &[storage::Origin]) -> Vec<usize> {
+    let mut used: Vec<bool> = Vec::new();
+    let mut u = 0;
+    while u < origins.len() {
+        used.push(false);
+        u += 1;
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut round = 0;
+    while round < origins.len() {
+        let mut best = origins.len();
+        let mut i = 0;
+        while i < origins.len() && i < used.len() {
+            if !used[i]
+                && origins[i].area == Area::Local
+                && (best >= origins.len()
+                    || storage::before(origins[i].origin.as_slice(), origins[best].origin.as_slice()))
+            {
+                best = i;
+            }
+            i += 1;
+        }
+        if best < used.len() {
+            used[best] = true;
+            out.push(best);
+        }
+        round += 1;
+    }
+    out
+}
+
+fn same_site_name(value: SameSite) -> &'static [u8] {
+    match value {
+        SameSite::Strict => b"Strict",
+        SameSite::Lax => b"Lax",
+        SameSite::None => b"None",
+    }
+}
+
+/// The snapshot of a cookie jar and localStorage, as one JSON object.
+pub fn export(jar: &Jar, local: &Storage) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"version\":1,\"cookies\":[");
+    let cookies = jar.cookies.as_slice();
+    let mut first = true;
+    for &index in order_cookies(cookies).as_slice() {
+        if index >= cookies.len() {
+            continue;
+        }
+        let c = &cookies[index];
+        if !first {
+            out.raw(b",");
+        }
+        first = false;
+        out.raw(b"{");
+        out.key(b"name");
+        out.string(c.name.as_slice());
+        out.raw(b",");
+        out.key(b"value");
+        out.string(c.value.as_slice());
+        out.raw(b",");
+        out.key(b"domain");
+        out.string(c.domain.as_slice());
+        out.raw(b",");
+        out.key(b"hostOnly");
+        out.boolean(c.host_only);
+        out.raw(b",");
+        out.key(b"path");
+        out.string(c.path.as_slice());
+        out.raw(b",");
+        out.key(b"secure");
+        out.boolean(c.secure);
+        out.raw(b",");
+        out.key(b"httpOnly");
+        out.boolean(c.http_only);
+        out.raw(b",");
+        out.key(b"sameSite");
+        out.string(same_site_name(c.same_site));
+        out.raw(b",");
+        out.key(b"expiresAt");
+        match c.expires {
+            Some(at) => out.number(at),
+            None => out.raw(b"null"),
+        }
+        out.raw(b",");
+        out.key(b"creationOrder");
+        out.counter(c.creation);
+        out.raw(b"}");
+    }
+    out.raw(b"],\"origins\":[");
+    let origins = local.origins.as_slice();
+    let mut first_origin = true;
+    for &index in order_origins(origins).as_slice() {
+        if index >= origins.len() {
+            continue;
+        }
+        let entry = &origins[index];
+        if !first_origin {
+            out.raw(b",");
+        }
+        first_origin = false;
+        out.raw(b"{");
+        out.key(b"origin");
+        out.string(entry.origin.as_slice());
+        out.raw(b",");
+        out.key(b"localStorage");
+        out.raw(b"[");
+        let mut first_item = true;
+        for item in entry.items.as_slice() {
+            if !first_item {
+                out.raw(b",");
+            }
+            first_item = false;
+            out.raw(b"[");
+            out.string(item.key.as_slice());
+            out.raw(b",");
+            out.string(item.value.as_slice());
+            out.raw(b"]");
+        }
+        out.raw(b"]}");
+    }
+    out.raw(b"]}");
+    out.bytes
+}
+
+/// `snapshot.NAME[n].MEMBER`, or less of it.
+fn field(list: &[u8], n: Option<usize>, member: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"snapshot.");
+    out.raw(list);
+    if let Some(index) = n {
+        out.raw(b"[");
+        out.number(index as u64);
+        out.raw(b"]");
+    }
+    if member.len() > 0 {
+        out.raw(b".");
+        out.raw(member);
+    }
+    out.bytes
+}
+
+fn problem(field: Vec<u8>, message: &'static [u8]) -> Problem {
+    Problem { field, message }
+}
+
+/// The string at member `name` of `object`.
+fn string_member<'a>(document: &'a Document, object: usize, name: &[u8]) -> Option<&'a [u8]> {
+    let at = document.member(object, name)?;
+    let node = document.node(at)?;
+    if node.kind != Kind::String {
+        return None;
+    }
+    Some(document.text_of(node.span))
+}
+
+/// The boolean at member `name` of `object`.
+fn boolean_member(document: &Document, object: usize, name: &[u8]) -> Option<bool> {
+    let at = document.member(object, name)?;
+    let node = document.node(at)?;
+    if node.kind == Kind::True {
+        Some(true)
+    } else if node.kind == Kind::False {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn contains(text: &[u8], byte: u8) -> bool {
+    for &b in text {
+        if b == byte {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `list` holds `text`.
+fn listed(list: &[Vec<u8>], text: &[u8]) -> bool {
+    for entry in list {
+        if same(entry.as_slice(), text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The number node at member `name` of `object` read as an integer from `low` to `high`.
+fn integer_member(document: &Document, source: &[u8], object: usize, name: &[u8], low: u64, high: u64) -> Option<u64> {
+    let at = document.member(object, name)?;
+    let node = document.node(at)?;
+    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > source.len() {
+        return None;
+    }
+    text::integer(&source[node.span.start..node.span.end], low, high)
+}
+
+/// The key and value of the `[key, value]` array at `at`.
+fn pair_at<'a>(document: &'a Document, at: usize) -> Option<(&'a [u8], &'a [u8])> {
+    let node = document.node(at)?;
+    if node.kind != Kind::Array || node.count != 2 {
+        return None;
+    }
+    let key = document.node(document.element(at, 0)?)?;
+    let value = document.node(document.element(at, 1)?)?;
+    if key.kind != Kind::String || value.kind != Kind::String {
+        return None;
+    }
+    Some((document.text_of(key.span), document.text_of(value.span)))
+}
+
+/// An allowed origin's host, serialized, and whether it is a domain name.
+#[derive(Drop)]
+struct AllowedHost {
+    text: Vec<u8>,
+    is_name: bool,
+}
+
+/// Whether `text` could be a cookie's name or value as a Set-Cookie leaves it: no control but tab, no `;`, and no
+/// space or tab at either end.
+fn is_cookie_text(text: &[u8]) -> bool {
+    for &b in text {
+        if (b < 0x20 && b != 0x09) || b == 0x7f || b == b';' {
+            return false;
+        }
+    }
+    let ends_spaced = text.len() > 0
+        && (text[0] == b' ' || text[0] == b'\t' || text[text.len() - 1] == b' ' || text[text.len() - 1] == b'\t');
+    !ends_spaced
+}
+
+/// The host of each allowed origin.
+fn allowed_hosts(allowed: &[Vec<u8>]) -> Vec<AllowedHost> {
+    let mut hosts: Vec<AllowedHost> = Vec::new();
+    for text in allowed {
+        let Ok(parsed) = url::parse(text.as_slice(), None) else { continue };
+        let Some(host) = &parsed.host else { continue };
+        let mut serialized: Vec<u8> = Vec::new();
+        host.serialize(&mut serialized);
+        let is_name = match host {
+            Host::Domain(_) => true,
+            _ => false,
+        };
+        hosts.push(AllowedHost { text: serialized, is_name });
+    }
+    hosts
+}
+
+/// Whether some allowed host could have set a cookie for `domain`, host-only or not.
+fn in_scope(hosts: &[AllowedHost], domain: &[u8], host_only: bool) -> bool {
+    if !host_only && site::is_public_suffix(domain) {
+        return false;
+    }
+    for allowed in hosts {
+        let host = allowed.text.as_slice();
+        if same(host, domain) {
+            return true;
+        }
+        if !host_only && allowed.is_name && host.len() > domain.len() {
+            let cut = host.len() - domain.len();
+            if host[cut - 1] == b'.' && same(&host[cut..], domain) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const COOKIE_MEMBERS: [&[u8]; 10] = [
+    b"name", b"value", b"domain", b"hostOnly", b"path", b"secure", b"httpOnly", b"sameSite", b"expiresAt",
+    b"creationOrder",
+];
+
+/// Checks the cookie at `node` (the nth), and gives it.
+fn import_cookie(document: &Document, source: &[u8], node: usize, n: usize, hosts: &[AllowedHost]) -> Result<Cookie, Problem> {
+    let Some(object) = document.node(node) else { return Err(problem(field(b"cookies", Some(n), b""), b"a cookie must be an object")) };
+    if object.kind != Kind::Object {
+        return Err(problem(field(b"cookies", Some(n), b""), b"a cookie must be an object"));
+    }
+    if document.unknown_member(node, &COOKIE_MEMBERS).is_some() {
+        return Err(problem(field(b"cookies", Some(n), b""), b"a cookie has only the members of snapshot-v1.json"));
+    }
+    let Some(name) = string_member(document, node, b"name") else {
+        return Err(problem(field(b"cookies", Some(n), b"name"), b"a cookie's name must be a string"));
+    };
+    let Some(value) = string_member(document, node, b"value") else {
+        return Err(problem(field(b"cookies", Some(n), b"value"), b"a cookie's value must be a string"));
+    };
+    if !is_cookie_text(name) || !is_cookie_text(value) || contains(name, b'=') {
+        return Err(problem(field(b"cookies", Some(n), b"name"), b"a cookie's name and value must be as a Set-Cookie gives them"));
+    }
+    if name.len() + value.len() > cookie::MAX_NAME_VALUE || (name.len() == 0 && value.len() == 0) {
+        return Err(problem(field(b"cookies", Some(n), b"value"), b"a cookie's name and value must be 1 to 4096 bytes together"));
+    }
+    let Some(domain) = string_member(document, node, b"domain") else {
+        return Err(problem(field(b"cookies", Some(n), b"domain"), b"a cookie's domain must be a string"));
+    };
+    let Some(host_only) = boolean_member(document, node, b"hostOnly") else {
+        return Err(problem(field(b"cookies", Some(n), b"hostOnly"), b"a cookie's hostOnly must be a boolean"));
+    };
+    if !in_scope(hosts, domain, host_only) {
+        return Err(problem(field(b"cookies", Some(n), b"domain"), b"a cookie's domain must be one that an allowed origin could set"));
+    }
+    let Some(path) = string_member(document, node, b"path") else {
+        return Err(problem(field(b"cookies", Some(n), b"path"), b"a cookie's path must be a string"));
+    };
+    if path.len() == 0 || path[0] != b'/' || !is_cookie_text(path) {
+        return Err(problem(field(b"cookies", Some(n), b"path"), b"a cookie's path must start with /"));
+    }
+    let Some(secure) = boolean_member(document, node, b"secure") else {
+        return Err(problem(field(b"cookies", Some(n), b"secure"), b"a cookie's secure must be a boolean"));
+    };
+    let Some(http_only) = boolean_member(document, node, b"httpOnly") else {
+        return Err(problem(field(b"cookies", Some(n), b"httpOnly"), b"a cookie's httpOnly must be a boolean"));
+    };
+    let same_site_text = string_member(document, node, b"sameSite");
+    let same_site = match same_site_text {
+        Some(text) => {
+            if same(text, b"Strict") {
+                SameSite::Strict
+            } else if same(text, b"Lax") {
+                SameSite::Lax
+            } else if same(text, b"None") {
+                SameSite::None
+            } else {
+                return Err(problem(field(b"cookies", Some(n), b"sameSite"), b"a cookie's sameSite must be Strict, Lax or None"));
+            }
+        }
+        None => return Err(problem(field(b"cookies", Some(n), b"sameSite"), b"a cookie's sameSite must be Strict, Lax or None")),
+    };
+    if same_site == SameSite::None && !secure {
+        return Err(problem(field(b"cookies", Some(n), b"sameSite"), b"a SameSite=None cookie must be secure"));
+    }
+    if (starts_lower(name, b"__secure-") || starts_lower(name, b"__host-")) && !secure {
+        return Err(problem(field(b"cookies", Some(n), b"name"), b"a __Secure- or __Host- cookie must be secure"));
+    }
+    if starts_lower(name, b"__host-") && !(host_only && same(path, b"/")) {
+        return Err(problem(field(b"cookies", Some(n), b"name"), b"a __Host- cookie must be host-only with path /"));
+    }
+    let Some(expires_at) = document.member(node, b"expiresAt") else {
+        return Err(problem(field(b"cookies", Some(n), b"expiresAt"), b"a cookie's expiresAt is required"));
+    };
+    let Some(expiry_node) = document.node(expires_at) else {
+        return Err(problem(field(b"cookies", Some(n), b"expiresAt"), b"a cookie's expiresAt is required"));
+    };
+    let expires = if expiry_node.kind == Kind::Null {
+        None
+    } else if expiry_node.kind == Kind::Number && expiry_node.span.start <= expiry_node.span.end && expiry_node.span.end <= source.len() {
+        match text::integer(&source[expiry_node.span.start..expiry_node.span.end], 0, MAX_EXPIRY) {
+            Some(at) => Some(at),
+            None => return Err(problem(field(b"cookies", Some(n), b"expiresAt"), b"a cookie's expiresAt must be null or an integer of seconds, 0 to 2^53 - 1")),
+        }
+    } else {
+        return Err(problem(field(b"cookies", Some(n), b"expiresAt"), b"a cookie's expiresAt must be null or an integer of seconds, 0 to 2^53 - 1"));
+    };
+    let Some(order_text) = string_member(document, node, b"creationOrder") else {
+        return Err(problem(field(b"cookies", Some(n), b"creationOrder"), b"a cookie's creationOrder must be a decimal string"));
+    };
+    let Some(creation) = text::counter(order_text) else {
+        return Err(problem(field(b"cookies", Some(n), b"creationOrder"), b"a cookie's creationOrder must be a decimal string"));
+    };
+    Ok(Cookie {
+        name: owned(name),
+        value: owned(value),
+        domain: owned(domain),
+        host_only,
+        path: owned(path),
+        secure,
+        http_only,
+        same_site,
+        expires,
+        creation,
+    })
+}
+
+fn starts_lower(text: &[u8], prefix: &[u8]) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        let b = text[i];
+        let lowered = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        if lowered != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks the snapshot at `node` of `document` (parsed from `source`) and builds its state. `allowed` holds the allowed
+/// origins, serialized; `session_size` is what sessionStorage holds now, which counts toward the total quota.
+pub fn import(
+    document: &Document,
+    source: &[u8],
+    node: usize,
+    allowed: &[Vec<u8>],
+    session_size: usize,
+    now: u64,
+) -> Result<(Jar, Storage), Problem> {
+    let Some(object) = document.node(node) else { return Err(problem(owned(b"snapshot"), b"a snapshot must be an object")) };
+    if object.kind != Kind::Object {
+        return Err(problem(owned(b"snapshot"), b"a snapshot must be an object"));
+    }
+    if document.unknown_member(node, &[b"version", b"cookies", b"origins"]).is_some() {
+        return Err(problem(owned(b"snapshot"), b"a snapshot has only version, cookies and origins"));
+    }
+    if integer_member(document, source, node, b"version", 1, 1).is_none() {
+        return Err(problem(owned(b"snapshot.version"), b"a snapshot's version must be 1"));
+    }
+
+    let hosts = allowed_hosts(allowed);
+    let Some(cookies_at) = document.member(node, b"cookies") else {
+        return Err(problem(owned(b"snapshot.cookies"), b"a snapshot's cookies are required"));
+    };
+    let Some(cookie_list) = document.node(cookies_at) else {
+        return Err(problem(owned(b"snapshot.cookies"), b"a snapshot's cookies are required"));
+    };
+    if cookie_list.kind != Kind::Array || cookie_list.count > cookie::MAX_COOKIES {
+        return Err(problem(owned(b"snapshot.cookies"), b"a snapshot's cookies must be an array of at most 300"));
+    }
+    let mut cookies: Vec<Cookie> = Vec::new();
+    let mut n = 0;
+    while n < cookie_list.count {
+        let Some(at) = document.element(cookies_at, n) else {
+            return Err(problem(field(b"cookies", Some(n), b""), b"a cookie must be an object"));
+        };
+        let cookie = import_cookie(document, source, at, n, hosts.as_slice())?;
+        for earlier in cookies.as_slice() {
+            if same(earlier.name.as_slice(), cookie.name.as_slice())
+                && same(earlier.domain.as_slice(), cookie.domain.as_slice())
+                && same(earlier.path.as_slice(), cookie.path.as_slice())
+            {
+                return Err(problem(field(b"cookies", Some(n), b""), b"two cookies have the same name, domain and path"));
+            }
+            if earlier.creation == cookie.creation {
+                return Err(problem(field(b"cookies", Some(n), b"creationOrder"), b"two cookies have the same creationOrder"));
+            }
+        }
+        cookies.push(cookie);
+        n += 1;
+    }
+
+    let Some(origins_at) = document.member(node, b"origins") else {
+        return Err(problem(owned(b"snapshot.origins"), b"a snapshot's origins are required"));
+    };
+    let Some(origin_list) = document.node(origins_at) else {
+        return Err(problem(owned(b"snapshot.origins"), b"a snapshot's origins are required"));
+    };
+    if origin_list.kind != Kind::Array || origin_list.count > MAX_ORIGINS {
+        return Err(problem(owned(b"snapshot.origins"), b"a snapshot's origins must be an array of at most 64"));
+    }
+    let mut local = Storage::new();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut o = 0;
+    while o < origin_list.count {
+        let Some(at) = document.element(origins_at, o) else {
+            return Err(problem(field(b"origins", Some(o), b""), b"an origin's entry must be an object"));
+        };
+        let is_object = match document.node(at) {
+            Some(entry) => entry.kind == Kind::Object,
+            None => false,
+        };
+        if !is_object || document.unknown_member(at, &[b"origin", b"localStorage"]).is_some() {
+            return Err(problem(field(b"origins", Some(o), b""), b"an origin's entry has only origin and localStorage"));
+        }
+        let Some(text) = string_member(document, at, b"origin") else {
+            return Err(problem(field(b"origins", Some(o), b"origin"), b"an origin must be a string"));
+        };
+        let canonical = match origin::parse(text) {
+            Ok(parsed) => same(parsed.text.as_slice(), text),
+            Err(_) => false,
+        };
+        let is_allowed = listed(allowed, text);
+        if !canonical || !is_allowed {
+            return Err(problem(field(b"origins", Some(o), b"origin"), b"an origin must be one of allowOrigins"));
+        }
+        if listed(seen.as_slice(), text) {
+            return Err(problem(field(b"origins", Some(o), b"origin"), b"an origin must not repeat"));
+        }
+        seen.push(owned(text));
+        let Some(items_at) = document.member(at, b"localStorage") else {
+            return Err(problem(field(b"origins", Some(o), b"localStorage"), b"an origin's localStorage is required"));
+        };
+        let Some(items) = document.node(items_at) else {
+            return Err(problem(field(b"origins", Some(o), b"localStorage"), b"an origin's localStorage is required"));
+        };
+        if items.kind != Kind::Array {
+            return Err(problem(field(b"origins", Some(o), b"localStorage"), b"an origin's localStorage must be an array of [key, value]"));
+        }
+        let mut i = 0;
+        while i < items.count {
+            let parts = match document.element(items_at, i) {
+                Some(p) => pair_at(document, p),
+                None => None,
+            };
+            let Some((key, value)) = parts else {
+                return Err(problem(field(b"origins", Some(o), b"localStorage"), b"each entry must be a [key, value] of two strings"));
+            };
+            if local.get(text, Area::Local, key).is_some() {
+                return Err(problem(field(b"origins", Some(o), b"localStorage"), b"an origin's keys must be distinct"));
+            }
+            if local.set(text, Area::Local, key, value).is_err() || local.total.saturating_add(session_size) > storage::TOTAL_QUOTA {
+                return Err(problem(field(b"origins", Some(o), b"localStorage"), b"localStorage must hold at most 5 MiB an origin and 16 MiB in all"));
+            }
+            i += 1;
+        }
+        o += 1;
+    }
+
+    let mut kept: Vec<Cookie> = Vec::new();
+    let mut next: u64 = 0;
+    for c in cookies.as_slice() {
+        if c.creation >= next {
+            next = c.creation.saturating_add(1);
+        }
+        let expired = match c.expires {
+            Some(at) => at <= now,
+            None => false,
+        };
+        if !expired {
+            kept.push(c.clone());
+        }
+    }
+    Ok((Jar::from_parts(kept, next), local))
+}

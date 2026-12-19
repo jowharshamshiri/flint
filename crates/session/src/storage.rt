@@ -1,0 +1,271 @@
+//! Origin storage (docs/specification.md §7 Storage, §11, F13): localStorage and sessionStorage, each a map of keys to
+//! values per origin.
+//!
+//! Keys and values are UTF-8, as the internal protocol carries them. Each origin's keys are kept sorted bytewise, which
+//! is the order `key(n)` gives (the Web Storage standard leaves the order to the browser, so long as it does not change
+//! while the number of keys does not). An origin's size is the UTF-8 bytes of its keys and values; each origin has at
+//! most 5 MiB in each area, and all origins of both areas together at most 16 MiB. A write that would exceed a quota
+//! is refused and changes nothing. The supervisor checks the origin and the generation before it calls here.
+
+use std::vec::Vec;
+
+pub const ORIGIN_QUOTA: usize = 5 * 1024 * 1024;
+pub const TOTAL_QUOTA: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Local,
+    Session,
+}
+
+#[derive(Clone, Drop)]
+pub struct Item {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Origin {
+    pub origin: Vec<u8>,
+    pub area: Area,
+    /// Sorted by key, keys distinct.
+    pub items: Vec<Item>,
+    /// The UTF-8 bytes of its keys and values.
+    pub size: usize,
+}
+
+/// Why a write was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The origin's area would hold more than ORIGIN_QUOTA.
+    OriginQuota,
+    /// All areas together would hold more than TOTAL_QUOTA.
+    TotalQuota,
+}
+
+#[derive(Clone, Drop)]
+pub struct Storage {
+    /// Each origin's area that holds a key, in no order.
+    pub origins: Vec<Origin>,
+    /// The UTF-8 bytes of every origin's keys and values.
+    pub total: usize,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Whether `a` sorts before `b`, bytewise.
+pub fn before(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Where `key` is in `items`, or where it would go: (found, index).
+fn search(items: &[Item], key: &[u8]) -> (bool, usize) {
+    let mut low = 0;
+    let mut high = items.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let at = items[middle].key.as_slice();
+        if same(at, key) {
+            return (true, middle);
+        }
+        if before(at, key) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    (false, low)
+}
+
+impl Storage {
+    pub fn new() -> Storage {
+        Storage { origins: Vec::new(), total: 0 }
+    }
+
+    fn find(&self, origin: &[u8], area: Area) -> Option<usize> {
+        let origins = self.origins.as_slice();
+        let mut i = 0;
+        while i < origins.len() {
+            if origins[i].area == area && same(origins[i].origin.as_slice(), origin) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The value of `key`.
+    pub fn get(&self, origin: &[u8], area: Area, key: &[u8]) -> Option<Vec<u8>> {
+        let at = self.find(origin, area)?;
+        let origins = self.origins.as_slice();
+        if at >= origins.len() {
+            return None;
+        }
+        let items = origins[at].items.as_slice();
+        let (found, index) = search(items, key);
+        if !found || index >= items.len() {
+            return None;
+        }
+        Some(items[index].value.clone())
+    }
+
+    /// How many keys the origin's area holds.
+    pub fn length(&self, origin: &[u8], area: Area) -> usize {
+        let Some(at) = self.find(origin, area) else { return 0 };
+        if at >= self.origins.len() {
+            return 0;
+        }
+        self.origins.as_slice()[at].items.len()
+    }
+
+    /// The `index`th key, in sorted order.
+    pub fn key(&self, origin: &[u8], area: Area, index: usize) -> Option<Vec<u8>> {
+        let at = self.find(origin, area)?;
+        let origins = self.origins.as_slice();
+        if at >= origins.len() {
+            return None;
+        }
+        let items = origins[at].items.as_slice();
+        if index >= items.len() {
+            return None;
+        }
+        Some(items[index].key.clone())
+    }
+
+    /// The UTF-8 bytes of one area of all origins.
+    pub fn area_size(&self, area: Area) -> usize {
+        let mut size: usize = 0;
+        for entry in self.origins.as_slice() {
+            if entry.area == area {
+                size = size.saturating_add(entry.size);
+            }
+        }
+        size
+    }
+
+    /// Sets `key` to `value`, if the quotas allow it; otherwise nothing changes.
+    pub fn set(&mut self, origin: &[u8], area: Area, key: &[u8], value: &[u8]) -> Result<(), Refusal> {
+        let (at, created) = match self.find(origin, area) {
+            Some(at) => (at, false),
+            None => {
+                self.origins.push(Origin { origin: owned(origin), area, items: Vec::new(), size: 0 });
+                (self.origins.len() - 1, true)
+            }
+        };
+        if at >= self.origins.len() {
+            return Err(Refusal::OriginQuota);
+        }
+        let (found, index, old, size) = {
+            let entry = &self.origins.as_slice()[at];
+            let items = entry.items.as_slice();
+            let (found, index) = search(items, key);
+            let old = if found && index < items.len() {
+                items[index].key.len().saturating_add(items[index].value.len())
+            } else {
+                0
+            };
+            (found, index, old, entry.size)
+        };
+        let added = key.len().saturating_add(value.len());
+        let origin_size = size.saturating_sub(old).saturating_add(added);
+        let total = self.total.saturating_sub(old).saturating_add(added);
+        if origin_size > ORIGIN_QUOTA || total > TOTAL_QUOTA {
+            if created {
+                self.remove_origin(at);
+            }
+            return Err(if origin_size > ORIGIN_QUOTA { Refusal::OriginQuota } else { Refusal::TotalQuota });
+        }
+        if found && index < self.origins[at].items.len() {
+            self.origins[at].items[index].value = owned(value);
+        } else {
+            self.origins[at].items.push(Item { key: owned(key), value: owned(value) });
+            // Move the new item down to its place.
+            let mut i = self.origins[at].items.len().saturating_sub(1);
+            while i > index && i < self.origins[at].items.len() {
+                self.origins[at].items.swap(i, i - 1);
+                i -= 1;
+            }
+        }
+        self.origins[at].size = origin_size;
+        self.total = total;
+        Ok(())
+    }
+
+    /// Removes the origin's area at `at`.
+    fn remove_origin(&mut self, at: usize) {
+        let count = self.origins.len();
+        if at >= count {
+            return;
+        }
+        self.origins.swap(at, count - 1);
+        self.origins.pop();
+    }
+
+    /// Removes `key`.
+    pub fn remove(&mut self, origin: &[u8], area: Area, key: &[u8]) {
+        let Some(at) = self.find(origin, area) else { return };
+        if at >= self.origins.len() {
+            return;
+        }
+        let (found, index) = search(self.origins.as_slice()[at].items.as_slice(), key);
+        let count = self.origins[at].items.len();
+        if !found || index >= count {
+            return;
+        }
+        let removed = {
+            let item = &self.origins.as_slice()[at].items.as_slice()[index];
+            item.key.len().saturating_add(item.value.len())
+        };
+        // Move the item to the end, keeping the others in order, and take it off.
+        let mut i = index;
+        while i + 1 < count && i + 1 < self.origins[at].items.len() {
+            self.origins[at].items.swap(i, i + 1);
+            i += 1;
+        }
+        self.origins[at].items.pop();
+        self.origins[at].size = self.origins[at].size.saturating_sub(removed);
+        self.total = self.total.saturating_sub(removed);
+        if self.origins[at].items.len() == 0 {
+            self.remove_origin(at);
+        }
+    }
+
+    /// Removes every key of the origin's area.
+    pub fn clear(&mut self, origin: &[u8], area: Area) {
+        let Some(at) = self.find(origin, area) else { return };
+        if at >= self.origins.len() {
+            return;
+        }
+        self.total = self.total.saturating_sub(self.origins[at].size);
+        self.remove_origin(at);
+    }
+
+    /// Removes every origin's sessionStorage, or localStorage.
+    pub fn clear_area(&mut self, area: Area) {
+        let mut kept: Vec<Origin> = Vec::new();
+        let mut total: usize = 0;
+        for entry in self.origins.as_slice() {
+            if entry.area != area {
+                total = total.saturating_add(entry.size);
+                kept.push(entry.clone());
+            }
+        }
+        self.origins = kept;
+        self.total = total;
+    }
+}

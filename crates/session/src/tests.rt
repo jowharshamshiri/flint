@@ -1,0 +1,396 @@
+//! The session crate's tests (T05's state cases): public suffixes, each cookie rule (host-only, Domain, Path, Secure,
+//! HttpOnly, SameSite, expiry, prefixes, limits, order), storage isolation and quotas, history, and snapshots.
+
+use crate::cookie::{self, Context, Jar, Outcome};
+use crate::history::{Entry, History};
+use crate::site;
+use crate::snapshot;
+use crate::storage::{self, Area, Refusal, Storage};
+use policy::url::{self, Url};
+use std::vec::Vec;
+use wire::json;
+
+const NOW: u64 = 1_800_000_000;
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+#[partial]
+fn at(text: &[u8]) -> Url {
+    url::parse(text, None).ok().unwrap()
+}
+
+fn http() -> Context {
+    Context { http: true, same_site: true, top_level: true, safe_method: true }
+}
+
+fn script() -> Context {
+    Context { http: false, same_site: true, top_level: false, safe_method: true }
+}
+
+fn cross_site(top_level: bool, safe_method: bool) -> Context {
+    Context { http: true, same_site: false, top_level, safe_method }
+}
+
+#[partial]
+fn set(jar: &mut Jar, where_: &[u8], header: &[u8]) -> Outcome {
+    jar.set(&at(where_), header, NOW, http())
+}
+
+#[partial]
+fn sent(jar: &mut Jar, where_: &[u8]) -> Vec<u8> {
+    jar.header(&at(where_), NOW, http())
+}
+
+#[test]
+#[partial]
+fn public_suffixes() {
+    assert!(site::is_public_suffix(b"com"));
+    assert!(!site::is_public_suffix(b"example.com"));
+    assert!(site::is_public_suffix(b"co.uk"));
+    assert!(site::registrable(b"www.example.co.uk").unwrap() == b"example.co.uk");
+    // Wildcards and their exceptions.
+    assert!(site::is_public_suffix(b"anything.ck"));
+    assert!(!site::is_public_suffix(b"www.ck"));
+    assert!(site::registrable(b"www.ck").unwrap() == b"www.ck");
+    assert!(site::registrable(b"a.b.ck").unwrap() == b"a.b.ck");
+    assert!(site::is_public_suffix(b"c.kobe.jp"));
+    assert!(site::registrable(b"x.city.kobe.jp").unwrap() == b"city.kobe.jp");
+    assert!(site::is_public_suffix(b"ide.kyoto.jp"));
+    // The private section, and a rule whose labels are not ASCII (公司.cn).
+    assert!(site::is_public_suffix(b"github.io"));
+    assert!(site::registrable(b"user.github.io").unwrap() == b"user.github.io");
+    assert!(site::is_public_suffix(b"xn--55qx5d.cn"));
+    assert!(site::is_public_suffix(b"x.compute.amazonaws.com"));
+    // A name no rule matches is under the "*" rule.
+    assert!(site::is_public_suffix(b"unlisted"));
+    assert!(site::registrable(b"a.b.unlisted").unwrap() == b"b.unlisted");
+    // Empty labels have no suffix.
+    assert!(site::is_public_suffix(b"example.com."));
+    assert!(site::is_public_suffix(b"a..com"));
+    assert!(site::same_site(&at(b"https://a.example.com/"), &at(b"https://b.example.com:8443/x")));
+    assert!(!site::same_site(&at(b"https://a.example.com/"), &at(b"http://a.example.com/")));
+    assert!(!site::same_site(&at(b"https://a.github.io/"), &at(b"https://b.github.io/")));
+    assert!(!site::same_site(&at(b"https://127.0.0.1/"), &at(b"https://127.0.0.2/")));
+}
+
+#[test]
+#[partial]
+fn host_only_and_domain_cookies() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, b"https://www.example.com/", b"host=1") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://www.example.com/", b"wide=2; Domain=.Example.COM") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://www.example.com/").as_slice() == b"host=1; wide=2");
+    assert!(sent(&mut jar, b"https://example.com/").as_slice() == b"wide=2");
+    assert!(sent(&mut jar, b"https://other.example.com/").as_slice() == b"wide=2");
+    assert!(sent(&mut jar, b"https://notexample.com/").as_slice() == b"");
+    // A Domain that the host is not under, a public suffix, or an IP address's neighbour.
+    assert!(set(&mut jar, b"https://www.example.com/", b"x=1; Domain=other.com") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://www.example.com/", b"x=1; Domain=com") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://user.github.io/", b"x=1; Domain=github.io") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://127.0.0.1/", b"x=1; Domain=0.0.1") == Outcome::Ignored);
+    // A Domain that is the host itself, though a public suffix, makes a host-only cookie.
+    assert!(set(&mut jar, b"https://github.io/", b"self=1; Domain=github.io") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://github.io/").as_slice() == b"self=1");
+    assert!(sent(&mut jar, b"https://user.github.io/").as_slice() == b"");
+    // A literal address takes host-only cookies.
+    assert!(set(&mut jar, b"https://127.0.0.1:8443/", b"ip=1") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://127.0.0.1:9443/").as_slice() == b"ip=1");
+}
+
+#[test]
+#[partial]
+fn paths() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, b"https://example.com/", b"docs=1; Path=/docs") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://example.com/docs").as_slice() == b"docs=1");
+    assert!(sent(&mut jar, b"https://example.com/docs/").as_slice() == b"docs=1");
+    assert!(sent(&mut jar, b"https://example.com/docs/a/b").as_slice() == b"docs=1");
+    assert!(sent(&mut jar, b"https://example.com/doc").as_slice() == b"");
+    assert!(sent(&mut jar, b"https://example.com/docsx").as_slice() == b"");
+    assert!(sent(&mut jar, b"https://example.com/").as_slice() == b"");
+    // The default path is the request path up to its last slash.
+    assert!(set(&mut jar, b"https://example.com/a/b/c?q", b"near=1") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://example.com/a/b").as_slice() == b"near=1");
+    assert!(sent(&mut jar, b"https://example.com/a/bc").as_slice() == b"");
+    // A Path that does not start with a slash is the default path.
+    assert!(set(&mut jar, b"https://example.com/x/y", b"rel=1; Path=z") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://example.com/x/q").as_slice() == b"rel=1");
+    // Longer paths first, then the earlier stored.
+    let mut ordered = Jar::new();
+    assert!(set(&mut ordered, b"https://example.com/", b"b=1; Path=/") == Outcome::Stored);
+    assert!(set(&mut ordered, b"https://example.com/", b"a=1; Path=/") == Outcome::Stored);
+    assert!(set(&mut ordered, b"https://example.com/", b"deep=1; Path=/p/q") == Outcome::Stored);
+    assert!(sent(&mut ordered, b"https://example.com/p/q/r").as_slice() == b"deep=1; b=1; a=1");
+}
+
+#[test]
+#[partial]
+fn secure_and_http_only() {
+    let mut jar = Jar::new();
+    // Secure cookies come only from secure URLs and go only to them.
+    assert!(set(&mut jar, b"http://127.0.0.1:8080/", b"s=1; Secure") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://127.0.0.1:8443/", b"s=1; Secure") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://127.0.0.1:8443/").as_slice() == b"s=1");
+    assert!(sent(&mut jar, b"http://127.0.0.1:8080/").as_slice() == b"");
+    // An insecure cookie may not shadow it.
+    assert!(set(&mut jar, b"http://127.0.0.1:8080/", b"s=2") == Outcome::Ignored);
+    // HttpOnly cookies are invisible to scripts, and scripts can neither set nor replace one.
+    assert!(set(&mut jar, b"https://127.0.0.1:8443/", b"h=1; HttpOnly") == Outcome::Stored);
+    assert!(jar.header(&at(b"https://127.0.0.1:8443/"), NOW, script()).as_slice() == b"s=1");
+    assert!(jar.set(&at(b"https://127.0.0.1:8443/"), b"h=2", NOW, script()) == Outcome::Ignored);
+    assert!(jar.set(&at(b"https://127.0.0.1:8443/"), b"j=1; HttpOnly", NOW, script()) == Outcome::Ignored);
+    assert!(jar.set(&at(b"https://127.0.0.1:8443/"), b"k=1", NOW, script()) == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://127.0.0.1:8443/").as_slice() == b"s=1; h=1; k=1");
+}
+
+#[test]
+#[partial]
+fn same_site() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, b"https://example.com/", b"strict=1; SameSite=Strict") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"lax=1; SameSite=Lax") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"default=1") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"none=1; SameSite=None; Secure") == Outcome::Stored);
+    // SameSite=None needs Secure.
+    assert!(set(&mut jar, b"https://example.com/", b"bad=1; SameSite=None") == Outcome::Ignored);
+    let page = at(b"https://example.com/");
+    assert!(jar.header(&page, NOW, http()).as_slice() == b"strict=1; lax=1; default=1; none=1");
+    // A cross-site top-level GET sends Lax (and default) but not Strict; any other cross-site request only None.
+    assert!(jar.header(&page, NOW, cross_site(true, true)).as_slice() == b"lax=1; default=1; none=1");
+    assert!(jar.header(&page, NOW, cross_site(true, false)).as_slice() == b"none=1");
+    assert!(jar.header(&page, NOW, cross_site(false, true)).as_slice() == b"none=1");
+    // A cross-site subresource response may set only SameSite=None cookies.
+    assert!(jar.set(&page, b"sub=1; SameSite=Lax", NOW, cross_site(false, true)) == Outcome::Ignored);
+    assert!(jar.set(&page, b"sub=1; SameSite=None; Secure", NOW, cross_site(false, true)) == Outcome::Stored);
+}
+
+#[test]
+#[partial]
+fn expiry() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, b"https://example.com/", b"session=1") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"hour=1; Max-Age=3600") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"dated=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT") == Outcome::Stored);
+    // Max-Age wins over Expires.
+    assert!(set(&mut jar, b"https://example.com/", b"both=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Max-Age=60") == Outcome::Stored);
+    let page = at(b"https://example.com/");
+    assert!(jar.header(&page, NOW, http()).as_slice() == b"session=1; hour=1; dated=1; both=1");
+    assert!(jar.header(&page, NOW + 61, http()).as_slice() == b"session=1; hour=1; dated=1");
+    assert!(jar.header(&page, NOW + 3601, http()).as_slice() == b"session=1; dated=1");
+    // Expiry is at most 400 days ahead.
+    assert!(jar.header(&page, NOW + cookie::MAX_AGE + 1, http()).as_slice() == b"session=1");
+    // A past date or a Max-Age of zero deletes.
+    assert!(set(&mut jar, b"https://example.com/", b"session=1; Max-Age=0") == Outcome::Stored);
+    assert!(jar.header(&page, NOW, http()).as_slice() == b"");
+    assert!(set(&mut jar, b"https://example.com/", b"old=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT") == Outcome::Stored);
+    assert!(jar.header(&page, NOW, http()).as_slice() == b"");
+}
+
+#[test]
+#[partial]
+fn cookie_dates() {
+    assert!(cookie::parse_date(b"Wed, 21 Oct 2015 07:28:00 GMT") == Some(1445412480));
+    assert!(cookie::parse_date(b"Sun, 06-Nov-94 08:49:37 GMT") == Some(784111777));
+    assert!(cookie::parse_date(b"Sunday, 06 Nov 1994 08:49:37") == Some(784111777));
+    assert!(cookie::parse_date(b"29 Feb 2024 00:00:00") == Some(1709164800));
+    assert!(cookie::parse_date(b"Thu, 01 Jan 1970 00:00:00 GMT") == Some(0));
+    assert!(cookie::parse_date(b"Mon, 01 Jan 1601 00:00:00 GMT") == Some(0));
+    assert!(cookie::parse_date(b"29 Feb 2023 00:00:00").is_none());
+    assert!(cookie::parse_date(b"32 Jan 2024 00:00:00").is_none());
+    assert!(cookie::parse_date(b"01 Jan 1600 00:00:00").is_none());
+    assert!(cookie::parse_date(b"01 Jan 2024 24:00:00").is_none());
+    assert!(cookie::parse_date(b"01 Jan 2024").is_none());
+    assert!(cookie::parse_date(b"").is_none());
+}
+
+#[test]
+#[partial]
+fn malformed_and_prefixed_cookies() {
+    let mut jar = Jar::new();
+    // Controls other than tab, text that is not UTF-8, and nothing at all.
+    assert!(set(&mut jar, b"https://example.com/", b"a=1\x01") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://example.com/", b"a=\xff") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://example.com/", b"=") == Outcome::Ignored);
+    // A cookie without a name is sent as its value.
+    assert!(set(&mut jar, b"https://example.com/", b"just-a-value") == Outcome::Stored);
+    assert!(sent(&mut jar, b"https://example.com/").as_slice() == b"just-a-value");
+    // __Secure- needs Secure; __Host- also host-only and path /.
+    assert!(set(&mut jar, b"https://example.com/", b"__Secure-a=1") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://example.com/", b"__Secure-a=1; Secure") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"__Host-b=1; Secure; Domain=example.com") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://example.com/", b"__Host-b=1; Secure; Path=/x") == Outcome::Ignored);
+    assert!(set(&mut jar, b"https://example.com/", b"__host-b=1; Secure; Path=/") == Outcome::Stored);
+    // Name and value at most 4096 bytes together.
+    let mut long: Vec<u8> = Vec::new();
+    long.extend_from_slice(b"n=");
+    let mut i = 0;
+    while i < 4095 {
+        long.push(b'v');
+        i += 1;
+    }
+    assert!(set(&mut jar, b"https://example.com/", long.as_slice()) == Outcome::Stored);
+    long.push(b'v');
+    assert!(set(&mut jar, b"https://example.com/", long.as_slice()) == Outcome::Ignored);
+}
+
+#[test]
+#[partial]
+fn the_jar_holds_300_cookies() {
+    let mut jar = Jar::new();
+    let mut i: u32 = 0;
+    while i < 300 {
+        let mut header: Vec<u8> = Vec::new();
+        header.extend_from_slice(b"c");
+        url::push_decimal(&mut header, i as u16);
+        header.extend_from_slice(b"=1");
+        assert!(set(&mut jar, b"https://example.com/", header.as_slice()) == Outcome::Stored);
+        i += 1;
+    }
+    assert!(set(&mut jar, b"https://example.com/", b"one_more=1") == Outcome::Full);
+    // Replacing one is not a new one, and deleting one makes room.
+    assert!(set(&mut jar, b"https://example.com/", b"c7=2") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"c8=; Max-Age=0") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://example.com/", b"one_more=1") == Outcome::Stored);
+    assert!(jar.cookies.len() == 300);
+}
+
+#[test]
+#[partial]
+fn storage_is_isolated_and_bounded() {
+    let mut store = Storage::new();
+    let a = b"https://a.example";
+    let b = b"https://b.example";
+    assert!(store.set(a, Area::Local, b"k", b"from a").is_ok());
+    assert!(store.set(b, Area::Local, b"k", b"from b").is_ok());
+    assert!(store.set(a, Area::Session, b"k", b"session a").is_ok());
+    assert!(store.get(a, Area::Local, b"k").unwrap().as_slice() == b"from a");
+    assert!(store.get(b, Area::Local, b"k").unwrap().as_slice() == b"from b");
+    assert!(store.get(a, Area::Session, b"k").unwrap().as_slice() == b"session a");
+    assert!(store.get(b, Area::Session, b"k").is_none());
+    // Keys in sorted order.
+    assert!(store.set(a, Area::Local, b"b", b"2").is_ok());
+    assert!(store.set(a, Area::Local, b"a", b"1").is_ok());
+    assert!(store.length(a, Area::Local) == 3);
+    assert!(store.key(a, Area::Local, 0).unwrap().as_slice() == b"a");
+    assert!(store.key(a, Area::Local, 2).unwrap().as_slice() == b"k");
+    store.remove(a, Area::Local, b"b");
+    assert!(store.length(a, Area::Local) == 2);
+    assert!(store.get(a, Area::Local, b"b").is_none());
+    store.clear(a, Area::Local);
+    assert!(store.length(a, Area::Local) == 0);
+    assert!(store.get(b, Area::Local, b"k").is_some());
+
+    // 5 MiB an origin: exactly the quota fits, one byte more is refused and changes nothing.
+    let mut quota = Storage::new();
+    let mut big: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < storage::ORIGIN_QUOTA - 1 {
+        big.push(b'x');
+        i += 1;
+    }
+    assert!(quota.set(a, Area::Local, b"k", big.as_slice()).is_ok());
+    assert!(quota.set(a, Area::Local, b"j", b"y") == Err(Refusal::OriginQuota));
+    assert!(quota.length(a, Area::Local) == 1);
+    // Another origin has its own quota; but 16 MiB in all.
+    assert!(quota.set(b, Area::Local, b"k", big.as_slice()).is_ok());
+    assert!(quota.set(b"https://c.example", Area::Local, b"k", big.as_slice()).is_ok());
+    assert!(quota.set(b"https://d.example", Area::Session, b"k", big.as_slice()) == Err(Refusal::TotalQuota));
+    assert!(quota.length(b"https://d.example", Area::Session) == 0);
+    assert!(quota.origins.len() == 3);
+}
+
+#[partial]
+fn entry(url: &[u8]) -> Entry {
+    Entry { url: owned(url), state: None, scroll_x: 0.0, scroll_y: 0.0 }
+}
+
+#[test]
+#[partial]
+fn history_keeps_100_entries() {
+    let mut history = History::new();
+    assert!(history.back().is_none());
+    history.push(entry(b"https://example.com/1"));
+    history.push(entry(b"https://example.com/2"));
+    history.push(entry(b"https://example.com/3"));
+    assert!(history.back().unwrap().url.as_slice() == b"https://example.com/2");
+    assert!(history.back().unwrap().url.as_slice() == b"https://example.com/1");
+    assert!(history.back().is_none());
+    assert!(history.forward().unwrap().url.as_slice() == b"https://example.com/2");
+    // A new entry drops those after the current one.
+    history.push(entry(b"https://example.com/4"));
+    assert!(history.forward().is_none());
+    assert!(history.entries.len() == 3);
+    let mut i: u32 = 0;
+    while i < 150 {
+        history.push(entry(b"https://example.com/n"));
+        i += 1;
+    }
+    assert!(history.entries.len() == 100);
+    assert!(history.index == 99);
+}
+
+#[partial]
+fn allowed() -> Vec<Vec<u8>> {
+    let mut list: Vec<Vec<u8>> = Vec::new();
+    list.push(owned(b"https://www.example.com"));
+    list.push(owned(b"https://127.0.0.1:8443"));
+    list
+}
+
+#[partial]
+fn import(text: &[u8]) -> Option<(Jar, Storage)> {
+    let document = json::parse(text).ok()?;
+    snapshot::import(&document, text, 0, allowed().as_slice(), 0, NOW).ok()
+}
+
+#[test]
+#[partial]
+fn snapshots_round_trip() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, b"https://www.example.com/a/b", b"z=1; Domain=example.com; Path=/; Max-Age=600") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://www.example.com/a/b", b"a=\"q\\u\"; Secure; HttpOnly; SameSite=Strict") == Outcome::Stored);
+    assert!(set(&mut jar, b"https://127.0.0.1:8443/", b"ip=\xc3\xa9; SameSite=None; Secure") == Outcome::Stored);
+    let mut local = Storage::new();
+    assert!(local.set(b"https://www.example.com", Area::Local, b"k2", b"v\"2\n").is_ok());
+    assert!(local.set(b"https://www.example.com", Area::Local, b"k1", b"v1").is_ok());
+    assert!(local.set(b"https://127.0.0.1:8443", Area::Local, b"", b"").is_ok());
+    let first = snapshot::export(&jar, &local);
+    let (jar2, local2) = import(first.as_slice()).unwrap();
+    let second = snapshot::export(&jar2, &local2);
+    assert!(first.as_slice() == second.as_slice());
+    assert!(first.as_slice() == b"{\"version\":1,\"cookies\":[{\"name\":\"ip\",\"value\":\"\xc3\xa9\",\"domain\":\"127.0.0.1\",\"hostOnly\":true,\"path\":\"/\",\"secure\":true,\"httpOnly\":false,\"sameSite\":\"None\",\"expiresAt\":null,\"creationOrder\":\"2\"},{\"name\":\"z\",\"value\":\"1\",\"domain\":\"example.com\",\"hostOnly\":false,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expiresAt\":1800000600,\"creationOrder\":\"0\"},{\"name\":\"a\",\"value\":\"\\\"q\\\\u\\\"\",\"domain\":\"www.example.com\",\"hostOnly\":true,\"path\":\"/a\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"Strict\",\"expiresAt\":null,\"creationOrder\":\"1\"}],\"origins\":[{\"origin\":\"https://127.0.0.1:8443\",\"localStorage\":[[\"\",\"\"]]},{\"origin\":\"https://www.example.com\",\"localStorage\":[[\"k1\",\"v1\"],[\"k2\",\"v\\\"2\\n\"]]}]}");
+    // An empty snapshot is valid, and empties the state.
+    let (empty_jar, empty_local) = import(b"{\"version\":1,\"cookies\":[],\"origins\":[]}").unwrap();
+    assert!(empty_jar.cookies.len() == 0 && empty_local.origins.len() == 0);
+}
+
+#[test]
+#[partial]
+fn invalid_snapshots_are_refused() {
+    let cookie_head = b"{\"version\":1,\"origins\":[],\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"hostOnly\":true,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expiresAt\":null,\"creationOrder\":\"0\",\"domain\":";
+    let mut good: Vec<u8> = owned(cookie_head);
+    good.extend_from_slice(b"\"www.example.com\"}]}");
+    assert!(import(good.as_slice()).is_some());
+    // A cookie that no allowed origin could set, or a domain cookie on a public suffix.
+    let mut foreign: Vec<u8> = owned(cookie_head);
+    foreign.extend_from_slice(b"\"evil.example\"}]}");
+    assert!(import(foreign.as_slice()).is_none());
+    assert!(import(b"{\"version\":1,\"origins\":[],\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"com\",\"hostOnly\":false,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expiresAt\":null,\"creationOrder\":\"0\"}]}").is_none());
+    // The version, unknown members, missing members, bad values.
+    assert!(import(b"{\"version\":2,\"cookies\":[],\"origins\":[]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[],\"history\":[]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"www.example.com\",\"hostOnly\":true,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Sometimes\",\"expiresAt\":null,\"creationOrder\":\"0\"}],\"origins\":[]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"www.example.com\",\"hostOnly\":true,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expiresAt\":-1,\"creationOrder\":\"0\"}],\"origins\":[]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[{\"name\":\"a;b\",\"value\":\"1\",\"domain\":\"www.example.com\",\"hostOnly\":true,\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expiresAt\":null,\"creationOrder\":\"0\"}],\"origins\":[]}").is_none());
+    // Origins that are not allowed or not canonical, repeated origins and keys.
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[{\"origin\":\"https://other.example\",\"localStorage\":[]}]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[{\"origin\":\"https://www.example.com/\",\"localStorage\":[]}]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[{\"origin\":\"https://www.example.com\",\"localStorage\":[]},{\"origin\":\"https://www.example.com\",\"localStorage\":[]}]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[{\"origin\":\"https://www.example.com\",\"localStorage\":[[\"k\",\"1\"],[\"k\",\"2\"]]}]}").is_none());
+    assert!(import(b"{\"version\":1,\"cookies\":[],\"origins\":[{\"origin\":\"https://www.example.com\",\"localStorage\":[[\"k\",1]]}]}").is_none());
+}
