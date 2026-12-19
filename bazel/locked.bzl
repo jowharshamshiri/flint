@@ -19,8 +19,10 @@ def _members_impl(rctx):
     rctx.delete("snapshot.tar")
     if result.return_code != 0:
         fail("could not extract {} from the snapshot of {}: {}".format(rctx.attr.members, rctx.attr.url, result.stderr))
-    rctx.file("BUILD.bazel", 'exports_files(glob(["**"]), visibility = ["//visibility:public"])\n' +
-                             'filegroup(name = "files", srcs = glob(["**"]), visibility = ["//visibility:public"])\n')
+    rctx.file("BUILD.bazel", rctx.attr.build_file_content or (
+        'exports_files(glob(["**"]), visibility = ["//visibility:public"])\n' +
+        'filegroup(name = "files", srcs = glob(["**"]), visibility = ["//visibility:public"])\n'
+    ))
 
 # Members of a Git snapshot of deps.lock.
 snapshot_members = repository_rule(
@@ -29,8 +31,22 @@ snapshot_members = repository_rule(
         "url": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
         "members": attr.string_list(mandatory = True),
+        # The BUILD file of the repository; by default every member is exported and grouped as :files.
+        "build_file_content": attr.string(),
     },
 )
+
+_TEST262_BUILD = """
+# Test262 (deps.lock: test262): its features list, its harness and its tests. A script finds the folder that holds
+# them as the folder of test262/features.txt.
+filegroup(
+    name = "test262",
+    srcs = ["test262/features.txt"] + glob(["test262/harness/**", "test262/test/**"]),
+    visibility = ["//visibility:public"],
+)
+
+exports_files(["test262/features.txt"], visibility = ["//visibility:public"])
+"""
 
 _PYTHON_BUILD = """
 # CPython for test fixtures and drivers (deps.lock: python). Its own tests and tools are left out.
@@ -200,6 +216,15 @@ def _locked_impl(mctx):
     for name in ["noto-sans", "noto-serif", "noto-sans-mono"]:
         entry = _entry(lock, name)
         http_archive(name = name, urls = [entry["url"]], sha256 = entry["sha256"], build_file_content = _FONT_BUILD)
+
+    test262 = _entry(lock, "test262")
+    snapshot_members(
+        name = "test262",
+        url = test262["url"],
+        sha256 = test262["sha256"],
+        members = ["test262/features.txt", "test262/harness", "test262/test"],
+        build_file_content = _TEST262_BUILD,
+    )
 
     # Single data files, each as @NAME//file:downloaded.
     for name in [
