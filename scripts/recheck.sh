@@ -50,10 +50,13 @@ for probe; do
 
   # The library's crates come in the order that Rattle's own recheck lists them; flint's follow.
   library=$(cd "$RATTLE/rattle" && source bootstrap/steps.sh && crates library/std)
+  # A program's proof rests on the checked logic of Linux; the compiler's own logic is only for rechecking it.
   mapfile -t cached < <(
-    ls -d "$rattle_bin"/bazel/checked_linux_logic "$rattle_bin"/compiler/*logic
+    echo "$rattle_bin/bazel/checked_linux_logic"
     caches $(sed "s|^|$rattle_bin/|" <<< "$library") "$bin/tests/probes/frame" "$bin/tests/probes/$probe"
   )
+  [ "${cached[-1]}" = "$bin/tests/probes/$probe/$probe.verdict.cache" ] ||
+    fail "$probe has no verdict cache at $bin/tests/probes/$probe/$probe.verdict.cache"
 
   echo "== $probe: rechecking it with antt, and compiling its proved MIR"
   rm -rf "$out/$probe.work"
@@ -63,5 +66,7 @@ for probe; do
   echo "== $probe: its test, against the rechecked executable"
   launcher=
   [ "$probe" != isolated_child ] || launcher=$bin/native/probe_launcher/probe_launcher
-  TEST_TMPDIR=$(mktemp -d -p "$out") "$FLINT_ROOT/tests/probes/check.sh" "$probe" "$out/$probe" $launcher
+  scratch=$(mktemp -d -p "$out")
+  TEST_TMPDIR=$scratch "$FLINT_ROOT/tests/probes/check.sh" "$probe" "$out/$probe" $launcher
+  rm -rf "$scratch"
 done

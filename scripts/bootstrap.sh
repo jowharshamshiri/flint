@@ -21,18 +21,39 @@ log=$FLINT_CACHE/logs/bootstrap-$(date -u +%Y%m%dT%H%M%SZ).log
 exec > >(tee -a "$log") 2>&1
 echo "flint bootstrap, $(date -u +%FT%TZ), log $log"
 
+# The run's memory: every 5 s, the anon memory of this run's cgroup, which is its processes' own; the page cache that
+# the cgroup also counts is left out, since the kernel takes it back under a limit. Each line names the phase.
+# Run the bootstrap in a cgroup of its own (systemd-run --user --scope) for these to be the run's alone.
+cgroup=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+memory_log=${log%.log}.memory
+current_phase=${log%.log}.phase
+sampler=
+sample_memory() {
+  while :; do
+    printf '%s\t%s\n' "$(cat "$current_phase")" "$(awk '$1 == "anon" { print $2 }' "$cgroup/memory.stat")"
+    sleep 5
+  done >> "$memory_log"
+}
+
 phase() {
   echo
   echo "== $* ($(( $(date +%s) - started )) s)"
+  echo "$*" > "$current_phase"
 }
 
-# Bazel's servers end with the run, so that nothing of it stays behind.
-stop_bazel() {
+# Bazel's servers and the sampler end with the run, so that nothing of it stays behind.
+stop_run() {
+  [ -z "$sampler" ] || kill "$sampler" 2> /dev/null || true
   [ ! -x "$TOOLS/bazel" ] || for folder in "$FLINT_ROOT" "$RATTLE/rattle"; do
     [ ! -f "$folder/MODULE.bazel" ] || bazel_in "$folder" shutdown 2> /dev/null || true
   done
 }
-trap stop_bazel EXIT
+trap stop_run EXIT
+echo start > "$current_phase"
+if [ -r "$cgroup/memory.stat" ]; then
+  sample_memory &
+  sampler=$!
+fi
 
 phase "host"
 need git jq curl sha256sum tar gcc qrust awk sed
@@ -135,13 +156,22 @@ phase "flint's build refuses an unrecorded dependency"
 phase "flint's crates"
 bazel_in "$FLINT_ROOT" build //crates/...
 
+phase "the compatibility probes"
+# Each is a proved Rattle program; its test runs it and checks what it reports (tests/probes/check.sh).
+probes=(entropy file_io framed_io isolated_child memory_accounting monotonic_clock)
+tests=()
+for probe in "${probes[@]}"; do tests+=("//tests/probes/$probe:${probe}_test"); done
+bazel_in "$FLINT_ROOT" test --test_output=all "${tests[@]}"
+
 phase "what the bootstrap took"
 echo "wall time: $(( $(date +%s) - started )) s"
-cgroup=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
-if [ -r "$cgroup/memory.peak" ]; then
-  echo "peak memory of this run's cgroup ($cgroup): $(( $(cat "$cgroup/memory.peak") / 1048576 )) MiB"
+if [ -n "$sampler" ]; then
+  echo "peak anon memory of each phase, in cgroup $cgroup:"
+  awk -F '\t' '{ if (!($1 in peak)) order[++n] = $1; if ($2 > peak[$1]) peak[$1] = $2 }
+    END { for (i = 1; i <= n; i++) printf "  %s: %d MiB\n", order[i], peak[order[i]] / 1048576 }' "$memory_log"
+  echo "peak memory of the cgroup, page cache included: $(( $(cat "$cgroup/memory.peak") / 1048576 )) MiB"
 else
-  echo "peak memory: this run has no cgroup of its own with memory.peak; run it under systemd-run --scope to measure"
+  echo "peak memory: $cgroup has no memory.stat; run the bootstrap under systemd-run --user --scope to measure it"
 fi
 du -sh "$RATTLE/rattle/build" "$FLINT_CACHE/bazel" "$REPOSITORY_CACHE" 2> /dev/null || true
 du -sh "$(env -C "$RATTLE/antt" qrust path)" 2> /dev/null || true
