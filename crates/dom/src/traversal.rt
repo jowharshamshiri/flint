@@ -1,0 +1,515 @@
+//! NodeIterator and TreeWalker (DOM Standard, "Traversal").
+//!
+//! A traverser's filter is script, which may change the tree between steps; each algorithm here is generic over
+//! a `Filter` that the host implements, and hands it the store mutably for each node it filters. The store keeps
+//! the NodeIterators, whose references follow removals ("NodeIterator pre-remove steps"); a TreeWalker's state is
+//! the host's, passed in as a `Walker`.
+//!
+//! The filter may grow the tree as it goes, so a traversal stops after a bounded number of steps (STEP_LIMIT,
+//! four times the node limit) and throws ResourceLimit: no traversal of a tree within the limits needs more.
+
+use crate::node::{Dom, Exception, NodeId, MAX_LIVE_NODES};
+use std::vec::Vec;
+
+pub type IteratorId = usize;
+
+/// NodeFilter's results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FilterResult {
+    Accept,
+    Reject,
+    Skip,
+}
+
+pub const SHOW_ALL: u32 = 0xFFFFFFFF;
+const STEP_LIMIT: usize = 4 * MAX_LIVE_NODES + 8;
+
+/// The traverser's filter: None means it has none, and every node it shows is accepted.
+pub trait Filter {
+    /// Calls the filter's acceptNode with `node`. An exception from script is the host's to rethrow: it returns
+    /// Err(Exception) here only for the store's own failures, and Ok(None) when script threw.
+    fn accept(&mut self, dom: &mut Dom, node: NodeId) -> Result<Option<FilterResult>, Exception>;
+    /// Whether there is a filter at all.
+    fn present(&self) -> bool;
+}
+
+/// A node pointer: a node and whether the pointer is before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Pointer {
+    pub node: NodeId,
+    pub before: bool,
+}
+
+#[derive(Clone, Drop)]
+struct NodeIterator {
+    root: NodeId,
+    reference: Pointer,
+    candidate: Option<Pointer>,
+    what_to_show: u32,
+    active: bool,
+    /// Whether the host still holds it.
+    live: bool,
+}
+
+#[derive(Drop)]
+pub struct Iterators {
+    list: Vec<NodeIterator>,
+}
+
+impl Iterators {
+    pub fn new() -> Iterators {
+        Iterators { list: Vec::new() }
+    }
+}
+
+/// A TreeWalker's state.
+#[derive(Clone, Copy)]
+pub struct Walker {
+    pub root: NodeId,
+    pub current: NodeId,
+    pub what_to_show: u32,
+    pub active: bool,
+}
+
+/// What filtering a node gives: a result, or the exception that script threw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Filtered {
+    Result(FilterResult),
+    Threw,
+}
+
+/// "Filter" `node` within a traverser whose whatToShow and is-active flag are given.
+fn filter_node<F: Filter>(dom: &mut Dom, node: NodeId, what_to_show: u32, active: &mut bool, filter: &mut F)
+    -> Result<Filtered, Exception>
+{
+    if *active {
+        return Err(Exception::InvalidState);
+    }
+    let node_type = dom.node(node)?.node_type() as u32;
+    if node_type == 0 || node_type > 32 {
+        return Err(Exception::Corrupt);
+    }
+    if (what_to_show >> (node_type - 1)) & 1 == 0 {
+        return Ok(Filtered::Result(FilterResult::Skip));
+    }
+    if !filter.present() {
+        return Ok(Filtered::Result(FilterResult::Accept));
+    }
+    *active = true;
+    let result = filter.accept(dom, node);
+    *active = false;
+    match result? {
+        Some(r) => Ok(Filtered::Result(r)),
+        None => Ok(Filtered::Threw),
+    }
+}
+
+/// A traversal's answer: a node or null, or script threw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Traversed {
+    Node(Option<NodeId>),
+    Threw,
+}
+
+impl Dom {
+    /// `createNodeIterator(root, whatToShow)`.
+    pub fn create_node_iterator(&mut self, root: NodeId, what_to_show: u32) -> Result<IteratorId, Exception> {
+        self.node(root)?;
+        let id = self.iterators.list.len();
+        self.iterators.list.push(NodeIterator {
+            root,
+            reference: Pointer { node: root, before: true },
+            candidate: None,
+            what_to_show,
+            active: false,
+            live: true,
+        });
+        Ok(id)
+    }
+
+    /// The host no longer holds the iterator: its pre-remove steps stop.
+    pub fn drop_node_iterator(&mut self, iterator: IteratorId) {
+        if let Some(it) = self.iterators.list.get_mut(iterator) {
+            it.live = false;
+        }
+    }
+
+    /// The iterator's root, reference node, pointerBeforeReferenceNode and whatToShow.
+    pub fn node_iterator_state(&self, iterator: IteratorId) -> Result<(NodeId, Pointer, u32), Exception> {
+        match self.iterators.list.get(iterator) {
+            Some(it) => Ok((it.root, it.reference, it.what_to_show)),
+            None => Err(Exception::Stale),
+        }
+    }
+
+    /// "Adjust a node pointer" for the removal of `removed`.
+    fn adjust_pointer(&self, pointer: Pointer, root: NodeId, removed: NodeId) -> Result<Pointer, Exception> {
+        if !self.is_inclusive_ancestor(removed, pointer.node)? || self.is_inclusive_ancestor(removed, root)? {
+            return Ok(pointer);
+        }
+        if pointer.before {
+            // The first node following `removed` that is within root and outside `removed`.
+            let mut next = self.following_skipping_children(removed, root)?;
+            let mut fuel = self.nodes.len() + 1;
+            while let Some(n) = next {
+                if fuel == 0 {
+                    return Err(Exception::Corrupt);
+                }
+                fuel -= 1;
+                if self.is_inclusive_ancestor(root, n)? && !self.is_inclusive_ancestor(removed, n)? {
+                    return Ok(Pointer { node: n, before: true });
+                }
+                next = self.following(n, root)?;
+            }
+        }
+        let new_node = match self.previous_sibling(removed)? {
+            None => match self.node(removed)?.parent {
+                Some(p) => p,
+                None => return Err(Exception::Corrupt),
+            },
+            Some(previous) => {
+                let mut at = previous;
+                let mut fuel = self.nodes.len() + 1;
+                while let Some(last) = self.last_child(at)? {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    at = last;
+                }
+                at
+            }
+        };
+        Ok(Pointer { node: new_node, before: false })
+    }
+
+    /// The NodeIterator pre-remove steps for every live iterator whose root's node document is `node`'s.
+    pub(crate) fn node_iterator_pre_remove(&mut self, node: NodeId) -> Result<(), Exception> {
+        let document = self.node(node)?.document;
+        let mut i = 0;
+        while i < self.iterators.list.len() {
+            let it = self.iterators.list[i].clone();
+            if it.live && self.node(it.root)?.document == document {
+                let reference = self.adjust_pointer(it.reference, it.root, node)?;
+                let candidate = match it.candidate {
+                    Some(c) => Some(self.adjust_pointer(c, it.root, node)?),
+                    None => None,
+                };
+                let entry = &mut self.iterators.list[i];
+                entry.reference = reference;
+                entry.candidate = candidate;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// NodeIterator's "traverse": `nextNode()` when `next`, `previousNode()` otherwise.
+    pub fn traverse_iterator<F: Filter>(&mut self, iterator: IteratorId, next: bool, filter: &mut F) -> Result<Traversed, Exception> {
+        let Some(it) = self.iterators.list.get(iterator) else { return Err(Exception::Stale) };
+        let root = it.root;
+        let what_to_show = it.what_to_show;
+        let start = it.reference;
+        self.iterators.list[iterator].candidate = Some(start);
+        let mut steps = STEP_LIMIT;
+        loop {
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            let Some(candidate) = self.iterators.list[iterator].candidate else { return Err(Exception::Corrupt) };
+            let moved = if next {
+                if !candidate.before {
+                    match self.following(candidate.node, root)? {
+                        Some(f) => Pointer { node: f, before: false },
+                        None => break,
+                    }
+                } else {
+                    Pointer { node: candidate.node, before: false }
+                }
+            } else if candidate.before {
+                match self.preceding(candidate.node, root)? {
+                    Some(p) => Pointer { node: p, before: true },
+                    None => break,
+                }
+            } else {
+                Pointer { node: candidate.node, before: true }
+            };
+            self.iterators.list[iterator].candidate = Some(moved);
+            let mut active = self.iterators.list[iterator].active;
+            let filtered = filter_node(self, moved.node, what_to_show, &mut active, filter);
+            self.iterators.list[iterator].active = active;
+            match filtered? {
+                Filtered::Threw => {
+                    self.iterators.list[iterator].candidate = None;
+                    return Ok(Traversed::Threw);
+                }
+                Filtered::Result(FilterResult::Accept) => {
+                    // The candidate may have moved while the filter ran.
+                    let Some(accepted) = self.iterators.list[iterator].candidate else { return Err(Exception::Corrupt) };
+                    let entry = &mut self.iterators.list[iterator];
+                    entry.reference = accepted;
+                    entry.candidate = None;
+                    return Ok(Traversed::Node(Some(moved.node)));
+                }
+                Filtered::Result(_) => {}
+            }
+        }
+        self.iterators.list[iterator].candidate = None;
+        Ok(Traversed::Node(None))
+    }
+}
+
+fn filter_walker<F: Filter>(dom: &mut Dom, walker: &mut Walker, node: NodeId, filter: &mut F) -> Result<Filtered, Exception> {
+    let mut active = walker.active;
+    let result = filter_node(dom, node, walker.what_to_show, &mut active, filter);
+    walker.active = active;
+    result
+}
+
+/// `parentNode()`.
+pub fn walker_parent<F: Filter>(dom: &mut Dom, walker: &mut Walker, filter: &mut F) -> Result<Traversed, Exception> {
+    let mut node = Some(walker.current);
+    let mut steps = STEP_LIMIT;
+    while let Some(n) = node {
+        if n == walker.root {
+            break;
+        }
+        if steps == 0 {
+            return Err(Exception::ResourceLimit);
+        }
+        steps -= 1;
+        node = dom.node(n)?.parent;
+        if let Some(p) = node {
+            match filter_walker(dom, walker, p, filter)? {
+                Filtered::Threw => return Ok(Traversed::Threw),
+                Filtered::Result(FilterResult::Accept) => {
+                    walker.current = p;
+                    return Ok(Traversed::Node(Some(p)));
+                }
+                Filtered::Result(_) => {}
+            }
+        }
+    }
+    Ok(Traversed::Node(None))
+}
+
+/// "Traverse children": `firstChild()` when `first`, `lastChild()` otherwise.
+pub fn walker_children<F: Filter>(dom: &mut Dom, walker: &mut Walker, first: bool, filter: &mut F) -> Result<Traversed, Exception> {
+    let current = walker.current;
+    let mut node = if first { dom.first_child(current)? } else { dom.last_child(current)? };
+    let mut steps = STEP_LIMIT;
+    'outer: while let Some(n) = node {
+        if steps == 0 {
+            return Err(Exception::ResourceLimit);
+        }
+        steps -= 1;
+        let result = match filter_walker(dom, walker, n, filter)? {
+            Filtered::Threw => return Ok(Traversed::Threw),
+            Filtered::Result(r) => r,
+        };
+        if result == FilterResult::Accept {
+            walker.current = n;
+            return Ok(Traversed::Node(Some(n)));
+        }
+        if result == FilterResult::Skip {
+            let child = if first { dom.first_child(n)? } else { dom.last_child(n)? };
+            if child.is_some() {
+                node = child;
+                continue 'outer;
+            }
+        }
+        let mut at = n;
+        loop {
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            let sibling = if first { dom.next_sibling(at)? } else { dom.previous_sibling(at)? };
+            if sibling.is_some() {
+                node = sibling;
+                continue 'outer;
+            }
+            let parent = dom.node(at)?.parent;
+            match parent {
+                None => return Ok(Traversed::Node(None)),
+                Some(p) => {
+                    if p == walker.root || p == walker.current {
+                        return Ok(Traversed::Node(None));
+                    }
+                    at = p;
+                }
+            }
+        }
+    }
+    Ok(Traversed::Node(None))
+}
+
+/// "Traverse siblings": `nextSibling()` when `next`, `previousSibling()` otherwise.
+pub fn walker_siblings<F: Filter>(dom: &mut Dom, walker: &mut Walker, next: bool, filter: &mut F) -> Result<Traversed, Exception> {
+    let mut node = walker.current;
+    if node == walker.root {
+        return Ok(Traversed::Node(None));
+    }
+    let mut steps = STEP_LIMIT;
+    loop {
+        let mut sibling = if next { dom.next_sibling(node)? } else { dom.previous_sibling(node)? };
+        while let Some(s) = sibling {
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            node = s;
+            let result = match filter_walker(dom, walker, node, filter)? {
+                Filtered::Threw => return Ok(Traversed::Threw),
+                Filtered::Result(r) => r,
+            };
+            if result == FilterResult::Accept {
+                walker.current = node;
+                return Ok(Traversed::Node(Some(node)));
+            }
+            sibling = if next { dom.first_child(node)? } else { dom.last_child(node)? };
+            if result == FilterResult::Reject || sibling.is_none() {
+                sibling = if next { dom.next_sibling(node)? } else { dom.previous_sibling(node)? };
+            }
+        }
+        if steps == 0 {
+            return Err(Exception::ResourceLimit);
+        }
+        steps -= 1;
+        match dom.node(node)?.parent {
+            None => return Ok(Traversed::Node(None)),
+            Some(p) => {
+                node = p;
+                if node == walker.root {
+                    return Ok(Traversed::Node(None));
+                }
+            }
+        }
+        match filter_walker(dom, walker, node, filter)? {
+            Filtered::Threw => return Ok(Traversed::Threw),
+            Filtered::Result(FilterResult::Accept) => return Ok(Traversed::Node(None)),
+            Filtered::Result(_) => {}
+        }
+    }
+}
+
+/// `previousNode()`.
+pub fn walker_previous<F: Filter>(dom: &mut Dom, walker: &mut Walker, filter: &mut F) -> Result<Traversed, Exception> {
+    let mut node = walker.current;
+    let mut steps = STEP_LIMIT;
+    while node != walker.root {
+        let mut sibling = dom.previous_sibling(node)?;
+        while let Some(s) = sibling {
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            node = s;
+            let mut result = match filter_walker(dom, walker, node, filter)? {
+                Filtered::Threw => return Ok(Traversed::Threw),
+                Filtered::Result(r) => r,
+            };
+            while result != FilterResult::Reject {
+                let Some(last) = dom.last_child(node)? else { break };
+                if steps == 0 {
+                    return Err(Exception::ResourceLimit);
+                }
+                steps -= 1;
+                node = last;
+                result = match filter_walker(dom, walker, node, filter)? {
+                    Filtered::Threw => return Ok(Traversed::Threw),
+                    Filtered::Result(r) => r,
+                };
+            }
+            if result == FilterResult::Accept {
+                walker.current = node;
+                return Ok(Traversed::Node(Some(node)));
+            }
+            sibling = dom.previous_sibling(node)?;
+        }
+        if steps == 0 {
+            return Err(Exception::ResourceLimit);
+        }
+        steps -= 1;
+        let parent = dom.node(node)?.parent;
+        let Some(p) = parent else { return Ok(Traversed::Node(None)) };
+        if node == walker.root {
+            return Ok(Traversed::Node(None));
+        }
+        node = p;
+        match filter_walker(dom, walker, node, filter)? {
+            Filtered::Threw => return Ok(Traversed::Threw),
+            Filtered::Result(FilterResult::Accept) => {
+                walker.current = node;
+                return Ok(Traversed::Node(Some(node)));
+            }
+            Filtered::Result(_) => {}
+        }
+    }
+    Ok(Traversed::Node(None))
+}
+
+/// `nextNode()`.
+pub fn walker_next<F: Filter>(dom: &mut Dom, walker: &mut Walker, filter: &mut F) -> Result<Traversed, Exception> {
+    let mut node = walker.current;
+    let mut result = FilterResult::Accept;
+    let mut steps = STEP_LIMIT;
+    loop {
+        while result != FilterResult::Reject {
+            let Some(first) = dom.first_child(node)? else { break };
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            node = first;
+            result = match filter_walker(dom, walker, node, filter)? {
+                Filtered::Threw => return Ok(Traversed::Threw),
+                Filtered::Result(r) => r,
+            };
+            if result == FilterResult::Accept {
+                walker.current = node;
+                return Ok(Traversed::Node(Some(node)));
+            }
+        }
+        let mut sibling: Option<NodeId> = None;
+        let mut temporary = Some(node);
+        while let Some(t) = temporary {
+            if steps == 0 {
+                return Err(Exception::ResourceLimit);
+            }
+            steps -= 1;
+            if t == walker.root {
+                return Ok(Traversed::Node(None));
+            }
+            sibling = dom.next_sibling(t)?;
+            if sibling.is_some() {
+                break;
+            }
+            temporary = dom.node(t)?.parent;
+        }
+        let Some(s) = sibling else { return Ok(Traversed::Node(None)) };
+        node = s;
+        result = match filter_walker(dom, walker, node, filter)? {
+            Filtered::Threw => return Ok(Traversed::Threw),
+            Filtered::Result(r) => r,
+        };
+        if result == FilterResult::Accept {
+            walker.current = node;
+            return Ok(Traversed::Node(Some(node)));
+        }
+    }
+}
+
+/// The ids of every live NodeIterator, for the host's collector.
+pub fn live_iterators(dom: &Dom) -> Vec<IteratorId> {
+    let mut out: Vec<IteratorId> = Vec::new();
+    let mut i = 0;
+    while i < dom.iterators.list.len() {
+        if dom.iterators.list[i].live {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}

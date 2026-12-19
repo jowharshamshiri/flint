@@ -1,0 +1,706 @@
+//! The HTML element steps that change the tree without script: those of select, option and selectedcontent
+//! (HTML Standard, "The select element", "The option element", "The selectedcontent element"). A select's
+//! selectedcontent elements hold a copy of its selected option's contents, or of every option when the select
+//! has a multiple attribute.
+//!
+//! The steps run on the DOM's effects (dom::mutate::Effect), in the order the DOM recorded them: the insertion,
+//! post-connection, removing and moving steps, the attribute change steps, and the children parsed steps that the
+//! parser records. "Queue a microtask" puts a select on `microtasks`, which the host runs at its microtask
+//! checkpoints with `run_microtasks`. The state that the standard gives each option (selectedness, dirtiness,
+//! cached nearest ancestor select, source option), select (pending selectedcontent update) and selectedcontent
+//! (disabled, cached select) is kept here, by node id.
+
+use dom::mutate::Effect;
+use dom::name::{self, Namespace};
+use dom::node::{Dom, Exception, NodeId};
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+struct OptionState {
+    selectedness: bool,
+    dirtiness: bool,
+    cached_select: Option<NodeId>,
+    source: Option<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedcontentState {
+    disabled: bool,
+    cached_select: Option<NodeId>,
+}
+
+/// How many rounds of effects the steps' own changes may cause before the store is deemed inconsistent.
+const ROUNDS: usize = 64;
+
+#[derive(Drop)]
+pub struct Elements {
+    options: Vec<Option<OptionState>>,
+    /// Each select's pending selectedcontent update.
+    pending: Vec<bool>,
+    selectedcontents: Vec<Option<SelectedcontentState>>,
+    /// Selects whose "perform a select's pending selectedcontent update" a microtask is to run, in order.
+    pub microtasks: Vec<NodeId>,
+    /// The effects processed, in order, for the host's own steps.
+    pub processed: Vec<Effect>,
+}
+
+fn contains(list: &[NodeId], node: NodeId) -> bool {
+    for &n in list {
+        if n == node {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_html(dom: &Dom, node: NodeId, local: &[u8]) -> Result<bool, Exception> {
+    Ok(dom.node(node)?.is_html_element(local))
+}
+
+fn has_attribute(dom: &Dom, node: NodeId, local: &[u8]) -> Result<bool, Exception> {
+    Ok(dom.attribute_value(node, local)?.is_some())
+}
+
+/// The rules for parsing non-negative integers, on a DOMString.
+fn parse_non_negative(text: &[u16]) -> Option<u64> {
+    let mut i = 0;
+    while i < text.len() && name::is_ascii_whitespace(text[i]) {
+        i += 1;
+    }
+    if i < text.len() && text[i] == 0x2B {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    while i < text.len() && text[i] >= 0x30 && text[i] <= 0x39 {
+        if value < 0x1_0000_0000 {
+            value = value * 10 + (text[i] - 0x30) as u64;
+        }
+        i += 1;
+    }
+    if i == start { None } else { Some(value) }
+}
+
+impl Elements {
+    pub fn new() -> Elements {
+        Elements { options: Vec::new(), pending: Vec::new(), selectedcontents: Vec::new(), microtasks: Vec::new(), processed: Vec::new() }
+    }
+
+    fn grow<T: Copy>(list: &mut Vec<Option<T>>, node: NodeId) {
+        while list.len() <= node {
+            list.push(None);
+        }
+    }
+
+    /// The option's state; an option met for the first time is selected if it has a selected attribute.
+    fn option(&mut self, dom: &Dom, node: NodeId) -> Result<OptionState, Exception> {
+        Elements::grow(&mut self.options, node);
+        if let Some(Some(state)) = self.options.get(node) {
+            return Ok(*state);
+        }
+        let state = OptionState { selectedness: has_attribute(dom, node, b"selected")?, dirtiness: false, cached_select: None, source: None };
+        self.options[node] = Some(state);
+        Ok(state)
+    }
+
+    fn set_option(&mut self, node: NodeId, state: OptionState) {
+        Elements::grow(&mut self.options, node);
+        self.options[node] = Some(state);
+    }
+
+    /// Whether the option is selected, as `selected` and `:checked` see it.
+    pub fn selectedness(&mut self, dom: &Dom, option: NodeId) -> Result<bool, Exception> {
+        Ok(self.option(dom, option)?.selectedness)
+    }
+
+    fn set_selectedness(&mut self, dom: &Dom, option: NodeId, value: bool) -> Result<(), Exception> {
+        let mut state = self.option(dom, option)?;
+        state.selectedness = value;
+        self.set_option(option, state);
+        Ok(())
+    }
+
+    fn pending(&self, select: NodeId) -> bool {
+        match self.pending.get(select) {
+            Some(p) => *p,
+            None => false,
+        }
+    }
+
+    fn set_pending(&mut self, select: NodeId, value: bool) {
+        while self.pending.len() <= select {
+            self.pending.push(false);
+        }
+        self.pending[select] = value;
+    }
+
+    fn selectedcontent(&self, node: NodeId) -> SelectedcontentState {
+        match self.selectedcontents.get(node) {
+            Some(Some(s)) => *s,
+            _ => SelectedcontentState { disabled: false, cached_select: None },
+        }
+    }
+
+    fn set_selectedcontent(&mut self, node: NodeId, state: SelectedcontentState) {
+        Elements::grow(&mut self.selectedcontents, node);
+        self.selectedcontents[node] = Some(state);
+    }
+
+    /// "Get the nearest ancestor select" of an option.
+    fn nearest_ancestor_select(dom: &Dom, element: NodeId) -> Result<Option<NodeId>, Exception> {
+        let mut optgroup = false;
+        let mut at = dom.node(element)?.parent;
+        let mut fuel = dom::node::MAX_DEPTH + 2;
+        while let Some(ancestor) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if is_html(dom, ancestor, b"datalist")? || is_html(dom, ancestor, b"hr")? || is_html(dom, ancestor, b"option")?
+                || is_html(dom, ancestor, b"selectedcontent")?
+            {
+                return Ok(None);
+            }
+            if is_html(dom, ancestor, b"optgroup")? {
+                if optgroup {
+                    return Ok(None);
+                }
+                optgroup = true;
+            }
+            if is_html(dom, ancestor, b"select")? {
+                return Ok(Some(ancestor));
+            }
+            at = dom.node(ancestor)?.parent;
+        }
+        Ok(None)
+    }
+
+    /// The select's list of options.
+    fn list_of_options(dom: &Dom, select: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut options: Vec<NodeId> = Vec::new();
+        let mut node = dom.first_child(select)?;
+        let mut fuel = dom.live() + 1;
+        while let Some(n) = node {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            let is_option = is_html(dom, n, b"option")?;
+            if is_option {
+                options.push(n);
+            }
+            let mut skip = is_option || is_html(dom, n, b"select")? || is_html(dom, n, b"hr")? || is_html(dom, n, b"datalist")?
+                || is_html(dom, n, b"selectedcontent")?;
+            if !skip && is_html(dom, n, b"optgroup")? {
+                // An optgroup with an ancestor optgroup between itself and select.
+                let mut at = dom.node(n)?.parent;
+                let mut f = dom::node::MAX_DEPTH + 2;
+                while let Some(a) = at {
+                    if a == select || f == 0 {
+                        break;
+                    }
+                    f -= 1;
+                    if is_html(dom, a, b"optgroup")? {
+                        skip = true;
+                        break;
+                    }
+                    at = dom.node(a)?.parent;
+                }
+            }
+            node = if skip { dom.following_skipping_children(n, select)? } else { dom.following(n, select)? };
+        }
+        Ok(options)
+    }
+
+    /// Whether the option is disabled.
+    fn option_disabled(dom: &Dom, option: NodeId) -> Result<bool, Exception> {
+        if has_attribute(dom, option, b"disabled")? {
+            return Ok(true);
+        }
+        let mut at = dom.node(option)?.parent;
+        let mut fuel = dom::node::MAX_DEPTH + 2;
+        while let Some(a) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if is_html(dom, a, b"select")? || is_html(dom, a, b"hr")? || is_html(dom, a, b"datalist")? || is_html(dom, a, b"option")? {
+                return Ok(false);
+            }
+            if is_html(dom, a, b"optgroup")? {
+                return has_attribute(dom, a, b"disabled");
+            }
+            at = dom.node(a)?.parent;
+        }
+        Ok(false)
+    }
+
+    /// The select's display size.
+    fn display_size(dom: &Dom, select: NodeId) -> Result<u64, Exception> {
+        if let Some(value) = dom.attribute_value(select, b"size")? {
+            if let Some(n) = parse_non_negative(&value) {
+                return Ok(n);
+            }
+        }
+        Ok(if has_attribute(dom, select, b"multiple")? { 4 } else { 1 })
+    }
+
+    /// "The selectedness setting algorithm".
+    fn selectedness_setting(&mut self, dom: &Dom, select: NodeId) -> Result<bool, Exception> {
+        if has_attribute(dom, select, b"multiple")? {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let mut first_enabled: Option<NodeId> = None;
+        let mut last_selected: Option<NodeId> = None;
+        for option in Elements::list_of_options(dom, select)? {
+            if self.option(dom, option)?.selectedness {
+                if let Some(last) = last_selected {
+                    self.set_selectedness(dom, last, false)?;
+                    changed = true;
+                }
+                last_selected = Some(option);
+            }
+            if first_enabled.is_none() && !Elements::option_disabled(dom, option)? {
+                first_enabled = Some(option);
+            }
+        }
+        if last_selected.is_none() && Elements::display_size(dom, select)? == 1 {
+            if let Some(first) = first_enabled {
+                self.set_selectedness(dom, first, true)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// "Update an option's nearest ancestor select": the selects whose selectedcontent need updating.
+    fn update_nearest_select(&mut self, dom: &Dom, option: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut state = self.option(dom, option)?;
+        let old = state.cached_select;
+        let new = Elements::nearest_ancestor_select(dom, option)?;
+        state.cached_select = new;
+        self.set_option(option, state);
+        let mut result: Vec<NodeId> = Vec::new();
+        if old == new {
+            return Ok(result);
+        }
+        let pair = [old, new];
+        for s in pair {
+            let Some(select) = s else { continue };
+            let changed = self.selectedness_setting(dom, select)?;
+            if self.option(dom, option)?.selectedness || changed || has_attribute(dom, select, b"multiple")? {
+                result.push(select);
+            }
+        }
+        Ok(result)
+    }
+
+    /// The select's descendant selectedcontent elements whose disabled is false, in tree order.
+    fn descendant_selectedcontents(&self, dom: &Dom, select: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for n in dom.subtree(select)? {
+            if n != select && is_html(dom, n, b"selectedcontent")? && !self.selectedcontent(n).disabled {
+                out.push(n);
+            }
+        }
+        Ok(out)
+    }
+
+    fn has_any_selectedcontent(dom: &Dom, select: NodeId) -> Result<bool, Exception> {
+        for n in dom.subtree(select)? {
+            if n != select && is_html(dom, n, b"selectedcontent")? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// "Queue an update of a select's descendant selectedcontent elements".
+    fn queue_update(&mut self, dom: &Dom, select: NodeId, open: &[NodeId]) -> Result<(), Exception> {
+        let on_stack = contains(open, select);
+        if has_attribute(dom, select, b"multiple")? && on_stack {
+            return Ok(());
+        }
+        if self.pending(select) || !Elements::has_any_selectedcontent(dom, select)? {
+            return Ok(());
+        }
+        self.set_pending(select, true);
+        self.microtasks.push(select);
+        Ok(())
+    }
+
+    /// "Perform a select's pending selectedcontent update".
+    fn perform_pending(&mut self, dom: &mut Dom, select: NodeId, open: &[NodeId]) -> Result<(), Exception> {
+        if !self.pending(select) {
+            return Ok(());
+        }
+        if has_attribute(dom, select, b"multiple")? {
+            self.clone_options_into(dom, select, open)
+        } else {
+            self.update_descendants(dom, select)
+        }
+    }
+
+    /// "Reset a select's selectedness".
+    fn reset_selectedness(&mut self, dom: &mut Dom, select: NodeId, changed: bool) -> Result<(), Exception> {
+        let mut changed = changed;
+        if self.selectedness_setting(dom, select)? {
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.update_descendants(dom, select)
+    }
+
+    /// "Update a select's descendant selectedcontent elements".
+    fn update_descendants(&mut self, dom: &mut Dom, select: NodeId) -> Result<(), Exception> {
+        let contents = self.descendant_selectedcontents(dom, select)?;
+        if has_attribute(dom, select, b"multiple")? {
+            for sc in contents {
+                self.update_cloned_selectedness(dom, sc)?;
+            }
+            return Ok(());
+        }
+        self.set_pending(select, false);
+        for sc in contents {
+            self.update_selectedcontent(dom, select, sc)?;
+        }
+        Ok(())
+    }
+
+    /// "Clone a select's options into its descendant selectedcontent elements".
+    fn clone_options_into(&mut self, dom: &mut Dom, select: NodeId, open: &[NodeId]) -> Result<(), Exception> {
+        self.set_pending(select, false);
+        if contains(open, select) {
+            return Ok(());
+        }
+        for sc in self.descendant_selectedcontents(dom, select)? {
+            self.clone_multiple(dom, select, sc)?;
+        }
+        Ok(())
+    }
+
+    /// "Update a selectedcontent".
+    fn update_selectedcontent(&mut self, dom: &mut Dom, select: NodeId, sc: NodeId) -> Result<(), Exception> {
+        if self.selectedcontent(sc).disabled {
+            return Ok(());
+        }
+        let mut selected: Option<NodeId> = None;
+        for option in Elements::list_of_options(dom, select)? {
+            if self.option(dom, option)?.selectedness {
+                selected = Some(option);
+                break;
+            }
+        }
+        match selected {
+            None => dom.replace_all(None, sc),
+            Some(option) => {
+                let document = dom.node(option)?.document;
+                let fragment = dom.create_fragment(document)?;
+                self.clone_children(dom, option, fragment)?;
+                dom.replace_all(Some(fragment), sc)
+            }
+        }
+    }
+
+    /// Whether a node is "excluded from a selectedcontent".
+    fn excluded(dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+        let n = dom.node(node)?;
+        let Some(e) = n.element() else { return Ok(false) };
+        if e.namespace == Namespace::Svg {
+            return Ok(name::is(&e.local, b"script"));
+        }
+        if !e.namespace.is_html() {
+            return Ok(false);
+        }
+        Ok(name::is(&e.local, b"script") || name::is(&e.local, b"frame") || name::is(&e.local, b"iframe")
+            || name::is(&e.local, b"embed") || name::is(&e.local, b"object"))
+    }
+
+    /// "Clone an option's children" into `target`, leaving out the excluded nodes and their descendants.
+    fn clone_children(&mut self, dom: &mut Dom, option: NodeId, target: NodeId) -> Result<(), Exception> {
+        let mut children: Vec<NodeId> = Vec::new();
+        children.extend_from_slice(&dom.node(option)?.children);
+        for child in children {
+            if Elements::excluded(dom, child)? {
+                continue;
+            }
+            let clone = dom.clone_node(child, None, true)?;
+            // The clone is not in any tree yet: dropping its excluded descendants now is cloning without them.
+            let mut excluded: Vec<NodeId> = Vec::new();
+            for d in dom.subtree(clone)? {
+                if d != clone && Elements::excluded(dom, d)? {
+                    excluded.push(d);
+                }
+            }
+            for d in excluded {
+                if dom.node(d)?.parent.is_some() {
+                    dom.remove(d, true)?;
+                }
+            }
+            dom.insert(clone, target, None, false)?;
+        }
+        Ok(())
+    }
+
+    /// "Clone multiple options into a selectedcontent".
+    fn clone_multiple(&mut self, dom: &mut Dom, select: NodeId, sc: NodeId) -> Result<(), Exception> {
+        let document = dom.node(sc)?.document;
+        let fragment = dom.create_fragment(document)?;
+        for option in Elements::list_of_options(dom, select)? {
+            let clone = dom.clone_node(option, None, false)?;
+            let selectedness = self.option(dom, option)?.selectedness;
+            let mut state = self.option(dom, clone)?;
+            state.source = Some(option);
+            state.selectedness = selectedness;
+            self.set_option(clone, state);
+            self.clone_children(dom, option, clone)?;
+            dom.insert(clone, fragment, None, false)?;
+        }
+        dom.replace_all(Some(fragment), sc)
+    }
+
+    /// "Update the selectedness of a selectedcontent's cloned options".
+    fn update_cloned_selectedness(&mut self, dom: &Dom, sc: NodeId) -> Result<(), Exception> {
+        let mut children: Vec<NodeId> = Vec::new();
+        children.extend_from_slice(&dom.node(sc)?.children);
+        for child in children {
+            if !is_html(dom, child, b"option")? {
+                continue;
+            }
+            let state = self.option(dom, child)?;
+            if let Some(source) = state.source {
+                let selectedness = self.option(dom, source)?.selectedness;
+                self.set_selectedness(dom, child, selectedness)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// "Recalculate a selectedcontent element's disabledness".
+    fn recalculate_disabledness(&mut self, dom: &Dom, sc: NodeId) -> Result<Option<NodeId>, Exception> {
+        let mut nearest: Option<NodeId> = None;
+        let mut disabled = false;
+        let mut at = dom.node(sc)?.parent;
+        let mut fuel = dom::node::MAX_DEPTH + 2;
+        while let Some(a) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if is_html(dom, a, b"select")? {
+                if nearest.is_none() {
+                    nearest = Some(a);
+                    at = dom.node(a)?.parent;
+                    continue;
+                }
+                disabled = true;
+                break;
+            }
+            if is_html(dom, a, b"option")? || is_html(dom, a, b"selectedcontent")? {
+                disabled = true;
+                break;
+            }
+            at = dom.node(a)?.parent;
+        }
+        self.set_selectedcontent(sc, SelectedcontentState { disabled, cached_select: nearest });
+        Ok(nearest)
+    }
+
+    /// Runs the steps of one effect. `open` is the stack of open elements of the parser that is running, if any.
+    fn step(&mut self, dom: &mut Dom, effect: &Effect, open: &[NodeId]) -> Result<(), Exception> {
+        match effect {
+            Effect::Inserted(node) => {
+                let node = *node;
+                if is_html(dom, node, b"option")? {
+                    let selects = self.update_nearest_select(dom, node)?;
+                    if !dom.is_connected(node)? {
+                        return Ok(());
+                    }
+                    for select in selects {
+                        self.queue_update(dom, select, open)?;
+                    }
+                } else if is_html(dom, node, b"selectedcontent")? {
+                    let select = self.recalculate_disabledness(dom, node)?;
+                    if !dom.is_connected(node)? || self.selectedcontent(node).disabled {
+                        return Ok(());
+                    }
+                    if let Some(s) = select {
+                        self.queue_update(dom, s, open)?;
+                    }
+                }
+                Ok(())
+            }
+            Effect::Connected(node) => {
+                let node = *node;
+                if !dom.is_connected(node)? {
+                    return Ok(());
+                }
+                if is_html(dom, node, b"option")? {
+                    let Some(select) = self.option(dom, node)?.cached_select else { return Ok(()) };
+                    if has_attribute(dom, select, b"multiple")? || !self.pending(select) {
+                        return Ok(());
+                    }
+                    self.update_descendants(dom, select)?;
+                } else if is_html(dom, node, b"selectedcontent")? {
+                    if let Some(select) = self.selectedcontent(node).cached_select {
+                        self.perform_pending(dom, select, open)?;
+                    }
+                }
+                Ok(())
+            }
+            Effect::Removed { node, .. } => {
+                let node = *node;
+                if dom.node(node).is_err() {
+                    return Ok(());
+                }
+                if is_html(dom, node, b"option")? {
+                    for select in self.update_nearest_select(dom, node)? {
+                        self.queue_update(dom, select, open)?;
+                    }
+                } else if is_html(dom, node, b"selectedcontent")? {
+                    self.recalculate_disabledness(dom, node)?;
+                }
+                Ok(())
+            }
+            Effect::Moved { node, old_ancestor, .. } => {
+                let node = *node;
+                if is_html(dom, node, b"option")? {
+                    let mut selects = self.update_nearest_select(dom, node)?;
+                    if let Some(new_select) = self.option(dom, node)?.cached_select {
+                        if has_attribute(dom, new_select, b"multiple")? && dom.is_inclusive_ancestor(new_select, *old_ancestor)?
+                            && !contains(&selects, new_select)
+                        {
+                            selects.push(new_select);
+                        }
+                    }
+                    for select in selects {
+                        self.queue_update(dom, select, open)?;
+                    }
+                } else if is_html(dom, node, b"selectedcontent")? {
+                    let before = self.selectedcontent(node);
+                    let select = self.recalculate_disabledness(dom, node)?;
+                    if self.selectedcontent(node).disabled {
+                        return Ok(());
+                    }
+                    let Some(s) = select else { return Ok(()) };
+                    if !before.disabled && Some(s) == before.cached_select {
+                        return Ok(());
+                    }
+                    self.queue_update(dom, s, open)?;
+                }
+                Ok(())
+            }
+            Effect::AttributeChanged { element, local, namespace, old, new } => {
+                let element = *element;
+                if !namespace.is_none() || dom.node(element).is_err() {
+                    return Ok(());
+                }
+                if is_html(dom, element, b"option")? {
+                    let selected = name::is(local, b"selected");
+                    if !selected && !name::is(local, b"disabled") {
+                        return Ok(());
+                    }
+                    if old.is_some() && new.is_some() {
+                        return Ok(());
+                    }
+                    let mut changed = false;
+                    let mut state = self.option(dom, element)?;
+                    if selected && !state.dirtiness {
+                        if old.is_none() && !state.selectedness {
+                            state.selectedness = true;
+                            changed = true;
+                        }
+                        if new.is_none() && state.selectedness {
+                            state.selectedness = false;
+                            changed = true;
+                        }
+                        self.set_option(element, state);
+                    }
+                    let Some(select) = state.cached_select else { return Ok(()) };
+                    return self.reset_selectedness(dom, select, changed);
+                }
+                if is_html(dom, element, b"select")? {
+                    if name::is(local, b"size") {
+                        self.reset_selectedness(dom, element, false)?;
+                    }
+                    if !name::is(local, b"multiple") || (old.is_some() && new.is_some()) {
+                        return Ok(());
+                    }
+                    if new.is_none() {
+                        let mut seen = false;
+                        for option in Elements::list_of_options(dom, element)? {
+                            if self.option(dom, option)?.selectedness {
+                                if seen {
+                                    self.set_selectedness(dom, option, false)?;
+                                }
+                                seen = true;
+                            }
+                        }
+                    }
+                    self.reset_selectedness(dom, element, true)?;
+                    if old.is_none() {
+                        self.clone_options_into(dom, element, open)?;
+                    }
+                }
+                Ok(())
+            }
+            Effect::ChildrenParsed(node) => {
+                let node = *node;
+                if is_html(dom, node, b"select")? {
+                    if has_attribute(dom, node, b"multiple")? {
+                        self.clone_options_into(dom, node, open)?;
+                    }
+                } else if is_html(dom, node, b"option")? {
+                    let state = self.option(dom, node)?;
+                    let Some(select) = state.cached_select else { return Ok(()) };
+                    if has_attribute(dom, select, b"multiple")? || !state.selectedness {
+                        return Ok(());
+                    }
+                    self.update_descendants(dom, select)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs the steps of every effect the DOM has recorded, and of those that the steps cause in turn; the
+    /// effects go on to `processed`, in order, for the host's own steps.
+    pub fn process(&mut self, dom: &mut Dom, open: &[NodeId]) -> Result<(), Exception> {
+        let mut rounds = 0;
+        loop {
+            let effects = dom.take_effects();
+            if effects.len() == 0 {
+                return Ok(());
+            }
+            if rounds >= ROUNDS {
+                return Err(Exception::Corrupt);
+            }
+            rounds += 1;
+            for effect in &effects {
+                self.step(dom, effect, open)?;
+            }
+            self.processed.extend(effects);
+        }
+    }
+
+    /// The microtasks that the steps queued, run in order: "perform a select's pending selectedcontent update".
+    pub fn run_microtasks(&mut self, dom: &mut Dom, open: &[NodeId]) -> Result<(), Exception> {
+        let mut rounds = 0;
+        while self.microtasks.len() > 0 {
+            if rounds >= ROUNDS * 16 {
+                return Err(Exception::Corrupt);
+            }
+            rounds += 1;
+            let select = self.microtasks.remove(0);
+            if dom.node(select).is_ok() {
+                self.perform_pending(dom, select, open)?;
+            }
+            self.process(dom, open)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,510 @@
+//! The DOM Standard's mutation algorithms ("Mutation algorithms"): ensure pre-insert validity, pre-insert,
+//! insert, append, move, replace, replace all, pre-remove, remove, and adopt.
+//!
+//! The steps that other standards hook into these algorithms (insertion, post-connection, removing, moving,
+//! children changed and adopting steps) belong to the host, which may run script in some of them. Each algorithm
+//! records them as `Effect`s, in the order the standard runs them, and the host drains them with
+//! `take_effects` once the call returns: insertion steps may not modify the tree or run script, so running them
+//! after the call is the same as running them within it, and post-connection steps run after it in any case.
+//!
+//! Every insertion checks the depth limit of §11: a node inserted where its subtree would reach deeper than
+//! MAX_DEPTH throws ResourceLimit, and the tree is left as it was.
+
+use crate::name;
+use crate::node::{Dom, Exception, Kind, NodeId, MAX_DEPTH};
+use crate::observe::RecordKind;
+use std::vec::Vec;
+
+/// A step that the host runs for the DOM.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Effect {
+    /// The insertion steps for the node.
+    Inserted(NodeId),
+    /// The post-connection steps for the node, if it is still connected when the host runs them.
+    Connected(NodeId),
+    /// The removing steps, with the node and its old ancestor.
+    Removed { node: NodeId, old_ancestor: NodeId },
+    /// The moving steps, with the node, its old ancestor and the root of the subtree moved.
+    Moved { node: NodeId, old_ancestor: NodeId, subtree: NodeId },
+    /// The children changed steps for the node.
+    ChildrenChanged(NodeId),
+    /// The adopting steps, with the node and its old document.
+    Adopted { node: NodeId, old_document: NodeId },
+    /// An attribute changed: the attribute change steps, with the element, the attribute's local name and
+    /// namespace, and its old and new values (None when it was absent or was removed).
+    AttributeChanged {
+        element: NodeId,
+        local: name::DomString,
+        namespace: name::Namespace,
+        old: Option<name::DomString>,
+        new: Option<name::DomString>,
+    },
+    /// A CharacterData node's data was replaced.
+    DataReplaced(NodeId),
+    /// The parser finished parsing the element's children: the HTML element children parsed steps.
+    ChildrenParsed(NodeId),
+}
+
+impl Dom {
+    /// The effects recorded since the last call, in order.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        let mut taken: Vec<Effect> = Vec::new();
+        core::mem::swap(&mut taken, &mut self.effects);
+        taken
+    }
+
+    pub(crate) fn effect(&mut self, effect: Effect) {
+        self.effects.push(effect);
+    }
+
+    /// Records that a parser finished parsing the element's children ("finish parsing the children").
+    pub fn children_parsed(&mut self, element: NodeId) {
+        self.effects.push(Effect::ChildrenParsed(element));
+    }
+
+    fn has_element_child_excluding(&self, parent: NodeId, exclude: Option<NodeId>) -> Result<bool, Exception> {
+        for &c in &self.node(parent)?.children {
+            if Some(c) != exclude && self.node(c)?.is_element() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_doctype_child_excluding(&self, parent: NodeId, exclude: Option<NodeId>) -> Result<bool, Exception> {
+        for &c in &self.node(parent)?.children {
+            if Some(c) != exclude && self.node(c)?.is_doctype() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a doctype follows `child` among its siblings.
+    fn doctype_following(&self, child: NodeId) -> Result<bool, Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(false) };
+        let at = self.index(child)?;
+        let siblings = &self.node(parent)?.children;
+        let mut i = at + 1;
+        while i < siblings.len() {
+            if self.node(siblings[i])?.is_doctype() {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    /// Whether an element precedes `child` among its siblings.
+    fn element_preceding(&self, child: NodeId) -> Result<bool, Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(false) };
+        let at = self.index(child)?;
+        let siblings = &self.node(parent)?.children;
+        let mut i = 0;
+        while i < at && i < siblings.len() {
+            if self.node(siblings[i])?.is_element() {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    /// "Ensure pre-insert validity"; `exclude` is childrenToExclude, at most one node here (replace's child).
+    pub fn ensure_pre_insert_validity(&self, node: NodeId, parent: NodeId, child: Option<NodeId>, exclude: Option<NodeId>)
+        -> Result<(), Exception>
+    {
+        let p = self.node(parent)?;
+        if !(p.is_document() || p.is_fragment() || p.is_element()) {
+            return Err(Exception::HierarchyRequest);
+        }
+        if self.is_host_including_inclusive_ancestor(node, parent)? {
+            return Err(Exception::HierarchyRequest);
+        }
+        if let Some(c) = child {
+            if self.node(c)?.parent != Some(parent) {
+                return Err(Exception::NotFound);
+            }
+        }
+        let n = self.node(node)?;
+        if !(n.is_fragment() || n.is_doctype() || n.is_element() || n.is_character_data()) {
+            return Err(Exception::HierarchyRequest);
+        }
+        if !self.node(parent)?.is_document() {
+            if n.is_doctype() {
+                return Err(Exception::HierarchyRequest);
+            }
+            return Ok(());
+        }
+        if n.is_text() {
+            return Err(Exception::HierarchyRequest);
+        }
+        if n.is_character_data() {
+            return Ok(());
+        }
+        if n.is_fragment() {
+            let mut elements = 0;
+            for &c in &n.children {
+                let cn = self.node(c)?;
+                if cn.is_text() {
+                    return Err(Exception::HierarchyRequest);
+                }
+                if cn.is_element() {
+                    elements += 1;
+                }
+            }
+            if elements > 1 {
+                return Err(Exception::HierarchyRequest);
+            }
+            if elements == 0 {
+                return Ok(());
+            }
+        }
+        if n.is_fragment() || n.is_element() {
+            if self.has_element_child_excluding(parent, exclude)? {
+                return Err(Exception::HierarchyRequest);
+            }
+            if let Some(c) = child {
+                if self.doctype_following(c)? {
+                    return Err(Exception::HierarchyRequest);
+                }
+                if self.node(c)?.is_doctype() && Some(c) != exclude {
+                    return Err(Exception::HierarchyRequest);
+                }
+            }
+            return Ok(());
+        }
+        // node is a doctype.
+        if self.has_doctype_child_excluding(parent, exclude)? {
+            return Err(Exception::HierarchyRequest);
+        }
+        match child {
+            Some(c) => {
+                if self.element_preceding(c)? {
+                    return Err(Exception::HierarchyRequest);
+                }
+            }
+            None => {
+                if self.has_element_child_excluding(parent, exclude)? {
+                    return Err(Exception::HierarchyRequest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// "Pre-insert": `insertBefore`.
+    pub fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, Exception> {
+        self.ensure_pre_insert_validity(node, parent, child, None)?;
+        let mut reference = child;
+        if reference == Some(node) {
+            reference = self.next_sibling(node)?;
+        }
+        self.insert(node, parent, reference, false)?;
+        Ok(node)
+    }
+
+    /// "Append": `appendChild`.
+    pub fn append_child(&mut self, node: NodeId, parent: NodeId) -> Result<NodeId, Exception> {
+        self.pre_insert(node, parent, None)
+    }
+
+    /// Throws ResourceLimit unless the subtree of `node` fits under `parent` within MAX_DEPTH.
+    fn check_depth(&self, node: NodeId, parent: NodeId) -> Result<(), Exception> {
+        let under = self.depth(parent)? + 1;
+        let tall = if self.node(node)?.is_fragment() {
+            let mut highest = 0;
+            for &c in &self.node(node)?.children {
+                let h = self.height(c)?;
+                if h > highest {
+                    highest = h;
+                }
+            }
+            highest
+        } else {
+            self.height(node)?
+        };
+        if under + tall > MAX_DEPTH + 1 {
+            return Err(Exception::ResourceLimit);
+        }
+        Ok(())
+    }
+
+    /// "Insert" `node` into `parent` before `child`, with `suppress` as suppressObservers. The caller has ensured
+    /// validity (or, for the parser, follows the HTML Standard's own rules).
+    pub fn insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>, suppress: bool) -> Result<(), Exception> {
+        self.check_depth(node, parent)?;
+        let is_fragment = self.node(node)?.is_fragment();
+        let mut nodes: Vec<NodeId> = Vec::new();
+        if is_fragment {
+            nodes.extend_from_slice(&self.node(node)?.children);
+        } else {
+            nodes.push(node);
+        }
+        if nodes.len() == 0 {
+            return Ok(());
+        }
+        if is_fragment {
+            for &n in &nodes {
+                self.remove(n, true)?;
+            }
+            self.queue_tree_record(node, &nodes[..0], &nodes, None, None)?;
+        }
+        let previous = match child {
+            Some(c) => self.previous_sibling(c)?,
+            None => self.last_child(parent)?,
+        };
+        let document = self.node(parent)?.document;
+        let parent_document = if self.node(parent)?.is_document() { parent } else { document };
+        for &n in &nodes {
+            self.adopt(n, parent_document)?;
+            let at = match child {
+                Some(c) => {
+                    if self.node(c)?.parent != Some(parent) {
+                        return Err(Exception::NotFound);
+                    }
+                    self.index(c)?
+                }
+                None => self.node(parent)?.children.len(),
+            };
+            let children = &mut self.node_mut(parent)?.children;
+            if at > children.len() {
+                return Err(Exception::Corrupt);
+            }
+            children.insert(at, n);
+            self.node_mut(n)?.parent = Some(parent);
+            for d in self.subtree(n)? {
+                self.effect(Effect::Inserted(d));
+            }
+        }
+        if !suppress {
+            self.queue_tree_record(parent, &nodes, &nodes[..0], previous, child)?;
+        }
+        self.effect(Effect::ChildrenChanged(parent));
+        let mut connected: Vec<NodeId> = Vec::new();
+        for &n in &nodes {
+            for d in self.subtree(n)? {
+                connected.push(d);
+            }
+        }
+        for d in connected {
+            if self.is_connected(d)? {
+                self.effect(Effect::Connected(d));
+            }
+        }
+        Ok(())
+    }
+
+    /// "Remove" `node` from its parent, with `suppress` as suppressObservers.
+    pub fn remove(&mut self, node: NodeId, suppress: bool) -> Result<(), Exception> {
+        let Some(parent) = self.node(node)?.parent else { return Err(Exception::NotFound) };
+        self.node_iterator_pre_remove(node)?;
+        let previous = self.previous_sibling(node)?;
+        let next = self.next_sibling(node)?;
+        let at = self.index(node)?;
+        let children = &mut self.node_mut(parent)?.children;
+        if at >= children.len() {
+            return Err(Exception::Corrupt);
+        }
+        children.remove(at);
+        self.node_mut(node)?.parent = None;
+        for d in self.subtree(node)? {
+            self.effect(Effect::Removed { node: d, old_ancestor: parent });
+        }
+        self.add_transient_observers(node, parent)?;
+        if !suppress {
+            let removed = [node];
+            self.queue_tree_record(parent, &removed[..0], &removed, previous, next)?;
+        }
+        self.effect(Effect::ChildrenChanged(parent));
+        Ok(())
+    }
+
+    /// "Pre-remove": `removeChild`.
+    pub fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, Exception> {
+        if self.node(child)?.parent != Some(parent) {
+            return Err(Exception::NotFound);
+        }
+        self.remove(child, false)?;
+        Ok(child)
+    }
+
+    /// "Replace" `child` with `node` within `parent`: `replaceChild`.
+    pub fn replace(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, Exception> {
+        self.ensure_pre_insert_validity(node, parent, Some(child), Some(child))?;
+        let mut reference = self.next_sibling(child)?;
+        if reference == Some(node) {
+            reference = self.next_sibling(node)?;
+        }
+        let previous = self.previous_sibling(child)?;
+        let document = self.node(parent)?.document;
+        let parent_document = if self.node(parent)?.is_document() { parent } else { document };
+        self.adopt(node, parent_document)?;
+        let mut removed: Vec<NodeId> = Vec::new();
+        if self.node(child)?.parent.is_some() {
+            removed.push(child);
+            self.remove(child, true)?;
+        }
+        let mut nodes: Vec<NodeId> = Vec::new();
+        if self.node(node)?.is_fragment() {
+            nodes.extend_from_slice(&self.node(node)?.children);
+        } else {
+            nodes.push(node);
+        }
+        self.insert(node, parent, reference, true)?;
+        self.queue_tree_record(parent, &nodes, &removed, previous, reference)?;
+        Ok(child)
+    }
+
+    /// "Replace all" with `node` within `parent` (textContent, innerHTML and the like).
+    pub fn replace_all(&mut self, node: Option<NodeId>, parent: NodeId) -> Result<(), Exception> {
+        let mut removed: Vec<NodeId> = Vec::new();
+        removed.extend_from_slice(&self.node(parent)?.children);
+        let mut added: Vec<NodeId> = Vec::new();
+        if let Some(n) = node {
+            if self.node(n)?.is_fragment() {
+                added.extend_from_slice(&self.node(n)?.children);
+            } else {
+                added.push(n);
+            }
+            self.check_depth(n, parent)?;
+        }
+        for &c in &removed {
+            self.remove(c, true)?;
+        }
+        if let Some(n) = node {
+            self.insert(n, parent, None, true)?;
+        }
+        if added.len() > 0 || removed.len() > 0 {
+            self.queue_tree_record(parent, &added, &removed, None, None)?;
+        }
+        Ok(())
+    }
+
+    /// "Move" `node` into `parent` before `child`: `moveBefore`.
+    pub fn move_before(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<(), Exception> {
+        if self.root(parent)? != self.root(node)? {
+            return Err(Exception::HierarchyRequest);
+        }
+        if self.is_host_including_inclusive_ancestor(node, parent)? {
+            return Err(Exception::HierarchyRequest);
+        }
+        if let Some(c) = child {
+            if self.node(c)?.parent != Some(parent) {
+                return Err(Exception::NotFound);
+            }
+        }
+        let n = self.node(node)?;
+        if !(n.is_element() || n.is_character_data()) {
+            return Err(Exception::HierarchyRequest);
+        }
+        let parent_is_document = self.node(parent)?.is_document();
+        if n.is_text() && parent_is_document {
+            return Err(Exception::HierarchyRequest);
+        }
+        if parent_is_document && n.is_element() {
+            let child_is_doctype = match child {
+                Some(c) => self.node(c)?.is_doctype(),
+                None => false,
+            };
+            let doctype_after = match child {
+                Some(c) => self.doctype_following(c)?,
+                None => false,
+            };
+            if self.has_element_child_excluding(parent, None)? || child_is_doctype || doctype_after {
+                return Err(Exception::HierarchyRequest);
+            }
+        }
+        self.check_depth(node, parent)?;
+        let Some(old_parent) = self.node(node)?.parent else { return Err(Exception::HierarchyRequest) };
+        self.node_iterator_pre_remove(node)?;
+        let old_previous = self.previous_sibling(node)?;
+        let old_next = self.next_sibling(node)?;
+        let at = self.index(node)?;
+        {
+            let siblings = &mut self.node_mut(old_parent)?.children;
+            if at >= siblings.len() {
+                return Err(Exception::Corrupt);
+            }
+            siblings.remove(at);
+        }
+        self.node_mut(node)?.parent = None;
+        self.add_transient_observers(node, old_parent)?;
+        let new_previous = match child {
+            Some(c) => self.previous_sibling(c)?,
+            None => self.last_child(parent)?,
+        };
+        let insert_at = match child {
+            Some(c) => self.index(c)?,
+            None => self.node(parent)?.children.len(),
+        };
+        {
+            let children = &mut self.node_mut(parent)?.children;
+            if insert_at > children.len() {
+                return Err(Exception::Corrupt);
+            }
+            children.insert(insert_at, node);
+        }
+        self.node_mut(node)?.parent = Some(parent);
+        for d in self.subtree(node)? {
+            self.effect(Effect::Moved { node: d, old_ancestor: old_parent, subtree: node });
+        }
+        let moved = [node];
+        self.queue_tree_record(old_parent, &moved[..0], &moved, old_previous, old_next)?;
+        self.queue_tree_record(parent, &moved, &moved[..0], new_previous, child)?;
+        Ok(())
+    }
+
+    /// "Adopt" `node` into `document`.
+    pub fn adopt(&mut self, node: NodeId, document: NodeId) -> Result<(), Exception> {
+        if !self.node(document)?.is_document() {
+            return Err(Exception::Corrupt);
+        }
+        let old_document = self.node(node)?.document;
+        if self.node(node)?.parent.is_some() {
+            self.remove(node, false)?;
+        }
+        if old_document == document {
+            return Ok(());
+        }
+        let descendants = self.subtree(node)?;
+        for &d in &descendants {
+            self.node_mut(d)?.document = document;
+        }
+        for &d in &descendants {
+            self.effect(Effect::Adopted { node: d, old_document });
+            // The HTML Standard's adopting steps for template: its contents follow, into the new document's
+            // template contents owner.
+            let contents = match self.node(d)?.element() {
+                Some(e) if e.is_html(b"template") => e.template_contents,
+                _ => None,
+            };
+            if let Some(c) = contents {
+                let owner = self.template_contents_owner(document)?;
+                self.adopt(c, owner)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `document.adoptNode`.
+    pub fn adopt_node(&mut self, node: NodeId, document: NodeId) -> Result<NodeId, Exception> {
+        if self.node(node)?.is_document() {
+            return Err(Exception::NotSupported);
+        }
+        if let Kind::Fragment { host: Some(_) } = self.node(node)?.kind {
+            return Err(Exception::HierarchyRequest);
+        }
+        self.adopt(node, document)?;
+        Ok(node)
+    }
+
+    pub(crate) fn queue_tree_record(&mut self, target: NodeId, added: &[NodeId], removed: &[NodeId],
+        previous: Option<NodeId>, next: Option<NodeId>) -> Result<(), Exception>
+    {
+        if added.len() == 0 && removed.len() == 0 {
+            return Err(Exception::Corrupt);
+        }
+        self.queue_record(RecordKind::ChildList, target, None, None, added, removed, previous, next)
+    }
+}

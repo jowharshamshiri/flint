@@ -1,0 +1,521 @@
+//! What nodes hold: attributes (DOM Standard, "Interface Element", "Interface Attr"), character data
+//! ("Interface CharacterData", "Interface Text"), textContent, normalize, and cloning ("clone a node").
+
+use crate::mutate::Effect;
+use crate::name::{self, is_same, Context, DomString, Namespace};
+use crate::node::{Attribute, Dom, Exception, Kind, Mode, NodeId, Document as DocumentData};
+use crate::observe::RecordKind;
+use std::vec::Vec;
+
+impl Dom {
+    /// Whether the element is in the HTML namespace and its node document is an HTML document.
+    pub fn is_html_element_in_html_document(&self, element: NodeId) -> Result<bool, Exception> {
+        let e = self.element(element)?;
+        if !e.namespace.is_html() {
+            return Ok(false);
+        }
+        let document = self.node(element)?.document;
+        Ok(self.document_data(document)?.html)
+    }
+
+    /// The index of the first attribute whose qualified name is `qualified` ("get an attribute by name"); in an
+    /// HTML element of an HTML document the name is lowered first.
+    pub fn attribute_index_by_name(&self, element: NodeId, qualified: &[u16]) -> Result<Option<usize>, Exception> {
+        let lowered = if self.is_html_element_in_html_document(element)? {
+            name::ascii_lowercase(qualified)
+        } else {
+            name::copy(qualified)
+        };
+        let e = self.element(element)?;
+        let mut i = 0;
+        while i < e.attributes.len() {
+            let a = &e.attributes[i];
+            let q = a.qualified_name();
+            if is_same(&q, &lowered) {
+                return Ok(Some(i));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// The index of the attribute with `namespace` and `local` ("get an attribute by namespace and local name").
+    pub fn attribute_index_by_ns(&self, element: NodeId, namespace: &Namespace, local: &[u16]) -> Result<Option<usize>, Exception> {
+        let e = self.element(element)?;
+        let mut i = 0;
+        while i < e.attributes.len() {
+            let a = &e.attributes[i];
+            if a.namespace == *namespace && is_same(&a.local, local) {
+                return Ok(Some(i));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// `getAttribute(qualifiedName)`.
+    pub fn get_attribute(&self, element: NodeId, qualified: &[u16]) -> Result<Option<DomString>, Exception> {
+        match self.attribute_index_by_name(element, qualified)? {
+            Some(i) => Ok(Some(name::copy(&self.element(element)?.attributes[i].value))),
+            None => Ok(None),
+        }
+    }
+
+    /// `getAttributeNS(namespace, localName)`.
+    pub fn get_attribute_ns(&self, element: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<Option<DomString>, Exception> {
+        let ns = match namespace {
+            Some(url) => Namespace::from_url(url),
+            None => Namespace::None,
+        };
+        match self.attribute_index_by_ns(element, &ns, local)? {
+            Some(i) => Ok(Some(name::copy(&self.element(element)?.attributes[i].value))),
+            None => Ok(None),
+        }
+    }
+
+    /// The value of the attribute in no namespace named `local`, as the HTML Standard reads content attributes.
+    pub fn attribute_value(&self, element: NodeId, local: &[u8]) -> Result<Option<DomString>, Exception> {
+        let e = self.element(element)?;
+        for a in &e.attributes {
+            if a.namespace.is_none() && name::is(&a.local, local) {
+                return Ok(Some(name::copy(&a.value)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// "Handle attribute changes": the record and the attribute change steps.
+    fn handle_attribute_change(&mut self, element: NodeId, local: &[u16], namespace: &Namespace,
+        old: Option<DomString>, new: Option<DomString>) -> Result<(), Exception>
+    {
+        self.queue_record_with_old_value(RecordKind::Attributes, element, Some(local), Some(namespace),
+            match &old { Some(v) => Some(&v[..]), None => None }, &[], &[], None, None)?;
+        self.effect(Effect::AttributeChanged {
+            element,
+            local: name::copy(local),
+            namespace: namespace.clone(),
+            old,
+            new,
+        });
+        Ok(())
+    }
+
+    /// "Change an attribute": the attribute at `index` gets `value`.
+    fn change_attribute(&mut self, element: NodeId, index: usize, value: DomString) -> Result<(), Exception> {
+        let (local, namespace, old) = {
+            let e = self.element_mut(element)?;
+            let Some(a) = e.attributes.get_mut(index) else { return Err(Exception::Corrupt) };
+            let mut old = name::copy(&value);
+            core::mem::swap(&mut old, &mut a.value);
+            (name::copy(&a.local), a.namespace.clone(), old)
+        };
+        let new = name::copy(&value);
+        self.handle_attribute_change(element, &local, &namespace, Some(old), Some(new))
+    }
+
+    /// "Append an attribute".
+    pub fn append_attribute(&mut self, element: NodeId, attribute: Attribute) -> Result<(), Exception> {
+        let local = name::copy(&attribute.local);
+        let namespace = attribute.namespace.clone();
+        let value = name::copy(&attribute.value);
+        self.element_mut(element)?.attributes.push(attribute);
+        self.handle_attribute_change(element, &local, &namespace, None, Some(value))
+    }
+
+    /// "Remove an attribute" at `index`.
+    fn remove_attribute_at(&mut self, element: NodeId, index: usize) -> Result<Attribute, Exception> {
+        let attribute = {
+            let e = self.element_mut(element)?;
+            if index >= e.attributes.len() {
+                return Err(Exception::Corrupt);
+            }
+            e.attributes.remove(index)
+        };
+        let old = name::copy(&attribute.value);
+        self.handle_attribute_change(element, &attribute.local, &attribute.namespace, Some(old), None)?;
+        Ok(attribute)
+    }
+
+    /// `setAttribute(qualifiedName, value)`.
+    pub fn set_attribute(&mut self, element: NodeId, qualified: &[u16], value: DomString) -> Result<(), Exception> {
+        if !name::is_valid_attribute_local_name(qualified) {
+            return Err(Exception::InvalidCharacter);
+        }
+        let lowered = if self.is_html_element_in_html_document(element)? {
+            name::ascii_lowercase(qualified)
+        } else {
+            name::copy(qualified)
+        };
+        match self.attribute_index_by_name(element, &lowered)? {
+            Some(i) => self.change_attribute(element, i, value),
+            None => self.append_attribute(element, Attribute { namespace: Namespace::None, prefix: None, local: lowered, value }),
+        }
+    }
+
+    /// "Set an attribute value" with no prefix and no namespace, as the HTML Standard's reflection does.
+    pub fn set_attribute_value(&mut self, element: NodeId, local: &[u16], value: DomString) -> Result<(), Exception> {
+        match self.attribute_index_by_ns(element, &Namespace::None, local)? {
+            Some(i) => self.change_attribute(element, i, value),
+            None => self.append_attribute(element, Attribute { namespace: Namespace::None, prefix: None, local: name::copy(local), value }),
+        }
+    }
+
+    /// `setAttributeNS(namespace, qualifiedName, value)`.
+    pub fn set_attribute_ns(&mut self, element: NodeId, namespace: Option<&[u16]>, qualified: &[u16], value: DomString) -> Result<(), Exception> {
+        let extracted = name::validate_and_extract(namespace, qualified, Context::Attribute)?;
+        match self.attribute_index_by_ns(element, &extracted.namespace, &extracted.local)? {
+            Some(i) => self.change_attribute(element, i, value),
+            None => self.append_attribute(element, Attribute {
+                namespace: extracted.namespace,
+                prefix: extracted.prefix,
+                local: extracted.local,
+                value,
+            }),
+        }
+    }
+
+    /// `removeAttribute(qualifiedName)`.
+    pub fn remove_attribute(&mut self, element: NodeId, qualified: &[u16]) -> Result<(), Exception> {
+        if let Some(i) = self.attribute_index_by_name(element, qualified)? {
+            self.remove_attribute_at(element, i)?;
+        }
+        Ok(())
+    }
+
+    /// `removeAttributeNS(namespace, localName)`.
+    pub fn remove_attribute_ns(&mut self, element: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<(), Exception> {
+        let ns = match namespace {
+            Some(url) => Namespace::from_url(url),
+            None => Namespace::None,
+        };
+        if let Some(i) = self.attribute_index_by_ns(element, &ns, local)? {
+            self.remove_attribute_at(element, i)?;
+        }
+        Ok(())
+    }
+
+    /// `toggleAttribute(qualifiedName, force)`.
+    pub fn toggle_attribute(&mut self, element: NodeId, qualified: &[u16], force: Option<bool>) -> Result<bool, Exception> {
+        if !name::is_valid_attribute_local_name(qualified) {
+            return Err(Exception::InvalidCharacter);
+        }
+        let lowered = if self.is_html_element_in_html_document(element)? {
+            name::ascii_lowercase(qualified)
+        } else {
+            name::copy(qualified)
+        };
+        match self.attribute_index_by_name(element, &lowered)? {
+            None => {
+                if force.is_none() || force == Some(true) {
+                    self.append_attribute(element, Attribute { namespace: Namespace::None, prefix: None, local: lowered, value: Vec::new() })?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Some(i) => {
+                if force.is_none() || force == Some(false) {
+                    self.remove_attribute_at(element, i)?;
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// `hasAttribute(qualifiedName)`.
+    pub fn has_attribute(&self, element: NodeId, qualified: &[u16]) -> Result<bool, Exception> {
+        Ok(self.attribute_index_by_name(element, qualified)?.is_some())
+    }
+
+    /// `getAttributeNames()`.
+    pub fn attribute_names(&self, element: NodeId) -> Result<Vec<DomString>, Exception> {
+        let mut out: Vec<DomString> = Vec::new();
+        for a in &self.element(element)?.attributes {
+            out.push(a.qualified_name());
+        }
+        Ok(out)
+    }
+
+    /// The length of a node (DOM Standard, "length"): a doctype 0, CharacterData its data's code units, any other
+    /// node its number of children.
+    pub fn length(&self, node: NodeId) -> Result<usize, Exception> {
+        let n = self.node(node)?;
+        if n.is_doctype() {
+            return Ok(0);
+        }
+        match n.data() {
+            Some(d) => Ok(d.len()),
+            None => Ok(n.children.len()),
+        }
+    }
+
+    /// "Replace data" of the CharacterData node: `count` code units from `offset` become `data`.
+    pub fn replace_data(&mut self, node: NodeId, offset: usize, count: usize, data: &[u16]) -> Result<(), Exception> {
+        let length = self.length(node)?;
+        if offset > length {
+            return Err(Exception::IndexSize);
+        }
+        let count = if count > length - offset { length - offset } else { count };
+        let old = match self.node(node)?.data() {
+            Some(d) => name::copy(d),
+            None => return Err(Exception::InvalidState),
+        };
+        self.queue_record_with_old_value(RecordKind::CharacterData, node, None, None, Some(&old), &[], &[], None, None)?;
+        let mut new: DomString = Vec::new();
+        if offset <= old.len() && offset + count <= old.len() {
+            new.extend_from_slice(&old[..offset]);
+            new.extend_from_slice(data);
+            new.extend_from_slice(&old[offset + count..]);
+        } else {
+            return Err(Exception::Corrupt);
+        }
+        match &mut self.node_mut(node)?.kind {
+            Kind::Text(d) | Kind::Comment(d) => *d = new,
+            Kind::ProcessingInstruction { data: d, .. } => *d = new,
+            _ => return Err(Exception::InvalidState),
+        }
+        self.effect(Effect::DataReplaced(node));
+        if let Some(parent) = self.node(node)?.parent {
+            self.effect(Effect::ChildrenChanged(parent));
+        }
+        Ok(())
+    }
+
+    /// "Substring data".
+    pub fn substring_data(&self, node: NodeId, offset: usize, count: usize) -> Result<DomString, Exception> {
+        let length = self.length(node)?;
+        if offset > length {
+            return Err(Exception::IndexSize);
+        }
+        let Some(data) = self.node(node)?.data() else { return Err(Exception::InvalidState) };
+        let end = if count > length - offset { length } else { offset + count };
+        if end > data.len() || offset > end {
+            return Err(Exception::Corrupt);
+        }
+        Ok(name::copy(&data[offset..end]))
+    }
+
+    /// `data` of a CharacterData node, set.
+    pub fn set_data(&mut self, node: NodeId, data: &[u16]) -> Result<(), Exception> {
+        let length = self.length(node)?;
+        self.replace_data(node, 0, length, data)
+    }
+
+    /// "Split a Text node" at `offset`: `splitText`.
+    pub fn split_text(&mut self, node: NodeId, offset: usize) -> Result<NodeId, Exception> {
+        if !self.node(node)?.is_text() {
+            return Err(Exception::InvalidState);
+        }
+        let length = self.length(node)?;
+        if offset > length {
+            return Err(Exception::IndexSize);
+        }
+        let count = length - offset;
+        let new_data = self.substring_data(node, offset, count)?;
+        let document = self.node(node)?.document;
+        let new_node = self.create_text(document, new_data)?;
+        if let Some(parent) = self.node(node)?.parent {
+            let next = self.next_sibling(node)?;
+            self.insert(new_node, parent, next, false)?;
+        }
+        self.replace_data(node, offset, count, &[])?;
+        Ok(new_node)
+    }
+
+    /// The descendant text content: the data of every Text descendant, in tree order.
+    pub fn descendant_text_content(&self, node: NodeId) -> Result<DomString, Exception> {
+        let mut out: DomString = Vec::new();
+        for d in self.subtree(node)? {
+            if let Kind::Text(data) = &self.node(d)?.kind {
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The child text content: the data of every Text child, in order.
+    pub fn child_text_content(&self, node: NodeId) -> Result<DomString, Exception> {
+        let mut out: DomString = Vec::new();
+        for &c in &self.node(node)?.children {
+            if let Kind::Text(data) = &self.node(c)?.kind {
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `textContent`, got: None for a document or doctype.
+    pub fn text_content(&self, node: NodeId) -> Result<Option<DomString>, Exception> {
+        let n = self.node(node)?;
+        if n.is_document() || n.is_doctype() {
+            return Ok(None);
+        }
+        if let Some(d) = n.data() {
+            return Ok(Some(name::copy(d)));
+        }
+        Ok(Some(self.descendant_text_content(node)?))
+    }
+
+    /// "String replace all" with `text` within `parent`.
+    pub fn string_replace_all(&mut self, text: &[u16], parent: NodeId) -> Result<(), Exception> {
+        let mut node: Option<NodeId> = None;
+        if text.len() > 0 {
+            let document = self.node(parent)?.document;
+            node = Some(self.create_text(document, name::copy(text))?);
+        }
+        self.replace_all(node, parent)
+    }
+
+    /// `textContent`, set.
+    pub fn set_text_content(&mut self, node: NodeId, text: &[u16]) -> Result<(), Exception> {
+        let n = self.node(node)?;
+        if n.is_document() || n.is_doctype() {
+            return Ok(());
+        }
+        if n.is_element() || n.is_fragment() {
+            return self.string_replace_all(text, node);
+        }
+        self.set_data(node, text)
+    }
+
+    /// `normalize()`.
+    pub fn normalize(&mut self, node: NodeId) -> Result<(), Exception> {
+        let descendants = self.subtree(node)?;
+        for &t in &descendants {
+            if t == node || !self.node(t)?.is_text() || self.node(t)?.parent.is_none() {
+                continue;
+            }
+            let length = self.length(t)?;
+            if length == 0 {
+                self.remove(t, false)?;
+                continue;
+            }
+            let mut data: DomString = Vec::new();
+            let mut contiguous: Vec<NodeId> = Vec::new();
+            let mut at = self.next_sibling(t)?;
+            let mut fuel = self.nodes.len() + 1;
+            while let Some(sibling) = at {
+                if fuel == 0 {
+                    return Err(Exception::Corrupt);
+                }
+                fuel -= 1;
+                match &self.node(sibling)?.kind {
+                    Kind::Text(d) => data.extend_from_slice(d),
+                    _ => break,
+                }
+                contiguous.push(sibling);
+                at = self.next_sibling(sibling)?;
+            }
+            self.replace_data(t, length, 0, &data)?;
+            for c in contiguous {
+                self.remove(c, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// "Clone a single node" into `document`.
+    fn clone_single(&mut self, node: NodeId, document: Option<NodeId>) -> Result<NodeId, Exception> {
+        let source = self.node(node)?.clone();
+        let target_document = match document {
+            Some(d) => d,
+            None => source.document,
+        };
+        match source.kind {
+            Kind::Element(e) => {
+                let copy = self.create_element(target_document, e.namespace, e.prefix, e.local)?;
+                for a in e.attributes {
+                    self.element_mut(copy)?.attributes.push(a);
+                }
+                Ok(copy)
+            }
+            Kind::Document(d) => {
+                let copy = self.create_document(d.html, &d.content_type)?;
+                let data: DocumentData = DocumentData { mode: d.mode, html: d.html, content_type: d.content_type, inert: d.inert, template_owner: None };
+                *self.document_data_mut(copy)? = data;
+                Ok(copy)
+            }
+            Kind::Doctype { name, public_id, system_id } => self.create_doctype(target_document, name, public_id, system_id),
+            Kind::Text(d) => self.create_text(target_document, d),
+            Kind::Comment(d) => self.create_comment(target_document, d),
+            Kind::ProcessingInstruction { target, data } => self.create_processing_instruction(target_document, target, data),
+            Kind::Fragment { .. } => self.create_fragment(target_document),
+            Kind::Released => Err(Exception::Stale),
+        }
+    }
+
+    /// "Clone a node" with `subtree`, into `document` (the node's own when None): cloneNode and importNode.
+    pub fn clone_node(&mut self, node: NodeId, document: Option<NodeId>, subtree: bool) -> Result<NodeId, Exception> {
+        let is_document = self.node(node)?.is_document();
+        let root_copy = self.clone_single(node, document)?;
+        // A clone of a document is its own node document, and its descendants' too.
+        let document = if is_document { Some(root_copy) } else { document };
+        self.clone_template_contents(node, root_copy, subtree)?;
+        if !subtree {
+            return Ok(root_copy);
+        }
+        // (source parent, copy parent) pairs still to copy the children of, in tree order.
+        let mut work: Vec<(NodeId, NodeId)> = Vec::new();
+        work.push((node, root_copy));
+        let mut fuel = self.nodes.len() + 1;
+        while let Some((source, copy)) = work.pop() {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            let mut children: Vec<NodeId> = Vec::new();
+            children.extend_from_slice(&self.node(source)?.children);
+            let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
+            for child in children {
+                let child_copy = self.clone_single(child, document)?;
+                self.clone_template_contents(child, child_copy, true)?;
+                self.append_child(child_copy, copy)?;
+                pairs.push((child, child_copy));
+            }
+            let mut i = pairs.len();
+            while i > 0 {
+                i -= 1;
+                work.push(pairs[i]);
+            }
+        }
+        Ok(root_copy)
+    }
+
+    /// The HTML Standard's cloning steps for template: the contents' children, cloned into the copy's contents.
+    fn clone_template_contents(&mut self, node: NodeId, copy: NodeId, subtree: bool) -> Result<(), Exception> {
+        if !subtree {
+            return Ok(());
+        }
+        let source = match self.node(node)?.element() {
+            Some(e) if e.is_html(b"template") => e.template_contents,
+            _ => None,
+        };
+        let target = match self.node(copy)?.element() {
+            Some(e) => e.template_contents,
+            None => None,
+        };
+        if let (Some(s), Some(t)) = (source, target) {
+            let target_document = self.node(t)?.document;
+            let mut children: Vec<NodeId> = Vec::new();
+            children.extend_from_slice(&self.node(s)?.children);
+            for child in children {
+                let c = self.clone_node(child, Some(target_document), true)?;
+                self.append_child(c, t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The document's mode.
+    pub fn mode(&self, document: NodeId) -> Result<Mode, Exception> {
+        Ok(self.document_data(document)?.mode)
+    }
+}
+
+impl Dom {
+    /// Sets the form owner of a form-associated element, as the HTML parser associates it.
+    pub fn set_form_owner(&mut self, element: NodeId, form: Option<NodeId>) -> Result<(), Exception> {
+        self.element_mut(element)?.form_owner = form;
+        Ok(())
+    }
+}

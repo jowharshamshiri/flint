@@ -1,0 +1,303 @@
+//! The input stream (HTML Standard, "The input byte stream", "Preprocessing the input stream").
+//!
+//! Bytes arrive in chunks; the Encoding Standard's UTF-8 decoder turns them into code points, keeping a partial
+//! sequence across chunks, and each ill-formed sequence becomes U+FFFD as that decoder says. A leading BOM is
+//! dropped (UTF-8 decode). Newlines are normalized as they arrive: CR LF becomes LF and any other CR becomes LF;
+//! a CR at the end of a chunk is turned into LF at once, and a LF that then starts the next chunk is dropped.
+//!
+//! The stream is a list of code points and a position. `document.write` inserts code points at the insertion
+//! point, which is an index into that list that moves forward with what is inserted before it.
+
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Input {
+    /// Every code point the stream has held, consumed or not.
+    chars: Vec<u32>,
+    /// The index of the next input character.
+    pos: usize,
+    /// Whether the end of the stream has been reached: no more characters will be appended.
+    closed: bool,
+    /// The UTF-8 decoder's state.
+    code_point: u32,
+    bytes_seen: u32,
+    bytes_needed: u32,
+    lower: u8,
+    upper: u8,
+    /// Whether the first code point has been decided, so a BOM is dropped only at the start.
+    started: bool,
+    /// The last code point appended was a CR turned into LF.
+    after_cr: bool,
+    /// The insertion point, as an index into `chars`, if it is defined.
+    insertion_point: Option<usize>,
+    /// Whether the tokenizer stops at the insertion point (a nested run for document.write).
+    nested_limit: bool,
+    /// Insertion points that script end tags saved, innermost last; they follow insertions as the current one does.
+    saved: Vec<Option<usize>>,
+}
+
+/// What the next input character is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    Char(u32),
+    /// The end of the stream.
+    Eof,
+    /// Not yet known: more bytes may come.
+    Wait,
+}
+
+impl Input {
+    pub fn new() -> Input {
+        Input {
+            chars: Vec::new(),
+            pos: 0,
+            closed: false,
+            code_point: 0,
+            bytes_seen: 0,
+            bytes_needed: 0,
+            lower: 0x80,
+            upper: 0xBF,
+            started: false,
+            after_cr: false,
+            insertion_point: None,
+            nested_limit: false,
+            saved: Vec::new(),
+        }
+    }
+
+    /// Appends one decoded code point, normalizing newlines and dropping a leading BOM.
+    fn push(&mut self, c: u32) {
+        if !self.started {
+            self.started = true;
+            if c == 0xFEFF {
+                return;
+            }
+        }
+        if c == 0x0D {
+            self.chars.push(0x0A);
+            self.after_cr = true;
+            return;
+        }
+        if c == 0x0A && self.after_cr {
+            self.after_cr = false;
+            return;
+        }
+        self.after_cr = false;
+        self.chars.push(c);
+    }
+
+    /// The Encoding Standard's UTF-8 decoder, given one byte.
+    fn decode(&mut self, byte: u8) {
+        if self.bytes_needed == 0 {
+            self.decode_lead(byte);
+            return;
+        }
+        if byte < self.lower || byte > self.upper {
+            self.code_point = 0;
+            self.bytes_needed = 0;
+            self.bytes_seen = 0;
+            self.lower = 0x80;
+            self.upper = 0xBF;
+            self.push(0xFFFD);
+            // The byte is processed again, as the decoder's "restore byte" says.
+            self.decode_lead(byte);
+            return;
+        }
+        self.lower = 0x80;
+        self.upper = 0xBF;
+        if self.code_point < 0x200000 {
+            self.code_point = (self.code_point << 6) | ((byte & 0x3F) as u32);
+        }
+        self.bytes_seen += 1;
+        if self.bytes_seen != self.bytes_needed {
+            return;
+        }
+        let c = self.code_point;
+        self.code_point = 0;
+        self.bytes_needed = 0;
+        self.bytes_seen = 0;
+        self.push(c);
+    }
+
+    /// The decoder with no sequence pending, given a byte that ended a sequence early.
+    fn decode_lead(&mut self, byte: u8) {
+        if byte <= 0x7F {
+            self.push(byte as u32);
+        } else if byte >= 0xC2 && byte <= 0xDF {
+            self.bytes_needed = 1;
+            self.code_point = (byte & 0x1F) as u32;
+        } else if byte >= 0xE0 && byte <= 0xEF {
+            if byte == 0xE0 {
+                self.lower = 0xA0;
+            }
+            if byte == 0xED {
+                self.upper = 0x9F;
+            }
+            self.bytes_needed = 2;
+            self.code_point = (byte & 0x0F) as u32;
+        } else if byte >= 0xF0 && byte <= 0xF4 {
+            if byte == 0xF0 {
+                self.lower = 0x90;
+            }
+            if byte == 0xF4 {
+                self.upper = 0x8F;
+            }
+            self.bytes_needed = 3;
+            self.code_point = (byte & 0x07) as u32;
+        } else {
+            self.push(0xFFFD);
+        }
+    }
+
+    /// Appends a chunk of the byte stream.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.decode(b);
+        }
+    }
+
+    /// The end of the byte stream: a sequence left pending becomes U+FFFD, and no more characters come.
+    pub fn close(&mut self) {
+        if self.bytes_needed != 0 {
+            self.bytes_needed = 0;
+            self.bytes_seen = 0;
+            self.code_point = 0;
+            self.push(0xFFFD);
+        }
+        self.closed = true;
+    }
+
+    /// Appends code points that are already decoded (a script-created parser's input, or a string to parse).
+    pub fn feed_chars(&mut self, chars: &[u32]) {
+        for &c in chars {
+            self.push(c);
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The character `ahead` positions after the next one.
+    pub fn peek_at(&self, ahead: usize) -> Next {
+        let at = self.pos + ahead;
+        if let Some(limit) = self.insertion_point_limit() {
+            if at >= limit {
+                return Next::Wait;
+            }
+        }
+        if at < self.chars.len() {
+            Next::Char(self.chars[at])
+        } else if self.closed {
+            Next::Eof
+        } else {
+            Next::Wait
+        }
+    }
+
+    /// The next input character.
+    pub fn peek(&self) -> Next {
+        self.peek_at(0)
+    }
+
+    /// Consumes `count` characters, which `peek_at` has shown are there.
+    pub fn advance(&mut self, count: usize) {
+        let to = self.pos + count;
+        self.pos = if to > self.chars.len() { self.chars.len() } else { to };
+    }
+
+    /// How many characters are buffered after the position, unconsumed.
+    pub fn available(&self) -> usize {
+        let end = match self.insertion_point_limit() {
+            Some(limit) => if limit < self.chars.len() { limit } else { self.chars.len() },
+            None => self.chars.len(),
+        };
+        if end > self.pos { end - self.pos } else { 0 }
+    }
+
+    /// While a nested tokenizer runs for document.write, it stops at the insertion point.
+    fn insertion_point_limit(&self) -> Option<usize> {
+        if self.nested_limit { self.insertion_point } else { None }
+    }
+
+    /// Defines the insertion point just before the next input character.
+    pub fn set_insertion_point_here(&mut self) {
+        self.insertion_point = Some(self.pos);
+    }
+
+    /// Undefines the insertion point.
+    pub fn clear_insertion_point(&mut self) {
+        self.insertion_point = None;
+    }
+
+    pub fn has_insertion_point(&self) -> bool {
+        self.insertion_point.is_some()
+    }
+
+    /// `document.write`: inserts the code points at the insertion point, which then follows them.
+    pub fn insert_at_insertion_point(&mut self, chars: &[u32]) -> bool {
+        let Some(at) = self.insertion_point else { return false };
+        if at > self.chars.len() {
+            return false;
+        }
+        let mut normalized: Vec<u32> = Vec::new();
+        let mut after_cr = false;
+        for &c in chars {
+            if c == 0x0D {
+                normalized.push(0x0A);
+                after_cr = true;
+            } else {
+                if !(c == 0x0A && after_cr) {
+                    normalized.push(c);
+                }
+                after_cr = false;
+            }
+        }
+        let mut tail: Vec<u32> = Vec::new();
+        tail.extend_from_slice(&self.chars[at..]);
+        self.chars.truncate(at);
+        self.chars.extend_from_slice(&normalized);
+        self.chars.extend_from_slice(&tail);
+        self.insertion_point = Some(at + normalized.len());
+        let mut i = 0;
+        while i < self.saved.len() {
+            if let Some(p) = self.saved[i] {
+                if p >= at {
+                    self.saved[i] = Some(p + normalized.len());
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// A script end tag: saves the insertion point and defines it just before the next input character.
+    pub fn save_and_set_insertion_point(&mut self) {
+        self.saved.push(self.insertion_point);
+        self.insertion_point = Some(self.pos);
+    }
+
+    /// Restores the insertion point that the matching script end tag saved; false if none was saved.
+    pub fn restore_insertion_point(&mut self) -> bool {
+        match self.saved.pop() {
+            Some(p) => {
+                self.insertion_point = p;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the tokenizer has consumed everything up to the insertion point.
+    pub fn at_insertion_point(&self) -> bool {
+        match self.insertion_point {
+            Some(at) => self.pos >= at,
+            None => false,
+        }
+    }
+
+    /// Bounds the tokenizer by the insertion point (`nested`), as the nested tokenizer of document.write runs.
+    pub fn limit_to_insertion_point(&mut self, nested: bool) {
+        self.nested_limit = nested;
+    }
+}

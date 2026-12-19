@@ -92,6 +92,7 @@ def parse_dat(text):
     return [{
         "description": c.get("description"),
         "data": c.get("data", ""),
+        "document": c.get("document", ""),
         "fragment": c.get("document-fragment"),
         "script_off": "script-off" in c,
     } for c in cases]

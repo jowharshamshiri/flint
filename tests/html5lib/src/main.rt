@@ -1,0 +1,412 @@
+//! Parses the html5lib tree-construction cases that tests/html5lib/html5lib_test.py sends, and writes back each
+//! tree as WPT's html/syntax/parsing/resources/test.js serializes it, for comparison with the case's #document.
+//!
+//! Each case is one frame of wire::frame on standard input: a byte that is 1 when scripting is enabled, a byte
+//! that is 0 for a document and 1 for a fragment; for a fragment, a byte for the context element's namespace (0
+//! HTML, 1 SVG, 2 MathML), the context element's local name as a 4-byte big-endian length and its bytes; then the
+//! input's UTF-8 to the end. Each answer is one frame on standard output: 1 and the serialized tree as UTF-8, or 0
+//! and the name of the exception that parsing threw.
+//!
+//! A document is parsed as navigation parses one: its bytes fed to a document's parser, which runs to the end;
+//! a script element that the parser yields is reported done at once (scripts do not run here). A fragment is
+//! parsed by the HTML fragment parsing algorithm with the context element as target, as innerHTML's setter does,
+//! in a no-quirks HTML document.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use dom::name::{self, DomString, Namespace};
+use dom::node::{Dom, Exception, Kind, NodeId};
+use html::elements::Elements;
+use html::parser::{self, Parser, Yield};
+use std::os::linux;
+use std::vec::Vec;
+use wire::frame::{self, Frames};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const EINTR: isize = -4;
+
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(OUTPUT, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+/// UTF-8 of a DOMString; a lone surrogate becomes U+FFFD.
+fn push_utf8(out: &mut Vec<u8>, text: &[u16]) {
+    let points = parser::code_points(text);
+    for c in points {
+        let c = if c >= 0xD800 && c <= 0xDFFF { 0xFFFD } else { c };
+        if c < 0x80 {
+            out.push(c as u8);
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else if c < 0x10000 {
+            out.push((0xE0 | (c >> 12)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else {
+            out.push((0xF0 | (c >> 18)) as u8);
+            out.push((0x80 | ((c >> 12) & 0x3F)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        }
+    }
+}
+
+fn owned(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(text);
+    out
+}
+
+/// The exception's variant, for the driver's report.
+fn exception_name(e: Exception) -> &'static [u8] {
+    match e {
+        Exception::HierarchyRequest => b"HierarchyRequest",
+        Exception::NotFound => b"NotFound",
+        Exception::InvalidCharacter => b"InvalidCharacter",
+        Exception::Namespace => b"Namespace",
+        Exception::NotSupported => b"NotSupported",
+        Exception::InvalidState => b"InvalidState",
+        Exception::IndexSize => b"IndexSize",
+        Exception::Syntax => b"Syntax",
+        Exception::InUseAttribute => b"InUseAttribute",
+        Exception::WrongDocument => b"WrongDocument",
+        Exception::ResourceLimit => b"ResourceLimit",
+        Exception::Stale => b"Stale",
+        Exception::Corrupt => b"Corrupt",
+    }
+}
+
+fn push_ascii(out: &mut Vec<u8>, text: &[u8]) {
+    out.extend_from_slice(text);
+}
+
+/// test.js's PREFIXES: the prefix it prints for a namespace.
+fn prefix_of(namespace: &Namespace) -> &'static [u8] {
+    match namespace {
+        Namespace::Html => b"html",
+        Namespace::MathMl => b"math",
+        Namespace::Svg => b"svg",
+        Namespace::XLink => b"xlink",
+        Namespace::Xml => b"xml",
+        Namespace::Xmlns => b"xmlns",
+        _ => b"undefined",
+    }
+}
+
+/// Whether `a` sorts before `b` as JavaScript compares strings: by code unit.
+fn less(a: &[u16], b: &[u16]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+fn pad(out: &mut Vec<u8>, count: usize) {
+    let mut i = 0;
+    while i < count {
+        out.push(b' ');
+        i += 1;
+    }
+}
+
+/// test.js's serializeTree of `root`, after `root.normalize()`.
+fn serialize(dom: &mut Dom, root: NodeId) -> Result<Vec<u8>, Exception> {
+    dom.normalize(root)?;
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    // (node, depth), visited in tree order; a template's contents come after its "content" line.
+    let mut work: Vec<(NodeId, usize)> = Vec::new();
+    work.push((root, 0));
+    while let Some((node, depth)) = work.pop() {
+        let line_pad = if depth > 0 { 2 * depth - 1 } else { 0 };
+        let inner_pad = 2 * depth + 1;
+        let n = dom.node(node)?.clone();
+        let mut children: Vec<(NodeId, usize)> = Vec::new();
+        match &n.kind {
+            Kind::Doctype { name: doctype_name, public_id, system_id } => {
+                let mut line: Vec<u8> = Vec::new();
+                line.push(b'|');
+                pad(&mut line, line_pad);
+                if doctype_name.len() > 0 {
+                    push_ascii(&mut line, b"<!DOCTYPE ");
+                    push_utf8(&mut line, doctype_name);
+                    if public_id.len() > 0 || system_id.len() > 0 {
+                        push_ascii(&mut line, b" \"");
+                        push_utf8(&mut line, public_id);
+                        push_ascii(&mut line, b"\" \"");
+                        push_utf8(&mut line, system_id);
+                        push_ascii(&mut line, b"\"");
+                    }
+                    push_ascii(&mut line, b">");
+                } else {
+                    push_ascii(&mut line, b"<!DOCTYPE >");
+                }
+                lines.push(line);
+            }
+            Kind::Document(_) => lines.push(owned(b"#document")),
+            Kind::Fragment { .. } => lines.push(owned(b"#document-fragment")),
+            Kind::Comment(data) => {
+                let mut line: Vec<u8> = Vec::new();
+                line.push(b'|');
+                pad(&mut line, line_pad);
+                push_ascii(&mut line, b"<!-- ");
+                push_utf8(&mut line, data);
+                push_ascii(&mut line, b" -->");
+                lines.push(line);
+            }
+            Kind::ProcessingInstruction { target, data } => {
+                let mut line: Vec<u8> = Vec::new();
+                line.push(b'|');
+                pad(&mut line, line_pad);
+                push_ascii(&mut line, b"<?");
+                push_utf8(&mut line, target);
+                push_ascii(&mut line, b" ");
+                push_utf8(&mut line, data);
+                push_ascii(&mut line, b"?>");
+                lines.push(line);
+            }
+            Kind::Text(data) => {
+                let mut line: Vec<u8> = Vec::new();
+                line.push(b'|');
+                pad(&mut line, line_pad);
+                push_ascii(&mut line, b"\"");
+                push_utf8(&mut line, data);
+                push_ascii(&mut line, b"\"");
+                lines.push(line);
+            }
+            Kind::Element(e) => {
+                if dom.get_attribute(node, &name::ascii(b"data-skip"))?.is_some() {
+                    continue;
+                }
+                let mut line: Vec<u8> = Vec::new();
+                line.push(b'|');
+                pad(&mut line, line_pad);
+                line.push(b'<');
+                if !e.namespace.is_html() {
+                    push_ascii(&mut line, prefix_of(&e.namespace));
+                    line.push(b' ');
+                }
+                push_utf8(&mut line, &e.local);
+                line.push(b'>');
+                lines.push(line);
+                let mut attributes: Vec<(DomString, DomString)> = Vec::new();
+                for a in &e.attributes {
+                    let mut shown: DomString = Vec::new();
+                    if !a.namespace.is_none() {
+                        shown.extend_from_slice(&name::ascii(prefix_of(&a.namespace)));
+                        shown.push(0x20);
+                    }
+                    shown.extend_from_slice(&a.local);
+                    attributes.push((shown, name::copy(&a.value)));
+                }
+                // Insertion sort by name, stable as Array.prototype.sort is.
+                let mut i = 1;
+                while i < attributes.len() {
+                    let mut j = i;
+                    while j > 0 && less(&attributes[j].0, &attributes[j - 1].0) {
+                        attributes.swap(j, j - 1);
+                        j -= 1;
+                    }
+                    i += 1;
+                }
+                for (shown, value) in &attributes {
+                    let mut line: Vec<u8> = Vec::new();
+                    line.push(b'|');
+                    pad(&mut line, inner_pad);
+                    push_utf8(&mut line, shown);
+                    push_ascii(&mut line, b"=\"");
+                    push_utf8(&mut line, value);
+                    line.push(b'"');
+                    lines.push(line);
+                }
+                if e.is_html(b"template") {
+                    let mut line: Vec<u8> = Vec::new();
+                    line.push(b'|');
+                    pad(&mut line, inner_pad);
+                    push_ascii(&mut line, b"content");
+                    lines.push(line);
+                    if let Some(contents) = e.template_contents {
+                        for &c in &dom.node(contents)?.children {
+                            children.push((c, depth + 2));
+                        }
+                    }
+                }
+            }
+            Kind::Released => return Err(Exception::Stale),
+        }
+        for &c in &n.children {
+            children.push((c, depth + 1));
+        }
+        let mut i = children.len();
+        while i > 0 {
+            i -= 1;
+            work.push(children[i]);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    for line in lines {
+        if !first {
+            out.push(b'\n');
+        }
+        first = false;
+        out.extend_from_slice(&line);
+    }
+    Ok(out)
+}
+
+/// Parses `data` as a document.
+fn parse_document(dom: &mut Dom, data: &[u8], scripting: bool) -> Result<NodeId, Exception> {
+    let document = dom.create_document(true, b"text/html")?;
+    let mut parser = Parser::for_document(document, scripting);
+    let mut elements = Elements::new();
+    parser.feed(data);
+    parser.end();
+    loop {
+        match parser.run(dom, &mut elements)? {
+            Yield::Done => {
+                // The microtasks that parsing queued run before the test reads the tree.
+                elements.run_microtasks(dom, &[])?;
+                return Ok(document);
+            }
+            Yield::Script(_) => parser.script_done()?,
+            Yield::NeedInput => return Err(Exception::Corrupt),
+        }
+    }
+}
+
+/// Parses `data` as innerHTML of a new element named `local` in `namespace`.
+fn parse_fragment(dom: &mut Dom, namespace: Namespace, local: &[u8], data: &[u8], scripting: bool) -> Result<NodeId, Exception> {
+    let document = dom.create_document(true, b"text/html")?;
+    let prefix = match namespace {
+        Namespace::Svg => Some(name::ascii(b"svg")),
+        Namespace::MathMl => Some(name::ascii(b"math")),
+        _ => None,
+    };
+    let context = dom.create_element(document, namespace, prefix, name::ascii(local))?;
+    let text = utf16_of_utf8(data);
+    let mut elements = Elements::new();
+    let fragment = parser::parse_fragment(dom, &mut elements, context, &text, scripting)?;
+    elements.run_microtasks(dom, &[])?;
+    Ok(fragment)
+}
+
+/// UTF-16 of UTF-8 bytes (the driver sends well-formed UTF-8).
+fn utf16_of_utf8(bytes: &[u8]) -> DomString {
+    let mut out: DomString = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as u32;
+        let (c, n) = if b < 0x80 {
+            (b, 1)
+        } else if b >= 0xC0 && b < 0xE0 && i + 1 < bytes.len() {
+            (((b & 0x1F) << 6) | (bytes[i + 1] as u32 & 0x3F), 2)
+        } else if b >= 0xE0 && b < 0xF0 && i + 2 < bytes.len() {
+            (((b & 0x0F) << 12) | ((bytes[i + 1] as u32 & 0x3F) << 6) | (bytes[i + 2] as u32 & 0x3F), 3)
+        } else if b >= 0xF0 && i + 3 < bytes.len() {
+            (((b & 0x07) << 18) | ((bytes[i + 1] as u32 & 0x3F) << 12) | ((bytes[i + 2] as u32 & 0x3F) << 6) | (bytes[i + 3] as u32 & 0x3F), 4)
+        } else {
+            (0xFFFD, 1)
+        };
+        if c >= 0x10000 {
+            let v = c - 0x10000;
+            out.push((0xD800 + (v >> 10)) as u16);
+            out.push((0xDC00 + (v & 0x3FF)) as u16);
+        } else {
+            out.push(c as u16);
+        }
+        i += n;
+    }
+    out
+}
+
+fn run(case: &[u8]) -> Option<Vec<u8>> {
+    if case.len() < 2 {
+        return None;
+    }
+    let scripting = case[0] == 1;
+    let mut dom = Dom::new();
+    let result = if case[1] == 0 {
+        match parse_document(&mut dom, &case[2..], scripting) {
+            Ok(document) => serialize(&mut dom, document),
+            Err(e) => Err(e),
+        }
+    } else {
+        if case.len() < 7 {
+            return None;
+        }
+        let namespace = match case[2] {
+            1 => Namespace::Svg,
+            2 => Namespace::MathMl,
+            _ => Namespace::Html,
+        };
+        let length = ((case[3] as usize) << 24) | ((case[4] as usize) << 16) | ((case[5] as usize) << 8) | case[6] as usize;
+        if case.len() - 7 < length {
+            return None;
+        }
+        let local = &case[7..7 + length];
+        let data = &case[7 + length..];
+        match parse_fragment(&mut dom, namespace, local, data, scripting) {
+            Ok(fragment) => serialize(&mut dom, fragment),
+            Err(e) => Err(e),
+        }
+    };
+    let mut out: Vec<u8> = Vec::new();
+    match result {
+        Ok(text) => {
+            out.push(1);
+            out.extend_from_slice(&text);
+        }
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(exception_name(e));
+        }
+    }
+    Some(out)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut frames = Frames::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let got = linux::read(INPUT, &mut buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == 0 {
+            return if frames.between() { 0 } else { 2 };
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return 1;
+        }
+        if !frames.push(&buffer[..got as usize]) {
+            return 2;
+        }
+        while let Some(body) = frames.next() {
+            let Some(reply) = run(body.as_slice()) else { return 2 };
+            let Some(framed) = frame::frame(reply.as_slice()) else { return 2 };
+            if !write_all(framed.as_slice()) {
+                return 1;
+            }
+        }
+    }
+}

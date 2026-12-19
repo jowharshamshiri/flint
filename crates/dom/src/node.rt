@@ -1,0 +1,686 @@
+//! The node tree's store: every node of a page's documents, in one arena (docs/specification.md §6 DOM, §7 Node).
+//!
+//! A node's id is its index in the arena. An id is never reused while the store lives, so a handle that outlives
+//! its node finds it released, not another node. Each node records its parent, its children in order and its
+//! node document; mutation (mutate.rt) keeps the tree acyclic and every node of a tree in one node document.
+//!
+//! Walks that follow parent links or descend a tree carry fuel: an ancestor walk at most the depth limit, a tree
+//! walk at most the number of nodes. A walk that runs out of fuel has met a cycle, which the invariants rule out;
+//! it reports `Exception::Corrupt` rather than looping.
+
+use crate::name::{self, DomString, Namespace};
+use std::vec::Vec;
+
+pub type NodeId = usize;
+
+/// The limits of §11 that the tree enforces.
+pub const MAX_LIVE_NODES: usize = 100000;
+pub const MAX_DEPTH: usize = 256;
+
+/// The DOMException names that DOM operations throw, and the two failures of the store itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exception {
+    HierarchyRequest,
+    NotFound,
+    InvalidCharacter,
+    Namespace,
+    NotSupported,
+    InvalidState,
+    IndexSize,
+    Syntax,
+    InUseAttribute,
+    WrongDocument,
+    /// Creating the node or inserting it would pass a limit of §11: the generation cannot go on (RESOURCE_LIMIT).
+    ResourceLimit,
+    /// The id names no node, or one that was released.
+    Stale,
+    /// A walk met a cycle, or a link that names no node: the tree's invariants do not hold.
+    Corrupt,
+}
+
+impl Exception {
+    /// The DOMException's name, as script sees it.
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Exception::HierarchyRequest => b"HierarchyRequestError",
+            Exception::NotFound => b"NotFoundError",
+            Exception::InvalidCharacter => b"InvalidCharacterError",
+            Exception::Namespace => b"NamespaceError",
+            Exception::NotSupported => b"NotSupportedError",
+            Exception::InvalidState => b"InvalidStateError",
+            Exception::IndexSize => b"IndexSizeError",
+            Exception::Syntax => b"SyntaxError",
+            Exception::InUseAttribute => b"InUseAttributeError",
+            Exception::WrongDocument => b"WrongDocumentError",
+            Exception::ResourceLimit => b"QuotaExceededError",
+            Exception::Stale => b"InvalidStateError",
+            Exception::Corrupt => b"InvalidStateError",
+        }
+    }
+}
+
+impl From<name::NameError> for Exception {
+    fn from(error: name::NameError) -> Exception {
+        match error {
+            name::NameError::InvalidCharacter => Exception::InvalidCharacter,
+            name::NameError::Namespace => Exception::Namespace,
+        }
+    }
+}
+
+/// A document's mode (DOM Standard, "Interface Document").
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    NoQuirks,
+    LimitedQuirks,
+    Quirks,
+}
+
+/// An attribute of an element.
+#[derive(Clone, Drop)]
+pub struct Attribute {
+    pub namespace: Namespace,
+    pub prefix: Option<DomString>,
+    pub local: DomString,
+    pub value: DomString,
+}
+
+impl Attribute {
+    pub fn qualified_name(&self) -> DomString {
+        name::qualified_name(&self.prefix, &self.local)
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Element {
+    pub namespace: Namespace,
+    pub prefix: Option<DomString>,
+    pub local: DomString,
+    /// In the order they were added.
+    pub attributes: Vec<Attribute>,
+    /// For a `template` element of the HTML namespace, its template contents: a fragment whose node document is
+    /// the template's appropriate template contents owner document.
+    pub template_contents: Option<NodeId>,
+    /// The form owner that the HTML parser set for a form-associated element, if any.
+    pub form_owner: Option<NodeId>,
+}
+
+impl Element {
+    /// Whether the element is `local` of the HTML namespace.
+    pub fn is_html(&self, local: &[u8]) -> bool {
+        self.namespace.is_html() && name::is(&self.local, local)
+    }
+
+    /// The HTML-uppercased qualified name, as `tagName` gives it for an HTML element in an HTML document.
+    pub fn qualified_name(&self) -> DomString {
+        name::qualified_name(&self.prefix, &self.local)
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Document {
+    pub mode: Mode,
+    /// An HTML document, as opposed to an XML document.
+    pub html: bool,
+    /// The content type, as ASCII.
+    pub content_type: Vec<u8>,
+    /// Whether the document was created by the HTML parser for a template's contents or a fragment, so that it
+    /// has no browsing context (the HTML Standard's inert documents).
+    pub inert: bool,
+    /// The document that template contents created from this document are owned by.
+    pub template_owner: Option<NodeId>,
+}
+
+/// What a node is (DOM Standard, "Node tree"). The HTML Standard's parser makes ProcessingInstruction nodes too,
+/// so the kinds go beyond §7's list by that one.
+#[derive(Clone, Drop)]
+pub enum Kind {
+    Document(Document),
+    Doctype { name: DomString, public_id: DomString, system_id: DomString },
+    Element(Element),
+    Text(DomString),
+    Comment(DomString),
+    ProcessingInstruction { target: DomString, data: DomString },
+    /// A DocumentFragment. `host` is the template element whose contents it is, if any.
+    Fragment { host: Option<NodeId> },
+    /// A node that the host released: its id stays taken.
+    Released,
+}
+
+/// The nodeType values of the DOM Standard.
+pub const ELEMENT_NODE: u16 = 1;
+pub const TEXT_NODE: u16 = 3;
+pub const PROCESSING_INSTRUCTION_NODE: u16 = 7;
+pub const COMMENT_NODE: u16 = 8;
+pub const DOCUMENT_NODE: u16 = 9;
+pub const DOCUMENT_TYPE_NODE: u16 = 10;
+pub const DOCUMENT_FRAGMENT_NODE: u16 = 11;
+
+#[derive(Clone, Drop)]
+pub struct Node {
+    pub kind: Kind,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    /// The node document; a document is its own.
+    pub document: NodeId,
+}
+
+impl Node {
+    pub fn node_type(&self) -> u16 {
+        match &self.kind {
+            Kind::Document(_) => DOCUMENT_NODE,
+            Kind::Doctype { .. } => DOCUMENT_TYPE_NODE,
+            Kind::Element(_) => ELEMENT_NODE,
+            Kind::Text(_) => TEXT_NODE,
+            Kind::Comment(_) => COMMENT_NODE,
+            Kind::ProcessingInstruction { .. } => PROCESSING_INSTRUCTION_NODE,
+            Kind::Fragment { .. } => DOCUMENT_FRAGMENT_NODE,
+            Kind::Released => 0,
+        }
+    }
+
+    pub fn is_element(&self) -> bool {
+        match &self.kind {
+            Kind::Element(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        match &self.kind {
+            Kind::Text(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_document(&self) -> bool {
+        match &self.kind {
+            Kind::Document(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_doctype(&self) -> bool {
+        match &self.kind {
+            Kind::Doctype { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_fragment(&self) -> bool {
+        match &self.kind {
+            Kind::Fragment { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Text, Comment and ProcessingInstruction: the CharacterData nodes.
+    pub fn is_character_data(&self) -> bool {
+        match &self.kind {
+            Kind::Text(_) | Kind::Comment(_) | Kind::ProcessingInstruction { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn element(&self) -> Option<&Element> {
+        match &self.kind {
+            Kind::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The data of a CharacterData node.
+    pub fn data(&self) -> Option<&DomString> {
+        match &self.kind {
+            Kind::Text(d) | Kind::Comment(d) => Some(d),
+            Kind::ProcessingInstruction { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Whether the node is the HTML element `local`.
+    pub fn is_html_element(&self, local: &[u8]) -> bool {
+        match &self.kind {
+            Kind::Element(e) => e.is_html(local),
+            _ => false,
+        }
+    }
+}
+
+fn bytes(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(text);
+    out
+}
+
+/// Every node of a page's documents.
+#[derive(Drop)]
+pub struct Dom {
+    pub(crate) nodes: Vec<Node>,
+    /// Nodes created and not released.
+    live: usize,
+    /// Mutation observers' registrations and queued records (observe.rt).
+    pub(crate) observers: crate::observe::Observers,
+    /// Iterators whose reference must follow removals (traversal.rt).
+    pub(crate) iterators: crate::traversal::Iterators,
+    /// Steps recorded for the host (mutate.rt).
+    pub(crate) effects: Vec<crate::mutate::Effect>,
+}
+
+impl Dom {
+    pub fn new() -> Dom {
+        Dom {
+            nodes: Vec::new(),
+            live: 0,
+            observers: crate::observe::Observers::new(),
+            iterators: crate::traversal::Iterators::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    /// How many nodes are live.
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    /// The node `id`.
+    pub fn node(&self, id: NodeId) -> Result<&Node, Exception> {
+        match self.nodes.get(id) {
+            Some(node) => match &node.kind {
+                Kind::Released => Err(Exception::Stale),
+                _ => Ok(node),
+            },
+            None => Err(Exception::Stale),
+        }
+    }
+
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> Result<&mut Node, Exception> {
+        match self.nodes.get_mut(id) {
+            Some(node) => match &node.kind {
+                Kind::Released => Err(Exception::Stale),
+                _ => Ok(node),
+            },
+            None => Err(Exception::Stale),
+        }
+    }
+
+    /// The element `id`; NotSupported if it is not an element.
+    pub fn element(&self, id: NodeId) -> Result<&Element, Exception> {
+        match &self.node(id)?.kind {
+            Kind::Element(e) => Ok(e),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    pub(crate) fn element_mut(&mut self, id: NodeId) -> Result<&mut Element, Exception> {
+        match &mut self.node_mut(id)?.kind {
+            Kind::Element(e) => Ok(e),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    pub fn document_data(&self, id: NodeId) -> Result<&Document, Exception> {
+        match &self.node(id)?.kind {
+            Kind::Document(d) => Ok(d),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    pub fn document_data_mut(&mut self, id: NodeId) -> Result<&mut Document, Exception> {
+        match &mut self.node_mut(id)?.kind {
+            Kind::Document(d) => Ok(d),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    /// Adds a node; ResourceLimit once MAX_LIVE_NODES are live.
+    fn add(&mut self, kind: Kind, document: Option<NodeId>) -> Result<NodeId, Exception> {
+        if self.live >= MAX_LIVE_NODES {
+            return Err(Exception::ResourceLimit);
+        }
+        let id = self.nodes.len();
+        let owner = match document {
+            Some(d) => {
+                if !self.node(d)?.is_document() {
+                    return Err(Exception::Corrupt);
+                }
+                d
+            }
+            None => id,
+        };
+        self.nodes.push(Node { kind, parent: None, children: Vec::new(), document: owner });
+        self.live += 1;
+        Ok(id)
+    }
+
+    /// A new document.
+    pub fn create_document(&mut self, html: bool, content_type: &[u8]) -> Result<NodeId, Exception> {
+        self.add(Kind::Document(Document { mode: Mode::NoQuirks, html, content_type: bytes(content_type), inert: false, template_owner: None }), None)
+    }
+
+    /// A new element in `document`, its names taken as given (the parser's "create an element", and the DOM
+    /// methods once they have validated the names).
+    pub fn create_element(&mut self, document: NodeId, namespace: Namespace, prefix: Option<DomString>, local: DomString)
+        -> Result<NodeId, Exception>
+    {
+        let is_template = namespace.is_html() && name::is(&local, b"template");
+        let id = self.add(Kind::Element(Element {
+            namespace,
+            prefix,
+            local,
+            attributes: Vec::new(),
+            template_contents: None,
+            form_owner: None,
+        }), Some(document))?;
+        if is_template {
+            let owner = self.template_contents_owner(document)?;
+            let contents = self.add(Kind::Fragment { host: Some(id) }, Some(owner))?;
+            self.element_mut(id)?.template_contents = Some(contents);
+        }
+        Ok(id)
+    }
+
+    /// The HTML Standard's "appropriate template contents owner document" of `document`.
+    pub fn template_contents_owner(&mut self, document: NodeId) -> Result<NodeId, Exception> {
+        let data = self.document_data(document)?;
+        if data.inert {
+            return Ok(document);
+        }
+        if let Some(owner) = data.template_owner {
+            return Ok(owner);
+        }
+        let html = data.html;
+        let owner = self.add(Kind::Document(Document {
+            mode: Mode::NoQuirks,
+            html,
+            content_type: bytes(if html { b"text/html" } else { b"application/xml" }),
+            inert: true,
+            template_owner: None,
+        }), None)?;
+        self.document_data_mut(document)?.template_owner = Some(owner);
+        Ok(owner)
+    }
+
+    pub fn create_text(&mut self, document: NodeId, data: DomString) -> Result<NodeId, Exception> {
+        self.add(Kind::Text(data), Some(document))
+    }
+
+    pub fn create_comment(&mut self, document: NodeId, data: DomString) -> Result<NodeId, Exception> {
+        self.add(Kind::Comment(data), Some(document))
+    }
+
+    pub fn create_processing_instruction(&mut self, document: NodeId, target: DomString, data: DomString)
+        -> Result<NodeId, Exception>
+    {
+        self.add(Kind::ProcessingInstruction { target, data }, Some(document))
+    }
+
+    pub fn create_doctype(&mut self, document: NodeId, name: DomString, public_id: DomString, system_id: DomString)
+        -> Result<NodeId, Exception>
+    {
+        self.add(Kind::Doctype { name, public_id, system_id }, Some(document))
+    }
+
+    pub fn create_fragment(&mut self, document: NodeId) -> Result<NodeId, Exception> {
+        self.add(Kind::Fragment { host: None }, Some(document))
+    }
+
+    /// Releases a node that nothing references any more (the host's collector decides that). It must have no
+    /// parent and no children; its id stays taken.
+    pub fn release(&mut self, id: NodeId) -> Result<(), Exception> {
+        let node = self.node(id)?;
+        if node.parent.is_some() || node.children.len() != 0 {
+            return Err(Exception::InvalidState);
+        }
+        self.node_mut(id)?.kind = Kind::Released;
+        if self.live > 0 {
+            self.live -= 1;
+        }
+        Ok(())
+    }
+
+    pub fn parent(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        Ok(self.node(id)?.parent)
+    }
+
+    pub fn children(&self, id: NodeId) -> Result<&Vec<NodeId>, Exception> {
+        Ok(&self.node(id)?.children)
+    }
+
+    pub fn node_document(&self, id: NodeId) -> Result<NodeId, Exception> {
+        Ok(self.node(id)?.document)
+    }
+
+    /// The index of `child` among its parent's children.
+    pub fn index(&self, child: NodeId) -> Result<usize, Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(0) };
+        let siblings = &self.node(parent)?.children;
+        let mut i = 0;
+        while i < siblings.len() {
+            if siblings[i] == child {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(Exception::Corrupt)
+    }
+
+    pub fn first_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        let children = &self.node(id)?.children;
+        Ok(if children.len() > 0 { Some(children[0]) } else { None })
+    }
+
+    pub fn last_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        let children = &self.node(id)?.children;
+        Ok(if children.len() > 0 { Some(children[children.len() - 1]) } else { None })
+    }
+
+    pub fn previous_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        let Some(parent) = self.node(id)?.parent else { return Ok(None) };
+        let at = self.index(id)?;
+        let siblings = &self.node(parent)?.children;
+        Ok(if at > 0 && at - 1 < siblings.len() { Some(siblings[at - 1]) } else { None })
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        let Some(parent) = self.node(id)?.parent else { return Ok(None) };
+        let at = self.index(id)?;
+        let siblings = &self.node(parent)?.children;
+        Ok(if at + 1 < siblings.len() { Some(siblings[at + 1]) } else { None })
+    }
+
+    /// The root: the furthest ancestor.
+    pub fn root(&self, id: NodeId) -> Result<NodeId, Exception> {
+        let mut at = id;
+        let mut fuel = MAX_DEPTH + 2;
+        loop {
+            match self.node(at)?.parent {
+                None => return Ok(at),
+                Some(p) => {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    at = p;
+                }
+            }
+        }
+    }
+
+    /// Whether the node's root is a document.
+    pub fn is_connected(&self, id: NodeId) -> Result<bool, Exception> {
+        let root = self.root(id)?;
+        Ok(self.node(root)?.is_document())
+    }
+
+    /// The number of ancestors of `id`.
+    pub fn depth(&self, id: NodeId) -> Result<usize, Exception> {
+        let mut at = id;
+        let mut depth = 0;
+        loop {
+            match self.node(at)?.parent {
+                None => return Ok(depth),
+                Some(p) => {
+                    if depth > MAX_DEPTH + 1 {
+                        return Err(Exception::Corrupt);
+                    }
+                    depth += 1;
+                    at = p;
+                }
+            }
+        }
+    }
+
+    /// Whether `ancestor` is `id` or one of its ancestors.
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> Result<bool, Exception> {
+        let mut at = id;
+        let mut fuel = MAX_DEPTH + 2;
+        loop {
+            if at == ancestor {
+                return Ok(true);
+            }
+            match self.node(at)?.parent {
+                None => return Ok(false),
+                Some(p) => {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    at = p;
+                }
+            }
+        }
+    }
+
+    /// The DOM Standard's host-including inclusive ancestor: an inclusive ancestor, or an inclusive ancestor of the
+    /// host of a template's contents that is the root.
+    pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> Result<bool, Exception> {
+        let mut at = id;
+        let mut fuel = 2 * (MAX_DEPTH + 2) + self.nodes.len();
+        loop {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if at == ancestor {
+                return Ok(true);
+            }
+            let node = self.node(at)?;
+            match node.parent {
+                Some(p) => at = p,
+                None => match &node.kind {
+                    Kind::Fragment { host: Some(h) } => at = *h,
+                    _ => return Ok(false),
+                },
+            }
+        }
+    }
+
+    /// The node after `id` in tree order within the subtree of `root`, if any.
+    pub fn following(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception> {
+        if let Some(first) = self.first_child(id)? {
+            return Ok(Some(first));
+        }
+        self.following_skipping_children(id, root)
+    }
+
+    /// The node after `id` and its descendants in tree order within the subtree of `root`, if any.
+    pub fn following_skipping_children(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception> {
+        let mut at = id;
+        let mut fuel = MAX_DEPTH + 2;
+        loop {
+            if at == root {
+                return Ok(None);
+            }
+            if let Some(next) = self.next_sibling(at)? {
+                return Ok(Some(next));
+            }
+            match self.node(at)?.parent {
+                None => return Ok(None),
+                Some(p) => {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    at = p;
+                }
+            }
+        }
+    }
+
+    /// The node before `id` in tree order, if any, without leaving the subtree of `root`.
+    pub fn preceding(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception> {
+        if id == root {
+            return Ok(None);
+        }
+        let Some(previous) = self.previous_sibling(id)? else { return self.parent(id) };
+        let mut at = previous;
+        let mut fuel = MAX_DEPTH + 2;
+        loop {
+            match self.last_child(at)? {
+                None => return Ok(Some(at)),
+                Some(last) => {
+                    if fuel == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    fuel -= 1;
+                    at = last;
+                }
+            }
+        }
+    }
+
+    /// The inclusive descendants of `root` in tree order.
+    pub fn subtree(&self, root: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut out: Vec<NodeId> = Vec::new();
+        let mut at = Some(root);
+        let mut fuel = self.nodes.len() + 1;
+        while let Some(node) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            out.push(node);
+            at = self.following(node, root)?;
+        }
+        Ok(out)
+    }
+
+    /// The height of the subtree of `root`: 1 for a node without children.
+    pub fn height(&self, root: NodeId) -> Result<usize, Exception> {
+        let base = self.depth(root)?;
+        let mut highest = 0;
+        for node in self.subtree(root)? {
+            let d = self.depth(node)?;
+            if d >= base && d - base + 1 > highest {
+                highest = d - base + 1;
+            }
+        }
+        Ok(highest)
+    }
+
+    /// The first element child.
+    pub fn first_element_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception> {
+        for &child in &self.node(id)?.children {
+            if self.node(child)?.is_element() {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The document element: the document's element child.
+    pub fn document_element(&self, document: NodeId) -> Result<Option<NodeId>, Exception> {
+        self.first_element_child(document)
+    }
+
+    /// The document's doctype child.
+    pub fn doctype(&self, document: NodeId) -> Result<Option<NodeId>, Exception> {
+        for &child in &self.node(document)?.children {
+            if self.node(child)?.is_doctype() {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
+    }
+}

@@ -1,0 +1,1291 @@
+//! The tree construction stage's state and the algorithms its insertion modes share (HTML Standard, "Tree
+//! construction": creating and inserting nodes, the stack of open elements, the list of active formatting
+//! elements, the adoption agency algorithm). The insertion modes themselves are in modes.rt.
+//!
+//! This parser has no sanitizer configuration and creates no shadow roots: the profile leaves out the Sanitizer
+//! API and Shadow DOM (docs/conformance.md), so "sanitizer action" is always "Keep", a template with
+//! shadowrootmode is a plain template, and the insertion target redirection map holds only the fragment parser's
+//! root.
+
+use crate::tokenizer::{Attribute, Doctype, Tag};
+use dom::name::{self, DomString, Namespace};
+use dom::node::{Attribute as DomAttribute, Dom, Exception, Mode as QuirksMode, NodeId};
+use std::vec::Vec;
+
+/// The insertion modes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Initial,
+    BeforeHtml,
+    BeforeHead,
+    InHead,
+    InHeadNoscript,
+    AfterHead,
+    InBody,
+    Text,
+    InTable,
+    InTableText,
+    InCaption,
+    InColumnGroup,
+    InTableBody,
+    InRow,
+    InCell,
+    InTemplate,
+    AfterBody,
+    InFrameset,
+    AfterFrameset,
+    AfterAfterBody,
+    AfterAfterFrameset,
+}
+
+/// A token as the tree builder handles it: character tokens one at a time.
+#[derive(Clone, Drop)]
+pub enum Tok {
+    Char(u32),
+    Start(Tag),
+    End(Tag),
+    Comment(Vec<u32>),
+    Pi { target: Vec<u32>, data: Vec<u32> },
+    Doctype(Doctype),
+    Eof,
+}
+
+/// What handling a token leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// The token is handled.
+    Done,
+    /// Handle the token again, in the insertion mode that is now current.
+    Reprocess,
+    /// The parser popped a script element at its end tag: the host prepares it, then the parser goes on.
+    Script(NodeId),
+    /// The parser stopped ("stop parsing").
+    Stop,
+}
+
+/// An entry of the list of active formatting elements.
+#[derive(Clone, Drop)]
+pub enum Entry {
+    Marker,
+    Element { node: NodeId, tag: Tag },
+}
+
+/// An insertion location: a parent and the child to insert before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Location {
+    pub parent: NodeId,
+    pub before: Option<NodeId>,
+}
+
+/// What the parser keeps of a template element.
+#[derive(Clone, Copy)]
+pub(crate) struct TemplateState {
+    pub node: NodeId,
+    /// The template content namespace: true when it is the HTML namespace; otherwise `foreign` says which.
+    pub content_namespace: ContentNamespace,
+    pub insertion_target: Option<NodeId>,
+    pub start_marker: Option<NodeId>,
+    pub end_marker: Option<NodeId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContentNamespace {
+    Html,
+    Svg,
+    MathMl,
+}
+
+/// The bound on how deeply token handling may nest ("process the token using the rules for ...").
+pub const NESTING: u32 = 16;
+
+#[derive(Drop)]
+pub struct TreeBuilder {
+    /// The parser's Document.
+    pub document: NodeId,
+    pub mode: Mode,
+    pub original_mode: Mode,
+    pub template_modes: Vec<Mode>,
+    pub open: Vec<NodeId>,
+    pub active: Vec<Entry>,
+    pub head: Option<NodeId>,
+    pub form: Option<NodeId>,
+    pub frameset_ok: bool,
+    pub foster: bool,
+    /// Parser scripting disabled, as the standard names it.
+    pub scripting_disabled: bool,
+    /// The fragment context element.
+    pub context: Option<NodeId>,
+    /// The insertion target redirection map, as (key, location) pairs.
+    pub redirect: Vec<(NodeId, Location)>,
+    /// The pending text: where it goes, and its data.
+    pub pending_text: Option<(Location, DomString)>,
+    pub pending_table_chars: Vec<u32>,
+    /// The next token is ignored if it is a LF character token.
+    pub skip_newline: bool,
+    /// annotation-xml elements that are HTML integration points.
+    pub(crate) integration_points: Vec<NodeId>,
+    pub(crate) templates: Vec<TemplateState>,
+    /// Whether the parser cannot change the mode flag of the document is set.
+    pub cannot_change_mode: bool,
+    /// Whether the Document is an iframe srcdoc document.
+    pub srcdoc: bool,
+    /// The parser's script target document is the parser's Document (a fragment parser that runs no scripts).
+    pub script_target_is_document: bool,
+    /// Script elements whose "already started" the parser set.
+    pub(crate) already_started: Vec<NodeId>,
+    /// The tokenizer state that the token just handled switches to, if it switches it.
+    pub tokenizer_state: Option<crate::tokenizer::State>,
+}
+
+pub(crate) fn tag_is(name: &[u32], literal: &[u8]) -> bool {
+    if name.len() != literal.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() && i < literal.len() {
+        if name[i] != literal[i] as u32 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn tag_in(name: &[u32], literals: &[&[u8]]) -> bool {
+    for &l in literals {
+        if tag_is(name, l) {
+            return true;
+        }
+    }
+    false
+}
+
+/// UTF-16 of code points.
+pub(crate) fn utf16(chars: &[u32]) -> DomString {
+    let mut out: DomString = Vec::new();
+    for &c in chars {
+        if c >= 0x10000 && c <= 0x10FFFF {
+            let v = c - 0x10000;
+            out.push((0xD800 + (v >> 10)) as u16);
+            out.push((0xDC00 + (v & 0x3FF)) as u16);
+        } else if c < 0x10000 {
+            out.push(c as u16);
+        } else {
+            out.push(0xFFFD);
+        }
+    }
+    out
+}
+
+pub(crate) fn is_whitespace(c: u32) -> bool {
+    c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20
+}
+
+const SPECIAL_HTML: [&[u8]; 83] = [
+    b"address", b"applet", b"area", b"article", b"aside", b"base", b"basefont", b"bgsound", b"blockquote", b"body",
+    b"br", b"button", b"caption", b"center", b"col", b"colgroup", b"dd", b"details", b"dir", b"div", b"dl", b"dt",
+    b"embed", b"fieldset", b"figcaption", b"figure", b"footer", b"form", b"frame", b"frameset", b"h1", b"h2", b"h3",
+    b"h4", b"h5", b"h6", b"head", b"header", b"hgroup", b"hr", b"html", b"iframe", b"img", b"input", b"keygen",
+    b"li", b"link", b"listing", b"main", b"marquee", b"menu", b"meta", b"nav", b"noembed", b"noframes", b"noscript",
+    b"object", b"ol", b"p", b"param", b"plaintext", b"pre", b"script", b"search", b"section", b"select", b"source",
+    b"style", b"summary", b"table", b"tbody", b"td", b"template", b"textarea", b"tfoot", b"th", b"thead", b"title",
+    b"tr", b"track", b"ul", b"wbr", b"xmp",
+];
+
+pub(crate) const FORMATTING: [&[u8]; 14] = [
+    b"a", b"b", b"big", b"code", b"em", b"font", b"i", b"nobr", b"s", b"small", b"strike", b"strong", b"tt", b"u",
+];
+
+const SCOPE_HTML: [&[u8]; 10] = [
+    b"applet", b"caption", b"html", b"table", b"td", b"th", b"marquee", b"object", b"select", b"template",
+];
+
+const IMPLIED_END: [&[u8]; 10] = [b"dd", b"dt", b"li", b"optgroup", b"option", b"p", b"rb", b"rp", b"rt", b"rtc"];
+
+const IMPLIED_END_THOROUGH: [&[u8]; 18] = [
+    b"caption", b"colgroup", b"dd", b"dt", b"li", b"optgroup", b"option", b"p", b"rb", b"rp", b"rt", b"rtc",
+    b"tbody", b"td", b"tfoot", b"th", b"thead", b"tr",
+];
+
+/// The kinds of scope of "has an element in scope".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Default,
+    ListItem,
+    Button,
+    Table,
+}
+
+/// What a scope check looks for: one element, or any HTML element with one of some names.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    Node(NodeId),
+    Names(&'a [&'a [u8]]),
+}
+
+impl TreeBuilder {
+    pub fn new(document: NodeId) -> TreeBuilder {
+        TreeBuilder {
+            document,
+            mode: Mode::Initial,
+            original_mode: Mode::Initial,
+            template_modes: Vec::new(),
+            open: Vec::new(),
+            active: Vec::new(),
+            head: None,
+            form: None,
+            frameset_ok: true,
+            foster: false,
+            scripting_disabled: true,
+            context: None,
+            redirect: Vec::new(),
+            pending_text: None,
+            pending_table_chars: Vec::new(),
+            skip_newline: false,
+            integration_points: Vec::new(),
+            templates: Vec::new(),
+            cannot_change_mode: false,
+            srcdoc: false,
+            script_target_is_document: false,
+            already_started: Vec::new(),
+            tokenizer_state: None,
+        }
+    }
+
+    // ----- Elements and names -----
+
+    /// Whether `node` is the HTML element `local`.
+    pub(crate) fn is_html(&self, dom: &Dom, node: NodeId, local: &[u8]) -> Result<bool, Exception> {
+        Ok(dom.node(node)?.is_html_element(local))
+    }
+
+    pub(crate) fn is_html_in(&self, dom: &Dom, node: NodeId, locals: &[&[u8]]) -> Result<bool, Exception> {
+        let n = dom.node(node)?;
+        match n.element() {
+            Some(e) => {
+                if !e.namespace.is_html() {
+                    return Ok(false);
+                }
+                for &l in locals {
+                    if name::is(&e.local, l) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `node` is an element of `namespace` named `local`.
+    pub(crate) fn is_ns(&self, dom: &Dom, node: NodeId, namespace: Namespace, local: &[u8]) -> Result<bool, Exception> {
+        match dom.node(node)?.element() {
+            Some(e) => Ok(e.namespace == namespace && name::is(&e.local, local)),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the element's local name is the token's tag name.
+    pub(crate) fn has_local_name(&self, dom: &Dom, node: NodeId, tag: &[u32]) -> Result<bool, Exception> {
+        match dom.node(node)?.element() {
+            Some(e) => {
+                let wanted = utf16(tag);
+                Ok(name::is_same(&e.local, &wanted))
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn is_html_named(&self, dom: &Dom, node: NodeId, tag: &[u32]) -> Result<bool, Exception> {
+        match dom.node(node)?.element() {
+            Some(e) => Ok(e.namespace.is_html() && self.has_local_name(dom, node, tag)?),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn is_special(&self, dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+        let Some(e) = dom.node(node)?.element() else { return Ok(false) };
+        match &e.namespace {
+            Namespace::Html => {
+                for &l in &SPECIAL_HTML {
+                    if name::is(&e.local, l) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Namespace::MathMl => Ok(name::is(&e.local, b"mi") || name::is(&e.local, b"mo") || name::is(&e.local, b"mn")
+                || name::is(&e.local, b"ms") || name::is(&e.local, b"mtext") || name::is(&e.local, b"annotation-xml")),
+            Namespace::Svg => Ok(name::is(&e.local, b"foreignObject") || name::is(&e.local, b"desc") || name::is(&e.local, b"title")),
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn is_mathml_text_integration_point(&self, dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+        let Some(e) = dom.node(node)?.element() else { return Ok(false) };
+        Ok(e.namespace == Namespace::MathMl
+            && (name::is(&e.local, b"mi") || name::is(&e.local, b"mo") || name::is(&e.local, b"mn")
+                || name::is(&e.local, b"ms") || name::is(&e.local, b"mtext")))
+    }
+
+    pub(crate) fn is_html_integration_point(&self, dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+        let Some(e) = dom.node(node)?.element() else { return Ok(false) };
+        if e.namespace == Namespace::Svg {
+            return Ok(name::is(&e.local, b"foreignObject") || name::is(&e.local, b"desc") || name::is(&e.local, b"title"));
+        }
+        if e.namespace == Namespace::MathMl && name::is(&e.local, b"annotation-xml") {
+            for &p in &self.integration_points {
+                if p == node {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn template_state(&self, node: NodeId) -> Option<TemplateState> {
+        for t in &self.templates {
+            if t.node == node {
+                return Some(*t);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn template_state_mut(&mut self, node: NodeId) -> Option<&mut TemplateState> {
+        let mut i = 0;
+        while i < self.templates.len() {
+            if self.templates[i].node == node {
+                return self.templates.get_mut(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The parser namespace of an element: a template's content namespace, any other element's namespace.
+    pub(crate) fn parser_namespace(&self, dom: &Dom, node: NodeId) -> Result<Namespace, Exception> {
+        if self.is_html(dom, node, b"template")? {
+            return Ok(match self.template_state(node) {
+                Some(t) => match t.content_namespace {
+                    ContentNamespace::Html => Namespace::Html,
+                    ContentNamespace::Svg => Namespace::Svg,
+                    ContentNamespace::MathMl => Namespace::MathMl,
+                },
+                None => Namespace::Html,
+            });
+        }
+        match dom.node(node)?.element() {
+            Some(e) => Ok(e.namespace.clone()),
+            None => Ok(Namespace::Html),
+        }
+    }
+
+    // ----- The stack of open elements -----
+
+    pub(crate) fn current(&self) -> Option<NodeId> {
+        let n = self.open.len();
+        if n > 0 { Some(self.open[n - 1]) } else { None }
+    }
+
+    pub(crate) fn current_node(&self) -> Result<NodeId, Exception> {
+        match self.current() {
+            Some(c) => Ok(c),
+            None => Err(Exception::Corrupt),
+        }
+    }
+
+    /// The adjusted current node.
+    pub(crate) fn adjusted_current(&self) -> Option<NodeId> {
+        if let Some(c) = self.context {
+            if self.open.len() == 1 {
+                return Some(c);
+            }
+        }
+        self.current()
+    }
+
+    pub(crate) fn current_is(&self, dom: &Dom, local: &[u8]) -> Result<bool, Exception> {
+        match self.current() {
+            Some(c) => self.is_html(dom, c, local),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn current_is_in(&self, dom: &Dom, locals: &[&[u8]]) -> Result<bool, Exception> {
+        match self.current() {
+            Some(c) => self.is_html_in(dom, c, locals),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn in_stack(&self, node: NodeId) -> bool {
+        for &n in &self.open {
+            if n == node {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn stack_index(&self, node: NodeId) -> Option<usize> {
+        let mut i = 0;
+        while i < self.open.len() {
+            if self.open[i] == node {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn has_template_on_stack(&self, dom: &Dom) -> Result<bool, Exception> {
+        for &n in &self.open {
+            if self.is_html(dom, n, b"template")? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// "Parsing template contents".
+    pub(crate) fn parsing_template_contents(&self, dom: &Dom) -> Result<bool, Exception> {
+        if self.has_template_on_stack(dom)? {
+            return Ok(true);
+        }
+        match self.context {
+            Some(c) => self.is_html(dom, c, b"template"),
+            None => Ok(false),
+        }
+    }
+
+    /// "Remove an element from the stack of open elements", which finishes parsing its children.
+    pub(crate) fn remove_from_stack(&mut self, dom: &mut Dom, node: NodeId) {
+        if let Some(i) = self.stack_index(node) {
+            self.open.remove(i);
+            dom.children_parsed(node);
+        }
+    }
+
+    /// "Pop the current node off the stack of open elements".
+    pub(crate) fn pop(&mut self, dom: &mut Dom) -> Option<NodeId> {
+        let popped = self.open.pop();
+        if let Some(node) = popped {
+            dom.children_parsed(node);
+        }
+        popped
+    }
+
+    /// Pops until an HTML element named one of `locals` has been popped.
+    pub(crate) fn pop_until_html(&mut self, dom: &mut Dom, locals: &[&[u8]]) -> Result<(), Exception> {
+        while let Some(n) = self.pop(dom) {
+            if self.is_html_in(dom, n, locals)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Pops until an HTML element whose local name is the tag name has been popped.
+    pub(crate) fn pop_until_named(&mut self, dom: &mut Dom, tag: &[u32]) -> Result<(), Exception> {
+        while let Some(n) = self.pop(dom) {
+            if self.is_html_named(dom, n, tag)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Pops until `node` has been popped.
+    pub(crate) fn pop_until_node(&mut self, dom: &mut Dom, node: NodeId) {
+        while let Some(n) = self.pop(dom) {
+            if n == node {
+                return;
+            }
+        }
+    }
+
+    fn is_scope_boundary(&self, dom: &Dom, node: NodeId, scope: Scope) -> Result<bool, Exception> {
+        let Some(e) = dom.node(node)?.element() else { return Ok(false) };
+        let html = e.namespace.is_html();
+        match scope {
+            Scope::Table => Ok(html && (name::is(&e.local, b"html") || name::is(&e.local, b"table") || name::is(&e.local, b"template"))),
+            _ => {
+                if html {
+                    for &l in &SCOPE_HTML {
+                        if name::is(&e.local, l) {
+                            return Ok(true);
+                        }
+                    }
+                    if scope == Scope::ListItem && (name::is(&e.local, b"ol") || name::is(&e.local, b"ul")) {
+                        return Ok(true);
+                    }
+                    if scope == Scope::Button && name::is(&e.local, b"button") {
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                if e.namespace == Namespace::MathMl {
+                    return Ok(name::is(&e.local, b"mi") || name::is(&e.local, b"mo") || name::is(&e.local, b"mn")
+                        || name::is(&e.local, b"ms") || name::is(&e.local, b"mtext") || name::is(&e.local, b"annotation-xml"));
+                }
+                if e.namespace == Namespace::Svg {
+                    return Ok(name::is(&e.local, b"foreignObject") || name::is(&e.local, b"desc") || name::is(&e.local, b"title"));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// "Has an element in scope": the target in the given kind of scope.
+    pub(crate) fn in_scope(&self, dom: &Dom, target: Target, scope: Scope) -> Result<bool, Exception> {
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            let node = self.open[i];
+            let hit = match target {
+                Target::Node(t) => node == t,
+                Target::Names(names) => self.is_html_in(dom, node, names)?,
+            };
+            if hit {
+                return Ok(true);
+            }
+            if self.is_scope_boundary(dom, node, scope)? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn name_in_scope(&self, dom: &Dom, local: &[u8], scope: Scope) -> Result<bool, Exception> {
+        let names: [&[u8]; 1] = [local];
+        self.in_scope(dom, Target::Names(&names), scope)
+    }
+
+    /// Whether an HTML element whose local name is the tag name is in scope.
+    pub(crate) fn tag_in_scope(&self, dom: &Dom, tag: &[u32], scope: Scope) -> Result<bool, Exception> {
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            let node = self.open[i];
+            if self.is_html_named(dom, node, tag)? {
+                return Ok(true);
+            }
+            if self.is_scope_boundary(dom, node, scope)? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// "Generate implied end tags", leaving out HTML elements named `except`.
+    pub(crate) fn generate_implied_end_tags(&mut self, dom: &mut Dom, except: Option<&[u32]>) -> Result<(), Exception> {
+        while let Some(c) = self.current() {
+            if !self.is_html_in(dom, c, &IMPLIED_END)? {
+                return Ok(());
+            }
+            if let Some(name) = except {
+                if self.is_html_named(dom, c, name)? {
+                    return Ok(());
+                }
+            }
+            self.pop(dom);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn generate_implied_end_tags_except(&mut self, dom: &mut Dom, except: &[u8]) -> Result<(), Exception> {
+        while let Some(c) = self.current() {
+            if !self.is_html_in(dom, c, &IMPLIED_END)? || self.is_html(dom, c, except)? {
+                return Ok(());
+            }
+            self.pop(dom);
+        }
+        Ok(())
+    }
+
+    /// "Generate all implied end tags thoroughly".
+    pub(crate) fn generate_all_implied_end_tags_thoroughly(&mut self, dom: &mut Dom) -> Result<(), Exception> {
+        while let Some(c) = self.current() {
+            if !self.is_html_in(dom, c, &IMPLIED_END_THOROUGH)? {
+                return Ok(());
+            }
+            self.pop(dom);
+        }
+        Ok(())
+    }
+
+    /// "Close a p element".
+    pub(crate) fn close_p(&mut self, dom: &mut Dom) -> Result<(), Exception> {
+        self.generate_implied_end_tags_except(dom, b"p")?;
+        self.pop_until_html(dom, &[b"p"])
+    }
+
+    /// Closes a p element if one is in button scope.
+    pub(crate) fn close_p_in_button_scope(&mut self, dom: &mut Dom) -> Result<(), Exception> {
+        if self.name_in_scope(dom, b"p", Scope::Button)? {
+            self.close_p(dom)?;
+        }
+        Ok(())
+    }
+
+    /// "Reset the insertion mode appropriately".
+    pub(crate) fn reset_insertion_mode(&mut self, dom: &Dom) -> Result<(), Exception> {
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            let mut node = self.open[i];
+            let last = i == 0;
+            if last {
+                if let Some(c) = self.context {
+                    node = c;
+                }
+            }
+            if !last && self.is_html_in(dom, node, &[b"td", b"th"])? {
+                self.mode = Mode::InCell;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"tr")? {
+                self.mode = Mode::InRow;
+                return Ok(());
+            }
+            if self.is_html_in(dom, node, &[b"tbody", b"thead", b"tfoot"])? {
+                self.mode = Mode::InTableBody;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"caption")? {
+                self.mode = Mode::InCaption;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"colgroup")? {
+                self.mode = Mode::InColumnGroup;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"table")? {
+                self.mode = Mode::InTable;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"template")? {
+                let n = self.template_modes.len();
+                self.mode = if n > 0 { self.template_modes[n - 1] } else { Mode::InBody };
+                return Ok(());
+            }
+            if !last && self.is_html(dom, node, b"head")? {
+                self.mode = Mode::InHead;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"body")? {
+                self.mode = Mode::InBody;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"frameset")? {
+                self.mode = Mode::InFrameset;
+                return Ok(());
+            }
+            if self.is_html(dom, node, b"html")? {
+                self.mode = if self.head.is_none() { Mode::BeforeHead } else { Mode::AfterHead };
+                return Ok(());
+            }
+            if last {
+                self.mode = Mode::InBody;
+                return Ok(());
+            }
+        }
+        self.mode = Mode::InBody;
+        Ok(())
+    }
+
+    /// "Push a template insertion mode" for `namespace`.
+    pub(crate) fn push_template_mode(&mut self, namespace: ContentNamespace) {
+        let mode = if namespace == ContentNamespace::Html { Mode::InTemplate } else { Mode::InBody };
+        self.template_modes.push(mode);
+        self.mode = mode;
+    }
+
+    // ----- The list of active formatting elements -----
+
+    pub(crate) fn active_index(&self, node: NodeId) -> Option<usize> {
+        let mut i = 0;
+        while i < self.active.len() {
+            if let Entry::Element { node: n, .. } = &self.active[i] {
+                if *n == node {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn remove_active(&mut self, node: NodeId) {
+        if let Some(i) = self.active_index(node) {
+            self.active.remove(i);
+        }
+    }
+
+    /// The last element named `local` after the last marker, if any.
+    pub(crate) fn active_after_marker(&self, dom: &Dom, tag: &[u32]) -> Result<Option<NodeId>, Exception> {
+        let mut i = self.active.len();
+        while i > 0 {
+            i -= 1;
+            match &self.active[i] {
+                Entry::Marker => return Ok(None),
+                Entry::Element { node, .. } => {
+                    if self.is_html_named(dom, *node, tag)? {
+                        return Ok(Some(*node));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn same_attributes(a: &[Attribute], b: &[Attribute]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for x in a {
+            let mut found = false;
+            for y in b {
+                if crate::tree::chars_same(&x.name, &y.name) && crate::tree::chars_same(&x.value, &y.value) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// "Push onto the list of active formatting elements", with the Noah's Ark clause.
+    pub(crate) fn push_active(&mut self, dom: &Dom, node: NodeId, tag: Tag) -> Result<(), Exception> {
+        let mut count = 0;
+        let mut earliest: Option<usize> = None;
+        let mut i = self.active.len();
+        while i > 0 {
+            i -= 1;
+            match &self.active[i] {
+                Entry::Marker => break,
+                Entry::Element { node: other, tag: other_tag } => {
+                    let same_element = match (dom.node(*other)?.element(), dom.node(node)?.element()) {
+                        (Some(a), Some(b)) => a.namespace == b.namespace && name::is_same(&a.local, &b.local),
+                        _ => false,
+                    };
+                    if same_element && TreeBuilder::same_attributes(&other_tag.attributes, &tag.attributes) {
+                        count += 1;
+                        earliest = Some(i);
+                    }
+                }
+            }
+        }
+        if count >= 3 {
+            if let Some(e) = earliest {
+                self.active.remove(e);
+            }
+        }
+        self.active.push(Entry::Element { node, tag });
+        Ok(())
+    }
+
+    /// "Clear the list of active formatting elements up to the last marker".
+    pub(crate) fn clear_active_to_marker(&mut self) {
+        while let Some(entry) = self.active.pop() {
+            if let Entry::Marker = entry {
+                return;
+            }
+        }
+    }
+
+    /// "Reconstruct the active formatting elements".
+    pub(crate) fn reconstruct_active(&mut self, dom: &mut Dom) -> Result<(), Exception> {
+        let n = self.active.len();
+        if n == 0 {
+            return Ok(());
+        }
+        match &self.active[n - 1] {
+            Entry::Marker => return Ok(()),
+            Entry::Element { node, .. } => {
+                if self.in_stack(*node) {
+                    return Ok(());
+                }
+            }
+        }
+        let mut at = n - 1;
+        // Rewind.
+        while at > 0 {
+            let open_or_marker = match &self.active[at - 1] {
+                Entry::Marker => true,
+                Entry::Element { node, .. } => self.in_stack(*node),
+            };
+            if open_or_marker {
+                break;
+            }
+            at -= 1;
+        }
+        // Advance and create.
+        while at < self.active.len() {
+            let tag = match &self.active[at] {
+                Entry::Element { tag, .. } => tag.clone(),
+                Entry::Marker => return Err(Exception::Corrupt),
+            };
+            let element = self.insert_html_element(dom, &tag)?;
+            self.active[at] = Entry::Element { node: element, tag };
+            at += 1;
+        }
+        Ok(())
+    }
+
+    // ----- Insertion locations -----
+
+    /// "The appropriate place for inserting a node", given an override target.
+    pub(crate) fn appropriate_place(&self, dom: &Dom, override_target: Option<NodeId>) -> Result<Location, Exception> {
+        let mut target = match override_target {
+            Some(t) => t,
+            None => self.current_node()?,
+        };
+        let mut before: Option<NodeId> = None;
+        if self.foster && self.is_html_in(dom, target, &[b"table", b"tbody", b"tfoot", b"thead", b"tr"])? {
+            let mut last: Option<usize> = None;
+            let mut i = self.open.len();
+            while i > 0 {
+                i -= 1;
+                if self.is_html_in(dom, self.open[i], &[b"template", b"table"])? {
+                    last = Some(i);
+                    break;
+                }
+            }
+            match last {
+                None => {
+                    if self.open.len() == 0 {
+                        return Err(Exception::Corrupt);
+                    }
+                    return Ok(Location { parent: self.open[0], before: None });
+                }
+                Some(i) => {
+                    let last_node = self.open[i];
+                    if self.is_html(dom, last_node, b"template")? {
+                        target = last_node;
+                    } else if let Some(p) = dom.node(last_node)?.parent {
+                        target = p;
+                        before = Some(last_node);
+                    } else if i > 0 {
+                        target = self.open[i - 1];
+                    } else {
+                        return Err(Exception::Corrupt);
+                    }
+                }
+            }
+        }
+        if !self.is_html(dom, target, b"template")? {
+            return Ok(Location { parent: target, before });
+        }
+        let state = self.template_state(target);
+        let insertion_target = match state {
+            Some(s) => s.insertion_target,
+            None => None,
+        };
+        match insertion_target {
+            None => match dom.element(target)?.template_contents {
+                Some(contents) => Ok(Location { parent: contents, before: None }),
+                None => Err(Exception::Corrupt),
+            },
+            Some(patch) => {
+                if let Some(s) = state {
+                    if let Some(end) = s.end_marker {
+                        if dom.node(end)?.parent == Some(patch) {
+                            return Ok(Location { parent: patch, before: Some(end) });
+                        }
+                    }
+                }
+                Ok(Location { parent: patch, before: None })
+            }
+        }
+    }
+
+    /// "The adjusted insertion location".
+    pub(crate) fn adjusted_location(&self, dom: &Dom, location: Option<Location>) -> Result<Location, Exception> {
+        let location = match location {
+            Some(l) => l,
+            None => self.appropriate_place(dom, None)?,
+        };
+        for &(key, redirected) in &self.redirect {
+            if key == location.parent {
+                return Ok(redirected);
+            }
+        }
+        Ok(location)
+    }
+
+    // ----- Creating and inserting nodes -----
+
+    /// "Create an element for the token" in `namespace`, for `intended_parent`. The token's attributes are those
+    /// the tree builder has adjusted: `attributes` gives each one's namespace, prefix and local name.
+    pub(crate) fn create_element_for(&mut self, dom: &mut Dom, tag: &Tag, namespace: Namespace, intended_parent: NodeId,
+        attributes: Vec<DomAttribute>, local: DomString) -> Result<NodeId, Exception>
+    {
+        let location = self.adjusted_location(dom, Some(Location { parent: intended_parent, before: None }))?;
+        let mut document = dom.node(location.parent)?.document;
+        if dom.node(location.parent)?.is_document() {
+            document = location.parent;
+        }
+        let is_annotation = namespace == Namespace::MathMl && name::is(&local, b"annotation-xml");
+        let is_html = namespace.is_html();
+        let element = dom.create_element(document, namespace, None, local)?;
+        for a in attributes {
+            dom.append_attribute(element, a)?;
+        }
+        if is_annotation {
+            for a in &tag.attributes {
+                if tag_is(&a.name, b"encoding") {
+                    let value = utf16(&a.value);
+                    if name::equal_ignoring_ascii_case(&value, &name::ascii(b"text/html"))
+                        || name::equal_ignoring_ascii_case(&value, &name::ascii(b"application/xhtml+xml"))
+                    {
+                        self.integration_points.push(element);
+                    }
+                }
+            }
+        }
+        if is_html && name::is(&dom.element(element)?.local, b"template") {
+            self.templates.push(TemplateState {
+                node: element,
+                content_namespace: ContentNamespace::Html,
+                insertion_target: None,
+                start_marker: None,
+                end_marker: None,
+            });
+        }
+        // Form association, for form-associated elements.
+        if is_html {
+            let e = dom.element(element)?;
+            let form_associated = name::is(&e.local, b"button") || name::is(&e.local, b"fieldset") || name::is(&e.local, b"input")
+                || name::is(&e.local, b"object") || name::is(&e.local, b"output") || name::is(&e.local, b"select")
+                || name::is(&e.local, b"textarea") || name::is(&e.local, b"img");
+            let listed = form_associated && !name::is(&e.local, b"img");
+            let has_form_attribute = {
+                let mut found = false;
+                for a in &tag.attributes {
+                    if tag_is(&a.name, b"form") {
+                        found = true;
+                    }
+                }
+                found
+            };
+            if form_associated && self.context.is_none() && !(listed && has_form_attribute) && !self.parsing_template_contents(dom)? {
+                if let Some(form) = self.form {
+                    if dom.root(intended_parent)? == dom.root(form)? {
+                        dom.set_form_owner(element, Some(form))?;
+                    }
+                }
+            }
+        }
+        Ok(element)
+    }
+
+    /// The attributes of an HTML element made from the token, as they are.
+    pub(crate) fn html_attributes(tag: &Tag) -> Vec<DomAttribute> {
+        let mut out: Vec<DomAttribute> = Vec::new();
+        for a in &tag.attributes {
+            out.push(DomAttribute { namespace: Namespace::None, prefix: None, local: utf16(&a.name), value: utf16(&a.value) });
+        }
+        out
+    }
+
+    /// "Insert an element at the adjusted insertion location".
+    pub(crate) fn insert_element_at(&mut self, dom: &mut Dom, element: NodeId, location: Option<Location>) -> Result<(), Exception> {
+        let location = self.adjusted_location(dom, location)?;
+        if dom.node(element)?.parent.is_some() {
+            return Ok(());
+        }
+        if dom.is_host_including_inclusive_ancestor(element, location.parent)? {
+            return Ok(());
+        }
+        if dom.node(location.parent)?.is_document() && dom.document_element(location.parent)?.is_some() {
+            return Ok(());
+        }
+        if let Some(b) = location.before {
+            if dom.node(b)?.parent != Some(location.parent) {
+                return Ok(());
+            }
+        }
+        dom.insert(element, location.parent, location.before, false)
+    }
+
+    /// "Insert a foreign element" for the token in `namespace`, with its attributes as adjusted.
+    pub(crate) fn insert_foreign_element(&mut self, dom: &mut Dom, tag: &Tag, namespace: Namespace,
+        attributes: Vec<DomAttribute>, local: DomString) -> Result<NodeId, Exception>
+    {
+        self.flush_pending_text(dom)?;
+        let intended = self.appropriate_place(dom, None)?.parent;
+        let element = self.create_element_for(dom, tag, namespace, intended, attributes, local)?;
+        self.insert_element_at(dom, element, None)?;
+        self.open.push(element);
+        Ok(element)
+    }
+
+    /// "Insert an HTML element" for the token.
+    pub(crate) fn insert_html_element(&mut self, dom: &mut Dom, tag: &Tag) -> Result<NodeId, Exception> {
+        let attributes = TreeBuilder::html_attributes(tag);
+        self.insert_foreign_element(dom, tag, Namespace::Html, attributes, utf16(&tag.name))
+    }
+
+    /// Inserts an HTML element for a start tag named `local` with no attributes.
+    pub(crate) fn insert_html_element_named(&mut self, dom: &mut Dom, local: &[u8]) -> Result<NodeId, Exception> {
+        let mut name: Vec<u32> = Vec::new();
+        for &b in local {
+            name.push(b as u32);
+        }
+        let tag = Tag { name, attributes: Vec::new(), self_closing: false };
+        self.insert_html_element(dom, &tag)
+    }
+
+    /// "Insert a character".
+    pub(crate) fn insert_char(&mut self, dom: &mut Dom, c: u32) -> Result<(), Exception> {
+        let location = self.adjusted_location(dom, None)?;
+        let same = match &self.pending_text {
+            Some((l, _)) => *l == location,
+            None => true,
+        };
+        if !same {
+            self.flush_pending_text(dom)?;
+        }
+        if dom.node(location.parent)?.is_document() {
+            return Ok(());
+        }
+        if let Some(b) = location.before {
+            if dom.node(b)?.parent != Some(location.parent) {
+                return Ok(());
+            }
+        }
+        let units = utf16(&[c]);
+        match &mut self.pending_text {
+            Some((_, data)) => data.extend_from_slice(&units),
+            None => self.pending_text = Some((location, units)),
+        }
+        Ok(())
+    }
+
+    /// "Flush pending text".
+    pub(crate) fn flush_pending_text(&mut self, dom: &mut Dom) -> Result<(), Exception> {
+        let Some((location, data)) = self.pending_text.take() else { return Ok(()) };
+        let previous = match location.before {
+            Some(b) => dom.previous_sibling(b)?,
+            None => dom.last_child(location.parent)?,
+        };
+        if let Some(p) = previous {
+            if dom.node(p)?.is_text() {
+                let length = dom.length(p)?;
+                return dom.replace_data(p, length, 0, &data);
+            }
+        }
+        let document = dom.node(location.parent)?.document;
+        let text = dom.create_text(document, data)?;
+        dom.insert(text, location.parent, location.before, false)
+    }
+
+    /// "Insert a comment", at `location` if given.
+    pub(crate) fn insert_comment(&mut self, dom: &mut Dom, data: &[u32], location: Option<Location>) -> Result<(), Exception> {
+        let location = self.adjusted_location(dom, location)?;
+        if let Some(b) = location.before {
+            if dom.node(b)?.parent != Some(location.parent) {
+                return Ok(());
+            }
+        }
+        let document = if dom.node(location.parent)?.is_document() { location.parent } else { dom.node(location.parent)?.document };
+        let comment = dom.create_comment(document, utf16(data))?;
+        dom.insert(comment, location.parent, location.before, false)
+    }
+
+    /// "Insert a processing instruction", at `location` if given.
+    pub(crate) fn insert_pi(&mut self, dom: &mut Dom, target: &[u32], data: &[u32], location: Option<Location>) -> Result<(), Exception> {
+        let location = self.adjusted_location(dom, location)?;
+        if let Some(b) = location.before {
+            if dom.node(b)?.parent != Some(location.parent) {
+                return Ok(());
+            }
+        }
+        let document = if dom.node(location.parent)?.is_document() { location.parent } else { dom.node(location.parent)?.document };
+        let pi = dom.create_processing_instruction(document, utf16(target), utf16(data))?;
+        dom.insert(pi, location.parent, location.before, false)
+    }
+
+    /// The document's location: (the Document, null).
+    pub(crate) fn document_location(&self) -> Location {
+        Location { parent: self.document, before: None }
+    }
+
+    /// Sets the document's mode, unless the parser cannot change it.
+    pub(crate) fn set_quirks(&mut self, dom: &mut Dom, mode: QuirksMode) -> Result<(), Exception> {
+        if self.srcdoc || self.cannot_change_mode {
+            return Ok(());
+        }
+        dom.document_data_mut(self.document)?.mode = mode;
+        Ok(())
+    }
+
+    // ----- The adoption agency algorithm -----
+
+    /// The adoption agency algorithm for an end tag (or a start tag) named `subject`. Returns true when the
+    /// token is to be treated as "any other end tag".
+    pub(crate) fn adoption_agency(&mut self, dom: &mut Dom, subject: &[u32]) -> Result<bool, Exception> {
+        if let Some(c) = self.current() {
+            if self.is_html_named(dom, c, subject)? && self.active_index(c).is_none() {
+                self.pop(dom);
+                return Ok(false);
+            }
+        }
+        let mut outer = 0;
+        loop {
+            if outer >= 8 {
+                return Ok(false);
+            }
+            outer += 1;
+            let Some(formatting) = self.active_after_marker(dom, subject)? else { return Ok(true) };
+            let Some(formatting_index) = self.stack_index(formatting) else {
+                self.remove_active(formatting);
+                return Ok(false);
+            };
+            if !self.in_scope(dom, Target::Node(formatting), Scope::Default)? {
+                return Ok(false);
+            }
+            // The furthest block: the topmost special element below the formatting element.
+            let mut furthest: Option<usize> = None;
+            let mut i = formatting_index + 1;
+            while i < self.open.len() {
+                if self.is_special(dom, self.open[i])? {
+                    furthest = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(furthest_index) = furthest else {
+                self.pop_until_node(dom, formatting);
+                self.remove_active(formatting);
+                return Ok(false);
+            };
+            if formatting_index == 0 {
+                return Err(Exception::Corrupt);
+            }
+            let furthest_block = self.open[furthest_index];
+            let common_ancestor = self.open[formatting_index - 1];
+            let Some(mut bookmark) = self.active_index(formatting) else { return Err(Exception::Corrupt) };
+            let mut node_index = furthest_index;
+            let mut last_node: Option<NodeId> = Some(furthest_block);
+            let initial = self.adjusted_location(dom, Some(self.appropriate_place(dom, Some(common_ancestor))?))?;
+            if let Some(r) = initial.before {
+                if dom.node(r)?.parent != Some(initial.parent) {
+                    last_node = None;
+                }
+            }
+            let mut inner = 0;
+            let mut bookmark_moved = false;
+            loop {
+                inner += 1;
+                if node_index == 0 {
+                    return Err(Exception::Corrupt);
+                }
+                // The element above node in the stack (node may have been removed: its index is then the one
+                // it had, and the element above it is at node_index - 1 still).
+                node_index -= 1;
+                let node = self.open[node_index];
+                if node == formatting {
+                    break;
+                }
+                if inner > 3 {
+                    if let Some(ai) = self.active_index(node) {
+                        self.active.remove(ai);
+                        if ai < bookmark {
+                            bookmark -= 1;
+                        }
+                    }
+                }
+                let Some(ai) = self.active_index(node) else {
+                    self.open.remove(node_index);
+                    dom.children_parsed(node);
+                    continue;
+                };
+                let tag = match &self.active[ai] {
+                    Entry::Element { tag, .. } => tag.clone(),
+                    Entry::Marker => return Err(Exception::Corrupt),
+                };
+                let attributes = TreeBuilder::html_attributes(&tag);
+                let new_element = self.create_element_for(dom, &tag, Namespace::Html, common_ancestor, attributes, utf16(&tag.name))?;
+                self.active[ai] = Entry::Element { node: new_element, tag };
+                self.open[node_index] = new_element;
+                dom.children_parsed(node);
+                if !bookmark_moved {
+                    bookmark = ai + 1;
+                    bookmark_moved = true;
+                }
+                if let Some(l) = last_node {
+                    dom.insert(l, new_element, None, false)?;
+                }
+                last_node = Some(new_element);
+            }
+            let location = self.adjusted_location(dom, Some(self.appropriate_place(dom, Some(common_ancestor))?))?;
+            if let Some(l) = last_node {
+                let ref_ok = match location.before {
+                    Some(r) => dom.node(r)?.parent == Some(location.parent),
+                    None => true,
+                };
+                if dom.node(l)?.parent.is_some() && ref_ok {
+                    dom.remove(l, false)?;
+                }
+                if dom.node(l)?.parent.is_none()
+                    && !dom.is_host_including_inclusive_ancestor(l, location.parent)?
+                    && !(dom.node(location.parent)?.is_document() && dom.document_element(location.parent)?.is_some())
+                    && ref_ok
+                {
+                    dom.insert(l, location.parent, location.before, false)?;
+                }
+            }
+            let Some(fi) = self.active_index(formatting) else { return Err(Exception::Corrupt) };
+            let formatting_tag = match &self.active[fi] {
+                Entry::Element { tag, .. } => tag.clone(),
+                Entry::Marker => return Err(Exception::Corrupt),
+            };
+            let attributes = TreeBuilder::html_attributes(&formatting_tag);
+            let new_element = self.create_element_for(dom, &formatting_tag, Namespace::Html, furthest_block, attributes, utf16(&formatting_tag.name))?;
+            self.active.remove(fi);
+            if fi < bookmark {
+                bookmark -= 1;
+            }
+            if bookmark > self.active.len() {
+                bookmark = self.active.len();
+            }
+            self.active.insert(bookmark, Entry::Element { node: new_element, tag: formatting_tag });
+            self.remove_from_stack(dom, formatting);
+            let Some(fb) = self.stack_index(furthest_block) else { return Err(Exception::Corrupt) };
+            self.open.insert(fb + 1, new_element);
+            let parent_location = self.adjusted_location(dom, Some(Location { parent: furthest_block, before: None }))?;
+            let ref_ok = match parent_location.before {
+                Some(r) => dom.node(r)?.parent == Some(parent_location.parent),
+                None => true,
+            };
+            if ref_ok && !(dom.node(parent_location.parent)?.is_document() && dom.document_element(parent_location.parent)?.is_some()) {
+                let mut children: Vec<NodeId> = Vec::new();
+                children.extend_from_slice(&dom.node(furthest_block)?.children);
+                for c in children {
+                    dom.insert(c, new_element, None, false)?;
+                }
+                dom.insert(new_element, parent_location.parent, parent_location.before, false)?;
+            }
+        }
+    }
+}
+
+pub(crate) fn chars_same(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

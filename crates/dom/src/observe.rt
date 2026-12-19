@@ -1,0 +1,417 @@
+//! Mutation observers (DOM Standard, "Mutation observers").
+//!
+//! The host owns each observer's callback; this side keeps what the standard keeps of it: its registrations on
+//! nodes, its transient registrations, its record queue, and the surrounding agent's pending mutation observers.
+//! "Queue a mutation observer microtask" sets a flag that the host reads with `take_microtask_request`; the
+//! microtask itself ("notify mutation observers") is the host's, which calls `begin_notify` and then, for each
+//! observer it returns, `take_records`.
+
+use crate::name::{self, DomString, Namespace};
+use crate::node::{Dom, Exception, NodeId, MAX_DEPTH};
+use std::vec::Vec;
+
+pub type ObserverId = usize;
+
+/// MutationObserverInit, once `observe` has filled in its defaults.
+#[derive(Clone, Drop)]
+pub struct Options {
+    pub child_list: bool,
+    pub attributes: bool,
+    pub character_data: bool,
+    pub subtree: bool,
+    pub attribute_old_value: bool,
+    pub character_data_old_value: bool,
+    pub attribute_filter: Option<Vec<DomString>>,
+}
+
+/// MutationObserverInit as script gave it: None for a member that does not exist.
+#[derive(Clone, Drop)]
+pub struct Init {
+    pub child_list: bool,
+    pub attributes: Option<bool>,
+    pub character_data: Option<bool>,
+    pub subtree: bool,
+    pub attribute_old_value: Option<bool>,
+    pub character_data_old_value: Option<bool>,
+    pub attribute_filter: Option<Vec<DomString>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    Attributes,
+    CharacterData,
+    ChildList,
+}
+
+/// A MutationRecord.
+#[derive(Clone, Drop)]
+pub struct Record {
+    pub kind: RecordKind,
+    pub target: NodeId,
+    pub added: Vec<NodeId>,
+    pub removed: Vec<NodeId>,
+    pub previous: Option<NodeId>,
+    pub next: Option<NodeId>,
+    pub attribute_name: Option<DomString>,
+    pub attribute_namespace: Option<DomString>,
+    pub old_value: Option<DomString>,
+}
+
+#[derive(Clone, Drop)]
+struct Registration {
+    node: NodeId,
+    observer: ObserverId,
+    options: Options,
+    /// For a transient registration, the registration (by its index in `registrations`, as it was when this one
+    /// was made: its node and observer) that it stands for.
+    source: Option<(NodeId, ObserverId)>,
+}
+
+#[derive(Clone, Drop)]
+struct Observer {
+    records: Vec<Record>,
+    live: bool,
+}
+
+/// Every observer, registration and pending observer of a store.
+#[derive(Drop)]
+pub struct Observers {
+    observers: Vec<Observer>,
+    registrations: Vec<Registration>,
+    pending: Vec<ObserverId>,
+    microtask: bool,
+}
+
+impl Observers {
+    pub fn new() -> Observers {
+        Observers { observers: Vec::new(), registrations: Vec::new(), pending: Vec::new(), microtask: false }
+    }
+}
+
+/// Why `observe` refuses its options: the standard throws a TypeError.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TypeError;
+
+fn contains(list: &[DomString], item: &[u16]) -> bool {
+    for entry in list {
+        if entry.len() == item.len() {
+            let mut same = true;
+            let mut i = 0;
+            while i < entry.len() && i < item.len() {
+                if entry[i] != item[i] {
+                    same = false;
+                    break;
+                }
+                i += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Dom {
+    /// A new MutationObserver.
+    pub fn create_observer(&mut self) -> ObserverId {
+        let id = self.observers.observers.len();
+        self.observers.observers.push(Observer { records: Vec::new(), live: true });
+        id
+    }
+
+    /// `observe(target, options)`.
+    pub fn observe(&mut self, observer: ObserverId, target: NodeId, init: Init) -> Result<Result<(), TypeError>, Exception> {
+        self.node(target)?;
+        if observer >= self.observers.observers.len() {
+            return Err(Exception::Stale);
+        }
+        let mut attributes = init.attributes;
+        if (init.attribute_old_value.is_some() || init.attribute_filter.is_some()) && attributes.is_none() {
+            attributes = Some(true);
+        }
+        let mut character_data = init.character_data;
+        if init.character_data_old_value.is_some() && character_data.is_none() {
+            character_data = Some(true);
+        }
+        let attributes = attributes == Some(true);
+        let character_data = character_data == Some(true);
+        if !init.child_list && !attributes && !character_data {
+            return Ok(Err(TypeError));
+        }
+        let attribute_old_value = init.attribute_old_value == Some(true);
+        let character_data_old_value = init.character_data_old_value == Some(true);
+        if attribute_old_value && !attributes {
+            return Ok(Err(TypeError));
+        }
+        if init.attribute_filter.is_some() && !attributes {
+            return Ok(Err(TypeError));
+        }
+        if character_data_old_value && !character_data {
+            return Ok(Err(TypeError));
+        }
+        let options = Options {
+            child_list: init.child_list,
+            attributes,
+            character_data,
+            subtree: init.subtree,
+            attribute_old_value,
+            character_data_old_value,
+            attribute_filter: init.attribute_filter,
+        };
+        let mut existing: Option<usize> = None;
+        let mut i = 0;
+        while i < self.observers.registrations.len() {
+            let r = &self.observers.registrations[i];
+            if r.node == target && r.observer == observer && r.source.is_none() {
+                existing = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        match existing {
+            Some(at) => {
+                // Drop the transient registrations that stand for this one, then replace its options.
+                let mut kept: Vec<Registration> = Vec::new();
+                for r in &self.observers.registrations {
+                    if r.source != Some((target, observer)) {
+                        kept.push(r.clone());
+                    }
+                }
+                self.observers.registrations = kept;
+                let mut j = 0;
+                while j < self.observers.registrations.len() {
+                    let r = &mut self.observers.registrations[j];
+                    if r.node == target && r.observer == observer && r.source.is_none() {
+                        r.options = options;
+                        return Ok(Ok(()));
+                    }
+                    j += 1;
+                }
+                let _ = at;
+                Err(Exception::Corrupt)
+            }
+            None => {
+                self.observers.registrations.push(Registration { node: target, observer, options, source: None });
+                Ok(Ok(()))
+            }
+        }
+    }
+
+    /// `disconnect()`.
+    pub fn disconnect(&mut self, observer: ObserverId) -> Result<(), Exception> {
+        if observer >= self.observers.observers.len() {
+            return Err(Exception::Stale);
+        }
+        let mut kept: Vec<Registration> = Vec::new();
+        for r in &self.observers.registrations {
+            if r.observer != observer {
+                kept.push(r.clone());
+            }
+        }
+        self.observers.registrations = kept;
+        self.observers.observers[observer].records = Vec::new();
+        Ok(())
+    }
+
+    /// `takeRecords()`: the record queue, emptied.
+    pub fn take_records(&mut self, observer: ObserverId) -> Result<Vec<Record>, Exception> {
+        if observer >= self.observers.observers.len() {
+            return Err(Exception::Stale);
+        }
+        let mut taken: Vec<Record> = Vec::new();
+        core::mem::swap(&mut taken, &mut self.observers.observers[observer].records);
+        Ok(taken)
+    }
+
+    /// Whether a mutation observer microtask was queued since the last call: the host queues one if so.
+    pub fn take_microtask_request(&mut self) -> bool {
+        let queued = self.observers.microtask;
+        self.observers.microtask = false;
+        queued
+    }
+
+    /// The start of "notify mutation observers": the pending observers, in order, emptied; each one's transient
+    /// registrations are removed. The host then takes each one's records and invokes its callback.
+    pub fn begin_notify(&mut self) -> Vec<ObserverId> {
+        let mut pending: Vec<ObserverId> = Vec::new();
+        core::mem::swap(&mut pending, &mut self.observers.pending);
+        let mut kept: Vec<Registration> = Vec::new();
+        for r in &self.observers.registrations {
+            let notified = r.source.is_some() && {
+                let mut found = false;
+                for &p in &pending {
+                    if p == r.observer {
+                        found = true;
+                    }
+                }
+                found
+            };
+            if !notified {
+                kept.push(r.clone());
+            }
+        }
+        self.observers.registrations = kept;
+        pending
+    }
+
+    fn mark_pending(&mut self, observer: ObserverId) {
+        for &p in &self.observers.pending {
+            if p == observer {
+                return;
+            }
+        }
+        self.observers.pending.push(observer);
+    }
+
+    /// "Add transient registered observers" given `node` and `parent`.
+    pub(crate) fn add_transient_observers(&mut self, node: NodeId, parent: NodeId) -> Result<(), Exception> {
+        if self.observers.registrations.len() == 0 {
+            return Ok(());
+        }
+        let mut at = Some(parent);
+        let mut fuel = MAX_DEPTH + 2;
+        while let Some(ancestor) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            let mut added: Vec<Registration> = Vec::new();
+            for r in &self.observers.registrations {
+                if r.node != ancestor || !r.options.subtree {
+                    continue;
+                }
+                let source = match r.source {
+                    Some(s) => s,
+                    None => (r.node, r.observer),
+                };
+                let mut present = false;
+                for other in &self.observers.registrations {
+                    if other.node == node && other.source == Some(source) {
+                        present = true;
+                    }
+                }
+                for other in &added {
+                    if other.source == Some(source) {
+                        present = true;
+                    }
+                }
+                if !present {
+                    added.push(Registration { node, observer: r.observer, options: r.options.clone(), source: Some(source) });
+                }
+            }
+            for r in added {
+                let observer = r.observer;
+                self.observers.registrations.push(r);
+                self.mark_pending(observer);
+                self.observers.microtask = true;
+            }
+            at = self.node(ancestor)?.parent;
+        }
+        Ok(())
+    }
+
+    /// "Queue a mutation record".
+    pub(crate) fn queue_record(&mut self, kind: RecordKind, target: NodeId, name: Option<&[u16]>, namespace: Option<&Namespace>,
+        added: &[NodeId], removed: &[NodeId], previous: Option<NodeId>, next: Option<NodeId>) -> Result<(), Exception>
+    {
+        self.queue_record_with_old_value(kind, target, name, namespace, None, added, removed, previous, next)
+    }
+
+    pub(crate) fn queue_record_with_old_value(&mut self, kind: RecordKind, target: NodeId, name: Option<&[u16]>,
+        namespace: Option<&Namespace>, old_value: Option<&[u16]>, added: &[NodeId], removed: &[NodeId],
+        previous: Option<NodeId>, next: Option<NodeId>) -> Result<(), Exception>
+    {
+        if self.observers.registrations.len() == 0 {
+            return Ok(());
+        }
+        let namespace_is_null = match namespace {
+            Some(ns) => ns.is_none(),
+            None => true,
+        };
+        // interestedObservers, in the order first met: (observer, mapped old value).
+        let mut interested: Vec<(ObserverId, Option<DomString>)> = Vec::new();
+        let mut at = Some(target);
+        let mut fuel = MAX_DEPTH + 2;
+        while let Some(node) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            for r in &self.observers.registrations {
+                if r.node != node {
+                    continue;
+                }
+                let o = &r.options;
+                if node != target && !o.subtree {
+                    continue;
+                }
+                if kind == RecordKind::Attributes && !o.attributes {
+                    continue;
+                }
+                if kind == RecordKind::Attributes {
+                    if let Some(filter) = &o.attribute_filter {
+                        let listed = match name {
+                            Some(n) => contains(filter, n),
+                            None => false,
+                        };
+                        if !listed || !namespace_is_null {
+                            continue;
+                        }
+                    }
+                }
+                if kind == RecordKind::CharacterData && !o.character_data {
+                    continue;
+                }
+                if kind == RecordKind::ChildList && !o.child_list {
+                    continue;
+                }
+                let wants_old = (kind == RecordKind::Attributes && o.attribute_old_value)
+                    || (kind == RecordKind::CharacterData && o.character_data_old_value);
+                let mut found = false;
+                for entry in &mut interested {
+                    if entry.0 == r.observer {
+                        found = true;
+                        if wants_old {
+                            entry.1 = old_value.map(name::copy);
+                        }
+                    }
+                }
+                if !found {
+                    interested.push((r.observer, if wants_old { old_value.map(name::copy) } else { None }));
+                }
+            }
+            at = self.node(node)?.parent;
+        }
+        if interested.len() == 0 {
+            return Ok(());
+        }
+        for (observer, mapped) in interested {
+            let mut added_list: Vec<NodeId> = Vec::new();
+            added_list.extend_from_slice(added);
+            let mut removed_list: Vec<NodeId> = Vec::new();
+            removed_list.extend_from_slice(removed);
+            let record = Record {
+                kind,
+                target,
+                added: added_list,
+                removed: removed_list,
+                previous,
+                next,
+                attribute_name: name.map(name::copy),
+                attribute_namespace: match namespace {
+                    Some(ns) => ns.url(),
+                    None => None,
+                },
+                old_value: mapped,
+            };
+            match self.observers.observers.get_mut(observer) {
+                Some(o) => o.records.push(record),
+                None => return Err(Exception::Corrupt),
+            }
+            self.mark_pending(observer);
+        }
+        self.observers.microtask = true;
+        Ok(())
+    }
+}
