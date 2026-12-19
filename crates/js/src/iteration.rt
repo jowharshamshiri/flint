@@ -1,0 +1,330 @@
+//! Iteration (ECMA-262 §7.4): the iterator ops of for-of, spread and destructuring, IteratorClose for normal and
+//! throw completions, for-in's enumeration of keys (§14.7.5.9 EnumerateObjectProperties as §14.7.5.10's
+//! CreateForInIterator does it), and template objects (§13.2.8.4 GetTemplateObject).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::object::{ForIn, Kind};
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use js_bytecode::Op;
+use std::vec::Vec;
+
+impl Agent {
+    /// GetIterator (§7.4.2) with kind sync: [iterator, next].
+    pub fn get_iterator(&mut self, value: Value, budget: u32) -> Completion<(Value, Value)> {
+        let key = match self.intrinsic(Intrinsic::SymbolIterator) {
+            Value::Symbol(s) => Key::Symbol(s),
+            _ => return Err(Abrupt::Defect),
+        };
+        let method = self.get_method(value, key, budget)?;
+        if method == Value::Undefined {
+            return Err(self.error(ErrorKind::Type, b"Value is not iterable"));
+        }
+        self.iterator_from(value, method, budget)
+    }
+
+    /// GetIteratorFromMethod (§7.4.3).
+    pub fn iterator_from(&mut self, value: Value, method: Value, budget: u32) -> Completion<(Value, Value)> {
+        let iterator = self.call(method, value, &[], budget)?;
+        let Value::Object(i) = iterator else {
+            return Err(self.error(ErrorKind::Type, b"Result of the Symbol.iterator method is not an object"));
+        };
+        let next_key = self.key(b"next")?;
+        let next = self.get(i, next_key, iterator, budget)?;
+        Ok((iterator, next))
+    }
+
+    /// IteratorComplete and IteratorValue of a result (§7.4.4, §7.4.5): Some(value) unless done.
+    pub fn iterator_value(&mut self, result: Value, budget: u32) -> Completion<Option<Value>> {
+        let Value::Object(r) = result else {
+            return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        };
+        let done_key = self.key(b"done")?;
+        let done = self.get(r, done_key, result, budget)?;
+        if crate::convert::to_boolean(&self.heap, done) {
+            return Ok(None);
+        }
+        let value_key = self.key(b"value")?;
+        Ok(Some(self.get(r, value_key, result, budget)?))
+    }
+
+    /// IteratorStepValue (§7.4.8): the next value, or None when the iterator is done.
+    pub fn iterator_step(&mut self, iterator: Value, next: Value, budget: u32) -> Completion<Option<Value>> {
+        let result = self.call(next, iterator, &[], budget)?;
+        if !result.is_object() {
+            return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        }
+        self.iterator_value(result, budget)
+    }
+
+    /// IteratorClose for a normal completion (§7.4.11): calls `return`, whose result must be an object.
+    pub fn iterator_close(&mut self, iterator: Value, budget: u32) -> Completion<()> {
+        let return_key = self.key(b"return")?;
+        let method = self.get_method(iterator, return_key, budget)?;
+        if method == Value::Undefined {
+            return Ok(());
+        }
+        let result = self.call(method, iterator, &[], budget)?;
+        if !result.is_object() {
+            return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        }
+        Ok(())
+    }
+
+    /// IteratorClose for a throw completion: calls `return`, whose own throw is dropped for the original one; a
+    /// limit (fuel, heap) still ends the task.
+    pub fn iterator_close_throw(&mut self, iterator: Value, budget: u32) -> Abrupt {
+        let return_key = match self.key(b"return") {
+            Ok(key) => key,
+            Err(abrupt) => return abrupt,
+        };
+        match self.get_method(iterator, return_key, budget) {
+            Ok(Value::Undefined) => Abrupt::Throw(Value::Undefined),
+            Ok(method) => match self.call(method, iterator, &[], budget) {
+                Ok(_) | Err(Abrupt::Throw(_)) => Abrupt::Throw(Value::Undefined),
+                Err(limit) => limit,
+            },
+            Err(Abrupt::Throw(_)) => Abrupt::Throw(Value::Undefined),
+            Err(limit) => limit,
+        }
+    }
+
+    /// Appends what `iterable` yields to the array being built (§13.2.4.1 SpreadElement).
+    pub fn append_spread(&mut self, array: Ref, iterable: Value, budget: u32) -> Completion<()> {
+        let (iterator, next) = self.get_iterator(iterable, budget)?;
+        self.roots.push(iterator);
+        self.roots.push(next);
+        let result = self.append_all(array, iterator, next, budget);
+        self.roots.pop();
+        self.roots.pop();
+        result
+    }
+
+    fn append_all(&mut self, array: Ref, iterator: Value, next: Value, budget: u32) -> Completion<()> {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            self.charge(1)?;
+            match self.iterator_step(iterator, next, budget)? {
+                Some(value) => self.append(array, value)?,
+                None => return Ok(()),
+            }
+            steps += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// The for-in iterator over `object` (§14.7.5.10 CreateForInIterator), for an object or a primitive's
+    /// wrapper; undefined and null enumerate nothing (§14.7.5.6 step 7.a).
+    fn for_in_start(&mut self, value: Value) -> Completion<Value> {
+        let object = if value.is_nullish() { Value::Null } else { Value::Object(self.to_object(value)?) };
+        let state = ForIn { object, visited: Vec::new(), remaining: Vec::new(), started: false };
+        let prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        let r = self.object(Kind::ForIn(state), prototype)?;
+        Ok(Value::Object(r))
+    }
+
+    /// %ForInIteratorPrototype%.next's steps (§14.7.5.10.2.1): the next enumerable string key not seen before,
+    /// walking the prototype chain; None when done.
+    fn for_in_next(&mut self, enumerator: Ref) -> Completion<Option<Value>> {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            let (object, started, candidate) = match self.heap.object_mut(enumerator) {
+                Some(o) => match &mut o.kind {
+                    Kind::ForIn(state) => {
+                        let candidate = if state.started { state.remaining.pop() } else { None };
+                        (state.object, state.started, candidate)
+                    }
+                    _ => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            let Value::Object(o) = object else { return Ok(None) };
+            if !started {
+                let keys = self.own_property_keys(o)?;
+                let mut strings: Vec<Key> = Vec::new();
+                for key in keys {
+                    match key {
+                        Key::Symbol(_) => {}
+                        _ => strings.push(key),
+                    }
+                }
+                strings.reverse();
+                match self.heap.object_mut(enumerator) {
+                    Some(e) => match &mut e.kind {
+                        Kind::ForIn(state) => {
+                            state.remaining = strings;
+                            state.started = true;
+                        }
+                        _ => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                }
+                continue;
+            }
+            match candidate {
+                Some(key) => {
+                    let seen = match self.heap.object(enumerator) {
+                        Some(e) => match &e.kind {
+                            Kind::ForIn(state) => state.visited.contains(&key),
+                            _ => return Err(Abrupt::Defect),
+                        },
+                        None => return Err(Abrupt::Defect),
+                    };
+                    if seen {
+                        continue;
+                    }
+                    let property = self.get_own_property(o, key)?;
+                    let Some(property) = property else { continue };
+                    if let Some(e) = self.heap.object_mut(enumerator) {
+                        if let Kind::ForIn(state) = &mut e.kind {
+                            state.visited.push(key);
+                        }
+                    }
+                    if !property.enumerable {
+                        continue;
+                    }
+                    return Ok(Some(self.key_value(key)?));
+                }
+                None => {
+                    let parent = self.get_prototype_of(o)?;
+                    match self.heap.object_mut(enumerator) {
+                        Some(e) => match &mut e.kind {
+                            Kind::ForIn(state) => {
+                                state.object = parent;
+                                state.started = false;
+                            }
+                            _ => return Err(Abrupt::Defect),
+                        },
+                        None => return Err(Abrupt::Defect),
+                    }
+                }
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// GetTemplateObject (§13.2.8.4): the frozen array of cooked strings with its frozen raw array, made once per
+    /// template site of a unit.
+    fn template_object(&mut self, id: u32) -> Completion<Value> {
+        let unit = self.frame()?.unit;
+        let (raw, cooked) = match self.units.get(unit as usize) {
+            Some(loaded) => {
+                if let Some(Some(r)) = loaded.templates.get(id as usize) {
+                    return Ok(Value::Object(*r));
+                }
+                match loaded.unit.templates.get(id as usize) {
+                    Some(template) => (template.raw.clone(), template.cooked.clone()),
+                    None => return Err(Abrupt::Defect),
+                }
+            }
+            None => return Err(Abrupt::Defect),
+        };
+        let prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+        let count = raw.len();
+        let Some(length) = crate::heap::reference(count) else { return Err(Abrupt::Defect) };
+        let template = self.object(Kind::Array(length, false), prototype)?;
+        let raw_array = self.object(Kind::Array(length, false), prototype)?;
+        let mut i: u32 = 0;
+        while i < length {
+            let raw_value = match raw.get(i as usize) {
+                Some(&s) => self.constant_string(s)?,
+                None => return Err(Abrupt::Defect),
+            };
+            let cooked_value = match cooked.get(i as usize) {
+                Some(Some(s)) => self.constant_string(*s)?,
+                Some(None) => Value::Undefined,
+                None => return Err(Abrupt::Defect),
+            };
+            self.put_own(template, Key::Index(i), frozen_element(cooked_value))?;
+            self.put_own(raw_array, Key::Index(i), frozen_element(raw_value))?;
+            i += 1;
+        }
+        let raw_key = self.key(b"raw")?;
+        self.put_own(template, raw_key, Property::fixed(Value::Object(raw_array)))?;
+        for o in [template, raw_array] {
+            match self.heap.object_mut(o) {
+                Some(object) => object.extensible = false,
+                None => return Err(Abrupt::Defect),
+            }
+        }
+        let Some(loaded) = self.units.get_mut(unit as usize) else { return Err(Abrupt::Defect) };
+        while loaded.templates.len() <= id as usize {
+            loaded.templates.push(None);
+        }
+        if let Some(slot) = loaded.templates.get_mut(id as usize) {
+            *slot = Some(template);
+        }
+        Ok(Value::Object(template))
+    }
+
+    /// The iteration ops.
+    pub fn op_iteration(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::GetIterator => {
+                let value = self.pop()?;
+                let (iterator, next) = self.get_iterator(value, budget)?;
+                self.push(iterator)?;
+                self.push(next)
+            }
+            Op::GetAsyncIterator => {
+                let value = self.pop()?;
+                let (iterator, next) = self.get_async_iterator(value, budget)?;
+                self.push(iterator)?;
+                self.push(next)
+            }
+            Op::IteratorNext => {
+                let next = self.peek(0)?;
+                let iterator = self.peek(1)?;
+                let result = self.call(next, iterator, &[], budget)?;
+                self.push(result)
+            }
+            Op::IteratorStep(done) => {
+                let result = self.pop()?;
+                match self.iterator_value(result, budget)? {
+                    Some(value) => self.push(value),
+                    None => self.jump_to(done),
+                }
+            }
+            Op::IteratorClose => {
+                self.pop()?;
+                let iterator = self.pop()?;
+                self.iterator_close(iterator, budget)
+            }
+            Op::IteratorCloseThrow => {
+                let exception = self.pop()?;
+                self.pop()?;
+                let iterator = self.pop()?;
+                match self.iterator_close_throw(iterator, budget) {
+                    Abrupt::Throw(_) => Err(Abrupt::Throw(exception)),
+                    limit => Err(limit),
+                }
+            }
+            Op::ForInStart => {
+                let value = self.pop()?;
+                let enumerator = self.for_in_start(value)?;
+                self.push(enumerator)
+            }
+            Op::ForInNext(done) => {
+                let Value::Object(e) = self.peek(0)? else { return Err(Abrupt::Defect) };
+                match self.for_in_next(e)? {
+                    Some(key) => self.push(key),
+                    None => self.jump_to(done),
+                }
+            }
+            Op::TemplateObject(id) => {
+                let template = self.template_object(id)?;
+                self.push(template)
+            }
+            _ => self.op_suspend(op, budget),
+        }
+    }
+}
+
+/// A frozen array's element: enumerable, neither writable nor configurable.
+fn frozen_element(value: Value) -> Property {
+    Property { slot: Slot::Data(value, false), enumerable: true, configurable: false }
+}

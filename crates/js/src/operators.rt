@@ -1,0 +1,790 @@
+//! The conversions that may call user code (ToPrimitive, ToNumber, ToNumeric, ToString, ToPropertyKey; ECMA-262
+//! §7.1), the comparisons that use them (IsLooselyEqual, IsLessThan; §7.2), `instanceof` (§13.10.2), and the
+//! operator ops over Numbers, BigInts and strings (§13.15.3 ApplyStringOrNumericBinaryOperator).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::heap::Cell;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{NAN_BITS, Ref, SIGN_BIT, Value, ZERO_BITS};
+use core::cmp::Ordering;
+use js_bigint::{BigInt, BigIntError};
+use js_bytecode::Op;
+use std::vec::Vec;
+
+/// ToPrimitive's preferred type (§7.1.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    Default,
+    Number,
+    String,
+}
+
+/// Whether a code unit is WhiteSpace or a LineTerminator (§12.2, §12.3), which StringToNumber trims.
+pub fn is_trimmed(unit: u16) -> bool {
+    match unit {
+        0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20 | 0xa0 | 0x2028 | 0x2029 | 0xfeff => true,
+        _ => js_unicode::is_space_separator(unit as u32),
+    }
+}
+
+/// The units of `units` without the leading and trailing white space and line terminators.
+pub fn trim(units: &[u16]) -> &[u16] {
+    let mut start = 0;
+    while start < units.len() {
+        match units.get(start) {
+            Some(&unit) => {
+                if !is_trimmed(unit) {
+                    break;
+                }
+            }
+            None => break,
+        }
+        start += 1;
+    }
+    let mut end = units.len();
+    while end > start {
+        match units.get(end - 1) {
+            Some(&unit) => {
+                if !is_trimmed(unit) {
+                    break;
+                }
+            }
+            None => break,
+        }
+        end -= 1;
+    }
+    match units.get(start..end) {
+        Some(slice) => slice,
+        None => &[],
+    }
+}
+
+fn digit_value(unit: u16, radix: u32) -> Option<u8> {
+    let value = if unit >= 0x30 && unit <= 0x39 {
+        (unit - 0x30) as u32
+    } else if unit >= 0x61 && unit <= 0x7a {
+        (unit - 0x61) as u32 + 10
+    } else if unit >= 0x41 && unit <= 0x5a {
+        (unit - 0x41) as u32 + 10
+    } else {
+        return None;
+    };
+    if value < radix { Some(value as u8) } else { None }
+}
+
+/// The digit values of `units` in `radix`, if every unit is a digit of it and there is one at least.
+fn digits_in(units: &[u16], radix: u32) -> Option<Vec<u8>> {
+    if units.len() == 0 {
+        return None;
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    for &unit in units {
+        digits.push(digit_value(unit, radix)?);
+    }
+    Some(digits)
+}
+
+/// The radix prefix of a NonDecimalIntegerLiteral (`0x`, `0o`, `0b`), if `units` begins with one.
+fn radix_prefix(units: &[u16]) -> Option<u32> {
+    if units.len() < 2 || units.get(0) != Some(&0x30) {
+        return None;
+    }
+    match units.get(1) {
+        Some(&0x78) | Some(&0x58) => Some(16),
+        Some(&0x6f) | Some(&0x4f) => Some(8),
+        Some(&0x62) | Some(&0x42) => Some(2),
+        _ => None,
+    }
+}
+
+/// StringToNumber (§7.1.4.1.1): the StringNumericLiteral grammar, NaN for anything else.
+pub fn string_to_number(text: &[u16]) -> u64 {
+    let units = trim(text);
+    if units.len() == 0 {
+        return ZERO_BITS;
+    }
+    if let Some(radix) = radix_prefix(units) {
+        let Some(rest) = units.get(2..) else { return NAN_BITS };
+        return match digits_in(rest, radix) {
+            Some(digits) => match js_number::integer(&digits, radix) {
+                Some(bits) => bits,
+                None => NAN_BITS,
+            },
+            None => NAN_BITS,
+        };
+    }
+    let (negative, body) = match units.get(0) {
+        Some(&0x2d) => (true, units.get(1..).unwrap_or(&[])),
+        Some(&0x2b) => (false, units.get(1..).unwrap_or(&[])),
+        _ => (false, units),
+    };
+    let infinity: [u16; 8] = [0x49, 0x6e, 0x66, 0x69, 0x6e, 0x69, 0x74, 0x79];
+    let magnitude = if body == infinity {
+        crate::value::INFINITY_BITS
+    } else {
+        match decimal_literal(body) {
+            Some(bits) => bits,
+            None => return NAN_BITS,
+        }
+    };
+    if negative { magnitude | SIGN_BIT } else { magnitude }
+}
+
+/// A StrUnsignedDecimalLiteral without Infinity: digits, an optional fraction, an optional exponent.
+fn decimal_literal(units: &[u16]) -> Option<u64> {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut fraction_digits: i64 = 0;
+    let mut i = 0;
+    let mut seen_digit = false;
+    while i < units.len() {
+        let Some(&unit) = units.get(i) else { break };
+        if unit < 0x30 || unit > 0x39 {
+            break;
+        }
+        digits.push((unit - 0x30) as u8);
+        seen_digit = true;
+        i += 1;
+    }
+    if units.get(i) == Some(&0x2e) {
+        i += 1;
+        while i < units.len() {
+            let Some(&unit) = units.get(i) else { break };
+            if unit < 0x30 || unit > 0x39 {
+                break;
+            }
+            digits.push((unit - 0x30) as u8);
+            fraction_digits = fraction_digits.saturating_add(1);
+            seen_digit = true;
+            i += 1;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let mut exponent: i64 = 0;
+    if units.get(i) == Some(&0x65) || units.get(i) == Some(&0x45) {
+        i += 1;
+        let negative = match units.get(i) {
+            Some(&0x2d) => {
+                i += 1;
+                true
+            }
+            Some(&0x2b) => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let mut seen = false;
+        while i < units.len() {
+            let Some(&unit) = units.get(i) else { break };
+            if unit < 0x30 || unit > 0x39 {
+                break;
+            }
+            // Clamped: past the clamp every result is already 0 or Infinity.
+            exponent = exponent.saturating_mul(10).saturating_add((unit - 0x30) as i64);
+            if exponent > 1_000_000_000 {
+                exponent = 1_000_000_000;
+            }
+            seen = true;
+            i += 1;
+        }
+        if !seen {
+            return None;
+        }
+        if negative {
+            exponent = -exponent;
+        }
+    }
+    if i != units.len() || digits.len() > 1_073_741_824 {
+        return None;
+    }
+    js_number::decimal(&digits, exponent.saturating_sub(fraction_digits))
+}
+
+/// StringToBigInt (§7.1.14): the StringIntegerLiteral grammar, None for anything else.
+pub fn string_to_bigint(text: &[u16]) -> Option<BigInt> {
+    let units = trim(text);
+    if units.len() == 0 {
+        return Some(BigInt::zero());
+    }
+    if let Some(radix) = radix_prefix(units) {
+        let digits = digits_in(units.get(2..)?, radix)?;
+        return js_bigint::from_digits(&digits, radix).ok();
+    }
+    let (negative, body) = match units.get(0) {
+        Some(&0x2d) => (true, units.get(1..)?),
+        Some(&0x2b) => (false, units.get(1..)?),
+        _ => (false, units),
+    };
+    let digits = digits_in(body, 10)?;
+    let value = js_bigint::from_digits(&digits, 10).ok()?;
+    if negative { Some(js_bigint::unary_minus(&value)) } else { Some(value) }
+}
+
+impl Agent {
+    pub fn bigint_value(&mut self, value: BigInt) -> Completion<Value> {
+        Ok(Value::BigInt(self.alloc(Cell::BigInt(value))?))
+    }
+
+    fn bigint_of(&self, r: Ref) -> Completion<BigInt> {
+        match crate::bigint::get(&self.heap, r) {
+            Some(value) => Ok(value.clone()),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The RangeError of a BigInt operation that the bigint crate refuses.
+    fn bigint_error(&mut self, error: BigIntError) -> Abrupt {
+        match error {
+            BigIntError::DivisionByZero => self.error(ErrorKind::Range, b"Division by zero"),
+            BigIntError::NegativeExponent => self.error(ErrorKind::Range, b"Exponent must be non-negative"),
+            BigIntError::TooLarge => self.error(ErrorKind::Range, b"Maximum BigInt size exceeded"),
+            BigIntError::InvalidDigit => self.error(ErrorKind::Syntax, b"Invalid BigInt digit"),
+        }
+    }
+
+    /// GetMethod (§7.3.10): undefined for undefined or null, a TypeError for anything not callable.
+    pub fn get_method(&mut self, value: Value, key: Key, budget: u32) -> Completion<Value> {
+        let function = self.get_v(value, key, budget)?;
+        if function.is_nullish() {
+            return Ok(Value::Undefined);
+        }
+        if !crate::convert::is_callable(&self.heap, function) {
+            return Err(self.error(ErrorKind::Type, b"Value is not a function"));
+        }
+        Ok(function)
+    }
+
+    fn symbol_key(&self, which: Intrinsic) -> Completion<Key> {
+        match self.intrinsic(which) {
+            Value::Symbol(s) => Ok(Key::Symbol(s)),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ToPrimitive (§7.1.1).
+    pub fn to_primitive(&mut self, value: Value, hint: Hint, budget: u32) -> Completion<Value> {
+        let Value::Object(o) = value else { return Ok(value) };
+        let key = self.symbol_key(Intrinsic::SymbolToPrimitive)?;
+        let exotic = self.get_method(value, key, budget)?;
+        if exotic != Value::Undefined {
+            let name: &[u8] = match hint {
+                Hint::Default => b"default",
+                Hint::Number => b"number",
+                Hint::String => b"string",
+            };
+            let hint_value = self.ascii(name)?;
+            let result = self.call(exotic, value, &[hint_value], budget)?;
+            if result.is_object() {
+                return Err(self.error(ErrorKind::Type, b"Cannot convert object to primitive value"));
+            }
+            return Ok(result);
+        }
+        self.ordinary_to_primitive(o, if hint == Hint::String { Hint::String } else { Hint::Number }, budget)
+    }
+
+    /// OrdinaryToPrimitive (§7.1.1.1).
+    fn ordinary_to_primitive(&mut self, o: Ref, hint: Hint, budget: u32) -> Completion<Value> {
+        let first = if hint == Hint::String { self.key(b"toString")? } else { self.key(b"valueOf")? };
+        let second = if hint == Hint::String { self.key(b"valueOf")? } else { self.key(b"toString")? };
+        let mut names: [Key; 2] = [first, second];
+        let mut i = 0;
+        while i < 2 {
+            let method = self.get(o, names[i], Value::Object(o), budget)?;
+            if crate::convert::is_callable(&self.heap, method) {
+                let result = self.call(method, Value::Object(o), &[], budget)?;
+                if !result.is_object() {
+                    return Ok(result);
+                }
+            }
+            names[i] = first;
+            i += 1;
+        }
+        Err(self.error(ErrorKind::Type, b"Cannot convert object to primitive value"))
+    }
+
+    /// ToNumber (§7.1.4).
+    pub fn to_number(&mut self, value: Value, budget: u32) -> Completion<u64> {
+        match value {
+            Value::Undefined => Ok(NAN_BITS),
+            Value::Null => Ok(ZERO_BITS),
+            Value::Boolean(b) => Ok(if b { crate::value::ONE_BITS } else { ZERO_BITS }),
+            Value::Number(bits) => Ok(bits),
+            Value::String(r) => match self.heap.string(r) {
+                Some(units) => Ok(string_to_number(units)),
+                None => Err(Abrupt::Defect),
+            },
+            Value::Symbol(_) => Err(self.error(ErrorKind::Type, b"Cannot convert a Symbol value to a number")),
+            Value::BigInt(_) => Err(self.error(ErrorKind::Type, b"Cannot convert a BigInt value to a number")),
+            Value::Object(_) => {
+                let primitive = self.to_primitive(value, Hint::Number, budget)?;
+                if primitive.is_object() {
+                    return Err(Abrupt::Defect);
+                }
+                self.to_number(primitive, budget)
+            }
+            Value::Empty | Value::Environment(_) | Value::Unresolvable => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ToNumeric (§7.1.3): a Number or a BigInt.
+    pub fn to_numeric(&mut self, value: Value, budget: u32) -> Completion<Value> {
+        let primitive = self.to_primitive(value, Hint::Number, budget)?;
+        if let Value::BigInt(_) = primitive {
+            return Ok(primitive);
+        }
+        Ok(Value::Number(self.to_number(primitive, budget)?))
+    }
+
+    /// Number::toString(x, 10) (§6.1.6.1.20) as a string value.
+    pub fn number_to_string(&mut self, bits: u64) -> Completion<Value> {
+        let text = js_bigint::number_to_string(bits, 10);
+        self.ascii(&text)
+    }
+
+    /// ToString (§7.1.17), as a string value.
+    pub fn to_string(&mut self, value: Value, budget: u32) -> Completion<Value> {
+        match value {
+            Value::String(_) => Ok(value),
+            Value::Undefined => self.ascii(b"undefined"),
+            Value::Null => self.ascii(b"null"),
+            Value::Boolean(b) => self.ascii(if b { b"true" } else { b"false" }),
+            Value::Number(bits) => self.number_to_string(bits),
+            Value::BigInt(r) => {
+                let value = self.bigint_of(r)?;
+                let text = js_bigint::to_string(&value, 10);
+                self.ascii(&text)
+            }
+            Value::Symbol(_) => Err(self.error(ErrorKind::Type, b"Cannot convert a Symbol value to a string")),
+            Value::Object(_) => {
+                let primitive = self.to_primitive(value, Hint::String, budget)?;
+                if primitive.is_object() {
+                    return Err(Abrupt::Defect);
+                }
+                self.to_string(primitive, budget)
+            }
+            Value::Empty | Value::Environment(_) | Value::Unresolvable => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ToPropertyKey (§7.1.19).
+    pub fn to_property_key(&mut self, value: Value, budget: u32) -> Completion<Key> {
+        let primitive = self.to_primitive(value, Hint::String, budget)?;
+        match primitive {
+            Value::Symbol(s) => Ok(Key::Symbol(s)),
+            Value::Number(bits) => {
+                // An array index, -0 included (its ToString is "0"), is its key at once.
+                if let Some(index) = crate::value::array_index(bits) {
+                    return Ok(Key::Index(index));
+                }
+                let Value::String(r) = self.number_to_string(bits)? else { return Err(Abrupt::Defect) };
+                self.key_of_string(r)
+            }
+            _ => {
+                let Value::String(r) = self.to_string(primitive, budget)? else { return Err(Abrupt::Defect) };
+                self.key_of_string(r)
+            }
+        }
+    }
+
+    /// The concatenation of two string values (§13.15.3 step 1.c).
+    pub fn concat(&mut self, a: Value, b: Value) -> Completion<Value> {
+        let (Value::String(x), Value::String(y)) = (a, b) else { return Err(Abrupt::Defect) };
+        let mut units: Vec<u16> = Vec::new();
+        match self.heap.string(x) {
+            Some(text) => units.extend_from_slice(text),
+            None => return Err(Abrupt::Defect),
+        }
+        match self.heap.string(y) {
+            Some(text) => units.extend_from_slice(text),
+            None => return Err(Abrupt::Defect),
+        }
+        if units.len() > crate::string::MAX_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+        }
+        Ok(Value::String(self.alloc(Cell::String(units))?))
+    }
+
+    /// IsLooselyEqual (§7.2.14).
+    pub fn loosely_equal(&mut self, x: Value, y: Value, budget: u32) -> Completion<bool> {
+        let mut a = x;
+        let mut b = y;
+        let mut steps: u32 = 0;
+        while steps < 4 {
+            steps += 1;
+            if same_type(a, b) {
+                return Ok(crate::convert::strictly_equal(&self.heap, a, b));
+            }
+            if a.is_nullish() && b.is_nullish() {
+                return Ok(true);
+            }
+            match (a, b) {
+                (Value::Number(_), Value::String(r)) => {
+                    let n = match self.heap.string(r) {
+                        Some(units) => string_to_number(units),
+                        None => return Err(Abrupt::Defect),
+                    };
+                    b = Value::Number(n);
+                }
+                (Value::String(_), Value::Number(_)) => {
+                    let t = a;
+                    a = b;
+                    b = t;
+                }
+                (Value::BigInt(x), Value::String(r)) => {
+                    let parsed = match self.heap.string(r) {
+                        Some(units) => string_to_bigint(units),
+                        None => return Err(Abrupt::Defect),
+                    };
+                    let Some(n) = parsed else { return Ok(false) };
+                    let value = self.bigint_of(x)?;
+                    return Ok(js_bigint::compare(&value, &n) == Ordering::Equal);
+                }
+                (Value::String(_), Value::BigInt(_)) => {
+                    let t = a;
+                    a = b;
+                    b = t;
+                }
+                (Value::Boolean(v), _) => a = Value::Number(if v { crate::value::ONE_BITS } else { ZERO_BITS }),
+                (_, Value::Boolean(v)) => b = Value::Number(if v { crate::value::ONE_BITS } else { ZERO_BITS }),
+                (Value::Object(_), Value::Number(_)) | (Value::Object(_), Value::String(_))
+                | (Value::Object(_), Value::BigInt(_)) | (Value::Object(_), Value::Symbol(_)) => {
+                    a = self.to_primitive(a, Hint::Default, budget)?;
+                }
+                (Value::Number(_), Value::Object(_)) | (Value::String(_), Value::Object(_))
+                | (Value::BigInt(_), Value::Object(_)) | (Value::Symbol(_), Value::Object(_)) => {
+                    b = self.to_primitive(b, Hint::Default, budget)?;
+                }
+                (Value::BigInt(x), Value::Number(n)) | (Value::Number(n), Value::BigInt(x)) => {
+                    let value = self.bigint_of(x)?;
+                    return Ok(js_bigint::compare_number(&value, n) == Some(Ordering::Equal));
+                }
+                _ => return Ok(false),
+            }
+        }
+        // Each conversion above makes the next step's types closer; four steps decide every pair.
+        Ok(crate::convert::strictly_equal(&self.heap, a, b))
+    }
+
+    /// IsLessThan (§7.2.13): None for undefined (a NaN or an unparsable BigInt string).
+    pub fn less_than(&mut self, x: Value, y: Value, left_first: bool, budget: u32) -> Completion<Option<bool>> {
+        let (px, py) = if left_first {
+            let px = self.to_primitive(x, Hint::Number, budget)?;
+            let py = self.to_primitive(y, Hint::Number, budget)?;
+            (px, py)
+        } else {
+            let py = self.to_primitive(y, Hint::Number, budget)?;
+            let px = self.to_primitive(x, Hint::Number, budget)?;
+            (px, py)
+        };
+        if let (Value::String(a), Value::String(b)) = (px, py) {
+            let (Some(sa), Some(sb)) = (self.heap.string(a), self.heap.string(b)) else { return Err(Abrupt::Defect) };
+            return Ok(Some(sa < sb));
+        }
+        if let (Value::BigInt(a), Value::String(b)) = (px, py) {
+            let parsed = match self.heap.string(b) {
+                Some(units) => string_to_bigint(units),
+                None => return Err(Abrupt::Defect),
+            };
+            let Some(n) = parsed else { return Ok(None) };
+            let value = self.bigint_of(a)?;
+            return Ok(Some(js_bigint::compare(&value, &n) == Ordering::Less));
+        }
+        if let (Value::String(a), Value::BigInt(b)) = (px, py) {
+            let parsed = match self.heap.string(a) {
+                Some(units) => string_to_bigint(units),
+                None => return Err(Abrupt::Defect),
+            };
+            let Some(n) = parsed else { return Ok(None) };
+            let value = self.bigint_of(b)?;
+            return Ok(Some(js_bigint::compare(&n, &value) == Ordering::Less));
+        }
+        let nx = self.to_numeric(px, budget)?;
+        let ny = self.to_numeric(py, budget)?;
+        match (nx, ny) {
+            (Value::Number(a), Value::Number(b)) => Ok(crate::number::less_than(a, b)),
+            (Value::BigInt(a), Value::BigInt(b)) => {
+                let va = self.bigint_of(a)?;
+                let vb = self.bigint_of(b)?;
+                Ok(Some(js_bigint::compare(&va, &vb) == Ordering::Less))
+            }
+            (Value::BigInt(a), Value::Number(b)) => {
+                let va = self.bigint_of(a)?;
+                Ok(match js_bigint::compare_number(&va, b) {
+                    Some(order) => Some(order == Ordering::Less),
+                    None => None,
+                })
+            }
+            (Value::Number(a), Value::BigInt(b)) => {
+                let vb = self.bigint_of(b)?;
+                Ok(match js_bigint::compare_number(&vb, a) {
+                    Some(order) => Some(order == Ordering::Greater),
+                    None => None,
+                })
+            }
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// InstanceofOperator (§13.10.2).
+    pub fn instance_of(&mut self, value: Value, target: Value, budget: u32) -> Completion<bool> {
+        if !target.is_object() {
+            return Err(self.error(ErrorKind::Type, b"Right-hand side of 'instanceof' is not an object"));
+        }
+        let key = self.symbol_key(Intrinsic::SymbolHasInstance)?;
+        let handler = self.get_method(target, key, budget)?;
+        if handler != Value::Undefined {
+            let result = self.call(handler, target, &[value], budget)?;
+            return Ok(crate::convert::to_boolean(&self.heap, result));
+        }
+        if !crate::convert::is_callable(&self.heap, target) {
+            return Err(self.error(ErrorKind::Type, b"Right-hand side of 'instanceof' is not callable"));
+        }
+        self.ordinary_has_instance(target, value, budget)
+    }
+
+    /// OrdinaryHasInstance (§7.3.21).
+    pub fn ordinary_has_instance(&mut self, c: Value, o: Value, budget: u32) -> Completion<bool> {
+        if !crate::convert::is_callable(&self.heap, c) {
+            return Ok(false);
+        }
+        let Value::Object(cr) = c else { return Ok(false) };
+        let bound = match self.heap.object(cr) {
+            Some(object) => match &object.kind {
+                crate::object::Kind::Bound(bound) => Some(bound.target),
+                _ => None,
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if let Some(target) = bound {
+            return self.instance_of(o, target, budget);
+        }
+        let Value::Object(mut at) = o else { return Ok(false) };
+        let key = self.key(b"prototype")?;
+        let prototype = self.get(cr, key, c, budget)?;
+        let Value::Object(p) = prototype else {
+            return Err(self.error(ErrorKind::Type, b"Function has non-object prototype in instanceof check"));
+        };
+        let mut steps: u32 = 0;
+        while steps < crate::access::MAX_CHAIN {
+            match self.get_prototype_of(at)? {
+                Value::Object(next) => {
+                    if next == p {
+                        return Ok(true);
+                    }
+                    at = next;
+                }
+                _ => return Ok(false),
+            }
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// A binary operator on numeric values of one type, or a TypeError for a Number and a BigInt.
+    fn numeric(&mut self, op: Op, a: Value, b: Value) -> Completion<Value> {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => {
+                let bits = match op {
+                    Op::Add => crate::number::add(x, y),
+                    Op::Subtract => crate::number::subtract(x, y),
+                    Op::Multiply => crate::number::multiply(x, y),
+                    Op::Divide => crate::number::divide(x, y),
+                    Op::Remainder => crate::number::remainder(x, y),
+                    Op::Exponent => crate::number::exponentiate(x, y),
+                    Op::ShiftLeft => crate::number::left_shift(x, y),
+                    Op::ShiftRight => crate::number::signed_right_shift(x, y),
+                    Op::ShiftRightUnsigned => crate::number::unsigned_right_shift(x, y),
+                    Op::BitAnd => crate::number::bitwise_and(x, y),
+                    Op::BitOr => crate::number::bitwise_or(x, y),
+                    Op::BitXor => crate::number::bitwise_xor(x, y),
+                    _ => return Err(Abrupt::Defect),
+                };
+                Ok(crate::value::number(bits))
+            }
+            (Value::BigInt(x), Value::BigInt(y)) => {
+                let vx = self.bigint_of(x)?;
+                let vy = self.bigint_of(y)?;
+                // Work on long BigInts is charged by their size.
+                let size = (vx.limbs() as u64).saturating_add(vy.limbs() as u64);
+                self.charge(size / 64)?;
+                let result = match op {
+                    Op::Add => Ok(js_bigint::add(&vx, &vy)),
+                    Op::Subtract => Ok(js_bigint::subtract(&vx, &vy)),
+                    Op::Multiply => js_bigint::multiply(&vx, &vy),
+                    Op::Divide => js_bigint::divide(&vx, &vy),
+                    Op::Remainder => js_bigint::remainder(&vx, &vy),
+                    Op::Exponent => js_bigint::exponentiate(&vx, &vy),
+                    Op::ShiftLeft => js_bigint::left_shift(&vx, &vy),
+                    Op::ShiftRight => js_bigint::signed_right_shift(&vx, &vy),
+                    Op::ShiftRightUnsigned => {
+                        return Err(self.error(ErrorKind::Type, b"BigInts have no unsigned right shift, use >> instead"));
+                    }
+                    Op::BitAnd => Ok(js_bigint::bitwise_and(&vx, &vy)),
+                    Op::BitOr => Ok(js_bigint::bitwise_or(&vx, &vy)),
+                    Op::BitXor => Ok(js_bigint::bitwise_xor(&vx, &vy)),
+                    _ => return Err(Abrupt::Defect),
+                };
+                match result {
+                    Ok(value) => self.bigint_value(value),
+                    Err(error) => Err(self.bigint_error(error)),
+                }
+            }
+            _ => Err(self.error(ErrorKind::Type, b"Cannot mix BigInt and other types, use explicit conversions")),
+        }
+    }
+
+    /// ApplyStringOrNumericBinaryOperator (§13.15.3).
+    pub fn binary(&mut self, op: Op, a: Value, b: Value, budget: u32) -> Completion<Value> {
+        if op == Op::Add {
+            let pa = self.to_primitive(a, Hint::Default, budget)?;
+            let pb = self.to_primitive(b, Hint::Default, budget)?;
+            let strings = match (pa, pb) {
+                (Value::String(_), _) | (_, Value::String(_)) => true,
+                _ => false,
+            };
+            if strings {
+                let sa = self.to_string(pa, budget)?;
+                let sb = self.to_string(pb, budget)?;
+                return self.concat(sa, sb);
+            }
+            let na = self.to_numeric(pa, budget)?;
+            let nb = self.to_numeric(pb, budget)?;
+            return self.numeric(op, na, nb);
+        }
+        let na = self.to_numeric(a, budget)?;
+        let nb = self.to_numeric(b, budget)?;
+        self.numeric(op, na, nb)
+    }
+
+    /// The operator ops.
+    pub fn op_operators(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::Add | Op::Subtract | Op::Multiply | Op::Divide | Op::Remainder | Op::Exponent | Op::ShiftLeft
+            | Op::ShiftRight | Op::ShiftRightUnsigned | Op::BitAnd | Op::BitOr | Op::BitXor => {
+                let b = self.pop()?;
+                let a = self.pop()?;
+                let result = self.binary(op, a, b, budget)?;
+                self.push(result)
+            }
+            Op::Equal | Op::NotEqual => {
+                let b = self.pop()?;
+                let a = self.pop()?;
+                let equal = self.loosely_equal(a, b, budget)?;
+                self.push(Value::Boolean(if op == Op::Equal { equal } else { !equal }))
+            }
+            Op::StrictEqual | Op::StrictNotEqual => {
+                let b = self.pop()?;
+                let a = self.pop()?;
+                let equal = crate::convert::strictly_equal(&self.heap, a, b);
+                self.push(Value::Boolean(if op == Op::StrictEqual { equal } else { !equal }))
+            }
+            Op::Less | Op::Greater | Op::LessEqual | Op::GreaterEqual => {
+                let b = self.pop()?;
+                let a = self.pop()?;
+                // §13.10.1: a > b is b < a evaluated with LeftFirst false, and <= and >= negate the swapped one.
+                let result = match op {
+                    Op::Less => self.less_than(a, b, true, budget)?.unwrap_or(false),
+                    Op::Greater => self.less_than(b, a, false, budget)?.unwrap_or(false),
+                    Op::LessEqual => match self.less_than(b, a, false, budget)? {
+                        Some(less) => !less,
+                        None => false,
+                    },
+                    _ => match self.less_than(a, b, true, budget)? {
+                        Some(less) => !less,
+                        None => false,
+                    },
+                };
+                self.push(Value::Boolean(result))
+            }
+            Op::Instanceof => {
+                let target = self.pop()?;
+                let value = self.pop()?;
+                let result = self.instance_of(value, target, budget)?;
+                self.push(Value::Boolean(result))
+            }
+            Op::Negate | Op::BitNot | Op::Increment | Op::Decrement => {
+                let value = self.pop()?;
+                let numeric = self.to_numeric(value, budget)?;
+                let result = match numeric {
+                    Value::Number(x) => Value::Number(match op {
+                        Op::Negate => crate::number::negate(x),
+                        Op::BitNot => crate::number::bitwise_not(x),
+                        Op::Increment => crate::number::add(x, crate::value::ONE_BITS),
+                        _ => crate::number::subtract(x, crate::value::ONE_BITS),
+                    }),
+                    Value::BigInt(r) => {
+                        let v = self.bigint_of(r)?;
+                        let one = js_bigint::from_biguint64(1);
+                        let result = match op {
+                            Op::Negate => js_bigint::unary_minus(&v),
+                            Op::BitNot => js_bigint::bitwise_not(&v),
+                            Op::Increment => js_bigint::add(&v, &one),
+                            _ => js_bigint::subtract(&v, &one),
+                        };
+                        self.bigint_value(result)?
+                    }
+                    _ => return Err(Abrupt::Defect),
+                };
+                self.push(result)
+            }
+            Op::ToNumber => {
+                let value = self.pop()?;
+                let bits = self.to_number(value, budget)?;
+                self.push(crate::value::number(bits))
+            }
+            Op::ToNumeric => {
+                let value = self.pop()?;
+                let numeric = self.to_numeric(value, budget)?;
+                self.push(numeric)
+            }
+            Op::Not => {
+                let value = self.pop()?;
+                let truthy = crate::convert::to_boolean(&self.heap, value);
+                self.push(Value::Boolean(!truthy))
+            }
+            Op::Typeof => {
+                let value = self.pop()?;
+                let name = crate::convert::type_of(&self.heap, value);
+                let text = self.ascii(name)?;
+                self.push(text)
+            }
+            Op::ToStringValue => {
+                let value = self.pop()?;
+                let text = self.to_string(value, budget)?;
+                self.push(text)
+            }
+            Op::ToObject => {
+                let value = self.pop()?;
+                let o = self.to_object(value)?;
+                self.push(Value::Object(o))
+            }
+            Op::RequireObjectCoercible(_) => {
+                if self.peek(0)?.is_nullish() {
+                    return Err(self.error(ErrorKind::Type, b"Cannot destructure undefined or null"));
+                }
+                Ok(())
+            }
+            Op::ThrowIfNotObject => {
+                if !self.peek(0)?.is_object() {
+                    return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+                }
+                Ok(())
+            }
+            _ => self.op_functions(op, budget),
+        }
+    }
+}
+
+/// Whether two values are of one language type (for IsLooselyEqual's first step).
+fn same_type(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        (Value::Boolean(_), Value::Boolean(_)) | (Value::Number(_), Value::Number(_)) => true,
+        (Value::String(_), Value::String(_)) | (Value::Symbol(_), Value::Symbol(_)) => true,
+        (Value::BigInt(_), Value::BigInt(_)) | (Value::Object(_), Value::Object(_)) => true,
+        _ => false,
+    }
+}

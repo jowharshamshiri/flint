@@ -1,0 +1,548 @@
+//! Function objects made from bytecode (OrdinaryFunctionCreate, MakeConstructor, ECMA-262 §10.2), the ops of a
+//! function's own values (`this`, new.target, arguments objects, §10.4.4), private names and elements (§7.3.27 to
+//! §7.3.32), literals that make objects (BigInts, template objects), and the ops of class definitions (§15.7.14).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::env::Environment;
+use crate::object::{Closure, Kind, PrivateElement};
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use js_bytecode::{Kind as CodeKind, Op};
+use std::vec::Vec;
+
+impl Agent {
+    /// A function object of the code `code` of `unit` closing over `environment` (OrdinaryFunctionCreate with
+    /// SetFunctionLength, SetFunctionName from the code's name, and MakeConstructor for those that construct).
+    pub fn make_closure(&mut self, unit: u32, code: u32, environment: Value) -> Completion<Value> {
+        let (kind, generator, is_async, length, name) = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.codes.get(code as usize) {
+                Some(c) => (c.kind, c.generator, c.is_async, c.length, c.name),
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let prototype = self.intrinsic(match (generator, is_async) {
+            (true, true) => Intrinsic::AsyncGeneratorFunctionPrototype,
+            (true, false) => Intrinsic::GeneratorFunctionPrototype,
+            (false, true) => Intrinsic::AsyncFunctionPrototype,
+            (false, false) => Intrinsic::FunctionPrototype,
+        });
+        let this_environment = if kind == CodeKind::Arrow {
+            match self.frames.last() {
+                Some(frame) => frame.this_environment,
+                None => return Err(Abrupt::Defect),
+            }
+        } else {
+            Value::Undefined
+        };
+        let closure = Closure {
+            unit,
+            code,
+            environment,
+            this_environment,
+            home: Value::Undefined,
+            field_name: Value::Undefined,
+            fields: Vec::new(),
+            private_methods: Vec::new(),
+        };
+        let f = self.object(Kind::Closure(closure), prototype)?;
+        let function = Value::Object(f);
+        let length_key = self.key(b"length")?;
+        let length_value = Value::Number(crate::value::from_u32(length));
+        self.put_own(f, length_key, Property { slot: Slot::Data(length_value, false), enumerable: false, configurable: true })?;
+        let name_value = if name == u32::MAX {
+            self.string(&[])?
+        } else {
+            let text = match self.units.get(unit as usize) {
+                Some(loaded) => match loaded.unit.strings.get(name as usize) {
+                    Some(text) => text.clone(),
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            let prefix: &[u8] = match kind {
+                CodeKind::Getter => b"get ",
+                CodeKind::Setter => b"set ",
+                _ => b"",
+            };
+            let mut units: Vec<u16> = Vec::new();
+            for &byte in prefix {
+                units.push(byte as u16);
+            }
+            units.extend_from_slice(&text);
+            self.string(&units)?
+        };
+        let name_key = self.key(b"name")?;
+        self.put_own(f, name_key, Property { slot: Slot::Data(name_value, false), enumerable: false, configurable: true })?;
+        // MakeConstructor for ordinary functions, and the prototype object of generators.
+        let prototype_key = self.key(b"prototype")?;
+        if generator {
+            let proto = self.intrinsic(if is_async { Intrinsic::AsyncGeneratorPrototype } else { Intrinsic::GeneratorPrototype });
+            let p = self.object(Kind::Ordinary, proto)?;
+            self.put_own(f, prototype_key, Property { slot: Slot::Data(Value::Object(p), true), enumerable: false, configurable: false })?;
+        } else if kind == CodeKind::Normal && !is_async {
+            let object_prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+            let p = self.object(Kind::Ordinary, object_prototype)?;
+            let constructor_key = self.key(b"constructor")?;
+            self.put_own(p, constructor_key, Property::method(function))?;
+            self.put_own(f, prototype_key, Property { slot: Slot::Data(Value::Object(p), true), enumerable: false, configurable: false })?;
+        }
+        Ok(function)
+    }
+
+    /// Defines an own property directly, counting its bytes: for objects the engine is making.
+    pub fn put_own(&mut self, o: Ref, key: Key, property: Property) -> Completion<()> {
+        let grown = match self.heap.object_mut(o) {
+            Some(object) => object.properties.put(key, property),
+            None => return Err(Abrupt::Defect),
+        };
+        self.grew(grown)
+    }
+
+    fn this_environment_fields(&self) -> Completion<(Value, Value, Value)> {
+        let environment = match self.frames.last() {
+            Some(frame) => frame.this_environment,
+            None => return Err(Abrupt::Defect),
+        };
+        let Value::Environment(r) = environment else { return Err(Abrupt::Defect) };
+        match self.heap.environment(r) {
+            Some(Environment::This { new_target, function, home, .. }) => Ok((*new_target, *function, *home)),
+            Some(Environment::Global { .. }) => Ok((Value::Undefined, Value::Undefined, Value::Undefined)),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// An arguments object (CreateUnmappedArgumentsObject §10.4.4.6, CreateMappedArgumentsObject §10.4.4.7).
+    fn arguments_object(&mut self, mapped: bool) -> Completion<Value> {
+        let (arguments, function, slots, environment) = match self.frames.last() {
+            Some(frame) => {
+                let slots = match self.units.get(frame.unit as usize) {
+                    Some(loaded) => match loaded.unit.codes.get(frame.code as usize) {
+                        Some(code) => code.parameter_slots.clone(),
+                        None => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                };
+                (frame.arguments.clone(), frame.function, slots, frame.environments.last().copied().unwrap_or(Value::Undefined))
+            }
+            None => return Err(Abrupt::Defect),
+        };
+        let prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        // A mapped object aliases each argument whose parameter is named once, by its slot.
+        let mut map: Vec<u32> = Vec::new();
+        if mapped {
+            let mut i = 0;
+            while i < arguments.len() {
+                map.push(match slots.get(i) {
+                    Some(&slot) => slot,
+                    None => u32::MAX,
+                });
+                i += 1;
+            }
+        }
+        let kind = if mapped { Kind::Arguments(environment, map) } else { Kind::Arguments(Value::Undefined, Vec::new()) };
+        let o = self.object(kind, prototype)?;
+        let length_key = self.key(b"length")?;
+        let count = Value::Number(crate::value::from_u64(arguments.len() as u64));
+        self.put_own(o, length_key, Property::method(count))?;
+        let mut i: u32 = 0;
+        while (i as usize) < arguments.len() {
+            let Some(&value) = arguments.get(i as usize) else { return Err(Abrupt::Defect) };
+            self.put_own(o, Key::Index(i), Property::plain(value))?;
+            i += 1;
+        }
+        let iterator = match self.intrinsic(Intrinsic::SymbolIterator) {
+            Value::Symbol(s) => Key::Symbol(s),
+            _ => return Err(Abrupt::Defect),
+        };
+        let values = self.intrinsic(Intrinsic::ArrayPrototypeValues);
+        self.put_own(o, iterator, Property::method(values))?;
+        let callee_key = self.key(b"callee")?;
+        if mapped {
+            self.put_own(o, callee_key, Property::method(function))?;
+        } else {
+            let thrower = self.intrinsic(Intrinsic::ThrowTypeError);
+            self.put_own(o, callee_key, Property { slot: Slot::Accessor(thrower, thrower), enumerable: false, configurable: false })?;
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// The private element `name` of `o`: its own, or for a method or accessor of a class, the one it was given.
+    fn private_element(&self, o: Ref, name: Ref) -> Completion<Option<PrivateElement>> {
+        match self.heap.object(o) {
+            Some(object) => {
+                for &(n, element) in &object.private {
+                    if n == name {
+                        return Ok(Some(element));
+                    }
+                }
+                Ok(None)
+            }
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// PrivateGet (§7.3.31).
+    fn private_get(&mut self, object: Value, name: Value, budget: u32) -> Completion<Value> {
+        let (Value::Object(o), Value::Symbol(n)) = (object, name) else {
+            return Err(self.error(ErrorKind::Type, b"Cannot read private member from an object whose class did not declare it"));
+        };
+        match self.private_element(o, n)? {
+            Some(PrivateElement::Field(value)) | Some(PrivateElement::Method(value)) => Ok(value),
+            Some(PrivateElement::Accessor(getter, _)) => {
+                if getter == Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"'#x' was defined without a getter"));
+                }
+                self.call(getter, object, &[], budget)
+            }
+            None => Err(self.error(ErrorKind::Type, b"Cannot read private member from an object whose class did not declare it")),
+        }
+    }
+
+    /// PrivateSet (§7.3.32).
+    fn private_set(&mut self, object: Value, name: Value, value: Value, budget: u32) -> Completion<()> {
+        let (Value::Object(o), Value::Symbol(n)) = (object, name) else {
+            return Err(self.error(ErrorKind::Type, b"Cannot write private member to an object whose class did not declare it"));
+        };
+        match self.private_element(o, n)? {
+            Some(PrivateElement::Field(_)) => {
+                let Some(target) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+                for entry in target.private.iter_mut() {
+                    if entry.0 == n {
+                        entry.1 = PrivateElement::Field(value);
+                    }
+                }
+                Ok(())
+            }
+            Some(PrivateElement::Method(_)) => Err(self.error(ErrorKind::Type, b"Private method is not writable")),
+            Some(PrivateElement::Accessor(_, setter)) => {
+                if setter == Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"'#x' was defined without a setter"));
+                }
+                self.call(setter, object, &[value], budget)?;
+                Ok(())
+            }
+            None => Err(self.error(ErrorKind::Type, b"Cannot write private member to an object whose class did not declare it")),
+        }
+    }
+
+    /// PrivateFieldAdd and PrivateMethodOrAccessorAdd (§7.3.28, §7.3.29): a TypeError if `o` has it already; a
+    /// getter and setter of one name join into one accessor.
+    pub fn private_add(&mut self, o: Ref, name: Ref, element: PrivateElement) -> Completion<()> {
+        let existing = self.private_element(o, name)?;
+        let Some(current) = existing else {
+            let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+            object.private.push((name, element));
+            return self.grew(48);
+        };
+        // A class's static getter and setter of one name are added one after the other and join.
+        let joined = match (current, element) {
+            (PrivateElement::Accessor(get, Value::Undefined), PrivateElement::Accessor(Value::Undefined, set)) => {
+                if get != Value::Undefined && set != Value::Undefined { Some(PrivateElement::Accessor(get, set)) } else { None }
+            }
+            (PrivateElement::Accessor(Value::Undefined, set), PrivateElement::Accessor(get, Value::Undefined)) => {
+                if get != Value::Undefined && set != Value::Undefined { Some(PrivateElement::Accessor(get, set)) } else { None }
+            }
+            _ => None,
+        };
+        let Some(joined) = joined else {
+            return Err(self.error(ErrorKind::Type, b"Cannot initialize private member twice on the same object"));
+        };
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        for entry in object.private.iter_mut() {
+            if entry.0 == name {
+                entry.1 = joined;
+            }
+        }
+        Ok(())
+    }
+
+    /// The function-value ops.
+    pub fn op_functions(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::Closure(id) => {
+                let (unit, environment) = match self.frames.last() {
+                    Some(frame) => (frame.unit, frame.environments.last().copied().unwrap_or(Value::Undefined)),
+                    None => return Err(Abrupt::Defect),
+                };
+                let function = self.make_closure(unit, id, environment)?;
+                self.push(function)
+            }
+            Op::This => {
+                let this = self.this_value()?;
+                self.push(this)
+            }
+            Op::NewTarget => {
+                let (new_target, _, _) = self.this_environment_fields()?;
+                self.push(new_target)
+            }
+            Op::Callee => {
+                let function = self.frame()?.function;
+                self.push(function)
+            }
+            Op::Arguments(mapped) => {
+                let object = self.arguments_object(mapped)?;
+                self.push(object)
+            }
+            Op::RestArguments(n) => {
+                let rest: Vec<Value> = match self.frames.last() {
+                    Some(frame) => match frame.arguments.get(n as usize..) {
+                        Some(slice) => slice.to_vec(),
+                        None => Vec::new(),
+                    },
+                    None => return Err(Abrupt::Defect),
+                };
+                let prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+                let a = self.object(Kind::Array(0, true), prototype)?;
+                for value in rest {
+                    self.append(a, value)?;
+                }
+                self.push(Value::Object(a))
+            }
+            Op::Argument(n) => {
+                let value = match self.frames.last() {
+                    Some(frame) => frame.arguments.get(n as usize).copied().unwrap_or(Value::Undefined),
+                    None => return Err(Abrupt::Defect),
+                };
+                self.push(value)
+            }
+            Op::NewPrivateName(id) => {
+                let description = self.constant_string(id)?;
+                let Value::String(d) = description else { return Err(Abrupt::Defect) };
+                let name = self.symbol(Some(d), true)?;
+                self.push(name)
+            }
+            Op::FieldInitializerName => {
+                let function = self.frame()?.function;
+                let name = match self.closure_of(function) {
+                    Some((closure, _, _)) => closure.field_name,
+                    None => return Err(Abrupt::Defect),
+                };
+                self.push(name)
+            }
+            Op::GetPrivateValue => {
+                let name = self.pop()?;
+                let object = self.pop()?;
+                let value = self.private_get(object, name, budget)?;
+                self.push(value)
+            }
+            Op::SetPrivateValue => {
+                let value = self.pop()?;
+                let name = self.pop()?;
+                let object = self.pop()?;
+                self.private_set(object, name, value, budget)?;
+                self.push(value)
+            }
+            Op::PrivateInValue => {
+                let object = self.pop()?;
+                let name = self.pop()?;
+                let (Value::Object(o), Value::Symbol(n)) = (object, name) else {
+                    return Err(self.error(ErrorKind::Type, b"Cannot use 'in' operator to search for a private field in a non-object"));
+                };
+                let has = self.private_element(o, n)?.is_some();
+                self.push(Value::Boolean(has))
+            }
+            Op::BigInt(id) => {
+                let (digits, radix) = match self.frames.last() {
+                    Some(frame) => match self.units.get(frame.unit as usize) {
+                        Some(loaded) => match loaded.unit.bigints.get(id as usize) {
+                            Some((digits, radix)) => (digits.clone(), *radix),
+                            None => return Err(Abrupt::Defect),
+                        },
+                        None => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                };
+                let value = match js_bigint::from_digits(&digits, radix) {
+                    Ok(value) => value,
+                    Err(_) => return Err(self.error(ErrorKind::Range, b"Maximum BigInt size exceeded")),
+                };
+                let result = self.bigint_value(value)?;
+                self.push(result)
+            }
+            _ => self.op_classes(op, budget),
+        }
+    }
+
+    /// The ops of class definitions.
+    fn op_classes(&mut self, op: Op, budget: u32) -> Completion<()> {
+        match op {
+            Op::CreateClass(code, derived, name) => {
+                let heritage = self.pop()?;
+                let name_key = if name == u32::MAX { None } else { Some(self.constant_key(name)?) };
+                self.create_class(code, derived, heritage, name_key, budget)
+            }
+            Op::CreateClassComputed(code, derived) => {
+                let heritage = self.pop()?;
+                let key_value = self.peek(0)?;
+                let key = self.to_property_key(key_value, budget)?;
+                self.create_class(code, derived, heritage, Some(key), budget)
+            }
+            Op::AddPrivateMethod(kind) => {
+                let function = self.pop()?;
+                let name = self.pop()?;
+                let object = self.pop()?;
+                self.make_method(function, object)?;
+                let (Value::Object(o), Value::Symbol(n)) = (object, name) else { return Err(Abrupt::Defect) };
+                let element = private_method(kind, function);
+                self.private_add(o, n, element)
+            }
+            Op::RecordPrivateMethod(kind) => {
+                let function = self.pop()?;
+                let name = self.pop()?;
+                let prototype = self.pop()?;
+                let constructor = self.pop()?;
+                self.make_method(function, prototype)?;
+                let (Value::Object(c), Value::Symbol(n)) = (constructor, name) else { return Err(Abrupt::Defect) };
+                let element = private_method(kind, function);
+                let Some(object) = self.heap.object_mut(c) else { return Err(Abrupt::Defect) };
+                let Kind::Closure(closure) = &mut object.kind else { return Err(Abrupt::Defect) };
+                // A getter and a setter of one name are one accessor (§15.7.14 step 26.f).
+                let mut joined = false;
+                for entry in closure.private_methods.iter_mut() {
+                    if entry.0 == n {
+                        if let (PrivateElement::Accessor(get, set), PrivateElement::Accessor(new_get, new_set)) = (entry.1, element) {
+                            entry.1 = PrivateElement::Accessor(
+                                if new_get == Value::Undefined { get } else { new_get },
+                                if new_set == Value::Undefined { set } else { new_set },
+                            );
+                            joined = true;
+                        }
+                    }
+                }
+                if !joined {
+                    closure.private_methods.push((n, element));
+                }
+                self.grew(48)
+            }
+            Op::RecordField => {
+                let initializer = self.pop()?;
+                let key = self.pop()?;
+                let prototype = self.pop()?;
+                let constructor = self.pop()?;
+                if initializer != Value::Undefined {
+                    self.make_method(initializer, prototype)?;
+                    self.set_field_name(initializer, key)?;
+                }
+                let field_key = self.field_key(key, budget)?;
+                let Value::Object(c) = constructor else { return Err(Abrupt::Defect) };
+                let Some(object) = self.heap.object_mut(c) else { return Err(Abrupt::Defect) };
+                let Kind::Closure(closure) = &mut object.kind else { return Err(Abrupt::Defect) };
+                closure.fields.push((field_key, initializer));
+                self.grew(32)
+            }
+            Op::DefineClassField => {
+                let initializer = self.pop()?;
+                let key = self.pop()?;
+                let object = self.pop()?;
+                if initializer != Value::Undefined {
+                    self.make_method(initializer, object)?;
+                    self.set_field_name(initializer, key)?;
+                }
+                let field_key = self.field_key(key, budget)?;
+                self.define_field(object, field_key, initializer, budget)
+            }
+            Op::RunStaticBlock => {
+                let function = self.pop()?;
+                let object = self.pop()?;
+                self.make_method(function, object)?;
+                self.call(function, object, &[], budget)?;
+                Ok(())
+            }
+            _ => self.op_iteration(op, budget),
+        }
+    }
+
+    /// A field's key as recorded: a private name stays, a property key becomes its key value.
+    fn field_key(&mut self, key: Value, budget: u32) -> Completion<Value> {
+        if let Value::Symbol(s) = key {
+            if let Some(symbol) = self.heap.symbol(s) {
+                if symbol.private {
+                    return Ok(key);
+                }
+            }
+        }
+        let property_key = self.to_property_key(key, budget)?;
+        self.key_value(property_key)
+    }
+
+    fn set_field_name(&mut self, initializer: Value, name: Value) -> Completion<()> {
+        let Value::Object(f) = initializer else { return Err(Abrupt::Defect) };
+        let Some(object) = self.heap.object_mut(f) else { return Err(Abrupt::Defect) };
+        let Kind::Closure(closure) = &mut object.kind else { return Err(Abrupt::Defect) };
+        closure.field_name = name;
+        Ok(())
+    }
+
+    /// DefineField (§7.3.33): the initializer's value (or undefined) as a private field or a data property.
+    pub fn define_field(&mut self, receiver: Value, key: Value, initializer: Value, budget: u32) -> Completion<()> {
+        let value = if initializer == Value::Undefined {
+            Value::Undefined
+        } else {
+            self.call(initializer, receiver, &[], budget)?
+        };
+        let Value::Object(o) = receiver else { return Err(Abrupt::Defect) };
+        if let Value::Symbol(s) = key {
+            if let Some(symbol) = self.heap.symbol(s) {
+                if symbol.private {
+                    return self.private_add(o, s, PrivateElement::Field(value));
+                }
+            }
+        }
+        let property_key = self.to_property_key(key, budget)?;
+        self.create_data_property_or_throw(o, property_key, value)
+    }
+
+    /// ClassDefinitionEvaluation's start (§15.7.14 steps 5 to 18): the prototype from the heritage, the
+    /// constructor function, its "prototype" and the prototype's "constructor", and its name.
+    fn create_class(&mut self, code: u32, derived: bool, heritage: Value, name: Option<Key>, budget: u32) -> Completion<()> {
+        let (proto_parent, constructor_parent) = if !derived {
+            (self.intrinsic(Intrinsic::ObjectPrototype), self.intrinsic(Intrinsic::FunctionPrototype))
+        } else if heritage == Value::Null {
+            (Value::Null, self.intrinsic(Intrinsic::FunctionPrototype))
+        } else {
+            if !self.is_constructor(heritage) {
+                return Err(self.error(ErrorKind::Type, b"Class extends value is not a constructor or null"));
+            }
+            let Value::Object(h) = heritage else { return Err(Abrupt::Defect) };
+            let prototype_key = self.key(b"prototype")?;
+            let parent = self.get(h, prototype_key, heritage, budget)?;
+            if !parent.is_object() && parent != Value::Null {
+                return Err(self.error(ErrorKind::Type, b"Class extends value does not have valid prototype property"));
+            }
+            (parent, heritage)
+        };
+        let prototype = self.object(Kind::Ordinary, proto_parent)?;
+        let (unit, environment) = match self.frames.last() {
+            Some(frame) => (frame.unit, frame.environments.last().copied().unwrap_or(Value::Undefined)),
+            None => return Err(Abrupt::Defect),
+        };
+        let constructor = self.make_closure(unit, code, environment)?;
+        let Value::Object(c) = constructor else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(c) {
+            Some(object) => object.prototype = constructor_parent,
+            None => return Err(Abrupt::Defect),
+        }
+        self.make_method(constructor, Value::Object(prototype))?;
+        let prototype_key = self.key(b"prototype")?;
+        self.put_own(c, prototype_key, Property::fixed(Value::Object(prototype)))?;
+        let constructor_key = self.key(b"constructor")?;
+        self.put_own(prototype, constructor_key, Property::method(constructor))?;
+        if let Some(key) = name {
+            self.set_function_name(constructor, key, None)?;
+        }
+        self.push(constructor)?;
+        self.push(Value::Object(prototype))
+    }
+}
+
+fn private_method(kind: u32, function: Value) -> PrivateElement {
+    match kind {
+        1 => PrivateElement::Accessor(function, Value::Undefined),
+        2 => PrivateElement::Accessor(Value::Undefined, function),
+        _ => PrivateElement::Method(function),
+    }
+}
+
