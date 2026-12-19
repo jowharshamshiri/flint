@@ -88,10 +88,11 @@ deadline the fetch gives it.
 The helper links the pinned toolchain's static glibc 2.44 (`deps.lock`'s `c-toolchain`, `bazel/native.bzl`), so
 the system calls its start-up makes are that glibc's, the same on every host that builds it. Before `main` it makes
 `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`, `getrandom` (twice), `prlimit64`, `readlinkat`
-and `mprotect` (`PROT_READ`, for RELRO); then `curl_global_init` makes `futex`, `getpid`, `getrandom`, `eventfd2`
-and one `socket(AF_INET6, SOCK_DGRAM)`, curl's test for IPv6 (measured outside the sandbox with gdb's
-`catch syscall`). The filter allows each of them but `readlinkat`, `mprotect` only without `PROT_EXEC` and `socket`
-only of the Internet families. The `readlinkat` is `_dl_non_dynamic_init` asking `_dl_get_origin` for the program's
+and `mprotect` (`PROT_READ`, for RELRO). Then `main`'s `curl_global_init` makes `futex`, `brk`, `getpid` and
+`getrandom`, and its `curl_multi_init` makes two `eventfd2` (curl's wake-up) and one `socket(AF_INET6, SOCK_DGRAM)`
+that it closes at once, curl's test for IPv6 (measured outside the sandbox with gdb's `catch syscall`). The filter
+allows each of them but `readlinkat`, `mprotect` only without `PROT_EXEC` and `socket` only of the Internet
+families. The `readlinkat` is `_dl_non_dynamic_init` asking `_dl_get_origin` for the program's
 folder (`$ORIGIN`) by reading the link `/proc/self/exe`. The filter refuses it with EPERM (`refused` in
 `native/launcher/launcher.c`), and `readlink`, its older form, too, as it refuses both to every child, rather than
 allowing them: glibc takes the refusal as "origin unknown" and goes on, the helper never needs the answer (it loads
