@@ -214,3 +214,61 @@ Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:
 
 Tests: `//crates/session:session_test`, `//crates/session:suffix_tables_test`; through `flint run`,
 `//tests/navigation:transport_test`, `state_test` and `safety_test` (T01, T05, T06).
+
+## The `dom` crate
+
+`crates/dom` is `#![total]` and proved: the DOM Standard's node tree (F04, §6's DOM contract). Nodes live in one
+store, `Dom`, and are named by `NodeId`; an id from outside is checked on every use, and one that names no node, or
+a released one, gives `Exception::Stale`. Every operation returns its result or the standard's exception
+(`HierarchyRequest`, `NotFound`, `InvalidCharacter`, `Namespace`, `NotSupported`, `InvalidState`, `IndexSize`,
+`Syntax`, `InUseAttribute`, `WrongDocument`, `NoModificationAllowed`), or `ResourceLimit` past `MAX_LIVE_NODES`
+(100,000) or `MAX_DEPTH` (256).
+
+| Module | Public interface |
+|---|---|
+| `name` | `DomString` (UTF-16 units), `Namespace` and the namespace URLs, name validation (`validate_and_extract`, `is_valid_element_local_name`, ...), ASCII case helpers, `sum_capped` |
+| `node` | `Dom {new, live, node, element, create_document, create_element, create_text, create_comment, create_processing_instruction, ...}`, `Node`, `Kind`, `Element`, `Attribute`, `Document`, `Mode` (quirks), `Exception`, the `nodeType` constants, tree navigation (`first_child`, `next_sibling`, `following`, `subtree`, `document_element`, ...) |
+| `mutate` | `pre_insert`, `append_child`, `insert`, `remove`, `replace`, `replace_all`, `move_before`, `adopt`, `adopt_node`; `Effect` (inserted, connected, removed, moved, children changed, adopted), which `take_effects` hands the host for its own steps; `children_parsed` |
+| `attr` | Attr nodes, made on demand for an element's attributes: `get_attribute_node(_ns)`, `set_attribute_node`, `remove_attribute_node`, `set_attr_value` |
+| `content` | attributes (`get_attribute(_ns)`, `set_attribute(_ns)`, `remove_attribute(_ns)`, `toggle_attribute`, `attribute_names`), character data (`replace_data`, `substring_data`, `split_text`), `text_content`, `set_text_content`, `normalize`, `clone_node` |
+| `query` | `get_element_by_id`, `elements_by_tag_name(_ns)`, `elements_by_class_name`, element navigation, `contains`, `compare_document_position`, `is_equal_node`, namespace lookups; `query_selector`, `query_selector_all` and `closest` over a `Matcher`, the hook the css crate's selectors implement |
+| `tokens` | DOMTokenList (`token_set`, `token_add`, `token_remove`, `token_toggle`, `token_replace`, `token_contains`) and dataset (`dataset`, `dataset_set`, `dataset_delete`, `dataset_name`) |
+| `api` | creation methods (`create_element_checked`, `create_element_ns`, `create_attribute(_ns)`, `create_document_type`, `create_html_document`, `create_xml_document`, `import_node`) and the ParentNode and ChildNode methods (`prepend`, `append`, `replace_children`, `before`, `after`, `replace_with`, `remove_self`, `insert_adjacent`, `move_before_method`) |
+| `observe` | `Observers {create_observer, observe, disconnect, take_records}`, `Options`, `Record`, `RecordKind`: MutationObserver records, queued by the mutation algorithms |
+| `traversal` | NodeIterator (`create_node_iterator`, `traverse_iterator`, live pointer adjustment on removal) and TreeWalker (`walker_parent`, `walker_children`, `walker_siblings`, `walker_previous`, `walker_next`) over a `Filter` |
+| `events` | `Event`, `Listeners {add_event_listener, remove_event_listener, ...}`, `dispatch` over a `Host`, which runs listener callbacks: capture, target and bubble phases, `composedPath`, cancellation, passive listeners |
+| `pi` | a processing instruction's pseudo-attributes (W3C's xml-stylesheet rules): `pi_get_attribute`, `pi_set_attribute`, `pi_remove_attribute`, `pi_toggle_attribute`, `pi_attribute_names` |
+
+The node kinds are those of §7 (Document, Element, Text, Comment, DocumentType, DocumentFragment) and two more that
+the pinned DOM and HTML standards define: ProcessingInstruction, which the HTML parser makes from `<?...>`, and Attr,
+made when script asks for an attribute as a node. `move_before` is the pinned standard's moveBefore, which §7 does
+not list. `Released` marks a node the host let go of: its id is never reused.
+
+Tests: `//crates/dom:dom_test` (T02's mutation and tree-property tests, and T08's randomized test that the tree stays
+acyclic with one owner document per node).
+
+## The `html` crate
+
+`crates/html` is `#![total]` and proved: incremental UTF-8 bytes and EOF become a document tree, with the parser's
+actions in order (F03, §6's HTML contract). It builds the tree in a `dom::node::Dom`.
+
+| Module | Public interface |
+|---|---|
+| `input` | `Input {feed, feed_chars, close, peek, peek_at, advance, available, steps_bound}`, `Next`: the input stream (the Encoding Standard's UTF-8 decoder, a BOM dropped, newlines normalized) and the insertion point (`set_insertion_point_here`, `insert_at_insertion_point`, `save_and_set_insertion_point`, `restore_insertion_point`, `limit_to_insertion_point`) |
+| `entities` | the named character references (`COUNT`, `NAMES`, `STARTS`, `FIRST`, `SECOND`), generated by `tables/generate.py` from deps.lock's WPT snapshot |
+| `tokenizer` | `Tokenizer {new, next_token, step, set_last_start_tag}`, `Token`, `Tag`, `Attribute`, `Doctype`, `State`; `Stuck`, when the tokenizer outruns `Input::steps_bound` (a defect, reported as `Exception::Corrupt`) |
+| `tree` | `TreeBuilder` (the stack of open elements, the list of active formatting elements, the insertion modes' shared algorithms, the adoption agency), `Mode`, `Tok`, `Flow`; `NESTING` (16), the budget of nested "using the rules for" steps |
+| `modes` | `TreeBuilder::process`: the tree construction dispatcher, every insertion mode and foreign content (SVG, MathML) |
+| `parser` | `Parser {for_document, feed, end, run, run_nested, script_done, can_write, write, is_stopped}`, `Yield {NeedInput, Script, Done}`; `parse_fragment` (the fragment parsing algorithm); `code_points` |
+| `markup` | HTML serialization (`serialize_children`, `fragment_serialize`), `inner_html`, `outer_html`, `set_inner_html`, `set_outer_html`, `insert_adjacent_html`, `parse_html_unsafe` |
+| `elements` | `Elements {new, process, run_microtasks, selectedness}`: the steps of select, option and selectedcontent that change the tree, run over the DOM's effects |
+
+A host drives a document's parse as navigation does: `feed` the bytes, `end`, then `run` until `Done`. At
+`Script(element)` it prepares the script, which may call `write` (document.write) and `run_nested` to parse what was
+written at the insertion point, then calls `script_done`. Nesting past `dom::node::MAX_DEPTH` stops the parse with
+`ResourceLimit`.
+
+Tests: `//crates/html:html_test` (T01's ordering, document.write, input split at every byte, decoding, fragments,
+serialization, template patching and the depth limit), `//crates/html:entity_tables_test`, and
+`//tests/html5lib:html5lib_test`, which runs the frozen manifest's data-only html5lib tree-construction cases as WPT's
+`resources/test.js` compares them (docs/conformance.md).
