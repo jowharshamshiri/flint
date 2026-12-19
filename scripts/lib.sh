@@ -176,6 +176,10 @@ write_machine_bazelrc() {
     echo "common --repo_contents_cache="
     # No download at all; Bazel expands no %workspace% here, so the policy is named by its whole path.
     echo "common --downloader_config=$FLINT_ROOT/bazel/downloads.cfg"
+    # The repository cache holds each file under its SHA-256 alone. By default Bazel's http rules also key an
+    # entry by its URLs (a canonical id, kept beside the file as id-HASH), which only a download through Bazel
+    # writes, so a file that the bootstrap acquired would be a miss; the SHA-256 that deps.lock records is the key.
+    echo "common --repo_env=BAZEL_HTTP_RULES_URLS_AS_DEFAULT_CANONICAL_ID=0"
     [ -z "${FLINT_CPUS:-}" ] || echo "common --local_resources=cpu=$FLINT_CPUS"
   )
   echo "$settings" > "$FLINT_ROOT/.flint/bazelrc"
