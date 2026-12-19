@@ -7,25 +7,29 @@ saving time, so local time and UTC time are the same values.
 ## Contract
 
 Numbers go in and out as their IEEE 754 binary64 bit pattern (`u64`), because the clauses apply
-ToIntegerOrInfinity and produce NaN on values that the engine passes through unchanged. A time value that has passed
-TimeClip is an integer of at most 8.64 × 10^15 in magnitude, which the decomposition functions take as `i64`.
+ToIntegerOrInfinity and produce NaN on values that the engine passes through unchanged; a NaN result may be any NaN
+pattern (`NAN_BITS` is the one this crate makes). A time value that has passed TimeClip and is not NaN is an integer
+of at most 8.64 × 10^15 in magnitude, which the decomposition functions and the forms take as `i64`, and a year is
+an `i32`.
 
 | Item | ECMA-262 2026 |
 |---|---|
-| `make_time(hour, min, sec, ms)`, `make_day(year, month, date)`, `make_date(day, time)`, `time_clip(time)`, `make_full_year(year)` | §21.4.1.27 to .31 and §21.4.1.33 (MakeFullYear): the exact steps, with their NaN and infinity cases and the exactness the spec's mathematical values give |
-| `day`, `time_within_day`, `days_in_year`, `day_from_year`, `year_from_time`, `in_leap_year`, `month_from_time`, `date_from_time`, `week_day`, `hour_from_time`, `min_from_time`, `sec_from_time`, `ms_from_time` (`i64`) | §21.4.1.3 to .14 over the whole time value range, years before 1970 and before year 0 included |
-| `to_date_string(t)` | Date.prototype.toString's form (§21.4.4.41.2 to .4: DateString, TimeString, TimeZoneString): `Tue Jan 01 2019 00:00:00 GMT+0000 (Coordinated Universal Time)`, with a 4-digit year padded and its sign for negative years; `to_date_part(t)` and `to_time_part(t)` for toDateString and toTimeString |
-| `to_utc_string(t)` | Date.prototype.toUTCString (§21.4.4.43): `Tue, 01 Jan 2019 00:00:00 GMT` |
-| `to_iso_string(t)` | Date.prototype.toISOString (§21.4.1.32): `2019-01-01T00:00:00.000Z`, with the six-digit signed year outside 0 to 9999 |
-| `parse(units: &[u16]) -> u64` | Date.parse (§21.4.3.2): the Date Time String Format of §21.4.1.32 in all its forms (date-only forms as UTC, date-time forms without an offset as local time, `-000000` refused), and the forms that `to_date_string`, `to_utc_string` and `to_iso_string` produce, so that each round-trips; NaN for anything else |
+| `make_time(hour, min, sec, ms)`, `make_day(year, month, date)`, `make_date(day, time)`, `make_full_year(year)`, `time_clip(time)` (`u64` bits) | §21.4.1.27 to .31: the exact steps, with their NaN and infinity cases, the IEEE 754 operations in the clauses' order, and the exactness the spec's mathematical values give. MakeDay's step 8 finds its time value for a first of a month fewer than 2^51 days from the epoch, where Day of it is exact, and gives NaN, as out of range, beyond |
+| `time_value(bits) -> Option<i64>` | The integer that a time value is; `None` for NaN, and for any double that is not an integer below 2^63 in magnitude |
+| `day`, `time_within_day`, `year_from_time`, `in_leap_year`, `month_from_time`, `date_from_time`, `week_day`, `hour_from_time`, `min_from_time`, `sec_from_time`, `ms_from_time` (of an `i64`), `days_in_year`, `day_from_year` (of an `i32` year) | §21.4.1.3 to .17, in exact integer arithmetic over every `i64`, years before 1970 and before year 0 included |
+| `to_date_string(t: Option<i64>)` | Date.prototype.toString (§21.4.4.41, ToDateString with TimeString, DateString and TimeZoneString): `Tue Jan 01 2019 00:00:00 GMT+0000 (Coordinated Universal Time)`, with the year padded to 4 digits after a `-` below 0, and `Invalid Date` for `None` (NaN) |
+| `to_date_part(t)`, `to_time_part(t)` | Date.prototype.toDateString (§21.4.4.35), `Tue Jan 01 2019`, and toTimeString (§21.4.4.42), `00:00:00 GMT+0000 (Coordinated Universal Time)`; `Invalid Date` for `None` |
+| `to_utc_string(t)` | Date.prototype.toUTCString (§21.4.4.43): `Tue, 01 Jan 2019 00:00:00 GMT`; `Invalid Date` for `None` |
+| `to_iso_string(t) -> Option<Vec<u16>>` | Date.prototype.toISOString (§21.4.4.36, the format of §21.4.1.32): `2019-01-01T00:00:00.000Z`, with the six-digit signed year outside 0 to 9999; `None` where it throws a RangeError, for NaN and for a year beyond ±999,999 |
+| `parse(units: &[u16]) -> u64` | Date.parse (§21.4.3.2): the Date Time String Format of §21.4.1.32 in all its forms (date-only forms as UTC, date-time forms without an offset as local time, `24:00` as the end of the day, `-000000` refused, a day past its month's end refused), and the forms that `to_date_string`, `to_date_part` and `to_utc_string` produce, so that each of those and `to_iso_string` round-trips; in `to_date_string`'s form any `GMT+HHMM` or `GMT-HHMM` offset applies and any name in parentheses, or none, is taken, and the day's name is not checked against the date. NaN for anything else |
 
 The engine supplies the current time (Date.now, `new Date()`) and the conversions of its arguments; this crate does
-the arithmetic and text.
+the arithmetic and text. Strings are UTF-16 code units (`Vec<u16>`).
 
 ## Proof and tests
 
 The crate is `#![total]` and builds proved. `#[test]` functions check the arithmetic at the edges (the time value
-range's ends, leap years and centuries, negative years and year 0, months out of range such as 12 and -1, fractional
-and infinite arguments), each format against the examples of the clauses and of Test262, and parsing of every
-accepted form, of each produced form, and of rejected ones; each was shown to fail on a bug planted in the code it
-covers.
+range's ends, the ends of the `i64`s, leap years and centuries, negative years and year 0, months out of range such
+as 12, 13, 144, -1 and ±2^64, fractional and infinite arguments, Test262's evaluation-order cases), each format
+against the examples of the clauses and of Test262, and parsing of every accepted form, of each produced form, and
+of rejected ones; each was shown to fail on a bug planted in the code it covers.
