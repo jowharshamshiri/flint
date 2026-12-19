@@ -1,0 +1,274 @@
+//! Conversions between BigInts and Numbers (NumberToBigInt, Number(bigint), the mixed comparisons of IsLessThan and
+//! IsLooselyEqual), BigInt.asIntN and asUintN, the 64-bit conversions of BigInt64Array, BigUint64Array and DataView,
+//! and BigInts from and to digits.
+
+use core::cmp::Ordering;
+use std::vec::Vec;
+
+use crate::magnitude;
+use crate::{BigInt, BigIntError, MAX_BITS};
+
+/// The sign bit of a double.
+pub(crate) const SIGN: u64 = 0x8000_0000_0000_0000;
+/// The bits of +Infinity.
+pub(crate) const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
+/// 2^52, the implicit bit of a normal double.
+pub(crate) const HIDDEN: u64 = 0x10_0000_0000_0000;
+
+/// A finite double without its sign: `mantissa × 2^exponent`.
+#[derive(Clone, Copy)]
+pub(crate) struct Finite {
+    pub(crate) mantissa: u64,
+    pub(crate) exponent: i64,
+}
+
+/// Whether the bits are a NaN's or an infinity's.
+pub(crate) fn is_special(bits: u64) -> bool
+    ensures { result ≡ eqb (bits / 4503599627370496 % 2048) 2047 }
+{
+    (bits / HIDDEN) % 2048 == 2047
+}
+
+/// Whether the sign bit is set.
+pub(crate) fn is_negative(bits: u64) -> bool {
+    bits >= SIGN
+}
+
+/// The magnitude of a finite double: a mantissa below 2^53 and an exponent from -1074 to 971.
+pub(crate) fn finite(bits: u64) -> Finite
+    requires { bits / 4503599627370496 % 2048 ≢ 2047 }
+    ensures {
+        (result.mantissa < 9007199254740992) × (pos 0 -ℤ pos 1074 ≤ℤ result.exponent) × (result.exponent ≤ℤ pos 971)
+    }
+{
+    let biased = (bits / HIDDEN) % 2048;
+    let fraction = bits % HIDDEN;
+    if biased == 0 {
+        return Finite { mantissa: fraction, exponent: -1074 };
+    }
+    Finite { mantissa: fraction + HIDDEN, exponent: biased as i64 - 1075 }
+}
+
+/// The integer part of `mantissa × 2^exponent`, and whether a fraction was cut.
+fn integer_part(value: Finite) -> (Vec<u32>, bool)
+    requires { (pos 0 -ℤ pos 1074 ≤ℤ value.exponent) × (value.exponent ≤ℤ pos 971) }
+{
+    let limbs = magnitude::from_u64(value.mantissa);
+    if value.exponent >= 0 {
+        return (magnitude::shift_left(&limbs, value.exponent as u64), false);
+    }
+    let cut = (0 - value.exponent) as u128;
+    (magnitude::shift_right(&limbs, cut), magnitude::any_below(&limbs, cut))
+}
+
+/// NumberToBigInt: the BigInt of a double that is an integer; `None` for NaN, an infinity or a fraction, which the
+/// engine throws as a RangeError.
+pub fn from_number(bits: u64) -> Option<BigInt> {
+    if is_special(bits) {
+        return None;
+    }
+    let (limbs, fraction) = integer_part(finite(bits));
+    if fraction {
+        return None;
+    }
+    Some(BigInt::from_parts(is_negative(bits), limbs))
+}
+
+/// Number(bigint): the double nearest the BigInt, ties to even, as bits; ±Infinity beyond the largest double.
+pub fn to_number(a: &BigInt) -> u64 {
+    let sign = if a.is_negative() { SIGN } else { 0 };
+    let bits = a.bit_length();
+    if bits == 0 {
+        return 0;
+    }
+    if bits > 1024 {
+        return sign + INFINITY_BITS;
+    }
+    // The top 54 bits: 53 of a significand and one to round by, and whether any bit below them is set.
+    let top: u64;
+    let mut sticky = false;
+    if bits <= 54 {
+        top = magnitude::low_u64(a.limbs()) << (54 - bits) as u32;
+    } else {
+        let cut = bits - 54;
+        top = magnitude::low_u64(&magnitude::shift_right(a.limbs(), cut));
+        sticky = magnitude::any_below(a.limbs(), cut);
+    }
+    let mut significand = (top / 2) % (2 * HIDDEN);
+    if top % 2 == 1 && (sticky || significand % 2 == 1) {
+        significand += 1;
+    }
+    // The value is significand × 2^(bits - 53), with the significand from 2^52 to 2^53.
+    let mut exponent = bits as u64 - 1;
+    if significand >= 2 * HIDDEN {
+        significand = HIDDEN;
+        exponent += 1;
+    }
+    if exponent > 1023 || significand < HIDDEN {
+        return sign + INFINITY_BITS;
+    }
+    sign + (exponent + 1023) * HIDDEN + (significand - HIDDEN)
+}
+
+/// The order of a BigInt and a double, given as bits: `None` when the double is NaN. The infinities lie beyond every
+/// BigInt. IsLessThan and IsLooselyEqual between a BigInt and a Number read their results from this.
+pub fn compare_number(a: &BigInt, bits: u64) -> Option<Ordering> {
+    if is_special(bits) {
+        if bits % HIDDEN != 0 {
+            return None;
+        }
+        if is_negative(bits) {
+            return Some(Ordering::Greater);
+        }
+        return Some(Ordering::Less);
+    }
+    let negative = is_negative(bits);
+    let (limbs, fraction) = integer_part(finite(bits));
+    let truncated = BigInt::from_parts(negative, limbs);
+    let order = crate::compare(a, &truncated);
+    if !fraction {
+        return Some(order);
+    }
+    // The double lies strictly between its truncation and the next integer away from zero.
+    if negative {
+        match order {
+            Ordering::Less => Some(Ordering::Less),
+            _ => Some(Ordering::Greater),
+        }
+    } else {
+        match order {
+            Ordering::Greater => Some(Ordering::Greater),
+            _ => Some(Ordering::Less),
+        }
+    }
+}
+
+/// `a` modulo 2^`bits`, from 0 to 2^`bits` - 1, where `bits` is at most a bound that the caller has checked.
+fn modulo_power(a: &BigInt, bits: u64) -> Vec<u32> {
+    let count = (bits / 32) as usize + 1;
+    let wide = magnitude::twos_complement(a.limbs(), a.is_negative(), count);
+    magnitude::low_bits(&wide, bits as u128)
+}
+
+/// BigInt.asUintN: `a` modulo 2^`bits`, for any `bits` up to 2^53 - 1; `TooLarge` beyond `MAX_BITS` bits.
+pub fn as_uint_n(bits: u64, a: &BigInt) -> Result<BigInt, BigIntError> {
+    if !a.is_negative() {
+        return Ok(BigInt::from_parts(false, magnitude::low_bits(a.limbs(), bits as u128)));
+    }
+    // A negative `a` of fewer bits than `bits` gives 2^bits - |a|, which has `bits` bits.
+    if bits as u128 > MAX_BITS as u128 && bits as u128 > a.bit_length() {
+        return Err(BigIntError::TooLarge);
+    }
+    Ok(BigInt::from_parts(false, modulo_power(a, bits)))
+}
+
+/// BigInt.asIntN: `a` modulo 2^`bits`, from -2^(`bits` - 1) to 2^(`bits` - 1) - 1, for any `bits` up to 2^53 - 1.
+pub fn as_int_n(bits: u64, a: &BigInt) -> BigInt {
+    if bits == 0 {
+        return BigInt::zero();
+    }
+    // Below 2^(bits - 1) in magnitude, `a` is its own result.
+    if a.bit_length() < bits as u128 {
+        return a.clone();
+    }
+    // Otherwise `bits` is at most the number of bits of `a`.
+    let low = modulo_power(a, bits);
+    if !magnitude::test_bit(&low, bits as u128 - 1) {
+        return BigInt::from_parts(false, low);
+    }
+    // At least 2^(bits - 1): the result is low - 2^bits, whose magnitude is 2^bits - low.
+    let count = (bits / 32) as usize + 1;
+    let negated = magnitude::twos_complement(&low, true, count);
+    BigInt::from_parts(true, magnitude::low_bits(&negated, bits as u128))
+}
+
+/// ToBigUint64: `a` modulo 2^64.
+pub fn to_biguint64(a: &BigInt) -> u64 {
+    magnitude::low_u64(&modulo_power(a, 64))
+}
+
+/// ToBigInt64: `a` modulo 2^64, from -2^63 to 2^63 - 1.
+pub fn to_bigint64(a: &BigInt) -> i64 {
+    let low = to_biguint64(a);
+    if low < SIGN {
+        return low as i64;
+    }
+    (low as i128 - 0x1_0000_0000_0000_0000) as i64
+}
+
+/// The BigInt of a BigUint64Array element.
+pub fn from_biguint64(value: u64) -> BigInt {
+    BigInt::from_parts(false, magnitude::from_u64(value))
+}
+
+/// The BigInt of a BigInt64Array element.
+pub fn from_bigint64(value: i64) -> BigInt {
+    if value < 0 {
+        return BigInt::from_parts(true, magnitude::from_u64((0 - value as i128) as u64));
+    }
+    BigInt::from_parts(false, magnitude::from_u64(value as u64))
+}
+
+/// The number of bits that a digit in `radix` adds at least: the floor of log2 of the radix.
+fn least_bits_per_digit(radix: u32) -> u64 {
+    let mut bits: u64 = 0;
+    while bits < 6 && (2u64 << bits) <= radix as u64 {
+        bits += 1;
+    }
+    bits
+}
+
+/// StringToBigInt's value of its digits: the BigInt whose digit values in `radix` (2 to 36) are `digits`, most
+/// significant first, as the engine's lexer and parser give them. `InvalidDigit` if a digit is not below the radix,
+/// and `TooLarge` beyond `MAX_BITS` bits.
+pub fn from_digits(digits: &[u8], radix: u32) -> Result<BigInt, BigIntError>
+    requires { (2 ≤ radix) × (radix ≤ 36) }
+{
+    let mut first = 0;
+    while first < digits.len() && digits[first] == 0 {
+        first += 1;
+    }
+    // A number of n digits is at least radix^(n - 1).
+    let count = (digits.len() - first) as u128;
+    if count > 0 && (count - 1) * least_bits_per_digit(radix) as u128 > MAX_BITS as u128 {
+        return Err(BigIntError::TooLarge);
+    }
+    // Digits go in by groups whose value fits a limb.
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut scale: u64 = 1;
+    let mut part: u64 = 0;
+    let mut k = first;
+    while k < digits.len() {
+        if digits[k] as u32 >= radix {
+            return Err(BigIntError::InvalidDigit);
+        }
+        let digit = digits[k] as u64;
+        scale *= radix as u64;
+        part = part * radix as u64 + digit;
+        if scale * (radix as u64) >= magnitude::BASE || k + 1 == digits.len() {
+            magnitude::mul_add(&mut limbs, scale as u32, part as u32);
+            scale = 1;
+            part = 0;
+        }
+        k += 1;
+    }
+    BigInt::bounded(false, limbs)
+}
+
+/// BigInt::toString: the digits of `a` in `radix` (2 to 36), with a "-" before a negative one.
+pub fn to_string(a: &BigInt, radix: u32) -> Vec<u8>
+    requires { (2 ≤ radix) × (radix ≤ 36) }
+{
+    let digits = magnitude::to_digits(a.limbs(), radix);
+    if !a.is_negative() {
+        return digits;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'-');
+    let mut i = 0;
+    while i < digits.len() {
+        out.push(digits[i]);
+        i += 1;
+    }
+    out
+}

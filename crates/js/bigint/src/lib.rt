@@ -1,0 +1,340 @@
+//! The arbitrary-precision integers of the JavaScript engine's BigInt type (ECMA-262 2026 §6.1.6.2), the
+//! conversions between BigInts and Numbers, and the exact formatting of Numbers that Number's methods need. Doubles
+//! go in and out as their IEEE 754 binary64 bit pattern, and text as ASCII bytes. It is a leaf crate: it never calls
+//! user code.
+//!
+//! | Module | What it holds |
+//! |---|---|
+//! | `magnitude` | natural numbers as base-2^32 limbs |
+//! | `conversion` | BigInt and Number conversions, BigInt.asIntN and asUintN, the 64-bit conversions, digits |
+//! | `format` | Number::toString, toFixed, toExponential, toPrecision |
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod conversion;
+mod format;
+mod magnitude;
+
+use core::cmp::Ordering;
+use std::vec::Vec;
+
+pub use conversion::{
+    as_int_n, as_uint_n, compare_number, from_bigint64, from_biguint64, from_digits, from_number, to_bigint64,
+    to_biguint64, to_number, to_string,
+};
+pub use format::{number_to_string, to_exponential, to_fixed, to_precision};
+
+/// The most bits of a result that an operation which can grow its operands without bound (multiply, exponentiate,
+/// a left shift, asUintN, a literal) makes, 2^30 as in V8; beyond it the operation fails with `TooLarge`, which
+/// the engine throws as a RangeError. Additive and bitwise operations add at most one bit to their operands.
+pub const MAX_BITS: u64 = 1 << 30;
+
+/// Why a BigInt operation gives no BigInt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BigIntError {
+    /// Division or remainder by zero: a RangeError.
+    DivisionByZero,
+    /// A negative exponent: a RangeError.
+    NegativeExponent,
+    /// A result of more than `MAX_BITS` bits: a RangeError.
+    TooLarge,
+    /// A digit value that is not below its radix, which the engine's lexer and parser never give.
+    InvalidDigit,
+}
+
+/// An integer: a sign and a magnitude of base-2^32 limbs, least significant first. The magnitude has no zero limb at
+/// the top, and zero is never negative, so each integer has one form.
+#[derive(Clone, Drop)]
+pub struct BigInt {
+    negative: bool,
+    magnitude: Vec<u32>,
+}
+
+impl BigInt {
+    /// 0n.
+    pub fn zero() -> BigInt {
+        BigInt { negative: false, magnitude: Vec::new() }
+    }
+
+    /// The integer of this sign and magnitude, trimmed, with zero never negative.
+    pub(crate) fn from_parts(negative: bool, magnitude: Vec<u32>) -> BigInt {
+        let mut limbs = magnitude;
+        magnitude::trim(&mut limbs);
+        let zero = limbs.len() == 0;
+        BigInt { negative: negative && !zero, magnitude: limbs }
+    }
+
+    /// The same, or `TooLarge` beyond `MAX_BITS` bits.
+    pub(crate) fn bounded(negative: bool, magnitude: Vec<u32>) -> Result<BigInt, BigIntError> {
+        if magnitude::bit_length(&magnitude) > MAX_BITS as u128 {
+            return Err(BigIntError::TooLarge);
+        }
+        Ok(BigInt::from_parts(negative, magnitude))
+    }
+
+    /// Whether this is 0n.
+    pub fn is_zero(&self) -> bool {
+        magnitude::is_zero(&self.magnitude)
+    }
+
+    /// Whether this is below 0n.
+    pub fn is_negative(&self) -> bool {
+        self.negative && !self.is_zero()
+    }
+
+    /// How many 32-bit limbs the magnitude has: the integer's size, which the engine charges memory and work by.
+    pub fn limb_count(&self) -> usize {
+        self.magnitude.len()
+    }
+
+    /// The limbs of the magnitude, least significant first, with no zero limb at the top.
+    pub(crate) fn limbs(&self) -> &[u32] {
+        &self.magnitude
+    }
+
+    /// The number of bits of the magnitude.
+    pub(crate) fn bit_length(&self) -> u128
+        ensures { result < 2 ^ 70 }
+    {
+        magnitude::bit_length(&self.magnitude)
+    }
+}
+
+/// The sum of two signed magnitudes.
+fn signed_sum(a_negative: bool, a: &[u32], b_negative: bool, b: &[u32]) -> BigInt {
+    if a_negative == b_negative {
+        return BigInt::from_parts(a_negative, magnitude::add(a, b));
+    }
+    match magnitude::compare(a, b) {
+        Ordering::Less => BigInt::from_parts(b_negative, magnitude::subtract(b, a)),
+        Ordering::Equal => BigInt::zero(),
+        Ordering::Greater => BigInt::from_parts(a_negative, magnitude::subtract(a, b)),
+    }
+}
+
+/// BigInt::add.
+pub fn add(a: &BigInt, b: &BigInt) -> BigInt {
+    signed_sum(a.is_negative(), &a.magnitude, b.is_negative(), &b.magnitude)
+}
+
+/// BigInt::subtract.
+pub fn subtract(a: &BigInt, b: &BigInt) -> BigInt {
+    signed_sum(a.is_negative(), &a.magnitude, !b.is_negative(), &b.magnitude)
+}
+
+/// BigInt::multiply; `TooLarge` beyond `MAX_BITS` bits.
+pub fn multiply(a: &BigInt, b: &BigInt) -> Result<BigInt, BigIntError> {
+    // A product of numbers of p and q bits has at least p + q - 1 bits.
+    let bits = a.bit_length() + b.bit_length();
+    if bits > MAX_BITS as u128 + 1 {
+        return Err(BigIntError::TooLarge);
+    }
+    BigInt::bounded(a.is_negative() != b.is_negative(), magnitude::multiply(&a.magnitude, &b.magnitude))
+}
+
+/// BigInt::divide, truncating toward zero.
+pub fn divide(a: &BigInt, b: &BigInt) -> Result<BigInt, BigIntError> {
+    if b.is_zero() {
+        return Err(BigIntError::DivisionByZero);
+    }
+    let (quotient, _rest) = magnitude::divide(&a.magnitude, &b.magnitude);
+    Ok(BigInt::from_parts(a.is_negative() != b.is_negative(), quotient))
+}
+
+/// BigInt::remainder, with the sign of the dividend.
+pub fn remainder(a: &BigInt, b: &BigInt) -> Result<BigInt, BigIntError> {
+    if b.is_zero() {
+        return Err(BigIntError::DivisionByZero);
+    }
+    let (_quotient, rest) = magnitude::divide(&a.magnitude, &b.magnitude);
+    Ok(BigInt::from_parts(a.is_negative(), rest))
+}
+
+/// BigInt::exponentiate: `NegativeExponent` for a negative exponent, 1n for `0n ** 0n`, and `TooLarge` beyond
+/// `MAX_BITS` bits.
+pub fn exponentiate(base: &BigInt, exponent: &BigInt) -> Result<BigInt, BigIntError> {
+    if exponent.is_negative() {
+        return Err(BigIntError::NegativeExponent);
+    }
+    if exponent.is_zero() {
+        return Ok(BigInt::from_parts(false, magnitude::from_u64(1)));
+    }
+    let base_bits = base.bit_length();
+    if base_bits == 0 {
+        return Ok(BigInt::zero());
+    }
+    let odd = magnitude::test_bit(&exponent.magnitude, 0);
+    let negative = base.is_negative() && odd;
+    if base_bits == 1 {
+        return Ok(BigInt::from_parts(negative, magnitude::from_u64(1)));
+    }
+    // Beyond 1 the base is at least 2, so the power has more bits than the exponent's value.
+    if exponent.bit_length() > 64 {
+        return Err(BigIntError::TooLarge);
+    }
+    let power = magnitude::low_u64(&exponent.magnitude);
+    if power > MAX_BITS {
+        return Err(BigIntError::TooLarge);
+    }
+    // A base of b bits to the power p is at least 2^((b - 1) × p).
+    if (base_bits - 1) * power as u128 >= MAX_BITS as u128 {
+        return Err(BigIntError::TooLarge);
+    }
+    // Left to right, so that each partial power is at most the result.
+    let mut result = magnitude::from_u64(1);
+    let mut bit: u32 = 31;
+    while bit > 0 {
+        bit -= 1;
+        result = magnitude::multiply(&result, &result);
+        if (power >> bit) % 2 == 1 {
+            result = magnitude::multiply(&result, &base.magnitude);
+        }
+        if magnitude::bit_length(&result) > MAX_BITS as u128 {
+            return Err(BigIntError::TooLarge);
+        }
+    }
+    BigInt::bounded(negative, result)
+}
+
+/// BigInt::unaryMinus.
+pub fn unary_minus(a: &BigInt) -> BigInt {
+    BigInt::from_parts(!a.is_negative(), magnitude::trimmed(&a.magnitude))
+}
+
+/// BigInt::bitwiseNOT: -a - 1.
+pub fn bitwise_not(a: &BigInt) -> BigInt {
+    let one = magnitude::from_u64(1);
+    if a.is_negative() {
+        BigInt::from_parts(false, magnitude::subtract(&a.magnitude, &one))
+    } else {
+        BigInt::from_parts(true, magnitude::add(&a.magnitude, &one))
+    }
+}
+
+/// The value of a shift count: `None` beyond 2^64 - 1, where every shift of a number that is not zero gives 0n,
+/// -1n or `TooLarge`.
+fn shift_count(count: &BigInt) -> Option<u64> {
+    if count.bit_length() > 64 {
+        return None;
+    }
+    Some(magnitude::low_u64(&count.magnitude))
+}
+
+/// `a` times 2^`count`.
+fn shifted_left(a: &BigInt, count: Option<u64>) -> Result<BigInt, BigIntError> {
+    if a.is_zero() {
+        return Ok(BigInt::zero());
+    }
+    let bits = match count {
+        Some(bits) => bits,
+        None => return Err(BigIntError::TooLarge),
+    };
+    // The result has exactly `bits` more bits than `a`.
+    if a.bit_length() + bits as u128 > MAX_BITS as u128 {
+        return Err(BigIntError::TooLarge);
+    }
+    BigInt::bounded(a.is_negative(), magnitude::shift_left(&a.magnitude, bits))
+}
+
+/// `a` divided by 2^`count`, rounded toward -∞.
+fn shifted_right(a: &BigInt, count: Option<u64>) -> BigInt {
+    let bits: u128 = match count {
+        Some(bits) => bits as u128,
+        None => a.bit_length() + 1,
+    };
+    let quotient = magnitude::shift_right(&a.magnitude, bits);
+    if a.is_negative() && magnitude::any_below(&a.magnitude, bits) {
+        // Toward -∞: one further from zero when bits that are set were shifted out.
+        return BigInt::from_parts(true, magnitude::add(&quotient, &magnitude::from_u64(1)));
+    }
+    BigInt::from_parts(a.is_negative(), quotient)
+}
+
+/// BigInt::leftShift: a right shift for a negative count; `TooLarge` beyond `MAX_BITS` bits.
+pub fn left_shift(a: &BigInt, count: &BigInt) -> Result<BigInt, BigIntError> {
+    if count.is_negative() {
+        Ok(shifted_right(a, shift_count(count)))
+    } else {
+        shifted_left(a, shift_count(count))
+    }
+}
+
+/// BigInt::signedRightShift: a left shift for a negative count; `TooLarge` beyond `MAX_BITS` bits.
+pub fn signed_right_shift(a: &BigInt, count: &BigInt) -> Result<BigInt, BigIntError> {
+    if count.is_negative() {
+        shifted_left(a, shift_count(count))
+    } else {
+        Ok(shifted_right(a, shift_count(count)))
+    }
+}
+
+/// The bitwise operators.
+#[derive(Clone, Copy)]
+enum Bitwise {
+    And,
+    Or,
+    Xor,
+}
+
+/// BigIntBitwiseOp: the operator on the two's complements of `a` and `b`, one limb wider than either, which holds
+/// both signs.
+fn bitwise(operator: Bitwise, a: &BigInt, b: &BigInt) -> BigInt {
+    let wider = if a.magnitude.len() > b.magnitude.len() { a.magnitude.len() } else { b.magnitude.len() };
+    let count = wider + 1;
+    let x = magnitude::twos_complement(&a.magnitude, a.is_negative(), count);
+    let y = magnitude::twos_complement(&b.magnitude, b.is_negative(), count);
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let p = magnitude::limb(&x, i);
+        let q = magnitude::limb(&y, i);
+        out.push(match operator {
+            Bitwise::And => p & q,
+            Bitwise::Or => p | q,
+            Bitwise::Xor => p ^ q,
+        });
+        i += 1;
+    }
+    let (negative, limbs) = magnitude::from_twos_complement(&out);
+    BigInt::from_parts(negative, limbs)
+}
+
+/// BigInt::bitwiseAND.
+pub fn bitwise_and(a: &BigInt, b: &BigInt) -> BigInt {
+    bitwise(Bitwise::And, a, b)
+}
+
+/// BigInt::bitwiseOR.
+pub fn bitwise_or(a: &BigInt, b: &BigInt) -> BigInt {
+    bitwise(Bitwise::Or, a, b)
+}
+
+/// BigInt::bitwiseXOR.
+pub fn bitwise_xor(a: &BigInt, b: &BigInt) -> BigInt {
+    bitwise(Bitwise::Xor, a, b)
+}
+
+/// The order of two BigInts: BigInt::lessThan and BigInt::equal.
+pub fn compare(a: &BigInt, b: &BigInt) -> Ordering {
+    let a_negative = a.is_negative();
+    let b_negative = b.is_negative();
+    if a_negative && !b_negative {
+        return Ordering::Less;
+    }
+    if b_negative && !a_negative {
+        return Ordering::Greater;
+    }
+    let order = magnitude::compare(&a.magnitude, &b.magnitude);
+    if !a_negative {
+        return order;
+    }
+    match order {
+        Ordering::Less => Ordering::Greater,
+        Ordering::Equal => Ordering::Equal,
+        Ordering::Greater => Ordering::Less,
+    }
+}
+
+#[cfg(test)]
+mod tests;
