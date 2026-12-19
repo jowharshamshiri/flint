@@ -78,12 +78,22 @@ adapter: it parses only the supervisor's frames, follows no redirect, resolves f
 (each fetch names its addresses through `CURLOPT_RESOLVE`), reads no environment, and enforces only the limits and
 deadline the fetch gives it.
 
+The helper links the build host's static glibc (`bazel/native.bzl`, `gcc -static`), so the system calls its start-up
+makes are that glibc's. Before `main`, `_dl_non_dynamic_init` asks `_dl_get_origin` for the program's folder
+(`$ORIGIN`), which reads the link `/proc/self/exe`: with `readlink` up to glibc 2.36, and with `readlinkat` from
+glibc 2.37 (Debian 13 has 2.41). The filter refuses both with EPERM (`refused` in `native/launcher/launcher.c`),
+as it refuses them to every child, rather than allowing them: glibc takes the refusal as "origin unknown" and goes
+on, the helper never needs the answer (it loads nothing by `$ORIGIN`), and a refusal tells the helper nothing
+about the host's files. Killing the process instead, as the filter does for a call it does not name, would end
+the helper before `main` on a host whose glibc is 2.37 or later. `flint --self-test` asks for both calls itself,
+whichever glibc is linked, and checks EPERM (`network.readlinkRefused`, `network.readlinkatRefused`).
+
 | Trusted | Checked by |
 |---|---|
 | libcurl and OpenSSL verify a server's chain against the trust roots the supervisor gives, and its host name, for every HTTPS connection, with TLS 1.2 or later | Tested: `tests/network:helper_test` and `tests/navigation:transport_test` see an untrusted chain and a certificate for another host refused with TLS_ERROR, and nothing sent over them |
 | libcurl connects only to the addresses a fetch names, follows no redirect and uses no proxy | Tested: `helper_test` (an address that is not the fixture's reaches nothing; a 302 is returned, not followed), `tests/navigation:safety_test` (proxy variables in flint's environment are not used) |
 | libcurl and zlib decode chunked and gzip bodies and stop at the fetch's body limit | Tested: `helper_test` compares decoded bodies byte for byte and sees a body over its limit end in RESOURCE_LIMIT |
-| The launcher gives the network helper new user, PID, mount, IPC, UTS and cgroup namespaces (the host's network, by design), a read-only root of only the host's resolver files (`/etc/hosts`, `resolv.conf`, `nsswitch.conf`, `host.conf`, `gai.conf`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows Internet sockets but no bind, listen, accept, execution or process creation | Tested, not proved: `flint --self-test` confirms each from inside the helper (`network.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, exec and bind refused) |
+| The launcher gives the network helper new user, PID, mount, IPC, UTS and cgroup namespaces (the host's network, by design), a read-only root of only the host's resolver files (`/etc/hosts`, `resolv.conf`, `nsswitch.conf`, `host.conf`, `gai.conf`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows Internet sockets but no bind, listen, accept, execution, process creation or reading a link | Tested, not proved: `flint --self-test` confirms each from inside the helper (`network.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, exec, bind, `readlink` and `readlinkat` refused) |
 | glibc's statically linked resolver, which reads only those files | The helper's root holds nothing else |
 
 ## The probe launcher

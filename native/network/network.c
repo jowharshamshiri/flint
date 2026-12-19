@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -693,7 +694,9 @@ static void serve_fetch(uint64_t id, const struct json *fetch) {
 }
 
 // flint --self-test: what the helper sees of its isolation, each a system call's answer (a negative error number
-// for a refusal). Executing "/" fails whatever the filter says, so the check never replaces the helper.
+// for a refusal). Executing "/" fails whatever the filter says, so the check never replaces the helper. Reading a
+// link is asked of the kernel directly in both its forms, as glibc's start-up asks it (readlink up to glibc 2.36,
+// readlinkat from 2.37), whichever glibc the helper was linked with.
 static long answer_of(long result) { return result < 0 ? -(long)errno : result; }
 
 static void serve_self_test(uint64_t id) {
@@ -723,6 +726,14 @@ static void serve_self_test(uint64_t id) {
   if (sock >= 0) close(sock);
   snprintf(number, sizeof number, "%ld", bound);
   puts_text(&r, ",\"bind\":");
+  puts_text(&r, number);
+  char link[256];
+  snprintf(number, sizeof number, "%ld", answer_of(syscall(SYS_readlink, "/proc/self/exe", link, sizeof link)));
+  puts_text(&r, ",\"readlink\":");
+  puts_text(&r, number);
+  snprintf(number, sizeof number, "%ld",
+           answer_of(syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", link, sizeof link)));
+  puts_text(&r, ",\"readlinkat\":");
   puts_text(&r, number);
   puts_text(&r, "}");
   send_result(id, false, &r);

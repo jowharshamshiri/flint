@@ -119,14 +119,17 @@ static const int network_allowed[] = {
     SYS_uname, SYS_eventfd2, SYS_pipe2,
 };
 
-// Refused with EPERM: the network, starting or tracing processes, signalling another process, and changing the
-// namespaces, mounts or filters.
+// Refused with EPERM: the network, starting or tracing processes, signalling another process, changing the
+// namespaces, mounts or filters, and reading a link. Static glibc's start-up reads /proc/self/exe for $ORIGIN
+// (_dl_get_origin, from _dl_non_dynamic_init, before main): with readlink up to glibc 2.36 and readlinkat from
+// 2.37. It takes a refusal as "origin unknown" and goes on, and no child needs the answer.
 static const int refused[] = {
     SYS_socket, SYS_socketpair, SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4, SYS_sendto,
     SYS_recvfrom, SYS_sendmsg, SYS_recvmsg, SYS_execve, SYS_fork, SYS_vfork, SYS_clone, SYS_clone3, SYS_ptrace,
     SYS_kill, SYS_tkill, SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_seccomp, SYS_open,
     SYS_openat2, SYS_creat, SYS_dup, SYS_dup2, SYS_dup3, SYS_pipe, SYS_pipe2, SYS_mknod, SYS_mknodat,
     SYS_process_vm_readv, SYS_process_vm_writev, SYS_pidfd_open, SYS_pidfd_getfd, SYS_readlink,
+    SYS_readlinkat,
 };
 
 enum role { SUPERVISOR, WORKER, NETWORK };
