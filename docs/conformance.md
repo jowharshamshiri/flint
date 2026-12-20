@@ -65,9 +65,11 @@ function its `functions` list names (`calc-size()`), a dimension whose unit is i
 units) but not among the units `css-properties.json` lists, or a keyword that its `keywords` lists for the
 declared property but that `css-properties.json` does not list among the keywords the css crate's grammar parses
 for it. `css_properties_test` checks those lists against
-`crates/css/src/values.rt` (units) and against the grammars of `display` (`props.rt`), the grid track lists
-(`grammar.rt`) and the `grid-template` and `grid` shorthands (`shorthand.rt`). Strings and `url()` arguments do
-not count.
+`crates/css/src/values.rt` (units) and against the grammars of `display` (`props.rt`), the grid track lists and
+`justify-self` and `align-self` (`grammar.rt`) and the `grid-template` and `grid` shorthands (`shorthand.rt`).
+Strings and `url()` arguments do not count. The rule's exclusion says which kind of value it is: CSS Grid 2 and
+3's track and display keywords are `values-outside-profile`, and anchor positioning's `anchor-center` is
+`properties-outside-profile`.
 
 A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
 `deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
@@ -255,6 +257,9 @@ Scope: the folders of WPT's CSS tests for F10's layout and F11's rendering, and 
 `css/css-values/`, `css/css-writing-modes/` (its horizontal cases: direction and bidi), `html/canvas/element/`,
 `svg/painting/`, `svg/path/` and `svg/shapes/`.
 
+Flint's scrollbars are overlay scrollbars, which CSS Overflow 3 lets a user agent choose: a scroll container keeps
+no scrollbar gutter, so scrollbars take no layout space, and captures draw none.
+
 ### Where a case runs
 
 Rendering has four areas, and a case runs at the area its folder belongs to, unless its
@@ -328,7 +333,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
@@ -400,6 +405,8 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-text/letter-spacing/letter-spacing-trim-end-010.html` | The same | 10px between a space and the zero-size span of letter-spacing 0 after it | the space's 5px half and the span letter's 0: 5px |
 | `/css/css-text/letter-spacing/letter-spacing-cursive-002.html` | The same, and #cursive-tracking: a UA that cannot elongate a cursive script "must not apply spacing between any pair of that script's typographic letter units at all (effectively treating each word as a single typographic letter unit for the purpose of letter-spacing)" | 1em extra at the space between two Arabic words | each word and the space units of 1em: 1em on each side of the space, 2em |
 | `/css/css-text/letter-spacing/letter-spacing-bidi-002.html` | The same | no spacing at the boundary of a bidi-split span: its assert, spacing "comes from their common ancestor" | the span's first letter's own half on its left |
+| `/css/css-grid/grid-definition/grid-template-columns-fit-content-001.html` | CSS Grid 1 and 2 §11.5.1: "Distribute space to non-affected tracks: If extra space remains at this point, and the item spans both affected tracks and non-affected tracks, distribute space as for the previous step, but into the non-affected tracks instead." CSS Grid 1's `<wpt>` block lists the case only under change-2017-fit-content-auto-min (issue 4549), which predates the step | two of its 32 grids sized without that step: `fit-content(40px) max-content` as 0px and 95px, `min-content max-content fit-content(30px)` as 0px, 90px and 0px | 40px and 55px, and 0px, 60px and 30px: the max-content contribution's space goes first into the non-affected `fit-content()` track, up to its argument |
+| `/css/css-flexbox/fixed-table-layout-with-percentage-width-in-flex-item.html` | CSS Tables 3 #max-content-width-of-a-table: "The max-content width of a table is the width required to fit all of its columns max-content widths and its undistributable spaces." | each empty fixed-layout table with `width: 100%` fills its flex item, which shares the 300px container with the others, as if the table's max-content width were infinite | each table's max-content width is its 2px of borders, so each flex item is 2px wide: Tables 3 gives a percentage-width table no infinite max-content width |
 
 In each of the CSS Text cases among these, the section's `<wpt>` block indexes the case, and the section's normative
 text governs.

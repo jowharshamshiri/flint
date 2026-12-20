@@ -1,8 +1,9 @@
 """Lists the CSS properties, units and layout keywords the css crate supports, for the manifests'
 properties-outside-profile and values-outside-profile rules: its longhands (crates/css/src/props.rt, PROPS),
 shorthands (crates/css/src/shorthand.rt, SHORTHANDS), aliases (props.rt, ALIASES), units (crates/css/src/values.rt,
-UNITS), and the keywords the grammars of `display` and of the grid track lists parse (props.rt's `display`,
-crates/css/src/grammar.rt's track list functions, shorthand.rt's `grid-template` and `grid`).
+UNITS), and the keywords the grammars of `display`, of the grid track lists and of `justify-self` and `align-self`
+parse (props.rt's `display`, crates/css/src/grammar.rt's track list and self-alignment functions, shorthand.rt's
+`grid-template` and `grid`).
 
     properties.py PROPS_RT SHORTHAND_RT VALUES_RT GRAMMAR_RT OUT            writes the list to OUT
     properties.py --check PROPS_RT SHORTHAND_RT VALUES_RT GRAMMAR_RT FILE   fails unless FILE is the list it would write
@@ -24,6 +25,8 @@ KEYWORD_BLOCKS = {
     "track-sizes": [("grammar", "pub fn track_sizes("), ("grammar", "fn track_breadth("), ("grammar", "pub fn track_size(")],
     "grid-template": [("shorthand", "fn grid_template("), ("shorthand", "fn areas_form(")],
     "grid": [("shorthand", "fn grid("), ("shorthand", "fn auto_flow(")],
+    "self-alignment": [("grammar", "pub fn item_alignment("), ("grammar", "fn positioned("), ("grammar", "fn baseline("),
+                       ("grammar", "const SELF_POSITION:")],
 }
 
 # The keywords of each property: its own blocks' and those of the parts it is made of.
@@ -33,14 +36,20 @@ KEYWORD_PARTS = {
     "grid-template-rows": ["track-list"],
     "grid-template": ["grid-template", "track-list"],
     "grid": ["grid", "grid-template", "track-list", "track-sizes"],
+    "justify-self": ["self-alignment"],
+    "align-self": ["self-alignment"],
 }
 
 
 def block(text, start):
-    """The text of the block that starts at the line `start`, up to the line that closes it."""
+    """The text of the block that starts at the line `start`, up to the line that closes it; a line that ends its
+    statement (a constant) is its own block."""
     at = text.find("\n" + start)
     if at < 0:
         sys.exit("properties.py: %r was not found" % start)
+    line_end = text.find("\n", at + 1)
+    if text[at:line_end].rstrip().endswith(";"):
+        return text[at:line_end]
     indent = start[:len(start) - len(start.lstrip(" "))]
     end = text.find("\n" + indent + "}", at + 1)
     if end < 0:
