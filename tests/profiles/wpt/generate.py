@@ -28,6 +28,9 @@ An included case runs at the first of the rules file's `gates` that takes it:
   reference it is compared with, followed through references' own references as WPT's runner follows them.
 - a gate with no condition takes every case left.
 
+A reftest or crashtest, which has no subtests, is excluded by its first `content` exclusion, unless that exclusion
+is one of the rules file's `script_apis`: an absent script API that a page merely touches does not decide it.
+
 A rule excludes a case when each pattern it gives matches: `id` the case's id, `type` its type, `reference` the
 URL of one of its references, `source` the text of one of its pages. A rule with `declares` instead excludes a
 case one of whose pages declares a CSS property that the list it names (css-properties.json, the css crate's
@@ -553,6 +556,7 @@ def generate(wpt, rules, rules_name, rules_dir):
             fail("a rule for %r must give some of %s and nothing else" % (r["exclusion"], ", ".join(rule_fields)))
         id_rules.append(("patterns", {k: re.compile(r[k]) for k in rule_fields if k in r}, r["exclusion"]))
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
+    script_apis = set(rules.get("script_apis", []))
     subtest_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules.get("subtests", [])]
     for name in [r[-1] for r in id_rules + content_rules + subtest_rules]:
         if name not in rules["exclusions"]:
@@ -632,12 +636,17 @@ def generate(wpt, rules, rules_name, rules_dir):
                 case["status"] = "included"
                 gate, calls = gate_of(item.id, item_type, text, pages)
                 partial = sorted({name for pattern, name in content_rules if pattern.search(text)})
-                if partial and item_type in ("reftest", "crashtest"):
+                whole = [p for p in partial if p not in script_apis]
+                if whole and item_type in ("reftest", "crashtest"):
                     # A reftest or crashtest has no subtests to set apart: the whole case reaches for the feature.
+                    # A script API outside the profile is absent, so a page that only touches it (reading
+                    # offsetTop to flush layout) still runs: those exclusions do not take it out.
                     case["status"] = "excluded"
-                    case["exclusion"] = partial[0]
+                    case["exclusion"] = whole[0]
                     cases.append(case)
                     continue
+                if item_type in ("reftest", "crashtest"):
+                    partial = []
                 if wrapper is not None or calls is not None:
                     # An html5lib wrapper's own harness (test.js) is what reaches for iframes and blob URLs, the
                     # .dat data it runs being plain markup; a helper page's subtests carry their own exclusions.

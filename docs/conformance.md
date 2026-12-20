@@ -30,7 +30,7 @@ the id WPT's runner reports.
 | `type` | WPT's test type |
 | `status` | `included` or `excluded` |
 | `exclusion` | For an excluded case, the named exclusion of the first rule that matches it (see Rules) |
-| `partial` | For an included case, the exclusions whose `content` pattern its source matches. Its subtests that use those features are out of profile: they are reported apart and never counted as passes. Every other subtest must pass. A reftest or crashtest, which has no subtests, is excluded by the first such exclusion instead. |
+| `partial` | For an included case, the exclusions whose `content` pattern its source matches. Its subtests that use those features are out of profile: they are reported apart and never counted as passes. Every other subtest must pass. A reftest or crashtest, which has no subtests, is excluded by the first such exclusion instead, unless it is one of the rules file's `script_apis` (an absent script API a page merely touches, such as reading `offsetTop` to flush layout, does not decide it). |
 | `run` | For an included case, the gate that runs it: the first of the rules file's `gates` that takes it |
 | `subtests` | For a page that a data runner checks, its subtests by name, as WPT's harness names them |
 
@@ -205,7 +205,7 @@ text.
 
 ### Exclusions
 
-The exclusions are css.json's, with the same contract text, applied to these folders.
+The exclusions are css.json's, with the same contract text and the same `content` rules (selectors, media features, at-rules, nesting, shadow DOM and the other features outside F09), applied to these folders.
 
 | Name | Contract | Cases it removes |
 |---|---|---|
