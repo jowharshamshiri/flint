@@ -49,6 +49,9 @@ helpers, the global functions, and Annex B's additions) are not installed yet.
   user code (`call`, `construct`, `get`, `set`, `to_string`, `to_primitive`, any internal method of an object that
   may be a proxy) goes on `self.roots` first and comes off after, on every path (`let base = self.roots.len();`
   ... `self.roots.truncate(base);`).
+- **Heap.** Growth that `Object::bytes` or `Environment::bytes` counts is asked of the budget (`grew`, or
+  `put_own` for a property) before the object changes, so that a growth the budget refuses leaves nothing that a
+  collection's recount would put past it.
 - **Activations.** Every call into user code passes the `budget` the builtin was given; an internal method that
   may reach a proxy takes it too.
 - **Errors.** A thrown error is `Abrupt::Throw`, made with `self.error(kind, message)`; `Abrupt::Defect` is only
