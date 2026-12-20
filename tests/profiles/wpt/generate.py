@@ -632,6 +632,12 @@ def generate(wpt, rules, rules_name, rules_dir):
                 case["status"] = "included"
                 gate, calls = gate_of(item.id, item_type, text, pages)
                 partial = sorted({name for pattern, name in content_rules if pattern.search(text)})
+                if partial and item_type in ("reftest", "crashtest"):
+                    # A reftest or crashtest has no subtests to set apart: the whole case reaches for the feature.
+                    case["status"] = "excluded"
+                    case["exclusion"] = partial[0]
+                    cases.append(case)
+                    continue
                 if wrapper is not None or calls is not None:
                     # An html5lib wrapper's own harness (test.js) is what reaches for iframes and blob URLs, the
                     # .dat data it runs being plain markup; a helper page's subtests carry their own exclusions.
