@@ -1,0 +1,488 @@
+//! Uint8Array's base64 and hex methods (ECMA-262 §23.3): Uint8Array.fromBase64 and fromHex, and
+//! Uint8Array.prototype's setFromBase64, setFromHex, toBase64 and toHex, with FromBase64 and FromHex (§23.3.4).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtins::array::number_of;
+use crate::builtins::buffer::ElementType;
+use crate::builtins::typed_array::TypedArraySlots;
+use crate::object::Kind;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+/// What the last chunk of a base64 string may be (the lastChunkHandling option).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LastChunk {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+/// The Record FromBase64 and FromHex return: the code units read, the bytes decoded, and whether a SyntaxError ends
+/// the decoding.
+#[derive(Drop)]
+pub struct Decoded {
+    pub read: u64,
+    pub bytes: Vec<u8>,
+    pub error: bool,
+}
+
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const HEX: &[u8] = b"0123456789abcdef";
+
+/// SkipAsciiWhitespace (§23.3.4.1).
+pub fn skip_ascii_whitespace(text: &[u16], index: usize) -> usize {
+    let mut at = index;
+    while at < text.len() {
+        match text.get(at) {
+            Some(&unit) => {
+                if unit != 0x09 && unit != 0x0a && unit != 0x0c && unit != 0x0d && unit != 0x20 {
+                    return at;
+                }
+            }
+            None => return at,
+        }
+        at += 1;
+    }
+    at
+}
+
+/// The value of a code unit of the standard base64 alphabet.
+fn base64_value(unit: u16) -> Option<u8> {
+    if unit >= 0x41 && unit <= 0x5a {
+        return Some((unit - 0x41) as u8);
+    }
+    if unit >= 0x61 && unit <= 0x7a {
+        return Some((unit - 0x61 + 26) as u8);
+    }
+    if unit >= 0x30 && unit <= 0x39 {
+        return Some((unit - 0x30 + 52) as u8);
+    }
+    if unit == 0x2b {
+        return Some(62);
+    }
+    if unit == 0x2f {
+        return Some(63);
+    }
+    None
+}
+
+/// DecodeFullLengthBase64Chunk (§23.3.4.2) of four 6-bit values.
+fn decode_full(a: u8, b: u8, c: u8, d: u8) -> [u8; 3] {
+    let bits: u32 = ((a as u32 % 64) << 18) | ((b as u32 % 64) << 12) | ((c as u32 % 64) << 6) | (d as u32 % 64);
+    [((bits >> 16) % 256) as u8, ((bits >> 8) % 256) as u8, (bits % 256) as u8]
+}
+
+/// DecodeFinalBase64Chunk (§23.3.4.3) of a chunk of `length` 2 or 3 values: its bytes, or None for the SyntaxError
+/// of bits left over when `throw_on_extra_bits`.
+fn decode_final(chunk: [u8; 4], length: usize, throw_on_extra_bits: bool) -> Option<Vec<u8>> {
+    let [a, b, c, _] = chunk;
+    let mut bytes: Vec<u8> = Vec::new();
+    if length == 2 {
+        let full = decode_full(a, b, 0, 0);
+        if throw_on_extra_bits && full[1] != 0 {
+            return None;
+        }
+        bytes.push(full[0]);
+        return Some(bytes);
+    }
+    let full = decode_full(a, b, c, 0);
+    if throw_on_extra_bits && full[2] != 0 {
+        return None;
+    }
+    bytes.push(full[0]);
+    bytes.push(full[1]);
+    Some(bytes)
+}
+
+/// FromBase64 (§23.3.4.4) of `text` in the base64 or (`url`) base64url alphabet, decoding at most `max_length` bytes.
+/// None only for a state the decoding rules out.
+pub fn from_base64(text: &[u16], url: bool, last: LastChunk, max_length: u64) -> Option<Decoded> {
+    let mut bytes: Vec<u8> = Vec::new();
+    if max_length == 0 {
+        return Some(Decoded { read: 0, bytes, error: false });
+    }
+    let mut read: u64 = 0;
+    let mut chunk: [u8; 4] = [0, 0, 0, 0];
+    let mut chunk_length: usize = 0;
+    let mut index: usize = 0;
+    let length = text.len();
+    // Each round reads a code unit or returns: at most length + 1 rounds.
+    let mut rounds: usize = 0;
+    while rounds <= length {
+        rounds += 1;
+        index = skip_ascii_whitespace(text, index);
+        if index >= length {
+            if chunk_length > 0 {
+                if last == LastChunk::StopBeforePartial {
+                    return Some(Decoded { read, bytes, error: false });
+                }
+                if last == LastChunk::Strict || chunk_length == 1 {
+                    return Some(Decoded { read, bytes, error: true });
+                }
+                let Some(tail) = decode_final(chunk, chunk_length, false) else { return None };
+                bytes.extend_from_slice(&tail);
+            }
+            return Some(Decoded { read: length as u64, bytes, error: false });
+        }
+        let Some(&unit) = text.get(index) else { return None };
+        index += 1;
+        if unit == 0x3d {
+            if chunk_length < 2 {
+                return Some(Decoded { read, bytes, error: true });
+            }
+            index = skip_ascii_whitespace(text, index);
+            if chunk_length == 2 {
+                if index >= length {
+                    if last == LastChunk::StopBeforePartial {
+                        return Some(Decoded { read, bytes, error: false });
+                    }
+                    return Some(Decoded { read, bytes, error: true });
+                }
+                if text.get(index) == Some(&0x3d) {
+                    index = skip_ascii_whitespace(text, index + 1);
+                }
+            }
+            if index < length {
+                return Some(Decoded { read, bytes, error: true });
+            }
+            match decode_final(chunk, chunk_length, last == LastChunk::Strict) {
+                Some(tail) => bytes.extend_from_slice(&tail),
+                None => return Some(Decoded { read, bytes, error: true }),
+            }
+            return Some(Decoded { read: length as u64, bytes, error: false });
+        }
+        let mut standard = unit;
+        if url {
+            if unit == 0x2b || unit == 0x2f {
+                return Some(Decoded { read, bytes, error: true });
+            }
+            if unit == 0x2d {
+                standard = 0x2b;
+            } else if unit == 0x5f {
+                standard = 0x2f;
+            }
+        }
+        let Some(value) = base64_value(standard) else { return Some(Decoded { read, bytes, error: true }) };
+        let remaining = max_length.saturating_sub(bytes.len() as u64);
+        if (remaining == 1 && chunk_length == 2) || (remaining == 2 && chunk_length == 3) {
+            return Some(Decoded { read, bytes, error: false });
+        }
+        match chunk.get_mut(chunk_length) {
+            Some(slot) => *slot = value,
+            None => return None,
+        }
+        chunk_length += 1;
+        if chunk_length == 4 {
+            let [a, b, c, d] = chunk;
+            let full = decode_full(a, b, c, d);
+            bytes.extend_from_slice(&full);
+            chunk_length = 0;
+            read = index as u64;
+            if bytes.len() as u64 >= max_length {
+                return Some(Decoded { read, bytes, error: false });
+            }
+        }
+    }
+    None
+}
+
+/// The value of a hexadecimal digit.
+fn hex_value(unit: u16) -> Option<u8> {
+    if unit >= 0x30 && unit <= 0x39 {
+        return Some((unit - 0x30) as u8);
+    }
+    if unit >= 0x61 && unit <= 0x66 {
+        return Some((unit - 0x61 + 10) as u8);
+    }
+    if unit >= 0x41 && unit <= 0x46 {
+        return Some((unit - 0x41 + 10) as u8);
+    }
+    None
+}
+
+/// FromHex (§23.3.4.5) of `text`, decoding at most `max_length` bytes.
+pub fn from_hex(text: &[u16], max_length: u64) -> Decoded {
+    let mut bytes: Vec<u8> = Vec::new();
+    let length = text.len();
+    if length % 2 != 0 {
+        return Decoded { read: 0, bytes, error: true };
+    }
+    let mut read: usize = 0;
+    while read < length && (bytes.len() as u64) < max_length {
+        let (Some(&high), Some(&low)) = (text.get(read), text.get(read + 1)) else {
+            return Decoded { read: read as u64, bytes, error: true };
+        };
+        let (Some(h), Some(l)) = (hex_value(high), hex_value(low)) else {
+            return Decoded { read: read as u64, bytes, error: true };
+        };
+        read = read.saturating_add(2);
+        bytes.push((((h as u32) * 16 + (l as u32)) % 256) as u8);
+    }
+    Decoded { read: read as u64, bytes, error: false }
+}
+
+/// The base64 encoding of `bytes` (RFC 4648 §4, or §5 when `url`), padded unless `omit_padding`.
+pub fn to_base64(bytes: &[u8], url: bool, omit_padding: bool) -> Vec<u16> {
+    let alphabet = if url { BASE64_URL } else { BASE64 };
+    let mut out: Vec<u16> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let a = match bytes.get(i) { Some(&b) => b as u32, None => 0 };
+        let b = match bytes.get(i + 1) { Some(&b) => b as u32, None => 0 };
+        let c = match bytes.get(i + 2) { Some(&b) => b as u32, None => 0 };
+        let count = if bytes.len() - i >= 3 { 3 } else { bytes.len() - i };
+        let bits = (a << 16) | (b << 8) | c;
+        let digits: [u32; 4] = [(bits >> 18) % 64, (bits >> 12) % 64, (bits >> 6) % 64, bits % 64];
+        let mut d: usize = 0;
+        while d < 4 {
+            if d <= count {
+                let index = match digits.get(d) { Some(&v) => v as usize, None => 0 };
+                match alphabet.get(index) {
+                    Some(&symbol) => out.push(symbol as u16),
+                    None => {}
+                }
+            } else if !omit_padding {
+                out.push(0x3d);
+            }
+            d += 1;
+        }
+        i = i.saturating_add(3);
+    }
+    out
+}
+
+/// The lowercase hexadecimal encoding of `bytes`, two digits each.
+pub fn to_hex(bytes: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &byte in bytes {
+        let high = match HEX.get((byte / 16) as usize) { Some(&d) => d, None => 0x30 };
+        let low = match HEX.get((byte % 16) as usize) { Some(&d) => d, None => 0x30 };
+        out.push(high as u16);
+        out.push(low as u16);
+    }
+    out
+}
+
+impl Agent {
+    /// GetOptionsObject (§14.5.2.1 of ECMA-402's shape, here §23.3.4.6): a null-prototype empty object for undefined,
+    /// the object itself, or a TypeError.
+    fn options_object(&mut self, options: Value) -> Completion<Ref> {
+        match options {
+            Value::Undefined => self.object(Kind::Ordinary, Value::Null),
+            Value::Object(o) => Ok(o),
+            _ => Err(self.error(ErrorKind::Type, b"The options argument must be an object")),
+        }
+    }
+
+    /// Whether a value is the string of the ASCII `text`.
+    fn is_ascii_string(&self, value: Value, text: &[u8]) -> bool {
+        let Value::String(s) = value else { return false };
+        let Some(units) = self.heap.string(s) else { return false };
+        if units.len() != text.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < units.len() {
+            match (units.get(i), text.get(i)) {
+                (Some(&u), Some(&t)) => {
+                    if u != t as u16 {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The alphabet option: whether it is "base64url" ("base64" when undefined); a TypeError for anything else.
+    fn alphabet_option(&mut self, opts: Ref, budget: u32) -> Completion<bool> {
+        let key = self.key(b"alphabet")?;
+        let alphabet = self.get(opts, key, Value::Object(opts), budget)?;
+        if alphabet == Value::Undefined || self.is_ascii_string(alphabet, b"base64") {
+            return Ok(false);
+        }
+        if self.is_ascii_string(alphabet, b"base64url") {
+            return Ok(true);
+        }
+        Err(self.error(ErrorKind::Type, b"The alphabet option must be \"base64\" or \"base64url\""))
+    }
+
+    /// The lastChunkHandling option ("loose" when undefined); a TypeError for anything else.
+    fn last_chunk_option(&mut self, opts: Ref, budget: u32) -> Completion<LastChunk> {
+        let key = self.key(b"lastChunkHandling")?;
+        let value = self.get(opts, key, Value::Object(opts), budget)?;
+        if value == Value::Undefined || self.is_ascii_string(value, b"loose") {
+            return Ok(LastChunk::Loose);
+        }
+        if self.is_ascii_string(value, b"strict") {
+            return Ok(LastChunk::Strict);
+        }
+        if self.is_ascii_string(value, b"stop-before-partial") {
+            return Ok(LastChunk::StopBeforePartial);
+        }
+        Err(self.error(ErrorKind::Type, b"The lastChunkHandling option must be \"loose\", \"strict\" or \"stop-before-partial\""))
+    }
+
+    /// The code units of a string argument, or a TypeError when it is not a string.
+    fn string_argument(&mut self, value: Value) -> Completion<Vec<u16>> {
+        let Value::String(s) = value else {
+            return Err(self.error(ErrorKind::Type, b"The argument must be a string"));
+        };
+        match self.heap.string(s) {
+            Some(units) => Ok(units.to_vec()),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ValidateUint8Array (§23.3.4.7): the Uint8Array and its slots.
+    fn validate_uint8_array(&mut self, value: Value) -> Completion<(Ref, TypedArraySlots)> {
+        if let Value::Object(o) = value {
+            if let Some(slots) = self.typed_array_of(o) {
+                if slots.element == ElementType::Uint8 {
+                    return Ok((o, slots));
+                }
+            }
+        }
+        Err(self.error(ErrorKind::Type, b"The receiver is not a Uint8Array"))
+    }
+
+    /// A new Uint8Array of `bytes` (AllocateTypedArray("Uint8Array", %Uint8Array%, ...) and the bytes set).
+    fn uint8_array_of_bytes(&mut self, bytes: &[u8]) -> Completion<Value> {
+        let prototype = self.intrinsic(Intrinsic::Uint8ArrayPrototype);
+        let buffer = self.new_array_buffer(bytes.len() as u64)?;
+        let data = self.buffer_data_mut(buffer)?;
+        data.clear();
+        data.extend_from_slice(bytes);
+        let slots = TypedArraySlots { element: ElementType::Uint8, buffer, byte_offset: 0, length: Some(bytes.len() as u64) };
+        let base = self.roots.len();
+        self.roots.push(Value::Object(buffer));
+        let made = self.object(Kind::TypedArray(slots), prototype);
+        self.roots.truncate(base);
+        Ok(Value::Object(made?))
+    }
+
+    /// SetUint8ArrayBytes (§23.3.4.9), then the result object { read, written }, or the SyntaxError of the decoding.
+    fn set_uint8_array_bytes(&mut self, slots: TypedArraySlots, decoded: Decoded, budget: u32) -> Completion<Value> {
+        let written = decoded.bytes.len() as u64;
+        {
+            let data = self.buffer_data_mut(slots.buffer)?;
+            let mut i: u64 = 0;
+            for &byte in &decoded.bytes {
+                match data.get_mut(slots.byte_offset.saturating_add(i) as usize) {
+                    Some(slot) => *slot = byte,
+                    None => return Err(Abrupt::Defect),
+                }
+                i += 1;
+            }
+        }
+        if decoded.error {
+            return Err(self.error(ErrorKind::Syntax, b"The string is not valid base64 or hex"));
+        }
+        let o = self.plain_object()?;
+        let read_key = self.key(b"read")?;
+        self.create_data_property_or_throw(o, read_key, number_of(decoded.read), budget)?;
+        let written_key = self.key(b"written")?;
+        self.create_data_property_or_throw(o, written_key, number_of(written), budget)?;
+        Ok(Value::Object(o))
+    }
+
+    /// GetUint8ArrayBytes (§23.3.4.8).
+    fn uint8_array_bytes(&mut self, slots: TypedArraySlots) -> Completion<Vec<u8>> {
+        let Some(len) = self.typed_array_length_of(slots)? else {
+            return Err(self.error(ErrorKind::Type, b"The typed array is detached or out of bounds"));
+        };
+        let data = self.buffer_data(slots.buffer)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut i: u64 = 0;
+        while i < len {
+            match data.get(slots.byte_offset.saturating_add(i) as usize) {
+                Some(&byte) => bytes.push(byte),
+                None => return Err(Abrupt::Defect),
+            }
+            i += 1;
+        }
+        Ok(bytes)
+    }
+
+    /// Uint8Array.fromBase64 (§23.3.1.1).
+    pub fn uint8_from_base64(&mut self, string: Value, options: Value, budget: u32) -> Completion<Value> {
+        let text = self.string_argument(string)?;
+        let opts = self.options_object(options)?;
+        self.roots.push(Value::Object(opts));
+        let url = self.alphabet_option(opts, budget)?;
+        let last = self.last_chunk_option(opts, budget)?;
+        let Some(decoded) = from_base64(&text, url, last, crate::builtins::array::MAX_SAFE_LENGTH) else { return Err(Abrupt::Defect) };
+        if decoded.error {
+            return Err(self.error(ErrorKind::Syntax, b"The string is not valid base64"));
+        }
+        self.uint8_array_of_bytes(&decoded.bytes)
+    }
+
+    /// Uint8Array.fromHex (§23.3.1.2).
+    pub fn uint8_from_hex(&mut self, string: Value) -> Completion<Value> {
+        let text = self.string_argument(string)?;
+        let decoded = from_hex(&text, crate::builtins::array::MAX_SAFE_LENGTH);
+        if decoded.error {
+            return Err(self.error(ErrorKind::Syntax, b"The string is not valid hex"));
+        }
+        self.uint8_array_of_bytes(&decoded.bytes)
+    }
+
+    /// Uint8Array.prototype.setFromBase64 (§23.3.2.1).
+    pub fn uint8_set_from_base64(&mut self, this: Value, string: Value, options: Value, budget: u32) -> Completion<Value> {
+        let (_, slots) = self.validate_uint8_array(this)?;
+        let text = self.string_argument(string)?;
+        let opts = self.options_object(options)?;
+        self.roots.push(Value::Object(opts));
+        let url = self.alphabet_option(opts, budget)?;
+        let last = self.last_chunk_option(opts, budget)?;
+        let Some(byte_length) = self.typed_array_length_of(slots)? else {
+            return Err(self.error(ErrorKind::Type, b"The typed array is detached or out of bounds"));
+        };
+        let Some(decoded) = from_base64(&text, url, last, byte_length) else { return Err(Abrupt::Defect) };
+        self.set_uint8_array_bytes(slots, decoded, budget)
+    }
+
+    /// Uint8Array.prototype.setFromHex (§23.3.2.2).
+    pub fn uint8_set_from_hex(&mut self, this: Value, string: Value, budget: u32) -> Completion<Value> {
+        let (_, slots) = self.validate_uint8_array(this)?;
+        let text = self.string_argument(string)?;
+        let Some(byte_length) = self.typed_array_length_of(slots)? else {
+            return Err(self.error(ErrorKind::Type, b"The typed array is detached or out of bounds"));
+        };
+        let decoded = from_hex(&text, byte_length);
+        self.set_uint8_array_bytes(slots, decoded, budget)
+    }
+
+    /// Uint8Array.prototype.toBase64 (§23.3.2.3).
+    pub fn uint8_to_base64(&mut self, this: Value, options: Value, budget: u32) -> Completion<Value> {
+        let (_, slots) = self.validate_uint8_array(this)?;
+        let opts = self.options_object(options)?;
+        self.roots.push(Value::Object(opts));
+        let url = self.alphabet_option(opts, budget)?;
+        let padding_key = self.key(b"omitPadding")?;
+        let omit = self.get(opts, padding_key, Value::Object(opts), budget)?;
+        let omit_padding = crate::convert::to_boolean(&self.heap, omit);
+        let bytes = self.uint8_array_bytes(slots)?;
+        let encoded = to_base64(&bytes, url, omit_padding);
+        if encoded.len() > crate::string::MAX_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+        }
+        self.string(&encoded)
+    }
+
+    /// Uint8Array.prototype.toHex (§23.3.2.4).
+    pub fn uint8_to_hex(&mut self, this: Value) -> Completion<Value> {
+        let (_, slots) = self.validate_uint8_array(this)?;
+        let bytes = self.uint8_array_bytes(slots)?;
+        let encoded = to_hex(&bytes);
+        if encoded.len() > crate::string::MAX_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+        }
+        self.string(&encoded)
+    }
+}
