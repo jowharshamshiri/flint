@@ -390,10 +390,12 @@ loading it continues) or `run_module`; each starts with the whole fuel.
 | Heap | 128 MiB of JavaScript heap, live or not yet collected | the task stops; no `catch` sees it. The 128 MiB is the cap whatever the collector does: it reserves 16 MiB of it, collecting at the latest once the heap passes 112 MiB, and a task that starts above 112 MiB collects first |
 
 A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration),
-and each unit of a builtin's or the regexp matcher's work (an element visited, a code unit scanned, a matcher
-step). The ops between two of these are not charged: there are at most as many as the code has, since only a
-backward jump or a call can run an op again. Every unbounded computation therefore pays for each round it makes,
-which is what the budget bounds, while a loop of a million short iterations costs a million steps rather than ten
-million. Charging one step per op would bound the same computations but spend the budget on straight-line code;
-Test262's generated property-escape tests loop over every code point in script and fit only with the first
-accounting. §11's wall-clock deadline stays authoritative over the fuel.
+and each unit of a builtin's or the regexp matcher's work (an element visited, 64 code units of text scanned or
+written, a matcher step). The ops between two of these are not charged: there are at most as many as the code has,
+since only a backward jump or a call can run an op again. Every unbounded computation therefore pays for each round
+it makes, which is what the budget bounds, while a loop of a million short iterations costs a million steps rather
+than ten million. Charging one step per op would bound the same computations but spend the budget on straight-line
+code; Test262's generated property-escape tests loop over every code point in script and fit only with the first
+accounting. Text is charged by the 64 code units for the same reason: work on text is still paid in proportion to
+its length, but a call on a short string costs its call's step, and Test262's URI tests, which decode every
+four-byte UTF-8 sequence one call at a time, fit. §11's wall-clock deadline stays authoritative over the fuel.

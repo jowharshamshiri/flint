@@ -56,8 +56,8 @@ new.target's realm (`prototype_from_constructor`, GetFunctionRealm).
   deps.lock's `ecma262-2026`), in the order of its observable operations: Test262 checks the order of property
   reads and calls.
 - **Fuel.** A loop over user-sized input charges a step per round (`self.charge(1)?`), as docs/interfaces.md
-  defines the step; work on text pays a step per code unit it scans or writes (`text` charges a new string's
-  length, `check_length` refuses to build one the fuel left cannot pay for).
+  defines the step; work on text pays a step for each 64 code units it scans or writes (`charge_text`; `text`
+  charges a new string's length, `check_length` refuses to build one the fuel left cannot pay for).
 - **Reachability.** The collector runs at safepoints inside any call into user code. A builtin's function, `this`
   and arguments are rooted for its call; anything else a builtin holds in a Rust local across a call that can run
   user code (`call`, `construct`, `get`, `set`, `to_string`, `to_primitive`, any internal method of an object that
