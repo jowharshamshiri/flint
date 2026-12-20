@@ -66,6 +66,12 @@ or a dimension whose unit is in its `units` list (CSS Values' units) but not amo
 `css-properties.json` lists, which `css_properties_test` checks against `crates/css/src/values.rt`. Strings and
 `url()` arguments do not count.
 
+A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
+`deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
+section the case contradicts (`contradicts`) and the snapshot's case that asserts what that section says
+(`asserted_by`); generation fails if either case is not in the snapshot. A case that is only hard to pass is never
+excluded this way.
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -177,6 +183,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `workers` | §2 Excluded: service/shared/dedicated workers | Workers |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents and style sheets of another origin |
+| `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule; css.json has none |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -236,6 +243,13 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
+| `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule (below) |
+
+The cases a frozen standard contradicts:
+
+| Case | Frozen section it contradicts | The case that asserts the frozen behaviour |
+|---|---|---|
+| `/css/CSS2/cascade/inherit-computed-001.html` | CSS Color 4 §15.5 and §6.4: `currentcolor` computes to itself and inherits as a keyword; the case expects CSS 2.1's inheritance of the parent's resolved color | `/css/css-color/currentcolor-002.html` |
 
 ## Test262: the F05 JavaScript profile
 

@@ -574,10 +574,21 @@ def is_about(property_name, case_id, pages):
 def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
-    # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name) or
-    # ("values", (functions, units outside the css crate), name).
+    # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
+    # ("values", (functions, units outside the css crate), name) or ("superseded", case id, name).
     id_rules = []
     for r in rules["rules"]:
+        if "superseded" in r:
+            # One case that asserts behaviour a frozen standard replaced: the rule names the frozen section it
+            # contradicts and the snapshot's case that asserts the frozen behaviour.
+            if set(r) != {"superseded", "contradicts", "asserted_by", "exclusion"}:
+                fail("a superseded rule for %r takes superseded, contradicts and asserted_by, all three"
+                     % r["exclusion"])
+            for case_path in (r["superseded"], r["asserted_by"]):
+                if not os.path.isfile(os.path.join(wpt, case_path.lstrip("/"))):
+                    fail("a superseded rule names %s, which the snapshot does not hold" % case_path)
+            id_rules.append(("superseded", r["superseded"], r["exclusion"]))
+            continue
         if "values" in r:
             if set(r) - {"values", "functions", "units", "exclusion"}:
                 fail("a values rule for %r takes only values, functions and units" % r["exclusion"])
@@ -634,6 +645,10 @@ def generate(wpt, rules, rules_name, rules_dir):
                 for prop in sorted(declared_props - known):
                     if not (prop.startswith("-") or prop in about_only) or is_about(prop.lstrip("-"), case_id, pages):
                         return name
+                continue
+            if kind == "superseded":
+                if case_id == patterns:
+                    return name
                 continue
             if "id" in patterns and not patterns["id"].search(case_id):
                 continue
