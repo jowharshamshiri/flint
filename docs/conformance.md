@@ -61,10 +61,13 @@ exclude a case only when it is about them (its id or a help link of one of its p
 declarations often only switch something off, and are ignored harmlessly.
 
 A rule with `values` matches a case one of whose pages' declarations uses a value outside the css crate: a
-function its `functions` list names (`calc-size()`),
-a dimension whose unit is in its `units` list (CSS Values' units) but not among the units
-`css-properties.json` lists, which `css_properties_test` checks against `crates/css/src/values.rt`, or a keyword
-that its `keywords` lists for the declaration's property. Strings and `url()` arguments do not count.
+function its `functions` list names (`calc-size()`), a dimension whose unit is in its `units` list (CSS Values'
+units) but not among the units `css-properties.json` lists, or a keyword that its `keywords` lists for the
+declared property but that `css-properties.json` does not list among the keywords the css crate's grammar parses
+for it. `css_properties_test` checks those lists against
+`crates/css/src/values.rt` (units) and against the grammars of `display` (`props.rt`), the grid track lists
+(`grammar.rt`) and the `grid-template` and `grid` shorthands (`shorthand.rt`). Strings and `url()` arguments do
+not count.
 
 A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
 `deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
@@ -326,7 +329,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
 | `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour |
-| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, units the css crate does not hold, and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |

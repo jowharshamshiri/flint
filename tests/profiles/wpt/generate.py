@@ -44,9 +44,10 @@ one, excludes the case only when the case is about that property: its id or one 
 it. Such declarations are often there only to switch something off, and are harmlessly ignored.
 
 A rule with `values` excludes a case one of whose pages' declarations uses a value outside the css crate: a
-function the rule's `functions` list names, or a
-dimension whose unit is in the rule's `units` list (CSS Values' units) but not among the units the list it names
-(css-properties.json) holds.
+function the rule's `functions` list names, a dimension whose unit is in the rule's `units` list (CSS Values'
+units) but not among the units the list it names (css-properties.json) holds, or a keyword that the rule's
+`keywords` lists for the declared property but that the list's keywords for that property (those the css crate's
+grammar parses) do not hold.
 
 A rule with `superseded`, `default_font_metrics`, `linguistic_analysis`, `bundled_font_coverage`, `ua_defined` or
 `outside_profile` excludes the one case it names; docs/conformance.md says when each may.
@@ -558,15 +559,17 @@ def declarations(wpt, path, text):
 QUOTED = re.compile(r""""[^"]*"|'[^']*'|\burl\([^)]*\)""", re.I)
 DIMENSION = re.compile(r"(?<![\w#.-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-zA-Z]+)\b")
 FUNCTION = re.compile(r"(?<![\w-])([a-zA-Z][a-zA-Z0-9-]*)\(")
-KEYWORD = re.compile(r"(?<![\w-])([a-zA-Z][a-zA-Z0-9-]*)(?![\w(-])")
+CSS_IDENT = re.compile(r"(?<![\w#.-])(-?[a-zA-Z][a-zA-Z0-9-]*)(?![\w(-])")
+
+
 def value_outside(declarations_of, functions, units, keywords):
     """Whether one of the declarations uses a value outside the css crate (see the `values` rule)."""
     for prop, value in declarations_of:
         bare = QUOTED.sub(" ", value)
-        outside_keywords = keywords.get(prop.lower(), set())
-        if outside_keywords:
-            for m in KEYWORD.finditer(bare):
-                if m.group(1).lower() in outside_keywords:
+        outside = keywords.get(prop)
+        if outside:
+            for m in CSS_IDENT.finditer(bare):
+                if m.group(1).lower() in outside:
                     return True
         for m in FUNCTION.finditer(bare):
             if m.group(1).lower() in functions:
@@ -592,8 +595,9 @@ def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
-    # ("values", (functions, units and keywords by property outside the css crate), name), ("case", case id, name) for a superseded,
-    # contradicts_frozen, open_issue or default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
+    # ("values", (functions, units and keywords by property outside the css crate), name), ("case", case id, name)
+    # for a superseded, contradicts_frozen, open_issue or default-font-metrics rule, or ("unmatchable", (case id,
+    # linked reference), name).
     id_rules = []
     for r in rules["rules"]:
         if "unmatchable" in r:
@@ -693,10 +697,15 @@ def generate(wpt, rules, rules_name, rules_dir):
             if set(r) - {"values", "functions", "units", "keywords", "exclusion"}:
                 fail("a values rule for %r takes only values, functions, units and keywords" % r["exclusion"])
             with open(os.path.join(rules_dir, r["values"]), encoding="utf-8") as f:
-                supported = set(json.load(f)["units"])
-            outside = {u.lower() for u in r.get("units", [])} - supported
-            keywords = {p.lower(): {k.lower() for k in ks} for p, ks in r.get("keywords", {}).items()}
-            id_rules.append(("values", ({f.lower() for f in r.get("functions", [])}, outside, keywords), r["exclusion"]))
+                listed = json.load(f)
+            outside = {u.lower() for u in r.get("units", [])} - set(listed["units"])
+            outside_keywords = {}
+            for prop, words in r.get("keywords", {}).items():
+                if prop not in listed["keywords"]:
+                    fail("a values rule lists keywords of %r, whose grammar %s does not list" % (prop, r["values"]))
+                outside_keywords[prop] = {w.lower() for w in words} - set(listed["keywords"][prop])
+            id_rules.append(("values", ({f.lower() for f in r.get("functions", [])}, outside, outside_keywords),
+                             r["exclusion"]))
             continue
         if "declares" in r:
             if set(r) - {"declares", "about_only", "in_profile", "exclusion"}:
@@ -734,10 +743,10 @@ def generate(wpt, rules, rules_name, rules_dir):
         page_declarations = None
         for kind, patterns, name in id_rules:
             if kind == "values":
-                functions, outside, keywords = patterns
+                functions, outside, outside_keywords = patterns
                 if page_declarations is None:
                     page_declarations = [d for path, text in pages for d in declarations(wpt, path, text)]
-                if value_outside(page_declarations, functions, outside, keywords):
+                if value_outside(page_declarations, functions, outside, outside_keywords):
                     return name
                 continue
             if kind == "declares":
