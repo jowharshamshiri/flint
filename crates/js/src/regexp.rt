@@ -1,46 +1,382 @@
-//! RegExp objects (ECMA-262 §22.2.3): RegExpCreate from a pattern and flags, with `js_regexp` compiling the
-//! pattern by the flags' grammar.
+//! RegExp objects (ECMA-262 §22.2.3 to §22.2.7): RegExpCreate, RegExpAlloc and RegExpInitialize, with `js_regexp`
+//! compiling the pattern by the flags' grammar; IsRegExp; and the matching operations RegExpExec, RegExpBuiltinExec
+//! and AdvanceStringIndex, whose matcher steps are the task's fuel.
 
 use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtins::string::code_point_in;
 use crate::object::{Kind, RegExp};
 use crate::property::{Property, Slot};
 use crate::realm::{ErrorKind, Intrinsic};
-use crate::value::Value;
+use crate::value::{Ref, Value};
+use js_regexp::{GroupName, Outcome, Program};
+use std::vec::Vec;
+
+/// The bytes a compiled pattern takes, for the heap's budget: its instructions, character sets, string lists,
+/// backreference lists and group names.
+pub fn program_bytes(program: &Program) -> usize {
+    let mut bytes = program.code.len().saturating_mul(40);
+    for set in &program.sets {
+        bytes = bytes.saturating_add(set.ranges.len().saturating_mul(8)).saturating_add(24);
+    }
+    for strings in &program.strings {
+        for item in &strings.items {
+            bytes = bytes.saturating_add(item.len().saturating_mul(4)).saturating_add(24);
+        }
+        bytes = bytes.saturating_add(24);
+    }
+    for reference in &program.refs {
+        bytes = bytes.saturating_add(reference.groups.len().saturating_mul(8)).saturating_add(24);
+    }
+    for name in &program.names {
+        bytes = bytes.saturating_add(name.name.len().saturating_mul(2)).saturating_add(name.groups.len().saturating_mul(8)).saturating_add(48);
+    }
+    bytes
+}
 
 impl Agent {
-    /// RegExpCreate (§22.2.3.2): RegExpAlloc with %RegExp.prototype% and RegExpInitialize of the pattern and flags.
+    /// RegExpCreate (§22.2.3.2): RegExpAlloc of %RegExp% (whose "prototype" is %RegExp.prototype%, fixed) and
+    /// RegExpInitialize of the pattern and flags.
     pub fn regexp_create(&mut self, pattern: Value, flags: Value, budget: u32) -> Completion<Value> {
         let prototype = self.intrinsic(Intrinsic::RegExpPrototype);
-        self.regexp_initialize(prototype, pattern, flags, budget)
+        let o = self.object(Kind::Ordinary, prototype)?;
+        self.regexp_last_index_slot(o)?;
+        let base = self.roots.len();
+        self.roots.push(Value::Object(o));
+        let result = self.regexp_initialize(o, pattern, flags, budget);
+        self.roots.truncate(base);
+        result
     }
 
-    /// RegExpInitialize (§22.2.3.3) of a new RegExp object of `prototype`: the pattern and flags as strings (the
-    /// empty string for undefined), their parse, and lastIndex 0.
-    pub fn regexp_initialize(&mut self, prototype: Value, pattern: Value, flags: Value, budget: u32) -> Completion<Value> {
+    /// RegExpAlloc (§22.2.3.3): an object of new.target's prototype with a "lastIndex" (writable, not enumerable
+    /// or configurable). Its kind is ordinary until RegExpInitialize gives it its slots, before any code can see it.
+    pub fn regexp_alloc(&mut self, new_target: Value, budget: u32) -> Completion<Ref> {
+        let o = self.create_from_constructor(new_target, Intrinsic::RegExpPrototype, Kind::Ordinary, budget)?;
+        self.regexp_last_index_slot(o)?;
+        Ok(o)
+    }
+
+    fn regexp_last_index_slot(&mut self, o: Ref) -> Completion<()> {
+        let last_index = self.key(b"lastIndex")?;
+        self.put_own(o, last_index, Property { slot: Slot::Data(Value::Undefined, true), enumerable: false, configurable: false })
+    }
+
+    /// RegExpInitialize (§22.2.3.4) of `o`: the pattern and flags as strings (the empty string for undefined), their
+    /// parse, the slots, and lastIndex set to 0. A SyntaxError leaves `o` as it was.
+    pub fn regexp_initialize(&mut self, o: Ref, pattern: Value, flags: Value, budget: u32) -> Completion<Value> {
+        let base = self.roots.len();
+        let result = self.regexp_initialize_steps(o, pattern, flags, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn regexp_initialize_steps(&mut self, o: Ref, pattern: Value, flags: Value, budget: u32) -> Completion<Value> {
         let source = if pattern == Value::Undefined { self.ascii(b"")? } else { self.to_string(pattern, budget)? };
+        self.roots.push(source);
         let flags_text = if flags == Value::Undefined { self.ascii(b"")? } else { self.to_string(flags, budget)? };
+        self.roots.push(flags_text);
         let (Value::String(s), Value::String(f)) = (source, flags_text) else { return Err(Abrupt::Defect) };
-        let flag_units = match self.heap.string(f) {
-            Some(units) => units.to_vec(),
-            None => return Err(Abrupt::Defect),
-        };
+        let flag_units = self.text_units(f)?;
         let parsed = match js_regexp::parse_flags(&flag_units) {
             Ok(parsed) => parsed,
             Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid regular expression flags")),
         };
-        let pattern_units = match self.heap.string(s) {
-            Some(units) => units.to_vec(),
-            None => return Err(Abrupt::Defect),
-        };
+        let pattern_units = self.text_units(s)?;
         // Compiling costs work in the length of the pattern.
-        self.charge((pattern_units.len() as u64) / 64)?;
+        self.charge(pattern_units.len() as u64)?;
         let program = match js_regexp::compile(&pattern_units, parsed) {
             Ok(program) => program,
             Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid regular expression")),
         };
-        let o = self.object(Kind::RegExp(RegExp { source, flags: flags_text, parsed, program }), prototype)?;
+        // Object::bytes counts the program: the budget is asked for it before the object holds it.
+        self.grew(program_bytes(&program))?;
+        match self.heap.object_mut(o) {
+            Some(object) => object.kind = Kind::RegExp(RegExp { source, flags: flags_text, parsed, program }),
+            None => return Err(Abrupt::Defect),
+        }
         let last_index = self.key(b"lastIndex")?;
-        self.put_own(o, last_index, Property { slot: Slot::Data(Value::Number(0), true), enumerable: false, configurable: false })?;
+        self.set_or_throw(o, last_index, Value::Number(0), budget)?;
         Ok(Value::Object(o))
+    }
+
+    /// The [[OriginalSource]] and [[OriginalFlags]] of a RegExp object, or None for any other value.
+    pub fn regexp_slots(&self, value: Value) -> Option<(Value, Value)> {
+        let Value::Object(o) = value else { return None };
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::RegExp(regexp) => Some((regexp.source, regexp.flags)),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The parsed flags of a RegExp object, or None for any other object.
+    pub fn regexp_flags(&self, o: Ref) -> Option<js_regexp::Flags> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::RegExp(regexp) => Some(regexp.parsed),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// IsRegExp (§7.2.6).
+    pub fn is_regexp(&mut self, argument: Value, budget: u32) -> Completion<bool> {
+        let Value::Object(o) = argument else { return Ok(false) };
+        let key = match self.intrinsic(Intrinsic::SymbolMatch) {
+            Value::Symbol(symbol) => Key::Symbol(symbol),
+            _ => return Err(Abrupt::Defect),
+        };
+        let matcher = self.get(o, key, argument, budget)?;
+        if matcher != Value::Undefined {
+            return Ok(crate::convert::to_boolean(&self.heap, matcher));
+        }
+        Ok(self.regexp_flags(o).is_some())
+    }
+
+    /// RegExpExec (§22.2.7.1): the object's "exec" when it is callable, whose result must be an object or null;
+    /// otherwise RegExpBuiltinExec of a RegExp object.
+    pub fn regexp_exec(&mut self, r: Ref, s: Ref, budget: u32) -> Completion<Value> {
+        let exec_key = self.key(b"exec")?;
+        let exec = self.get(r, exec_key, Value::Object(r), budget)?;
+        if crate::convert::is_callable(&self.heap, exec) {
+            let result = self.call(exec, Value::Object(r), &[Value::String(s)], budget)?;
+            if !result.is_object() && result != Value::Null {
+                return Err(self.error(ErrorKind::Type, b"The result of a RegExp exec method must be an object or null"));
+            }
+            return Ok(result);
+        }
+        if self.regexp_flags(r).is_none() {
+            return Err(self.error(ErrorKind::Type, b"RegExp exec method called on an incompatible receiver"));
+        }
+        self.regexp_builtin_exec(r, s, budget)
+    }
+
+    /// RegExpBuiltinExec (§22.2.7.2): the match of the RegExp object `r` in `s` from its lastIndex (or 0 unless it
+    /// is global or sticky), as the match array, or null. When lastIndex falls inside a surrogate pair in Unicode
+    /// mode the match starts with the pair, at its index, as Test262 requires.
+    pub fn regexp_builtin_exec(&mut self, r: Ref, s: Ref, budget: u32) -> Completion<Value> {
+        let length = self.text_length(s)?;
+        let last_index_key = self.key(b"lastIndex")?;
+        let raw = self.get(r, last_index_key, Value::Object(r), budget)?;
+        let bits = self.to_number(raw, budget)?;
+        let mut last_index = crate::number::to_length(bits);
+        let Some(flags) = self.regexp_flags(r) else { return Err(Abrupt::Defect) };
+        let global = flags.global;
+        let sticky = flags.sticky;
+        if !global && !sticky {
+            last_index = 0;
+        }
+        let full_unicode = flags.unicode || flags.unicode_sets;
+        let mut found: Option<Vec<Option<(usize, usize)>>> = None;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            if last_index > length as u64 {
+                if global || sticky {
+                    self.set_or_throw(r, last_index_key, Value::Number(0), budget)?;
+                }
+                return Ok(Value::Null);
+            }
+            self.charge(1)?;
+            match self.regexp_match_at(r, s, last_index as usize)? {
+                Some(captures) => {
+                    found = Some(captures);
+                    break;
+                }
+                None => {
+                    if sticky {
+                        self.set_or_throw(r, last_index_key, Value::Number(0), budget)?;
+                        return Ok(Value::Null);
+                    }
+                    last_index = self.advance_string_index(s, last_index, full_unicode)?;
+                }
+            }
+        }
+        let Some(captures) = found else { return Err(Abrupt::Fuel) };
+        let Some(&Some((start, e))) = captures.get(0) else { return Err(Abrupt::Defect) };
+        if full_unicode {
+            last_index = start as u64;
+        }
+        let match_start = last_index as usize;
+        if global || sticky {
+            self.set_or_throw(r, last_index_key, Value::Number(crate::value::from_u64(e as u64)), budget)?;
+        }
+        let names: Vec<GroupName> = match self.heap.object(r) {
+            Some(object) => match &object.kind {
+                Kind::RegExp(regexp) => regexp.program.group_names().to_vec(),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        self.match_array(s, &captures, match_start, e, &names, flags.has_indices, budget)
+    }
+
+    /// The array RegExpBuiltinExec makes of a match (its steps from ArrayCreate on), with
+    /// MakeMatchIndicesIndexPairArray (§22.2.7.8) for the `d` flag. It runs no user code.
+    fn match_array(&mut self, s: Ref, captures: &[Option<(usize, usize)>], match_start: usize, e: usize, names: &[GroupName],
+        has_indices: bool, budget: u32) -> Completion<Value>
+    {
+        let mut values: Vec<Value> = Vec::new();
+        let mut indices: Vec<Option<(usize, usize)>> = Vec::new();
+        values.push(self.substring(s, match_start, e)?);
+        indices.push(Some((match_start, e)));
+        let mut i: usize = 1;
+        while i < captures.len() {
+            match captures.get(i) {
+                Some(&Some((from, to))) => {
+                    values.push(self.substring(s, from, to)?);
+                    indices.push(Some((from, to)));
+                }
+                Some(&None) => {
+                    values.push(Value::Undefined);
+                    indices.push(None);
+                }
+                None => return Err(Abrupt::Defect),
+            }
+            i += 1;
+        }
+        let array = self.create_array_from_list(&values, budget)?;
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let index_key = self.key(b"index")?;
+        self.create_data_property_or_throw(a, index_key, Value::Number(crate::value::from_u64(match_start as u64)), budget)?;
+        let input_key = self.key(b"input")?;
+        self.create_data_property_or_throw(a, input_key, Value::String(s), budget)?;
+        let groups_key = self.key(b"groups")?;
+        let has_groups = names.len() > 0;
+        let groups = if has_groups { Value::Object(self.object(Kind::Ordinary, Value::Null)?) } else { Value::Undefined };
+        self.create_data_property_or_throw(a, groups_key, groups, budget)?;
+        // The name of each group for the groups of the indices array: None where the group adds no property.
+        let mut group_names: Vec<Option<Key>> = Vec::new();
+        let mut matched_names: Vec<Key> = Vec::new();
+        let mut g: usize = 1;
+        while g < values.len() {
+            let value = match values.get(g) {
+                Some(&value) => value,
+                None => return Err(Abrupt::Defect),
+            };
+            let mut name: Option<Key> = None;
+            for entry in names {
+                for &group in &entry.groups {
+                    if group == g {
+                        name = match self.atoms.key(&entry.name) {
+                            Some(key) => Some(key),
+                            None => return Err(Abrupt::Heap),
+                        };
+                    }
+                }
+            }
+            match name {
+                Some(key) => {
+                    let mut seen = false;
+                    for &m in &matched_names {
+                        if m == key {
+                            seen = true;
+                        }
+                    }
+                    if seen {
+                        group_names.push(None);
+                    } else {
+                        if value != Value::Undefined {
+                            matched_names.push(key);
+                        }
+                        let Value::Object(o) = groups else { return Err(Abrupt::Defect) };
+                        self.create_data_property_or_throw(o, key, value, budget)?;
+                        group_names.push(Some(key));
+                    }
+                }
+                None => group_names.push(None),
+            }
+            g += 1;
+        }
+        if has_indices {
+            let indices_array = self.match_indices_array(&indices, &group_names, has_groups, budget)?;
+            let indices_key = self.key(b"indices")?;
+            self.create_data_property_or_throw(a, indices_key, indices_array, budget)?;
+        }
+        Ok(array)
+    }
+
+    /// MakeMatchIndicesIndexPairArray (§22.2.7.8).
+    fn match_indices_array(&mut self, indices: &[Option<(usize, usize)>], group_names: &[Option<Key>], has_groups: bool,
+        budget: u32) -> Completion<Value>
+    {
+        let mut pairs: Vec<Value> = Vec::new();
+        for &index in indices {
+            match index {
+                Some((from, to)) => {
+                    let pair = [Value::Number(crate::value::from_u64(from as u64)), Value::Number(crate::value::from_u64(to as u64))];
+                    pairs.push(self.create_array_from_list(&pair, budget)?);
+                }
+                None => pairs.push(Value::Undefined),
+            }
+        }
+        let array = self.create_array_from_list(&pairs, budget)?;
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let groups = if has_groups { Value::Object(self.object(Kind::Ordinary, Value::Null)?) } else { Value::Undefined };
+        let groups_key = self.key(b"groups")?;
+        self.create_data_property_or_throw(a, groups_key, groups, budget)?;
+        let mut i: usize = 0;
+        while i < group_names.len() {
+            if let Some(&Some(key)) = group_names.get(i) {
+                let Value::Object(o) = groups else { return Err(Abrupt::Defect) };
+                let pair = match pairs.get(i + 1) {
+                    Some(&pair) => pair,
+                    None => return Err(Abrupt::Defect),
+                };
+                self.create_data_property_or_throw(o, key, pair, budget)?;
+            }
+            i += 1;
+        }
+        Ok(array)
+    }
+
+    /// The matcher of the RegExp object `r` run on `s` at `index`: its captures as code unit indices, or None on a
+    /// failure. Its steps are charged to the fuel, and running out of them is the fuel error.
+    fn regexp_match_at(&mut self, r: Ref, s: Ref, index: usize) -> Completion<Option<Vec<Option<(usize, usize)>>>> {
+        let mut steps = self.fuel;
+        let outcome = match (self.heap.object(r), self.heap.string(s)) {
+            (Some(object), Some(input)) => match &object.kind {
+                Kind::RegExp(regexp) => js_regexp::execute(&regexp.program, input, index, &mut steps),
+                _ => return Err(Abrupt::Defect),
+            },
+            _ => return Err(Abrupt::Defect),
+        };
+        match outcome {
+            Outcome::Match(captures) => {
+                self.fuel = steps;
+                Ok(Some(captures))
+            }
+            Outcome::Failure => {
+                self.fuel = steps;
+                Ok(None)
+            }
+            Outcome::OutOfSteps => {
+                self.fuel = 0;
+                Err(Abrupt::Fuel)
+            }
+        }
+    }
+
+    /// AdvanceStringIndex (§22.2.7.3).
+    pub fn advance_string_index(&self, s: Ref, index: u64, unicode: bool) -> Completion<u64> {
+        let next = index.saturating_add(1);
+        if !unicode {
+            return Ok(next);
+        }
+        let length = self.text_length(s)?;
+        if next >= length as u64 {
+            return Ok(next);
+        }
+        let found = match self.heap.string(s) {
+            Some(units) => code_point_in(units, index as usize),
+            None => return Err(Abrupt::Defect),
+        };
+        match found {
+            Some((_, count)) => Ok(index.saturating_add(count as u64)),
+            None => Err(Abrupt::Defect),
+        }
     }
 }

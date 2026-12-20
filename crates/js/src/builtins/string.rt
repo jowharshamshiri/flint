@@ -1,0 +1,1377 @@
+//! The String constructor, String.prototype and %StringIteratorPrototype% (ECMA-262 §22.1), with Annex B's
+//! substr, HTML methods and trimLeft and trimRight (§B.2.2). String objects are `Kind::Primitive(Value::String)`,
+//! whose exotic own properties `access` gives. Case mapping, normalization and the order of localeCompare come from
+//! `js_string`.
+//!
+//! Every method charges a step of fuel for each code unit it scans or writes: searches pay as they compare, and a
+//! new string pays for its length when it is made.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::heap::Cell;
+use crate::object::Kind;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StringFn {
+    Constructor,
+    FromCharCode,
+    FromCodePoint,
+    Raw,
+    At,
+    CharAt,
+    CharCodeAt,
+    CodePointAt,
+    Concat,
+    EndsWith,
+    Includes,
+    IndexOf,
+    IsWellFormed,
+    LastIndexOf,
+    LocaleCompare,
+    Match,
+    MatchAll,
+    Normalize,
+    PadEnd,
+    PadStart,
+    Repeat,
+    Replace,
+    ReplaceAll,
+    Search,
+    Slice,
+    Split,
+    StartsWith,
+    Substring,
+    ToLocaleLowerCase,
+    ToLocaleUpperCase,
+    ToLowerCase,
+    ToString,
+    ToUpperCase,
+    ToWellFormed,
+    Trim,
+    TrimEnd,
+    TrimStart,
+    ValueOf,
+    Iterator,
+    Substr,
+    Anchor,
+    Big,
+    Blink,
+    Bold,
+    Fixed,
+    Fontcolor,
+    Fontsize,
+    Italics,
+    Link,
+    Small,
+    Strike,
+    Sub,
+    Sup,
+    /// %StringIteratorPrototype%.next (§22.1.5.1.1).
+    IteratorNext,
+}
+
+/// IsConstructor of the family's functions: String alone.
+pub fn is_constructor(f: StringFn) -> bool {
+    f == StringFn::Constructor
+}
+
+/// Where TrimString (§22.1.3.32.1) removes white space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Trim {
+    Start,
+    End,
+    Both,
+}
+
+/// What StringIndexOf found, or that the fuel ran out first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    At(usize),
+    Absent,
+    OutOfFuel,
+}
+
+/// The integer of ToIntegerOrInfinity (§7.1.5) of a Number, with the infinities and the integers beyond 2^63 in
+/// magnitude saturating: every index and length the engine holds is far inside, so clamping gives the same result.
+pub fn integer(bits: u64) -> i64 {
+    let n = crate::number::integer_or_infinity(bits);
+    let negative = n & crate::value::SIGN_BIT != 0;
+    if crate::value::is_finite(n) {
+        if let Some(v) = crate::value::to_i64_exact(n) {
+            return v;
+        }
+    }
+    if negative { i64::MIN } else { i64::MAX }
+}
+
+/// The result of clamping `i` between 0 and `len`.
+pub fn clamp(i: i64, len: usize) -> usize
+    ensures { result ≤ len }
+{
+    if i <= 0 {
+        return 0;
+    }
+    let n = i as u64;
+    if n >= len as u64 { len } else { n as usize }
+}
+
+/// An index counted from the end when negative (the `k` of String.prototype.at and Array.prototype.at): `i` when
+/// it is in [0, len), `len + i` when that is, and None otherwise.
+pub fn relative_index(i: i64, len: usize) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → k < len }
+{
+    if i >= 0 {
+        let n = i as u64;
+        if n < len as u64 { Some(n as usize) } else { None }
+    } else {
+        let back = i.unsigned_abs();
+        if back <= len as u64 { Some(len - back as usize) } else { None }
+    }
+}
+
+/// A bound of slice and substr: `len + i` (at least 0) for a negative `i`, else `i` clamped to `len`.
+pub fn relative_bound(i: i64, len: usize) -> usize
+    ensures { result ≤ len }
+{
+    if i < 0 {
+        let back = i.unsigned_abs();
+        if back >= len as u64 { 0 } else { len - back as usize }
+    } else {
+        clamp(i, len)
+    }
+}
+
+/// CodePointAt (§11.1.4) of the code unit `first` and the one after it, if any: the code point and how many code
+/// units it takes.
+pub fn code_point_at(first: u16, second: Option<u16>) -> (u32, usize)
+    ensures { 1 ≤ result.1 }
+    ensures { result.1 ≤ 2 }
+    ensures { result.0 ≤ 1114111 }
+{
+    if first < 0xd800 || first > 0xdbff {
+        return (first as u32, 1);
+    }
+    match second {
+        Some(next) => {
+            if next >= 0xdc00 && next <= 0xdfff {
+                let high = (first as u32 - 0xd800) * 0x400;
+                (high + (next as u32 - 0xdc00) + 0x10000, 2)
+            } else {
+                (first as u32, 1)
+            }
+        }
+        None => (first as u32, 1),
+    }
+}
+
+/// CodePointAt (§11.1.4) of `units` at `position`, or None when `position` is past them.
+pub fn code_point_in(units: &[u16], position: usize) -> Option<(u32, usize)> {
+    let Some(&first) = units.get(position) else { return None };
+    let second = match position.checked_add(1) {
+        Some(next) => match units.get(next) {
+            Some(&unit) => Some(unit),
+            None => None,
+        },
+        None => None,
+    };
+    Some(code_point_at(first, second))
+}
+
+/// UTF16EncodeCodePoint (§11.1.1) of a code point, appended to `out`.
+pub fn push_code_point(out: &mut Vec<u16>, cp: u32)
+    requires { cp ≤ 1114111 }
+{
+    if cp < 0x10000 {
+        out.push(cp as u16);
+        return;
+    }
+    let c = cp - 0x10000;
+    out.push((c / 0x400 + 0xd800) as u16);
+    out.push((c % 0x400 + 0xdc00) as u16);
+}
+
+/// Whether `s` holds `search` at `at`.
+fn occurs_at(s: &[u16], search: &[u16], at: usize) -> bool {
+    let Some(end) = at.checked_add(search.len()) else { return false };
+    match s.get(at..end) {
+        Some(window) => window == search,
+        None => false,
+    }
+}
+
+/// StringIndexOf (§6.1.4.1): the first index from `from` at which `search` occurs in `s`. It takes a step of
+/// `fuel` for each candidate index, and the length of `search` for each candidate whose first code unit matches.
+pub fn index_of(s: &[u16], search: &[u16], from: usize, fuel: &mut u64) -> Found {
+    let len = s.len();
+    let Some(&first) = search.get(0) else {
+        return if from <= len { Found::At(from) } else { Found::Absent };
+    };
+    let m = search.len();
+    for i in from..len {
+        if len - i < m {
+            return Found::Absent;
+        }
+        match candidate(s, search, first, i, fuel) {
+            Found::Absent => {}
+            found => return found,
+        }
+    }
+    Found::Absent
+}
+
+/// StringLastIndexOf (§6.1.4.2): the last index at most `from` at which `search` occurs in `s`, paying `fuel` as
+/// `index_of` does.
+pub fn last_index_of(s: &[u16], search: &[u16], from: usize, fuel: &mut u64) -> Found {
+    let Some(&first) = search.get(0) else { return Found::At(from) };
+    let mut i = from;
+    while i > 0 {
+        match candidate(s, search, first, i, fuel) {
+            Found::Absent => {}
+            found => return found,
+        }
+        i -= 1;
+    }
+    candidate(s, search, first, 0, fuel)
+}
+
+/// Whether `search`, whose first code unit is `first`, occurs in `s` at `i`: a step of `fuel` for the index, and
+/// the length of `search` when its first code unit matches there.
+fn candidate(s: &[u16], search: &[u16], first: u16, i: usize, fuel: &mut u64) -> Found {
+    if *fuel == 0 {
+        return Found::OutOfFuel;
+    }
+    *fuel -= 1;
+    let Some(&unit) = s.get(i) else { return Found::Absent };
+    if unit != first {
+        return Found::Absent;
+    }
+    let m = search.len() as u64;
+    if *fuel < m {
+        return Found::OutOfFuel;
+    }
+    *fuel -= m;
+    if occurs_at(s, search, i) { Found::At(i) } else { Found::Absent }
+}
+
+/// The code units of `units` without the white space and line terminators (§12.2, §12.3) at `where_`; they are
+/// all in the BMP and not surrogates, so code units stand for code points here.
+pub fn trimmed(units: &[u16], where_: Trim) -> &[u16] {
+    let mut start = 0;
+    if where_ != Trim::End {
+        while start < units.len() {
+            match units.get(start) {
+                Some(&unit) => {
+                    if !crate::operators::is_trimmed(unit) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            start += 1;
+        }
+    }
+    let mut end = units.len();
+    if where_ != Trim::Start {
+        while end > start {
+            match units.get(end - 1) {
+                Some(&unit) => {
+                    if !crate::operators::is_trimmed(unit) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            end -= 1;
+        }
+    }
+    match units.get(start..end) {
+        Some(slice) => slice,
+        None => &[],
+    }
+}
+
+/// Appends the ASCII `text` to `out`.
+pub fn push_ascii(out: &mut Vec<u16>, text: &[u8]) {
+    for &byte in text {
+        out.push(byte as u16);
+    }
+}
+
+/// Whether `units` holds `unit`.
+pub fn contains_unit(units: &[u16], unit: u16) -> bool {
+    for &u in units {
+        if u == unit {
+            return true;
+        }
+    }
+    false
+}
+
+impl Agent {
+    /// Makes %String%, the methods of %String.prototype% and %StringIteratorPrototype%.
+    pub fn install_string(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::StringPrototype);
+        let string = self.install_constructor(Builtin::String(StringFn::Constructor), 1, b"String", prototype)?;
+        let statics: [(&[u8], StringFn, u32); 3] = [
+            (b"fromCharCode", StringFn::FromCharCode, 1),
+            (b"fromCodePoint", StringFn::FromCodePoint, 1),
+            (b"raw", StringFn::Raw, 1),
+        ];
+        for &(name, f, length) in &statics {
+            self.method(string, name, Builtin::String(f), length)?;
+        }
+        let methods: [(&[u8], StringFn, u32); 50] = [
+            (b"at", StringFn::At, 1),
+            (b"charAt", StringFn::CharAt, 1),
+            (b"charCodeAt", StringFn::CharCodeAt, 1),
+            (b"codePointAt", StringFn::CodePointAt, 1),
+            (b"concat", StringFn::Concat, 1),
+            (b"endsWith", StringFn::EndsWith, 1),
+            (b"includes", StringFn::Includes, 1),
+            (b"indexOf", StringFn::IndexOf, 1),
+            (b"isWellFormed", StringFn::IsWellFormed, 0),
+            (b"lastIndexOf", StringFn::LastIndexOf, 1),
+            (b"localeCompare", StringFn::LocaleCompare, 1),
+            (b"match", StringFn::Match, 1),
+            (b"matchAll", StringFn::MatchAll, 1),
+            (b"normalize", StringFn::Normalize, 0),
+            (b"padEnd", StringFn::PadEnd, 1),
+            (b"padStart", StringFn::PadStart, 1),
+            (b"repeat", StringFn::Repeat, 1),
+            (b"replace", StringFn::Replace, 2),
+            (b"replaceAll", StringFn::ReplaceAll, 2),
+            (b"search", StringFn::Search, 1),
+            (b"slice", StringFn::Slice, 2),
+            (b"split", StringFn::Split, 2),
+            (b"startsWith", StringFn::StartsWith, 1),
+            (b"substring", StringFn::Substring, 2),
+            (b"toLocaleLowerCase", StringFn::ToLocaleLowerCase, 0),
+            (b"toLocaleUpperCase", StringFn::ToLocaleUpperCase, 0),
+            (b"toLowerCase", StringFn::ToLowerCase, 0),
+            (b"toString", StringFn::ToString, 0),
+            (b"toUpperCase", StringFn::ToUpperCase, 0),
+            (b"toWellFormed", StringFn::ToWellFormed, 0),
+            (b"trim", StringFn::Trim, 0),
+            (b"valueOf", StringFn::ValueOf, 0),
+            (b"substr", StringFn::Substr, 2),
+            (b"anchor", StringFn::Anchor, 1),
+            (b"big", StringFn::Big, 0),
+            (b"blink", StringFn::Blink, 0),
+            (b"bold", StringFn::Bold, 0),
+            (b"fixed", StringFn::Fixed, 0),
+            (b"fontcolor", StringFn::Fontcolor, 1),
+            (b"fontsize", StringFn::Fontsize, 1),
+            (b"italics", StringFn::Italics, 0),
+            (b"link", StringFn::Link, 1),
+            (b"small", StringFn::Small, 0),
+            (b"strike", StringFn::Strike, 0),
+            (b"sub", StringFn::Sub, 0),
+            (b"sup", StringFn::Sup, 0),
+            (b"trimEnd", StringFn::TrimEnd, 0),
+            (b"trimStart", StringFn::TrimStart, 0),
+            (b"trimLeft", StringFn::TrimStart, 0),
+            (b"trimRight", StringFn::TrimEnd, 0),
+        ];
+        let Value::Object(p) = prototype else { return Err(Abrupt::Defect) };
+        let mut trim_start = Value::Undefined;
+        let mut trim_end = Value::Undefined;
+        for &(name, f, length) in &methods {
+            // §B.2.2.15 and §B.2.2.16: trimLeft and trimRight are the function objects of trimStart and trimEnd.
+            if name == b"trimLeft" || name == b"trimRight" {
+                let alias = if f == StringFn::TrimStart { trim_start } else { trim_end };
+                let key = self.key(name)?;
+                self.put_own(p, key, Property::method(alias))?;
+                continue;
+            }
+            let function = self.method(prototype, name, Builtin::String(f), length)?;
+            if f == StringFn::TrimStart {
+                trim_start = function;
+            } else if f == StringFn::TrimEnd {
+                trim_end = function;
+            }
+        }
+        self.install_symbol_method(prototype, Intrinsic::SymbolIterator, b"[Symbol.iterator]", Builtin::String(StringFn::Iterator), 0)?;
+        let iterator_prototype = self.intrinsic(Intrinsic::IteratorPrototype);
+        let string_iterator_prototype = Value::Object(self.object(Kind::Ordinary, iterator_prototype)?);
+        self.set_intrinsic(Intrinsic::StringIteratorPrototype, string_iterator_prototype);
+        self.method(string_iterator_prototype, b"next", Builtin::String(StringFn::IteratorNext), 0)?;
+        let Value::Object(sip) = string_iterator_prototype else { return Err(Abrupt::Defect) };
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let tag_value = self.ascii(b"String Iterator")?;
+        self.put_own(sip, tag, Property { slot: Slot::Data(tag_value, false), enumerable: false, configurable: true })
+    }
+
+    /// The functions of the family. What a function holds across calls into user code stays on `roots` until it
+    /// returns.
+    pub fn call_string(&mut self, f: StringFn, this: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let base = self.roots.len();
+        let result = self.string_function(f, this, arguments, new_target, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn string_function(&mut self, f: StringFn, this: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            StringFn::Constructor => self.string_constructor(arguments, new_target, budget),
+            StringFn::FromCharCode => {
+                let mut units: Vec<u16> = Vec::new();
+                for &next in arguments {
+                    let bits = self.to_number(next, budget)?;
+                    units.push(crate::number::to_uint16(bits));
+                }
+                self.text(units)
+            }
+            StringFn::FromCodePoint => {
+                let mut units: Vec<u16> = Vec::new();
+                for &next in arguments {
+                    let bits = self.to_number(next, budget)?;
+                    let cp = match crate::value::to_i64_exact(bits) {
+                        Some(cp) => cp,
+                        None => return Err(self.error(ErrorKind::Range, b"Invalid code point")),
+                    };
+                    if cp < 0 || cp > 0x10ffff {
+                        return Err(self.error(ErrorKind::Range, b"Invalid code point"));
+                    }
+                    push_code_point(&mut units, cp as u32);
+                }
+                self.text(units)
+            }
+            StringFn::Raw => self.string_raw(arguments, budget),
+            StringFn::At => {
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                let i = integer(self.to_number(a0, budget)?);
+                match relative_index(i, len) {
+                    Some(k) => self.substring(s, k, k + 1),
+                    None => Ok(Value::Undefined),
+                }
+            }
+            StringFn::CharAt | StringFn::CharCodeAt | StringFn::CodePointAt => {
+                let s = self.this_text(this, budget)?;
+                let position = integer(self.to_number(a0, budget)?);
+                let len = self.text_length(s)?;
+                let k = if position < 0 || position as u64 >= len as u64 { None } else { Some(position as usize) };
+                let Some(k) = k else {
+                    return match f {
+                        StringFn::CharAt => self.ascii(b""),
+                        StringFn::CharCodeAt => Ok(Value::Number(crate::value::NAN_BITS)),
+                        _ => Ok(Value::Undefined),
+                    };
+                };
+                match f {
+                    StringFn::CharAt => self.substring(s, k, k + 1),
+                    StringFn::CharCodeAt => {
+                        let unit = match self.heap.string(s) {
+                            Some(units) => match units.get(k) {
+                                Some(&unit) => unit,
+                                None => return Err(Abrupt::Defect),
+                            },
+                            None => return Err(Abrupt::Defect),
+                        };
+                        Ok(Value::Number(crate::value::from_u32(unit as u32)))
+                    }
+                    _ => {
+                        let found = match self.heap.string(s) {
+                            Some(units) => code_point_in(units, k),
+                            None => return Err(Abrupt::Defect),
+                        };
+                        let Some((cp, _)) = found else { return Err(Abrupt::Defect) };
+                        Ok(Value::Number(crate::value::from_u32(cp)))
+                    }
+                }
+            }
+            StringFn::Concat => {
+                let s = self.this_text(this, budget)?;
+                let mut units = self.text_units(s)?;
+                for &next in arguments {
+                    let next_string = self.text_of(next, budget)?;
+                    match self.heap.string(next_string) {
+                        Some(more) => units.extend_from_slice(more),
+                        None => return Err(Abrupt::Defect),
+                    }
+                    self.check_length(units.len())?;
+                }
+                self.text(units)
+            }
+            StringFn::EndsWith | StringFn::StartsWith | StringFn::Includes => {
+                let s = self.this_text(this, budget)?;
+                if self.is_regexp(a0, budget)? {
+                    return Err(self.error(ErrorKind::Type, b"First argument must not be a regular expression"));
+                }
+                let search = self.text_of(a0, budget)?;
+                let len = self.text_length(s)?;
+                let search_length = self.text_length(search)?;
+                if f == StringFn::Includes {
+                    let pos = integer(self.to_number(a1, budget)?);
+                    let start = clamp(pos, len);
+                    let found = self.text_index_of(s, search, start)?;
+                    return Ok(Value::Boolean(found.is_some()));
+                }
+                let pos = if a1 == Value::Undefined {
+                    if f == StringFn::EndsWith { len } else { 0 }
+                } else {
+                    clamp(integer(self.to_number(a1, budget)?), len)
+                };
+                if search_length == 0 {
+                    return Ok(Value::Boolean(true));
+                }
+                let start = if f == StringFn::EndsWith {
+                    if pos < search_length {
+                        return Ok(Value::Boolean(false));
+                    }
+                    pos - search_length
+                } else {
+                    if search_length > len - pos {
+                        return Ok(Value::Boolean(false));
+                    }
+                    pos
+                };
+                self.charge(search_length as u64)?;
+                let same = match (self.heap.string(s), self.heap.string(search)) {
+                    (Some(units), Some(searched)) => occurs_at(units, searched, start),
+                    _ => return Err(Abrupt::Defect),
+                };
+                Ok(Value::Boolean(same))
+            }
+            StringFn::IndexOf => {
+                let s = self.this_text(this, budget)?;
+                let search = self.text_of(a0, budget)?;
+                let pos = integer(self.to_number(a1, budget)?);
+                let len = self.text_length(s)?;
+                match self.text_index_of(s, search, clamp(pos, len))? {
+                    Some(i) => Ok(Value::Number(crate::value::from_u64(i as u64))),
+                    None => Ok(Value::Number(crate::value::from_i64(-1))),
+                }
+            }
+            StringFn::LastIndexOf => {
+                let s = self.this_text(this, budget)?;
+                let search = self.text_of(a0, budget)?;
+                let number = self.to_number(a1, budget)?;
+                let pos = if crate::value::is_nan(number) { i64::MAX } else { integer(number) };
+                let len = self.text_length(s)?;
+                let search_length = self.text_length(search)?;
+                if len < search_length {
+                    return Ok(Value::Number(crate::value::from_i64(-1)));
+                }
+                let start = clamp(pos, len - search_length);
+                let mut fuel = self.fuel;
+                let found = match (self.heap.string(s), self.heap.string(search)) {
+                    (Some(units), Some(searched)) => last_index_of(units, searched, start, &mut fuel),
+                    _ => return Err(Abrupt::Defect),
+                };
+                self.fuel = fuel;
+                match found {
+                    Found::At(i) => Ok(Value::Number(crate::value::from_u64(i as u64))),
+                    Found::Absent => Ok(Value::Number(crate::value::from_i64(-1))),
+                    Found::OutOfFuel => {
+                        self.fuel = 0;
+                        Err(Abrupt::Fuel)
+                    }
+                }
+            }
+            StringFn::IsWellFormed => {
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                self.charge(len as u64)?;
+                match self.heap.string(s) {
+                    Some(units) => Ok(Value::Boolean(js_string::is_well_formed(units))),
+                    None => Err(Abrupt::Defect),
+                }
+            }
+            StringFn::ToWellFormed => {
+                let s = self.this_text(this, budget)?;
+                let units = match self.heap.string(s) {
+                    Some(units) => js_string::to_well_formed(units),
+                    None => return Err(Abrupt::Defect),
+                };
+                self.text(units)
+            }
+            StringFn::LocaleCompare => {
+                let s = self.this_text(this, budget)?;
+                let that = self.text_of(a0, budget)?;
+                let work = (self.text_length(s)? as u64).saturating_add(self.text_length(that)? as u64);
+                self.charge(work)?;
+                let order = match (self.heap.string(s), self.heap.string(that)) {
+                    (Some(a), Some(b)) => js_string::locale_compare(a, b),
+                    _ => return Err(Abrupt::Defect),
+                };
+                let n: i64 = match order {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                Ok(Value::Number(crate::value::from_i64(n)))
+            }
+            StringFn::Match | StringFn::Search => {
+                self.require_object_coercible(this)?;
+                let symbol = if f == StringFn::Match { Intrinsic::SymbolMatch } else { Intrinsic::SymbolSearch };
+                let key = symbol_key(self.intrinsic(symbol))?;
+                if a0.is_object() {
+                    let method = self.get_method(a0, key, budget)?;
+                    if method != Value::Undefined {
+                        return self.call(method, a0, &[this], budget);
+                    }
+                }
+                let s = self.text_of(this, budget)?;
+                let rx = self.regexp_create(a0, Value::Undefined, budget)?;
+                self.roots.push(rx);
+                self.invoke_method(rx, key, &[Value::String(s)], budget)
+            }
+            StringFn::MatchAll => {
+                self.require_object_coercible(this)?;
+                let key = symbol_key(self.intrinsic(Intrinsic::SymbolMatchAll))?;
+                if a0.is_object() {
+                    self.require_global_flags(a0, budget)?;
+                    let method = self.get_method(a0, key, budget)?;
+                    if method != Value::Undefined {
+                        return self.call(method, a0, &[this], budget);
+                    }
+                }
+                let s = self.text_of(this, budget)?;
+                let g = self.ascii(b"g")?;
+                self.roots.push(g);
+                let rx = self.regexp_create(a0, g, budget)?;
+                self.roots.push(rx);
+                self.invoke_method(rx, key, &[Value::String(s)], budget)
+            }
+            StringFn::Normalize => {
+                let s = self.this_text(this, budget)?;
+                let form = if a0 == Value::Undefined {
+                    js_string::Form::Nfc
+                } else {
+                    let name = self.text_of(a0, budget)?;
+                    let units = self.text_units(name)?;
+                    let mut nfc: Vec<u16> = Vec::new();
+                    push_ascii(&mut nfc, b"NFC");
+                    let mut nfd: Vec<u16> = Vec::new();
+                    push_ascii(&mut nfd, b"NFD");
+                    let mut nfkc: Vec<u16> = Vec::new();
+                    push_ascii(&mut nfkc, b"NFKC");
+                    let mut nfkd: Vec<u16> = Vec::new();
+                    push_ascii(&mut nfkd, b"NFKD");
+                    if units == nfc {
+                        js_string::Form::Nfc
+                    } else if units == nfd {
+                        js_string::Form::Nfd
+                    } else if units == nfkc {
+                        js_string::Form::Nfkc
+                    } else if units == nfkd {
+                        js_string::Form::Nfkd
+                    } else {
+                        return Err(self.error(ErrorKind::Range, b"The normalization form should be one of NFC, NFD, NFKC, NFKD"));
+                    }
+                };
+                let len = self.text_length(s)?;
+                self.charge(len as u64)?;
+                let units = match self.heap.string(s) {
+                    Some(units) => js_string::normalize(units, form),
+                    None => return Err(Abrupt::Defect),
+                };
+                self.text(units)
+            }
+            StringFn::PadEnd | StringFn::PadStart => {
+                self.require_object_coercible(this)?;
+                self.string_pad(this, a0, a1, f == StringFn::PadStart, budget)
+            }
+            StringFn::Repeat => {
+                let s = self.this_text(this, budget)?;
+                let number = self.to_number(a0, budget)?;
+                let n = crate::number::integer_or_infinity(number);
+                if n & crate::value::SIGN_BIT != 0 || n == crate::value::INFINITY_BITS {
+                    return Err(self.error(ErrorKind::Range, b"Invalid count value"));
+                }
+                let len = self.text_length(s)?;
+                let count = integer(number);
+                if count <= 0 || len == 0 {
+                    return self.ascii(b"");
+                }
+                if count as u64 > (crate::string::MAX_LENGTH / len) as u64 {
+                    return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+                }
+                self.afford(count as u64 * len as u64)?;
+                let piece = self.text_units(s)?;
+                let mut units: Vec<u16> = Vec::new();
+                for _ in 0..count {
+                    units.extend_from_slice(&piece);
+                }
+                self.text(units)
+            }
+            StringFn::Replace | StringFn::ReplaceAll => self.string_replace(this, a0, a1, f == StringFn::ReplaceAll, budget),
+            StringFn::Slice => {
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                let from = relative_bound(integer(self.to_number(a0, budget)?), len);
+                let to = if a1 == Value::Undefined { len } else { relative_bound(integer(self.to_number(a1, budget)?), len) };
+                if from >= to {
+                    return self.ascii(b"");
+                }
+                self.substring(s, from, to)
+            }
+            StringFn::Split => self.string_split(this, a0, a1, budget),
+            StringFn::Substring => {
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                let start = clamp(integer(self.to_number(a0, budget)?), len);
+                let end = if a1 == Value::Undefined { len } else { clamp(integer(self.to_number(a1, budget)?), len) };
+                if start <= end { self.substring(s, start, end) } else { self.substring(s, end, start) }
+            }
+            StringFn::Substr => {
+                let s = self.this_text(this, budget)?;
+                let size = self.text_length(s)?;
+                let start = relative_bound(integer(self.to_number(a0, budget)?), size);
+                let length = if a1 == Value::Undefined { size } else { clamp(integer(self.to_number(a1, budget)?), size) };
+                let end = if length > size - start { size } else { start + length };
+                self.substring(s, start, end)
+            }
+            StringFn::ToLowerCase | StringFn::ToLocaleLowerCase | StringFn::ToUpperCase | StringFn::ToLocaleUpperCase => {
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                self.charge(len as u64)?;
+                let lower = f == StringFn::ToLowerCase || f == StringFn::ToLocaleLowerCase;
+                let units = match self.heap.string(s) {
+                    Some(units) => if lower { js_string::to_lower_case(units) } else { js_string::to_upper_case(units) },
+                    None => return Err(Abrupt::Defect),
+                };
+                self.text(units)
+            }
+            StringFn::ToString | StringFn::ValueOf => Ok(Value::String(self.this_string_value(this)?)),
+            StringFn::Trim | StringFn::TrimStart | StringFn::TrimEnd => {
+                let where_ = match f {
+                    StringFn::TrimStart => Trim::Start,
+                    StringFn::TrimEnd => Trim::End,
+                    _ => Trim::Both,
+                };
+                let s = self.this_text(this, budget)?;
+                let len = self.text_length(s)?;
+                self.charge(len as u64)?;
+                let units = match self.heap.string(s) {
+                    Some(units) => {
+                        let kept = trimmed(units, where_);
+                        if kept.len() == len {
+                            return Ok(Value::String(s));
+                        }
+                        kept.to_vec()
+                    }
+                    None => return Err(Abrupt::Defect),
+                };
+                self.text(units)
+            }
+            StringFn::Iterator => {
+                let s = self.this_text(this, budget)?;
+                let prototype = self.intrinsic(Intrinsic::StringIteratorPrototype);
+                let o = self.object(Kind::StringIterator(Value::String(s), 0), prototype)?;
+                Ok(Value::Object(o))
+            }
+            StringFn::IteratorNext => self.string_iterator_next(this),
+            StringFn::Anchor => self.create_html(this, b"a", b"name", a0, budget),
+            StringFn::Big => self.create_html(this, b"big", b"", a0, budget),
+            StringFn::Blink => self.create_html(this, b"blink", b"", a0, budget),
+            StringFn::Bold => self.create_html(this, b"b", b"", a0, budget),
+            StringFn::Fixed => self.create_html(this, b"tt", b"", a0, budget),
+            StringFn::Fontcolor => self.create_html(this, b"font", b"color", a0, budget),
+            StringFn::Fontsize => self.create_html(this, b"font", b"size", a0, budget),
+            StringFn::Italics => self.create_html(this, b"i", b"", a0, budget),
+            StringFn::Link => self.create_html(this, b"a", b"href", a0, budget),
+            StringFn::Small => self.create_html(this, b"small", b"", a0, budget),
+            StringFn::Strike => self.create_html(this, b"strike", b"", a0, budget),
+            StringFn::Sub => self.create_html(this, b"sub", b"", a0, budget),
+            StringFn::Sup => self.create_html(this, b"sup", b"", a0, budget),
+        }
+    }
+
+    /// String ( value ) (§22.1.1.1).
+    fn string_constructor(&mut self, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+        let s = match arguments.get(0) {
+            None => self.ascii(b"")?,
+            Some(&value) => {
+                if new_target == Value::Undefined {
+                    if let Value::Symbol(symbol) = value {
+                        return self.symbol_descriptive_string(symbol);
+                    }
+                }
+                self.to_string(value, budget)?
+            }
+        };
+        if new_target == Value::Undefined {
+            return Ok(s);
+        }
+        self.roots.push(s);
+        // StringCreate (§10.4.3.4): its "length" is the String object's own exotic property.
+        let prototype = self.prototype_from_constructor(new_target, Intrinsic::StringPrototype, budget)?;
+        let o = self.object(Kind::Primitive(s), prototype)?;
+        Ok(Value::Object(o))
+    }
+
+    /// String.raw (§22.1.2.4).
+    fn string_raw(&mut self, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let substitution_count = if arguments.len() > 0 { arguments.len() - 1 } else { 0 };
+        let cooked = self.to_object(argument(arguments, 0))?;
+        self.roots.push(Value::Object(cooked));
+        let raw_key = self.key(b"raw")?;
+        let raw = self.get(cooked, raw_key, Value::Object(cooked), budget)?;
+        let literals = self.to_object(raw)?;
+        self.roots.push(Value::Object(literals));
+        let literal_count = self.length_of_array_like(literals, budget)?;
+        let mut units: Vec<u16> = Vec::new();
+        let mut next_index: u64 = 0;
+        while next_index < literal_count {
+            self.charge(1)?;
+            let key = self.index_key(next_index)?;
+            let next_literal_value = self.get(literals, key, Value::Object(literals), budget)?;
+            let next_literal = self.text_of(next_literal_value, budget)?;
+            match self.heap.string(next_literal) {
+                Some(more) => units.extend_from_slice(more),
+                None => return Err(Abrupt::Defect),
+            }
+            self.check_length(units.len())?;
+            if next_index + 1 == literal_count {
+                break;
+            }
+            if next_index < substitution_count as u64 {
+                let next_sub_value = argument(arguments, next_index as usize + 1);
+                let next_sub = self.text_of(next_sub_value, budget)?;
+                match self.heap.string(next_sub) {
+                    Some(more) => units.extend_from_slice(more),
+                    None => return Err(Abrupt::Defect),
+                }
+                self.check_length(units.len())?;
+            }
+            next_index += 1;
+        }
+        self.text(units)
+    }
+
+    /// StringPaddingBuiltinsImpl and StringPad (§22.1.3.17.1, §22.1.3.17.2) of `o`, which is coercible.
+    fn string_pad(&mut self, o: Value, max_length: Value, fill_string: Value, at_start: bool, budget: u32) -> Completion<Value> {
+        let s = self.text_of(o, budget)?;
+        let bits = self.to_number(max_length, budget)?;
+        let int_max_length = crate::number::to_length(bits);
+        let string_length = self.text_length(s)?;
+        if int_max_length <= string_length as u64 {
+            return Ok(Value::String(s));
+        }
+        let fill = if fill_string == Value::Undefined {
+            let mut space: Vec<u16> = Vec::new();
+            space.push(0x20);
+            space
+        } else {
+            let filler = self.text_of(fill_string, budget)?;
+            self.text_units(filler)?
+        };
+        if fill.len() == 0 {
+            return Ok(Value::String(s));
+        }
+        if int_max_length > crate::string::MAX_LENGTH as u64 {
+            return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+        }
+        self.afford(int_max_length)?;
+        let fill_len = int_max_length as usize - string_length;
+        let mut filler: Vec<u16> = Vec::new();
+        for _ in 0..fill_len / fill.len() {
+            filler.extend_from_slice(&fill);
+        }
+        match fill.get(0..fill_len % fill.len()) {
+            Some(part) => filler.extend_from_slice(part),
+            None => return Err(Abrupt::Defect),
+        }
+        let text = self.text_units(s)?;
+        let mut units: Vec<u16> = Vec::new();
+        if at_start {
+            units.extend_from_slice(&filler);
+            units.extend_from_slice(&text);
+        } else {
+            units.extend_from_slice(&text);
+            units.extend_from_slice(&filler);
+        }
+        self.text(units)
+    }
+
+    /// String.prototype.replace and replaceAll (§22.1.3.19, §22.1.3.20).
+    fn string_replace(&mut self, o: Value, search_value: Value, replace_value: Value, all: bool, budget: u32)
+        -> Completion<Value>
+    {
+        self.require_object_coercible(o)?;
+        if search_value.is_object() {
+            if all {
+                self.require_global_flags(search_value, budget)?;
+            }
+            let key = symbol_key(self.intrinsic(Intrinsic::SymbolReplace))?;
+            let replacer = self.get_method(search_value, key, budget)?;
+            if replacer != Value::Undefined {
+                return self.call(replacer, search_value, &[o, replace_value], budget);
+            }
+        }
+        let string = self.text_of(o, budget)?;
+        let search_string = self.text_of(search_value, budget)?;
+        let functional = crate::convert::is_callable(&self.heap, replace_value);
+        let template = if functional { None } else { Some(self.text_of(replace_value, budget)?) };
+        let search_length = self.text_length(search_string)?;
+        let advance_by = if search_length > 0 { search_length } else { 1 };
+        let length = self.text_length(string)?;
+        let mut positions: Vec<usize> = Vec::new();
+        let mut position = self.text_index_of(string, search_string, 0)?;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            let Some(p) = position else { break };
+            positions.push(p);
+            if !all {
+                break;
+            }
+            let Some(from) = p.checked_add(advance_by) else { break };
+            position = self.text_index_of(string, search_string, from)?;
+        }
+        if positions.len() == 0 {
+            return Ok(Value::String(string));
+        }
+        let mut result: Vec<u16> = Vec::new();
+        let mut end_of_last_match: usize = 0;
+        for &p in &positions {
+            self.charge(1)?;
+            let preserved = self.text_range(string, end_of_last_match, p)?;
+            let replacement = match template {
+                None => {
+                    let at = Value::Number(crate::value::from_u64(p as u64));
+                    let value = self.call(replace_value, Value::Undefined, &[Value::String(search_string), at, Value::String(string)], budget)?;
+                    let text = self.text_of(value, budget)?;
+                    self.text_units(text)?
+                }
+                Some(t) => self.get_substitution(Value::String(search_string), string, p, &[], Value::Undefined, t, budget)?,
+            };
+            result.extend_from_slice(&preserved);
+            result.extend_from_slice(&replacement);
+            self.check_length(result.len())?;
+            end_of_last_match = p.saturating_add(search_length);
+        }
+        if end_of_last_match < length {
+            let rest = self.text_range(string, end_of_last_match, length)?;
+            result.extend_from_slice(&rest);
+        }
+        self.text(result)
+    }
+
+    /// String.prototype.split (§22.1.3.23).
+    fn string_split(&mut self, o: Value, separator: Value, limit: Value, budget: u32) -> Completion<Value> {
+        self.require_object_coercible(o)?;
+        if separator.is_object() {
+            let key = symbol_key(self.intrinsic(Intrinsic::SymbolSplit))?;
+            let splitter = self.get_method(separator, key, budget)?;
+            if splitter != Value::Undefined {
+                return self.call(splitter, separator, &[o, limit], budget);
+            }
+        }
+        let s = self.text_of(o, budget)?;
+        let lim: u64 = if limit == Value::Undefined {
+            0xffff_ffff
+        } else {
+            crate::number::to_uint32(self.to_number(limit, budget)?) as u64
+        };
+        let r = self.text_of(separator, budget)?;
+        if lim == 0 {
+            return self.create_array_from_list(&[], budget);
+        }
+        if separator == Value::Undefined {
+            return self.create_array_from_list(&[Value::String(s)], budget);
+        }
+        let separator_length = self.text_length(r)?;
+        let length = self.text_length(s)?;
+        let mut substrings: Vec<Value> = Vec::new();
+        if separator_length == 0 {
+            let out_len = if lim < length as u64 { lim as usize } else { length };
+            let mut i: usize = 0;
+            while i < out_len {
+                substrings.push(self.substring(s, i, i + 1)?);
+                i += 1;
+            }
+            return self.create_array_from_list(&substrings, budget);
+        }
+        if length == 0 {
+            return self.create_array_from_list(&[Value::String(s)], budget);
+        }
+        let mut i: usize = 0;
+        let mut j = self.text_index_of(s, r, 0)?;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            let Some(at) = j else { break };
+            if at < i {
+                return Err(Abrupt::Defect);
+            }
+            substrings.push(self.substring(s, i, at)?);
+            if substrings.len() as u64 == lim {
+                return self.create_array_from_list(&substrings, budget);
+            }
+            i = at.saturating_add(separator_length);
+            j = self.text_index_of(s, r, i)?;
+        }
+        if i > length {
+            return Err(Abrupt::Defect);
+        }
+        substrings.push(self.substring(s, i, length)?);
+        self.create_array_from_list(&substrings, budget)
+    }
+
+    /// GetSubstitution (§22.1.3.19.1): the replacement that the template `template` names for a match of `matched`
+    /// at `position` in `string`, with its captures and named captures (an object or undefined), as code units.
+    pub fn get_substitution(&mut self, matched: Value, string: Ref, position: usize, captures: &[Value], named: Value,
+        template: Ref, budget: u32) -> Completion<Vec<u16>>
+    {
+        let base = self.roots.len();
+        self.roots.push(matched);
+        self.roots.push(named);
+        self.roots.extend_from_slice(captures);
+        let result = self.substitute(matched, string, position, captures, named, template, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn substitute(&mut self, matched: Value, string: Ref, position: usize, captures: &[Value], named: Value,
+        template: Ref, budget: u32) -> Completion<Vec<u16>>
+    {
+        let text = self.text_units(template)?;
+        let length = self.text_length(string)?;
+        let Value::String(m) = matched else { return Err(Abrupt::Defect) };
+        let match_length = self.text_length(m)?;
+        let mut result: Vec<u16> = Vec::new();
+        let mut t: usize = 0;
+        while t < text.len() {
+            self.charge(1)?;
+            let unit = match text.get(t) {
+                Some(&unit) => unit,
+                None => return Err(Abrupt::Defect),
+            };
+            let next = match text.get(t + 1) {
+                Some(&next) => next,
+                None => 0,
+            };
+            if unit != 0x24 || t + 1 >= text.len() {
+                result.push(unit);
+                t += 1;
+                continue;
+            }
+            if next == 0x24 {
+                result.push(0x24);
+                t += 2;
+            } else if next == 0x60 {
+                match self.heap.string(string) {
+                    Some(units) => match units.get(0..position) {
+                        Some(before) => result.extend_from_slice(before),
+                        None => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                }
+                t += 2;
+            } else if next == 0x26 {
+                match self.heap.string(m) {
+                    Some(units) => result.extend_from_slice(units),
+                    None => return Err(Abrupt::Defect),
+                }
+                t += 2;
+            } else if next == 0x27 {
+                let tail = position.saturating_add(match_length);
+                if tail < length {
+                    match self.heap.string(string) {
+                        Some(units) => match units.get(tail..) {
+                            Some(after) => result.extend_from_slice(after),
+                            None => return Err(Abrupt::Defect),
+                        },
+                        None => return Err(Abrupt::Defect),
+                    }
+                }
+                t += 2;
+            } else if next >= 0x30 && next <= 0x39 {
+                let first = (next - 0x30) as usize;
+                let second = match text.get(t + 2) {
+                    Some(&d) => if d >= 0x30 && d <= 0x39 { Some((d - 0x30) as usize) } else { None },
+                    None => None,
+                };
+                let capture_len = captures.len();
+                let (index, digit_count) = match second {
+                    Some(d) => {
+                        let two = first * 10 + d;
+                        if two > capture_len { (first, 1) } else { (two, 2) }
+                    }
+                    None => (first, 1),
+                };
+                if index >= 1 && index <= capture_len {
+                    match captures.get(index - 1) {
+                        Some(&Value::String(c)) => match self.heap.string(c) {
+                            Some(units) => result.extend_from_slice(units),
+                            None => return Err(Abrupt::Defect),
+                        },
+                        Some(&Value::Undefined) => {}
+                        _ => return Err(Abrupt::Defect),
+                    }
+                } else {
+                    match text.get(t..t + 1 + digit_count) {
+                        Some(reference) => result.extend_from_slice(reference),
+                        None => return Err(Abrupt::Defect),
+                    }
+                }
+                t += 1 + digit_count;
+            } else if next == 0x3c {
+                let mut gt: Option<usize> = None;
+                let mut k = t + 2;
+                while k < text.len() {
+                    if let Some(&0x3e) = text.get(k) {
+                        gt = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                match gt {
+                    Some(close) => {
+                        if named == Value::Undefined {
+                            result.push(0x24);
+                            result.push(0x3c);
+                            t += 2;
+                        } else {
+                            let name = match text.get(t + 2..close) {
+                                Some(name) => name.to_vec(),
+                                None => return Err(Abrupt::Defect),
+                            };
+                            let key = match self.atoms.key(&name) {
+                                Some(key) => key,
+                                None => return Err(Abrupt::Heap),
+                            };
+                            let Value::Object(groups) = named else { return Err(Abrupt::Defect) };
+                            let capture = self.get(groups, key, named, budget)?;
+                            if capture != Value::Undefined {
+                                let c = self.text_of(capture, budget)?;
+                                match self.heap.string(c) {
+                                    Some(units) => result.extend_from_slice(units),
+                                    None => return Err(Abrupt::Defect),
+                                }
+                            }
+                            t = close + 1;
+                        }
+                    }
+                    None => {
+                        result.push(0x24);
+                        result.push(0x3c);
+                        t += 2;
+                    }
+                }
+            } else {
+                result.push(0x24);
+                t += 1;
+            }
+            self.check_length(result.len())?;
+        }
+        Ok(result)
+    }
+
+    /// CreateHTML (§B.2.2.2.1), for the HTML methods of §B.2.2.2 to §B.2.2.14 with their tag and attribute.
+    fn create_html(&mut self, string: Value, tag: &[u8], attribute: &[u8], value: Value, budget: u32) -> Completion<Value> {
+        let s = self.this_text(string, budget)?;
+        let mut units: Vec<u16> = Vec::new();
+        units.push(0x3c);
+        push_ascii(&mut units, tag);
+        if attribute.len() > 0 {
+            let v = self.text_of(value, budget)?;
+            units.push(0x20);
+            push_ascii(&mut units, attribute);
+            units.push(0x3d);
+            units.push(0x22);
+            match self.heap.string(v) {
+                Some(text) => {
+                    for &unit in text {
+                        if unit == 0x22 {
+                            push_ascii(&mut units, b"&quot;");
+                        } else {
+                            units.push(unit);
+                        }
+                    }
+                }
+                None => return Err(Abrupt::Defect),
+            }
+            units.push(0x22);
+        }
+        units.push(0x3e);
+        match self.heap.string(s) {
+            Some(text) => units.extend_from_slice(text),
+            None => return Err(Abrupt::Defect),
+        }
+        push_ascii(&mut units, b"</");
+        push_ascii(&mut units, tag);
+        units.push(0x3e);
+        self.text(units)
+    }
+
+    /// %StringIteratorPrototype%.next (§22.1.5.1.1): the next code point of the iterated string as a string.
+    fn string_iterator_next(&mut self, this: Value) -> Completion<Value> {
+        let Value::Object(i) = this else {
+            return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver"));
+        };
+        let (string, position) = match self.heap.object(i) {
+            Some(object) => match object.kind {
+                Kind::StringIterator(string, position) => (string, position),
+                _ => return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver")),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let Value::String(s) = string else { return self.iter_result(Value::Undefined, true) };
+        let len = self.text_length(s)?;
+        if position >= len {
+            if let Some(object) = self.heap.object_mut(i) {
+                object.kind = Kind::StringIterator(Value::Undefined, position);
+            }
+            return self.iter_result(Value::Undefined, true);
+        }
+        let found = match self.heap.string(s) {
+            Some(units) => code_point_in(units, position),
+            None => return Err(Abrupt::Defect),
+        };
+        let Some((_, count)) = found else { return Err(Abrupt::Defect) };
+        if let Some(object) = self.heap.object_mut(i) {
+            object.kind = Kind::StringIterator(string, position.saturating_add(count));
+        }
+        let result = self.substring(s, position, position.saturating_add(count))?;
+        self.iter_result(result, false)
+    }
+
+    /// RequireObjectCoercible then ToString of a method's `this`, kept on `roots`.
+    pub fn this_text(&mut self, this: Value, budget: u32) -> Completion<Ref> {
+        self.require_object_coercible(this)?;
+        self.text_of(this, budget)
+    }
+
+    /// ToString, kept on `roots`.
+    pub fn text_of(&mut self, value: Value, budget: u32) -> Completion<Ref> {
+        let s = self.to_string(value, budget)?;
+        self.roots.push(s);
+        match s {
+            Value::String(r) => Ok(r),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ThisStringValue (§22.1.3.35.1).
+    fn this_string_value(&mut self, value: Value) -> Completion<Ref> {
+        match value {
+            Value::String(s) => return Ok(s),
+            Value::Object(o) => {
+                if let Some(object) = self.heap.object(o) {
+                    if let Kind::Primitive(Value::String(s)) = object.kind {
+                        return Ok(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Err(self.error(ErrorKind::Type, b"String.prototype method called on a non-string"))
+    }
+
+    /// The length of a string cell.
+    pub fn text_length(&self, s: Ref) -> Completion<usize> {
+        match self.heap.string(s) {
+            Some(units) => Ok(units.len()),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A copy of a string cell's code units.
+    pub fn text_units(&self, s: Ref) -> Completion<Vec<u16>> {
+        match self.heap.string(s) {
+            Some(units) => Ok(units.to_vec()),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A copy of the code units of a string cell from `from` to `to`.
+    pub fn text_range(&self, s: Ref, from: usize, to: usize) -> Completion<Vec<u16>> {
+        match self.heap.string(s) {
+            Some(units) => match units.get(from..to) {
+                Some(part) => Ok(part.to_vec()),
+                None => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A RangeError when a string of `length` code units would be longer than the engine holds, and the fuel
+    /// error when the fuel left cannot pay for making it: what a builtin checks as the text it builds grows.
+    pub fn check_length(&mut self, length: usize) -> Completion<()> {
+        if length > crate::string::MAX_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+        }
+        self.afford(length as u64)
+    }
+
+    /// A Fuel error unless `steps` of fuel are left: a check before work that a new string pays for when it is made.
+    pub fn afford(&mut self, steps: u64) -> Completion<()> {
+        if self.fuel < steps {
+            self.fuel = 0;
+            return Err(Abrupt::Fuel);
+        }
+        Ok(())
+    }
+
+    /// A new string of `units`, which pays a step for each code unit.
+    pub fn text(&mut self, units: Vec<u16>) -> Completion<Value> {
+        self.check_length(units.len())?;
+        self.charge(units.len() as u64)?;
+        Ok(Value::String(self.alloc(Cell::String(units))?))
+    }
+
+    /// The substring of a string cell from `from` to `to` (the cell itself when that is all of it).
+    pub fn substring(&mut self, s: Ref, from: usize, to: usize) -> Completion<Value> {
+        let len = self.text_length(s)?;
+        if from == 0 && to == len {
+            return Ok(Value::String(s));
+        }
+        let units = self.text_range(s, from, to)?;
+        self.text(units)
+    }
+
+    /// StringIndexOf (§6.1.4.1) on string cells, paying fuel for the code units it compares.
+    pub fn text_index_of(&mut self, s: Ref, search: Ref, from: usize) -> Completion<Option<usize>> {
+        let mut fuel = self.fuel;
+        let found = match (self.heap.string(s), self.heap.string(search)) {
+            (Some(units), Some(searched)) => index_of(units, searched, from, &mut fuel),
+            _ => return Err(Abrupt::Defect),
+        };
+        self.fuel = fuel;
+        match found {
+            Found::At(i) => Ok(Some(i)),
+            Found::Absent => Ok(None),
+            Found::OutOfFuel => {
+                self.fuel = 0;
+                Err(Abrupt::Fuel)
+            }
+        }
+    }
+
+    /// The steps of matchAll and replaceAll for a search value that IsRegExp: its "flags", which must be coercible
+    /// and hold "g", or a TypeError.
+    fn require_global_flags(&mut self, search: Value, budget: u32) -> Completion<()> {
+        if !self.is_regexp(search, budget)? {
+            return Ok(());
+        }
+        let Value::Object(o) = search else { return Err(Abrupt::Defect) };
+        let flags_key = self.key(b"flags")?;
+        let flags = self.get(o, flags_key, search, budget)?;
+        self.require_object_coercible(flags)?;
+        let text = self.text_of(flags, budget)?;
+        let global = match self.heap.string(text) {
+            Some(units) => contains_unit(units, 0x67),
+            None => return Err(Abrupt::Defect),
+        };
+        if !global {
+            return Err(self.error(ErrorKind::Type, b"The regular expression must have the global flag"));
+        }
+        Ok(())
+    }
+}

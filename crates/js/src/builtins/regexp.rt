@@ -1,0 +1,827 @@
+//! The RegExp constructor, RegExp.prototype and %RegExpStringIteratorPrototype% (ECMA-262 §22.2.4 to §22.2.9),
+//! with Annex B's RegExp.prototype.compile (§B.2.4.1). The legacy static properties (RegExp.$1 and the like) are
+//! not part of the engine's profile. The operations that matching shares with String's methods are in
+//! `crate::regexp`.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::string::{code_point_at, contains_unit, push_ascii, push_code_point};
+use crate::builtins::{argument, symbol_key};
+use crate::object::Kind;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegExpFn {
+    Constructor,
+    Escape,
+    Species,
+    Exec,
+    Test,
+    ToString,
+    Compile,
+    Match,
+    MatchAll,
+    Replace,
+    Search,
+    Split,
+    Flags,
+    Source,
+    HasIndices,
+    Global,
+    IgnoreCase,
+    Multiline,
+    DotAll,
+    Unicode,
+    UnicodeSets,
+    Sticky,
+    /// %RegExpStringIteratorPrototype%.next (§22.2.9.2.1).
+    IteratorNext,
+}
+
+/// IsConstructor of the family's functions: RegExp alone.
+pub fn is_constructor(f: RegExpFn) -> bool {
+    f == RegExpFn::Constructor
+}
+
+/// A RegExp String Iterator's slots (§22.2.9.3): [[IteratingRegExp]], [[IteratedString]], [[Global]], [[Unicode]]
+/// and [[Done]].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RegExpStringIterator {
+    pub regexp: Value,
+    pub string: Value,
+    pub global: bool,
+    pub unicode: bool,
+    pub done: bool,
+}
+
+/// The lowercase hexadecimal digit of `n` (below 16).
+fn hex_digit(n: u32) -> u16 {
+    if n < 10 { (0x30 + n) as u16 } else { (0x57 + n % 16) as u16 }
+}
+
+/// EscapeRegExpPattern (§22.2.6.13.1): the pattern as the source of a RegularExpressionLiteral that matches as
+/// it does: "(?:)" for the empty pattern, line terminators as escapes, and "/" escaped where the literal's lexer
+/// (§12.9.5, whose classes do not nest, even in v mode) would read it as the literal's end.
+pub fn escape_pattern(units: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    if units.len() == 0 {
+        push_ascii(&mut out, b"(?:)");
+        return out;
+    }
+    let mut escaped = false;
+    let mut in_class = false;
+    for &unit in units {
+        if escaped {
+            escaped = false;
+            match unit {
+                0x0a => out.push(0x6e),
+                0x0d => out.push(0x72),
+                0x2028 => push_ascii(&mut out, b"u2028"),
+                0x2029 => push_ascii(&mut out, b"u2029"),
+                _ => out.push(unit),
+            }
+            continue;
+        }
+        match unit {
+            0x5c => {
+                out.push(unit);
+                escaped = true;
+            }
+            0x2f => {
+                if !in_class {
+                    out.push(0x5c);
+                }
+                out.push(unit);
+            }
+            0x5b => {
+                in_class = true;
+                out.push(unit);
+            }
+            0x5d => {
+                in_class = false;
+                out.push(unit);
+            }
+            0x0a => push_ascii(&mut out, b"\\n"),
+            0x0d => push_ascii(&mut out, b"\\r"),
+            0x2028 => push_ascii(&mut out, b"\\u2028"),
+            0x2029 => push_ascii(&mut out, b"\\u2029"),
+            _ => out.push(unit),
+        }
+    }
+    out
+}
+
+/// RegExp.escape's steps for one code point (§22.2.5.1, EncodeForRegExpEscape §22.2.5.1.1), appended to `out`.
+fn encode_for_escape(out: &mut Vec<u16>, cp: u32, first: bool)
+    requires { cp ≤ 1114111 }
+{
+    let is_digit = cp >= 0x30 && cp <= 0x39;
+    let is_letter = (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+    if first && (is_digit || is_letter) {
+        push_ascii(out, b"\\x");
+        out.push(hex_digit(cp / 16));
+        out.push(hex_digit(cp % 16));
+        return;
+    }
+    let syntax: &[u8] = b"^$\\.*+?()[]{}|/";
+    for &c in syntax {
+        if cp == c as u32 {
+            out.push(0x5c);
+            out.push(cp as u16);
+            return;
+        }
+    }
+    let control = match cp {
+        0x09 => 0x74,
+        0x0a => 0x6e,
+        0x0b => 0x76,
+        0x0c => 0x66,
+        0x0d => 0x72,
+        _ => 0,
+    };
+    if control != 0 {
+        out.push(0x5c);
+        out.push(control);
+        return;
+    }
+    let others: &[u8] = b",-=<>#&!%:;@~'`\"";
+    let mut punctuator = false;
+    for &c in others {
+        if cp == c as u32 {
+            punctuator = true;
+        }
+    }
+    let white = cp <= 0xffff && crate::operators::is_trimmed(cp as u16);
+    let surrogate = cp >= 0xd800 && cp <= 0xdfff;
+    if punctuator || white || surrogate {
+        if cp <= 0xff {
+            push_ascii(out, b"\\x");
+            out.push(hex_digit(cp / 16));
+            out.push(hex_digit(cp % 16));
+            return;
+        }
+        let mut units: Vec<u16> = Vec::new();
+        push_code_point(&mut units, cp);
+        for &unit in &units {
+            let n = unit as u32;
+            push_ascii(out, b"\\u");
+            out.push(hex_digit(n / 4096));
+            out.push(hex_digit(n / 256 % 16));
+            out.push(hex_digit(n / 16 % 16));
+            out.push(hex_digit(n % 16));
+        }
+        return;
+    }
+    push_code_point(out, cp);
+}
+
+impl Agent {
+    /// Makes %RegExp%, the methods and accessors of %RegExp.prototype% and %RegExpStringIteratorPrototype%.
+    pub fn install_regexp(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::RegExpPrototype);
+        let regexp = self.install_constructor(Builtin::RegExp(RegExpFn::Constructor), 2, b"RegExp", prototype)?;
+        self.set_intrinsic(Intrinsic::RegExp, regexp);
+        self.method(regexp, b"escape", Builtin::RegExp(RegExpFn::Escape), 1)?;
+        let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+        self.install_accessor(regexp, species, b"[Symbol.species]", Builtin::RegExp(RegExpFn::Species), None)?;
+        let methods: [(&[u8], RegExpFn, u32); 4] = [
+            (b"compile", RegExpFn::Compile, 2),
+            (b"exec", RegExpFn::Exec, 1),
+            (b"test", RegExpFn::Test, 1),
+            (b"toString", RegExpFn::ToString, 0),
+        ];
+        for &(name, f, length) in &methods {
+            self.method(prototype, name, Builtin::RegExp(f), length)?;
+        }
+        let symbols: [(Intrinsic, &[u8], RegExpFn, u32); 5] = [
+            (Intrinsic::SymbolMatch, b"[Symbol.match]", RegExpFn::Match, 1),
+            (Intrinsic::SymbolMatchAll, b"[Symbol.matchAll]", RegExpFn::MatchAll, 1),
+            (Intrinsic::SymbolReplace, b"[Symbol.replace]", RegExpFn::Replace, 2),
+            (Intrinsic::SymbolSearch, b"[Symbol.search]", RegExpFn::Search, 1),
+            (Intrinsic::SymbolSplit, b"[Symbol.split]", RegExpFn::Split, 2),
+        ];
+        for &(symbol, name, f, length) in &symbols {
+            self.install_symbol_method(prototype, symbol, name, Builtin::RegExp(f), length)?;
+        }
+        let accessors: [(&[u8], RegExpFn); 10] = [
+            (b"dotAll", RegExpFn::DotAll),
+            (b"flags", RegExpFn::Flags),
+            (b"global", RegExpFn::Global),
+            (b"hasIndices", RegExpFn::HasIndices),
+            (b"ignoreCase", RegExpFn::IgnoreCase),
+            (b"multiline", RegExpFn::Multiline),
+            (b"source", RegExpFn::Source),
+            (b"sticky", RegExpFn::Sticky),
+            (b"unicode", RegExpFn::Unicode),
+            (b"unicodeSets", RegExpFn::UnicodeSets),
+        ];
+        for &(name, f) in &accessors {
+            let key = self.key(name)?;
+            self.install_accessor(prototype, key, name, Builtin::RegExp(f), None)?;
+        }
+        let iterator_prototype = self.intrinsic(Intrinsic::IteratorPrototype);
+        let rsip = Value::Object(self.object(Kind::Ordinary, iterator_prototype)?);
+        self.set_intrinsic(Intrinsic::RegExpStringIteratorPrototype, rsip);
+        self.method(rsip, b"next", Builtin::RegExp(RegExpFn::IteratorNext), 0)?;
+        let Value::Object(r) = rsip else { return Err(Abrupt::Defect) };
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let tag_value = self.ascii(b"RegExp String Iterator")?;
+        self.put_own(r, tag, Property { slot: Slot::Data(tag_value, false), enumerable: false, configurable: true })
+    }
+
+    /// The functions of the family. What a function holds across calls into user code stays on `roots` until it
+    /// returns.
+    pub fn call_regexp(&mut self, f: RegExpFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let base = self.roots.len();
+        let result = self.regexp_function(f, function, this, arguments, new_target, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn regexp_function(&mut self, f: RegExpFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            RegExpFn::Constructor => self.regexp_constructor(function, a0, a1, new_target, budget),
+            RegExpFn::Escape => {
+                let Value::String(s) = a0 else {
+                    return Err(self.error(ErrorKind::Type, b"RegExp.escape requires a string"));
+                };
+                let units = self.text_units(s)?;
+                let mut out: Vec<u16> = Vec::new();
+                let mut k: usize = 0;
+                while k < units.len() {
+                    let Some(&first) = units.get(k) else { return Err(Abrupt::Defect) };
+                    let second = match units.get(k + 1) {
+                        Some(&unit) => Some(unit),
+                        None => None,
+                    };
+                    let (cp, count) = code_point_at(first, second);
+                    encode_for_escape(&mut out, cp, k == 0);
+                    k += count;
+                }
+                self.text(out)
+            }
+            RegExpFn::Species => Ok(this),
+            RegExpFn::Exec => {
+                let r = self.this_regexp(this)?;
+                let s = self.text_of(a0, budget)?;
+                self.regexp_builtin_exec(r, s, budget)
+            }
+            RegExpFn::Test => {
+                let r = self.require_object(this, b"RegExp.prototype.test called on a non-object")?;
+                let s = self.text_of(a0, budget)?;
+                let result = self.regexp_exec(r, s, budget)?;
+                Ok(Value::Boolean(result != Value::Null))
+            }
+            RegExpFn::ToString => {
+                let r = self.require_object(this, b"RegExp.prototype.toString called on a non-object")?;
+                let source_key = self.key(b"source")?;
+                let source = self.get(r, source_key, this, budget)?;
+                let pattern = self.text_of(source, budget)?;
+                let flags = self.regexp_flags_text(r, budget)?;
+                let mut units: Vec<u16> = Vec::new();
+                units.push(0x2f);
+                match self.heap.string(pattern) {
+                    Some(text) => units.extend_from_slice(text),
+                    None => return Err(Abrupt::Defect),
+                }
+                units.push(0x2f);
+                match self.heap.string(flags) {
+                    Some(text) => units.extend_from_slice(text),
+                    None => return Err(Abrupt::Defect),
+                }
+                self.text(units)
+            }
+            RegExpFn::Compile => {
+                let o = self.this_regexp(this)?;
+                let (p, f) = match self.regexp_slots(a0) {
+                    Some((source, flags)) => {
+                        if a1 != Value::Undefined {
+                            return Err(self.error(ErrorKind::Type, b"Cannot supply flags when constructing one RegExp from another"));
+                        }
+                        (source, flags)
+                    }
+                    None => (a0, a1),
+                };
+                self.roots.push(p);
+                self.roots.push(f);
+                self.regexp_initialize(o, p, f, budget)
+            }
+            RegExpFn::Match => self.regexp_symbol_match(this, a0, budget),
+            RegExpFn::MatchAll => self.regexp_symbol_match_all(this, a0, budget),
+            RegExpFn::Replace => self.regexp_symbol_replace(this, a0, a1, budget),
+            RegExpFn::Search => self.regexp_symbol_search(this, a0, budget),
+            RegExpFn::Split => self.regexp_symbol_split(this, a0, a1, budget),
+            RegExpFn::Flags => {
+                let r = self.require_object(this, b"RegExp.prototype.flags getter called on a non-object")?;
+                let names: [(&[u8], u16); 8] = [
+                    (b"hasIndices", 0x64),
+                    (b"global", 0x67),
+                    (b"ignoreCase", 0x69),
+                    (b"multiline", 0x6d),
+                    (b"dotAll", 0x73),
+                    (b"unicode", 0x75),
+                    (b"unicodeSets", 0x76),
+                    (b"sticky", 0x79),
+                ];
+                let mut units: Vec<u16> = Vec::new();
+                for &(name, unit) in &names {
+                    let key = self.key(name)?;
+                    let value = self.get(r, key, this, budget)?;
+                    if crate::convert::to_boolean(&self.heap, value) {
+                        units.push(unit);
+                    }
+                }
+                self.text(units)
+            }
+            RegExpFn::Source => {
+                self.require_object(this, b"RegExp.prototype.source getter called on a non-object")?;
+                let Some((source, flags)) = self.regexp_slots(this) else {
+                    if this == self.intrinsic(Intrinsic::RegExpPrototype) {
+                        return self.ascii(b"(?:)");
+                    }
+                    return Err(self.error(ErrorKind::Type, b"RegExp.prototype.source getter called on an incompatible receiver"));
+                };
+                let (Value::String(s), Value::String(_)) = (source, flags) else { return Err(Abrupt::Defect) };
+                let units = match self.heap.string(s) {
+                    Some(units) => escape_pattern(units),
+                    None => return Err(Abrupt::Defect),
+                };
+                self.text(units)
+            }
+            RegExpFn::HasIndices => self.regexp_has_flag(this, 0x64),
+            RegExpFn::Global => self.regexp_has_flag(this, 0x67),
+            RegExpFn::IgnoreCase => self.regexp_has_flag(this, 0x69),
+            RegExpFn::Multiline => self.regexp_has_flag(this, 0x6d),
+            RegExpFn::DotAll => self.regexp_has_flag(this, 0x73),
+            RegExpFn::Unicode => self.regexp_has_flag(this, 0x75),
+            RegExpFn::UnicodeSets => self.regexp_has_flag(this, 0x76),
+            RegExpFn::Sticky => self.regexp_has_flag(this, 0x79),
+            RegExpFn::IteratorNext => self.regexp_string_iterator_next(this, budget),
+        }
+    }
+
+    /// RegExpHasFlag (§22.2.6.4.1): whether the RegExp object's [[OriginalFlags]] hold `unit`; undefined for
+    /// %RegExp.prototype% itself.
+    fn regexp_has_flag(&mut self, this: Value, unit: u16) -> Completion<Value> {
+        self.require_object(this, b"RegExp flag getter called on a non-object")?;
+        let Some((_, flags)) = self.regexp_slots(this) else {
+            if this == self.intrinsic(Intrinsic::RegExpPrototype) {
+                return Ok(Value::Undefined);
+            }
+            return Err(self.error(ErrorKind::Type, b"RegExp flag getter called on an incompatible receiver"));
+        };
+        let Value::String(text) = flags else { return Err(Abrupt::Defect) };
+        let has = match self.heap.string(text) {
+            Some(units) => contains_unit(units, unit),
+            None => return Err(Abrupt::Defect),
+        };
+        Ok(Value::Boolean(has))
+    }
+
+    /// RegExp ( pattern, flags ) (§22.2.4.1).
+    fn regexp_constructor(&mut self, function: Value, pattern: Value, flags: Value, new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let pattern_is_regexp = self.is_regexp(pattern, budget)?;
+        let target = if new_target == Value::Undefined {
+            if pattern_is_regexp && flags == Value::Undefined {
+                let Value::Object(p) = pattern else { return Err(Abrupt::Defect) };
+                let constructor_key = self.key(b"constructor")?;
+                let pattern_constructor = self.get(p, constructor_key, pattern, budget)?;
+                if crate::convert::same_value(&self.heap, function, pattern_constructor) {
+                    return Ok(pattern);
+                }
+            }
+            function
+        } else {
+            new_target
+        };
+        let (p, f) = match self.regexp_slots(pattern) {
+            Some((source, original_flags)) => (source, if flags == Value::Undefined { original_flags } else { flags }),
+            None => {
+                if pattern_is_regexp {
+                    let Value::Object(po) = pattern else { return Err(Abrupt::Defect) };
+                    let source_key = self.key(b"source")?;
+                    let source = self.get(po, source_key, pattern, budget)?;
+                    self.roots.push(source);
+                    let f = if flags == Value::Undefined {
+                        let flags_key = self.key(b"flags")?;
+                        self.get(po, flags_key, pattern, budget)?
+                    } else {
+                        flags
+                    };
+                    (source, f)
+                } else {
+                    (pattern, flags)
+                }
+            }
+        };
+        self.roots.push(p);
+        self.roots.push(f);
+        let o = self.regexp_alloc(target, budget)?;
+        self.roots.push(Value::Object(o));
+        self.regexp_initialize(o, p, f, budget)
+    }
+
+    /// RequireInternalSlot(R, [[RegExpMatcher]]) of a method's `this`.
+    fn this_regexp(&mut self, this: Value) -> Completion<Ref> {
+        if let Value::Object(r) = this {
+            if self.regexp_flags(r).is_some() {
+                return Ok(r);
+            }
+        }
+        Err(self.error(ErrorKind::Type, b"RegExp method called on an incompatible receiver"))
+    }
+
+    /// ToString(? Get(R, "flags")), kept on `roots`.
+    fn regexp_flags_text(&mut self, r: Ref, budget: u32) -> Completion<Ref> {
+        let flags_key = self.key(b"flags")?;
+        let flags = self.get(r, flags_key, Value::Object(r), budget)?;
+        self.text_of(flags, budget)
+    }
+
+    /// Whether a string cell holds the code unit `unit`.
+    fn text_has(&self, s: Ref, unit: u16) -> Completion<bool> {
+        match self.heap.string(s) {
+            Some(units) => Ok(contains_unit(units, unit)),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Set(R, "lastIndex", n, true).
+    fn set_last_index(&mut self, r: Ref, n: u64, budget: u32) -> Completion<()> {
+        let key = self.key(b"lastIndex")?;
+        self.set_or_throw(r, key, Value::Number(crate::value::from_u64(n)), budget)
+    }
+
+    /// ℝ(? ToLength(? Get(R, "lastIndex"))).
+    fn get_last_index(&mut self, r: Ref, budget: u32) -> Completion<u64> {
+        let key = self.key(b"lastIndex")?;
+        let value = self.get(r, key, Value::Object(r), budget)?;
+        let bits = self.to_number(value, budget)?;
+        Ok(crate::number::to_length(bits))
+    }
+
+    /// ? ToString(? Get(result, "0")), kept on `roots`.
+    fn match_text(&mut self, result: Value, budget: u32) -> Completion<Ref> {
+        let Value::Object(o) = result else { return Err(Abrupt::Defect) };
+        let value = self.get(o, crate::atom::Key::Index(0), result, budget)?;
+        self.text_of(value, budget)
+    }
+
+    /// The steps of @@match, @@replace and the RegExp String Iterator after an empty match: lastIndex moves past
+    /// the code point (or code unit) where it stands.
+    fn step_over_empty(&mut self, r: Ref, s: Ref, full_unicode: bool, budget: u32) -> Completion<()> {
+        let this_index = self.get_last_index(r, budget)?;
+        let next_index = self.advance_string_index(s, this_index, full_unicode)?;
+        self.set_last_index(r, next_index, budget)
+    }
+
+    /// RegExp.prototype [ @@match ] (§22.2.6.8).
+    fn regexp_symbol_match(&mut self, this: Value, string: Value, budget: u32) -> Completion<Value> {
+        let rx = self.require_object(this, b"RegExp.prototype[Symbol.match] called on a non-object")?;
+        let s = self.text_of(string, budget)?;
+        let flags = self.regexp_flags_text(rx, budget)?;
+        if !self.text_has(flags, 0x67)? {
+            return self.regexp_exec(rx, s, budget);
+        }
+        let full_unicode = self.text_has(flags, 0x75)? || self.text_has(flags, 0x76)?;
+        self.set_last_index(rx, 0, budget)?;
+        let array = self.create_array_from_list(&[], budget)?;
+        self.roots.push(array);
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let mark = self.roots.len();
+        let mut n: u64 = 0;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            let result = self.regexp_exec(rx, s, budget)?;
+            if result == Value::Null {
+                return Ok(if n == 0 { Value::Null } else { array });
+            }
+            self.roots.push(result);
+            let match_str = self.match_text(result, budget)?;
+            let key = self.index_key(n)?;
+            self.create_data_property_or_throw(a, key, Value::String(match_str), budget)?;
+            if self.text_length(match_str)? == 0 {
+                self.step_over_empty(rx, s, full_unicode, budget)?;
+            }
+            n = n.saturating_add(1);
+            self.roots.truncate(mark);
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// RegExp.prototype [ @@matchAll ] (§22.2.6.9).
+    fn regexp_symbol_match_all(&mut self, this: Value, string: Value, budget: u32) -> Completion<Value> {
+        let r = self.require_object(this, b"RegExp.prototype[Symbol.matchAll] called on a non-object")?;
+        let s = self.text_of(string, budget)?;
+        let default = self.intrinsic(Intrinsic::RegExp);
+        let c = self.species_constructor(this, default, budget)?;
+        self.roots.push(c);
+        let flags = self.regexp_flags_text(r, budget)?;
+        let matcher = self.construct(c, &[this, Value::String(flags)], c, budget)?;
+        self.roots.push(matcher);
+        let last_index = self.get_last_index(r, budget)?;
+        let Value::Object(m) = matcher else { return Err(Abrupt::Defect) };
+        self.set_last_index(m, last_index, budget)?;
+        let global = self.text_has(flags, 0x67)?;
+        let unicode = self.text_has(flags, 0x75)? || self.text_has(flags, 0x76)?;
+        let prototype = self.intrinsic(Intrinsic::RegExpStringIteratorPrototype);
+        let slots = RegExpStringIterator { regexp: matcher, string: Value::String(s), global, unicode, done: false };
+        Ok(Value::Object(self.object(Kind::RegExpStringIterator(slots), prototype)?))
+    }
+
+    /// %RegExpStringIteratorPrototype%.next (§22.2.9.2.1).
+    fn regexp_string_iterator_next(&mut self, this: Value, budget: u32) -> Completion<Value> {
+        let Value::Object(o) = this else {
+            return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver"));
+        };
+        let slots = match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::RegExpStringIterator(slots) => slots,
+                _ => return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver")),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if slots.done {
+            return self.iter_result(Value::Undefined, true);
+        }
+        let (Value::Object(r), Value::String(s)) = (slots.regexp, slots.string) else { return Err(Abrupt::Defect) };
+        let found = self.regexp_exec(r, s, budget)?;
+        if found == Value::Null {
+            self.finish_regexp_string_iterator(o)?;
+            return self.iter_result(Value::Undefined, true);
+        }
+        self.roots.push(found);
+        if !slots.global {
+            self.finish_regexp_string_iterator(o)?;
+            return self.iter_result(found, false);
+        }
+        let match_str = self.match_text(found, budget)?;
+        if self.text_length(match_str)? == 0 {
+            self.step_over_empty(r, s, slots.unicode, budget)?;
+        }
+        self.iter_result(found, false)
+    }
+
+    /// Sets a RegExp String Iterator's [[Done]], letting go of what it iterated.
+    fn finish_regexp_string_iterator(&mut self, o: Ref) -> Completion<()> {
+        match self.heap.object_mut(o) {
+            Some(object) => match &mut object.kind {
+                Kind::RegExpStringIterator(slots) => {
+                    slots.done = true;
+                    slots.regexp = Value::Undefined;
+                    slots.string = Value::Undefined;
+                    Ok(())
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// RegExp.prototype [ @@replace ] (§22.2.6.11).
+    fn regexp_symbol_replace(&mut self, this: Value, string: Value, replace_value: Value, budget: u32) -> Completion<Value> {
+        let rx = self.require_object(this, b"RegExp.prototype[Symbol.replace] called on a non-object")?;
+        let s = self.text_of(string, budget)?;
+        let length_s = self.text_length(s)?;
+        let functional = crate::convert::is_callable(&self.heap, replace_value);
+        let template = if functional { None } else { Some(self.text_of(replace_value, budget)?) };
+        let flags = self.regexp_flags_text(rx, budget)?;
+        let global = self.text_has(flags, 0x67)?;
+        let full_unicode = self.text_has(flags, 0x75)? || self.text_has(flags, 0x76)?;
+        if global {
+            self.set_last_index(rx, 0, budget)?;
+        }
+        let mut results: Vec<Value> = Vec::new();
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            let result = self.regexp_exec(rx, s, budget)?;
+            if result == Value::Null {
+                break;
+            }
+            self.roots.push(result);
+            results.push(result);
+            if !global {
+                break;
+            }
+            let mark = self.roots.len();
+            let match_str = self.match_text(result, budget)?;
+            if self.text_length(match_str)? == 0 {
+                self.step_over_empty(rx, s, full_unicode, budget)?;
+            }
+            self.roots.truncate(mark);
+        }
+        let mut accumulated: Vec<u16> = Vec::new();
+        let mut next_source_position: usize = 0;
+        for &result in &results {
+            let mark = self.roots.len();
+            let Value::Object(ro) = result else { return Err(Abrupt::Defect) };
+            let result_length = self.length_of_array_like(ro, budget)?;
+            let n_captures = if result_length > 0 { result_length - 1 } else { 0 };
+            let matched = self.match_text(result, budget)?;
+            let match_length = self.text_length(matched)?;
+            let index_key = self.key(b"index")?;
+            let index = self.get(ro, index_key, result, budget)?;
+            let position = crate::builtins::string::clamp(crate::builtins::string::integer(self.to_number(index, budget)?), length_s);
+            let mut captures: Vec<Value> = Vec::new();
+            let mut n: u64 = 0;
+            while n < n_captures {
+                self.charge(1)?;
+                let key = self.index_key(n + 1)?;
+                let capture = self.get(ro, key, result, budget)?;
+                let value = if capture == Value::Undefined {
+                    Value::Undefined
+                } else {
+                    Value::String(self.text_of(capture, budget)?)
+                };
+                captures.push(value);
+                n += 1;
+            }
+            let groups_key = self.key(b"groups")?;
+            let mut named = self.get(ro, groups_key, result, budget)?;
+            self.roots.push(named);
+            let replacement = match template {
+                None => {
+                    let mut replacer_arguments: Vec<Value> = Vec::new();
+                    replacer_arguments.push(Value::String(matched));
+                    replacer_arguments.extend_from_slice(&captures);
+                    replacer_arguments.push(Value::Number(crate::value::from_u64(position as u64)));
+                    replacer_arguments.push(Value::String(s));
+                    if named != Value::Undefined {
+                        replacer_arguments.push(named);
+                    }
+                    let value = self.call(replace_value, Value::Undefined, &replacer_arguments, budget)?;
+                    let text = self.text_of(value, budget)?;
+                    self.text_units(text)?
+                }
+                Some(t) => {
+                    if named != Value::Undefined {
+                        named = Value::Object(self.to_object(named)?);
+                        self.roots.push(named);
+                    }
+                    self.get_substitution(Value::String(matched), s, position, &captures, named, t, budget)?
+                }
+            };
+            if position >= next_source_position {
+                let preceding = self.text_range(s, next_source_position, position)?;
+                accumulated.extend_from_slice(&preceding);
+                accumulated.extend_from_slice(&replacement);
+                self.check_length(accumulated.len())?;
+                next_source_position = position.saturating_add(match_length);
+            }
+            self.roots.truncate(mark);
+        }
+        if next_source_position < length_s {
+            let rest = self.text_range(s, next_source_position, length_s)?;
+            accumulated.extend_from_slice(&rest);
+        }
+        self.text(accumulated)
+    }
+
+    /// RegExp.prototype [ @@search ] (§22.2.6.12).
+    fn regexp_symbol_search(&mut self, this: Value, string: Value, budget: u32) -> Completion<Value> {
+        let rx = self.require_object(this, b"RegExp.prototype[Symbol.search] called on a non-object")?;
+        let s = self.text_of(string, budget)?;
+        let key = self.key(b"lastIndex")?;
+        let previous = self.get(rx, key, this, budget)?;
+        self.roots.push(previous);
+        if !crate::convert::same_value(&self.heap, previous, Value::Number(0)) {
+            self.set_or_throw(rx, key, Value::Number(0), budget)?;
+        }
+        let result = self.regexp_exec(rx, s, budget)?;
+        self.roots.push(result);
+        let current = self.get(rx, key, this, budget)?;
+        if !crate::convert::same_value(&self.heap, current, previous) {
+            self.set_or_throw(rx, key, previous, budget)?;
+        }
+        let Value::Object(ro) = result else { return Ok(Value::Number(crate::value::from_i64(-1))) };
+        let index_key = self.key(b"index")?;
+        self.get(ro, index_key, result, budget)
+    }
+
+    /// RegExp.prototype [ @@split ] (§22.2.6.14).
+    fn regexp_symbol_split(&mut self, this: Value, string: Value, limit: Value, budget: u32) -> Completion<Value> {
+        let rx = self.require_object(this, b"RegExp.prototype[Symbol.split] called on a non-object")?;
+        let s = self.text_of(string, budget)?;
+        let default = self.intrinsic(Intrinsic::RegExp);
+        let c = self.species_constructor(this, default, budget)?;
+        self.roots.push(c);
+        let flags = self.regexp_flags_text(rx, budget)?;
+        let unicode_matching = self.text_has(flags, 0x75)? || self.text_has(flags, 0x76)?;
+        let new_flags = if self.text_has(flags, 0x79)? {
+            Value::String(flags)
+        } else {
+            let mut units = self.text_units(flags)?;
+            units.push(0x79);
+            let made = self.text(units)?;
+            self.roots.push(made);
+            made
+        };
+        let splitter = self.construct(c, &[this, new_flags], c, budget)?;
+        self.roots.push(splitter);
+        let Value::Object(sp) = splitter else { return Err(Abrupt::Defect) };
+        let array = self.create_array_from_list(&[], budget)?;
+        self.roots.push(array);
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let mut length_a: u64 = 0;
+        let lim: u64 = if limit == Value::Undefined {
+            0xffff_ffff
+        } else {
+            crate::number::to_uint32(self.to_number(limit, budget)?) as u64
+        };
+        if lim == 0 {
+            return Ok(array);
+        }
+        let size = self.text_length(s)?;
+        if size == 0 {
+            let z = self.regexp_exec(sp, s, budget)?;
+            if z != Value::Null {
+                return Ok(array);
+            }
+            self.create_data_property_or_throw(a, crate::atom::Key::Index(0), Value::String(s), budget)?;
+            return Ok(array);
+        }
+        let mut p: usize = 0;
+        let mut q: usize = 0;
+        let mark = self.roots.len();
+        let mut ended = false;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            if q >= size {
+                ended = true;
+                break;
+            }
+            self.charge(1)?;
+            self.set_last_index(sp, q as u64, budget)?;
+            let z = self.regexp_exec(sp, s, budget)?;
+            if z == Value::Null {
+                q = self.advance_string_index(s, q as u64, unicode_matching)? as usize;
+                continue;
+            }
+            self.roots.push(z);
+            let last = self.get_last_index(sp, budget)?;
+            let e = if last < size as u64 { last as usize } else { size };
+            if e == p {
+                q = self.advance_string_index(s, q as u64, unicode_matching)? as usize;
+                self.roots.truncate(mark);
+                continue;
+            }
+            // q never falls below p: it moves forward, or to p.
+            if p > q {
+                return Err(Abrupt::Defect);
+            }
+            let t = self.substring(s, p, q)?;
+            let key = self.index_key(length_a)?;
+            self.create_data_property_or_throw(a, key, t, budget)?;
+            length_a = length_a.saturating_add(1);
+            if length_a == lim {
+                return Ok(array);
+            }
+            p = e;
+            let Value::Object(zo) = z else { return Err(Abrupt::Defect) };
+            let captures_length = self.length_of_array_like(zo, budget)?;
+            let number_of_captures = if captures_length > 0 { captures_length - 1 } else { 0 };
+            let mut i: u64 = 0;
+            while i < number_of_captures {
+                self.charge(1)?;
+                let capture_key = self.index_key(i + 1)?;
+                let next_capture = self.get(zo, capture_key, z, budget)?;
+                let key = self.index_key(length_a)?;
+                self.create_data_property_or_throw(a, key, next_capture, budget)?;
+                i += 1;
+                length_a = length_a.saturating_add(1);
+                if length_a == lim {
+                    return Ok(array);
+                }
+            }
+            q = p;
+            self.roots.truncate(mark);
+        }
+        if !ended {
+            return Err(Abrupt::Fuel);
+        }
+        // p is an e, which is at most size.
+        if p > size {
+            return Err(Abrupt::Defect);
+        }
+        let t = self.substring(s, p, size)?;
+        let key = self.index_key(length_a)?;
+        self.create_data_property_or_throw(a, key, t, budget)?;
+        Ok(array)
+    }
+}

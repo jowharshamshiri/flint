@@ -33,9 +33,15 @@ A builtin that keeps state between calls holds it in its captured values (`built
 family needs by name is an `Intrinsic` (`src/realm.rt`), added at the end of the enum with `INTRINSICS` updated.
 
 The families installed: Object, Function (with GeneratorFunction, AsyncFunction, AsyncGeneratorFunction), Symbol,
-Promise, Reflect and Proxy. The others of F05 (Array, String, RegExp's methods, Number, Boolean, BigInt, the Error
-constructors, Math, JSON, Date, Map, Set, WeakMap, WeakSet, ArrayBuffer, the typed arrays, DataView, Iterator and its
-helpers, the global functions, and Annex B's additions) are not installed yet.
+Promise, Reflect, Proxy, the Error constructors (with AggregateError and Error.isError), Boolean, Number and BigInt
+(with the global parseInt, parseFloat, isNaN and isFinite), Math, JSON, Date (in UTC, with Annex B's getYear, setYear
+and toGMTString), Map, Set, WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), String (with Annex
+B's substr, HTML methods, trimLeft and trimRight) and RegExp (with Annex B's compile; the legacy static properties
+such as RegExp.$1 are outside the profile). String's case mapping, normalization and localeCompare come from
+`js_string`; RegExp's matching from `js_regexp`, whose steps are the task's fuel; Date's arithmetic, forms and parser
+from `js_date`; Number's conversions from `js_bigint`; and Math's functions from `js_math`. The others of F05 (Array,
+ArrayBuffer, the typed arrays, DataView, the URI functions, and the rest of Annex B's additions) are not installed
+yet.
 
 ### Rules every builtin keeps
 
@@ -43,7 +49,8 @@ helpers, the global functions, and Annex B's additions) are not installed yet.
   deps.lock's `ecma262-2026`), in the order of its observable operations: Test262 checks the order of property
   reads and calls.
 - **Fuel.** A loop over user-sized input charges a step per round (`self.charge(1)?`), as docs/interfaces.md
-  defines the step.
+  defines the step; work on text pays a step per code unit it scans or writes (`text` charges a new string's
+  length, `check_length` refuses to build one the fuel left cannot pay for).
 - **Reachability.** The collector runs at safepoints inside any call into user code. A builtin's function, `this`
   and arguments are rooted for its call; anything else a builtin holds in a Rust local across a call that can run
   user code (`call`, `construct`, `get`, `set`, `to_string`, `to_primitive`, any internal method of an object that
@@ -66,5 +73,5 @@ of the functions it calls with the same budget. `run //crates/js:js.dev` names t
 ## Tests
 
 `//crates/js:js_test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
-T08), and `builtins_tests`, one test or more per family, each checking results through scripts run by
-`testing::value`.
+T08), `builtins_tests`, one test or more per family, and `builtins_string_tests` for String and RegExp, each
+checking results through scripts run by `testing::value`.
