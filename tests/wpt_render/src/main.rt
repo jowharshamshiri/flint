@@ -1,0 +1,245 @@
+//! Renders WPT pages from the snapshot to pixels and compares them, for tests/wpt_render/wpt_render_test.py, which
+//! walks each reftest's references as WPT's runner does and judges each comparison by its fuzzy ranges.
+//!
+//! The first argument is the snapshot's root. Each request is one frame of wire::frame on standard input: a kind
+//! byte, the viewport's width and height (4-byte big-endian each), then URL paths (each a 4-byte length and its
+//! UTF-8, such as `/css/CSS2/x.html`). Kind 0 compares two pages: its answer is 1, the largest difference of a
+//! color channel and the number of pixels that differ (4 bytes each). Kind 1 renders one page: its answer is 1
+//! and the page's RGB pixels, row by row. A failure's answer is 0 and its message. Each answer is one frame on
+//! standard output.
+//!
+//! A page is loaded as a navigation to `http://web-platform.test:8000` plus its path would load it, from the
+//! snapshot's files: its HTML parsed, its `<style>` and `<link rel=stylesheet>` sheets and their `@import`s
+//! loaded in document order, laid out in the viewport, painted over its canvas color, and compared as RGB.
+
+#![targets("x86_64-linux")]
+
+mod fonts;
+mod load;
+
+use paint::color::Rgba;
+use paint::surface::Surface;
+use std::os::linux;
+use std::vec::Vec;
+use wire::frame::{self, Frames};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const EINTR: isize = -4;
+
+/// The most rendered pages kept for reuse: references are shared by many tests.
+const CACHE: usize = 64;
+
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(OUTPUT, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    if at + 4 > b.len() {
+        return None;
+    }
+    Some(((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | b[at + 3] as u32)
+}
+
+fn string_at(b: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+    let n = u32_at(b, at)? as usize;
+    let start = at + 4;
+    if start + n > b.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&b[start..start + n]);
+    Some((out, start + n))
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.push((v >> 24) as u8);
+    out.push((v >> 16) as u8);
+    out.push((v >> 8) as u8);
+    out.push(v as u8);
+}
+
+/// Rendered pages by URL path and viewport, oldest first.
+#[derive(Drop)]
+struct Cache {
+    pages: Vec<(Vec<u8>, u32, u32, Surface)>,
+}
+
+impl Cache {
+    #[unconfined]
+    fn render(&mut self, root: &[u8], path: &[u8], width: u32, height: u32) -> Result<usize, Vec<u8>> {
+        let mut i = 0;
+        while i < self.pages.len() {
+            if self.pages[i].0.as_slice() == path && self.pages[i].1 == width && self.pages[i].2 == height {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        let surface = load::render(root, path, width, height)?;
+        if self.pages.len() >= CACHE {
+            self.pages.remove(0);
+        }
+        let mut key: Vec<u8> = Vec::new();
+        key.extend_from_slice(path);
+        self.pages.push((key, width, height, surface));
+        Ok(self.pages.len() - 1)
+    }
+}
+
+/// The largest channel difference and the number of differing pixels of two surfaces' RGB, the canvas showing
+/// where neither draws.
+fn compare(a: &Surface, b: &Surface) -> (u32, u32) {
+    let w = if a.width() < b.width() { a.width() } else { b.width() };
+    let h = if a.height() < b.height() { a.height() } else { b.height() };
+    let mut max: u32 = 0;
+    let mut count: u32 = 0;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let (p, q) = (a.get(x as i32, y as i32), b.get(x as i32, y as i32));
+            let d = diff(p, q);
+            if d > 0 {
+                count = count.saturating_add(1);
+                if d > max {
+                    max = d;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (max, count)
+}
+
+fn diff(p: Rgba, q: Rgba) -> u32 {
+    let one = |a: u8, b: u8| -> u32 { if a > b { (a - b) as u32 } else { (b - a) as u32 } };
+    let mut d = one(p.r, q.r);
+    let g = one(p.g, q.g);
+    if g > d {
+        d = g;
+    }
+    let b = one(p.b, q.b);
+    if b > d {
+        d = b;
+    }
+    d
+}
+
+#[unconfined]
+fn answer(cache: &mut Cache, root: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let kind = *body.first()?;
+    let width = u32_at(body, 1)?;
+    let height = u32_at(body, 5)?;
+    let (a, next) = string_at(body, 9)?;
+    let mut out: Vec<u8> = Vec::new();
+    if kind == 1 {
+        match cache.render(root, &a, width, height) {
+            Ok(i) => {
+                out.push(1);
+                let s = &cache.pages[i].3;
+                let mut y = 0;
+                while y < s.height() as i32 {
+                    let mut x = 0;
+                    while x < s.width() as i32 {
+                        let (r, g, b, _) = s.get(x, y).unpremultiplied();
+                        out.push(r);
+                        out.push(g);
+                        out.push(b);
+                        x += 1;
+                    }
+                    y += 1;
+                }
+            }
+            Err(message) => {
+                out.push(0);
+                out.extend_from_slice(&message);
+            }
+        }
+        return Some(out);
+    }
+    let (b, _) = string_at(body, next)?;
+    let ia = match cache.render(root, &a, width, height) {
+        Ok(i) => i,
+        Err(message) => {
+            out.push(0);
+            out.extend_from_slice(&message);
+            return Some(out);
+        }
+    };
+    // Rendering the second may evict the first: render it again if so.
+    let ib = match cache.render(root, &b, width, height) {
+        Ok(i) => i,
+        Err(message) => {
+            out.push(0);
+            out.extend_from_slice(&message);
+            return Some(out);
+        }
+    };
+    let ia = if ia < cache.pages.len() && cache.pages[ia].0.as_slice() == a.as_slice() { ia } else {
+        match cache.render(root, &a, width, height) {
+            Ok(i) => i,
+            Err(message) => {
+                out.push(0);
+                out.extend_from_slice(&message);
+                return Some(out);
+            }
+        }
+    };
+    let (max, count) = compare(&cache.pages[ia].3, &cache.pages[ib].3);
+    out.push(1);
+    push_u32(&mut out, max);
+    push_u32(&mut out, count);
+    Some(out)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let root: Vec<u8> = match args.next() {
+        Some(r) => {
+            let mut v: Vec<u8> = Vec::new();
+            v.extend_from_slice(r.as_bytes());
+            v
+        }
+        None => return 2,
+    };
+    let mut cache = Cache { pages: Vec::new() };
+    let mut frames = Frames::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let got = linux::read(INPUT, &mut buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == 0 {
+            return if frames.between() { 0 } else { 2 };
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return 1;
+        }
+        if !frames.push(&buffer[..got as usize]) {
+            return 2;
+        }
+        while let Some(body) = frames.next() {
+            let Some(reply) = answer(&mut cache, &root, body.as_slice()) else { return 2 };
+            let Some(framed) = frame::frame(reply.as_slice()) else { return 2 };
+            if !write_all(framed.as_slice()) {
+                return 1;
+            }
+        }
+    }
+}

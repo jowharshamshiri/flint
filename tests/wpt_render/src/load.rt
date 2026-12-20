@@ -1,0 +1,266 @@
+//! Loads a page of the WPT snapshot as Flint renders it: its HTML, its style sheets in document order with their
+//! imports, layout and paint.
+
+use crate::fonts::BoxFonts;
+use css::cascade;
+use css::document::{self, Computer};
+use css::sheet::{Origin, Rule, Sheet};
+use css::text::{self, Num};
+use dom::node::{Dom, NodeId};
+use html::elements::Elements;
+use html::parser::{Parser, Yield};
+use layout::block;
+use layout::tree::{self, NoImages};
+use paint::build;
+use paint::display;
+use paint::surface::Surface;
+use policy::url::{self, Url};
+use std::vec::Vec;
+
+/// The origin the pages are served from, as WPT's server serves them.
+const ORIGIN: &[u8] = b"http://web-platform.test:8000";
+
+/// How deeply @import may nest (the css crate's own limit).
+const IMPORT_DEPTH: usize = 16;
+
+/// The file of `root` that URL `u` of the WPT origin names, if it is one of its files.
+#[unconfined]
+fn read(root: &[u8], u: &Url) -> Option<Vec<u8>> {
+    // Only the WPT origin's own files: its serialization starts with the origin and a slash.
+    let whole = u.serialize(false);
+    if whole.len() <= ORIGIN.len() || &whole[..ORIGIN.len()] != ORIGIN || whole[ORIGIN.len()] != b'/' {
+        return None;
+    }
+    let mut path: Vec<u8> = Vec::new();
+    path.extend_from_slice(root);
+    // Percent-decode the path's bytes.
+    let p = &u.path;
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == b'%' && i + 2 < p.len() {
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            match (hex(p[i + 1]), hex(p[i + 2])) {
+                (Some(a), Some(b)) => {
+                    path.push(a * 16 + b);
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        path.push(p[i]);
+        i += 1;
+    }
+    // No path may leave the root.
+    let mut j = 0;
+    while j + 1 < path.len() {
+        if path[j] == b'.' && path[j + 1] == b'.' {
+            return None;
+        }
+        j += 1;
+    }
+    let as_str = core::str::from_utf8(&path).ok()?;
+    std::fs::read(as_str).ok()
+}
+
+/// Loads the sheets `sheet` imports, recursively, adding each to `styles` and linking it to its rule.
+#[unconfined]
+fn imports(root: &[u8], computer: &mut Computer, sheet: &mut Sheet, base: &Url, quirks: bool, depth: usize) {
+    if depth >= IMPORT_DEPTH {
+        return;
+    }
+    let mut i = 0;
+    while i < sheet.rules.len() {
+        let href = match &sheet.rules[i] {
+            Rule::Import { href, .. } => Some(href.clone()),
+            _ => None,
+        };
+        if let Some(h) = href {
+            let bytes = utf8(&h);
+            if let Ok(u) = url::parse(&bytes, Some(base)) {
+                if let Some(source) = read(root, &u) {
+                    let mut child = Sheet::parse(&text::from_utf8(&source), Origin::Author, quirks);
+                    imports(root, computer, &mut child, &u, quirks, depth + 1);
+                    let index = computer.styles.add_sheet(child, false);
+                    if let Rule::Import { sheet: s, .. } = &mut sheet.rules[i] {
+                        *s = Some(index);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn utf8(t: &[u32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in t.iter() {
+        if c < 0x80 {
+            out.push(c as u8);
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else if c < 0x10000 {
+            out.push((0xE0 | (c >> 12)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else {
+            out.push((0xF0 | (c >> 18)) as u8);
+            out.push((0x80 | ((c >> 12) & 0x3F)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        }
+    }
+    out
+}
+
+fn message(m: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(m);
+    out
+}
+
+/// The page at URL path `path`, rendered in a `width × height` viewport.
+#[unconfined]
+pub fn render(root: &[u8], path: &[u8], width: u32, height: u32) -> Result<Surface, Vec<u8>> {
+    let mut full: Vec<u8> = Vec::new();
+    full.extend_from_slice(ORIGIN);
+    full.extend_from_slice(path);
+    let page_url = match url::parse(&full, None) {
+        Ok(u) => u,
+        Err(_) => return Err(message(b"not a URL")),
+    };
+    let source = match read(root, &page_url) {
+        Some(s) => s,
+        None => return Err(message(b"no such page in the snapshot")),
+    };
+    let mut dom = Dom::new();
+    let document = match dom.create_document(true, b"text/html") {
+        Ok(d) => d,
+        Err(_) => return Err(message(b"no document")),
+    };
+    let mut parser = Parser::for_document(document, false);
+    let mut elements = Elements::new();
+    parser.feed(&source);
+    parser.end();
+    let mut fuel = source.len().saturating_add(64);
+    loop {
+        if fuel == 0 {
+            return Err(message(b"the parser did not finish"));
+        }
+        fuel -= 1;
+        match parser.run(&mut dom, &mut elements) {
+            Ok(Yield::Done) => break,
+            Ok(Yield::Script(_)) => {
+                if parser.script_done().is_err() {
+                    return Err(message(b"parser script step failed"));
+                }
+            }
+            Ok(Yield::NeedInput) => return Err(message(b"the parser wanted more input")),
+            Err(_) => return Err(message(b"the parser failed")),
+        }
+    }
+    let quirks = document::is_quirks(&dom, document).unwrap_or(false);
+    let mut computer = match Computer::new(&dom, document, Num::of_int(width as i64), Num::of_int(height as i64)) {
+        Ok(c) => c,
+        Err(_) => return Err(message(b"no styles")),
+    };
+    // The <style> sheets are the first ones, in tree order; put the <link> sheets among them in document order.
+    let inline_count = computer.styles.order.len();
+    let mut order: Vec<usize> = Vec::new();
+    let mut next_inline = 0;
+    let nodes: Vec<NodeId> = match dom.subtree(document) {
+        Ok(v) => v,
+        Err(_) => return Err(message(b"no tree")),
+    };
+    for &n in nodes.iter() {
+        let node = match dom.node(n) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        if node.is_html_element(b"style") {
+            // Only <style> elements that made a sheet count; style_element_sheets skips other types alike.
+            let typ = dom.attribute_value(n, b"type").ok().flatten();
+            let counts = match typ {
+                Some(t) => {
+                    let tt = text::from_dom(&t);
+                    tt.len() == 0 || text::is_ignoring_case(&tt, b"text/css")
+                }
+                None => true,
+            };
+            if counts && next_inline < inline_count {
+                let index = computer.styles.order[next_inline];
+                // Its imports.
+                let mut sheet = computer.styles.sheets[index].clone();
+                imports(root, &mut computer, &mut sheet, &page_url, quirks, 0);
+                computer.styles.sheets[index] = sheet;
+                order.push(index);
+                next_inline += 1;
+            }
+            continue;
+        }
+        if !node.is_html_element(b"link") {
+            continue;
+        }
+        let rel = match dom.attribute_value(n, b"rel") {
+            Ok(Some(r)) => text::lowercase(&text::from_dom(&r)),
+            _ => continue,
+        };
+        let mut is_sheet = false;
+        let mut alternate = false;
+        for word in rel.split(|&c| c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D) {
+            if text::is(word, b"stylesheet") {
+                is_sheet = true;
+            }
+            if text::is(word, b"alternate") {
+                alternate = true;
+            }
+        }
+        if !is_sheet || alternate {
+            continue;
+        }
+        let href = match dom.attribute_value(n, b"href") {
+            Ok(Some(h)) => utf8(&text::from_dom(&h)),
+            _ => continue,
+        };
+        let u = match url::parse(&href, Some(&page_url)) {
+            Ok(u) => u,
+            Err(_) => continue,
+        };
+        let sheet_source = match read(root, &u) {
+            Some(s) => s,
+            None => continue,
+        };
+        let mut sheet = Sheet::parse(&text::from_utf8(&sheet_source), Origin::Author, quirks);
+        sheet.media = cascade::media_of(dom.attribute_value(n, b"media").ok().flatten().as_deref());
+        imports(root, &mut computer, &mut sheet, &u, quirks, 0);
+        let index = computer.styles.add_sheet(sheet, false);
+        order.push(index);
+    }
+    computer.styles.order = order;
+    computer.invalidate();
+    let mut images = NoImages;
+    let tree = match tree::build(&dom, document, &mut computer, &mut images) {
+        Ok(t) => t,
+        Err(_) => return Err(message(b"the box tree could not be built")),
+    };
+    let mut fonts = BoxFonts;
+    let laid = block::layout(&tree, &mut fonts, width as i32, height as i32);
+    let (list, canvas) = build::display_list(&tree, &laid, &mut fonts);
+    let mut surface = match Surface::new(width as usize, height as usize) {
+        Ok(s) => s,
+        Err(_) => return Err(message(b"the viewport is too large")),
+    };
+    surface.clear(canvas);
+    match display::render(&list, &mut surface, 0, 0) {
+        Ok(()) => Ok(surface),
+        Err(_) => Err(message(b"the display list could not be rendered")),
+    }
+}

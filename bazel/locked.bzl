@@ -133,8 +133,6 @@ def _locked_impl(mctx):
             "wpt/css/cssom",
             "wpt/css/mediaqueries",
             "wpt/css/selectors",
-            "wpt/css/support/parsing-testcommon.js",
-            "wpt/css/support/computed-testcommon.js",
             # Layout and rendering (tests/profiles/wpt/layout-paint.json).
             "wpt/css/CSS2",
             "wpt/css/css-align",
@@ -162,6 +160,9 @@ def _locked_impl(mctx):
             "wpt/svg/painting",
             "wpt/svg/path",
             "wpt/svg/shapes",
+            # The support files and style sheets their pages load (/fonts/ahem.css among them).
+            "wpt/css/support",
+            "wpt/fonts/ahem.css",
             # The reference pages outside those folders that their reftests, and css.json's, are compared with.
             "wpt/common/blank.html",
             "wpt/css/filter-effects/reference",
