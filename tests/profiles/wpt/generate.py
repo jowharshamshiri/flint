@@ -29,7 +29,13 @@ An included case runs at the first of the rules file's `gates` that takes it:
 - a gate with no condition takes every case left.
 
 A rule excludes a case when each pattern it gives matches: `id` the case's id, `type` its type, `reference` the
-URL of one of its references, `source` the text of one of its pages.
+URL of one of its references, `source` the text of one of its pages. A rule with `declares` instead excludes a
+case one of whose pages declares a CSS property that the list it names (css-properties.json, the css crate's
+longhands, shorthands and aliases) does not hold, in a style attribute, a <style> element or a style sheet of the
+snapshot that a page links; the rule's `in_profile` list names properties the profile's features name that the
+css crate does not support yet, which do not exclude. A declaration of a property in the rule's `about_only` list, or of a vendor-prefixed
+one, excludes the case only when the case is about that property: its id or one of its pages' help links names
+it. Such declarations are often there only to switch something off, and are harmlessly ignored.
 """
 
 import json
@@ -472,14 +478,80 @@ def case_pages(wpt, sourcefile, rel, text):
     return pages
 
 
-def generate(wpt, rules, rules_name):
+STYLE_ATTRIBUTE = re.compile(r"""\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+STYLE_ELEMENT = re.compile(r"<style[^>]*>(.*?)</style>", re.I | re.S)
+LINKED_SHEET = re.compile(r"""<link\b[^>]*\brel\s*=\s*["']?stylesheet["']?[^>]*>""", re.I)
+HREF = re.compile(r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
+HELP = re.compile(r"""<link\b[^>]*\brel\s*=\s*["']?help["']?[^>]*>""", re.I)
+# At-rules whose blocks hold descriptors (CSS Fonts 4, CSS Paged Media 3, CSS Counter Styles 3, CSS Properties and
+# Values API 1): their names are not properties.
+DESCRIPTOR_RULE = re.compile(r"^@(font-face|page|counter-style|property|font-feature-values|font-palette-values|view-transition|position-try)\b")
+DECLARATION = re.compile(r"^\s*(-?[a-zA-Z][a-zA-Z0-9-]*)\s*:")
+
+
+def declared(wpt, path, text):
+    """The property names that a page's CSS declares: in its style attributes, its <style> elements and the
+    snapshot's style sheets it links, inside rule blocks only (not in selectors or @supports conditions)."""
+    sheets = [m.group(1) for m in STYLE_ELEMENT.finditer(text)]
+    for link in LINKED_SHEET.finditer(text):
+        h = HREF.search(link.group(0))
+        if h is None:
+            continue
+        href = next(g for g in h.groups() if g is not None)
+        if "//" in href or href.startswith("data:"):
+            continue
+        import posixpath
+        target = href if href.startswith("/") else posixpath.normpath(posixpath.join(posixpath.dirname(path), href))
+        file = os.path.join(wpt, target.lstrip("/").split("?")[0])
+        if os.path.isfile(file):
+            with open(file, "rb") as f:
+                sheets.append(f.read().decode("utf-8", "replace"))
+    bodies = [next(g for g in m.groups() if g is not None) for m in STYLE_ATTRIBUTE.finditer(text)]
+    for sheet in sheets:
+        sheet = re.sub(r"/\*.*?\*/", "", sheet, flags=re.S)
+        for m in re.finditer(r"\{([^{}]*)\}", sheet):
+            # The block's prelude: an at-rule whose block holds descriptors, not declarations, is skipped.
+            prelude = re.split(r"[{};]", sheet[:m.start()])[-1].strip().lower()
+            if DESCRIPTOR_RULE.match(prelude):
+                continue
+            bodies.append(m.group(1))
+    out = set()
+    for body in bodies:
+        for part in body.split(";"):
+            m = DECLARATION.match(part)
+            if m is not None and not m.group(1).startswith("--"):
+                out.add(m.group(1).lower())
+    return out
+
+
+def is_about(property_name, case_id, pages):
+    """Whether a case is about a property: its id, or one of its pages' help links, names it."""
+    if property_name in case_id:
+        return True
+    for _, text in pages:
+        for link in HELP.finditer(text):
+            if property_name in link.group(0):
+                return True
+    return False
+
+
+def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
+    # Every rule in order: ("patterns", patterns, name) or ("declares", (known, about_only), name).
     id_rules = []
     for r in rules["rules"]:
+        if "declares" in r:
+            if set(r) - {"declares", "about_only", "in_profile", "exclusion"}:
+                fail("a declares rule for %r takes only declares, about_only and in_profile" % r["exclusion"])
+            with open(os.path.join(rules_dir, r["declares"]), encoding="utf-8") as f:
+                listed = json.load(f)
+            known = set(listed["longhands"]) | set(listed["shorthands"]) | set(listed["aliases"]) | set(r.get("in_profile", []))
+            id_rules.append(("declares", (known, set(r.get("about_only", []))), r["exclusion"]))
+            continue
         if not any(k in r for k in rule_fields) or set(r) - set(rule_fields) - {"exclusion"}:
             fail("a rule for %r must give some of %s and nothing else" % (r["exclusion"], ", ".join(rule_fields)))
-        id_rules.append(({k: re.compile(r[k]) for k in rule_fields if k in r}, r["exclusion"]))
+        id_rules.append(("patterns", {k: re.compile(r[k]) for k in rule_fields if k in r}, r["exclusion"]))
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
     subtest_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules.get("subtests", [])]
     for name in [r[-1] for r in id_rules + content_rules + subtest_rules]:
@@ -494,7 +566,18 @@ def generate(wpt, rules, rules_name):
             fail("gate %s: without must be a list of texts" % g["gate"])
 
     def excluded(case_id, item_type, pages):
-        for patterns, name in id_rules:
+        declared_props = None
+        for kind, patterns, name in id_rules:
+            if kind == "declares":
+                known, about_only = patterns
+                if declared_props is None:
+                    declared_props = set()
+                    for path, text in pages:
+                        declared_props |= declared(wpt, path, text)
+                for prop in sorted(declared_props - known):
+                    if not (prop.startswith("-") or prop in about_only) or is_about(prop.lstrip("-"), case_id, pages):
+                        return name
+                continue
             if "id" in patterns and not patterns["id"].search(case_id):
                 continue
             if "type" in patterns and not patterns["type"].search(item_type):
@@ -609,7 +692,7 @@ def main(argv):
     wpt, rules_path, out = args
     with open(rules_path, encoding="utf-8") as f:
         rules = json.load(f)
-    text = render(generate(wpt, rules, os.path.basename(rules_path)))
+    text = render(generate(wpt, rules, os.path.basename(rules_path), os.path.dirname(os.path.abspath(rules_path))))
     if check:
         with open(out, encoding="utf-8") as f:
             frozen = f.read()

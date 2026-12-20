@@ -51,6 +51,15 @@ A rule names an exclusion and gives one or more patterns; it matches a case when
 | `reference` | The URL of one of the case's references |
 | `source` | The text of one of the case's pages |
 
+A rule with `declares` matches a case one of whose pages declares, in a style attribute, a `<style>` element or a
+style sheet of the snapshot it links, a CSS property that `tests/profiles/wpt/css-properties.json` does not list:
+the css crate's longhands, shorthands and aliases, which `//tests/profiles/wpt:css_properties_test` checks against
+`crates/css/src/props.rt` and `shorthand.rt`. Declarations in the blocks of `@font-face`, `@page` and the other
+at-rules that hold descriptors do not count. The rule's `in_profile` properties are ones a profile feature names
+that the css crate does not support yet; they do not exclude. Its `about_only` properties, and vendor-prefixed ones,
+exclude a case only when it is about them (its id or a help link of one of its pages names them): such
+declarations often only switch something off, and are ignored harmlessly.
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -207,7 +216,7 @@ The exclusions are css.json's, with the same contract text, applied to these fol
 | `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images, and GIF, WebP, AVIF, BMP and ICO images |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
