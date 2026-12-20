@@ -1,0 +1,292 @@
+//! Display lists: what layout paints, in paint order, and how a list is rendered onto a surface.
+//!
+//! Items are in layout units and in the coordinates of the page; rendering moves them by the scroll offset it is
+//! given. Clips nest, each inside the one before; a layer is an isolated group, drawn apart and composited with
+//! its opacity when it is popped. Box edges snap to device pixels as browsers snap them; paths and masks are
+//! antialiased.
+
+use crate::color::Rgba;
+use layout::geom::{self, Pixels, Rect};
+use crate::path::{Path, Rule};
+use crate::surface::{SizeError, Surface};
+use std::vec::Vec;
+
+/// How deeply clips and layers may nest.
+pub const MAX_DEPTH: usize = 256;
+
+/// An alpha mask: `width × height` coverage bytes, row by row.
+#[derive(Clone, Drop)]
+pub struct Mask {
+    pub width: usize,
+    pub height: usize,
+    pub alpha: Vec<u8>,
+}
+
+/// One drawing operation.
+#[derive(Clone, Copy)]
+pub enum Item {
+    /// A rectangle filled with a color, its edges snapped to device pixels.
+    Rect { rect: Rect, color: Rgba },
+    /// The list's path `path`, filled with a color by `rule`.
+    Path { path: usize, rule: Rule, color: Rgba },
+    /// The list's mask `mask`, its top left at device pixel `(x, y)` of the page, drawn in a color.
+    Mask { x: i32, y: i32, mask: usize, color: Rgba },
+    /// Clips what follows, up to the matching `PopClip`, to a rectangle snapped to device pixels.
+    PushClip { rect: Rect },
+    PopClip,
+    /// Starts an isolated group whose drawing lies within `bounds`; at the matching `PopLayer` it is composited
+    /// with `opacity` / 255.
+    PushLayer { opacity: u8, bounds: Rect },
+    PopLayer,
+}
+
+/// A display list: its items and the paths and masks they name.
+#[derive(Clone, Drop)]
+pub struct DisplayList {
+    pub items: Vec<Item>,
+    pub paths: Vec<Path>,
+    pub masks: Vec<Mask>,
+}
+
+/// Why a list could not be rendered.
+#[derive(Clone, Copy)]
+pub enum RenderError {
+    /// Clips and layers nest deeper than `MAX_DEPTH`.
+    Depth,
+    /// A pop has no matching push, or an item names a path or mask the list does not hold.
+    Malformed { item: usize },
+    /// The layers alive at once would hold more pixels than a surface may.
+    Layers { item: usize },
+    /// A surface could not be made.
+    Size(SizeError),
+}
+
+impl DisplayList {
+    pub fn new() -> DisplayList {
+        DisplayList { items: Vec::new(), paths: Vec::new(), masks: Vec::new() }
+    }
+
+    pub fn rect(&mut self, rect: Rect, color: Rgba) {
+        if color.a != 0 && !rect.is_empty() {
+            self.items.push(Item::Rect { rect, color });
+        }
+    }
+
+    pub fn path(&mut self, path: Path, rule: Rule, color: Rgba) {
+        if color.a != 0 {
+            self.items.push(Item::Path { path: self.paths.len(), rule, color });
+            self.paths.push(path);
+        }
+    }
+
+    pub fn mask(&mut self, x: i32, y: i32, mask: Mask, color: Rgba) {
+        if color.a != 0 {
+            self.items.push(Item::Mask { x, y, mask: self.masks.len(), color });
+            self.masks.push(mask);
+        }
+    }
+
+    pub fn push_clip(&mut self, rect: Rect) {
+        self.items.push(Item::PushClip { rect });
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.items.push(Item::PopClip);
+    }
+
+    pub fn push_layer(&mut self, opacity: u8, bounds: Rect) {
+        self.items.push(Item::PushLayer { opacity, bounds });
+    }
+
+    pub fn pop_layer(&mut self) {
+        self.items.push(Item::PopLayer);
+    }
+}
+
+/// A layer being drawn: its pixels, where its top left is on the page (device pixels), its opacity, and how many
+/// clips were open when it was pushed.
+#[derive(Drop)]
+struct Layer {
+    surface: Surface,
+    x: i32,
+    y: i32,
+    opacity: u8,
+    clips: usize,
+}
+
+/// Renders `list` onto `target`, whose top left shows the page's device pixel `(scroll_x, scroll_y)`.
+pub fn render(list: &DisplayList, target: &mut Surface, scroll_x: i32, scroll_y: i32) -> Result<(), RenderError> {
+    // Clip rectangles in page device pixels; the first is the target's view of the page.
+    let view = Pixels {
+        x0: scroll_x,
+        y0: scroll_y,
+        x1: scroll_x.saturating_add(target.width() as i32),
+        y1: scroll_y.saturating_add(target.height() as i32),
+    };
+    let mut clips: Vec<Pixels> = Vec::new();
+    clips.push(view);
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut layer_pixels: usize = 0;
+    // Items inside a layer or clip that covers nothing are skipped, up to its pop; `skip` counts the open pushes.
+    let mut skip: usize = 0;
+    let mut index = 0;
+    while index < list.items.len() {
+        let item = list.items[index];
+        if skip > 0 {
+            match item {
+                Item::PushClip { .. } | Item::PushLayer { .. } => skip += 1,
+                Item::PopClip | Item::PopLayer => skip -= 1,
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        let clip = clips[clips.len() - 1];
+        match item {
+            Item::Rect { rect, color } => {
+                let area = rect.snapped().intersect(&clip);
+                draw_fill(target, &mut layers, scroll_x, scroll_y, &area, color);
+            }
+            Item::Path { path, rule, color } => {
+                if path >= list.paths.len() {
+                    return Err(RenderError::Malformed { item: index });
+                }
+                draw_path(target, &mut layers, scroll_x, scroll_y, &list.paths[path], &clip, rule, color);
+            }
+            Item::Mask { x, y, mask, color } => {
+                if mask >= list.masks.len() {
+                    return Err(RenderError::Malformed { item: index });
+                }
+                draw_mask(target, &mut layers, scroll_x, scroll_y, &list.masks[mask], x, y, &clip, color);
+            }
+            Item::PushClip { rect } => {
+                if clips.len() + layers.len() >= MAX_DEPTH {
+                    return Err(RenderError::Depth);
+                }
+                let c = rect.snapped().intersect(&clip);
+                if c.is_empty() {
+                    skip = 1;
+                } else {
+                    clips.push(c);
+                }
+            }
+            Item::PopClip => {
+                let floor = if layers.len() > 0 { layers[layers.len() - 1].clips } else { 1 };
+                if clips.len() <= floor {
+                    return Err(RenderError::Malformed { item: index });
+                }
+                clips.pop();
+            }
+            Item::PushLayer { opacity, bounds } => {
+                if clips.len() + layers.len() >= MAX_DEPTH {
+                    return Err(RenderError::Depth);
+                }
+                let area = Pixels {
+                    x0: geom::floor_px(bounds.x0),
+                    y0: geom::floor_px(bounds.y0),
+                    x1: geom::ceil_px(bounds.x1),
+                    y1: geom::ceil_px(bounds.y1),
+                }
+                .intersect(&clip);
+                if area.is_empty() || opacity == 0 {
+                    skip = 1;
+                } else {
+                    let (w, h) = ((area.x1 - area.x0) as usize, (area.y1 - area.y0) as usize);
+                    let pixels = w.saturating_mul(h);
+                    if layer_pixels.saturating_add(pixels) > crate::surface::MAX_PIXELS {
+                        return Err(RenderError::Layers { item: index });
+                    }
+                    let surface = match Surface::new(w, h) {
+                        Ok(s) => s,
+                        Err(e) => return Err(RenderError::Size(e)),
+                    };
+                    layer_pixels += pixels;
+                    clips.push(area);
+                    layers.push(Layer { surface, x: area.x0, y: area.y0, opacity, clips: clips.len() });
+                }
+            }
+            Item::PopLayer => {
+                let layer = match layers.pop() {
+                    Some(l) => l,
+                    None => return Err(RenderError::Malformed { item: index }),
+                };
+                if clips.len() != layer.clips {
+                    return Err(RenderError::Malformed { item: index });
+                }
+                clips.pop();
+                let w = layer.surface.width();
+                let h = layer.surface.height();
+                layer_pixels = layer_pixels.saturating_sub(w.saturating_mul(h));
+                let area = Pixels { x0: layer.x, y0: layer.y, x1: layer.x + w as i32, y1: layer.y + h as i32 };
+                match layers.last_mut() {
+                    Some(parent) => {
+                        let (px, py) = (parent.x, parent.y);
+                        let local = Pixels { x0: area.x0 - px, y0: area.y0 - py, x1: area.x1 - px, y1: area.y1 - py };
+                        parent.surface.composite(&layer.surface, layer.x - px, layer.y - py, layer.opacity, &local);
+                    }
+                    None => {
+                        let local = Pixels {
+                            x0: area.x0 - scroll_x,
+                            y0: area.y0 - scroll_y,
+                            x1: area.x1 - scroll_x,
+                            y1: area.y1 - scroll_y,
+                        };
+                        target.composite(&layer.surface, layer.x - scroll_x, layer.y - scroll_y, layer.opacity, &local);
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    if skip > 0 || layers.len() > 0 || clips.len() != 1 {
+        return Err(RenderError::Malformed { item: list.items.len() });
+    }
+    Ok(())
+}
+
+/// The surface drawing goes to, and the page device pixel at its top left.
+fn top<'a>(target: &'a mut Surface, layers: &'a mut Vec<Layer>, scroll_x: i32, scroll_y: i32) -> (&'a mut Surface, i32, i32) {
+    match layers.last_mut() {
+        Some(l) => (&mut l.surface, l.x, l.y),
+        None => (target, scroll_x, scroll_y),
+    }
+}
+
+fn draw_fill(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, area: &Pixels, color: Rgba) {
+    let (s, ox, oy) = top(target, layers, sx, sy);
+    let local = Pixels { x0: area.x0 - ox, y0: area.y0 - oy, x1: area.x1 - ox, y1: area.y1 - oy };
+    s.fill(&local, color);
+}
+
+fn draw_path(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, path: &Path, clip: &Pixels, rule: Rule, color: Rgba) {
+    let (s, ox, oy) = top(target, layers, sx, sy);
+    let local = Pixels { x0: clip.x0 - ox, y0: clip.y0 - oy, x1: clip.x1 - ox, y1: clip.y1 - oy };
+    let moved = path.translated(-(ox * 64), -(oy * 64));
+    moved.fill(s, &local, rule, color);
+}
+
+fn draw_mask(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, mask: &Mask, x: i32, y: i32, clip: &Pixels, color: Rgba) {
+    let (s, ox, oy) = top(target, layers, sx, sy);
+    let area = Pixels {
+        x0: x,
+        y0: y,
+        x1: x.saturating_add(mask.width as i32),
+        y1: y.saturating_add(mask.height as i32),
+    }
+    .intersect(clip);
+    let mut py = area.y0;
+    while py < area.y1 {
+        let mut px = area.x0;
+        while px < area.x1 {
+            let i = (py - y) as usize * mask.width + (px - x) as usize;
+            if i < mask.alpha.len() {
+                let a = mask.alpha[i];
+                if a != 0 {
+                    s.blend(px - ox, py - oy, if a == 255 { color } else { color.scale(a) });
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}

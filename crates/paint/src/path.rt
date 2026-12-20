@@ -1,0 +1,335 @@
+//! Paths and their antialiased fill. A path is a list of closed polygons in layout units (1/64 of a device pixel);
+//! curves are flattened to lines as they are added. A fill samples each pixel row at 16 sub-scanlines and covers
+//! each sub-scanline's spans exactly across the row, so a pixel's coverage is its covered share to 1/1024.
+
+use crate::color::Rgba;
+use layout::geom::{self, Pixels, Point, Rect};
+use crate::surface::Surface;
+use std::vec::Vec;
+
+/// The most edges a path may hold; adding more fails the path.
+pub const MAX_EDGES: usize = 1048576;
+
+/// Sub-scanlines per pixel row.
+const SUBLINES: i32 = 16;
+
+/// How the inside of a path is decided.
+#[derive(Clone, Copy)]
+pub enum Rule {
+    NonZero,
+    EvenOdd,
+}
+
+/// A line from `(x0, y0)` to `(x1, y1)`, in layout units; never horizontal.
+#[derive(Clone, Copy)]
+struct Edge {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+/// A path being built, or ready to fill.
+#[derive(Clone, Drop)]
+pub struct Path {
+    edges: Vec<Edge>,
+    start: Point,
+    at: Point,
+    open: bool,
+    /// The path was given more edges than `MAX_EDGES`; it fills nothing.
+    pub overflowed: bool,
+    bounds: Rect,
+}
+
+impl Path {
+    pub fn new() -> Path {
+        Path {
+            edges: Vec::new(),
+            start: Point { x: 0, y: 0 },
+            at: Point { x: 0, y: 0 },
+            open: false,
+            overflowed: false,
+            bounds: Rect { x0: geom::LIMIT, y0: geom::LIMIT, x1: -geom::LIMIT, y1: -geom::LIMIT },
+        }
+    }
+
+    /// Starts a new polygon at `p`, closing the one before.
+    pub fn move_to(&mut self, p: Point) {
+        self.close();
+        self.start = clamped(p);
+        self.at = self.start;
+        self.open = true;
+    }
+
+    /// A line from the current point to `p`.
+    pub fn line_to(&mut self, p: Point) {
+        if !self.open {
+            self.move_to(self.at);
+        }
+        let q = clamped(p);
+        self.edge(self.at, q);
+        self.at = q;
+    }
+
+    /// A quadratic Bézier curve from the current point through control `c` to `p`.
+    pub fn quad_to(&mut self, c: Point, p: Point) {
+        let a = self.at;
+        let (c, p) = (clamped(c), clamped(p));
+        let n = segments(manhattan(a, c) + manhattan(c, p));
+        let mut i: i64 = 1;
+        while i <= n {
+            let j = n - i;
+            let nn = n * n;
+            let x = (j * j * a.x as i64 + 2 * j * i * c.x as i64 + i * i * p.x as i64) / nn;
+            let y = (j * j * a.y as i64 + 2 * j * i * c.y as i64 + i * i * p.y as i64) / nn;
+            self.line_to(Point { x: geom::clamp(x), y: geom::clamp(y) });
+            i += 1;
+        }
+        self.at = p;
+    }
+
+    /// A cubic Bézier curve from the current point through controls `c1` and `c2` to `p`.
+    pub fn cubic_to(&mut self, c1: Point, c2: Point, p: Point) {
+        let a = self.at;
+        let (c1, c2, p) = (clamped(c1), clamped(c2), clamped(p));
+        let n = segments(manhattan(a, c1) + manhattan(c1, c2) + manhattan(c2, p));
+        let mut i: i64 = 1;
+        while i <= n {
+            let j = n - i;
+            let nnn = n * n * n;
+            let x = (j * j * j * a.x as i64 + 3 * j * j * i * c1.x as i64 + 3 * j * i * i * c2.x as i64
+                + i * i * i * p.x as i64) / nnn;
+            let y = (j * j * j * a.y as i64 + 3 * j * j * i * c1.y as i64 + 3 * j * i * i * c2.y as i64
+                + i * i * i * p.y as i64) / nnn;
+            self.line_to(Point { x: geom::clamp(x), y: geom::clamp(y) });
+            i += 1;
+        }
+        self.at = p;
+    }
+
+    /// Closes the current polygon with a line back to its start.
+    pub fn close(&mut self) {
+        if self.open {
+            let (a, s) = (self.at, self.start);
+            self.edge(a, s);
+            self.at = s;
+            self.open = false;
+        }
+    }
+
+    /// Adds a rectangle as a polygon, clockwise.
+    pub fn rect(&mut self, r: &Rect) {
+        if r.is_empty() {
+            return;
+        }
+        self.move_to(Point { x: r.x0, y: r.y0 });
+        self.line_to(Point { x: r.x1, y: r.y0 });
+        self.line_to(Point { x: r.x1, y: r.y1 });
+        self.line_to(Point { x: r.x0, y: r.y1 });
+        self.close();
+    }
+
+    /// Adds a rectangle with elliptical corners as a polygon, clockwise. `radii` are the horizontal and vertical
+    /// radii of the top-left, top-right, bottom-right and bottom-left corners, already scaled to fit the box.
+    pub fn rounded_rect(&mut self, r: &Rect, radii: &[(i32, i32); 4]) {
+        if r.is_empty() {
+            return;
+        }
+        let (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
+        self.move_to(Point { x: r.x0 + tl.0, y: r.y0 });
+        self.line_to(Point { x: r.x1 - tr.0, y: r.y0 });
+        self.corner(Point { x: r.x1 - tr.0, y: r.y0 }, Point { x: r.x1, y: r.y0 + tr.1 }, Point { x: r.x1, y: r.y0 });
+        self.line_to(Point { x: r.x1, y: r.y1 - br.1 });
+        self.corner(Point { x: r.x1, y: r.y1 - br.1 }, Point { x: r.x1 - br.0, y: r.y1 }, Point { x: r.x1, y: r.y1 });
+        self.line_to(Point { x: r.x0 + bl.0, y: r.y1 });
+        self.corner(Point { x: r.x0 + bl.0, y: r.y1 }, Point { x: r.x0, y: r.y1 - bl.1 }, Point { x: r.x0, y: r.y1 });
+        self.line_to(Point { x: r.x0, y: r.y0 + tl.1 });
+        self.corner(Point { x: r.x0, y: r.y0 + tl.1 }, Point { x: r.x0 + tl.0, y: r.y0 }, Point { x: r.x0, y: r.y0 });
+        self.close();
+    }
+
+    /// A quarter ellipse from `a` to `b` whose bounding corner is `k`, as one cubic (κ = 0.5523).
+    fn corner(&mut self, a: Point, b: Point, k: Point) {
+        let c1 = Point { x: lerp_kappa(a.x, k.x), y: lerp_kappa(a.y, k.y) };
+        let c2 = Point { x: lerp_kappa(b.x, k.x), y: lerp_kappa(b.y, k.y) };
+        self.cubic_to(c1, c2, b);
+    }
+
+    fn edge(&mut self, a: Point, b: Point) {
+        if a.y == b.y {
+            return;
+        }
+        if self.edges.len() >= MAX_EDGES {
+            self.overflowed = true;
+            return;
+        }
+        self.edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y });
+        self.bounds.x0 = geom::min(self.bounds.x0, geom::min(a.x, b.x));
+        self.bounds.x1 = geom::max(self.bounds.x1, geom::max(a.x, b.x));
+        self.bounds.y0 = geom::min(self.bounds.y0, geom::min(a.y, b.y));
+        self.bounds.y1 = geom::max(self.bounds.y1, geom::max(a.y, b.y));
+    }
+
+    /// The path moved by `(dx, dy)` layout units, each coordinate clamped to ±`LIMIT`.
+    pub fn translated(&self, dx: i32, dy: i32) -> Path {
+        let mut out = self.clone();
+        let mut i = 0;
+        while i < out.edges.len() {
+            let e = out.edges[i];
+            out.edges[i] = Edge {
+                x0: geom::clamp(e.x0 as i64 + dx as i64),
+                y0: geom::clamp(e.y0 as i64 + dy as i64),
+                x1: geom::clamp(e.x1 as i64 + dx as i64),
+                y1: geom::clamp(e.y1 as i64 + dy as i64),
+            };
+            i += 1;
+        }
+        out.bounds = self.bounds.translate(dx, dy);
+        out.start = Point { x: geom::clamp(self.start.x as i64 + dx as i64), y: geom::clamp(self.start.y as i64 + dy as i64) };
+        out.at = Point { x: geom::clamp(self.at.x as i64 + dx as i64), y: geom::clamp(self.at.y as i64 + dy as i64) };
+        out
+    }
+
+    /// The path's bounding box, in layout units; empty for a path with no edges.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Fills the path with `color` onto `surface`, within `clip`, by `rule`.
+    pub fn fill(&self, surface: &mut Surface, clip: &Pixels, rule: Rule, color: Rgba) {
+        let mut path = self.clone();
+        path.close();
+        if path.overflowed || path.edges.len() == 0 || color.a == 0 {
+            return;
+        }
+        let b = path.bounds;
+        let area = Pixels { x0: geom::floor_px(b.x0), y0: geom::floor_px(b.y0), x1: geom::ceil_px(b.x1), y1: geom::ceil_px(b.y1) }
+            .intersect(clip)
+            .intersect(&surface.bounds());
+        if area.is_empty() {
+            return;
+        }
+        let width = (area.x1 - area.x0) as usize;
+        let mut cover: Vec<u32> = Vec::new();
+        cover.resize(width, 0);
+        let mut crossings: Vec<(i32, i32)> = Vec::new();
+        let left = area.x0 * 64;
+        let right = area.x1 * 64;
+        let mut y = area.y0;
+        while y < area.y1 {
+            let mut k = 0;
+            while k < SUBLINES {
+                let ys = y * 64 + k * 4 + 2;
+                crossings.truncate(0);
+                for e in path.edges.iter() {
+                    let (lo, hi, dir) = if e.y0 < e.y1 { (e.y0, e.y1, 1) } else { (e.y1, e.y0, -1) };
+                    if lo <= ys && ys < hi {
+                        let x = e.x0 as i64 + (ys - e.y0) as i64 * (e.x1 - e.x0) as i64 / (e.y1 - e.y0) as i64;
+                        insert_sorted(&mut crossings, (geom::clamp(x), dir));
+                    }
+                }
+                let mut winding: i32 = 0;
+                let mut i = 0;
+                while i < crossings.len() {
+                    let (x, dir) = crossings[i];
+                    let was = inside(winding, rule);
+                    winding = winding.saturating_add(dir);
+                    if !was && inside(winding, rule) {
+                        // A span starts here; it ends at the crossing where the rule says outside again.
+                        let mut j = i + 1;
+                        let mut w = winding;
+                        let mut end = x;
+                        while j < crossings.len() {
+                            w = w.saturating_add(crossings[j].1);
+                            if !inside(w, rule) {
+                                end = crossings[j].0;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        span(&mut cover, geom::max(x, left) - left, geom::min(end, right) - left);
+                        winding = w;
+                        i = j;
+                    }
+                    i += 1;
+                }
+                k += 1;
+            }
+            let mut px = 0;
+            while px < width {
+                let c = cover[px];
+                if c > 0 {
+                    let alpha = if c >= 1024 { 255 } else { ((c * 255 + 512) / 1024) as u8 };
+                    surface.blend(area.x0 + px as i32, y, if alpha == 255 { color } else { color.scale(alpha) });
+                    cover[px] = 0;
+                }
+                px += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+fn inside(winding: i32, rule: Rule) -> bool {
+    match rule {
+        Rule::NonZero => winding != 0,
+        Rule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// Adds the horizontal coverage of `[a, b)` (layout units from the row's left) to `cover`, a pixel at a time.
+fn span(cover: &mut Vec<u32>, a: i32, b: i32) {
+    let limit = cover.len() as i32 * 64;
+    let (a, b) = (geom::max(a, 0), geom::min(b, limit));
+    if b <= a {
+        return;
+    }
+    let (pa, pb) = ((a >> 6) as usize, (b >> 6) as usize);
+    if pa == pb {
+        if pa < cover.len() {
+            cover[pa] += (b - a) as u32;
+        }
+        return;
+    }
+    if pa < cover.len() {
+        cover[pa] += (64 - (a & 63)) as u32;
+    }
+    let mut p = pa + 1;
+    while p < pb && p < cover.len() {
+        cover[p] += 64;
+        p += 1;
+    }
+    if pb < cover.len() {
+        cover[pb] += (b & 63) as u32;
+    }
+}
+
+/// Inserts `c` into `list`, kept in order of x.
+fn insert_sorted(list: &mut Vec<(i32, i32)>, c: (i32, i32)) {
+    list.push(c);
+    let mut i = list.len() - 1;
+    while i > 0 && list[i - 1].0 > list[i].0 {
+        list.swap(i - 1, i);
+        i -= 1;
+    }
+}
+
+fn clamped(p: Point) -> Point {
+    Point { x: geom::clamp32(p.x), y: geom::clamp32(p.y) }
+}
+
+fn manhattan(a: Point, b: Point) -> i64 {
+    (a.x as i64 - b.x as i64).abs() + (a.y as i64 - b.y as i64).abs()
+}
+
+/// The number of lines a curve whose control polygon is `length` layout units long is flattened to: one per two
+/// device pixels of length, between 1 and 64, so the flattened curve stays within a small fraction of a pixel.
+fn segments(length: i64) -> i64 {
+    let n = length / 128 + 1;
+    if n > 64 { 64 } else { n }
+}
+
+/// The point κ of the way from `a` to `k`, κ = 0.5523 (36195 / 65536).
+fn lerp_kappa(a: i32, k: i32) -> i32 {
+    geom::clamp(a as i64 + (k as i64 - a as i64) * 36195 / 65536)
+}
