@@ -9,12 +9,13 @@
 //! `revert` rolls back to the previous origin (the hint origin counting as author), `revert-layer` to the
 //! previous layer, `revert-rule` to the previous rule.
 
+use crate::attr::{self, Attributes, Replacement};
 use crate::decl::{Block, Declaration, Name};
 use crate::matching::{self, ElementState};
 use crate::media::{Env, MediaList};
 use crate::parse::Stream;
 use crate::props::{self, Specified, Wide};
-use crate::selector::{PseudoElement, Selectors, Specificity};
+use crate::selector::{Namespaces, PseudoElement, Selectors, Specificity};
 use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
 use crate::token::Kind;
@@ -765,17 +766,24 @@ const MAX_SUBSTITUTED: usize = 1048576;
 /// Own values are resolved in dependency order, pass by pass: a value is substituted once none of the values it
 /// refers to is still waiting. When a pass resolves nothing, the waiting values that lie on a cycle become
 /// invalid, which lets the others go on.
-pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)]) -> Vec<(Text, Text)> {
+pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs: &Attributes) -> Vec<(Text, Text)> {
     // Each name: its state. Waiting values hold their text; done ones their value, None for guaranteed-invalid.
     let mut names: Vec<Text> = Vec::new();
     let mut waiting: Vec<Option<Text>> = Vec::new();
     let mut done: Vec<Option<Text>> = Vec::new();
+    // Each name: the namespace prefixes of the style sheet its waiting value was declared in, for attr().
+    let mut spaces: Vec<Namespaces> = Vec::new();
     for (n, v) in parent.iter() {
         names.push(text::copy(n));
         waiting.push(None);
         done.push(Some(text::copy(v)));
+        spaces.push(Namespaces::none());
     }
     for (n, v) in own.iter() {
+        let space = match v {
+            Specified::Pending { ns, .. } => ns.clone(),
+            _ => Namespaces::none(),
+        };
         let (wait, value): (Option<Text>, Option<Text>) = match v {
             Specified::Pending { text: t, .. } => (Some(text::copy(t)), None),
             Specified::Wide(Wide::Initial) => (None, None),
@@ -794,6 +802,9 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)]) -> Ve
                     Some(t) => Some(text::copy(t)),
                     None => None,
                 };
+                if let Some(sp) = spaces.get_mut(k) {
+                    *sp = space.clone();
+                }
                 found = true;
             }
             k += 1;
@@ -802,6 +813,7 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)]) -> Ve
             names.push(text::copy(n));
             waiting.push(wait);
             done.push(value);
+            spaces.push(space);
         }
     }
     let count = names.len();
@@ -840,7 +852,12 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)]) -> Ve
             }
             if !blocked {
                 let known = known_values(&names, &waiting, &done);
-                let substituted = substitute(&text_k, &known);
+                let none = Namespaces::none();
+                let space = match spaces.get(k) {
+                    Some(sp) => sp,
+                    None => &none,
+                };
+                let substituted = substitute(&text_k, &known, space, attrs);
                 // A value that substitutes to a CSS-wide keyword acts as that keyword (CSS Variables 2 §3.2):
                 // initial makes it guaranteed-invalid, the others take the parent's value.
                 done[k] = match &substituted {
@@ -996,11 +1013,11 @@ fn references(value: &[u32]) -> Vec<Text> {
 /// Substitutes var() in a value: the value's text with every var() replaced by its custom property's value in
 /// `customs` or its fallback; None if a var() names a guaranteed-invalid custom property and has no fallback
 /// (a property's declaration is then invalid at computed-value time).
-pub fn substitute(value: &[u32], customs: &[(Text, Text)]) -> Option<Text> {
+pub fn substitute(value: &[u32], customs: &[(Text, Text)], ns: &Namespaces, attrs: &Attributes) -> Option<Text> {
     let s = Stream::new(value);
     let n = s.len();
     let mut out: Text = Vec::new();
-    if !substitute_range(&s, 0, n, &mut out, customs, MAX_VAR_DEPTH) || out.len() > MAX_SUBSTITUTED {
+    if !substitute_range(&s, 0, n, &mut out, customs, ns, attrs, MAX_VAR_DEPTH) || out.len() > MAX_SUBSTITUTED {
         return None;
     }
     Some(out)
@@ -1018,7 +1035,7 @@ fn custom_value<'a>(customs: &'a [(Text, Text)], name: &[u32]) -> Option<&'a Tex
 
 /// Copies `start..end` of `s` into `out` with each var() substituted from `customs`, nested blocks at most `depth`
 /// deep; false if substitution fails.
-fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, customs: &[(Text, Text)], depth: usize) -> bool {
+fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, customs: &[(Text, Text)], ns: &Namespaces, attrs: &Attributes, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
@@ -1051,7 +1068,7 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
                 None => match fallback {
                     Some((fa, fb)) => {
                         let mut f: Text = Vec::new();
-                        if !substitute_range(s, fa, fb, &mut f, customs, depth - 1) {
+                        if !substitute_range(s, fa, fb, &mut f, customs, ns, attrs, depth - 1) {
                             return false;
                         }
                         push_text(out, &text::trim(&f));
@@ -1063,13 +1080,33 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
             i = after;
             continue;
         }
+        if t.kind == Kind::Function && t.is_function(b"attr") {
+            // The text before this attr(), then what it is replaced with (CSS Values 5, "Attribute References").
+            push_text(out, &segment(s, copied_to, t.start));
+            let after = s.next(i);
+            let (a, b) = s.inside(i, end);
+            match attr::replacement(s, a, b, ns, attrs) {
+                Replacement::Text(v) => push_text(out, &v),
+                Replacement::Fallback(fa, fb) => {
+                    let mut f: Text = Vec::new();
+                    if !substitute_range(s, fa, fb, &mut f, customs, ns, attrs, depth - 1) {
+                        return false;
+                    }
+                    push_text(out, &text::trim(&f));
+                }
+                Replacement::Invalid => return false,
+            }
+            copied_to = if after < s.len() { s.toks[after].start } else if after > 0 && after - 1 < s.len() { s.toks[after - 1].end } else { s.source.len() };
+            i = after;
+            continue;
+        }
         let n = s.next(i);
         if t.kind == Kind::Function || t.kind == Kind::OpenParen || t.kind == Kind::OpenSquare || t.kind == Kind::OpenCurly {
-            // A block or function may hold var() inside: descend.
+            // A block or function may hold var() or attr() inside: descend.
             let mut has = false;
             let mut j = i + 1;
             while j < n && j < s.len() {
-                if s.toks[j].is_function(b"var") {
+                if s.toks[j].is_function(b"var") || s.toks[j].is_function(b"attr") {
                     has = true;
                 }
                 j += 1;
@@ -1078,7 +1115,7 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
                 // Up to and including the opening token.
                 push_text(out, &segment(s, copied_to, t.end));
                 let (a, b) = s.inside(i, end);
-                if !substitute_range(s, a, b, out, customs, depth - 1) {
+                if !substitute_range(s, a, b, out, customs, ns, attrs, depth - 1) {
                     return false;
                 }
                 // The closing token, if there is one.

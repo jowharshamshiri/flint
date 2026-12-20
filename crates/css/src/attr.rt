@@ -1,0 +1,463 @@
+//! The `attr()` notation (CSS Values 5, "Attribute References"): an arbitrary substitution function, replaced at
+//! computed-value time by an attribute of the element the style applies to (its originating element, for a
+//! pseudo-element), or by its fallback.
+//!
+//! `attr() = attr( <attr-name> <attr-type>? , <declaration-value>? )`, where `<attr-name>` is
+//! `[ <ident-token>? '|' ]? <ident-token>` with nothing between its parts and `<attr-type>` is
+//! `type( <syntax> ) | raw-string | number | <attr-unit>`.
+
+use crate::parse::Stream;
+use crate::selector::Namespaces;
+use crate::text::{self, Text};
+use crate::token::Kind;
+use crate::values::{self, Range, Value, P};
+use std::vec::Vec;
+
+/// An element's attributes as `attr()` reads them: each its namespace (None for the null namespace), local name
+/// and value. `html` says that names in the null namespace match ASCII case-insensitively, as attribute
+/// selectors match on an HTML element in an HTML document.
+#[derive(Clone, Drop)]
+pub struct Attributes {
+    pub html: bool,
+    pub list: Vec<(Option<Text>, Text, Text)>,
+}
+
+impl Attributes {
+    pub fn none() -> Attributes {
+        Attributes { html: false, list: Vec::new() }
+    }
+
+    /// The value of the attribute named `local` in namespace `ns`.
+    pub fn get(&self, ns: &Option<Text>, local: &[u32]) -> Option<&Text> {
+        for (n, l, v) in self.list.iter() {
+            let same_ns = match (ns, n) {
+                (None, None) => true,
+                (Some(a), Some(b)) => text::same(a, b),
+                _ => false,
+            };
+            if !same_ns {
+                continue;
+            }
+            let same_name = if ns.is_none() && self.html { text::same_ignoring_case(l, local) } else { text::same(l, local) };
+            if same_name {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// The data types a `type()` syntax may name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataType {
+    Length,
+    Number,
+    Integer,
+    Percentage,
+    LengthPercentage,
+    Color,
+    String,
+    Angle,
+    Time,
+    CustomIdent,
+}
+
+/// A component of a `type()` syntax: a data type or a keyword, once, as a space-separated list (`+`) or as a
+/// comma-separated one (`#`).
+#[derive(Clone, Drop)]
+struct Component {
+    data: Option<DataType>,
+    keyword: Text,
+    multiplier: u8,
+}
+
+/// What an `attr()` turns its attribute into.
+#[derive(Clone, Drop)]
+enum Type {
+    /// A CSS string of the attribute's literal value: no `<attr-type>`, or `raw-string`.
+    RawString { omitted: bool },
+    /// A `<number>`.
+    Number,
+    /// A number with the unit given (`%` for a percentage).
+    Unit(Text),
+    /// A `<unit>` that is no known unit: it always falls back.
+    UnknownUnit,
+    /// The attribute's value parsed as CSS, matching one of the components; `*` takes any value.
+    Syntax { any: bool, components: Vec<Component> },
+}
+
+/// The arguments of an `attr()`.
+#[derive(Clone, Drop)]
+struct Args {
+    namespace: Option<Text>,
+    local: Text,
+    kind: Type,
+    /// The fallback's tokens, if a comma was given (possibly nothing after it).
+    fallback: Option<(usize, usize)>,
+}
+
+/// Whether the tokens `start..end` hold an `attr()` function at any depth.
+pub fn has_attr(s: &Stream, start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end && i < s.len() {
+        match s.tok(i) {
+            Some(t) => {
+                if t.kind == Kind::Function && t.is_function(b"attr") {
+                    return true;
+                }
+            }
+            None => return false,
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether every `attr()` in `start..end` has valid arguments, its namespace prefix one `ns` declares: the
+/// declaration that holds it is then valid at parse time and parsed once its `attr()`s are substituted.
+pub fn all_valid(s: &Stream, start: usize, end: usize, ns: &Namespaces) -> bool {
+    let mut i = start;
+    while i < end && i < s.len() {
+        let t = match s.tok(i) {
+            Some(t) => t,
+            None => return false,
+        };
+        if t.kind == Kind::Function && t.is_function(b"attr") {
+            let (a, b) = s.inside(i, end);
+            if args(s, a, b, ns).is_none() {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The arguments of an `attr()` whose arguments are `a..b`; None if they are invalid.
+fn args(s: &Stream, a: usize, b: usize, ns: &Namespaces) -> Option<Args> {
+    let pieces = s.split_commas(a, b);
+    let (n0, n1) = match pieces.first() {
+        Some(p) => *p,
+        None => return None,
+    };
+    // The arguments are <declaration-value>s: no top-level `;` or `!`.
+    let mut j = a;
+    while j < b {
+        let t = s.tok(j)?;
+        if t.kind == Kind::Semicolon || t.is_delim(0x21) {
+            return None;
+        }
+        let n = s.next(j);
+        j = if n > j { n } else { j + 1 };
+    }
+    let mut i = s.skip_ws(n0, n1);
+    let (namespace, local, after) = name(s, i, n1, ns)?;
+    i = s.skip_ws(after, n1);
+    let kind = if i >= n1 {
+        Type::RawString { omitted: true }
+    } else {
+        let (k, after) = attr_type(s, i, n1)?;
+        if !s.is_blank(after, n1) {
+            return None;
+        }
+        k
+    };
+    let fallback = match pieces.get(1) {
+        Some(&(fa, _)) => Some((fa, b)),
+        None => None,
+    };
+    Some(Args { namespace, local, kind, fallback })
+}
+
+/// `<attr-name>` from token `i`: its namespace, local name and the token after it; None if it is invalid, or if
+/// its prefix is not one `ns` declares (CSS Namespaces 3 §5). `|name` is a name in no namespace.
+fn name(s: &Stream, i: usize, end: usize, ns: &Namespaces) -> Option<(Option<Text>, Text, usize)> {
+    let first = s.tok(i)?;
+    if i >= end {
+        return None;
+    }
+    if first.is_delim(0x7C) {
+        let k = s.next(i);
+        let t = s.tok(k)?;
+        if k >= end || t.kind != Kind::Ident {
+            return None;
+        }
+        return Some((None, text::copy(&t.value), s.next(k)));
+    }
+    if first.kind != Kind::Ident {
+        return None;
+    }
+    let k = s.next(i);
+    let bar = match s.tok(k) {
+        Some(t) => k < end && t.is_delim(0x7C),
+        None => false,
+    };
+    if !bar {
+        return Some((None, text::copy(&first.value), k));
+    }
+    let m = s.next(k);
+    let t = s.tok(m)?;
+    if m >= end || t.kind != Kind::Ident {
+        return None;
+    }
+    let url = ns.lookup(&first.value)?;
+    Some((Some(url), text::copy(&t.value), s.next(m)))
+}
+
+/// `<attr-type>` from token `i`, and the token after it.
+fn attr_type(s: &Stream, i: usize, end: usize) -> Option<(Type, usize)> {
+    let t = s.tok(i)?;
+    if t.kind == Kind::Function && t.is_function(b"type") {
+        let (a, b) = s.inside(i, end);
+        let kind = syntax(s, a, b)?;
+        return Some((kind, s.next(i)));
+    }
+    if t.is_delim(0x25) {
+        return Some((Type::Unit(text::ascii(b"%")), s.next(i)));
+    }
+    if t.kind != Kind::Ident {
+        return None;
+    }
+    if text::is_ignoring_case(&t.value, b"raw-string") {
+        return Some((Type::RawString { omitted: false }, s.next(i)));
+    }
+    if text::is_ignoring_case(&t.value, b"number") {
+        return Some((Type::Number, s.next(i)));
+    }
+    // Any other ident is an <attr-unit>: a unit that is not known triggers fallback rather than invalidating.
+    let kind = match values::unit_of(&text::lowercase(&t.value)) {
+        Some(_) => Type::Unit(text::lowercase(&t.value)),
+        None => Type::UnknownUnit,
+    };
+    Some((kind, s.next(i)))
+}
+
+/// A `type()` syntax in `a..b`: `*`, or components joined by `|`, each a `<data-type>` or a keyword, with an
+/// optional `+` or `#` multiplier (CSS Properties and Values API 1 §5.1, as CSS Values 5 takes it).
+fn syntax(s: &Stream, a: usize, b: usize) -> Option<Type> {
+    let i = s.skip_ws(a, b);
+    let first = s.tok(i)?;
+    if i < b && first.is_delim(0x2A) && s.is_blank(s.next(i), b) {
+        return Some(Type::Syntax { any: true, components: Vec::new() });
+    }
+    let mut components: Vec<Component> = Vec::new();
+    let mut i = i;
+    let mut fuel = b.saturating_sub(a).saturating_add(1);
+    while fuel > 0 {
+        fuel -= 1;
+        i = s.skip_ws(i, b);
+        let t = s.tok(i)?;
+        if i >= b {
+            return None;
+        }
+        let (data, keyword, after) = if t.is_delim(0x3C) {
+            let k = s.next(i);
+            let id = s.tok(k)?;
+            let close = s.next(k);
+            let c = s.tok(close)?;
+            if k >= b || close >= b || id.kind != Kind::Ident || !c.is_delim(0x3E) {
+                return None;
+            }
+            (Some(data_type(&id.value)?), Vec::new(), s.next(close))
+        } else if t.kind == Kind::Ident {
+            (None, text::copy(&t.value), s.next(i))
+        } else {
+            return None;
+        };
+        let mut multiplier: u8 = 0;
+        let mut next = after;
+        if let Some(m) = s.tok(after) {
+            if after < b && m.is_delim(0x2B) {
+                multiplier = 1;
+                next = s.next(after);
+            } else if after < b && m.is_delim(0x23) {
+                multiplier = 2;
+                next = s.next(after);
+            }
+        }
+        components.push(Component { data, keyword, multiplier });
+        let j = s.skip_ws(next, b);
+        if j >= b {
+            return Some(Type::Syntax { any: false, components });
+        }
+        match s.tok(j) {
+            Some(bar) => {
+                if !bar.is_delim(0x7C) {
+                    return None;
+                }
+            }
+            None => return None,
+        }
+        i = s.next(j);
+    }
+    None
+}
+
+fn data_type(name: &[u32]) -> Option<DataType> {
+    let names: [(&[u8], DataType); 10] = [
+        (b"length", DataType::Length),
+        (b"number", DataType::Number),
+        (b"integer", DataType::Integer),
+        (b"percentage", DataType::Percentage),
+        (b"length-percentage", DataType::LengthPercentage),
+        (b"color", DataType::Color),
+        (b"string", DataType::String),
+        (b"angle", DataType::Angle),
+        (b"time", DataType::Time),
+        (b"custom-ident", DataType::CustomIdent),
+    ];
+    for (n, d) in names.iter() {
+        if text::is(name, n) {
+            return Some(*d);
+        }
+    }
+    None
+}
+
+/// What an `attr()` is replaced with.
+pub enum Replacement {
+    /// This text.
+    Text(Text),
+    /// Its fallback, the tokens in this range, once they are substituted in turn.
+    Fallback(usize, usize),
+    /// The guaranteed-invalid value.
+    Invalid,
+}
+
+/// What the `attr()` whose arguments are `a..b` is replaced with, from `attrs` and the prefixes `ns` declares.
+pub fn replacement(s: &Stream, a: usize, b: usize, ns: &Namespaces, attrs: &Attributes) -> Replacement {
+    let args = match args(s, a, b, ns) {
+        Some(x) => x,
+        None => return Replacement::Invalid,
+    };
+    let typed = match attrs.get(&args.namespace, &args.local) {
+        Some(v) => typed_value(&args.kind, v),
+        None => None,
+    };
+    if let Some(t) = typed {
+        return Replacement::Text(t);
+    }
+    match args.fallback {
+        Some((fa, fb)) => Replacement::Fallback(fa, fb),
+        // With no <attr-type>, the fallback defaults to the empty string; otherwise to the guaranteed-invalid
+        // value.
+        None => match args.kind {
+            Type::RawString { omitted: true } => Replacement::Text(text::ascii(b"\"\"")),
+            _ => Replacement::Invalid,
+        },
+    }
+}
+
+/// The attribute's value `v` as the type asks: None if it does not parse so (and the fallback is used).
+fn typed_value(kind: &Type, v: &[u32]) -> Option<Text> {
+    match kind {
+        Type::RawString { .. } => {
+            let mut out: Text = Vec::new();
+            crate::selector::write_string(&mut out, v);
+            Some(out)
+        }
+        Type::UnknownUnit => None,
+        Type::Number | Type::Unit(_) => {
+            let s = Stream::new(v);
+            let n = s.len();
+            let i = s.skip_ws(0, n);
+            let t = s.tok(i)?;
+            if t.kind != Kind::Number || !s.is_blank(s.next(i), n) {
+                return None;
+            }
+            let mut out: Text = Vec::new();
+            let mut k = t.start;
+            while k < t.end && k < v.len() {
+                out.push(v[k]);
+                k += 1;
+            }
+            if let Type::Unit(u) = kind {
+                text::push_all(&mut out, u);
+            }
+            Some(out)
+        }
+        Type::Syntax { any, components } => {
+            let s = Stream::new(v);
+            let n = s.len();
+            let a = s.skip_ws(0, n);
+            let b = s.trim_end(a, n);
+            if *any {
+                if s.is_blank(a, b) {
+                    return None;
+                }
+                return Some(text::trim(v));
+            }
+            for c in components.iter() {
+                if matches(&s, a, b, c) {
+                    return Some(text::trim(v));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Whether the tokens `a..b` match component `c`.
+fn matches(s: &Stream, a: usize, b: usize, c: &Component) -> bool {
+    if c.multiplier == 2 {
+        let pieces = s.split_commas(a, b);
+        if pieces.len() == 0 {
+            return false;
+        }
+        for &(pa, pb) in pieces.iter() {
+            if !one_or_more(s, pa, pb, c, false) {
+                return false;
+            }
+        }
+        return true;
+    }
+    one_or_more(s, a, b, c, c.multiplier == 1)
+}
+
+/// Whether `a..b` is one value of `c`'s type, or (when `many`) one or more separated by spaces.
+fn one_or_more(s: &Stream, a: usize, b: usize, c: &Component, many: bool) -> bool {
+    let mut p = P::new(s, a, b);
+    let mut v = Value::new();
+    let mut count: usize = 0;
+    let mut fuel = b.saturating_sub(a).saturating_add(1);
+    while !p.done() && fuel > 0 {
+        fuel -= 1;
+        if !one(&mut p, &mut v, c) {
+            return false;
+        }
+        count = count.saturating_add(1);
+        if !many {
+            break;
+        }
+    }
+    count > 0 && p.done()
+}
+
+fn one(p: &mut P, v: &mut Value, c: &Component) -> bool {
+    match c.data {
+        None => match p.peek() {
+            Some(t) => {
+                if t.kind == Kind::Ident && text::same(&t.value, &c.keyword) {
+                    p.bump();
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        },
+        Some(DataType::Length) => p.length(v, Range::All),
+        Some(DataType::Number) => p.number(v, Range::All, false),
+        Some(DataType::Integer) => p.number(v, Range::All, true),
+        Some(DataType::Percentage) => p.percentage(v, Range::All),
+        Some(DataType::LengthPercentage) => p.length_percentage(v, Range::All),
+        Some(DataType::Color) => p.color(v),
+        Some(DataType::String) => p.string(v),
+        Some(DataType::Angle) => p.angle(v),
+        Some(DataType::Time) => p.time(v, Range::All),
+        Some(DataType::CustomIdent) => {
+            let none: [&[u8]; 0] = [];
+            p.custom_ident(v, &none)
+        }
+    }
+}
