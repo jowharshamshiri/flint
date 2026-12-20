@@ -1589,7 +1589,13 @@ fn finish_line<F: Fonts + Drop>(
     let mut held: Vec<Option<(i32, i32)>> = Vec::new();
     held.push(if quirks { Some((geom::sub(0, strut_a), strut_d)) } else { None });
     let mut shifts: Vec<i32> = Vec::new();
-    let mut aligned_top_bottom: Vec<(usize, bool, i32)> = Vec::new();
+    // Pieces aligned to the line's top or bottom: index, whether top, height, and their baseline below their top.
+    let mut aligned_top_bottom: Vec<(usize, bool, i32, i32)> = Vec::new();
+    // For each of those that is an inline box, its aligned subtree (CSS 2 §10.8): its own shift, and the extent of
+    // it and its contents above and below its baseline, which make its height instead of the baseline group's.
+    let mut subtrees: Vec<(i32, i32, i32)> = Vec::new();
+    // By nesting level, the innermost top- or bottom-aligned inline box the level is inside, if any.
+    let mut inside: Vec<Option<usize>> = Vec::new();
     let mut pi = 0;
     while pi < built.pieces.len() {
         let (parent_shift, parent_metrics, parent_style_id) = match stack.last() {
@@ -1604,6 +1610,10 @@ fn finish_line<F: Fonts + Drop>(
             Some(p) => *p,
             None => break,
         };
+        let within = match inside.last() {
+            Some(w) => *w,
+            None => None,
+        };
         match piece {
             Piece::Open { id, .. } => {
                 let s = ctx.style(id).clone();
@@ -1613,8 +1623,14 @@ fn finish_line<F: Fonts + Drop>(
                 let (mg, bd, pd) = ctx.edges(id, 0);
                 let vertical_edges = mg[TOP] != 0 || mg[BOTTOM] != 0 || bd[TOP] != 0 || bd[BOTTOM] != 0 || pd[TOP] != 0 || pd[BOTTOM] != 0;
                 let mut pending: Option<(i32, i32)> = None;
+                let mut level = within;
                 match special {
-                    Some(top) => aligned_top_bottom.push((pi, top, geom::add(a, d))),
+                    Some(top) => {
+                        level = Some(subtrees.len());
+                        aligned_top_bottom.push((pi, top, geom::add(a, d), a));
+                        subtrees.push((sh, geom::sub(0, a), d));
+                    }
+                    None if within.is_some() => extend(&mut subtrees, within, sh, a, d),
                     None => {
                         if quirks && !vertical_edges {
                             pending = Some((geom::sub(sh, a), geom::add(sh, d)));
@@ -1626,10 +1642,12 @@ fn finish_line<F: Fonts + Drop>(
                 }
                 held.push(pending);
                 stack.push((id, sh, m));
+                inside.push(level);
                 shifts.push(sh);
             }
             Piece::Close { .. } => {
                 stack.pop();
+                inside.pop();
                 if held.len() > 1 {
                     held.pop();
                 }
@@ -1639,7 +1657,11 @@ fn finish_line<F: Fonts + Drop>(
                 let s = ctx.style(owner).clone();
                 let m = style_metrics(ctx.fonts, &s);
                 let (a, d) = leading_box(&m, &s);
-                if !quirks || has_visible(ifc, ta, tb) {
+                if within.is_some() {
+                    if !quirks || has_visible(ifc, ta, tb) {
+                        extend(&mut subtrees, within, parent_shift, a, d);
+                    }
+                } else if !quirks || has_visible(ifc, ta, tb) {
                     lo = geom::min(lo, geom::sub(parent_shift, a));
                     hi = geom::max(hi, geom::add(parent_shift, d));
                     // Text releases what the box that directly contains it held back.
@@ -1659,7 +1681,8 @@ fn finish_line<F: Fonts + Drop>(
                 let m = style_metrics(ctx.fonts, &s);
                 let (sh, special) = shift_for(&s.vertical_align, parent_shift, &parent_metrics, parent_size, &m, base, geom::sub(h, base), h);
                 match special {
-                    Some(top) => aligned_top_bottom.push((pi, top, h)),
+                    Some(top) => aligned_top_bottom.push((pi, top, h, base)),
+                    None if within.is_some() => extend(&mut subtrees, within, sh, base, geom::sub(h, base)),
                     None => {
                         lo = geom::min(lo, geom::sub(sh, base));
                         hi = geom::max(hi, geom::sub(geom::add(sh, h), base));
@@ -1692,21 +1715,54 @@ fn finish_line<F: Fonts + Drop>(
         lo = 0;
         hi = 0;
     }
+    // An aligned inline box is as tall as its aligned subtree, its baseline that far below the subtree's top.
+    let mut k = 0;
+    let mut sub_index: usize = 0;
+    while k < aligned_top_bottom.len() {
+        if let Some(entry) = aligned_top_bottom.get_mut(k) {
+            if let Some(Piece::Open { .. }) = built.pieces.get(entry.0) {
+                if let Some(&(_, sub_lo, sub_hi)) = subtrees.get(sub_index) {
+                    entry.2 = geom::sub(sub_hi, sub_lo);
+                    entry.3 = geom::sub(0, sub_lo);
+                }
+                sub_index = sub_index.saturating_add(1);
+            }
+        }
+        k += 1;
+    }
     // Top- and bottom-aligned boxes may make the line taller.
-    for &(_, _, h) in aligned_top_bottom.iter() {
+    for &(_, _, h, _) in aligned_top_bottom.iter() {
         if geom::sub(hi, lo) < h {
             hi = geom::add(lo, h);
         }
     }
     let baseline = geom::sub(line_y, lo);
     let line_bottom = geom::sub(geom::add(line_y, hi), lo);
-    for &(i, top, h) in aligned_top_bottom.iter() {
-        // The shift that puts the box's top at the line's top, or its bottom at the line's bottom.
-        let base = match built.pieces.get(i) {
-            Some(Piece::Atomic { id, .. }) => atomic_extent(ctx, *id).1,
-            _ => h,
-        };
-        geom::put(&mut shifts, i, if top { geom::add(lo, base) } else { geom::add(geom::sub(hi, h), base) });
+    for &(i, top, h, base) in aligned_top_bottom.iter() {
+        // The shift that puts the box's top at the line's top, or its bottom at the line's bottom; what an inline
+        // box holds moves with it (CSS 2 §10.8).
+        let new_shift = if top { geom::add(lo, base) } else { geom::add(geom::sub(hi, h), base) };
+        let delta = geom::sub(new_shift, geom::at(&shifts, i));
+        geom::put(&mut shifts, i, new_shift);
+        if let Some(Piece::Open { id, .. }) = built.pieces.get(i) {
+            let opened = *id;
+            let mut j = i.saturating_add(1);
+            let mut depth: usize = 0;
+            while j < built.pieces.len() {
+                match built.pieces.get(j) {
+                    Some(Piece::Open { .. }) => depth = depth.saturating_add(1),
+                    Some(Piece::Close { id, .. }) => {
+                        if depth == 0 && *id == opened {
+                            break;
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                geom::grow(&mut shifts, j, delta as i64);
+                j += 1;
+            }
+        }
     }
     // Place the pieces.
     let mut items: Vec<LineItem> = Vec::new();
@@ -1846,6 +1902,18 @@ fn finish_line<F: Fonts + Drop>(
         }
     }
     Line { rect: Rect { x0: left, y0: line_y, x1: geom::add(left, avail), y1: line_bottom }, baseline, items }
+}
+
+/// Extends aligned subtree `within` by a box `shift` from the line's baseline reaching `above` over and `below`
+/// under its own baseline.
+fn extend(subtrees: &mut Vec<(i32, i32, i32)>, within: Option<usize>, shift: i32, above: i32, below: i32) {
+    if let Some(k) = within {
+        if let Some(t) = subtrees.get_mut(k) {
+            let rel = geom::sub(shift, t.0);
+            t.1 = geom::min(t.1, geom::sub(rel, above));
+            t.2 = geom::max(t.2, geom::add(rel, below));
+        }
+    }
 }
 
 /// An x on the line: `x` from its start at `x0`, moved by `extra` that justification added before it.
