@@ -361,7 +361,7 @@ normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md
 | `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
 | `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
 | `js_math` | the Math functions on double bits, typed array float conversions, `sum_precise`, `Random` |
-| `js` | `Agent::new()`; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
+| `js` | `Agent::new()`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; `set_current_time(milliseconds)`, the time Date reads; `install_test262_host()` (Test262's `print` and `$262`, for a Test262 runner only) and `take_printed()`; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
 
 ### Modules
 

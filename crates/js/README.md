@@ -42,6 +42,13 @@ mapping, normalization and localeCompare come from `js_string`; RegExp's matchin
 the task's fuel; Date's arithmetic, forms and parser from `js_date`; Number's conversions from `js_bigint`; and Math's
 functions from `js_math`. The others of F05 (Array, ArrayBuffer, the typed arrays and DataView) are not installed yet.
 
+`host262` is not a family of the realm: it is Test262's host-defined `print` and `$262` (`createRealm`, `evalScript`,
+`gc`, `global`), which only a Test262 runner installs, with `install_test262_host`.
+
+A builtin runs in its own realm: `call` and `construct` make the builtin's realm current while it runs, so
+`self.intrinsic(...)` and the errors it throws are its realm's. A prototype a constructor falls back to comes from
+new.target's realm (`prototype_from_constructor`, GetFunctionRealm).
+
 ### Rules every builtin keeps
 
 - **The spec's steps, in order.** Each function follows ECMA-262 2026's algorithm step by step (the pinned text is

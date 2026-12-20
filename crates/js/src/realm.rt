@@ -1,4 +1,6 @@
-//! The realm's intrinsics (ECMA-262 §9.3, table 6) and the errors the engine throws.
+//! The agent's realms (ECMA-262 §9.3) and their intrinsics (table 6), and the errors the engine throws. Each realm
+//! has its own intrinsics and global object; the current realm is the running function's, and objects record the
+//! realm they were made in.
 
 use crate::agent::{Abrupt, Agent, Completion};
 use crate::object::Kind;
@@ -6,7 +8,7 @@ use crate::property::{Property, Slot};
 use crate::value::Value;
 use std::vec::Vec;
 
-/// The intrinsics the engine itself refers to, by their index in `Agent::intrinsics`.
+/// The intrinsics the engine itself refers to, by their index in each of `Agent::realms`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Intrinsic {
     ObjectPrototype,
@@ -96,11 +98,81 @@ pub enum ErrorKind {
 }
 
 impl Agent {
+    /// The current realm's intrinsic `which`.
     pub fn intrinsic(&self, which: Intrinsic) -> Value {
-        match self.intrinsics.get(which as usize) {
-            Some(&value) => value,
+        self.realm_intrinsic(self.realm, which)
+    }
+
+    /// Realm `realm`'s intrinsic `which`.
+    pub fn realm_intrinsic(&self, realm: u32, which: Intrinsic) -> Value {
+        match self.realms.get(realm as usize) {
+            Some(intrinsics) => match intrinsics.get(which as usize) {
+                Some(&value) => value,
+                None => Value::Undefined,
+            },
             None => Value::Undefined,
         }
+    }
+
+    /// The realm an object was made in.
+    pub fn object_realm(&self, value: Value) -> Completion<u32> {
+        let Value::Object(o) = value else { return Err(Abrupt::Defect) };
+        match self.heap.object(o) {
+            Some(object) => Ok(object.realm),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// GetFunctionRealm (§7.3.24): a bound function's and a proxy's are their target's, down the chain; a revoked
+    /// proxy's is a TypeError.
+    pub fn function_realm(&mut self, function: Value) -> Completion<u32> {
+        let mut at = function;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            self.charge(1)?;
+            let Value::Object(o) = at else { return Ok(self.realm) };
+            let next = match self.heap.object(o) {
+                Some(object) => match &object.kind {
+                    Kind::Bound(bound) => bound.target,
+                    Kind::Proxy(slots) => {
+                        if slots.handler == Value::Null {
+                            return Err(self.error(ErrorKind::Type, b"Cannot get the realm of a revoked proxy"));
+                        }
+                        slots.target
+                    }
+                    _ => return Ok(object.realm),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            at = next;
+            steps += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// Makes `realm` the current realm, for the host to run code in it: the realm current before.
+    pub fn enter_realm(&mut self, realm: u32) -> Completion<u32> {
+        if realm as usize >= self.realms.len() {
+            return Err(Abrupt::Defect);
+        }
+        let before = self.realm;
+        self.realm = realm;
+        Ok(before)
+    }
+
+    /// CreateRealm, CreateIntrinsics and SetDefaultGlobalBindings (§9.3.1 to §9.3.3) for another realm of the
+    /// agent, which shares its well-known symbols: the new realm.
+    pub fn create_realm(&mut self) -> Completion<u32> {
+        let mut intrinsics: Vec<Value> = Vec::new();
+        intrinsics.resize(INTRINSICS, Value::Undefined);
+        let Ok(realm) = u32::try_from(self.realms.len()) else { return Err(Abrupt::Defect) };
+        self.realms.push(intrinsics);
+        let before = self.realm;
+        self.realm = realm;
+        let made = self.make_realm(Some(before));
+        self.realm = before;
+        made?;
+        Ok(realm)
     }
 
     /// A new error object of `kind` with the message `message` (§20.5.6.1.1 steps 3 to 4), as the abrupt
@@ -198,11 +270,14 @@ impl Agent {
     pub fn new() -> Completion<Agent> {
         let mut intrinsics: Vec<Value> = Vec::new();
         intrinsics.resize(INTRINSICS, Value::Undefined);
+        let mut realms: Vec<Vec<Value>> = Vec::new();
+        realms.push(intrinsics);
         let mut agent = Agent {
             heap: crate::heap::Heap::new(),
             atoms: crate::atom::Atoms::new(),
             units: Vec::new(),
-            intrinsics,
+            realms,
+            realm: 0,
             frames: Vec::new(),
             fuel: crate::agent::FUEL,
             roots: Vec::new(),
@@ -216,14 +291,17 @@ impl Agent {
             symbol_registry: Vec::new(),
             random: js_math::Random::new(crate::builtins::math::DEFAULT_SEED),
             now: crate::value::ZERO_BITS,
+            printed: Vec::new(),
         };
-        agent.make_realm()?;
+        agent.make_realm(None)?;
         Ok(agent)
     }
 
     pub fn set_intrinsic(&mut self, which: Intrinsic, value: Value) {
-        if let Some(slot) = self.intrinsics.get_mut(which as usize) {
-            *slot = value;
+        if let Some(intrinsics) = self.realms.get_mut(self.realm as usize) {
+            if let Some(slot) = intrinsics.get_mut(which as usize) {
+                *slot = value;
+            }
         }
     }
 
@@ -240,7 +318,9 @@ impl Agent {
         Ok(function)
     }
 
-    fn make_realm(&mut self) -> Completion<()> {
+    /// Makes the current realm's intrinsics and global object; a realm after the first takes the well-known
+    /// symbols of `symbols_from`, as the agent has one set of them (§6.1.5.1).
+    fn make_realm(&mut self, symbols_from: Option<u32>) -> Completion<()> {
         use crate::builtin::Builtin;
         // The well-known symbols, described "Symbol.name".
         let symbols: [(Intrinsic, &[u8]); 13] = [
@@ -259,8 +339,13 @@ impl Agent {
             (Intrinsic::SymbolUnscopables, b"Symbol.unscopables"),
         ];
         for &(which, description) in &symbols {
-            let Value::String(d) = self.ascii(description)? else { return Err(Abrupt::Defect) };
-            let symbol = self.symbol(Some(d), false)?;
+            let symbol = match symbols_from {
+                Some(realm) => self.realm_intrinsic(realm, which),
+                None => {
+                    let Value::String(d) = self.ascii(description)? else { return Err(Abrupt::Defect) };
+                    self.symbol(Some(d), false)?
+                }
+            };
             self.set_intrinsic(which, symbol);
         }
         let object_prototype = self.ordinary(Value::Null)?;
