@@ -1,0 +1,1600 @@
+//! The Array constructor, Array.prototype and the Array Iterators (ECMA-262 §23.1), with the abstract operations
+//! they share: ArrayCreate, ArraySpeciesCreate, IsConcatSpreadable, FindViaPredicate, FlattenIntoArray,
+//! SortIndexedProperties and CompareArrayElements, and ArraySetLength's conversion of the new length (§10.4.2.4).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::object::Kind;
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+/// 2^53 - 1, the largest length an array-like has (§7.1.20 ToLength).
+pub const MAX_SAFE_LENGTH: u64 = 9_007_199_254_740_991;
+
+/// 2^32 - 1, the largest length of an Array (§10.4.2).
+pub const MAX_ARRAY_LENGTH: u64 = 4_294_967_295;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArrayFn {
+    Constructor,
+    From,
+    IsArray,
+    Of,
+    Species,
+    At,
+    Concat,
+    CopyWithin,
+    Entries,
+    Every,
+    Fill,
+    Filter,
+    Find,
+    FindIndex,
+    FindLast,
+    FindLastIndex,
+    Flat,
+    FlatMap,
+    ForEach,
+    Includes,
+    IndexOf,
+    Join,
+    Keys,
+    LastIndexOf,
+    Map,
+    Pop,
+    Push,
+    Reduce,
+    ReduceRight,
+    Reverse,
+    Shift,
+    Slice,
+    Some,
+    Sort,
+    Splice,
+    ToLocaleString,
+    ToReversed,
+    ToSorted,
+    ToSpliced,
+    ToString,
+    Unshift,
+    With,
+}
+
+/// IsConstructor of the family's functions: Array alone.
+pub fn is_constructor(f: ArrayFn) -> bool {
+    f == ArrayFn::Constructor
+}
+
+/// An Array Iterator's [[ArrayLikeIterationKind]] (§23.1.5.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IterationKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+/// The result of ToIntegerOrInfinity (§7.1.5) as a sign and a magnitude. The magnitude saturates at u64::MAX, which
+/// stands for the infinities and for every integer past any length an object can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Integer {
+    pub negative: bool,
+    pub magnitude: u64,
+}
+
+impl Integer {
+    pub fn zero() -> Integer {
+        Integer { negative: false, magnitude: 0 }
+    }
+
+    /// The index the integer names in a list of `len` elements, as the relative-index steps of slice, splice,
+    /// fill and their kin compute it: from the end when negative (but not below 0), and at most `len`.
+    pub fn relative_to(&self, len: u64) -> u64 {
+        if self.negative {
+            if self.magnitude >= len { 0 } else { len - self.magnitude }
+        } else if self.magnitude < len {
+            self.magnitude
+        } else {
+            len
+        }
+    }
+
+    /// The integer clamped between 0 and `limit` (splice's and toSpliced's counts).
+    pub fn clamp(&self, limit: u64) -> u64 {
+        if self.negative {
+            0
+        } else if self.magnitude < limit {
+            self.magnitude
+        } else {
+            limit
+        }
+    }
+
+    /// The index `at` and `with` read: the integer itself when not negative, else counted from `len`; None when it
+    /// falls outside the list.
+    pub fn index_in(&self, len: u64) -> Option<u64> {
+        if self.negative {
+            if self.magnitude > len {
+                return None;
+            }
+            Some(len - self.magnitude)
+        } else if self.magnitude < len {
+            Some(self.magnitude)
+        } else {
+            None
+        }
+    }
+}
+
+/// ToIntegerOrInfinity of a Number's bits.
+pub fn integer_parts(bits: u64) -> Integer {
+    let n = crate::number::integer_or_infinity(bits);
+    if crate::value::is_zero(n) {
+        return Integer::zero();
+    }
+    let negative = n & crate::value::SIGN_BIT != 0;
+    let magnitude_bits = n % crate::value::SIGN_BIT;
+    if !crate::value::is_finite(magnitude_bits) {
+        return Integer { negative, magnitude: u64::MAX };
+    }
+    let magnitude = match crate::value::to_i64_exact(magnitude_bits) {
+        Some(v) => if v >= 0 { v as u64 } else { u64::MAX },
+        None => u64::MAX,
+    };
+    Integer { negative, magnitude }
+}
+
+/// Whether a Number's bits are positive (more than +0, and not NaN).
+fn is_positive(bits: u64) -> bool {
+    !crate::value::is_nan(bits) && !crate::value::is_zero(bits) && bits & crate::value::SIGN_BIT == 0
+}
+
+/// Whether a Number's bits are negative (less than -0, and not NaN).
+pub fn is_negative(bits: u64) -> bool {
+    !crate::value::is_nan(bits) && !crate::value::is_zero(bits) && bits & crate::value::SIGN_BIT != 0
+}
+
+/// The Number value of an index or length.
+pub fn number_of(n: u64) -> Value {
+    Value::Number(crate::value::from_u64(n))
+}
+
+/// -1 as a Number.
+fn minus_one() -> Value {
+    Value::Number(crate::value::ONE_BITS | crate::value::SIGN_BIT)
+}
+
+/// The lexicographic order of two strings' code units (IsLessThan of two Strings, §7.2.13 step 3).
+pub fn code_units_less(x: &[u16], y: &[u16]) -> bool {
+    let mut i = 0;
+    while i < x.len() {
+        let Some(&a) = x.get(i) else { return false };
+        let Some(&b) = y.get(i) else { return false };
+        if a != b {
+            return a < b;
+        }
+        i += 1;
+    }
+    x.len() < y.len()
+}
+
+/// One level of FlattenIntoArray (§23.1.3.13.1) that the iterative walk keeps: the source, its length, the index
+/// it reads next, and its depth (u64::MAX for +∞).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Level {
+    source: Ref,
+    len: u64,
+    index: u64,
+    depth: u64,
+    /// Whether it is the source FlattenIntoArray was called with, the only level a mapper applies to.
+    outer: bool,
+}
+
+impl Agent {
+    /// Makes %Array%, its statics, the methods of %Array.prototype% and %ArrayIteratorPrototype%'s tag. The array
+    /// prototype, its "values" (%Array.prototype.values%, also its @@iterator) and %ArrayIteratorPrototype%.next are
+    /// the realm's own.
+    pub fn install_array(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+        let array = self.install_constructor(Builtin::Array(ArrayFn::Constructor), 1, b"Array", prototype)?;
+        let statics: [(&[u8], ArrayFn, u32); 3] = [
+            (b"from", ArrayFn::From, 1),
+            (b"isArray", ArrayFn::IsArray, 1),
+            (b"of", ArrayFn::Of, 0),
+        ];
+        for &(name, f, length) in &statics {
+            self.method(array, name, Builtin::Array(f), length)?;
+        }
+        let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+        self.install_accessor(array, species, b"[Symbol.species]", Builtin::Array(ArrayFn::Species), None)?;
+        let methods: [(&[u8], ArrayFn, u32); 37] = [
+            (b"at", ArrayFn::At, 1),
+            (b"concat", ArrayFn::Concat, 1),
+            (b"copyWithin", ArrayFn::CopyWithin, 2),
+            (b"entries", ArrayFn::Entries, 0),
+            (b"every", ArrayFn::Every, 1),
+            (b"fill", ArrayFn::Fill, 1),
+            (b"filter", ArrayFn::Filter, 1),
+            (b"find", ArrayFn::Find, 1),
+            (b"findIndex", ArrayFn::FindIndex, 1),
+            (b"findLast", ArrayFn::FindLast, 1),
+            (b"findLastIndex", ArrayFn::FindLastIndex, 1),
+            (b"flat", ArrayFn::Flat, 0),
+            (b"flatMap", ArrayFn::FlatMap, 1),
+            (b"forEach", ArrayFn::ForEach, 1),
+            (b"includes", ArrayFn::Includes, 1),
+            (b"indexOf", ArrayFn::IndexOf, 1),
+            (b"join", ArrayFn::Join, 1),
+            (b"keys", ArrayFn::Keys, 0),
+            (b"lastIndexOf", ArrayFn::LastIndexOf, 1),
+            (b"map", ArrayFn::Map, 1),
+            (b"pop", ArrayFn::Pop, 0),
+            (b"push", ArrayFn::Push, 1),
+            (b"reduce", ArrayFn::Reduce, 1),
+            (b"reduceRight", ArrayFn::ReduceRight, 1),
+            (b"reverse", ArrayFn::Reverse, 0),
+            (b"shift", ArrayFn::Shift, 0),
+            (b"slice", ArrayFn::Slice, 2),
+            (b"some", ArrayFn::Some, 1),
+            (b"sort", ArrayFn::Sort, 1),
+            (b"splice", ArrayFn::Splice, 2),
+            (b"toLocaleString", ArrayFn::ToLocaleString, 0),
+            (b"toReversed", ArrayFn::ToReversed, 0),
+            (b"toSorted", ArrayFn::ToSorted, 1),
+            (b"toSpliced", ArrayFn::ToSpliced, 2),
+            (b"toString", ArrayFn::ToString, 0),
+            (b"unshift", ArrayFn::Unshift, 1),
+            (b"with", ArrayFn::With, 2),
+        ];
+        for &(name, f, length) in &methods {
+            let function = self.method(prototype, name, Builtin::Array(f), length)?;
+            if f == ArrayFn::ToString {
+                self.set_intrinsic(Intrinsic::ArrayPrototypeToString, function);
+            }
+        }
+        // Array.prototype[@@unscopables] (§23.1.3.41): a null-prototype object of the names added since ES2015.
+        let unscopables = self.object(Kind::Ordinary, Value::Null)?;
+        let names: [&[u8]; 16] = [
+            b"at", b"copyWithin", b"entries", b"fill", b"find", b"findIndex", b"findLast", b"findLastIndex", b"flat",
+            b"flatMap", b"includes", b"keys", b"toReversed", b"toSorted", b"toSpliced", b"values",
+        ];
+        for &name in &names {
+            let key = self.key(name)?;
+            self.put_own(unscopables, key, Property::plain(Value::Boolean(true)))?;
+        }
+        let Value::Object(p) = prototype else { return Err(Abrupt::Defect) };
+        let unscopables_key = symbol_key(self.intrinsic(Intrinsic::SymbolUnscopables))?;
+        self.put_own(p, unscopables_key,
+            Property { slot: Slot::Data(Value::Object(unscopables), false), enumerable: false, configurable: true })?;
+        let Value::Object(ip) = self.intrinsic(Intrinsic::ArrayIteratorPrototype) else { return Err(Abrupt::Defect) };
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let name = self.ascii(b"Array Iterator")?;
+        self.put_own(ip, tag, Property { slot: Slot::Data(name, false), enumerable: false, configurable: true })
+    }
+
+    /// The functions of the family. What a function holds across calls into user code it puts on the roots, which
+    /// are let go here on every path.
+    pub fn call_array(&mut self, f: ArrayFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let base = self.roots.len();
+        let result = self.array_function(f, function, this, arguments, new_target, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn array_function(&mut self, f: ArrayFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            ArrayFn::Constructor => self.array_constructor(function, arguments, new_target, budget),
+            ArrayFn::From => self.array_from(this, a0, a1, argument(arguments, 2), budget),
+            ArrayFn::IsArray => Ok(Value::Boolean(self.is_array(a0)?)),
+            ArrayFn::Of => self.array_of(this, arguments, budget),
+            ArrayFn::Species => Ok(this),
+            ArrayFn::Entries | ArrayFn::Keys => {
+                let o = self.to_object(this)?;
+                let kind = if f == ArrayFn::Keys { IterationKind::Keys } else { IterationKind::Entries };
+                self.array_iterator(Value::Object(o), kind)
+            }
+            ArrayFn::Sort => self.array_sort(this, a0, budget),
+            ArrayFn::ToSorted => self.array_to_sorted(this, a0, budget),
+            _ => {
+                let o = self.to_object(this)?;
+                self.roots.push(Value::Object(o));
+                let len = self.length_of_array_like(o, budget)?;
+                self.array_method(f, o, len, arguments, budget)
+            }
+        }
+    }
+
+    /// The methods of Array.prototype that start with ToObject(this) and LengthOfArrayLike, given `o` and `len`.
+    fn array_method(&mut self, f: ArrayFn, o: Ref, len: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            ArrayFn::At => {
+                let relative = self.to_integer_parts(a0, budget)?;
+                match relative.index_in(len) {
+                    Some(k) => {
+                        let key = self.index_key(k)?;
+                        self.get(o, key, Value::Object(o), budget)
+                    }
+                    None => Ok(Value::Undefined),
+                }
+            }
+            ArrayFn::Concat => self.array_concat(o, arguments, budget),
+            ArrayFn::CopyWithin => self.array_copy_within(o, len, a0, a1, argument(arguments, 2), budget),
+            ArrayFn::Every | ArrayFn::Some | ArrayFn::ForEach => {
+                if !crate::convert::is_callable(&self.heap, a0) {
+                    return Err(self.error(ErrorKind::Type, b"Callback is not a function"));
+                }
+                self.array_visit(f, o, len, a0, a1, budget)
+            }
+            ArrayFn::Fill => {
+                let k = self.relative_argument(argument(arguments, 1), len, 0, budget)?;
+                let last = self.relative_argument(argument(arguments, 2), len, len, budget)?;
+                let mut i = k;
+                while i < last {
+                    self.charge(1)?;
+                    let key = self.index_key(i)?;
+                    self.set_or_throw(o, key, a0, budget)?;
+                    i += 1;
+                }
+                Ok(Value::Object(o))
+            }
+            ArrayFn::Filter => self.array_filter(o, len, a0, a1, budget),
+            ArrayFn::Find | ArrayFn::FindIndex | ArrayFn::FindLast | ArrayFn::FindLastIndex => {
+                let ascending = f == ArrayFn::Find || f == ArrayFn::FindIndex;
+                let (index, value) = self.find_via_predicate(o, len, ascending, a0, a1, budget)?;
+                if f == ArrayFn::Find || f == ArrayFn::FindLast { Ok(value) } else { Ok(index) }
+            }
+            ArrayFn::Flat => {
+                let depth = if a0 == Value::Undefined {
+                    1
+                } else {
+                    let n = self.to_integer_parts(a0, budget)?;
+                    if n.negative { 0 } else { n.magnitude }
+                };
+                let a = self.array_species_create(o, 0, budget)?;
+                self.roots.push(Value::Object(a));
+                self.flatten_into_array(a, o, len, depth, Value::Undefined, Value::Undefined, budget)?;
+                Ok(Value::Object(a))
+            }
+            ArrayFn::FlatMap => {
+                if !crate::convert::is_callable(&self.heap, a0) {
+                    return Err(self.error(ErrorKind::Type, b"flatMap mapper is not a function"));
+                }
+                let a = self.array_species_create(o, 0, budget)?;
+                self.roots.push(Value::Object(a));
+                self.flatten_into_array(a, o, len, 1, a0, a1, budget)?;
+                Ok(Value::Object(a))
+            }
+            ArrayFn::Includes | ArrayFn::IndexOf => self.array_index_of(f == ArrayFn::Includes, o, len, a0, a1, budget),
+            ArrayFn::Join => {
+                let separator = if a0 == Value::Undefined { self.ascii(b",")? } else { self.to_string(a0, budget)? };
+                self.roots.push(separator);
+                self.array_join(o, len, separator, false, budget)
+            }
+            ArrayFn::LastIndexOf => self.array_last_index_of(o, len, a0, arguments.len() > 1, a1, budget),
+            ArrayFn::Map => self.array_map(o, len, a0, a1, budget),
+            ArrayFn::Pop => {
+                let length_key = self.key(b"length")?;
+                if len == 0 {
+                    self.set_or_throw(o, length_key, number_of(0), budget)?;
+                    return Ok(Value::Undefined);
+                }
+                let new_len = len - 1;
+                let index = self.index_key(new_len)?;
+                let element = self.get(o, index, Value::Object(o), budget)?;
+                self.roots.push(element);
+                self.delete_or_throw(o, index, budget)?;
+                self.set_or_throw(o, length_key, number_of(new_len), budget)?;
+                Ok(element)
+            }
+            ArrayFn::Push => {
+                let count = arguments.len() as u64;
+                if len.saturating_add(count) > MAX_SAFE_LENGTH {
+                    return Err(self.error(ErrorKind::Type, b"Pushing past the largest array-like length"));
+                }
+                let mut n = len;
+                for &e in arguments {
+                    let key = self.index_key(n)?;
+                    self.set_or_throw(o, key, e, budget)?;
+                    n = n.saturating_add(1);
+                }
+                let length_key = self.key(b"length")?;
+                self.set_or_throw(o, length_key, number_of(n), budget)?;
+                Ok(number_of(n))
+            }
+            ArrayFn::Reduce | ArrayFn::ReduceRight => {
+                self.array_reduce(f == ArrayFn::ReduceRight, o, len, a0, arguments.len() > 1, a1, budget)
+            }
+            ArrayFn::Reverse => self.array_reverse(o, len, budget),
+            ArrayFn::Shift => self.array_shift(o, len, budget),
+            ArrayFn::Slice => self.array_slice(o, len, a0, a1, budget),
+            ArrayFn::Splice => self.array_splice(o, len, arguments, budget),
+            ArrayFn::ToLocaleString => {
+                let separator = self.ascii(b",")?;
+                self.roots.push(separator);
+                self.array_join(o, len, separator, true, budget)
+            }
+            ArrayFn::ToReversed => {
+                let a = self.array_create_default(len)?;
+                self.roots.push(Value::Object(a));
+                let mut k: u64 = 0;
+                while k < len {
+                    self.charge(1)?;
+                    let from = self.index_key(len - k - 1)?;
+                    let value = self.get(o, from, Value::Object(o), budget)?;
+                    let to = self.index_key(k)?;
+                    self.create_data_property_or_throw(a, to, value, budget)?;
+                    k += 1;
+                }
+                Ok(Value::Object(a))
+            }
+            ArrayFn::ToSpliced => self.array_to_spliced(o, len, arguments, budget),
+            ArrayFn::ToString => {
+                let join_key = self.key(b"join")?;
+                let join = self.get(o, join_key, Value::Object(o), budget)?;
+                let function = if crate::convert::is_callable(&self.heap, join) {
+                    join
+                } else {
+                    self.intrinsic(Intrinsic::ObjectPrototypeToString)
+                };
+                self.call(function, Value::Object(o), &[], budget)
+            }
+            ArrayFn::Unshift => self.array_unshift(o, len, arguments, budget),
+            ArrayFn::With => {
+                let relative = self.to_integer_parts(a0, budget)?;
+                let Some(actual) = relative.index_in(len) else {
+                    return Err(self.error(ErrorKind::Range, b"Invalid index for Array.prototype.with"));
+                };
+                let a = self.array_create_default(len)?;
+                self.roots.push(Value::Object(a));
+                let mut k: u64 = 0;
+                while k < len {
+                    self.charge(1)?;
+                    let key = self.index_key(k)?;
+                    let value = if k == actual { a1 } else { self.get(o, key, Value::Object(o), budget)? };
+                    self.create_data_property_or_throw(a, key, value, budget)?;
+                    k += 1;
+                }
+                Ok(Value::Object(a))
+            }
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ToIntegerOrInfinity (§7.1.5).
+    pub fn to_integer_parts(&mut self, value: Value, budget: u32) -> Completion<Integer> {
+        let bits = self.to_number(value, budget)?;
+        Ok(integer_parts(bits))
+    }
+
+    /// A relative index argument (ToIntegerOrInfinity, then counted from the end when negative and clamped to
+    /// `len`), or `absent` when the argument is undefined.
+    pub fn relative_argument(&mut self, value: Value, len: u64, absent: u64, budget: u32) -> Completion<u64> {
+        if value == Value::Undefined {
+            return Ok(absent);
+        }
+        let n = self.to_integer_parts(value, budget)?;
+        Ok(n.relative_to(len))
+    }
+
+    /// ArrayCreate (§10.4.2.2).
+    pub fn array_create(&mut self, length: u64, prototype: Value) -> Completion<Ref> {
+        if length > MAX_ARRAY_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid array length"));
+        }
+        self.object(Kind::Array(length as u32, true), prototype)
+    }
+
+    /// ArrayCreate(length) with %Array.prototype%.
+    pub fn array_create_default(&mut self, length: u64) -> Completion<Ref> {
+        let prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+        self.array_create(length, prototype)
+    }
+
+    /// ArraySpeciesCreate (§10.4.2.3).
+    pub fn array_species_create(&mut self, original: Ref, length: u64, budget: u32) -> Completion<Ref> {
+        let array_prototype = self.intrinsic(Intrinsic::ArrayPrototype);
+        if !self.is_array(Value::Object(original))? {
+            return self.array_create(length, array_prototype);
+        }
+        let constructor_key = self.key(b"constructor")?;
+        let mut c = self.get(original, constructor_key, Value::Object(original), budget)?;
+        self.roots.push(c);
+        if self.is_constructor(c) {
+            // GetFunctionRealm: one realm, whose only observable step is a revoked proxy's TypeError.
+            self.function_realm_check(c)?;
+        }
+        if let Value::Object(cr) = c {
+            let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+            c = self.get(cr, species, c, budget)?;
+            self.roots.push(c);
+            if c == Value::Null {
+                c = Value::Undefined;
+            }
+        }
+        if c == Value::Undefined {
+            return self.array_create(length, array_prototype);
+        }
+        if !self.is_constructor(c) {
+            return Err(self.error(ErrorKind::Type, b"The array's [Symbol.species] is not a constructor"));
+        }
+        let made = self.construct(c, &[number_of(length)], c, budget)?;
+        match made {
+            Value::Object(a) => Ok(a),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// GetFunctionRealm (§7.3.24) for an engine of one realm: the realm is always this one, but a revoked proxy
+    /// along the bound functions and proxies is a TypeError.
+    pub fn function_realm_check(&mut self, value: Value) -> Completion<()> {
+        let mut at = value;
+        let mut steps: u32 = 0;
+        while steps < crate::access::MAX_CHAIN {
+            let Value::Object(r) = at else { return Ok(()) };
+            let next = match self.heap.object(r) {
+                Some(object) => match &object.kind {
+                    Kind::Bound(bound) => bound.target,
+                    Kind::Proxy(slots) => {
+                        if slots.handler == Value::Null {
+                            return Err(self.error(ErrorKind::Type, b"Cannot get the realm of a revoked proxy"));
+                        }
+                        slots.target
+                    }
+                    _ => return Ok(()),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            at = next;
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// Set(O, "length", 𝔽(len), true).
+    pub fn set_length(&mut self, o: Ref, len: u64, budget: u32) -> Completion<()> {
+        let length_key = self.key(b"length")?;
+        self.set_or_throw(o, length_key, number_of(len), budget)
+    }
+
+    /// The Array constructor (§23.1.1.1).
+    fn array_constructor(&mut self, function: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+        let target = if new_target == Value::Undefined { function } else { new_target };
+        let prototype = self.prototype_from_constructor(target, Intrinsic::ArrayPrototype, budget)?;
+        let count = arguments.len();
+        if count == 0 {
+            return Ok(Value::Object(self.array_create(0, prototype)?));
+        }
+        if count == 1 {
+            let len = argument(arguments, 0);
+            let array = self.array_create(0, prototype)?;
+            let int_len = match len {
+                Value::Number(bits) => {
+                    let int_len = crate::number::to_uint32(bits);
+                    if !crate::number::same_value_zero(crate::value::from_u32(int_len), bits) {
+                        return Err(self.error(ErrorKind::Range, b"Invalid array length"));
+                    }
+                    int_len
+                }
+                _ => {
+                    self.create_data_property_or_throw(array, Key::Index(0), len, budget)?;
+                    1
+                }
+            };
+            self.set_length(array, int_len as u64, budget)?;
+            return Ok(Value::Object(array));
+        }
+        let array = self.array_create(count as u64, prototype)?;
+        let mut k: u32 = 0;
+        for &item in arguments {
+            self.create_data_property_or_throw(array, Key::Index(k), item, budget)?;
+            k = k.saturating_add(1);
+        }
+        Ok(Value::Object(array))
+    }
+
+    /// Array.from (§23.1.2.1).
+    fn array_from(&mut self, c: Value, items: Value, mapper: Value, this_arg: Value, budget: u32) -> Completion<Value> {
+        let mapping = mapper != Value::Undefined;
+        if mapping && !crate::convert::is_callable(&self.heap, mapper) {
+            return Err(self.error(ErrorKind::Type, b"Array.from mapper is not a function"));
+        }
+        let iterator_key = symbol_key(self.intrinsic(Intrinsic::SymbolIterator))?;
+        let using_iterator = self.get_method(items, iterator_key, budget)?;
+        if using_iterator != Value::Undefined {
+            self.roots.push(using_iterator);
+            let a = if self.is_constructor(c) {
+                match self.construct(c, &[], c, budget)? {
+                    Value::Object(a) => a,
+                    _ => return Err(Abrupt::Defect),
+                }
+            } else {
+                self.array_create_default(0)?
+            };
+            self.roots.push(Value::Object(a));
+            let (iterator, next) = self.iterator_from(items, using_iterator, budget)?;
+            self.roots.push(iterator);
+            self.roots.push(next);
+            let mut k: u64 = 0;
+            while k < MAX_SAFE_LENGTH {
+                self.charge(1)?;
+                let mark = self.roots.len();
+                let Some(value) = self.iterator_step(iterator, next, budget)? else {
+                    self.set_length(a, k, budget)?;
+                    return Ok(Value::Object(a));
+                };
+                self.roots.push(value);
+                let mapped = if mapping {
+                    match self.call(mapper, this_arg, &[value, number_of(k)], budget) {
+                        Ok(mapped) => mapped,
+                        Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                    }
+                } else {
+                    value
+                };
+                self.roots.push(mapped);
+                let key = self.index_key(k)?;
+                if let Err(abrupt) = self.create_data_property_or_throw(a, key, mapped, budget) {
+                    return Err(self.close_with(iterator, abrupt, budget));
+                }
+                self.roots.truncate(mark);
+                k += 1;
+            }
+            let error = self.error(ErrorKind::Type, b"Array.from: too many elements");
+            return Err(self.close_with(iterator, error, budget));
+        }
+        let array_like = self.to_object(items)?;
+        self.roots.push(Value::Object(array_like));
+        let len = self.length_of_array_like(array_like, budget)?;
+        let a = if self.is_constructor(c) {
+            match self.construct(c, &[number_of(len)], c, budget)? {
+                Value::Object(a) => a,
+                _ => return Err(Abrupt::Defect),
+            }
+        } else {
+            self.array_create_default(len)?
+        };
+        self.roots.push(Value::Object(a));
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let mark = self.roots.len();
+            let key = self.index_key(k)?;
+            let value = self.get(array_like, key, Value::Object(array_like), budget)?;
+            self.roots.push(value);
+            let mapped = if mapping { self.call(mapper, this_arg, &[value, number_of(k)], budget)? } else { value };
+            self.roots.push(mapped);
+            self.create_data_property_or_throw(a, key, mapped, budget)?;
+            self.roots.truncate(mark);
+            k += 1;
+        }
+        self.set_length(a, len, budget)?;
+        Ok(Value::Object(a))
+    }
+
+    /// Array.of (§23.1.2.3).
+    fn array_of(&mut self, c: Value, items: &[Value], budget: u32) -> Completion<Value> {
+        let len = items.len() as u64;
+        let a = if self.is_constructor(c) {
+            match self.construct(c, &[number_of(len)], c, budget)? {
+                Value::Object(a) => a,
+                _ => return Err(Abrupt::Defect),
+            }
+        } else {
+            self.array_create_default(len)?
+        };
+        self.roots.push(Value::Object(a));
+        let mut k: u64 = 0;
+        for &value in items {
+            let key = self.index_key(k)?;
+            self.create_data_property_or_throw(a, key, value, budget)?;
+            k = k.saturating_add(1);
+        }
+        self.set_length(a, len, budget)?;
+        Ok(Value::Object(a))
+    }
+
+    /// IsConcatSpreadable (§23.1.3.2.1).
+    fn is_concat_spreadable(&mut self, value: Value, budget: u32) -> Completion<bool> {
+        let Value::Object(o) = value else { return Ok(false) };
+        let key = symbol_key(self.intrinsic(Intrinsic::SymbolIsConcatSpreadable))?;
+        let spreadable = self.get(o, key, value, budget)?;
+        if spreadable != Value::Undefined {
+            return Ok(crate::convert::to_boolean(&self.heap, spreadable));
+        }
+        self.is_array(value)
+    }
+
+    /// Array.prototype.concat (§23.1.3.2).
+    fn array_concat(&mut self, o: Ref, items: &[Value], budget: u32) -> Completion<Value> {
+        let a = self.array_species_create(o, 0, budget)?;
+        self.roots.push(Value::Object(a));
+        // The object itself, then each argument.
+        let mut n = self.concat_element(a, Value::Object(o), 0, budget)?;
+        for &e in items {
+            n = self.concat_element(a, e, n, budget)?;
+        }
+        self.set_length(a, n, budget)?;
+        Ok(Value::Object(a))
+    }
+
+    /// One element of concat's items: spread into `a` from index `n` when it is concat-spreadable, else added as one
+    /// element. The next index.
+    fn concat_element(&mut self, a: Ref, e: Value, n: u64, budget: u32) -> Completion<u64> {
+        if !self.is_concat_spreadable(e, budget)? {
+            if n >= MAX_SAFE_LENGTH {
+                return Err(self.error(ErrorKind::Type, b"Concatenating past the largest array-like length"));
+            }
+            let to = self.index_key(n)?;
+            self.create_data_property_or_throw(a, to, e, budget)?;
+            return Ok(n + 1);
+        }
+        let Value::Object(er) = e else { return Err(Abrupt::Defect) };
+        let len = self.length_of_array_like(er, budget)?;
+        if n.saturating_add(len) > MAX_SAFE_LENGTH {
+            return Err(self.error(ErrorKind::Type, b"Concatenating past the largest array-like length"));
+        }
+        let mut next = n;
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if self.has_property(er, key, budget)? {
+                let sub = self.get(er, key, e, budget)?;
+                let mark = self.roots.len();
+                self.roots.push(sub);
+                let to = self.index_key(next)?;
+                self.create_data_property_or_throw(a, to, sub, budget)?;
+                self.roots.truncate(mark);
+            }
+            next = next.saturating_add(1);
+            k += 1;
+        }
+        Ok(next)
+    }
+
+    /// Array.prototype.copyWithin (§23.1.3.4).
+    fn array_copy_within(&mut self, o: Ref, len: u64, target: Value, start: Value, end: Value, budget: u32) -> Completion<Value> {
+        let target_int = self.to_integer_parts(target, budget)?;
+        let mut to = target_int.relative_to(len);
+        let start_int = self.to_integer_parts(start, budget)?;
+        let mut from = start_int.relative_to(len);
+        let last = self.relative_argument(end, len, len, budget)?;
+        let span = last.saturating_sub(from);
+        let room = len.saturating_sub(to);
+        let mut count = if span < room { span } else { room };
+        let backward = from < to && to < from.saturating_add(count);
+        if backward {
+            from = from.saturating_add(count).saturating_sub(1);
+            to = to.saturating_add(count).saturating_sub(1);
+        }
+        while count > 0 {
+            self.charge(1)?;
+            let from_key = self.index_key(from)?;
+            let to_key = self.index_key(to)?;
+            if self.has_property(o, from_key, budget)? {
+                let value = self.get(o, from_key, Value::Object(o), budget)?;
+                let mark = self.roots.len();
+                self.roots.push(value);
+                self.set_or_throw(o, to_key, value, budget)?;
+                self.roots.truncate(mark);
+            } else {
+                self.delete_or_throw(o, to_key, budget)?;
+            }
+            if backward {
+                from = from.saturating_sub(1);
+                to = to.saturating_sub(1);
+            } else {
+                from = from.saturating_add(1);
+                to = to.saturating_add(1);
+            }
+            count -= 1;
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// every, some and forEach (§23.1.3.6, §23.1.3.29, §23.1.3.15).
+    fn array_visit(&mut self, f: ArrayFn, o: Ref, len: u64, callback: Value, this_arg: Value, budget: u32) -> Completion<Value> {
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if self.has_property(o, key, budget)? {
+                let value = self.get(o, key, Value::Object(o), budget)?;
+                let result = self.call(callback, this_arg, &[value, number_of(k), Value::Object(o)], budget)?;
+                let truthy = crate::convert::to_boolean(&self.heap, result);
+                if f == ArrayFn::Every && !truthy {
+                    return Ok(Value::Boolean(false));
+                }
+                if f == ArrayFn::Some && truthy {
+                    return Ok(Value::Boolean(true));
+                }
+            }
+            k += 1;
+        }
+        match f {
+            ArrayFn::Every => Ok(Value::Boolean(true)),
+            ArrayFn::Some => Ok(Value::Boolean(false)),
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    /// Array.prototype.filter (§23.1.3.8).
+    fn array_filter(&mut self, o: Ref, len: u64, callback: Value, this_arg: Value, budget: u32) -> Completion<Value> {
+        if !crate::convert::is_callable(&self.heap, callback) {
+            return Err(self.error(ErrorKind::Type, b"filter callback is not a function"));
+        }
+        let a = self.array_species_create(o, 0, budget)?;
+        self.roots.push(Value::Object(a));
+        let mut k: u64 = 0;
+        let mut to: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if self.has_property(o, key, budget)? {
+                let value = self.get(o, key, Value::Object(o), budget)?;
+                let mark = self.roots.len();
+                self.roots.push(value);
+                let selected = self.call(callback, this_arg, &[value, number_of(k), Value::Object(o)], budget)?;
+                if crate::convert::to_boolean(&self.heap, selected) {
+                    let to_key = self.index_key(to)?;
+                    self.create_data_property_or_throw(a, to_key, value, budget)?;
+                    to = to.saturating_add(1);
+                }
+                self.roots.truncate(mark);
+            }
+            k += 1;
+        }
+        Ok(Value::Object(a))
+    }
+
+    /// FindViaPredicate (§23.1.3.12.1): the index (a Number, -1 when none) and the value found.
+    pub fn find_via_predicate(&mut self, o: Ref, len: u64, ascending: bool, predicate: Value, this_arg: Value, budget: u32)
+        -> Completion<(Value, Value)>
+    {
+        if !crate::convert::is_callable(&self.heap, predicate) {
+            return Err(self.error(ErrorKind::Type, b"Predicate is not a function"));
+        }
+        let mut i: u64 = 0;
+        while i < len {
+            self.charge(1)?;
+            let k = if ascending { i } else { len - i - 1 };
+            let key = self.index_key(k)?;
+            let value = self.get(o, key, Value::Object(o), budget)?;
+            let mark = self.roots.len();
+            self.roots.push(value);
+            let result = self.call(predicate, this_arg, &[value, number_of(k), Value::Object(o)], budget)?;
+            if crate::convert::to_boolean(&self.heap, result) {
+                return Ok((number_of(k), value));
+            }
+            self.roots.truncate(mark);
+            i += 1;
+        }
+        Ok((minus_one(), Value::Undefined))
+    }
+
+    /// FlattenIntoArray (§23.1.3.13.1) walked with an explicit stack of levels. A nesting deeper than the
+    /// activations left is a RangeError, as the recursion it stands for would be.
+    fn flatten_into_array(&mut self, target: Ref, source: Ref, source_len: u64, depth: u64, mapper: Value, this_arg: Value,
+        budget: u32) -> Completion<()>
+    {
+        let mut levels: Vec<Level> = Vec::new();
+        levels.push(Level { source, len: source_len, index: 0, depth, outer: true });
+        let mut target_index: u64 = 0;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            let Some(level) = levels.pop() else { return Ok(()) };
+            if level.index >= level.len {
+                continue;
+            }
+            levels.push(Level { source: level.source, len: level.len, index: level.index + 1, depth: level.depth, outer: level.outer });
+            self.charge(1)?;
+            let key = self.index_key(level.index)?;
+            if !self.has_property(level.source, key, budget)? {
+                continue;
+            }
+            let mark = self.roots.len();
+            let mut element = self.get(level.source, key, Value::Object(level.source), budget)?;
+            self.roots.push(element);
+            // Only flatMap has a mapper, which applies to the outermost level alone (its recursive call has none).
+            if level.outer && mapper != Value::Undefined {
+                element = self.call(mapper, this_arg, &[element, number_of(level.index), Value::Object(level.source)], budget)?;
+                self.roots.push(element);
+            }
+            let flatten = level.depth > 0 && self.is_array(element)?;
+            if flatten {
+                let Value::Object(inner) = element else { return Err(Abrupt::Defect) };
+                let inner_len = self.length_of_array_like(inner, budget)?;
+                if levels.len() >= budget as usize {
+                    return Err(self.stack_overflow());
+                }
+                let inner_depth = if level.depth == u64::MAX { u64::MAX } else { level.depth - 1 };
+                // The inner source stays on the roots while its level is walked.
+                levels.push(Level { source: inner, len: inner_len, index: 0, depth: inner_depth, outer: false });
+            } else {
+                if target_index >= MAX_SAFE_LENGTH {
+                    return Err(self.error(ErrorKind::Type, b"Flattening past the largest array-like length"));
+                }
+                let to = self.index_key(target_index)?;
+                self.create_data_property_or_throw(target, to, element, budget)?;
+                target_index += 1;
+                self.roots.truncate(mark);
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// includes and indexOf (§23.1.3.16, §23.1.3.17).
+    fn array_index_of(&mut self, includes: bool, o: Ref, len: u64, search: Value, from_index: Value, budget: u32) -> Completion<Value> {
+        let not_found = if includes { Value::Boolean(false) } else { minus_one() };
+        if len == 0 {
+            return Ok(not_found);
+        }
+        let n = self.to_integer_parts(from_index, budget)?;
+        let mut k = n.relative_to(len);
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if includes {
+                let element = self.get(o, key, Value::Object(o), budget)?;
+                if crate::convert::same_value_zero(&self.heap, search, element) {
+                    return Ok(Value::Boolean(true));
+                }
+            } else if self.has_property(o, key, budget)? {
+                let element = self.get(o, key, Value::Object(o), budget)?;
+                if crate::convert::strictly_equal(&self.heap, search, element) {
+                    return Ok(number_of(k));
+                }
+            }
+            k += 1;
+        }
+        Ok(not_found)
+    }
+
+    /// Array.prototype.lastIndexOf (§23.1.3.20).
+    fn array_last_index_of(&mut self, o: Ref, len: u64, search: Value, has_from: bool, from_index: Value, budget: u32)
+        -> Completion<Value>
+    {
+        if len == 0 {
+            return Ok(minus_one());
+        }
+        // `start` is one past the first index visited.
+        let start = if has_from {
+            let n = self.to_integer_parts(from_index, budget)?;
+            if n.negative {
+                if n.magnitude > len { 0 } else { (len - n.magnitude).saturating_add(1) }
+            } else if n.magnitude < len {
+                n.magnitude + 1
+            } else {
+                len
+            }
+        } else {
+            len
+        };
+        let mut i = start;
+        while i > 0 {
+            self.charge(1)?;
+            i -= 1;
+            let key = self.index_key(i)?;
+            if self.has_property(o, key, budget)? {
+                let element = self.get(o, key, Value::Object(o), budget)?;
+                if crate::convert::strictly_equal(&self.heap, search, element) {
+                    return Ok(number_of(i));
+                }
+            }
+        }
+        Ok(minus_one())
+    }
+
+    /// join, and toLocaleString (§23.1.3.18, §23.1.3.32), which invokes each element's toLocaleString.
+    fn array_join(&mut self, o: Ref, len: u64, separator: Value, locale: bool, budget: u32) -> Completion<Value> {
+        let mut separator_units: Vec<u16> = Vec::new();
+        match separator {
+            Value::String(s) => match self.heap.string(s) {
+                Some(units) => separator_units.extend_from_slice(units),
+                None => return Err(Abrupt::Defect),
+            },
+            _ => return Err(Abrupt::Defect),
+        }
+        let mut r: Vec<u16> = Vec::new();
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            if k > 0 {
+                r.extend_from_slice(&separator_units);
+            }
+            let key = self.index_key(k)?;
+            let element = self.get(o, key, Value::Object(o), budget)?;
+            if !element.is_nullish() {
+                let mark = self.roots.len();
+                self.roots.push(element);
+                let s = if locale {
+                    let method = self.key(b"toLocaleString")?;
+                    let result = self.invoke_method(element, method, &[], budget)?;
+                    self.to_string(result, budget)?
+                } else {
+                    self.to_string(element, budget)?
+                };
+                match s {
+                    Value::String(sr) => match self.heap.string(sr) {
+                        Some(units) => r.extend_from_slice(units),
+                        None => return Err(Abrupt::Defect),
+                    },
+                    _ => return Err(Abrupt::Defect),
+                }
+                self.roots.truncate(mark);
+            }
+            if r.len() > crate::string::MAX_LENGTH {
+                return Err(self.error(ErrorKind::Range, b"Invalid string length"));
+            }
+            k += 1;
+        }
+        self.string(&r)
+    }
+
+    /// Array.prototype.map (§23.1.3.21).
+    fn array_map(&mut self, o: Ref, len: u64, callback: Value, this_arg: Value, budget: u32) -> Completion<Value> {
+        if !crate::convert::is_callable(&self.heap, callback) {
+            return Err(self.error(ErrorKind::Type, b"map callback is not a function"));
+        }
+        let a = self.array_species_create(o, len, budget)?;
+        self.roots.push(Value::Object(a));
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if self.has_property(o, key, budget)? {
+                let value = self.get(o, key, Value::Object(o), budget)?;
+                let mapped = self.call(callback, this_arg, &[value, number_of(k), Value::Object(o)], budget)?;
+                let mark = self.roots.len();
+                self.roots.push(mapped);
+                self.create_data_property_or_throw(a, key, mapped, budget)?;
+                self.roots.truncate(mark);
+            }
+            k += 1;
+        }
+        Ok(Value::Object(a))
+    }
+
+    /// reduce and reduceRight (§23.1.3.24, §23.1.3.25).
+    fn array_reduce(&mut self, right: bool, o: Ref, len: u64, callback: Value, has_initial: bool, initial: Value, budget: u32)
+        -> Completion<Value>
+    {
+        if !crate::convert::is_callable(&self.heap, callback) {
+            return Err(self.error(ErrorKind::Type, b"reduce callback is not a function"));
+        }
+        if len == 0 && !has_initial {
+            return Err(self.error(ErrorKind::Type, b"Reduce of empty array with no initial value"));
+        }
+        // `i` counts the indices visited; the index is i, or len - 1 - i from the right.
+        let mut i: u64 = 0;
+        let mut accumulator = Value::Undefined;
+        let base = self.roots.len();
+        if has_initial {
+            accumulator = initial;
+        } else {
+            let mut present = false;
+            while !present && i < len {
+                self.charge(1)?;
+                let k = if right { len - i - 1 } else { i };
+                let key = self.index_key(k)?;
+                present = self.has_property(o, key, budget)?;
+                if present {
+                    accumulator = self.get(o, key, Value::Object(o), budget)?;
+                }
+                i += 1;
+            }
+            if !present {
+                return Err(self.error(ErrorKind::Type, b"Reduce of empty array with no initial value"));
+            }
+        }
+        while i < len {
+            self.charge(1)?;
+            self.roots.truncate(base);
+            self.roots.push(accumulator);
+            let k = if right { len - i - 1 } else { i };
+            let key = self.index_key(k)?;
+            if self.has_property(o, key, budget)? {
+                let value = self.get(o, key, Value::Object(o), budget)?;
+                accumulator = self.call(callback, Value::Undefined, &[accumulator, value, number_of(k), Value::Object(o)], budget)?;
+            }
+            i += 1;
+        }
+        Ok(accumulator)
+    }
+
+    /// Array.prototype.reverse (§23.1.3.26).
+    fn array_reverse(&mut self, o: Ref, len: u64, budget: u32) -> Completion<Value> {
+        let middle = len / 2;
+        let mut lower: u64 = 0;
+        while lower < middle {
+            self.charge(1)?;
+            let upper = len.saturating_sub(lower).saturating_sub(1);
+            let upper_key = self.index_key(upper)?;
+            let lower_key = self.index_key(lower)?;
+            let mark = self.roots.len();
+            let lower_exists = self.has_property(o, lower_key, budget)?;
+            let mut lower_value = Value::Undefined;
+            if lower_exists {
+                lower_value = self.get(o, lower_key, Value::Object(o), budget)?;
+                self.roots.push(lower_value);
+            }
+            let upper_exists = self.has_property(o, upper_key, budget)?;
+            let mut upper_value = Value::Undefined;
+            if upper_exists {
+                upper_value = self.get(o, upper_key, Value::Object(o), budget)?;
+                self.roots.push(upper_value);
+            }
+            if lower_exists && upper_exists {
+                self.set_or_throw(o, lower_key, upper_value, budget)?;
+                self.set_or_throw(o, upper_key, lower_value, budget)?;
+            } else if upper_exists {
+                self.set_or_throw(o, lower_key, upper_value, budget)?;
+                self.delete_or_throw(o, upper_key, budget)?;
+            } else if lower_exists {
+                self.delete_or_throw(o, lower_key, budget)?;
+                self.set_or_throw(o, upper_key, lower_value, budget)?;
+            }
+            self.roots.truncate(mark);
+            lower += 1;
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// Array.prototype.shift (§23.1.3.27).
+    fn array_shift(&mut self, o: Ref, len: u64, budget: u32) -> Completion<Value> {
+        if len == 0 {
+            self.set_length(o, 0, budget)?;
+            return Ok(Value::Undefined);
+        }
+        let first = self.get(o, Key::Index(0), Value::Object(o), budget)?;
+        self.roots.push(first);
+        let new_len = len - 1;
+        // k is the index moved to, one below the index moved from.
+        let mut k: u64 = 0;
+        while k < new_len {
+            self.charge(1)?;
+            let from = self.index_key(k + 1)?;
+            let to = self.index_key(k)?;
+            self.move_element(o, from, to, budget)?;
+            k += 1;
+        }
+        let last = self.index_key(new_len)?;
+        self.delete_or_throw(o, last, budget)?;
+        self.set_length(o, new_len, budget)?;
+        Ok(first)
+    }
+
+    /// The step of shift, splice and unshift that moves one element: Set `to` to `from`'s value when `from` is
+    /// present, else delete `to`.
+    fn move_element(&mut self, o: Ref, from: Key, to: Key, budget: u32) -> Completion<()> {
+        if self.has_property(o, from, budget)? {
+            let value = self.get(o, from, Value::Object(o), budget)?;
+            let mark = self.roots.len();
+            self.roots.push(value);
+            self.set_or_throw(o, to, value, budget)?;
+            self.roots.truncate(mark);
+            Ok(())
+        } else {
+            self.delete_or_throw(o, to, budget)
+        }
+    }
+
+    /// Array.prototype.slice (§23.1.3.28).
+    fn array_slice(&mut self, o: Ref, len: u64, start: Value, end: Value, budget: u32) -> Completion<Value> {
+        let start_int = self.to_integer_parts(start, budget)?;
+        let mut k = start_int.relative_to(len);
+        let last = self.relative_argument(end, len, len, budget)?;
+        let count = last.saturating_sub(k);
+        let a = self.array_species_create(o, count, budget)?;
+        self.roots.push(Value::Object(a));
+        let mut n: u64 = 0;
+        while k < last {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            if self.has_property(o, key, budget)? {
+                let value = self.get(o, key, Value::Object(o), budget)?;
+                let mark = self.roots.len();
+                self.roots.push(value);
+                let to = self.index_key(n)?;
+                self.create_data_property_or_throw(a, to, value, budget)?;
+                self.roots.truncate(mark);
+            }
+            k += 1;
+            n = n.saturating_add(1);
+        }
+        self.set_length(a, n, budget)?;
+        Ok(Value::Object(a))
+    }
+
+    /// The start and the count of splice and toSpliced (their steps 3 to 10): the actual start, and the count
+    /// removed or skipped.
+    fn splice_range(&mut self, len: u64, arguments: &[Value], budget: u32) -> Completion<(u64, u64)> {
+        let relative = self.to_integer_parts(argument(arguments, 0), budget)?;
+        let start = relative.relative_to(len);
+        let count = if arguments.len() == 0 {
+            0
+        } else if arguments.len() == 1 {
+            len.saturating_sub(start)
+        } else {
+            let n = self.to_integer_parts(argument(arguments, 1), budget)?;
+            n.clamp(len.saturating_sub(start))
+        };
+        Ok((start, count))
+    }
+
+    /// Array.prototype.splice (§23.1.3.31).
+    fn array_splice(&mut self, o: Ref, len: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let (start, delete_count) = self.splice_range(len, arguments, budget)?;
+        let items_from: usize = if arguments.len() > 2 { 2 } else { arguments.len() };
+        let item_count = (arguments.len() - items_from) as u64;
+        let new_len = len.saturating_sub(delete_count).saturating_add(item_count);
+        if new_len > MAX_SAFE_LENGTH {
+            return Err(self.error(ErrorKind::Type, b"Splicing past the largest array-like length"));
+        }
+        let a = self.array_species_create(o, delete_count, budget)?;
+        self.roots.push(Value::Object(a));
+        let mut k: u64 = 0;
+        while k < delete_count {
+            self.charge(1)?;
+            let from = self.index_key(start.saturating_add(k))?;
+            if self.has_property(o, from, budget)? {
+                let value = self.get(o, from, Value::Object(o), budget)?;
+                let mark = self.roots.len();
+                self.roots.push(value);
+                let to = self.index_key(k)?;
+                self.create_data_property_or_throw(a, to, value, budget)?;
+                self.roots.truncate(mark);
+            }
+            k += 1;
+        }
+        self.set_length(a, delete_count, budget)?;
+        let kept = len.saturating_sub(delete_count);
+        if item_count < delete_count {
+            let mut k = start;
+            while k < kept {
+                self.charge(1)?;
+                let from = self.index_key(k.saturating_add(delete_count))?;
+                let to = self.index_key(k.saturating_add(item_count))?;
+                self.move_element(o, from, to, budget)?;
+                k += 1;
+            }
+            let mut k = len;
+            while k > new_len {
+                self.charge(1)?;
+                let key = self.index_key(k - 1)?;
+                self.delete_or_throw(o, key, budget)?;
+                k -= 1;
+            }
+        } else if item_count > delete_count {
+            let mut k = kept;
+            while k > start {
+                self.charge(1)?;
+                let from = self.index_key(k.saturating_add(delete_count).saturating_sub(1))?;
+                let to = self.index_key(k.saturating_add(item_count).saturating_sub(1))?;
+                self.move_element(o, from, to, budget)?;
+                k -= 1;
+            }
+        }
+        let mut k = start;
+        let mut i = items_from;
+        while i < arguments.len() {
+            let key = self.index_key(k)?;
+            self.set_or_throw(o, key, argument(arguments, i), budget)?;
+            k = k.saturating_add(1);
+            i += 1;
+        }
+        self.set_length(o, new_len, budget)?;
+        Ok(Value::Object(a))
+    }
+
+    /// Array.prototype.toSpliced (§23.1.3.35).
+    fn array_to_spliced(&mut self, o: Ref, len: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let (start, skip_count) = self.splice_range(len, arguments, budget)?;
+        let items_from: usize = if arguments.len() > 2 { 2 } else { arguments.len() };
+        let insert_count = (arguments.len() - items_from) as u64;
+        let new_len = len.saturating_sub(skip_count).saturating_add(insert_count);
+        if new_len > MAX_SAFE_LENGTH {
+            return Err(self.error(ErrorKind::Type, b"Splicing past the largest array-like length"));
+        }
+        let a = self.array_create_default(new_len)?;
+        self.roots.push(Value::Object(a));
+        let mut i: u64 = 0;
+        let mut r = start.saturating_add(skip_count);
+        while i < start {
+            self.charge(1)?;
+            let key = self.index_key(i)?;
+            let value = self.get(o, key, Value::Object(o), budget)?;
+            self.create_data_property_or_throw(a, key, value, budget)?;
+            i += 1;
+        }
+        let mut j = items_from;
+        while j < arguments.len() {
+            let key = self.index_key(i)?;
+            self.create_data_property_or_throw(a, key, argument(arguments, j), budget)?;
+            i = i.saturating_add(1);
+            j += 1;
+        }
+        while i < new_len {
+            self.charge(1)?;
+            let key = self.index_key(i)?;
+            let from = self.index_key(r)?;
+            let value = self.get(o, from, Value::Object(o), budget)?;
+            self.create_data_property_or_throw(a, key, value, budget)?;
+            i += 1;
+            r = r.saturating_add(1);
+        }
+        Ok(Value::Object(a))
+    }
+
+    /// Array.prototype.unshift (§23.1.3.37).
+    fn array_unshift(&mut self, o: Ref, len: u64, items: &[Value], budget: u32) -> Completion<Value> {
+        let count = items.len() as u64;
+        if count > 0 {
+            if len.saturating_add(count) > MAX_SAFE_LENGTH {
+                return Err(self.error(ErrorKind::Type, b"Unshifting past the largest array-like length"));
+            }
+            let mut k = len;
+            while k > 0 {
+                self.charge(1)?;
+                let from = self.index_key(k - 1)?;
+                let to = self.index_key(k.saturating_add(count).saturating_sub(1))?;
+                self.move_element(o, from, to, budget)?;
+                k -= 1;
+            }
+            let mut j: u32 = 0;
+            for &e in items {
+                self.set_or_throw(o, Key::Index(j), e, budget)?;
+                j = j.saturating_add(1);
+            }
+        }
+        let new_len = len.saturating_add(count);
+        self.set_length(o, new_len, budget)?;
+        Ok(number_of(new_len))
+    }
+
+    /// Array.prototype.sort (§23.1.3.30).
+    fn array_sort(&mut self, this: Value, comparator: Value, budget: u32) -> Completion<Value> {
+        if comparator != Value::Undefined && !crate::convert::is_callable(&self.heap, comparator) {
+            return Err(self.error(ErrorKind::Type, b"The comparison function must be either a function or undefined"));
+        }
+        let obj = self.to_object(this)?;
+        self.roots.push(Value::Object(obj));
+        let len = self.length_of_array_like(obj, budget)?;
+        let sorted = self.sort_indexed_properties(obj, len, comparator, true, budget)?;
+        let mut j: u64 = 0;
+        for &value in &sorted {
+            let key = self.index_key(j)?;
+            self.set_or_throw(obj, key, value, budget)?;
+            j = j.saturating_add(1);
+        }
+        while j < len {
+            self.charge(1)?;
+            let key = self.index_key(j)?;
+            self.delete_or_throw(obj, key, budget)?;
+            j += 1;
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// Array.prototype.toSorted (§23.1.3.34).
+    fn array_to_sorted(&mut self, this: Value, comparator: Value, budget: u32) -> Completion<Value> {
+        if comparator != Value::Undefined && !crate::convert::is_callable(&self.heap, comparator) {
+            return Err(self.error(ErrorKind::Type, b"The comparison function must be either a function or undefined"));
+        }
+        let o = self.to_object(this)?;
+        self.roots.push(Value::Object(o));
+        let len = self.length_of_array_like(o, budget)?;
+        let a = self.array_create_default(len)?;
+        self.roots.push(Value::Object(a));
+        let sorted = self.sort_indexed_properties(o, len, comparator, false, budget)?;
+        let mut j: u64 = 0;
+        for &value in &sorted {
+            let key = self.index_key(j)?;
+            self.create_data_property_or_throw(a, key, value, budget)?;
+            j = j.saturating_add(1);
+        }
+        Ok(Value::Object(a))
+    }
+
+    /// SortIndexedProperties (§23.1.3.30.1): the values read (skipping holes when `skip_holes`), sorted by
+    /// CompareArrayElements with `comparator`. The values stay on the roots.
+    pub fn sort_indexed_properties(&mut self, obj: Ref, len: u64, comparator: Value, skip_holes: bool, budget: u32)
+        -> Completion<Vec<Value>>
+    {
+        let mut items: Vec<Value> = Vec::new();
+        let mut k: u64 = 0;
+        while k < len {
+            self.charge(1)?;
+            let key = self.index_key(k)?;
+            let read = if skip_holes { self.has_property(obj, key, budget)? } else { true };
+            if read {
+                let value = self.get(obj, key, Value::Object(obj), budget)?;
+                self.roots.push(value);
+                items.push(value);
+            }
+            k += 1;
+        }
+        self.merge_sort(&mut items, comparator, budget)?;
+        Ok(items)
+    }
+
+    /// A stable bottom-up merge sort of `items` by CompareArrayElements, each of whose values the roots hold. A
+    /// comparison's abrupt completion stops the sort.
+    fn merge_sort(&mut self, items: &mut Vec<Value>, comparator: Value, budget: u32) -> Completion<()> {
+        let n = items.len();
+        let mut width: usize = 1;
+        let mut buffer: Vec<Value> = Vec::new();
+        // The width doubles each pass: 64 passes pass any length.
+        let mut passes: u32 = 0;
+        while passes < 64 && width < n {
+            passes += 1;
+            buffer.clear();
+            let mut low: usize = 0;
+            while low < n {
+                let middle = if n - low > width { low + width } else { n };
+                let high = if n - middle > width { middle + width } else { n };
+                if high <= low {
+                    return Err(Abrupt::Defect);
+                }
+                let mut i = low;
+                let mut j = middle;
+                while i < middle || j < high {
+                    if i < middle && j < high {
+                        let (Some(&x), Some(&y)) = (items.get(i), items.get(j)) else { return Err(Abrupt::Defect) };
+                        // The right element goes first only when it compares strictly less: the sort is stable.
+                        if self.compare_array_elements(y, x, comparator, budget)? {
+                            buffer.push(y);
+                            j += 1;
+                        } else {
+                            buffer.push(x);
+                            i += 1;
+                        }
+                    } else if i < middle {
+                        let Some(&x) = items.get(i) else { return Err(Abrupt::Defect) };
+                        buffer.push(x);
+                        i += 1;
+                    } else {
+                        let Some(&y) = items.get(j) else { return Err(Abrupt::Defect) };
+                        buffer.push(y);
+                        j += 1;
+                    }
+                }
+                low = high;
+            }
+            std::mem::swap(items, &mut buffer);
+            width = width.saturating_mul(2);
+        }
+        Ok(())
+    }
+
+    /// Whether CompareArrayElements(x, y, comparator) (§23.1.3.30.2) is less than 0.
+    pub fn compare_array_elements(&mut self, x: Value, y: Value, comparator: Value, budget: u32) -> Completion<bool> {
+        self.charge(1)?;
+        if x == Value::Undefined {
+            return Ok(false);
+        }
+        if y == Value::Undefined {
+            return Ok(true);
+        }
+        if comparator != Value::Undefined {
+            let result = self.call(comparator, Value::Undefined, &[x, y], budget)?;
+            let v = self.to_number(result, budget)?;
+            return Ok(is_negative(v));
+        }
+        let x_string = self.to_string(x, budget)?;
+        let mark = self.roots.len();
+        self.roots.push(x_string);
+        let y_string = self.to_string(y, budget)?;
+        self.roots.truncate(mark);
+        let (Value::String(xs), Value::String(ys)) = (x_string, y_string) else { return Err(Abrupt::Defect) };
+        match (self.heap.string(xs), self.heap.string(ys)) {
+            (Some(a), Some(b)) => Ok(code_units_less(a, b)),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// CreateArrayIterator (§23.1.5.1).
+    pub fn array_iterator(&mut self, array: Value, kind: IterationKind) -> Completion<Value> {
+        let prototype = self.intrinsic(Intrinsic::ArrayIteratorPrototype);
+        let o = self.object(Kind::ArrayIterator(array, 0, kind), prototype)?;
+        Ok(Value::Object(o))
+    }
+
+    /// %ArrayIteratorPrototype%.next (§23.1.5.2.1): the length is read each time.
+    pub fn array_iterator_next(&mut self, this: Value, budget: u32) -> Completion<Value> {
+        let Value::Object(i) = this else {
+            return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver"));
+        };
+        let (array, index, kind) = match self.heap.object(i) {
+            Some(object) => match object.kind {
+                Kind::ArrayIterator(array, index, kind) => (array, index, kind),
+                _ => return Err(self.error(ErrorKind::Type, b"next method called on incompatible receiver")),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let Value::Object(a) = array else { return self.iter_result(Value::Undefined, true) };
+        let len = self.length_of_array_like(a, budget)?;
+        if index >= len {
+            if let Some(object) = self.heap.object_mut(i) {
+                object.kind = Kind::ArrayIterator(Value::Undefined, index, kind);
+            }
+            return self.iter_result(Value::Undefined, true);
+        }
+        if let Some(object) = self.heap.object_mut(i) {
+            object.kind = Kind::ArrayIterator(array, index + 1, kind);
+        }
+        let index_number = number_of(index);
+        if kind == IterationKind::Keys {
+            return self.iter_result(index_number, false);
+        }
+        let key = self.index_key(index)?;
+        let value = self.get(a, key, array, budget)?;
+        if kind == IterationKind::Values {
+            return self.iter_result(value, false);
+        }
+        self.roots.push(value);
+        let entry = self.create_array_from_list(&[index_number, value], budget);
+        self.roots.pop();
+        let entry = entry?;
+        self.roots.push(entry);
+        let result = self.iter_result(entry, false);
+        self.roots.pop();
+        result
+    }
+
+    /// ArraySetLength's conversion of the new length (§10.4.2.4 steps 3 to 6), for a descriptor of an Array's
+    /// "length" whose value is not yet a Number: ToUint32, then ToNumber (each may call valueOf), and a RangeError
+    /// unless they agree. The descriptor with the length as a Number.
+    pub fn array_length_descriptor(&mut self, o: Ref, desc: Descriptor, budget: u32) -> Completion<Descriptor> {
+        let Some(value) = desc.value else { return Ok(desc) };
+        let base = self.roots.len();
+        self.roots.push(Value::Object(o));
+        self.roots.push(value);
+        let converted = self.to_number(value, budget);
+        let number = match converted {
+            Ok(first) => match self.to_number(value, budget) {
+                Ok(second) => Ok((first, second)),
+                Err(abrupt) => Err(abrupt),
+            },
+            Err(abrupt) => Err(abrupt),
+        };
+        self.roots.truncate(base);
+        let (first, second) = number?;
+        let new_len = crate::number::to_uint32(first);
+        if !crate::number::same_value_zero(crate::value::from_u32(new_len), second) {
+            return Err(self.error(ErrorKind::Range, b"Invalid array length"));
+        }
+        let mut converted = desc;
+        converted.value = Some(Value::Number(crate::value::from_u32(new_len)));
+        Ok(converted)
+    }
+
+    /// Whether `o` is an Array whose "length" `key` is.
+    pub fn is_array_length(&mut self, o: Ref, key: Key) -> Completion<bool> {
+        let is_array = match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::Array(_, _) => true,
+                _ => false,
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if !is_array {
+            return Ok(false);
+        }
+        let length_key = self.key(b"length")?;
+        Ok(key == length_key)
+    }
+}

@@ -33,14 +33,15 @@ A builtin that keeps state between calls holds it in its captured values (`built
 family needs by name is an `Intrinsic` (`src/realm.rt`), added at the end of the enum with `INTRINSICS` updated.
 
 The families installed: Object, Function (with GeneratorFunction, AsyncFunction, AsyncGeneratorFunction), Symbol,
-Promise, Reflect, Proxy, the Error constructors (with AggregateError and Error.isError), Boolean, Number and BigInt
+Promise, Reflect, Proxy, Array (with the Array Iterators), the Error constructors (with AggregateError and Error.isError), Boolean, Number and BigInt
 (with the global parseInt, parseFloat, isNaN and isFinite), Math, JSON, Date (in UTC, with Annex B's getYear, setYear
 and toGMTString), Map, Set, WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), the URI functions
 and Annex B's escape and unescape, String (with Annex B's substr, HTML methods, trimLeft and trimRight) and RegExp
 (with Annex B's compile; the legacy static properties such as RegExp.$1 are outside the profile). String's case
 mapping, normalization and localeCompare come from `js_string`; RegExp's matching from `js_regexp`, whose steps are
 the task's fuel; Date's arithmetic, forms and parser from `js_date`; Number's conversions from `js_bigint`; and Math's
-functions from `js_math`. The others of F05 (Array, ArrayBuffer, the typed arrays and DataView) are not installed yet.
+functions from `js_math`. The others of F05 (ArrayBuffer, the typed arrays and
+DataView) are not installed yet.
 
 `host262` is not a family of the realm: it is Test262's host-defined `print` and `$262` (`createRealm`, `evalScript`,
 `gc`, `global`), which only a Test262 runner installs, with `install_test262_host`.
@@ -79,5 +80,6 @@ of the functions it calls with the same budget. `run //crates/js:js.dev` names t
 ## Tests
 
 `//crates/js:js_test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
-T08), `builtins_tests`, one test or more per family, and `builtins_string_tests` for String and RegExp, each
-checking results through scripts run by `testing::value`.
+T08), `builtins_tests`, one test or more per family, `builtins_string_tests` for String and RegExp, and
+`builtins_array_tests` for Array, ArrayBuffer, the typed arrays and DataView, each checking results through scripts
+run by `testing::value`.
