@@ -8,7 +8,7 @@ use crate::color::{self, Rgba};
 use crate::display::DisplayList;
 use crate::path::{Path, Rule};
 use css::color::Color;
-use layout::frag::{Layout, LineItem};
+use layout::frag::{Geometry, Layout, LineItem};
 use layout::geom::{self, Point, Rect};
 use layout::style::{BorderStyle, Display, Position, Visibility, BOTTOM, LEFT, RIGHT, TOP};
 use layout::text::{FaceId, Fonts, GlyphMask};
@@ -52,22 +52,32 @@ pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F
 
 /// The canvas background and the box it comes from.
 fn canvas_background(tree: &Tree, root: BoxId) -> (Option<Rgba>, Option<BoxId>) {
-    let rs = &tree.boxes[root].style;
-    match color::of_css(&rs.background_color, &rs.color) {
-        Some(c) if c.a > 0 => return (Some(c), Some(root)),
-        _ => {}
+    let rb = match tree.get(root) {
+        Some(b) => b,
+        None => return (None, None),
+    };
+    if let Some(c) = visible_color(&rb.style.background_color, &rb.style.color) {
+        return (Some(c), Some(root));
     }
     // The body: the root's first child element box that is the HTML body element.
-    for &k in tree.boxes[root].children.iter() {
-        let b = &tree.boxes[k];
-        if b.is_body {
-            match color::of_css(&b.style.background_color, &b.style.color) {
-                Some(c) if c.a > 0 => return (Some(c), Some(k)),
-                _ => {}
+    for &k in rb.children.iter() {
+        if let Some(b) = tree.get(k) {
+            if b.is_body {
+                if let Some(c) = visible_color(&b.style.background_color, &b.style.color) {
+                    return (Some(c), Some(k));
+                }
             }
         }
     }
     (None, None)
+}
+
+/// `c` as paint draws it, if it is not fully transparent.
+fn visible_color(c: &Color, current: &Color) -> Option<Rgba> {
+    match color::of_css(c, current) {
+        Some(rgba) => if rgba.a > 0 { Some(rgba) } else { None },
+        None => None,
+    }
 }
 
 /// Whether box `id` is a stacking context of its own (CSS 2 §9.9.1, with opacity, CSS Color 4 §3.2), the root
@@ -103,16 +113,57 @@ fn is_positioned(tree: &Tree, id: BoxId) -> bool {
 }
 
 impl<'a, F: Fonts + Drop> Builder<'a, F> {
+    /// The geometry of box `id`.
+    fn geometry(&self, id: BoxId) -> Option<&Geometry> {
+        self.layout.geometry.get(id)
+    }
+
+    /// Whether layout placed box `id`.
+    fn placed(&self, id: BoxId) -> bool {
+        match self.geometry(id) {
+            Some(g) => g.placed,
+            None => false,
+        }
+    }
+
+    /// The padding box of box `id`; empty for a box layout does not hold.
+    fn padding_box(&self, id: BoxId) -> Rect {
+        match self.geometry(id) {
+            Some(g) => g.padding_box(),
+            None => Rect { x0: 0, y0: 0, x1: 0, y1: 0 },
+        }
+    }
+
+    /// Whether box `id` clips its overflow.
+    fn clips(&self, id: BoxId) -> bool {
+        match self.tree.get(id) {
+            Some(b) => b.style.clips_overflow(),
+            None => false,
+        }
+    }
+
+    /// Whether box `id` floats.
+    fn floated(&self, id: BoxId) -> bool {
+        match self.tree.get(id) {
+            Some(b) => b.style.is_floated(),
+            None => false,
+        }
+    }
+
     /// Paints stacking context `id` (CSS 2 Appendix E).
     fn stacking_context(&mut self, id: BoxId, depth: usize) {
-        if depth >= tree::MAX_DEPTH || id >= self.tree.boxes.len() || !self.layout.geometry[id].placed {
+        if depth >= tree::MAX_DEPTH || !self.placed(id) {
             return;
         }
-        let s = self.tree.boxes[id].style.clone();
-        let layered = s.opacity < 1000000;
+        let (opacity, overflow) = match (self.tree.get(id), self.geometry(id)) {
+            (Some(b), Some(g)) => (b.style.opacity, g.overflow),
+            _ => return,
+        };
+        let layered = opacity < 1000000;
         if layered {
-            let alpha = ((s.opacity.max(0) * 255 + 500000) / 1000000) as u8;
-            self.list.push_layer(alpha, self.layout.geometry[id].overflow);
+            let o = if opacity < 0 { 0 } else { opacity };
+            let alpha = ((o * 255 + 500000) / 1000000) as u8;
+            self.list.push_layer(alpha, overflow);
         }
         // The stacking context's descendants in its own stacking order: those that stack (positioned, or stacking
         // contexts) by z-index, in tree order within each.
@@ -179,8 +230,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if depth >= tree::MAX_DEPTH {
             return;
         }
-        for &k in self.tree.boxes[id].children.iter() {
-            if !self.layout.geometry[k].placed {
+        for &k in self.tree.children_of(id).iter() {
+            if !self.placed(k) {
                 continue;
             }
             if is_stacking_context(self.tree, k) {
@@ -199,46 +250,47 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     /// not its containing block or an ancestor of it; a fixed one escapes all).
     fn clips_between(&self, sc: BoxId, c: BoxId) -> Vec<Rect> {
         let mut out: Vec<Rect> = Vec::new();
-        let fixed = match self.tree.boxes[c].style.position {
-            Position::Fixed => true,
-            _ => false,
+        let position = match self.tree.get(c) {
+            Some(b) => b.style.position,
+            None => return out,
         };
-        if fixed {
-            return out;
-        }
-        let mut escaping = match self.tree.boxes[c].style.position {
+        let mut escaping = match position {
+            Position::Fixed => return out,
             Position::Absolute => true,
             _ => false,
         };
-        let mut at = self.tree.boxes[c].parent;
+        let mut at = self.tree.parent_of(c);
         let mut fuel = tree::MAX_DEPTH;
         while let Some(p) = at {
             if p == sc || fuel == 0 {
                 break;
             }
             fuel -= 1;
-            let ps = &self.tree.boxes[p].style;
-            if !escaping || ps.is_positioned() {
+            let (positioned, clips) = match self.tree.get(p) {
+                Some(b) => (b.style.is_positioned(), b.style.clips_overflow()),
+                None => break,
+            };
+            if !escaping || positioned {
                 // From the containing block up, every clip applies.
                 escaping = false;
-                if ps.clips_overflow() {
-                    out.push(self.layout.geometry[p].padding_box());
+                if clips {
+                    out.push(self.padding_box(p));
                 }
             }
-            at = self.tree.boxes[p].parent;
+            at = self.tree.parent_of(p);
         }
         out.reverse();
         out
     }
 
     fn push_own_clip(&mut self, id: BoxId) {
-        if self.tree.boxes[id].style.clips_overflow() && self.tree.root != Some(id) {
-            self.list.push_clip(self.layout.geometry[id].padding_box());
+        if self.clips(id) && self.tree.root != Some(id) {
+            self.list.push_clip(self.padding_box(id));
         }
     }
 
     fn pop_own_clip(&mut self, id: BoxId) {
-        if self.tree.boxes[id].style.clips_overflow() && self.tree.root != Some(id) {
+        if self.clips(id) && self.tree.root != Some(id) {
             self.list.pop_clip();
         }
     }
@@ -259,9 +311,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             return;
         }
         self.outline_of(id);
-        let kids = self.tree.boxes[id].children.clone();
+        let kids = self.tree.children_of(id);
         for &k in kids.iter() {
-            if !self.layout.geometry[k].placed || is_stacking_context(self.tree, k) {
+            if !self.placed(k) || is_stacking_context(self.tree, k) {
                 continue;
             }
             self.outlines(k, depth + 1);
@@ -269,7 +321,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     }
 
     fn outline_of(&mut self, id: BoxId) {
-        let b = &self.tree.boxes[id];
+        let b = match self.tree.get(id) {
+            Some(b) => b,
+            None => return,
+        };
         if let Content::Text(_) = b.content {
             return;
         }
@@ -281,7 +336,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if s.outline_width <= 0 || !s.outline_style.is_drawn() || !visible {
             return;
         }
-        let g = self.layout.geometry[id].clone();
+        let g = match self.geometry(id) {
+            Some(g) => g.clone(),
+            None => return,
+        };
         let mut rects: Vec<Rect> = Vec::new();
         if g.fragments.len() > 0 {
             for f in g.fragments.iter() {
@@ -291,9 +349,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             rects.push(g.border_box);
         }
         let w = s.outline_width;
-        let grow = geom::clamp(s.outline_offset as i64 + w as i64);
+        let grow = geom::add(s.outline_offset, w);
         for r in rects.iter() {
-            let outer = Rect { x0: r.x0 - grow, y0: r.y0 - grow, x1: r.x1 + grow, y1: r.y1 + grow };
+            let outer = Rect { x0: geom::sub(r.x0, grow), y0: geom::sub(r.y0, grow), x1: geom::add(r.x1, grow), y1: geom::add(r.y1, grow) };
             let colors = [s.outline_color.clone(), s.outline_color.clone(), s.outline_color.clone(), s.outline_color.clone()];
             let current = s.color.clone();
             self.borders(&outer, [w, w, w, w], [s.outline_style; 4], &colors, &current);
@@ -302,16 +360,16 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
 
     /// Whether `k` is painted by its parent's flow: not positioned, not a stacking context, placed.
     fn in_flow(&self, k: BoxId) -> bool {
-        self.layout.geometry[k].placed && !is_positioned(self.tree, k) && !is_stacking_context(self.tree, k)
+        self.placed(k) && !is_positioned(self.tree, k) && !is_stacking_context(self.tree, k)
     }
 
     fn block_backgrounds(&mut self, id: BoxId, depth: usize) {
         if depth >= tree::MAX_DEPTH {
             return;
         }
-        let kids = self.tree.boxes[id].children.clone();
+        let kids = self.tree.children_of(id);
         for &k in kids.iter() {
-            if !self.in_flow(k) || self.tree.boxes[k].style.is_floated() || self.tree.is_inline_level(k) {
+            if !self.in_flow(k) || self.floated(k) || self.tree.is_inline_level(k) {
                 continue;
             }
             self.box_decorations(k);
@@ -325,19 +383,19 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if depth >= tree::MAX_DEPTH {
             return;
         }
-        let kids = self.tree.boxes[id].children.clone();
+        let kids = self.tree.children_of(id);
         for &k in kids.iter() {
             if !self.in_flow(k) {
                 continue;
             }
-            if self.tree.boxes[k].style.is_floated() {
+            if self.floated(k) {
                 // A float paints atomically, as if it made a stacking context.
                 self.atomic(k, depth + 1);
                 continue;
             }
-            let clip = self.tree.boxes[k].style.clips_overflow();
+            let clip = self.clips(k);
             if clip {
-                self.list.push_clip(self.layout.geometry[k].padding_box());
+                self.list.push_clip(self.padding_box(k));
             }
             self.floats(k, depth + 1);
             if clip {
@@ -358,18 +416,22 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if depth >= tree::MAX_DEPTH {
             return;
         }
-        if self.layout.lines[id].len() > 0 {
+        let has_lines = match self.layout.lines.get(id) {
+            Some(l) => l.len() > 0,
+            None => false,
+        };
+        if has_lines {
             self.lines(id, depth);
             return;
         }
-        let kids = self.tree.boxes[id].children.clone();
+        let kids = self.tree.children_of(id);
         for &k in kids.iter() {
-            if !self.in_flow(k) || self.tree.boxes[k].style.is_floated() {
+            if !self.in_flow(k) || self.floated(k) {
                 continue;
             }
-            let clip = self.tree.boxes[k].style.clips_overflow();
+            let clip = self.clips(k);
             if clip {
-                self.list.push_clip(self.layout.geometry[k].padding_box());
+                self.list.push_clip(self.padding_box(k));
             }
             self.inline_content(k, depth + 1);
             if clip {
@@ -380,13 +442,17 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
 
     /// The line boxes of block container `id`: each line's inline box fragments, text and atomic inlines.
     fn lines(&mut self, id: BoxId, depth: usize) {
-        let mut li = 0;
-        while li < self.layout.lines[id].len() {
-            let line_rect = self.layout.lines[id][li].rect;
+        if depth >= tree::MAX_DEPTH {
+            return;
+        }
+        let lines = match self.layout.lines.get(id) {
+            Some(l) => l.clone(),
+            None => return,
+        };
+        for line in lines.iter() {
             // Inline boxes' backgrounds and borders on this line, outermost first (tree order).
-            self.inline_boxes_on(id, &line_rect, depth);
-            let items = self.layout.lines[id][li].items.clone();
-            for it in items.iter() {
+            self.inline_boxes_on(id, &line.rect, depth);
+            for it in line.items.iter() {
                 match *it {
                     LineItem::Text(r) => self.text_run(r),
                     LineItem::Atomic(a) => {
@@ -396,7 +462,6 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                     }
                 }
             }
-            li += 1;
         }
     }
 
@@ -405,9 +470,12 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if depth >= tree::MAX_DEPTH {
             return;
         }
-        let kids = self.tree.boxes[id].children.clone();
+        let kids = self.tree.children_of(id);
         for &k in kids.iter() {
-            let b = &self.tree.boxes[k];
+            let b = match self.tree.get(k) {
+                Some(b) => b,
+                None => continue,
+            };
             let plain_inline = match (&b.content, b.style.display) {
                 (Content::Text(_), _) | (Content::LineBreak, _) => false,
                 (_, Display::Inline) => b.replaced.is_none(),
@@ -416,7 +484,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             if !plain_inline || !self.in_flow(k) {
                 continue;
             }
-            let frags = self.layout.geometry[k].fragments.clone();
+            let frags = match self.geometry(k) {
+                Some(g) => g.fragments.clone(),
+                None => continue,
+            };
             for f in frags.iter() {
                 if f.rect.y1 > line.y0 && f.rect.y0 < line.y1 || f.rect.y0 >= line.y0 && f.rect.y0 < line.y1 {
                     self.fragment_decorations(k, &f.rect, f.starts, f.ends);
@@ -428,7 +499,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
 
     /// The background and borders of box `id`'s border box.
     fn box_decorations(&mut self, id: BoxId) {
-        let b = &self.tree.boxes[id];
+        let b = match self.tree.get(id) {
+            Some(b) => b,
+            None => return,
+        };
         if let Content::Text(_) = b.content {
             return;
         }
@@ -436,7 +510,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             Visibility::Visible => true,
             _ => false,
         };
-        let g = &self.layout.geometry[id];
+        let g = match self.geometry(id) {
+            Some(g) => g,
+            None => return,
+        };
         if !g.placed || !vis {
             return;
         }
@@ -476,7 +553,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             }
         }
         // Collapsed borders, centred on the grid lines, for a cell or table whose borders collapse.
-        if let Some(cb) = &self.layout.collapsed[id] {
+        if let Some(Some(cb)) = self.layout.collapsed.get(id) {
             let mut widths = [0; 4];
             let mut styles = [BorderStyle::None; 4];
             let colors: [Color; 4] = [cb[0].color.clone(), cb[1].color.clone(), cb[2].color.clone(), cb[3].color.clone()];
@@ -487,10 +564,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 k += 1;
             }
             let outer = Rect {
-                x0: rect.x0 - (widths[LEFT] - bw[LEFT]),
-                y0: rect.y0 - (widths[TOP] - bw[TOP]),
-                x1: rect.x1 + (widths[RIGHT] - bw[RIGHT]),
-                y1: rect.y1 + (widths[BOTTOM] - bw[BOTTOM]),
+                x0: geom::sub(rect.x0, geom::sub(widths[LEFT], bw[LEFT])),
+                y0: geom::sub(rect.y0, geom::sub(widths[TOP], bw[TOP])),
+                x1: geom::add(rect.x1, geom::sub(widths[RIGHT], bw[RIGHT])),
+                y1: geom::add(rect.y1, geom::sub(widths[BOTTOM], bw[BOTTOM])),
             };
             let current = b.style.color.clone();
             self.borders(&outer, widths, styles, &colors, &current);
@@ -504,7 +581,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     /// The background and borders of one fragment of inline box `id`, its start and end edges drawn only where
     /// the box starts and ends.
     fn fragment_decorations(&mut self, id: BoxId, rect: &Rect, starts: bool, ends: bool) {
-        let b = &self.tree.boxes[id];
+        let b = match self.tree.get(id) {
+            Some(b) => b,
+            None => return,
+        };
         let vis = match b.style.visibility {
             Visibility::Visible => true,
             _ => false,
@@ -515,8 +595,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if let Some(c) = color::of_css(&b.style.background_color, &b.style.color) {
             self.list.rect(*rect, c);
         }
-        let g = &self.layout.geometry[id];
-        let mut widths = g.border;
+        let mut widths = match self.geometry(id) {
+            Some(g) => g.border,
+            None => return,
+        };
         let mut styles = b.style.border_style;
         if !starts {
             widths[LEFT] = 0;
@@ -546,7 +628,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             return;
         }
         let outer = [o.x0, o.y0, o.x1, o.y1];
-        let inner = [o.x0 + w[LEFT], o.y0 + w[TOP], o.x1 - w[RIGHT], o.y1 - w[BOTTOM]];
+        let inner = [o.x0.saturating_add(w[LEFT]), o.y0.saturating_add(w[TOP]), o.x1.saturating_sub(w[RIGHT]), o.y1.saturating_sub(w[BOTTOM])];
         let mut side = 0;
         while side < 4 {
             if w[side] > 0 {
@@ -565,7 +647,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             BorderStyle::Solid => self.trapezoid(side, outer, inner, c),
             BorderStyle::Double => {
                 // Two lines a third of the width each, the gap between them a third (CSS Backgrounds 3 §4.2).
-                let t = w[side];
+                let t = w[side % 4];
                 if t < 3 {
                     self.trapezoid(side, outer, inner, c);
                     return;
@@ -594,19 +676,18 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 };
                 self.trapezoid(side, outer, inner, if use_dark { dark } else { light });
             }
-            BorderStyle::Dashed | BorderStyle::Dotted => self.dashes(side, outer, inner, w[side], style, c),
+            BorderStyle::Dashed | BorderStyle::Dotted => self.dashes(side, outer, inner, w[side % 4], style, c),
             BorderStyle::None | BorderStyle::Hidden => {}
         }
     }
 
     /// The trapezoid of `side` between rectangles `outer` and `inner` (x0, y0, x1, y1), filled with `c`.
     fn trapezoid(&mut self, side: usize, outer: [i32; 4], inner: [i32; 4], c: Rgba) {
-        let px = |x: i32, y: i32| -> Point { Point { x: geom::clamp(x as i64 * 64), y: geom::clamp(y as i64 * 64) } };
         let pts = match side {
-            TOP => [px(outer[0], outer[1]), px(outer[2], outer[1]), px(inner[2], inner[1]), px(inner[0], inner[1])],
-            RIGHT => [px(outer[2], outer[1]), px(outer[2], outer[3]), px(inner[2], inner[3]), px(inner[2], inner[1])],
-            BOTTOM => [px(outer[2], outer[3]), px(outer[0], outer[3]), px(inner[0], inner[3]), px(inner[2], inner[3])],
-            _ => [px(outer[0], outer[3]), px(outer[0], outer[1]), px(inner[0], inner[1]), px(inner[0], inner[3])],
+            TOP => [device_point(outer[0], outer[1]), device_point(outer[2], outer[1]), device_point(inner[2], inner[1]), device_point(inner[0], inner[1])],
+            RIGHT => [device_point(outer[2], outer[1]), device_point(outer[2], outer[3]), device_point(inner[2], inner[3]), device_point(inner[2], inner[1])],
+            BOTTOM => [device_point(outer[2], outer[3]), device_point(outer[0], outer[3]), device_point(inner[0], inner[3]), device_point(inner[2], inner[3])],
+            _ => [device_point(outer[0], outer[3]), device_point(outer[0], outer[1]), device_point(inner[0], inner[1]), device_point(inner[0], inner[3])],
         };
         let mut p = Path::new();
         p.move_to(pts[0]);
@@ -622,7 +703,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     fn dashes(&mut self, side: usize, outer: [i32; 4], inner: [i32; 4], t: i32, style: BorderStyle, c: Rgba) {
         let horizontal = side == TOP || side == BOTTOM;
         let (start, end) = if horizontal { (outer[0], outer[2]) } else { (outer[1], outer[3]) };
-        let len = geom::max(end - start, 0);
+        let len = geom::max(geom::sub(end, start), 0);
         let (across0, across1) = match side {
             TOP => (outer[1], inner[1]),
             BOTTOM => (inner[3], outer[3]),
@@ -631,27 +712,28 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         };
         let dash = match style {
             BorderStyle::Dotted => t,
-            _ => 3 * t,
+            _ => t.saturating_mul(3),
         };
         if dash <= 0 || len <= 0 {
             return;
         }
         // n dashes and n − 1 gaps of the dash's length fill the side, stretched evenly.
-        let n = geom::max((len + dash) / (2 * dash), 1);
-        let unit = (len as i64 * 64) / (2 * n as i64 - 1).max(1);
-        let mut i: i64 = 0;
-        while i < n as i64 {
-            let a = start as i64 * 64 + 2 * i * unit;
-            let b = a + unit;
+        let n = geom::max(geom::clamp(geom::muldiv(geom::wide(len).saturating_add(geom::wide(dash)), 1, geom::wide(dash).saturating_mul(2))), 1);
+        let unit = geom::muldiv(geom::wide(len), 64, geom::wide(n).saturating_mul(2).saturating_sub(1));
+        let (lo, hi) = (geom::clamp(geom::wide(across0).saturating_mul(64)), geom::clamp(geom::wide(across1).saturating_mul(64)));
+        let mut i: i32 = 0;
+        while i < n {
+            let a = geom::wide(start).saturating_mul(64).saturating_add(geom::wide(i).saturating_mul(2).saturating_mul(unit));
+            let b = a.saturating_add(unit);
             let r = if horizontal {
-                Rect { x0: geom::clamp(a), y0: geom::clamp(across0 as i64 * 64), x1: geom::clamp(b), y1: geom::clamp(across1 as i64 * 64) }
+                Rect { x0: geom::clamp(a), y0: lo, x1: geom::clamp(b), y1: hi }
             } else {
-                Rect { x0: geom::clamp(across0 as i64 * 64), y0: geom::clamp(a), x1: geom::clamp(across1 as i64 * 64), y1: geom::clamp(b) }
+                Rect { x0: lo, y0: geom::clamp(a), x1: hi, y1: geom::clamp(b) }
             };
             if let BorderStyle::Dotted = style {
                 if t >= 3 {
                     let mut p = Path::new();
-                    let rad = (t * 64) / 2;
+                    let rad = t.saturating_mul(32);
                     p.rounded_rect(&r, &[(rad, rad), (rad, rad), (rad, rad), (rad, rad)]);
                     self.list.path(p, Rule::NonZero, c);
                     i += 1;
@@ -669,7 +751,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             return;
         }
         let run = self.layout.runs[r].clone();
-        let owner = &self.tree.boxes[run.owner];
+        let owner = match self.tree.get(run.owner) {
+            Some(b) => b,
+            None => return,
+        };
         let vis = match owner.style.visibility {
             Visibility::Visible => true,
             _ => false,
@@ -695,7 +780,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 self.glyphs.masks.insert(key, m);
             }
             if let Some(Some(mask)) = self.glyphs.masks.get(&key) {
-                self.list.mask(g.x >> 6, (g.y + 32) >> 6, mask.clone(), color);
+                self.list.mask(geom::floor_px(g.x), geom::floor_px(g.y.saturating_add(32)), mask.clone(), color);
             }
         }
         for d in decorations.iter() {
@@ -709,14 +794,17 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     /// in its color. 0 underline, 1 overline, 2 line-through.
     fn decorations(&self, text: BoxId) -> Vec<(u8, Rgba)> {
         let mut out: Vec<(u8, Rgba)> = Vec::new();
-        let mut at = self.tree.boxes[text].parent;
+        let mut at = self.tree.parent_of(text);
         let mut fuel = tree::MAX_DEPTH;
         while let Some(p) = at {
             if fuel == 0 {
                 break;
             }
             fuel -= 1;
-            let s = &self.tree.boxes[p].style;
+            let s = match self.tree.get(p) {
+                Some(b) => &b.style,
+                None => break,
+            };
             let line = &s.text_decoration_line;
             let c = if s.text_decoration_color.current { color::of_css(&s.color, &s.color) } else { color::of_css(&s.text_decoration_color, &s.color) };
             if let Some(col) = c {
@@ -738,7 +826,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             if s.is_floated() || s.is_out_of_flow_positioned() || atomic {
                 break;
             }
-            at = self.tree.boxes[p].parent;
+            at = self.tree.parent_of(p);
         }
         out
     }
@@ -746,11 +834,11 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     fn decoration(&mut self, run: &layout::frag::TextRun, kind: u8, c: Rgba) {
         let t = geom::max(run.underline_thickness, 64);
         let y = match kind {
-            0 => run.baseline + run.underline_offset,
+            0 => geom::add(run.baseline, run.underline_offset),
             1 => run.rect.y0,
-            _ => run.baseline - (run.baseline - run.rect.y0) * 3 / 8,
+            _ => geom::sub(run.baseline, geom::scale(geom::sub(run.baseline, run.rect.y0), 3, 8)),
         };
-        self.list.rect(Rect { x0: run.rect.x0, y0: y, x1: run.rect.x1, y1: y + t }, c);
+        self.list.rect(Rect { x0: run.rect.x0, y0: y, x1: run.rect.x1, y1: geom::add(y, t) }, c);
     }
 }
 
@@ -758,12 +846,20 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
 fn sort_by_z(tree: &Tree, stacked: &[BoxId]) -> Vec<BoxId> {
     let mut out: Vec<BoxId> = Vec::new();
     for &c in stacked.iter() {
-        out.push(c);
-        let mut i = out.len() - 1;
-        while i > 0 && z(tree, out[i - 1]) > z(tree, out[i]) {
-            out.swap(i - 1, i);
-            i -= 1;
+        // After those of lower or equal z-index, so equals keep tree order.
+        let zc = z(tree, c);
+        let mut pos = out.len();
+        while pos > 0 {
+            let after = match out.get(pos - 1) {
+                Some(&o) => z(tree, o) > zc,
+                None => false,
+            };
+            if !after {
+                break;
+            }
+            pos -= 1;
         }
+        out.insert(pos, c);
     }
     out
 }
@@ -771,15 +867,36 @@ fn sort_by_z(tree: &Tree, stacked: &[BoxId]) -> Vec<BoxId> {
 /// The darker or lighter shade of a color for 3D border styles: two thirds of it, or a third of the way to white.
 fn shade(c: Rgba, dark: bool) -> Rgba {
     if dark {
-        Rgba { r: (c.r as u32 * 2 / 3) as u8, g: (c.g as u32 * 2 / 3) as u8, b: (c.b as u32 * 2 / 3) as u8, a: c.a }
+        Rgba { r: two_thirds(c.r), g: two_thirds(c.g), b: two_thirds(c.b), a: c.a }
     } else {
-        let up = |v: u8| -> u8 { (v as u32 + (c.a as u32 - v as u32) / 3) as u8 };
-        Rgba { r: up(c.r), g: up(c.g), b: up(c.b), a: c.a }
+        Rgba { r: lighter(c.r, c.a), g: lighter(c.g, c.a), b: lighter(c.b, c.a), a: c.a }
     }
 }
 
 /// `outer` (x0, y0, x1, y1) with each side moved in by `num / den` of its own width.
-fn inset(outer: [i32; 4], w: [i32; 4], num: i32, den: i32) -> [i32; 4] {
-    let step = |k: usize| -> i32 { w[k] * num / den };
-    [outer[0] + step(LEFT), outer[1] + step(TOP), outer[2] - step(RIGHT), outer[3] - step(BOTTOM)]
+fn inset(outer: [i32; 4], w: [i32; 4], num: i64, den: i64) -> [i32; 4] {
+    [
+        geom::add(outer[0], geom::scale(w[LEFT], num, den)),
+        geom::add(outer[1], geom::scale(w[TOP], num, den)),
+        geom::sub(outer[2], geom::scale(w[RIGHT], num, den)),
+        geom::sub(outer[3], geom::scale(w[BOTTOM], num, den)),
+    ]
+}
+
+/// Two thirds of a channel, for a darker shade.
+fn two_thirds(v: u8) -> u8 {
+    (v as u32 * 2 / 3) as u8
+}
+
+/// A premultiplied channel a third of the way to white at alpha `a`.
+fn lighter(v: u8, a: u8) -> u8 {
+    if a <= v {
+        return v;
+    }
+    (v as u32 + (a as u32 - v as u32) / 3) as u8
+}
+
+/// Device pixel `(x, y)` in layout units.
+fn device_point(x: i32, y: i32) -> Point {
+    Point { x: geom::clamp(geom::wide(x).saturating_mul(64)), y: geom::clamp(geom::wide(y).saturating_mul(64)) }
 }
