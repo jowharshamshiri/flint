@@ -1,0 +1,67 @@
+# js
+
+The JavaScript engine's main crate: values, the heap and its collector, environments, the bytecode interpreter,
+modules, and the built-in library (docs/specification.md §9 F05, D04). It runs the units that `js_compiler` makes,
+within the limits of §11 (docs/interfaces.md, Limits).
+
+## Layout
+
+| Module | What it holds |
+|---|---|
+| `agent`, `realm` | the engine's state, its limits and frames; the intrinsics and the errors the engine throws |
+| `run`, `calls`, `call`, `suspend` | the interpreter loop, calls and constructs, generators, async functions and promise jobs |
+| `access`, `ordinary`, `proxy`, `module` | the internal methods of objects: ordinary, arrays, String objects, module namespaces, proxies |
+| `bindings`, `declarations`, `env` | environments and name resolution |
+| `script`, `module` | parsing and running scripts, eval, dynamic functions and modules |
+| `builtins` | the built-in library, one module per family |
+| `testing`, `*_tests` | the end-to-end tests and what they share |
+
+## The built-in library
+
+Each family of builtins is a module of `src/builtins/`:
+
+- an enum of its functions (`ObjectFn`), which `Builtin` in `src/builtin.rt` wraps (`Builtin::Object(ObjectFn)`),
+  with `is_constructor(f)` saying which of them have [[Construct]];
+- `install_<family>(&mut self)`, which `Agent::make_realm` (`src/realm.rt`) calls after the base intrinsics, and
+  which makes the family's constructor, prototype methods and accessors with the helpers of `src/builtins.rt`
+  (`install_constructor`, `method`, `install_accessor`, `install_symbol_method`, `install_global`);
+- `call_<family>(&mut self, f, function, this, arguments, new_target, budget)`, which `call_builtin` dispatches to.
+
+A builtin that keeps state between calls holds it in its captured values (`builtin_function(builtin, &captured,
+...)`, read with `captured` and written with `set_captured`) or in an object kind of its own (`Kind` in
+`src/object.rt`), traced by `Object::trace` and counted by `Object::bytes`. An intrinsic the engine or another
+family needs by name is an `Intrinsic` (`src/realm.rt`), added at the end of the enum with `INTRINSICS` updated.
+
+The families installed: Object, Function (with GeneratorFunction, AsyncFunction, AsyncGeneratorFunction), Symbol,
+Promise, Reflect and Proxy. The others of F05 (Array, String, RegExp's methods, Number, Boolean, BigInt, the Error
+constructors, Math, JSON, Date, Map, Set, WeakMap, WeakSet, ArrayBuffer, the typed arrays, DataView, Iterator and its
+helpers, the global functions, and Annex B's additions) are not installed yet.
+
+### Rules every builtin keeps
+
+- **The spec's steps, in order.** Each function follows ECMA-262 2026's algorithm step by step (the pinned text is
+  deps.lock's `ecma262-2026`), in the order of its observable operations: Test262 checks the order of property
+  reads and calls.
+- **Fuel.** A loop over user-sized input charges a step per round (`self.charge(1)?`), as docs/interfaces.md
+  defines the step.
+- **Reachability.** The collector runs at safepoints inside any call into user code. A builtin's function, `this`
+  and arguments are rooted for its call; anything else a builtin holds in a Rust local across a call that can run
+  user code (`call`, `construct`, `get`, `set`, `to_string`, `to_primitive`, any internal method of an object that
+  may be a proxy) goes on `self.roots` first and comes off after, on every path (`let base = self.roots.len();`
+  ... `self.roots.truncate(base);`).
+- **Activations.** Every call into user code passes the `budget` the builtin was given; an internal method that
+  may reach a proxy takes it too.
+- **Errors.** A thrown error is `Abrupt::Throw`, made with `self.error(kind, message)`; `Abrupt::Defect` is only
+  for states the engine's own invariants rule out.
+
+### Proofs
+
+The crate is `#![total]`. Each loop needs a record in `proofs/Invariants.antt` (an invariant, `⊤` here, and a
+measure), and each recursive function a size `budget * 1000 + level`, where a function's level is above the levels
+of the functions it calls with the same budget. `run //crates/js:js.dev` names the records that are missing.
+
+## Tests
+
+`//crates/js:js_test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
+T08), and `builtins_tests`, one test or more per family, each checking results through scripts run by
+`testing::value`.
