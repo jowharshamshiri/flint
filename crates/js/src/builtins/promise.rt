@@ -1,0 +1,691 @@
+//! The Promise constructor and Promise.prototype (ECMA-262 §27.2.3 to §27.2.5), with the capabilities, species
+//! and combinators they use (§27.2.1). The promise objects, their reactions and jobs are `suspend`'s.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::object::{Kind, Promise, PromiseState};
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromiseFn {
+    Constructor,
+    All,
+    AllSettled,
+    Any,
+    Race,
+    Reject,
+    Resolve,
+    Try,
+    WithResolvers,
+    Species,
+    Catch,
+    Finally,
+    Then,
+    /// GetCapabilitiesExecutor (§27.2.1.5): [resolve, reject], undefined until it is called.
+    CapabilityExecutor,
+    /// Promise.all's resolve element function: [index, values, resolve, remaining, already called].
+    AllResolve,
+    /// Promise.allSettled's element functions: [index, values, resolve, remaining, the shared already-called record].
+    AllSettledFulfill,
+    AllSettledReject,
+    /// Promise.any's reject element function: [index, errors, reject, remaining, already called].
+    AnyReject,
+    /// Promise.prototype.finally's closures: [onFinally, C].
+    ThenFinally,
+    CatchFinally,
+    /// finally's value thunk and thrower: [value].
+    ValueThunk,
+    Thrower,
+}
+
+pub fn is_constructor(f: PromiseFn) -> bool {
+    f == PromiseFn::Constructor
+}
+
+/// A PromiseCapability Record (§27.2.1.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Capability {
+    pub promise: Value,
+    pub resolve: Value,
+    pub reject: Value,
+}
+
+/// Which combinator a run of PerformPromiseAll and its kin is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    All,
+    AllSettled,
+    Any,
+    Race,
+}
+
+impl Agent {
+    /// Makes %Promise% and %Promise.prototype%'s methods.
+    pub fn install_promise(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::PromisePrototype);
+        let promise = self.install_constructor(Builtin::Promise(PromiseFn::Constructor), 1, b"Promise", prototype)?;
+        self.set_intrinsic(Intrinsic::Promise, promise);
+        let statics: [(&[u8], PromiseFn, u32); 8] = [
+            (b"all", PromiseFn::All, 1),
+            (b"allSettled", PromiseFn::AllSettled, 1),
+            (b"any", PromiseFn::Any, 1),
+            (b"race", PromiseFn::Race, 1),
+            (b"reject", PromiseFn::Reject, 1),
+            (b"resolve", PromiseFn::Resolve, 1),
+            (b"try", PromiseFn::Try, 1),
+            (b"withResolvers", PromiseFn::WithResolvers, 0),
+        ];
+        for &(name, f, length) in &statics {
+            self.method(promise, name, Builtin::Promise(f), length)?;
+        }
+        let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+        self.install_accessor(promise, species, b"[Symbol.species]", Builtin::Promise(PromiseFn::Species), None)?;
+        let methods: [(&[u8], PromiseFn, u32); 3] = [
+            (b"catch", PromiseFn::Catch, 1),
+            (b"finally", PromiseFn::Finally, 1),
+            (b"then", PromiseFn::Then, 2),
+        ];
+        for &(name, f, length) in &methods {
+            self.method(prototype, name, Builtin::Promise(f), length)?;
+        }
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let name = self.ascii(b"Promise")?;
+        let Value::Object(p) = prototype else { return Err(Abrupt::Defect) };
+        self.put_own(p, tag, Property { slot: Slot::Data(name, false), enumerable: false, configurable: true })
+    }
+
+    pub fn call_promise(&mut self, f: PromiseFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            PromiseFn::Constructor => {
+                if new_target == Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"Promise constructor cannot be invoked without 'new'"));
+                }
+                if !crate::convert::is_callable(&self.heap, a0) {
+                    return Err(self.error(ErrorKind::Type, b"Promise resolver is not a function"));
+                }
+                let state = Promise { state: PromiseState::Pending, result: Value::Undefined, fulfill: Vec::new(), reject: Vec::new(), handled: false };
+                let o = self.create_from_constructor(new_target, Intrinsic::PromisePrototype, Kind::Promise(state), budget)?;
+                let promise = Value::Object(o);
+                self.roots.push(promise);
+                let outcome = self.run_executor(promise, a0, budget);
+                self.roots.pop();
+                outcome?;
+                Ok(promise)
+            }
+            PromiseFn::All => self.promise_combinator(Combinator::All, this, a0, budget),
+            PromiseFn::AllSettled => self.promise_combinator(Combinator::AllSettled, this, a0, budget),
+            PromiseFn::Any => self.promise_combinator(Combinator::Any, this, a0, budget),
+            PromiseFn::Race => self.promise_combinator(Combinator::Race, this, a0, budget),
+            PromiseFn::Reject => {
+                let capability = self.new_promise_capability(this, budget)?;
+                self.call(capability.reject, Value::Undefined, &[a0], budget)?;
+                Ok(capability.promise)
+            }
+            PromiseFn::Resolve => {
+                if !this.is_object() {
+                    return Err(self.error(ErrorKind::Type, b"Promise.resolve called on non-object"));
+                }
+                self.promise_resolve_with(this, a0, budget)
+            }
+            PromiseFn::Try => {
+                if !this.is_object() {
+                    return Err(self.error(ErrorKind::Type, b"Promise.try called on non-object"));
+                }
+                let capability = self.new_promise_capability(this, budget)?;
+                let base = self.hold_capability(capability);
+                let mut rest: Vec<Value> = Vec::new();
+                let mut i = 1;
+                while i < arguments.len() {
+                    rest.push(argument(arguments, i));
+                    i += 1;
+                }
+                let status = self.call(a0, Value::Undefined, &rest, budget);
+                let settled = match status {
+                    Ok(value) => self.call(capability.resolve, Value::Undefined, &[value], budget),
+                    Err(Abrupt::Throw(error)) => self.call(capability.reject, Value::Undefined, &[error], budget),
+                    Err(limit) => Err(limit),
+                };
+                self.roots.truncate(base);
+                settled?;
+                Ok(capability.promise)
+            }
+            PromiseFn::WithResolvers => {
+                let capability = self.new_promise_capability(this, budget)?;
+                let base = self.hold_capability(capability);
+                let made = self.with_resolvers_result(capability, budget);
+                self.roots.truncate(base);
+                made
+            }
+            PromiseFn::Species => Ok(this),
+            PromiseFn::Catch => {
+                let key = self.key(b"then")?;
+                self.invoke_method(this, key, &[Value::Undefined, a0], budget)
+            }
+            PromiseFn::Finally => self.promise_finally(this, a0, budget),
+            PromiseFn::Then => {
+                if !self.is_promise(this) {
+                    return Err(self.error(ErrorKind::Type, b"Promise.prototype.then called on a non-promise"));
+                }
+                let default = self.intrinsic(Intrinsic::Promise);
+                let c = self.species_constructor(this, default, budget)?;
+                let capability = self.new_promise_capability(c, budget)?;
+                self.promise_then(this, a0, a1, (capability.promise, capability.resolve, capability.reject))?;
+                Ok(capability.promise)
+            }
+            PromiseFn::CapabilityExecutor => {
+                let captured = self.captured(function)?;
+                if argument(&captured, 0) != Value::Undefined || argument(&captured, 1) != Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"Promise executor has already been invoked"));
+                }
+                self.set_captured(function, 0, a0)?;
+                self.set_captured(function, 1, a1)?;
+                Ok(Value::Undefined)
+            }
+            PromiseFn::AllResolve | PromiseFn::AllSettledFulfill | PromiseFn::AllSettledReject | PromiseFn::AnyReject => {
+                self.element_function(f, function, a0, budget)
+            }
+            PromiseFn::ThenFinally | PromiseFn::CatchFinally => {
+                let captured = self.captured(function)?;
+                let on_finally = argument(&captured, 0);
+                let c = argument(&captured, 1);
+                let result = self.call(on_finally, Value::Undefined, &[], budget)?;
+                let p = self.promise_resolve_with(c, result, budget)?;
+                self.roots.push(p);
+                let thunk_kind = if f == PromiseFn::ThenFinally { PromiseFn::ValueThunk } else { PromiseFn::Thrower };
+                let thunk = self.builtin_function(Builtin::Promise(thunk_kind), &[a0], 0, b"");
+                let result = match thunk {
+                    Ok(thunk) => match self.key(b"then") {
+                        Ok(key) => self.invoke_method(p, key, &[thunk], budget),
+                        Err(abrupt) => Err(abrupt),
+                    },
+                    Err(abrupt) => Err(abrupt),
+                };
+                self.roots.pop();
+                result
+            }
+            PromiseFn::ValueThunk => {
+                let captured = self.captured(function)?;
+                Ok(argument(&captured, 0))
+            }
+            PromiseFn::Thrower => {
+                let captured = self.captured(function)?;
+                Err(Abrupt::Throw(argument(&captured, 0)))
+            }
+        }
+    }
+
+    /// The Promise constructor's call of its executor (§27.2.3.1 steps 9 to 11).
+    fn run_executor(&mut self, promise: Value, executor: Value, budget: u32) -> Completion<()> {
+        let (resolve, reject) = self.resolving_functions(promise)?;
+        self.roots.push(resolve);
+        self.roots.push(reject);
+        let completion = self.call(executor, Value::Undefined, &[resolve, reject], budget);
+        let result = match completion {
+            Ok(_) => Ok(()),
+            Err(Abrupt::Throw(error)) => match self.call(reject, Value::Undefined, &[error], budget) {
+                Ok(_) => Ok(()),
+                Err(abrupt) => Err(abrupt),
+            },
+            Err(limit) => Err(limit),
+        };
+        self.roots.pop();
+        self.roots.pop();
+        result
+    }
+
+    /// Roots a capability's values; the roots' length before.
+    pub fn hold_capability(&mut self, capability: Capability) -> usize {
+        let base = self.roots.len();
+        self.roots.push(capability.promise);
+        self.roots.push(capability.resolve);
+        self.roots.push(capability.reject);
+        base
+    }
+
+    /// Sets a built-in function's captured value `i`.
+    pub fn set_captured(&mut self, function: Value, i: usize, value: Value) -> Completion<()> {
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(f) {
+            Some(object) => match &mut object.kind {
+                Kind::Builtin(_, values) => match values.get_mut(i) {
+                    Some(slot) => {
+                        *slot = value;
+                        Ok(())
+                    }
+                    None => Err(Abrupt::Defect),
+                },
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Invoke (§7.3.21): calls the method `key` of `value`.
+    pub fn invoke_method(&mut self, value: Value, key: Key, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let method = self.get_v(value, key, budget)?;
+        self.call(method, value, arguments, budget)
+    }
+
+    /// NewPromiseCapability (§27.2.1.5). For %Promise% itself, a new promise and its resolving functions: the
+    /// same as constructing it, which reads nothing that code can change.
+    pub fn new_promise_capability(&mut self, c: Value, budget: u32) -> Completion<Capability> {
+        if !self.is_constructor(c) {
+            return Err(self.error(ErrorKind::Type, b"Promise capability constructor is not a constructor"));
+        }
+        if c == self.intrinsic(Intrinsic::Promise) {
+            let promise = self.new_promise()?;
+            self.roots.push(promise);
+            let functions = self.resolving_functions(promise);
+            self.roots.pop();
+            let (resolve, reject) = functions?;
+            return Ok(Capability { promise, resolve, reject });
+        }
+        let executor = self.builtin_function(Builtin::Promise(PromiseFn::CapabilityExecutor),
+            &[Value::Undefined, Value::Undefined], 2, b"")?;
+        self.roots.push(executor);
+        let constructed = self.construct(c, &[executor], c, budget);
+        let captured = self.captured(executor);
+        self.roots.pop();
+        let promise = constructed?;
+        let captured = captured?;
+        let resolve = argument(&captured, 0);
+        let reject = argument(&captured, 1);
+        if !crate::convert::is_callable(&self.heap, resolve) || !crate::convert::is_callable(&self.heap, reject) {
+            return Err(self.error(ErrorKind::Type, b"Promise resolve or reject function is not callable"));
+        }
+        Ok(Capability { promise, resolve, reject })
+    }
+
+    /// PromiseResolve (§27.2.4.7.1) with the constructor `c`.
+    pub fn promise_resolve_with(&mut self, c: Value, x: Value, budget: u32) -> Completion<Value> {
+        if self.is_promise(x) {
+            let Value::Object(p) = x else { return Err(Abrupt::Defect) };
+            let constructor_key = self.key(b"constructor")?;
+            let x_constructor = self.get(p, constructor_key, x, budget)?;
+            if crate::convert::same_value(&self.heap, x_constructor, c) {
+                return Ok(x);
+            }
+        }
+        let capability = self.new_promise_capability(c, budget)?;
+        let base = self.hold_capability(capability);
+        let resolved = self.call(capability.resolve, Value::Undefined, &[x], budget);
+        self.roots.truncate(base);
+        resolved?;
+        Ok(capability.promise)
+    }
+
+    /// SpeciesConstructor (§7.3.22).
+    pub fn species_constructor(&mut self, o: Value, default: Value, budget: u32) -> Completion<Value> {
+        let Value::Object(r) = o else { return Err(Abrupt::Defect) };
+        let constructor_key = self.key(b"constructor")?;
+        let c = self.get(r, constructor_key, o, budget)?;
+        if c == Value::Undefined {
+            return Ok(default);
+        }
+        let Value::Object(cr) = c else {
+            return Err(self.error(ErrorKind::Type, b"The object's constructor is not an object"));
+        };
+        let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+        let s = self.get(cr, species, c, budget)?;
+        if s.is_nullish() {
+            return Ok(default);
+        }
+        if self.is_constructor(s) {
+            return Ok(s);
+        }
+        Err(self.error(ErrorKind::Type, b"The object's [Symbol.species] is not a constructor"))
+    }
+
+    /// Promise.withResolvers's result object.
+    fn with_resolvers_result(&mut self, capability: Capability, budget: u32) -> Completion<Value> {
+        let o = self.plain_object()?;
+        let fields: [(&[u8], Value); 3] =
+            [(b"promise", capability.promise), (b"resolve", capability.resolve), (b"reject", capability.reject)];
+        for &(name, field) in &fields {
+            let key = self.key(name)?;
+            self.create_data_property_or_throw(o, key, field, budget)?;
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// Promise.prototype.finally (§27.2.5.3).
+    fn promise_finally(&mut self, promise: Value, on_finally: Value, budget: u32) -> Completion<Value> {
+        if !promise.is_object() {
+            return Err(self.error(ErrorKind::Type, b"Promise.prototype.finally called on non-object"));
+        }
+        let default = self.intrinsic(Intrinsic::Promise);
+        let c = self.species_constructor(promise, default, budget)?;
+        let (then_finally, catch_finally) = if !crate::convert::is_callable(&self.heap, on_finally) {
+            (on_finally, on_finally)
+        } else {
+            let then_finally = self.builtin_function(Builtin::Promise(PromiseFn::ThenFinally), &[on_finally, c], 1, b"")?;
+            self.roots.push(then_finally);
+            let catch_finally = self.builtin_function(Builtin::Promise(PromiseFn::CatchFinally), &[on_finally, c], 1, b"");
+            self.roots.pop();
+            (then_finally, catch_finally?)
+        };
+        let key = self.key(b"then")?;
+        self.invoke_method(promise, key, &[then_finally, catch_finally], budget)
+    }
+
+    /// Promise.all, allSettled, any and race (§27.2.4.1 to §27.2.4.5): the capability, GetPromiseResolve,
+    /// GetIterator, and the run over the iterator, any abrupt completion of which rejects the promise (after
+    /// closing the iterator, unless the iterator itself failed).
+    fn promise_combinator(&mut self, which: Combinator, c: Value, iterable: Value, budget: u32) -> Completion<Value> {
+        let capability = self.new_promise_capability(c, budget)?;
+        let base = self.hold_capability(capability);
+        let outcome = self.combinator_steps(which, c, iterable, capability, budget);
+        let result = match outcome {
+            Ok(value) => Ok(value),
+            Err(Abrupt::Throw(error)) => match self.call(capability.reject, Value::Undefined, &[error], budget) {
+                Ok(_) => Ok(capability.promise),
+                Err(abrupt) => Err(abrupt),
+            },
+            Err(limit) => Err(limit),
+        };
+        self.roots.truncate(base);
+        result
+    }
+
+    fn combinator_steps(&mut self, which: Combinator, c: Value, iterable: Value, capability: Capability, budget: u32)
+        -> Completion<Value>
+    {
+        let Value::Object(cr) = c else { return Err(Abrupt::Defect) };
+        let resolve_key = self.key(b"resolve")?;
+        let promise_resolve = self.get(cr, resolve_key, c, budget)?;
+        if !crate::convert::is_callable(&self.heap, promise_resolve) {
+            return Err(self.error(ErrorKind::Type, b"Promise resolve is not a function"));
+        }
+        self.roots.push(promise_resolve);
+        let (iterator, next) = self.get_iterator(iterable, budget)?;
+        self.roots.push(iterator);
+        self.roots.push(next);
+        match self.combinator_run(which, c, iterator, next, capability, promise_resolve, budget) {
+            Ok(value) => Ok(value),
+            Err((abrupt, true)) => Err(abrupt),
+            Err((abrupt, false)) => Err(self.close_with(iterator, abrupt, budget)),
+        }
+    }
+
+    /// PerformPromiseAll and its kin; an error says whether the iterator is done ([[Done]]: its own failure).
+    fn combinator_run(&mut self, which: Combinator, c: Value, iterator: Value, next: Value, capability: Capability,
+        promise_resolve: Value, budget: u32) -> Result<Value, (Abrupt, bool)>
+    {
+        // The values (or errors) list and the remaining elements count, as internal objects the element functions
+        // share.
+        let values = match self.object(Kind::Array(0, true), Value::Null) {
+            Ok(r) => Value::Object(r),
+            Err(abrupt) => return Err((abrupt, false)),
+        };
+        self.roots.push(values);
+        let remaining = match self.object(Kind::Counter(1), Value::Null) {
+            Ok(r) => Value::Object(r),
+            Err(abrupt) => return Err((abrupt, false)),
+        };
+        self.roots.push(remaining);
+        let then_key = match self.key(b"then") {
+            Ok(key) => key,
+            Err(abrupt) => return Err((abrupt, false)),
+        };
+        let mut index: u32 = 0;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            if let Err(abrupt) = self.charge(1) {
+                return Err((abrupt, false));
+            }
+            let item = match self.iterator_step(iterator, next, budget) {
+                Ok(item) => item,
+                Err(abrupt) => return Err((abrupt, true)),
+            };
+            let Some(item) = item else {
+                if which == Combinator::Race {
+                    return Ok(capability.promise);
+                }
+                match self.count_down(remaining) {
+                    Ok(true) => {
+                        if let Err(abrupt) = self.combinator_finish(which, values, capability, budget) {
+                            return Err((abrupt, true));
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(abrupt) => return Err((abrupt, true)),
+                }
+                return Ok(capability.promise);
+            };
+            if which != Combinator::Race {
+                let Value::Object(v) = values else { return Err((Abrupt::Defect, false)) };
+                if let Err(abrupt) = self.create_data_property_or_throw(v, Key::Index(index), Value::Undefined, budget) {
+                    return Err((abrupt, false));
+                }
+            }
+            let next_promise = match self.call(promise_resolve, c, &[item], budget) {
+                Ok(value) => value,
+                Err(abrupt) => return Err((abrupt, false)),
+            };
+            self.roots.push(next_promise);
+            let handlers = self.element_handlers(which, index, values, capability, remaining);
+            let invoked = match handlers {
+                Ok((on_fulfilled, on_rejected)) => {
+                    self.roots.push(on_fulfilled);
+                    self.roots.push(on_rejected);
+                    let result = self.invoke_method(next_promise, then_key, &[on_fulfilled, on_rejected], budget);
+                    self.roots.pop();
+                    self.roots.pop();
+                    result
+                }
+                Err(abrupt) => Err(abrupt),
+            };
+            self.roots.pop();
+            if let Err(abrupt) = invoked {
+                return Err((abrupt, false));
+            }
+            index = match index.checked_add(1) {
+                Some(n) => n,
+                None => return Err((self.error(ErrorKind::Range, b"Too many promises"), false)),
+            };
+        }
+        Err((Abrupt::Fuel, false))
+    }
+
+    /// The then handlers of element `index`, counting it among the remaining elements.
+    fn element_handlers(&mut self, which: Combinator, index: u32, values: Value, capability: Capability, remaining: Value)
+        -> Completion<(Value, Value)>
+    {
+        let position = Value::Number(crate::value::from_u32(index));
+        let handlers = match which {
+            Combinator::Race => (capability.resolve, capability.reject),
+            Combinator::All => {
+                let f = self.builtin_function(Builtin::Promise(PromiseFn::AllResolve),
+                    &[position, values, capability.resolve, remaining, Value::Boolean(false)], 1, b"")?;
+                (f, capability.reject)
+            }
+            Combinator::AllSettled => {
+                let called = Value::Object(self.object(Kind::Resolving(false), Value::Null)?);
+                self.roots.push(called);
+                let fulfilled = self.builtin_function(Builtin::Promise(PromiseFn::AllSettledFulfill),
+                    &[position, values, capability.resolve, remaining, called], 1, b"");
+                let rejected = match fulfilled {
+                    Ok(f) => {
+                        self.roots.push(f);
+                        let r = self.builtin_function(Builtin::Promise(PromiseFn::AllSettledReject),
+                            &[position, values, capability.resolve, remaining, called], 1, b"");
+                        self.roots.pop();
+                        match r {
+                            Ok(r) => Ok((f, r)),
+                            Err(abrupt) => Err(abrupt),
+                        }
+                    }
+                    Err(abrupt) => Err(abrupt),
+                };
+                self.roots.pop();
+                rejected?
+            }
+            Combinator::Any => {
+                let f = self.builtin_function(Builtin::Promise(PromiseFn::AnyReject),
+                    &[position, values, capability.reject, remaining, Value::Boolean(false)], 1, b"")?;
+                (capability.resolve, f)
+            }
+        };
+        if which != Combinator::Race {
+            self.count_up(remaining)?;
+        }
+        Ok(handlers)
+    }
+
+    fn count_up(&mut self, counter: Value) -> Completion<()> {
+        let Value::Object(r) = counter else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(r) {
+            Some(object) => match &mut object.kind {
+                Kind::Counter(n) => {
+                    *n = n.saturating_add(1);
+                    Ok(())
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Takes one from a remaining elements count: whether it reached 0.
+    fn count_down(&mut self, counter: Value) -> Completion<bool> {
+        let Value::Object(r) = counter else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(r) {
+            Some(object) => match &mut object.kind {
+                Kind::Counter(n) => {
+                    if *n == 0 {
+                        return Err(Abrupt::Defect);
+                    }
+                    *n -= 1;
+                    Ok(*n == 0)
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The elements of an internal values list, in order.
+    fn list_values(&mut self, list: Value) -> Completion<Vec<Value>> {
+        let Value::Object(r) = list else { return Err(Abrupt::Defect) };
+        let length = match self.heap.object(r) {
+            Some(object) => match object.kind {
+                Kind::Array(length, _) => length,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let mut values: Vec<Value> = Vec::new();
+        let mut i: u32 = 0;
+        while i < length {
+            let value = match self.ordinary_own(r, Key::Index(i))? {
+                Some(Property { slot: Slot::Data(value, _), .. }) => value,
+                _ => Value::Undefined,
+            };
+            values.push(value);
+            i += 1;
+        }
+        Ok(values)
+    }
+
+    /// The end of a combinator's run: the values array resolves (all, allSettled), or the errors reject as an
+    /// AggregateError (any).
+    fn combinator_finish(&mut self, which: Combinator, values: Value, capability: Capability, budget: u32) -> Completion<()> {
+        let list = self.list_values(values)?;
+        let array = self.create_array_from_list(&list, budget)?;
+        if which == Combinator::Any {
+            let error = self.aggregate_error(array, budget)?;
+            self.call(capability.reject, Value::Undefined, &[error], budget)?;
+        } else {
+            self.call(capability.resolve, Value::Undefined, &[array], budget)?;
+        }
+        Ok(())
+    }
+
+    /// A new AggregateError whose "errors" is `errors` (§27.2.4.3.1 step 1.d).
+    fn aggregate_error(&mut self, errors: Value, budget: u32) -> Completion<Value> {
+        self.roots.push(errors);
+        let prototype = self.intrinsic(Intrinsic::AggregateErrorPrototype);
+        let made = self.object(Kind::Error, prototype);
+        self.roots.pop();
+        let e = made?;
+        let key = self.key(b"errors")?;
+        self.define_property_or_throw(e, key, Descriptor::data(errors, true, false, true), budget)?;
+        Ok(Value::Object(e))
+    }
+
+    /// The resolve and reject element functions of the combinators (§27.2.4.1.3, §27.2.4.2.2, §27.2.4.2.3,
+    /// §27.2.4.3.2).
+    fn element_function(&mut self, f: PromiseFn, function: Value, x: Value, budget: u32) -> Completion<Value> {
+        let captured = self.captured(function)?;
+        let index = argument(&captured, 0);
+        let values = argument(&captured, 1);
+        let settle = argument(&captured, 2);
+        let remaining = argument(&captured, 3);
+        let called = argument(&captured, 4);
+        // [[AlreadyCalled]]: the function's own flag, or the record allSettled's pair shares.
+        match called {
+            Value::Boolean(true) => return Ok(Value::Undefined),
+            Value::Boolean(false) => self.set_captured(function, 4, Value::Boolean(true))?,
+            Value::Object(record) => {
+                let done = match self.heap.object(record) {
+                    Some(object) => match object.kind {
+                        Kind::Resolving(done) => done,
+                        _ => return Err(Abrupt::Defect),
+                    },
+                    None => return Err(Abrupt::Defect),
+                };
+                if done {
+                    return Ok(Value::Undefined);
+                }
+                if let Some(object) = self.heap.object_mut(record) {
+                    object.kind = Kind::Resolving(true);
+                }
+            }
+            _ => return Err(Abrupt::Defect),
+        }
+        let element = match f {
+            PromiseFn::AllSettledFulfill | PromiseFn::AllSettledReject => {
+                let o = self.plain_object()?;
+                self.roots.push(Value::Object(o));
+                let (status, field): (&[u8], &[u8]) = if f == PromiseFn::AllSettledFulfill {
+                    (b"fulfilled", b"value")
+                } else {
+                    (b"rejected", b"reason")
+                };
+                let status_key = self.key(b"status")?;
+                let status_value = self.ascii(status)?;
+                self.create_data_property_or_throw(o, status_key, status_value, budget)?;
+                let field_key = self.key(field)?;
+                self.create_data_property_or_throw(o, field_key, x, budget)?;
+                self.roots.pop();
+                Value::Object(o)
+            }
+            _ => x,
+        };
+        let Value::Number(bits) = index else { return Err(Abrupt::Defect) };
+        let Some(i) = crate::value::array_index(bits) else { return Err(Abrupt::Defect) };
+        let Value::Object(v) = values else { return Err(Abrupt::Defect) };
+        self.create_data_property_or_throw(v, Key::Index(i), element, budget)?;
+        if !self.count_down(remaining)? {
+            return Ok(Value::Undefined);
+        }
+        let list = self.list_values(values)?;
+        let array = self.create_array_from_list(&list, budget)?;
+        if f == PromiseFn::AnyReject {
+            let error = self.aggregate_error(array, budget)?;
+            return self.call(settle, Value::Undefined, &[error], budget);
+        }
+        self.call(settle, Value::Undefined, &[array], budget)
+    }
+}

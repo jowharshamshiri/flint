@@ -1,0 +1,381 @@
+//! The Function constructor and Function.prototype (ECMA-262 §20.2), the constructors of generator, async and
+//! async generator functions (§27.3, §27.4, §27.7), and CreateDynamicFunction (§20.2.1.1.1).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::object::{Bound, Kind};
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+use js_parser::ast;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FunctionFn {
+    /// Function, GeneratorFunction, AsyncFunction and AsyncGeneratorFunction.
+    Function,
+    GeneratorFunction,
+    AsyncFunction,
+    AsyncGeneratorFunction,
+    Apply,
+    Bind,
+    Call,
+    ToString,
+    HasInstance,
+}
+
+pub fn is_constructor(f: FunctionFn) -> bool {
+    match f {
+        FunctionFn::Function | FunctionFn::GeneratorFunction | FunctionFn::AsyncFunction
+        | FunctionFn::AsyncGeneratorFunction => true,
+        _ => false,
+    }
+}
+
+impl Agent {
+    /// Makes %Function%, the methods of %Function.prototype%, and the constructors of the other function kinds
+    /// with their prototypes' links and tags.
+    pub fn install_function(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::FunctionPrototype);
+        let function = self.install_constructor(Builtin::Function(FunctionFn::Function), 1, b"Function", prototype)?;
+        self.set_intrinsic(Intrinsic::Function, function);
+        let methods: [(&[u8], FunctionFn, u32); 4] = [
+            (b"apply", FunctionFn::Apply, 2),
+            (b"bind", FunctionFn::Bind, 1),
+            (b"call", FunctionFn::Call, 1),
+            (b"toString", FunctionFn::ToString, 0),
+        ];
+        for &(name, f, length) in &methods {
+            self.method(prototype, name, Builtin::Function(f), length)?;
+        }
+        let has_instance = self.builtin_function(Builtin::Function(FunctionFn::HasInstance), &[], 1, b"[Symbol.hasInstance]")?;
+        let key = symbol_key(self.intrinsic(Intrinsic::SymbolHasInstance))?;
+        let Value::Object(p) = prototype else { return Err(Abrupt::Defect) };
+        self.put_own(p, key, Property::fixed(has_instance))?;
+        // Function.prototype.caller and .arguments throw (§10.2.4 AddRestrictedFunctionProperties).
+        let thrower = self.intrinsic(Intrinsic::ThrowTypeError);
+        let restricted: [&[u8]; 2] = [b"caller", b"arguments"];
+        for &name in &restricted {
+            let k = self.key(name)?;
+            self.put_own(p, k, Property { slot: Slot::Accessor(thrower, thrower), enumerable: false, configurable: true })?;
+        }
+        let kinds: [(FunctionFn, Intrinsic, Option<Intrinsic>, &[u8]); 3] = [
+            (FunctionFn::GeneratorFunction, Intrinsic::GeneratorFunctionPrototype, Some(Intrinsic::GeneratorPrototype), b"GeneratorFunction"),
+            (FunctionFn::AsyncFunction, Intrinsic::AsyncFunctionPrototype, None, b"AsyncFunction"),
+            (FunctionFn::AsyncGeneratorFunction, Intrinsic::AsyncGeneratorFunctionPrototype, Some(Intrinsic::AsyncGeneratorPrototype), b"AsyncGeneratorFunction"),
+        ];
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let prototype_key = self.key(b"prototype")?;
+        let constructor_key = self.key(b"constructor")?;
+        for &(f, kind_prototype, instance_prototype, name) in &kinds {
+            // Not a global: each constructor is reached through its prototype's "constructor" (§27.3.1).
+            let constructor = self.builtin_function(Builtin::Function(f), &[], 1, name)?;
+            let Value::Object(c) = constructor else { return Err(Abrupt::Defect) };
+            if let Some(object) = self.heap.object_mut(c) {
+                object.prototype = function;
+            }
+            let kp = self.intrinsic(kind_prototype);
+            let Value::Object(k) = kp else { return Err(Abrupt::Defect) };
+            self.put_own(c, prototype_key, Property::fixed(kp))?;
+            self.put_own(k, constructor_key, Property { slot: Slot::Data(constructor, false), enumerable: false, configurable: true })?;
+            let tag_value = self.ascii(name)?;
+            self.put_own(k, tag, Property { slot: Slot::Data(tag_value, false), enumerable: false, configurable: true })?;
+            if let Some(instance) = instance_prototype {
+                let ip = self.intrinsic(instance);
+                if let Value::Object(i) = ip {
+                    let instance_tag: &[u8] = if f == FunctionFn::GeneratorFunction { b"Generator" } else { b"AsyncGenerator" };
+                    let instance_tag_value = self.ascii(instance_tag)?;
+                    self.put_own(i, tag, Property { slot: Slot::Data(instance_tag_value, false), enumerable: false, configurable: true })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call_function(&mut self, f: FunctionFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            FunctionFn::Function | FunctionFn::GeneratorFunction | FunctionFn::AsyncFunction | FunctionFn::AsyncGeneratorFunction => {
+                let kind = match f {
+                    FunctionFn::GeneratorFunction => ast::FUNCTION_GENERATOR,
+                    FunctionFn::AsyncFunction => ast::FUNCTION_ASYNC,
+                    FunctionFn::AsyncGeneratorFunction => ast::FUNCTION_ASYNC | ast::FUNCTION_GENERATOR,
+                    _ => 0,
+                };
+                let target = if new_target == Value::Undefined { function } else { new_target };
+                self.create_dynamic_function(target, kind, arguments, budget)
+            }
+            FunctionFn::Apply => {
+                if !crate::convert::is_callable(&self.heap, this) {
+                    return Err(self.error(ErrorKind::Type, b"Function.prototype.apply was called on a non-function"));
+                }
+                if a1.is_nullish() {
+                    return self.call(this, a0, &[], budget);
+                }
+                let list = self.create_list_from_array_like(a1, budget)?;
+                self.call(this, a0, &list, budget)
+            }
+            FunctionFn::Call => {
+                if !crate::convert::is_callable(&self.heap, this) {
+                    return Err(self.error(ErrorKind::Type, b"Function.prototype.call was called on a non-function"));
+                }
+                let mut rest: Vec<Value> = Vec::new();
+                let mut i = 1;
+                while i < arguments.len() {
+                    rest.push(argument(arguments, i));
+                    i += 1;
+                }
+                self.call(this, a0, &rest, budget)
+            }
+            FunctionFn::Bind => self.bind(this, arguments, budget),
+            FunctionFn::ToString => self.function_to_string(this),
+            FunctionFn::HasInstance => Ok(Value::Boolean(self.ordinary_has_instance(this, a0, budget)?)),
+        }
+    }
+
+    /// Function.prototype.bind (§20.2.3.2) with BoundFunctionCreate (§10.4.1.3).
+    fn bind(&mut self, target: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let Value::Object(t) = target else {
+            return Err(self.error(ErrorKind::Type, b"Bind must be called on a function"));
+        };
+        if !crate::convert::is_callable(&self.heap, target) {
+            return Err(self.error(ErrorKind::Type, b"Bind must be called on a function"));
+        }
+        let prototype = self.get_prototype_of(t, budget)?;
+        let mut bound_arguments: Vec<Value> = Vec::new();
+        let mut i = 1;
+        while i < arguments.len() {
+            bound_arguments.push(argument(arguments, i));
+            i += 1;
+        }
+        let argument_count = bound_arguments.len() as u64;
+        let bound = Bound { target, this: argument(arguments, 0), arguments: bound_arguments };
+        let f = self.object(Kind::Bound(bound), prototype)?;
+        let function = Value::Object(f);
+        self.roots.push(function);
+        let named = self.bound_length_and_name(f, t, argument_count, budget);
+        self.roots.pop();
+        named?;
+        Ok(function)
+    }
+
+    /// SetFunctionLength and SetFunctionName of a bound function (§20.2.3.2 steps 4 to 9).
+    fn bound_length_and_name(&mut self, f: crate::value::Ref, t: crate::value::Ref, argument_count: u64, budget: u32)
+        -> Completion<()>
+    {
+        let length_key = self.key(b"length")?;
+        let mut length = Value::Number(crate::value::ZERO_BITS);
+        if self.get_own_property(t, length_key, budget)?.is_some() {
+            let target_length = self.get(t, length_key, Value::Object(t), budget)?;
+            if let Value::Number(bits) = target_length {
+                if bits == crate::value::INFINITY_BITS {
+                    length = target_length;
+                } else if bits != crate::value::NEGATIVE_INFINITY_BITS {
+                    let integer = crate::number::integer_or_infinity(bits);
+                    let count = crate::value::from_u64(argument_count);
+                    let difference = crate::number::subtract(integer, count);
+                    length = match crate::number::less_than(difference, crate::value::ZERO_BITS) {
+                        Some(true) => Value::Number(crate::value::ZERO_BITS),
+                        _ => Value::Number(crate::number::add(difference, crate::value::ZERO_BITS)),
+                    };
+                }
+            }
+        }
+        self.put_own(f, length_key, Property { slot: Slot::Data(length, false), enumerable: false, configurable: true })?;
+        let name_key = self.key(b"name")?;
+        let target_name = self.get(t, name_key, Value::Object(t), budget)?;
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in b"bound " {
+            units.push(byte as u16);
+        }
+        if let Value::String(s) = target_name {
+            match self.heap.string(s) {
+                Some(text) => units.extend_from_slice(text),
+                None => return Err(Abrupt::Defect),
+            }
+        }
+        let name = self.string(&units)?;
+        self.put_own(f, name_key, Property { slot: Slot::Data(name, false), enumerable: false, configurable: true })
+    }
+
+    /// Function.prototype.toString (§20.2.3.5): a closure's source text, or a NativeFunction for the rest.
+    fn function_to_string(&mut self, this: Value) -> Completion<Value> {
+        let Value::Object(f) = this else {
+            return Err(self.error(ErrorKind::Type, b"Function.prototype.toString requires that 'this' be a Function"));
+        };
+        if !crate::convert::is_callable(&self.heap, this) {
+            return Err(self.error(ErrorKind::Type, b"Function.prototype.toString requires that 'this' be a Function"));
+        }
+        if let Some((closure, _, _)) = self.closure_of(this) {
+            let span = match self.units.get(closure.unit as usize) {
+                Some(loaded) => match loaded.unit.codes.get(closure.code as usize) {
+                    Some(code) => (code.source_start as usize, code.source_end as usize),
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            let text = match self.units.get(closure.unit as usize) {
+                Some(loaded) => match loaded.source.get(span.0..span.1) {
+                    Some(bytes) => utf16_of(bytes),
+                    None => return Err(Abrupt::Defect),
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            return self.string(&text);
+        }
+        // NativeFunction: `function` and the function's own name, if it is an identifier-like string.
+        let name_key = self.key(b"name")?;
+        let name = match self.ordinary_own(f, name_key)? {
+            Some(Property { slot: Slot::Data(Value::String(s), _), .. }) => match self.heap.string(s) {
+                Some(text) => text.to_vec(),
+                None => return Err(Abrupt::Defect),
+            },
+            _ => Vec::new(),
+        };
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in b"function " {
+            units.push(byte as u16);
+        }
+        if native_name(&name) {
+            units.extend_from_slice(&name);
+        }
+        for &byte in b"() { [native code] }" {
+            units.push(byte as u16);
+        }
+        self.string(&units)
+    }
+
+    /// CreateDynamicFunction (§20.2.1.1.1): a function of `kind` (the parser's FUNCTION_ASYNC and
+    /// FUNCTION_GENERATOR flags) made from the arguments' strings, in the global environment, its prototype from
+    /// `new_target`.
+    fn create_dynamic_function(&mut self, new_target: Value, kind: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let count = arguments.len();
+        let mut parameters: Vec<u8> = Vec::new();
+        // Every argument but the last is a parameter.
+        let parameter_count = count.saturating_sub(1);
+        let mut i = 0;
+        while i < parameter_count {
+            let text = self.to_string(argument(arguments, i), budget)?;
+            let Value::String(s) = text else { return Err(Abrupt::Defect) };
+            if i > 0 {
+                parameters.push(b',');
+            }
+            let bytes = self.utf8_of(s)?;
+            parameters.extend_from_slice(&bytes);
+            i += 1;
+        }
+        let body_value = if count > 0 { argument(arguments, count - 1) } else { Value::Undefined };
+        let body = if count > 0 {
+            let text = self.to_string(body_value, budget)?;
+            let Value::String(s) = text else { return Err(Abrupt::Defect) };
+            self.utf8_of(s)?
+        } else {
+            Vec::new()
+        };
+        let prefix: &[u8] = match kind {
+            ast::FUNCTION_GENERATOR => b"function*",
+            ast::FUNCTION_ASYNC => b"async function",
+            0 => b"function",
+            _ => b"async function*",
+        };
+        // sourceString: prefix " anonymous(" P "\n) {" "\n" body "\n" "}".
+        let mut source: Vec<u8> = Vec::new();
+        source.extend_from_slice(prefix);
+        source.extend_from_slice(b" anonymous(");
+        let parameters_start = source.len();
+        source.extend_from_slice(&parameters);
+        let parameters_end = source.len();
+        source.extend_from_slice(b"\n) {");
+        // The body's bounds are those of its own text, inside the line feeds around it.
+        source.push(b'\n');
+        let body_start = source.len();
+        source.extend_from_slice(&body);
+        let body_end = source.len();
+        source.push(b'\n');
+        source.push(b'}');
+        let fallback = match kind {
+            ast::FUNCTION_GENERATOR => Intrinsic::GeneratorFunctionPrototype,
+            ast::FUNCTION_ASYNC => Intrinsic::AsyncFunctionPrototype,
+            0 => Intrinsic::FunctionPrototype,
+            _ => Intrinsic::AsyncGeneratorFunctionPrototype,
+        };
+        let parsed = match js_parser::parse_dynamic_function(&source, parameters_start, parameters_end, body_start, body_end, kind) {
+            Ok(parsed) => parsed,
+            Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid or unexpected token")),
+        };
+        let prototype = self.prototype_from_constructor(new_target, fallback, budget)?;
+        let referrer = match self.active_referrer() {
+            crate::module::Referrer::Realm => None,
+            referrer => Some(referrer),
+        };
+        let unit = self.load_parsed(&source, &parsed, js_compiler::Goal::Function, false, referrer)?;
+        let global = self.intrinsic(Intrinsic::GlobalEnvironment);
+        self.roots.push(prototype);
+        let made = self.make_closure(unit, 0, global);
+        self.roots.pop();
+        let function = made?;
+        let Value::Object(f) = function else { return Err(Abrupt::Defect) };
+        if let Some(object) = self.heap.object_mut(f) {
+            object.prototype = prototype;
+        }
+        let name_key = self.key(b"name")?;
+        let anonymous = self.ascii(b"anonymous")?;
+        self.put_own(f, name_key, Property { slot: Slot::Data(anonymous, false), enumerable: false, configurable: true })?;
+        Ok(function)
+    }
+}
+
+/// Whether a name can stand in a NativeFunction's text: an IdentifierName of ASCII letters, digits, `$` and `_`
+/// not starting with a digit (a symbol-keyed name like "[Symbol.iterator]" and "get x" are written out too).
+fn native_name(name: &[u16]) -> bool {
+    let mut i = 0;
+    while i < name.len() {
+        let Some(&unit) = name.get(i) else { return false };
+        let letter = (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a) || unit == 0x24 || unit == 0x5f;
+        let digit = unit >= 0x30 && unit <= 0x39;
+        if !letter && !(digit && i > 0) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The UTF-16 units of UTF-8 text the parser accepted.
+pub fn utf16_of(bytes: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(&first) = bytes.get(i) else { break };
+        let (code, size) = if first < 0x80 {
+            (first as u32, 1)
+        } else if first < 0xe0 {
+            let b1 = bytes.get(i + 1).copied().unwrap_or(0x80) as u32;
+            (((first as u32) & 0x1f) << 6 | (b1 & 0x3f), 2)
+        } else if first < 0xf0 {
+            let b1 = bytes.get(i + 1).copied().unwrap_or(0x80) as u32;
+            let b2 = bytes.get(i + 2).copied().unwrap_or(0x80) as u32;
+            (((first as u32) & 0x0f) << 12 | (b1 & 0x3f) << 6 | (b2 & 0x3f), 3)
+        } else {
+            let b1 = bytes.get(i + 1).copied().unwrap_or(0x80) as u32;
+            let b2 = bytes.get(i + 2).copied().unwrap_or(0x80) as u32;
+            let b3 = bytes.get(i + 3).copied().unwrap_or(0x80) as u32;
+            (((first as u32) & 0x07) << 18 | (b1 & 0x3f) << 12 | (b2 & 0x3f) << 6 | (b3 & 0x3f), 4)
+        };
+        if code >= 0x10000 && code <= 0x10ffff {
+            let v = code - 0x10000;
+            out.push((0xd800 + (v >> 10)) as u16);
+            out.push((0xdc00 + (v & 0x3ff)) as u16);
+        } else if code <= 0xffff {
+            out.push(code as u16);
+        }
+        i += size;
+    }
+    out
+}

@@ -1,0 +1,257 @@
+//! The Reflect object (ECMA-262 §28.1) and the Proxy constructor with Proxy.revocable (§28.2).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::argument;
+use crate::object::Kind;
+use crate::ordinary::Descriptor;
+use crate::property::Property;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReflectFn {
+    Apply,
+    Construct,
+    DefineProperty,
+    DeleteProperty,
+    Get,
+    GetOwnPropertyDescriptor,
+    GetPrototypeOf,
+    Has,
+    IsExtensible,
+    OwnKeys,
+    PreventExtensions,
+    Set,
+    SetPrototypeOf,
+    /// The Proxy constructor.
+    Proxy,
+    Revocable,
+    /// A revocation function (§28.2.2.1.1): [proxy, or null once used].
+    Revoke,
+}
+
+pub fn is_constructor(f: ReflectFn) -> bool {
+    f == ReflectFn::Proxy
+}
+
+impl Agent {
+    /// Makes %Reflect% and %Proxy%.
+    pub fn install_reflect(&mut self) -> Completion<()> {
+        let object_prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        let reflect = Value::Object(self.object(Kind::Ordinary, object_prototype)?);
+        self.install_global(b"Reflect", reflect)?;
+        let functions: [(&[u8], ReflectFn, u32); 13] = [
+            (b"apply", ReflectFn::Apply, 3),
+            (b"construct", ReflectFn::Construct, 2),
+            (b"defineProperty", ReflectFn::DefineProperty, 3),
+            (b"deleteProperty", ReflectFn::DeleteProperty, 2),
+            (b"get", ReflectFn::Get, 2),
+            (b"getOwnPropertyDescriptor", ReflectFn::GetOwnPropertyDescriptor, 2),
+            (b"getPrototypeOf", ReflectFn::GetPrototypeOf, 1),
+            (b"has", ReflectFn::Has, 2),
+            (b"isExtensible", ReflectFn::IsExtensible, 1),
+            (b"ownKeys", ReflectFn::OwnKeys, 1),
+            (b"preventExtensions", ReflectFn::PreventExtensions, 1),
+            (b"set", ReflectFn::Set, 3),
+            (b"setPrototypeOf", ReflectFn::SetPrototypeOf, 2),
+        ];
+        for &(name, f, length) in &functions {
+            self.method(reflect, name, Builtin::Reflect(f), length)?;
+        }
+        let tag = crate::builtins::symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let name = self.ascii(b"Reflect")?;
+        let Value::Object(r) = reflect else { return Err(Abrupt::Defect) };
+        self.put_own(r, tag, Property { slot: crate::property::Slot::Data(name, false), enumerable: false, configurable: true })?;
+        // Proxy has no "prototype" (§28.2.2).
+        let proxy = self.builtin_function(Builtin::Reflect(ReflectFn::Proxy), &[], 2, b"Proxy")?;
+        self.install_global(b"Proxy", proxy)?;
+        self.method(proxy, b"revocable", Builtin::Reflect(ReflectFn::Revocable), 2)?;
+        Ok(())
+    }
+
+    pub fn call_reflect(&mut self, f: ReflectFn, function: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        let a2 = argument(arguments, 2);
+        match f {
+            ReflectFn::Proxy => {
+                if new_target == Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"Constructor Proxy requires 'new'"));
+                }
+                self.proxy_create(a0, a1)
+            }
+            ReflectFn::Revocable => {
+                let proxy = self.proxy_create(a0, a1)?;
+                self.roots.push(proxy);
+                let made = self.revocable_result(proxy, budget);
+                self.roots.pop();
+                made
+            }
+            ReflectFn::Revoke => {
+                let captured = match function {
+                    Value::Object(r) => match self.heap.object(r) {
+                        Some(object) => match &object.kind {
+                            Kind::Builtin(_, values) => values.get(0).copied(),
+                            _ => None,
+                        },
+                        None => None,
+                    },
+                    _ => None,
+                };
+                let Some(target) = captured else { return Err(Abrupt::Defect) };
+                if let Value::Object(p) = target {
+                    if let Some(object) = self.heap.object_mut(p) {
+                        if let Kind::Proxy(slots) = &mut object.kind {
+                            slots.target = Value::Null;
+                            slots.handler = Value::Null;
+                        }
+                    }
+                    if let Value::Object(r) = function {
+                        if let Some(object) = self.heap.object_mut(r) {
+                            if let Kind::Builtin(_, values) = &mut object.kind {
+                                if let Some(slot) = values.get_mut(0) {
+                                    *slot = Value::Null;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            ReflectFn::Apply => {
+                if !crate::convert::is_callable(&self.heap, a0) {
+                    return Err(self.error(ErrorKind::Type, b"Reflect.apply target is not a function"));
+                }
+                let list = self.create_list_from_array_like(a2, budget)?;
+                self.call(a0, a1, &list, budget)
+            }
+            ReflectFn::Construct => {
+                if !self.is_constructor(a0) {
+                    return Err(self.error(ErrorKind::Type, b"Reflect.construct target is not a constructor"));
+                }
+                let target = if arguments.len() > 2 { a2 } else { a0 };
+                if !self.is_constructor(target) {
+                    return Err(self.error(ErrorKind::Type, b"Reflect.construct newTarget is not a constructor"));
+                }
+                let list = self.create_list_from_array_like(a1, budget)?;
+                self.construct(a0, &list, target, budget)
+            }
+            _ => {
+                let o = self.require_object(a0, b"Reflect method called on non-object")?;
+                match f {
+                    ReflectFn::DefineProperty => {
+                        let key = self.to_property_key(a1, budget)?;
+                        let desc = self.to_property_descriptor(a2, budget)?;
+                        Ok(Value::Boolean(self.define_own_property(o, key, desc, budget)?))
+                    }
+                    ReflectFn::DeleteProperty => {
+                        let key = self.to_property_key(a1, budget)?;
+                        Ok(Value::Boolean(self.delete(o, key, budget)?))
+                    }
+                    ReflectFn::Get => {
+                        let key = self.to_property_key(a1, budget)?;
+                        let receiver = if arguments.len() > 2 { a2 } else { a0 };
+                        self.get(o, key, receiver, budget)
+                    }
+                    ReflectFn::GetOwnPropertyDescriptor => {
+                        let key = self.to_property_key(a1, budget)?;
+                        let own = self.get_own_property(o, key, budget)?;
+                        let desc = match own {
+                            Some(property) => Some(Descriptor::of(property)),
+                            None => None,
+                        };
+                        self.from_property_descriptor(desc, budget)
+                    }
+                    ReflectFn::GetPrototypeOf => self.get_prototype_of(o, budget),
+                    ReflectFn::Has => {
+                        let key = self.to_property_key(a1, budget)?;
+                        Ok(Value::Boolean(self.has_property(o, key, budget)?))
+                    }
+                    ReflectFn::IsExtensible => Ok(Value::Boolean(self.is_extensible(o, budget)?)),
+                    ReflectFn::OwnKeys => {
+                        let keys = self.own_property_keys(o, budget)?;
+                        let mut values: Vec<Value> = Vec::new();
+                        for &key in &keys {
+                            values.push(self.key_value(key)?);
+                        }
+                        self.create_array_from_list(&values, budget)
+                    }
+                    ReflectFn::PreventExtensions => Ok(Value::Boolean(self.prevent_extensions(o, budget)?)),
+                    ReflectFn::Set => {
+                        let key = self.to_property_key(a1, budget)?;
+                        let receiver = if arguments.len() > 3 { argument(arguments, 3) } else { a0 };
+                        Ok(Value::Boolean(self.set(o, key, a2, receiver, budget)?))
+                    }
+                    ReflectFn::SetPrototypeOf => {
+                        if !a1.is_object() && a1 != Value::Null {
+                            return Err(self.error(ErrorKind::Type, b"Object prototype may only be an Object or null"));
+                        }
+                        Ok(Value::Boolean(self.set_prototype_of(o, a1, budget)?))
+                    }
+                    _ => Err(Abrupt::Defect),
+                }
+            }
+        }
+    }
+
+    /// Proxy.revocable's result (§28.2.2.1): { proxy, revoke }.
+    fn revocable_result(&mut self, proxy: Value, budget: u32) -> Completion<Value> {
+        let revoke = self.builtin_function(Builtin::Reflect(ReflectFn::Revoke), &[proxy], 0, b"")?;
+        self.roots.push(revoke);
+        let result = self.plain_object();
+        self.roots.pop();
+        let result = result?;
+        let proxy_key = self.key(b"proxy")?;
+        self.create_data_property_or_throw(result, proxy_key, proxy, budget)?;
+        let revoke_key = self.key(b"revoke")?;
+        self.create_data_property_or_throw(result, revoke_key, revoke, budget)?;
+        Ok(Value::Object(result))
+    }
+
+    /// CreateListFromArrayLike (§7.3.18) of any values.
+    pub fn create_list_from_array_like(&mut self, array: Value, budget: u32) -> Completion<Vec<Value>> {
+        let Value::Object(a) = array else {
+            return Err(self.error(ErrorKind::Type, b"CreateListFromArrayLike called on non-object"));
+        };
+        let base = self.roots.len();
+        self.roots.push(array);
+        let length = match self.length_of_array_like(a, budget) {
+            Ok(length) => length,
+            Err(abrupt) => {
+                self.roots.truncate(base);
+                return Err(abrupt);
+            }
+        };
+        let mut values: Vec<Value> = Vec::new();
+        let mut index: u64 = 0;
+        let mut result: Completion<()> = Ok(());
+        while index < length {
+            if let Err(abrupt) = self.charge(1) {
+                result = Err(abrupt);
+                break;
+            }
+            let element = match self.index_key(index) {
+                Ok(key) => self.get(a, key, array, budget),
+                Err(abrupt) => Err(abrupt),
+            };
+            match element {
+                Ok(value) => {
+                    self.roots.push(value);
+                    values.push(value);
+                }
+                Err(abrupt) => {
+                    result = Err(abrupt);
+                    break;
+                }
+            }
+            index += 1;
+        }
+        self.roots.truncate(base);
+        result?;
+        Ok(values)
+    }
+}
