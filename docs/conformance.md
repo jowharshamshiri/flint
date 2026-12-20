@@ -281,6 +281,7 @@ The cases that assume a default font's metrics other than the bundled face's:
 | Case | Bundled face | Metric layout uses | Metric the case assumes |
 |---|---|---|---|
 | `/css/css-text/tab-size/tab-size-inheritance-001.html` | Noto Sans Mono Regular, the generic monospace | Ascent 1.069 em, descent 0.293 em, no line gap: at 20px CSS 2 §10.8.1 puts the 20px inline-block that sits on the baseline 1.38px below the line's top | A monospace ascent under 1 em (DejaVu Sans Mono's 0.928 em), which puts the inline-block at the line's top |
+| `/css/css-text/tab-size/tab-size-spacing-001.html` | Noto Serif Regular, the initial serif | A '0' of 0.559 em: at 16px the red guard's `8ch` is 71.55px, which puts it 177.6px to 193.6px, past the green square the tab places at 166.4px to 186.4px | A serif '0' of 0.47 em to 0.5 em (Times New Roman's 0.5 em), which hides the guard under the green square |
 
 Where a standard leaves a value to the user agent, Flint takes the one browsers share, so that pages and cases
 written against them hold:
