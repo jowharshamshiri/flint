@@ -210,6 +210,7 @@ cases, the lifecycle's signals, and isolation).
 | `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
 | `address` | `Address {V4, V6}`, `Class`, `class_v4`, `class_v6`, `permits(host, address)`: a domain only at public addresses; a literal address only at itself, never link-local, unspecified or multicast |
 | `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
+| `data` | `process(&Url) -> Result<DataUrl, DataError>`: the Fetch Standard's data: URL processor, a subresource's `DataUrl {mime, body}` with percent-decoding and forgiving-base64 (`forgiving_base64`); `DataError {NotData, NoComma, Base64, TooLarge}`, a body over `MAX_BODY` (16 MiB, §11's decoded resource) refused. Navigating to a data: URL stays refused by `allow`. |
 
 Tests: `//crates/policy:policy_test`, `//crates/policy:unicode_tables_test`, and `//tests/url:url_test` (WPT's
 urltestdata.json, toascii.json and IdnaTestV2 cases).
