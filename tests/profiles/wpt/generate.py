@@ -23,9 +23,11 @@ An included case runs at the first of the rules file's `gates` that takes it:
   or computed-testcommon.js, and literal calls of their test functions; the css crate's data runner checks each
   call as the helper does. Such a page lists its subtests, one per call, named as the helper names its test; a
   subtest whose arguments match a `subtests` pattern names that exclusion, and is out of profile.
-- `types` (with `without` and `id`): a case of one of those types, none of whose pages contains any of the
-  `without` texts, and whose id matches the `id` pattern. A case's pages are its own and, for a reftest, every
-  reference it is compared with, followed through references' own references as WPT's runner follows them.
+- `types` (with `without`, `with` and `id`): a case of one of those types, none of whose pages contains any of the
+  `without` texts, one of whose pages matches one of the `with` patterns if the gate gives them, and whose id
+  matches the `id` pattern. A case's pages are its own and, for a reftest, every reference it is compared with,
+  followed through references' own references as WPT's runner follows them. A gate with `with` patterns routes
+  the cases that use a feature to the area that owns it, ahead of a gate that takes them by folder.
 - a gate with no condition takes every case left.
 
 A reftest or crashtest, which has no subtests, is excluded by its first `content` exclusion, unless that exclusion
@@ -39,6 +41,11 @@ snapshot that a page links; the rule's `in_profile` list names properties the pr
 css crate does not support yet, which do not exclude. A declaration of a property in the rule's `about_only` list, or of a vendor-prefixed
 one, excludes the case only when the case is about that property: its id or one of its pages' help links names
 it. Such declarations are often there only to switch something off, and are harmlessly ignored.
+
+A rule with `values` excludes a case one of whose pages' declarations uses a value outside the css crate: a
+function the rule's `functions` list names, attr() with a type in a declaration other than `content`, or a
+dimension whose unit is in the rule's `units` list (CSS Values' units) but not among the units the list it names
+(css-properties.json) holds.
 """
 
 import json
@@ -495,6 +502,11 @@ DECLARATION = re.compile(r"^\s*(-?[a-zA-Z][a-zA-Z0-9-]*)\s*:")
 def declared(wpt, path, text):
     """The property names that a page's CSS declares: in its style attributes, its <style> elements and the
     snapshot's style sheets it links, inside rule blocks only (not in selectors or @supports conditions)."""
+    return {name for name, _ in declarations(wpt, path, text)}
+
+
+def declarations(wpt, path, text):
+    """The declarations of a page's CSS, as (property, value): those `declared` names, with their values."""
     sheets = [m.group(1) for m in STYLE_ELEMENT.finditer(text)]
     for link in LINKED_SHEET.finditer(text):
         h = HREF.search(link.group(0))
@@ -518,13 +530,34 @@ def declared(wpt, path, text):
             if DESCRIPTOR_RULE.match(prelude):
                 continue
             bodies.append(m.group(1))
-    out = set()
+    out = []
     for body in bodies:
         for part in body.split(";"):
             m = DECLARATION.match(part)
             if m is not None and not m.group(1).startswith("--"):
-                out.add(m.group(1).lower())
+                out.append((m.group(1).lower(), part[m.end():]))
     return out
+
+
+QUOTED = re.compile(r""""[^"]*"|'[^']*'|\burl\([^)]*\)""", re.I)
+DIMENSION = re.compile(r"(?<![\w#.-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-zA-Z]+)\b")
+FUNCTION = re.compile(r"(?<![\w-])([a-zA-Z][a-zA-Z0-9-]*)\(")
+TYPED_ATTR = re.compile(r"\battr\(\s*[-\w|]+\s+[^,)\s]", re.I)
+
+
+def value_outside(declarations_of, functions, units):
+    """Whether one of the declarations uses a value outside the css crate (see the `values` rule)."""
+    for prop, value in declarations_of:
+        bare = QUOTED.sub(" ", value)
+        for m in FUNCTION.finditer(bare):
+            if m.group(1).lower() in functions:
+                return True
+        if prop != "content" and TYPED_ATTR.search(bare):
+            return True
+        for m in DIMENSION.finditer(bare):
+            if m.group(1).lower() in units:
+                return True
+    return False
 
 
 def is_about(property_name, case_id, pages):
@@ -541,9 +574,18 @@ def is_about(property_name, case_id, pages):
 def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
-    # Every rule in order: ("patterns", patterns, name) or ("declares", (known, about_only), name).
+    # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name) or
+    # ("values", (functions, units outside the css crate), name).
     id_rules = []
     for r in rules["rules"]:
+        if "values" in r:
+            if set(r) - {"values", "functions", "units", "exclusion"}:
+                fail("a values rule for %r takes only values, functions and units" % r["exclusion"])
+            with open(os.path.join(rules_dir, r["values"]), encoding="utf-8") as f:
+                supported = set(json.load(f)["units"])
+            outside = {u.lower() for u in r.get("units", [])} - supported
+            id_rules.append(("values", ({f.lower() for f in r.get("functions", [])}, outside), r["exclusion"]))
+            continue
         if "declares" in r:
             if set(r) - {"declares", "about_only", "in_profile", "exclusion"}:
                 fail("a declares rule for %r takes only declares, about_only and in_profile" % r["exclusion"])
@@ -568,10 +610,21 @@ def generate(wpt, rules, rules_name, rules_dir):
     for g in gates:
         if "without" in g and not isinstance(g["without"], list):
             fail("gate %s: without must be a list of texts" % g["gate"])
+        if "with" in g and (not isinstance(g["with"], list) or "types" not in g):
+            fail("gate %s: with must be a list of patterns, beside types" % g["gate"])
+    gate_with = [[re.compile(p) for p in g.get("with", [])] for g in gates]
 
     def excluded(case_id, item_type, pages):
         declared_props = None
+        page_declarations = None
         for kind, patterns, name in id_rules:
+            if kind == "values":
+                functions, outside = patterns
+                if page_declarations is None:
+                    page_declarations = [d for path, text in pages for d in declarations(wpt, path, text)]
+                if value_outside(page_declarations, functions, outside):
+                    return name
+                continue
             if kind == "declares":
                 known, about_only = patterns
                 if declared_props is None:
@@ -594,7 +647,7 @@ def generate(wpt, rules, rules_name, rules_dir):
         return None
 
     def gate_of(case_id, item_type, text, pages):
-        for g in gates:
+        for g, with_patterns in zip(gates, gate_with):
             runner = g.get("runner")
             if runner == "html5lib":
                 wrapper = WRAPPER.match(case_id)
@@ -608,6 +661,7 @@ def generate(wpt, rules, rules_name, rules_dir):
             elif "types" in g:
                 if item_type in g["types"] \
                         and not any(w in page for w in g.get("without", []) for _, page in pages) \
+                        and (not with_patterns or any(p.search(page) for p in with_patterns for _, page in pages)) \
                         and ("id" not in g or re.search(g["id"], case_id)):
                     return g["gate"], None
             else:

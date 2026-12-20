@@ -60,6 +60,12 @@ that the css crate does not support yet; they do not exclude. Its `about_only` p
 exclude a case only when it is about them (its id or a help link of one of its pages names them): such
 declarations often only switch something off, and are ignored harmlessly.
 
+A rule with `values` matches a case one of whose pages' declarations uses a value outside the css crate: a
+function its `functions` list names (`calc-size()`), `attr()` with a type in a declaration other than `content`,
+or a dimension whose unit is in its `units` list (CSS Values' units) but not among the units
+`css-properties.json` lists, which `css_properties_test` checks against `crates/css/src/values.rt`. Strings and
+`url()` arguments do not count.
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -68,7 +74,7 @@ A rules file lists its gates in order; a case runs at the first that takes it, a
 |---|---|
 | runner `html5lib` | The html5lib tree-construction wrapper pages that need no script (`html5lib_url.html` with any `.dat` file but `scripted_*.dat`). Every html5lib wrapper page, whatever its status, lists its subtests as `resources/test.js` names them. |
 | runner `css-helpers` | A testharness page whose only scripts are WPT's harness, `css/support/parsing-testcommon.js` or `computed-testcommon.js`, and literal calls of their test functions (`test_valid_selector`, `test_invalid_selector`, `test_valid_forgiving_selector`, `test_valid_value`, `test_invalid_value`, `test_valid_rule`, `test_invalid_rule`, `test_computed_value`) with string or string-array arguments, and no event handler attributes. It lists one subtest per call, named as the helper names its test; a subtest whose arguments match a `subtests` pattern names that exclusion and is out of profile. |
-| `types`, `without`, `id` | A case of one of the types, none of whose pages contains any of the `without` texts, whose id matches the `id` pattern |
+| `types`, `without`, `with`, `id` | A case of one of the types, none of whose pages contains any of the `without` texts, one of whose pages matches one of the `with` patterns (when the gate gives them), whose id matches the `id` pattern. A gate with `with` patterns routes the cases that use a feature to the area that owns it, ahead of the gate that takes them by folder. |
 | none | Every case left |
 
 `counts` gives the totals: cases, included and excluded, the cases each gate runs (`run_GATE`), and for a data
@@ -135,9 +141,12 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
   a selector through querySelector, insertRule, selectorText, deleteRule and `CSS.supports(selector(...))`; a value
   through a declaration block's setter and `getPropertyValue`; a rule through insertRule and `cssText`; a computed
   value through `getComputedStyle` on the page's `#target`. Each check includes the helper's round trip.
-- `flow`: the reftests and crashtests none of whose pages has a script, an iframe, a plugin or a form control.
-  Their pixels are compared with their references', which needs the display list, the raster core and block and
-  inline layout.
+- `text`, `layout`, `paint`: the reftests and crashtests that `flow` would take but whose pages use a
+  feature another area owns, as for layout-paint.json below (web fonts; flex and grid; images, canvas, SVG,
+  rounded corners, shadows, gradients, CSS animations and transitions).
+- `flow`: the other reftests and crashtests none of whose pages has a script, an iframe, a plugin or a form
+  control. Their pixels are compared with their references', which needs the display list, the raster core and
+  block and inline layout.
 - `page`: every other included case. They need WPT's testharness.js, a script, an iframe, a plugin or a form
   control in a page that Flint loads, with the JavaScript VM, the bindings, the controls and the page
   worker.
@@ -158,8 +167,9 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `selectors-outside-profile` | F09's list of selectors | Pseudo-classes and pseudo-elements that F09 does not name |
 | `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features |
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
-| `css-nesting` | F09's list of features | CSS Nesting: nested style rules, `&`, nested declarations |
+| `css-nesting` | F09's list of features | CSS Nesting: nested style rules, `&`, nested declarations, and conditional or layer rules inside a style rule |
 | `properties-outside-profile` | F09, F10, F11: unsupported declarations follow fallback | Properties no F10 or F11 feature uses (filters, multi-column, ruby, 3D, text emphasis and the like) |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | Values the css crate does not parse: `calc-size()`, typed `attr()` outside `content`, and units it does not hold (cap, ic, rcap, ric, rex, rch, the small, large, dynamic and logical viewport units, container query units, frequencies) |
 | `typed-om` | F07, F09: APIs outside profile absent | The CSS Typed OM |
 | `web-animations` | F07: APIs outside profile absent | The Web Animations API |
 | `cssom-view` | the same | CSSOM View: caretPositionFromPoint, matchMedia, element geometry |
@@ -187,10 +197,15 @@ Scope: the folders of WPT's CSS tests for F10's layout and F11's rendering, and 
 
 ### Where a case runs
 
-Rendering has four areas, and a case runs at the area its folder belongs to. Each
-takes the reftests and crashtests none of whose pages has a script, an iframe, a plugin or a form control: a
-reftest's pixels are compared with its references', both rendered by Flint, and a crashtest passes when its page
-loads and renders without failing.
+Rendering has four areas, and a case runs at the area its folder belongs to, unless its
+pages use a feature another area owns. Each takes the reftests and crashtests none of whose pages has a script, an
+iframe, a plugin or a form control: a reftest's pixels are compared with its references', both rendered by Flint,
+and a crashtest passes when its page loads and renders without failing.
+
+Ahead of `flow`, three gates with `with` patterns route a case of a flow folder whose pages use a feature
+another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/` other than Ahem's) to
+`text`; a flex or grid container to `layout`; images, canvas, SVG, rounded corners, shadows, gradients,
+CSS animations and transitions to `paint`. `flow` then holds only the cases its own features decide.
 
 | Gate | Folders | What it needs |
 |---|---|---|
@@ -200,8 +215,8 @@ loads and renders without failing.
 | `paint` | `css-backgrounds`, `css-images`, `css-color`, `svg` | Backgrounds, borders, shadows, gradients, images, color and opacity, and SVG in HTML |
 | `page` | any | Every other included case: a page with a script, testharness.js, an iframe, a plugin or a form control, which needs the JavaScript VM, the bindings, the controls and the page worker. Every Canvas 2D case is one: a canvas is drawn by script. |
 
-css.json's reftests and crashtests with no script run at `flow`: they check the cascade with block boxes and
-text.
+css.json's reftests and crashtests with no script run at `flow`, routed the same way: they check the cascade
+with block boxes and text.
 
 ### Exclusions
 
@@ -217,6 +232,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
 | `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, typed `attr()` outside `content`, and units the css crate does not hold (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
