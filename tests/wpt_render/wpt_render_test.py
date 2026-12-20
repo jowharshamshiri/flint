@@ -14,7 +14,9 @@ undeclared outputs, or to WPT_RESULTS.
 A reftest passes as wptrunner's RefTestImplementation decides: its references are tried in order, depth first,
 each comparison a match (`==`) or a mismatch (`!=`) of the two pages' pixels within the fuzzy ranges WPT's
 manifest code reads from the compared page (`<meta name=fuzzy>`), a reference's own references followed in
-turn; the test passes when some path of comparisons all holds. A crashtest passes when its page renders.
+turn; the test passes when some path of comparisons all holds. The comparisons form the graph wptrunner's
+ReftestTest.from_manifest builds: depth first from the test, a reference is left out where its comparison (the
+relation and the pair of pages) is already in the graph, so references that name each other end. A crashtest passes when its page renders.
 """
 
 import json
@@ -136,12 +138,31 @@ def equal(stats, fuzzy):
     return (pixels == 0 and p0 == 0) or (max_channel == 0 and c0 == 0) or (c0 <= max_channel <= c1 and p0 <= pixels <= p1)
 
 
+def reference_graph(sourcefile, root, test_url, references, cache):
+    """Each page's references as wptrunner's ReftestTest.from_manifest keeps them: built depth first from the
+    test, without a comparison already made (its relation and the two pages) and without following a page twice."""
+    graph = {}
+    seen = set()
+
+    def visit(url, refs):
+        graph[url] = []
+        for ref, relation in refs:
+            key = (relation,) + tuple(sorted([url, ref]))
+            if ref in graph and key in seen:
+                continue
+            seen.add(key)
+            graph[url].append((ref, relation))
+            if ref not in graph:
+                ref_refs, _ = node(sourcefile, root, ref, cache) if path_of(ref) != "about:blank" else ([], {})
+                visit(ref, ref_refs)
+
+    visit(test_url, references)
+    return graph
+
+
 def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport):
-    # A comparison is made once: references that are themselves reftests can form a cycle, which ends where a
-    # comparison of the same pair under the same relation comes round again, as wptrunner's chains do (A != B != C
-    # != A compares C with A, but A == B == A does not compare B with A again).
-    seen = {(relation,) + tuple(sorted((test_url, ref))) for ref, relation in references}
-    stack = [((test_url, ref), relation) for ref, relation in reversed(references)]
+    graph = reference_graph(sourcefile, root, test_url, references, cache)
+    stack = [((test_url, ref), relation) for ref, relation in reversed(graph[test_url])]
     last = None
     while stack:
         (a, b), relation = stack.pop()
@@ -155,11 +176,9 @@ def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport)
         is_pass = ok if relation == "==" else not ok
         last = "%s %s %s: max channel difference %d, %d pixels differ" % (a, relation, b, stats[0], stats[1])
         if is_pass:
-            refs, _ = node(sourcefile, root, b, cache)
-            fresh = [(r, rel) for r, rel in refs if (rel,) + tuple(sorted((b, r))) not in seen]
-            if fresh:
-                seen.update((rel,) + tuple(sorted((b, r))) for r, rel in fresh)
-                stack.extend(((b, r), rel) for r, rel in reversed(fresh))
+            refs = graph.get(b, [])
+            if refs:
+                stack.extend(((b, r), rel) for r, rel in reversed(refs))
             else:
                 return True, None
     return False, last
