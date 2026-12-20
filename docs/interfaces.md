@@ -322,9 +322,9 @@ floating point in the crate.
 | `sheet` | `Sheet {parse, parse_dom, insert_rule, delete_rule, css_text, selector_text, set_selector_text, list}`, `Rule` (style, @import, @media, @supports, @layer, @namespace, @font-face, @keyframes), `List`, `Origin` |
 | `media`, `supports`, `fontface` | `MediaList {parse, matches, serialize, items}` with `Env` (viewport, color scheme); `condition`, `supports_property`, `supports_condition` (`@supports` and `CSS.supports`); @font-face descriptors |
 | `cascade` | `Styles {new, add_sheet, collect, cascade}`, `Collected`, `Element`, `Cascaded`; `compute_customs` and `substitute` (custom properties and `var()`) |
-| `computed` | `compute`, `Style`, `initial_style`; `resolved` and `resolved_by_name` (getComputedStyle's values) with `Used`, the used values layout supplies |
+| `computed` | `compute`, `Style`, `initial_style`; `resolved` and `resolved_by_name` (getComputedStyle's values) with `Used`, the used values layout supplies; `FontMetrics` (the x-height and "0" advance of an element's first available font, `FontQuery`, which `ex` and `ch` resolve against; layout's `text::CssMetrics` gives them from the fonts) and `NoFontMetrics` (half an em, as CSS Values 4 allows when there are no fonts) |
 | `hints` | `hints`: the presentational hints the HTML Standard states in prose; `integer`, `non_negative_integer`, `dimension`, `legacy_color`, `legacy_font_size` |
-| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate}`, `style_element_sheets`: a document's sheets and its elements' computed styles |
+| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate}`, `style_element_sheets`: a document's sheets and its elements' computed styles, each method given the `FontMetrics` to measure `ex` and `ch` with |
 
 The longhands are those F10's layout and F11's rendering use, with the counter properties (`counter-reset`,
 `counter-increment`, `counter-set`, read with `counter()` and `counters()` in `content`) and the individual 2D
@@ -423,7 +423,7 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 
 | Module | Public interface |
 |---|---|
-| `tree` | `build` (the DOM and a `css::document::Computer` become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow}`; `Images`, the natural sizes of the images the host loaded |
+| `tree` | `build` (the DOM and a `css::document::Computer`, with the fonts' metrics through `text::CssMetrics`, become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow}`; `Images`, the natural sizes of the images the host loaded |
 | `style` | `BoxStyle::of`: the computed values layout and paint read, typed (lengths, percentages and calc() as `Len`, display, position, floats, borders, fonts, white space, vertical-align, counters, aspect-ratio, outline, opacity, z-index) |
 | `block` | `layout(tree, fonts, width, height)`: the whole page in a viewport; block widths and heights (CSS 2 §10), margin collapsing (§8.3.1), floats and clearance (§9.5), relative and absolute positioning (§9.4.3, §10.3.7, §10.6.4), aspect-ratio and `stretch` (CSS Sizing 4), and the quirks-mode line height and percentage height quirks |
 | `inline` | white space processing (CSS Text 3 §4), shaping in runs of one face, line breaking at UAX #14's opportunities, text-align and justification, UAX #9's reordering of each line (L2), half-leading and vertical-align (CSS 2 §10.8) |
@@ -431,7 +431,7 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 | `intrinsic` | min-content and max-content widths (CSS Sizing 3 §5) |
 | `lists` | list marker and counter text: `counter_text` for CSS Counter Styles 3's `decimal`, `decimal-leading-zero`, `lower-alpha`, `upper-alpha`, `lower-latin`, `upper-latin`, `lower-roman` and `upper-roman`, and the `disc`, `circle`, `square` and `disclosure-open`/`-closed` bullets |
 | `frag` | `Layout`: by box, its `Geometry` (border box, margins, borders, paddings, inline fragments, baselines, overflow rectangle), its line boxes, and the page's text runs and collapsed borders |
-| `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which the host implements over the codec and font helper; sizes and positions in 1/64 px |
+| `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which the host implements over the codec and font helper; sizes and positions in 1/64 px. `CssMetrics` gives css the x-height and "0" advance of an element's font for `ex` and `ch` |
 | `geom` | layout units, `Rect`, `Pixels`, snapping, and the saturating `add`, `sub`, `scale`, `muldiv` and `wide` all layout arithmetic goes through |
 
 A host builds the tree with `tree::build`, then lays it out with `block::layout` and gives `css::computed::Used` the
