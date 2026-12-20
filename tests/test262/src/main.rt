@@ -1,0 +1,593 @@
+//! Runs Test262 cases for the driver (tests/test262/run.py), one at a time, each in a new agent with Test262's host
+//! installed. It reads frames on standard input and writes frames on standard output: each frame is the 4-byte
+//! big-endian length of `frame` and its body, and each body is a list of fields, each a 4-byte big-endian length
+//! and its bytes. Text is UTF-8 from the driver and UTF-16LE to it.
+//!
+//! - `case`, kind (`script` or `module`), the current time in milliseconds, the test's path, the test's source,
+//!   then the scripts to run before it (the harness and the test's includes): the runner runs the case and
+//!   answers `done`, after any `load`s.
+//! - `load`, the referrer's path, the specifier, and the `type` import attribute (empty if none): the runner asks
+//!   for a module the case imports. The driver answers `file`, the module's resolved path and its source, or
+//!   `missing` and why.
+//! - `done`, what the case did, the name of the error's constructor and the error's message (empty unless it
+//!   threw), then each string `print` was given. What it did is `normal`, `parse` (a script or module that did
+//!   not parse, or a module it imports), `runtime` (a throw while it ran, or a module's promise rejected),
+//!   `pending` (a module whose promise never settled), `fuel`, `heap` or `defect`.
+//!
+//! The runner ends with 0 when its input ends between frames, 2 on a frame it cannot read, 3 when its input ends
+//! inside a frame, and 1 when it cannot write.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use frame::{body_length, header, write_all};
+use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
+use js::module::Referrer;
+use js::object::{Kind, PromiseState};
+use js::realm::{ErrorKind, Intrinsic};
+use js::value::Value;
+use std::io;
+use std::vec::Vec;
+
+const INPUT: u32 = 0;
+
+/// How reading a whole buffer ended.
+#[derive(Drop)]
+enum Filled {
+    Full,
+    /// The input ended after this many bytes.
+    Ended(usize),
+    Failed,
+}
+
+/// Fills the buffer from standard input, a read at a time.
+fn fill(buffer: &mut [u8]) -> Filled
+    requires io { specs.Only specs.names io.old }
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+    ensures io { specs.Only specs.names io.new }
+{
+    let mut done = 0;
+    while done < buffer.len() {
+        match io::read(INPUT, buffer.split_at_mut(done).1) {
+            Ok(0) => return Filled::Ended(done),
+            Ok(count) => done += count,
+            Err(_) => return Filled::Failed,
+        }
+    }
+    Filled::Full
+}
+
+/// A frame from standard input: its body, None when the input ended between frames, or the exit status.
+fn read_frame() -> Result<Option<Vec<u8>>, u8>
+    requires io { specs.Only specs.names io.old }
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+    ensures io { specs.Only specs.names io.new }
+{
+    let mut head = [0u8; 4];
+    match fill(&mut head) {
+        Filled::Full => {}
+        Filled::Ended(0) => return Ok(None),
+        Filled::Ended(_) => return Err(3),
+        Filled::Failed => return Err(1),
+    }
+    let Some(length) = body_length(head) else {
+        return Err(2);
+    };
+    let mut body: Vec<u8> = Vec::new();
+    for _ in 0..length {
+        body.push(0);
+    }
+    if length > 0 {
+        match fill(body.as_mut_slice()) {
+            Filled::Full => {}
+            Filled::Ended(_) => return Err(3),
+            Filled::Failed => return Err(1),
+        }
+    }
+    Ok(Some(body))
+}
+
+/// Writes a frame of `fields` on standard output.
+fn send(fields: &[Vec<u8>]) -> bool
+    requires io { specs.Only specs.names io.old }
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+    ensures io { specs.Only specs.names io.new }
+{
+    let body = encode(fields);
+    let Ok(length) = u32::try_from(body.len()) else { return false };
+    let head = header(length);
+    write_all(head.as_slice()).is_ok() && write_all(body.as_slice()).is_ok()
+}
+
+/// A body of fields, each its 4-byte big-endian length and its bytes.
+fn encode(fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    for field in fields {
+        let length = field.len() as u64;
+        body.push(((length >> 24) & 0xff) as u8);
+        body.push(((length >> 16) & 0xff) as u8);
+        body.push(((length >> 8) & 0xff) as u8);
+        body.push((length & 0xff) as u8);
+        body.extend_from_slice(field.as_slice());
+    }
+    body
+}
+
+/// The fields of a body, or None if it is not a list of whole fields.
+fn decode(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    let mut rest = body;
+    while rest.len() > 0 {
+        if rest.len() < 4 {
+            return None;
+        }
+        let (head, after) = rest.split_at(4);
+        let mut length: usize = 0;
+        for &byte in head {
+            length = length.checked_mul(256)?.checked_add(byte as usize)?;
+        }
+        if after.len() < length {
+            return None;
+        }
+        let (field, next) = after.split_at(length);
+        fields.push(field.to_vec());
+        rest = next;
+    }
+    Some(fields)
+}
+
+/// The decimal number of ASCII digits.
+fn decimal(digits: &[u8]) -> Option<i64> {
+    if digits.len() == 0 || digits.len() > 15 {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &digit in digits {
+        if digit < 0x30 || digit > 0x39 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((digit - 0x30) as i64)?;
+    }
+    Some(value)
+}
+
+/// UTF-16 code units as UTF-16LE bytes.
+fn utf16le(units: &[u16]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for &unit in units {
+        bytes.push((unit & 0xff) as u8);
+        bytes.push((unit >> 8) as u8);
+    }
+    bytes
+}
+
+/// UTF-16 code units as UTF-8, an unpaired surrogate as U+FFFD.
+fn utf8(units: &[u16]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < units.len() {
+        let Some(&unit) = units.get(i) else { return bytes };
+        let mut code: u32 = unit as u32;
+        i += 1;
+        if unit >= 0xd800 && unit <= 0xdbff {
+            match units.get(i) {
+                Some(&low) => {
+                    if low >= 0xdc00 && low <= 0xdfff {
+                        code = 0x10000 + (((unit as u32) - 0xd800) << 10) + ((low as u32) - 0xdc00);
+                        i += 1;
+                    } else {
+                        code = 0xfffd;
+                    }
+                }
+                None => code = 0xfffd,
+            }
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            code = 0xfffd;
+        }
+        if code < 0x80 {
+            bytes.push(code as u8);
+        } else if code < 0x800 {
+            bytes.push((0xc0 | (code >> 6)) as u8);
+            bytes.push((0x80 | (code & 0x3f)) as u8);
+        } else if code < 0x10000 {
+            bytes.push((0xe0 | (code >> 12)) as u8);
+            bytes.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+            bytes.push((0x80 | (code & 0x3f)) as u8);
+        } else {
+            bytes.push((0xf0 | ((code >> 18) & 0x7)) as u8);
+            bytes.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+            bytes.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+            bytes.push((0x80 | (code & 0x3f)) as u8);
+        }
+    }
+    bytes
+}
+
+/// UTF-8 as UTF-16 code units; a byte that does not start or continue a well-formed sequence is U+FFFD.
+fn from_utf8(bytes: &[u8]) -> Vec<u16> {
+    let mut units: Vec<u16> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let Some(&first) = bytes.get(i) else { return units };
+        let (count, initial): (usize, u32) = if first < 0x80 {
+            (0, first as u32)
+        } else if first & 0xe0 == 0xc0 {
+            (1, (first & 0x1f) as u32)
+        } else if first & 0xf0 == 0xe0 {
+            (2, (first & 0x0f) as u32)
+        } else if first & 0xf8 == 0xf0 {
+            (3, (first & 0x07) as u32)
+        } else {
+            units.push(0xfffd);
+            i += 1;
+            continue;
+        };
+        let mut code = initial;
+        let mut j: usize = 1;
+        let mut whole = true;
+        while j <= count {
+            match bytes.get(i.saturating_add(j)) {
+                Some(&next) => {
+                    if next & 0xc0 != 0x80 {
+                        whole = false;
+                        break;
+                    }
+                    code = ((code & 0x1f_ffff) << 6) | ((next & 0x3f) as u32);
+                }
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if !whole || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+            units.push(0xfffd);
+            i += 1;
+            continue;
+        }
+        i = i.saturating_add(count).saturating_add(1);
+        if code < 0x10000 {
+            units.push(code as u16);
+        } else {
+            let v = code - 0x10000;
+            units.push((0xd800 + (v >> 10)) as u16);
+            units.push((0xdc00 + (v & 0x3ff)) as u16);
+        }
+    }
+    units
+}
+
+/// ASCII bytes as UTF-16LE.
+fn ascii16(text: &[u8]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for &byte in text {
+        bytes.push(byte);
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// The state of a case's module host: the test's path, and each module's path, whether it is a JSON module, and
+/// its record.
+#[derive(Drop)]
+struct Host {
+    path: Vec<u8>,
+    modules: Vec<(Vec<u8>, bool, u32)>,
+}
+
+impl Host {
+    /// The path of a load's referrer: a module's own, else the test's.
+    fn referrer_path(&self, referrer: Referrer) -> Vec<u8> {
+        if let Referrer::Module(m) = referrer {
+            for (path, _, module) in &self.modules {
+                if *module == m {
+                    return path.clone();
+                }
+            }
+        }
+        self.path.clone()
+    }
+
+    fn known(&self, path: &[u8], json: bool) -> Option<u32> {
+        for (known, is_json, module) in &self.modules {
+            if known.as_slice() == path && *is_json == json {
+                return Some(*module);
+            }
+        }
+        None
+    }
+}
+
+/// How a case ended, before it is described.
+#[derive(Drop)]
+enum Outcome {
+    Normal,
+    Parse(Value),
+    Runtime(Value),
+    Pending,
+    Fuel,
+    Heap,
+    Defect,
+}
+
+/// The outcome of an abrupt completion while a case ran.
+fn abrupt(abrupt: Abrupt) -> Outcome {
+    match abrupt {
+        Abrupt::Throw(value) => Outcome::Runtime(value),
+        Abrupt::Fuel => Outcome::Fuel,
+        Abrupt::Heap => Outcome::Heap,
+        Abrupt::Defect => Outcome::Defect,
+    }
+}
+
+/// Whether a module request asks for a JSON module (`with { type: "json" }`).
+fn is_json_request(attributes: &[(Vec<u16>, Vec<u16>)]) -> bool {
+    let type_key: [u16; 4] = [0x74, 0x79, 0x70, 0x65];
+    let json: [u16; 4] = [0x6a, 0x73, 0x6f, 0x6e];
+    for (key, value) in attributes {
+        if key.as_slice() == type_key.as_slice() && value.as_slice() == json.as_slice() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A JSON module of `source` (§16.2.1.8 for a JSON module, ParseJSONModule): its default export is JSON.parse of
+/// the source.
+fn json_module(agent: &mut Agent, source: &[u8]) -> Completion<u32> {
+    let Value::Object(global) = agent.intrinsic(Intrinsic::GlobalObject) else { return Err(Abrupt::Defect) };
+    let json_key = agent.key(b"JSON")?;
+    let json = agent.get(global, json_key, Value::Object(global), MAX_ACTIVATIONS)?;
+    let Value::Object(j) = json else { return Err(Abrupt::Defect) };
+    let parse_key = agent.key(b"parse")?;
+    let parse = agent.get(j, parse_key, json, MAX_ACTIVATIONS)?;
+    let text = agent.string(&from_utf8(source))?;
+    let value = agent.call(parse, json, &[text], MAX_ACTIVATIONS)?;
+    agent.default_export_module(value)
+}
+
+/// Answers every load the agent asks for and runs the jobs, until it asks for none and has none left; the
+/// outcome if the driver failed or a task ended abruptly.
+fn serve(agent: &mut Agent, host: &mut Host) -> Result<Option<Outcome>, u8>
+    requires io { specs.Only specs.names io.old }
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+    ensures io { specs.Only specs.names io.new }
+{
+    loop {
+        let requests = agent.take_requests();
+        if requests.len() == 0 {
+            if agent.jobs.len() == 0 {
+                return Ok(None);
+            }
+            if let Err(stopped) = agent.run_jobs() {
+                return Ok(Some(abrupt(stopped)));
+            }
+            continue;
+        }
+        for request in &requests {
+            let json = is_json_request(&request.request.attributes);
+            let mut fields: Vec<Vec<u8>> = Vec::new();
+            fields.push(b"load".to_vec());
+            fields.push(host.referrer_path(request.referrer));
+            fields.push(utf8(&request.request.specifier));
+            fields.push(if json { b"json".to_vec() } else { Vec::new() });
+            if !send(&fields) {
+                return Err(1);
+            }
+            let reply = match read_frame()? {
+                Some(body) => body,
+                None => return Err(3),
+            };
+            let Some(answer) = decode(&reply) else { return Err(2) };
+            let result = match (answer.get(0), answer.get(1), answer.get(2)) {
+                (Some(kind), Some(path), Some(source)) => {
+                    if kind.as_slice() != b"file" {
+                        return Err(2);
+                    }
+                    match host.known(path, json) {
+                        Some(m) => Ok(m),
+                        None => {
+                            let parsed = if json { json_module(agent, source) } else { agent.parse_module(source) };
+                            if let Ok(m) = parsed {
+                                host.modules.push((path.clone(), json, m));
+                            }
+                            parsed
+                        }
+                    }
+                }
+                (Some(kind), Some(_), None) => {
+                    if kind.as_slice() != b"missing" {
+                        return Err(2);
+                    }
+                    Err(agent.error(ErrorKind::Type, b"Cannot find the module"))
+                }
+                _ => return Err(2),
+            };
+            if let Err(stopped) = agent.finish_load(request.id, result) {
+                return Ok(Some(abrupt(stopped)));
+            }
+        }
+    }
+}
+
+/// Runs a case's fields (after `case`) and gives its outcome, or the exit status if the driver failed.
+fn run_case(agent: &mut Agent, fields: &[Vec<u8>]) -> Result<Outcome, u8>
+    requires io { specs.Only specs.names io.old }
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+    ensures io { specs.Only specs.names io.new }
+{
+    let (Some(kind), Some(time), Some(path), Some(source)) = (fields.get(1), fields.get(2), fields.get(3), fields.get(4))
+    else {
+        return Err(2);
+    };
+    let Some(now) = decimal(time) else { return Err(2) };
+    agent.set_current_time(now);
+    if let Err(stopped) = agent.install_test262_host() {
+        return Ok(abrupt(stopped));
+    }
+    let mut host = Host { path: path.clone(), modules: Vec::new() };
+    let mut i: usize = 5;
+    while i < fields.len() {
+        let Some(prelude) = fields.get(i) else { return Err(2) };
+        i += 1;
+        let unit = match agent.parse_script(prelude) {
+            Ok(unit) => unit,
+            Err(Abrupt::Throw(error)) => return Ok(Outcome::Parse(error)),
+            Err(stopped) => return Ok(abrupt(stopped)),
+        };
+        if let Err(stopped) = agent.evaluate_script(unit) {
+            return Ok(abrupt(stopped));
+        }
+        if let Some(outcome) = serve(agent, &mut host)? {
+            return Ok(outcome);
+        }
+    }
+    if kind.as_slice() == b"module" {
+        let m = match agent.parse_module(source) {
+            Ok(m) => m,
+            Err(Abrupt::Throw(error)) => return Ok(Outcome::Parse(error)),
+            Err(stopped) => return Ok(abrupt(stopped)),
+        };
+        host.modules.push((path.clone(), false, m));
+        let promise = match agent.run_module(m) {
+            Ok(promise) => promise,
+            Err(stopped) => return Ok(abrupt(stopped)),
+        };
+        if let Some(outcome) = serve(agent, &mut host)? {
+            return Ok(outcome);
+        }
+        let Value::Object(p) = promise else { return Ok(Outcome::Defect) };
+        return Ok(match agent.heap.object(p) {
+            Some(object) => match &object.kind {
+                Kind::Promise(state) => match state.state {
+                    PromiseState::Fulfilled => Outcome::Normal,
+                    PromiseState::Rejected => Outcome::Runtime(state.result),
+                    PromiseState::Pending => Outcome::Pending,
+                },
+                _ => Outcome::Defect,
+            },
+            None => Outcome::Defect,
+        });
+    }
+    if kind.as_slice() != b"script" {
+        return Err(2);
+    }
+    let unit = match agent.parse_script(source) {
+        Ok(unit) => unit,
+        Err(Abrupt::Throw(error)) => return Ok(Outcome::Parse(error)),
+        Err(stopped) => return Ok(abrupt(stopped)),
+    };
+    if let Err(stopped) = agent.evaluate_script(unit) {
+        return Ok(abrupt(stopped));
+    }
+    if let Some(outcome) = serve(agent, &mut host)? {
+        return Ok(outcome);
+    }
+    Ok(Outcome::Normal)
+}
+
+/// A string value's code units, or none.
+fn units_of(agent: &Agent, value: Value) -> Vec<u16> {
+    if let Value::String(s) = value {
+        if let Some(units) = agent.heap.string(s) {
+            return units.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// The name of a thrown value's constructor and its message, read in a task of their own: a getter that throws or
+/// runs out leaves the part empty.
+fn describe(agent: &mut Agent, error: Value) -> (Vec<u16>, Vec<u16>) {
+    agent.begin_task();
+    agent.roots.push(error);
+    let Value::Object(o) = error else {
+        return (Vec::new(), units_of(agent, error));
+    };
+    let mut name: Vec<u16> = Vec::new();
+    if let Ok(constructor_key) = agent.key(b"constructor") {
+        if let Ok(Value::Object(c)) = agent.get(o, constructor_key, error, MAX_ACTIVATIONS) {
+            agent.roots.push(Value::Object(c));
+            if let Ok(name_key) = agent.key(b"name") {
+                if let Ok(value) = agent.get(c, name_key, Value::Object(c), MAX_ACTIVATIONS) {
+                    name = units_of(agent, value);
+                }
+            }
+        }
+    }
+    let mut message: Vec<u16> = Vec::new();
+    if let Ok(message_key) = agent.key(b"message") {
+        if let Ok(value) = agent.get(o, message_key, error, MAX_ACTIVATIONS) {
+            message = units_of(agent, value);
+        }
+    }
+    (name, message)
+}
+
+/// The `done` frame of an outcome.
+fn report(agent: &mut Agent, outcome: Outcome) -> Vec<Vec<u8>> {
+    let (what, error): (&[u8], Option<Value>) = match outcome {
+        Outcome::Normal => (b"normal", None),
+        Outcome::Parse(error) => (b"parse", Some(error)),
+        Outcome::Runtime(error) => (b"runtime", Some(error)),
+        Outcome::Pending => (b"pending", None),
+        Outcome::Fuel => (b"fuel", None),
+        Outcome::Heap => (b"heap", None),
+        Outcome::Defect => (b"defect", None),
+    };
+    let (name, message) = match error {
+        Some(error) => describe(agent, error),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    fields.push(b"done".to_vec());
+    fields.push(what.to_vec());
+    fields.push(utf16le(&name));
+    fields.push(utf16le(&message));
+    for printed in agent.take_printed() {
+        fields.push(utf16le(&printed));
+    }
+    fields
+}
+
+fn main() -> u8
+    always io { specs.io.Own (specs.Only specs.names) io.log }
+{
+    loop {
+        let body = match read_frame() {
+            Ok(Some(body)) => body,
+            Ok(None) => return 0,
+            Err(status) => return status,
+        };
+        let Some(fields) = decode(&body) else { return 2 };
+        match fields.get(0) {
+            Some(first) => {
+                if first.as_slice() != b"case" {
+                    return 2;
+                }
+            }
+            None => return 2,
+        }
+        let reply = match Agent::new() {
+            Ok(mut agent) => {
+                let outcome = match run_case(&mut agent, &fields) {
+                    Ok(outcome) => outcome,
+                    Err(status) => return status,
+                };
+                report(&mut agent, outcome)
+            }
+            Err(_) => {
+                let mut failed: Vec<Vec<u8>> = Vec::new();
+                failed.push(b"done".to_vec());
+                failed.push(b"defect".to_vec());
+                failed.push(ascii16(b""));
+                failed.push(ascii16(b"The agent could not be made"));
+                failed
+            }
+        };
+        if !send(&reply) {
+            return 1;
+        }
+    }
+}
