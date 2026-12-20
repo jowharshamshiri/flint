@@ -23,8 +23,13 @@ An included case runs at the first of the rules file's `gates` that takes it:
   or computed-testcommon.js, and literal calls of their test functions; the css crate's data runner checks each
   call as the helper does. Such a page lists its subtests, one per call, named as the helper names its test; a
   subtest whose arguments match a `subtests` pattern names that exclusion, and is out of profile.
-- `types` (with `without`): a case of one of those types whose source does not contain `without`.
+- `types` (with `without` and `id`): a case of one of those types, none of whose pages contains any of the
+  `without` texts, and whose id matches the `id` pattern. A case's pages are its own and, for a reftest, every
+  reference it is compared with, followed through references' own references as WPT's runner follows them.
 - a gate with no condition takes every case left.
+
+A rule excludes a case when each pattern it gives matches: `id` the case's id, `type` its type, `reference` the
+URL of one of its references, `source` the text of one of its pages.
 """
 
 import json
@@ -441,24 +446,67 @@ def scope_files(wpt, scope):
     return sorted(set(files))
 
 
+def case_pages(wpt, sourcefile, rel, text):
+    """The case's pages: its own path and text, then each reference WPT's runner compares it with, references'
+    own references included, in the order they are reached. about:blank is an empty page; any other reference
+    that is not in the snapshot is an error."""
+    pages = [("/" + rel, text)]
+    seen = {"/" + rel}
+    queue = [rel]
+    while queue:
+        current = queue.pop(0)
+        for url, _ in sourcefile.SourceFile(wpt, current, "/").references:
+            path = url.split("?")[0].split("#")[0]
+            if path in seen:
+                continue
+            seen.add(path)
+            if path == "about:blank":
+                pages.append((path, ""))
+                continue
+            file = os.path.join(wpt, path.lstrip("/"))
+            if not os.path.isfile(file):
+                fail("%s: reference %s is not in the snapshot" % (rel, url))
+            with open(file, "rb") as f:
+                pages.append((path, f.read().decode("utf-8", "replace")))
+            queue.append(path.lstrip("/"))
+    return pages
+
+
 def generate(wpt, rules, rules_name):
     sourcefile = load_wpt_manifest_code(wpt)
+    rule_fields = ("id", "type", "reference", "source")
     id_rules = []
     for r in rules["rules"]:
-        if "id" not in r and "type" not in r:
-            fail("a rule for %r has neither id nor type" % r["exclusion"])
-        id_rules.append((re.compile(r.get("id", "")), re.compile(r.get("type", "")), r["exclusion"]))
+        if not any(k in r for k in rule_fields) or set(r) - set(rule_fields) - {"exclusion"}:
+            fail("a rule for %r must give some of %s and nothing else" % (r["exclusion"], ", ".join(rule_fields)))
+        id_rules.append(({k: re.compile(r[k]) for k in rule_fields if k in r}, r["exclusion"]))
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
     subtest_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules.get("subtests", [])]
-    for name in [r[-1] for r in id_rules] + [r[-1] for r in content_rules + subtest_rules]:
+    for name in [r[-1] for r in id_rules + content_rules + subtest_rules]:
         if name not in rules["exclusions"]:
             fail("a rule names exclusion %r, which is not defined" % name)
     gates = rules["gates"]
     runners = {g.get("runner") for g in gates} - {None}
-    if not runners <= {"html5lib", "css-helpers"} or "gate" not in gates[-1] or len(gates[-1]) > 2:
+    if not runners <= {"html5lib", "css-helpers"} or set(gates[-1]) != {"gate", "why"}:
         fail("the gates must use known runners and end with one that takes every case")
+    for g in gates:
+        if "without" in g and not isinstance(g["without"], list):
+            fail("gate %s: without must be a list of texts" % g["gate"])
 
-    def gate_of(case_id, item_type, text):
+    def excluded(case_id, item_type, pages):
+        for patterns, name in id_rules:
+            if "id" in patterns and not patterns["id"].search(case_id):
+                continue
+            if "type" in patterns and not patterns["type"].search(item_type):
+                continue
+            if "reference" in patterns and not any(patterns["reference"].search(path) for path, _ in pages[1:]):
+                continue
+            if "source" in patterns and not any(patterns["source"].search(text) for _, text in pages):
+                continue
+            return name
+        return None
+
+    def gate_of(case_id, item_type, text, pages):
         for g in gates:
             runner = g.get("runner")
             if runner == "html5lib":
@@ -471,7 +519,9 @@ def generate(wpt, rules, rules_name):
                     if calls is not None:
                         return g["gate"], calls
             elif "types" in g:
-                if item_type in g["types"] and ("without" not in g or g["without"] not in text):
+                if item_type in g["types"] \
+                        and not any(w in page for w in g.get("without", []) for _, page in pages) \
+                        and ("id" not in g or re.search(g["id"], case_id)):
                     return g["gate"], None
             else:
                 return g["gate"], None
@@ -485,10 +535,11 @@ def generate(wpt, rules, rules_name):
             continue
         with open(os.path.join(wpt, rel), "rb") as f:
             text = f.read().decode("utf-8", "replace")
+        pages = case_pages(wpt, sourcefile, rel, text) if item_type in ("reftest", "print-reftest") \
+            else [("/" + rel, text)]
         for item in sorted(items, key=lambda i: i.id):
             case = {"id": item.id, "type": item_type}
-            exclusion = next((name for id_pattern, type_pattern, name in id_rules
-                              if id_pattern.search(item.id) and type_pattern.search(item_type)), None)
+            exclusion = excluded(item.id, item_type, pages)
             wrapper = WRAPPER.match(item.id) if "html5lib" in runners else None
             calls = None
             if exclusion is not None:
@@ -496,7 +547,7 @@ def generate(wpt, rules, rules_name):
                 case["exclusion"] = exclusion
             else:
                 case["status"] = "included"
-                gate, calls = gate_of(item.id, item_type, text)
+                gate, calls = gate_of(item.id, item_type, text, pages)
                 partial = sorted({name for pattern, name in content_rules if pattern.search(text)})
                 if wrapper is not None or calls is not None:
                     # An html5lib wrapper's own harness (test.js) is what reaches for iframes and blob URLs, the
