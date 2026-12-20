@@ -1,8 +1,8 @@
 // A strict JSON reader for the supervisor's frames (RFC 8259): a tree of values, strings decoded to UTF-8.
-// flint's network helper reads only frames that the supervisor writes (schemas/ipc-v1.json); anything that is not
+// flint's helpers read only frames that the supervisor writes (schemas/ipc-v1.json); anything that is not
 // one well-formed JSON object is refused, and the helper then ends.
-#ifndef FLINT_NETWORK_JSON_H
-#define FLINT_NETWORK_JSON_H
+#ifndef FLINT_COMMON_JSON_H
+#define FLINT_COMMON_JSON_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -35,6 +35,8 @@ bool json_has_only(const struct json *object, const char *const *names);
 const char *json_string(const struct json *object, const char *name, size_t *length);
 // A counter member: a decimal string of at most 20 digits, no leading zeros, at most UINT64_MAX.
 bool json_counter(const struct json *object, const char *name, uint64_t *value);
+// A value that is a non-negative integer at most `high`.
+bool json_natural(const struct json *number, uint64_t high, uint64_t *value);
 // A non-negative integer member at most `high`.
 bool json_integer(const struct json *object, const char *name, uint64_t high, uint64_t *value);
 

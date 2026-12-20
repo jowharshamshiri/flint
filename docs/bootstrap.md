@@ -8,8 +8,9 @@ flint is built with its own Rattle toolchain, which `scripts/bootstrap.sh` build
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
 and QuickRust (`qrust`), which installs the Rust toolchain that AnTT names and builds its Cargo parts. The script
 checks each of these and says which one is missing. The host's gcc builds only the Rattle toolchain: flint's native
-programs (the launcher, the network helper and its libraries, the probe launcher and the test children) are built
-with `deps.lock`'s C toolchain, `c-toolchain`, which the run acquires with the other locked files.
+programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the test
+children) are built with `deps.lock`'s C toolchain, `c-toolchain`, which the run acquires with the other locked
+files. CMake builds libjpeg-turbo's static library, so the host needs `cmake` as it needs `make`.
 
 It needs the network only while it acquires the files of `deps.lock`. Everything it acquires and builds outside the
 checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`; point it at a disk with room.

@@ -46,7 +46,12 @@ check() {
 }
 
 [ $# -ge 3 ] || fail "usage: native.sh binary|libraries|check BIN TARGET ..."
-action=$1 bin=$(realpath "$2") target=$3
+# The toolchain runs from the real folder that its gcc is in, not from Bazel's sandbox, whose folders hold links to
+# its files: GCC finds its sysroot from where it runs, and ld follows the paths in glibc's linker scripts (libc.so,
+# libm.a) in that sysroot only if the script's real path lies inside the sysroot's.
+action=$1 target=$3
+[ -e "$2/$target-gcc" ] || fail "$2 holds no $target-gcc"
+bin=$(dirname "$(realpath "$2/$target-gcc")")
 shift 3
 gcc=$bin/$target-gcc readelf=$bin/$target-readelf
 [ -x "$gcc" ] && [ -x "$readelf" ] || fail "$bin holds no $target-gcc and $target-readelf"

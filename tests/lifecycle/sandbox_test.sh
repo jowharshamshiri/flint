@@ -1,8 +1,8 @@
 #!/bin/bash
 # Isolation (docs/specification.md §12 S01, §8.1 --self-test, §13): `flint --self-test` passes, and fails closed
 # with status 3 when namespaces or seccomp are denied; a worker cannot open a socket, start or execute a program,
-# open the host's files or map executable memory; and the network helper reports its isolation, reading a link
-# among what it is refused.
+# open the host's files or map executable memory; the network helper reports its isolation, reading a link
+# among what it is refused; and the codec helper reports its own, with no network and only the bundled fonts.
 #
 #   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY
 source "$(dirname "$0")/harness.sh"
@@ -19,7 +19,9 @@ for check in supervisor.socketRefused supervisor.writeRefused supervisor.noNewPr
   worker.pidNamespace worker.parentHidden worker.userNamespace worker.noNewPrivs worker.socketRefused \
   worker.openRefused worker.ended network.started network.answered network.pidNamespace network.parentHidden \
   network.userNamespace network.noNewPrivs network.hostFilesHidden network.execRefused network.bindRefused \
-  network.readlinkRefused network.readlinkatRefused network.ended; do
+  network.readlinkRefused network.readlinkatRefused network.ended codec.started codec.answered codec.pidNamespace \
+  codec.parentHidden codec.userNamespace codec.noNewPrivs codec.hostFilesHidden codec.writeRefused \
+  codec.socketRefused codec.execRefused codec.fontsReadable codec.ended; do
   [[ $out == *"\"$check\":true"* ]] || fail "--self-test did not check $check: $out"
 done
 echo "PASS self_test"

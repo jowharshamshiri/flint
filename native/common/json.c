@@ -352,7 +352,10 @@ bool json_counter(const struct json *object, const char *name, uint64_t *value) 
   return text != NULL && decimal(text, length, UINT64_MAX, value);
 }
 
+bool json_natural(const struct json *number, uint64_t high, uint64_t *value) {
+  return number != NULL && number->kind == JSON_NUMBER && decimal(number->text, number->length, high, value);
+}
+
 bool json_integer(const struct json *object, const char *name, uint64_t high, uint64_t *value) {
-  const struct json *m = json_member(object, name);
-  return m != NULL && m->kind == JSON_NUMBER && decimal(m->text, m->length, high, value);
+  return json_natural(json_member(object, name), high, value);
 }

@@ -64,6 +64,12 @@ filegroup(
 exports_files(["bin/x86_64-buildroot-linux-gnu-gcc"], visibility = ["//visibility:public"])
 """
 
+_FONT_BUILD = """
+# A bundled font family (deps.lock): its unhinted TrueType faces, which runtime/package.bzl puts in resources/fonts,
+# and its license.
+exports_files(glob(["*/unhinted/ttf/*.ttf"]) + ["OFL.txt"], visibility = ["//visibility:public"])
+"""
+
 def _locked_impl(mctx):
     lock = json.decode(mctx.read(Label("//:deps.lock")))
 
@@ -157,6 +163,12 @@ def _locked_impl(mctx):
             "wpt/tools/third_party/html5lib",
             "wpt/tools/third_party/six",
             "wpt/tools/third_party/webencodings",
+            # The codec helper's inputs (tests/codec): images, fonts and WOFF2 files, besides the JPEGs of
+            # css-backgrounds and css-images above.
+            "wpt/images",
+            "wpt/fonts",
+            "wpt/css/WOFF2/support",
+            "wpt/tools/wave/www/webfonts/fa-solid-900.woff2",
         ],
     )
 
@@ -184,6 +196,11 @@ def _locked_impl(mctx):
         ],
     )
 
+    # The bundled fonts (§5), each family's release archive.
+    for name in ["noto-sans", "noto-serif", "noto-sans-mono"]:
+        entry = _entry(lock, name)
+        http_archive(name = name, urls = [entry["url"]], sha256 = entry["sha256"], build_file_content = _FONT_BUILD)
+
     # Single data files, each as @NAME//file:downloaded.
     for name in [
         "unicode-idna-mapping",
@@ -197,6 +214,13 @@ def _locked_impl(mctx):
         "openssl",
         "nghttp2",
         "curl",
+        "libpng",
+        "libjpeg-turbo",
+        "freetype",
+        "harfbuzz",
+        "fribidi",
+        "brotli",
+        "woff2",
     ]:
         entry = _entry(lock, name)
         http_file(name = name, urls = [entry["url"]], sha256 = entry["sha256"], downloaded_file_path = "downloaded")

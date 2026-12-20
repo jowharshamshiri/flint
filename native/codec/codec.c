@@ -1,0 +1,931 @@
+// flint's codec and font helper (docs/specification.md §4, §5, §8.3, F11): the adapter over libpng, libjpeg-turbo,
+// FreeType, HarfBuzz, FriBidi and woff2, with no browser semantics.
+//
+// The launcher starts it isolated (its own user, PID, network, mount, IPC and UTS namespaces, a read-only root that
+// holds only the bundled fonts in /fonts, a seccomp filter that refuses every socket) with the supervisor's frames
+// on standard input and its own on standard output; its one argument is the folder of the bundled fonts. It reads
+// nothing but those fonts and the bytes that the jobs carry, and every input is bounded before it is decoded. It
+// decides nothing: which font a text uses, where lines break and how runs are ordered are layout's, in Rattle.
+//
+// Each renderJob (schemas/ipc-v1.json) is answered by one renderReply, in the order the jobs came: on success
+// {"ok":true,"streamed","result":{NAME:{...}}}, the result's one member named in the list below, and otherwise
+// {"ok":false,"error":{"code","message"}}. The jobs and the results' names:
+//
+//   selfTest {}                                   → selfTest, what the helper sees of its isolation (--self-test)
+//   decodeImage {mime, bytes}                     → image, a PNG or JPEG as premultiplied RGBA8, streamed
+//   encodePng {width, height, bytes}              → png, premultiplied RGBA8 as a PNG, streamed
+//   loadFont {bytes}                              → font, a TrueType, OpenType or WOFF2 font's fontId
+//   unloadFont {fontId}                           → font, forgetting a loaded font
+//   fontMetrics {fontId, size}                    → metrics, the font's metrics at a size
+//   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
+//   shapeText {fontId, size, codePoints, direction, language}
+//                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
+//   rasterGlyph {fontId, glyphId, size, x}        → mask, one glyph's 8-bit coverage at a subpixel offset x/64
+//   bidiLevels {codePoints, direction}            → bidi, one paragraph's embedding levels (UAX #9, FriBidi)
+//
+// Lengths, sizes and positions are integers in 1/64 px (FreeType's 26.6), at 1 px per CSS px. A job whose bytes do
+// not decode is answered with UNSUPPORTED, one over a limit with RESOURCE_LIMIT; a frame that is not the protocol's
+// ends the helper with status 2, as the supervisor sees its channel end.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
+#include <fribidi.h>
+#include <harfbuzz/hb-ot.h>
+#include <harfbuzz/hb.h>
+#include <jpeglib.h>
+#include <png.h>
+
+#include "frames.h"
+#include "json.h"
+#include "woff2_decode.h"
+
+const char program_name[] = "flint-codec";
+
+// Limits (§11: a decoded resource is at most 16 MiB; §8.3: a chunk at most 1 MiB, a stream at most 32 MiB).
+#define DECODED_BYTES (16u * 1024 * 1024)
+#define CHUNK_BYTES (1024u * 1024)
+#define STREAM_BYTES (32u * 1024 * 1024)
+#define LOADED_FONTS 64
+#define LOADED_FONT_BYTES (64u * 1024 * 1024)
+// A size is at most 4096 px; a glyph's coverage at most 4 MiB; a run at most 65536 code points.
+#define MAX_SIZE (4096 * 64)
+#define MASK_BYTES (4u * 1024 * 1024)
+#define MAX_CODE_POINTS 65536
+#define MAX_LANGUAGE 64
+
+// ---------------------------------------------------------------------------------------------------------------
+// Replies.
+
+static void send_frame(const char *kind, uint64_t id, const struct text *payload) {
+  struct text frame = {0};
+  puts_text(&frame, "{\"v\":1,\"kind\":\"");
+  puts_text(&frame, kind);
+  puts_text(&frame, "\",\"id\":\"");
+  put_u64(&frame, id);
+  puts_text(&frame, "\",\"generation\":\"0\",\"payload\":");
+  put(&frame, payload->bytes, payload->length);
+  puts_text(&frame, "}");
+  write_frame(&frame);
+  free(frame.bytes);
+}
+
+// Replies to job `id` with `result`, the text of one JSON member: "name":{...}. If `streamed`, chunks follow.
+static void send_result(uint64_t id, bool streamed, const struct text *result) {
+  struct text p = {0};
+  puts_text(&p, streamed ? "{\"ok\":true,\"streamed\":true,\"result\":{"
+                         : "{\"ok\":true,\"streamed\":false,\"result\":{");
+  put(&p, result->bytes, result->length);
+  puts_text(&p, "}}");
+  send_frame("renderReply", id, &p);
+  free(p.bytes);
+}
+
+static void send_error(uint64_t id, const char *code, const char *message) {
+  struct text p = {0};
+  puts_text(&p, "{\"ok\":false,\"error\":{\"code\":\"");
+  puts_text(&p, code);
+  puts_text(&p, "\",\"message\":");
+  put_string(&p, message, strlen(message));
+  puts_text(&p, "}}");
+  send_frame("renderReply", id, &p);
+  free(p.bytes);
+}
+
+// Streams `n` bytes as the chunks of job `id`, at most 1 MiB each, the last with eof true. An empty stream is one
+// empty chunk.
+static void send_chunks(uint64_t id, const unsigned char *bytes, size_t n) {
+  uint64_t sequence = 0;
+  size_t at = 0;
+  do {
+    size_t part = n - at < CHUNK_BYTES ? n - at : CHUNK_BYTES;
+    struct text p = {0};
+    puts_text(&p, "{\"sequence\":\"");
+    put_u64(&p, sequence++);
+    puts_text(&p, "\",\"bytes\":");
+    put_base64(&p, bytes + at, part);
+    puts_text(&p, at + part == n ? ",\"eof\":true}" : ",\"eof\":false}");
+    send_frame("chunk", id, &p);
+    free(p.bytes);
+    at += part;
+  } while (at < n);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reading jobs. A job's members are checked exactly; anything else is a frame that is not the protocol's.
+
+static _Noreturn void malformed(const char *what) { quit(2, what); }
+
+static void only(const struct json *object, const char *const *names, const char *job) {
+  if (object == NULL || object->kind != JSON_OBJECT || !json_has_only(object, names)) {
+    char what[96];
+    snprintf(what, sizeof what, "a %s job with other members than its own", job);
+    malformed(what);
+  }
+}
+
+static uint64_t natural(const struct json *object, const char *name, uint64_t low, uint64_t high) {
+  uint64_t value;
+  if (!json_integer(object, name, high, &value) || value < low) {
+    char what[96];
+    snprintf(what, sizeof what, "%s is not an integer from %llu to %llu", name, (unsigned long long)low,
+             (unsigned long long)high);
+    malformed(what);
+  }
+  return value;
+}
+
+static uint64_t counter(const struct json *object, const char *name) {
+  uint64_t value;
+  if (!json_counter(object, name, &value)) {
+    char what[64];
+    snprintf(what, sizeof what, "%s is not a counter", name);
+    malformed(what);
+  }
+  return value;
+}
+
+// A base64 member's bytes (to free), at most `limit` of them; NULL if there are more.
+static unsigned char *bytes_of(const struct json *object, const char *name, size_t limit, size_t *length) {
+  size_t text_length;
+  const char *text = json_string(object, name, &text_length);
+  if (text == NULL) malformed("a job's bytes are not a string");
+  if (text_length / 4 * 3 > limit + 2) return NULL;
+  unsigned char *bytes;
+  if (!base64_decode(text, text_length, &bytes, length)) malformed("a job's bytes are not canonical base64");
+  if (*length > limit) {
+    free(bytes);
+    return NULL;
+  }
+  return bytes;
+}
+
+// A member that is an array of Unicode scalar values (to free), with at most MAX_CODE_POINTS of them.
+static uint32_t *code_points_of(const struct json *object, size_t *count) {
+  const struct json *array = json_member(object, "codePoints");
+  if (array == NULL || array->kind != JSON_ARRAY) malformed("codePoints is not an array");
+  size_t n = 0;
+  for (const struct json *v = array->first; v != NULL; v = v->next) n++;
+  if (n > MAX_CODE_POINTS) return NULL;
+  uint32_t *points = malloc((n == 0 ? 1 : n) * sizeof *points);
+  if (points == NULL) quit(4, "out of memory");
+  size_t i = 0;
+  for (const struct json *v = array->first; v != NULL; v = v->next) {
+    uint64_t c;
+    if (!json_natural(v, 0x10ffff, &c) || (c >= 0xd800 && c <= 0xdfff)) {
+      malformed("codePoints holds what is not a Unicode scalar value");
+    }
+    points[i++] = (uint32_t)c;
+  }
+  *count = n;
+  return points;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Images.
+
+static uint8_t premultiply(uint8_t c, uint8_t a) { return (uint8_t)(((unsigned)c * a + 127) / 255); }
+
+// Sends `pixels` (premultiplied RGBA8, width × height) as job `id`'s image.
+static void send_image(uint64_t id, unsigned width, unsigned height, const unsigned char *pixels) {
+  struct text r = {0};
+  puts_text(&r, "\"image\":{\"width\":");
+  put_u64(&r, width);
+  puts_text(&r, ",\"height\":");
+  put_u64(&r, height);
+  puts_text(&r, ",\"stride\":");
+  put_u64(&r, (uint64_t)width * 4);
+  puts_text(&r, "}");
+  send_result(id, true, &r);
+  free(r.bytes);
+  send_chunks(id, pixels, (size_t)width * height * 4);
+}
+
+// Whether an image of width × height fits the decoded budget, as RGBA8.
+static bool fits(uint64_t width, uint64_t height) {
+  return width > 0 && height > 0 && width <= DECODED_BYTES / 4 && height * width * 4 <= DECODED_BYTES;
+}
+
+static void decode_png(uint64_t id, const unsigned char *bytes, size_t length) {
+  png_image image;
+  memset(&image, 0, sizeof image);
+  image.version = PNG_IMAGE_VERSION;
+  if (!png_image_begin_read_from_memory(&image, bytes, length)) {
+    png_image_free(&image);
+    send_error(id, "UNSUPPORTED", "the bytes are not a PNG image");
+    return;
+  }
+  if (!fits(image.width, image.height)) {
+    png_image_free(&image);
+    send_error(id, "RESOURCE_LIMIT", "the image decodes to more than 16 MiB");
+    return;
+  }
+  image.format = PNG_FORMAT_RGBA;
+  size_t size = PNG_IMAGE_SIZE(image);
+  unsigned char *pixels = malloc(size);
+  if (pixels == NULL) quit(4, "out of memory");
+  if (!png_image_finish_read(&image, NULL, pixels, 0, NULL)) {
+    png_image_free(&image);
+    free(pixels);
+    send_error(id, "UNSUPPORTED", "the PNG image is corrupt");
+    return;
+  }
+  for (size_t i = 0; i < size; i += 4) {
+    uint8_t a = pixels[i + 3];
+    pixels[i] = premultiply(pixels[i], a);
+    pixels[i + 1] = premultiply(pixels[i + 1], a);
+    pixels[i + 2] = premultiply(pixels[i + 2], a);
+  }
+  send_image(id, image.width, image.height, pixels);
+  free(pixels);
+}
+
+struct jpeg_failure {
+  struct jpeg_error_mgr manager;
+  jmp_buf back;
+};
+
+static void jpeg_failed(j_common_ptr info) { longjmp(((struct jpeg_failure *)info->err)->back, 1); }
+static void jpeg_quiet(j_common_ptr info, int level) { (void)info, (void)level; }
+
+static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) {
+  struct jpeg_decompress_struct info;
+  struct jpeg_failure failure;
+  unsigned char *volatile pixels = NULL;
+  info.err = jpeg_std_error(&failure.manager);
+  failure.manager.error_exit = jpeg_failed;
+  failure.manager.emit_message = jpeg_quiet;
+  if (setjmp(failure.back)) {
+    jpeg_destroy_decompress(&info);
+    free(pixels);
+    send_error(id, "UNSUPPORTED", "the bytes are not a JPEG image, or it is corrupt");
+    return;
+  }
+  jpeg_create_decompress(&info);
+  info.mem->max_memory_to_use = 2 * DECODED_BYTES;
+  jpeg_mem_src(&info, bytes, (unsigned long)length);
+  jpeg_read_header(&info, TRUE);
+  if (!fits(info.image_width, info.image_height)) {
+    jpeg_destroy_decompress(&info);
+    send_error(id, "RESOURCE_LIMIT", "the image decodes to more than 16 MiB");
+    return;
+  }
+  bool cmyk = info.jpeg_color_space == JCS_CMYK || info.jpeg_color_space == JCS_YCCK;
+  info.out_color_space = cmyk ? JCS_CMYK : JCS_EXT_RGBA;
+  jpeg_start_decompress(&info);
+  size_t stride = (size_t)info.output_width * 4;
+  pixels = malloc(stride * info.output_height);
+  if (pixels == NULL) quit(4, "out of memory");
+  while (info.output_scanline < info.output_height) {
+    JSAMPROW row = pixels + stride * info.output_scanline;
+    jpeg_read_scanlines(&info, &row, 1);
+  }
+  // Adobe's CMYK JPEGs store the inks inverted, as nearly all CMYK JPEGs are Adobe's.
+  if (cmyk) {
+    bool inverted = info.saw_Adobe_marker;
+    for (size_t i = 0; i < stride * info.output_height; i += 4) {
+      unsigned c = pixels[i], m = pixels[i + 1], y = pixels[i + 2], k = pixels[i + 3];
+      if (!inverted) c = 255 - c, m = 255 - m, y = 255 - y, k = 255 - k;
+      pixels[i] = (uint8_t)((c * k + 127) / 255);
+      pixels[i + 1] = (uint8_t)((m * k + 127) / 255);
+      pixels[i + 2] = (uint8_t)((y * k + 127) / 255);
+      pixels[i + 3] = 255;
+    }
+  }
+  unsigned width = info.output_width, height = info.output_height;
+  jpeg_finish_decompress(&info);
+  jpeg_destroy_decompress(&info);
+  send_image(id, width, height, pixels);
+  free(pixels);
+}
+
+static void serve_decode_image(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"mime", "bytes", NULL};
+  only(job, names, "decodeImage");
+  size_t mime_length, length;
+  const char *mime = json_string(job, "mime", &mime_length);
+  bool png = mime != NULL && strcmp(mime, "image/png") == 0;
+  bool jpeg = mime != NULL && strcmp(mime, "image/jpeg") == 0;
+  if (!png && !jpeg) malformed("decodeImage's mime is neither image/png nor image/jpeg");
+  unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
+  if (bytes == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "the image's bytes are more than 16 MiB");
+    return;
+  }
+  if (png) decode_png(id, bytes, length);
+  else decode_jpeg(id, bytes, length);
+  free(bytes);
+}
+
+static void serve_encode_png(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"width", "height", "bytes", NULL};
+  only(job, names, "encodePng");
+  uint64_t width = natural(job, "width", 1, 1920), height = natural(job, "height", 1, 4096);
+  size_t length;
+  unsigned char *pixels = bytes_of(job, "bytes", (size_t)(width * height * 4), &length);
+  if (pixels == NULL || length != width * height * 4) malformed("encodePng's bytes are not width × height × 4");
+  // libpng takes straight alpha.
+  for (size_t i = 0; i < length; i += 4) {
+    unsigned a = pixels[i + 3];
+    for (int c = 0; c < 3; c++) {
+      unsigned v = pixels[i + (size_t)c];
+      if (v > a) malformed("encodePng's pixels are not premultiplied");
+      pixels[i + (size_t)c] = a == 0 ? 0 : (uint8_t)((v * 255 + a / 2) / a);
+    }
+  }
+  png_image image;
+  memset(&image, 0, sizeof image);
+  image.version = PNG_IMAGE_VERSION;
+  image.width = (png_uint_32)width;
+  image.height = (png_uint_32)height;
+  image.format = PNG_FORMAT_RGBA;
+  png_alloc_size_t size = 0;
+  if (!png_image_write_get_memory_size(image, size, 0, pixels, 0, NULL)) {
+    free(pixels);
+    send_error(id, "INTERNAL", "libpng could not encode the image");
+    return;
+  }
+  if (size > STREAM_BYTES) {
+    free(pixels);
+    send_error(id, "RESOURCE_LIMIT", "the PNG would be more than 32 MiB");
+    return;
+  }
+  unsigned char *encoded = malloc(size);
+  if (encoded == NULL) quit(4, "out of memory");
+  if (!png_image_write_to_memory(&image, encoded, &size, 0, pixels, 0, NULL)) {
+    free(pixels);
+    free(encoded);
+    send_error(id, "INTERNAL", "libpng could not encode the image");
+    return;
+  }
+  free(pixels);
+  struct text r = {0};
+  puts_text(&r, "\"png\":{}");
+  send_result(id, true, &r);
+  free(r.bytes);
+  send_chunks(id, encoded, size);
+  free(encoded);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fonts. The bundled fonts have the fontIds 0 to BUNDLED - 1, in this order, and are read when first used; loaded
+// fonts have the fontIds from BUNDLED up, each new one the next.
+
+static const char *const bundled_files[] = {
+    "NotoSans-Regular.ttf",  "NotoSans-Bold.ttf",       "NotoSans-Italic.ttf",    "NotoSans-BoldItalic.ttf",
+    "NotoSerif-Regular.ttf", "NotoSerif-Bold.ttf",      "NotoSerif-Italic.ttf",   "NotoSerif-BoldItalic.ttf",
+    "NotoSansMono-Regular.ttf", "NotoSansMono-Bold.ttf",
+};
+#define BUNDLED (sizeof bundled_files / sizeof bundled_files[0])
+
+struct font {
+  bool used;
+  unsigned char *bytes;
+  size_t length;
+  FT_Face face;
+  hb_font_t *shaper;
+};
+
+static FT_Library library;
+static const char *fonts_folder;
+static struct font bundled[BUNDLED];
+static struct font loaded[LOADED_FONTS];
+static uint64_t next_loaded = BUNDLED;
+static uint64_t loaded_ids[LOADED_FONTS];
+static size_t loaded_bytes;
+
+// Makes `f` a font of `bytes` (which it takes); false if FreeType or HarfBuzz cannot read them.
+static bool open_font(struct font *f, unsigned char *bytes, size_t length) {
+  FT_Face face;
+  if (FT_New_Memory_Face(library, bytes, (FT_Long)length, 0, &face) != 0) {
+    free(bytes);
+    return false;
+  }
+  if (!FT_IS_SCALABLE(face)) {
+    FT_Done_Face(face);
+    free(bytes);
+    return false;
+  }
+  hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned)length, HB_MEMORY_MODE_READONLY, NULL, NULL);
+  hb_face_t *hb_face = hb_face_create(blob, 0);
+  hb_blob_destroy(blob);
+  hb_font_t *shaper = hb_font_create(hb_face);
+  hb_face_destroy(hb_face);
+  hb_ot_font_set_funcs(shaper);
+  *f = (struct font){.used = true, .bytes = bytes, .length = length, .face = face, .shaper = shaper};
+  return true;
+}
+
+static void close_font(struct font *f) {
+  hb_font_destroy(f->shaper);
+  FT_Done_Face(f->face);
+  free(f->bytes);
+  *f = (struct font){0};
+}
+
+// Reads a whole bundled font file (to free); NULL if it cannot.
+static unsigned char *read_file(const char *path, size_t *length) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > DECODED_BYTES) {
+    close(fd);
+    return NULL;
+  }
+  unsigned char *bytes = malloc((size_t)st.st_size);
+  if (bytes == NULL) quit(4, "out of memory");
+  size_t at = 0;
+  while (at < (size_t)st.st_size) {
+    ssize_t got = read(fd, bytes + at, (size_t)st.st_size - at);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) {
+      free(bytes);
+      close(fd);
+      return NULL;
+    }
+    at += (size_t)got;
+  }
+  close(fd);
+  *length = at;
+  return bytes;
+}
+
+// The font of `id`; NULL if there is none. A bundled font that cannot be read ends the helper: the package is
+// broken.
+static struct font *font_of(uint64_t id) {
+  if (id < BUNDLED) {
+    struct font *f = &bundled[id];
+    if (!f->used) {
+      char path[4096];
+      snprintf(path, sizeof path, "%s/%s", fonts_folder, bundled_files[id]);
+      size_t length;
+      unsigned char *bytes = read_file(path, &length);
+      if (bytes == NULL || !open_font(f, bytes, length)) {
+        fprintf(stderr, "%s: the bundled font %s cannot be read\n", program_name, bundled_files[id]);
+        _exit(4);
+      }
+    }
+    return f;
+  }
+  for (size_t i = 0; i < LOADED_FONTS; i++) {
+    if (loaded[i].used && loaded_ids[i] == id) return &loaded[i];
+  }
+  return NULL;
+}
+
+// Sets `f`'s size to `size` (26.6) in both FreeType and HarfBuzz.
+static void set_size(struct font *f, uint64_t size) {
+  if (FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)size, 72, 72) != 0) quit(4, "FreeType could not set a size");
+  hb_font_set_scale(f->shaper, (int)size, (int)size);
+  hb_font_set_ptem(f->shaper, (float)size / 64.0f);
+}
+
+static bool font_job(const struct json *job, struct font **f, uint64_t *size, uint64_t id) {
+  *f = font_of(counter(job, "fontId"));
+  *size = natural(job, "size", 1, MAX_SIZE);
+  if (*f == NULL) {
+    send_error(id, "INVALID_REQUEST", "no font has this fontId");
+    return false;
+  }
+  set_size(*f, *size);
+  return true;
+}
+
+static void serve_load_font(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"bytes", NULL};
+  only(job, names, "loadFont");
+  size_t length;
+  unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
+  if (bytes == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "the font's bytes are more than 16 MiB");
+    return;
+  }
+  if (length >= 4 && memcmp(bytes, "wOF2", 4) == 0) {
+    unsigned char *decoded;
+    size_t decoded_length;
+    int result = flint_woff2_decode(bytes, length, DECODED_BYTES, &decoded, &decoded_length);
+    free(bytes);
+    if (result == FLINT_WOFF2_TOO_LARGE) {
+      send_error(id, "RESOURCE_LIMIT", "the WOFF2 font decodes to more than 16 MiB");
+      return;
+    }
+    if (result != FLINT_WOFF2_DECODED) {
+      send_error(id, "UNSUPPORTED", "the bytes are not a valid WOFF2 font");
+      return;
+    }
+    bytes = decoded;
+    length = decoded_length;
+  }
+  size_t slot = LOADED_FONTS;
+  for (size_t i = 0; i < LOADED_FONTS && slot == LOADED_FONTS; i++) {
+    if (!loaded[i].used) slot = i;
+  }
+  if (slot == LOADED_FONTS || loaded_bytes + length > LOADED_FONT_BYTES) {
+    free(bytes);
+    send_error(id, "RESOURCE_LIMIT", "64 fonts or 64 MiB of fonts are loaded already");
+    return;
+  }
+  if (!open_font(&loaded[slot], bytes, length)) {
+    send_error(id, "UNSUPPORTED", "the bytes are not a scalable TrueType, OpenType or WOFF2 font");
+    return;
+  }
+  loaded_ids[slot] = next_loaded++;
+  loaded_bytes += length;
+  struct text r = {0};
+  puts_text(&r, "\"font\":{\"fontId\":\"");
+  put_u64(&r, loaded_ids[slot]);
+  puts_text(&r, "\"}");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+static void serve_unload_font(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", NULL};
+  only(job, names, "unloadFont");
+  uint64_t font_id = counter(job, "fontId");
+  for (size_t i = 0; i < LOADED_FONTS; i++) {
+    if (loaded[i].used && loaded_ids[i] == font_id) {
+      loaded_bytes -= loaded[i].length;
+      close_font(&loaded[i]);
+      struct text r = {0};
+      puts_text(&r, "\"font\":{\"fontId\":\"");
+      put_u64(&r, font_id);
+      puts_text(&r, "\"}");
+      send_result(id, false, &r);
+      free(r.bytes);
+      return;
+    }
+  }
+  send_error(id, "INVALID_REQUEST", "no loaded font has this fontId");
+}
+
+static hb_position_t metric(hb_font_t *font, hb_ot_metrics_tag_t tag) {
+  hb_position_t value = 0;
+  hb_ot_metrics_get_position_with_fallback(font, tag, &value);
+  return value;
+}
+
+static void put_member(struct text *t, const char *name, int64_t value, bool first) {
+  if (!first) puts_text(t, ",");
+  puts_text(t, "\"");
+  puts_text(t, name);
+  puts_text(t, "\":");
+  put_i64(t, value);
+}
+
+static void serve_font_metrics(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", "size", NULL};
+  only(job, names, "fontMetrics");
+  struct font *f;
+  uint64_t size;
+  if (!font_job(job, &f, &size, id)) return;
+  hb_font_t *h = f->shaper;
+  hb_codepoint_t zero, space;
+  int64_t zero_advance = hb_font_get_nominal_glyph(h, '0', &zero) ? hb_font_get_glyph_h_advance(h, zero) : -1;
+  int64_t space_advance = hb_font_get_nominal_glyph(h, ' ', &space) ? hb_font_get_glyph_h_advance(h, space) : -1;
+  struct text r = {0};
+  puts_text(&r, "\"metrics\":{");
+  put_member(&r, "ascent", metric(h, HB_OT_METRICS_TAG_HORIZONTAL_ASCENDER), true);
+  put_member(&r, "descent", -(int64_t)metric(h, HB_OT_METRICS_TAG_HORIZONTAL_DESCENDER), false);
+  put_member(&r, "lineGap", metric(h, HB_OT_METRICS_TAG_HORIZONTAL_LINE_GAP), false);
+  put_member(&r, "xHeight", metric(h, HB_OT_METRICS_TAG_X_HEIGHT), false);
+  put_member(&r, "capHeight", metric(h, HB_OT_METRICS_TAG_CAP_HEIGHT), false);
+  put_member(&r, "zeroAdvance", zero_advance, false);
+  put_member(&r, "spaceAdvance", space_advance, false);
+  put_member(&r, "underlinePosition", -(int64_t)metric(h, HB_OT_METRICS_TAG_UNDERLINE_OFFSET), false);
+  put_member(&r, "underlineThickness", metric(h, HB_OT_METRICS_TAG_UNDERLINE_SIZE), false);
+  put_member(&r, "strikeoutPosition", metric(h, HB_OT_METRICS_TAG_STRIKEOUT_OFFSET), false);
+  put_member(&r, "strikeoutThickness", metric(h, HB_OT_METRICS_TAG_STRIKEOUT_SIZE), false);
+  puts_text(&r, "}");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+// Which of the code points the font maps to a glyph: one byte each, 1 or 0.
+static void serve_covers(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", "codePoints", NULL};
+  only(job, names, "covers");
+  size_t count;
+  uint32_t *points = code_points_of(job, &count);
+  if (points == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "more than 65536 code points");
+    return;
+  }
+  struct font *f = font_of(counter(job, "fontId"));
+  if (f == NULL) {
+    free(points);
+    send_error(id, "INVALID_REQUEST", "no font has this fontId");
+    return;
+  }
+  unsigned char *covered = malloc(count + 1);
+  if (covered == NULL) quit(4, "out of memory");
+  for (size_t i = 0; i < count; i++) {
+    hb_codepoint_t glyph;
+    covered[i] = hb_font_get_nominal_glyph(f->shaper, points[i], &glyph) ? 1 : 0;
+  }
+  free(points);
+  struct text r = {0};
+  puts_text(&r, "\"covers\":{\"covered\":");
+  put_base64(&r, covered, count);
+  puts_text(&r, "}");
+  free(covered);
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+static hb_direction_t direction_of(const struct json *job, bool *ok) {
+  size_t length;
+  const char *d = json_string(job, "direction", &length);
+  *ok = true;
+  if (d != NULL && strcmp(d, "ltr") == 0) return HB_DIRECTION_LTR;
+  if (d != NULL && strcmp(d, "rtl") == 0) return HB_DIRECTION_RTL;
+  *ok = false;
+  return HB_DIRECTION_INVALID;
+}
+
+static void serve_shape_text(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", "size", "codePoints", "direction", "language", NULL};
+  only(job, names, "shapeText");
+  bool ok;
+  hb_direction_t direction = direction_of(job, &ok);
+  if (!ok) malformed("shapeText's direction is neither ltr nor rtl");
+  size_t language_length;
+  const char *language = json_string(job, "language", &language_length);
+  if (language == NULL || language_length > MAX_LANGUAGE) malformed("shapeText's language is not a short string");
+  size_t count;
+  uint32_t *points = code_points_of(job, &count);
+  if (points == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "a run of more than 65536 code points");
+    return;
+  }
+  struct font *f;
+  uint64_t size;
+  if (!font_job(job, &f, &size, id)) {
+    free(points);
+    return;
+  }
+  hb_buffer_t *buffer = hb_buffer_create();
+  hb_buffer_add_codepoints(buffer, points, (int)count, 0, (int)count);
+  free(points);
+  hb_buffer_set_direction(buffer, direction);
+  if (language_length > 0) hb_buffer_set_language(buffer, hb_language_from_string(language, (int)language_length));
+  hb_buffer_guess_segment_properties(buffer);
+  hb_shape(f->shaper, buffer, NULL, 0);
+  unsigned n;
+  hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buffer, &n);
+  hb_glyph_position_t *position = hb_buffer_get_glyph_positions(buffer, &n);
+  struct text r = {0};
+  puts_text(&r, "\"glyphs\":[");
+  for (unsigned i = 0; i < n; i++) {
+    puts_text(&r, i == 0 ? "{\"glyphId\":\"" : ",{\"glyphId\":\"");
+    put_u64(&r, info[i].codepoint);
+    puts_text(&r, "\",\"cluster\":\"");
+    put_u64(&r, info[i].cluster);
+    puts_text(&r, "\",\"advance\":");
+    put_i64(&r, position[i].x_advance);
+    puts_text(&r, ",\"x\":");
+    put_i64(&r, position[i].x_offset);
+    puts_text(&r, ",\"y\":");
+    put_i64(&r, position[i].y_offset);
+    puts_text(&r, "}");
+  }
+  puts_text(&r, "]");
+  hb_buffer_destroy(buffer);
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+static void serve_raster_glyph(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", "glyphId", "size", "x", NULL};
+  only(job, names, "rasterGlyph");
+  uint64_t glyph = counter(job, "glyphId");
+  uint64_t x = natural(job, "x", 0, 63);
+  struct font *f;
+  uint64_t size;
+  if (!font_job(job, &f, &size, id)) return;
+  if (glyph >= (uint64_t)f->face->num_glyphs) {
+    send_error(id, "INVALID_REQUEST", "the font has no glyph of this glyphId");
+    return;
+  }
+  FT_GlyphSlot slot = f->face->glyph;
+  if (FT_Load_Glyph(f->face, (FT_UInt)glyph, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0 ||
+      slot->format != FT_GLYPH_FORMAT_OUTLINE) {
+    send_error(id, "UNSUPPORTED", "the glyph has no outline");
+    return;
+  }
+  FT_Outline_Translate(&slot->outline, (FT_Pos)x, 0);
+  FT_BBox box;
+  FT_Outline_Get_CBox(&slot->outline, &box);
+  uint64_t width = (uint64_t)((((box.xMax + 63) & -64) - (box.xMin & -64)) / 64);
+  uint64_t height = (uint64_t)((((box.yMax + 63) & -64) - (box.yMin & -64)) / 64);
+  if (width * height > MASK_BYTES) {
+    send_error(id, "RESOURCE_LIMIT", "the glyph's coverage would be more than 4 MiB");
+    return;
+  }
+  if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) {
+    send_error(id, "UNSUPPORTED", "FreeType could not render the glyph");
+    return;
+  }
+  FT_Bitmap *bitmap = &slot->bitmap;
+  size_t w = bitmap->width, h = bitmap->rows;
+  unsigned char *alpha = malloc(w * h + 1);
+  if (alpha == NULL) quit(4, "out of memory");
+  for (size_t row = 0; row < h; row++) {
+    const unsigned char *from = bitmap->pitch >= 0 ? bitmap->buffer + row * (size_t)bitmap->pitch
+                                                   : bitmap->buffer + (h - 1 - row) * (size_t)-bitmap->pitch;
+    memcpy(alpha + row * w, from, w);
+  }
+  struct text r = {0};
+  puts_text(&r, "\"mask\":{\"width\":");
+  put_u64(&r, w);
+  puts_text(&r, ",\"height\":");
+  put_u64(&r, h);
+  puts_text(&r, ",\"left\":");
+  put_i64(&r, slot->bitmap_left);
+  puts_text(&r, ",\"top\":");
+  put_i64(&r, slot->bitmap_top);
+  puts_text(&r, ",\"alpha\":");
+  put_base64(&r, alpha, w * h);
+  puts_text(&r, "}");
+  free(alpha);
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bidi.
+
+static void serve_bidi_levels(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"codePoints", "direction", NULL};
+  only(job, names, "bidiLevels");
+  size_t length;
+  const char *d = json_string(job, "direction", &length);
+  FriBidiParType base;
+  if (d != NULL && strcmp(d, "ltr") == 0) base = FRIBIDI_PAR_LTR;
+  else if (d != NULL && strcmp(d, "rtl") == 0) base = FRIBIDI_PAR_RTL;
+  else if (d != NULL && strcmp(d, "auto") == 0) base = FRIBIDI_PAR_ON;
+  else malformed("bidiLevels' direction is not ltr, rtl or auto");
+  size_t count;
+  uint32_t *points = code_points_of(job, &count);
+  if (points == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "a paragraph of more than 65536 code points");
+    return;
+  }
+  size_t n = count == 0 ? 1 : count;
+  FriBidiCharType *types = malloc(n * sizeof *types);
+  FriBidiBracketType *brackets = malloc(n * sizeof *brackets);
+  FriBidiLevel *levels = malloc(n * sizeof *levels);
+  unsigned char *bytes = malloc(n);
+  if (types == NULL || brackets == NULL || levels == NULL || bytes == NULL) quit(4, "out of memory");
+  fribidi_get_bidi_types(points, (FriBidiStrIndex)count, types);
+  fribidi_get_bracket_types(points, (FriBidiStrIndex)count, types, brackets);
+  FriBidiLevel most = count == 0 ? 1
+                                 : fribidi_get_par_embedding_levels_ex(types, brackets, (FriBidiStrIndex)count, &base,
+                                                                       levels);
+  free(points);
+  free(types);
+  free(brackets);
+  if (most == 0) {
+    free(levels);
+    free(bytes);
+    send_error(id, "INTERNAL", "FriBidi could not resolve the paragraph");
+    return;
+  }
+  for (size_t i = 0; i < count; i++) bytes[i] = (unsigned char)levels[i];
+  free(levels);
+  struct text r = {0};
+  puts_text(&r, "\"bidi\":{\"paragraphLevel\":");
+  put_u64(&r, FRIBIDI_DIR_TO_LEVEL(base));
+  puts_text(&r, ",\"levels\":");
+  put_base64(&r, bytes, count);
+  puts_text(&r, "}");
+  free(bytes);
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The self-test.
+
+// flint --self-test: what the helper sees of its isolation, each a system call's answer (a negative error number
+// for a refusal), and how many of the bundled fonts it can read. Executing "/" fails whatever the filter says, so
+// the check never replaces the helper.
+static long answer_of(long result) { return result < 0 ? -(long)errno : result; }
+
+static void serve_self_test(uint64_t id, const struct json *job) {
+  static const char *const names[] = {NULL};
+  only(job, names, "selfTest");
+  struct text r = {0};
+  puts_text(&r, "\"selfTest\":{");
+  put_member(&r, "pid", getpid(), true);
+  put_member(&r, "parentPid", getppid(), false);
+  put_member(&r, "uid", getuid(), false);
+  put_member(&r, "noNewPrivs", answer_of(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)), false);
+  int opened = open("/etc/passwd", O_RDONLY | O_CLOEXEC);
+  put_member(&r, "openPasswd", answer_of(opened), false);
+  if (opened >= 0) close(opened);
+  // Opening a bundled font for writing changes nothing even where it is allowed: it neither creates nor truncates.
+  char path[4096];
+  snprintf(path, sizeof path, "%s/%s", fonts_folder, bundled_files[0]);
+  int written = open(path, O_WRONLY | O_CLOEXEC);
+  put_member(&r, "openWrite", answer_of(written), false);
+  if (written >= 0) close(written);
+  int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  put_member(&r, "socket", answer_of(sock), false);
+  if (sock >= 0) close(sock);
+  char *const no_arguments[] = {NULL};
+  put_member(&r, "exec", answer_of(execve("/", no_arguments, no_arguments)), false);
+  int fonts = 0;
+  for (size_t i = 0; i < BUNDLED; i++) {
+    snprintf(path, sizeof path, "%s/%s", fonts_folder, bundled_files[i]);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) fonts++, close(fd);
+  }
+  put_member(&r, "fonts", fonts, false);
+  puts_text(&r, "}");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The loop.
+
+// Serves one frame. A frame that is not a renderJob or cancel of ipc-v1.json ends the helper with status 2.
+static uint64_t last_id;
+static bool any_id;
+
+static void serve(const char *body, size_t length) {
+  struct json *frame = json_parse(body, length);
+  static const char *const members[] = {"v", "kind", "id", "generation", "payload", NULL};
+  uint64_t version, id, generation;
+  size_t kind_length;
+  const char *kind = json_string(frame, "kind", &kind_length);
+  const struct json *payload = json_member(frame, "payload");
+  if (frame == NULL || !json_has_only(frame, members) || !json_integer(frame, "v", 1, &version) || version != 1 ||
+      !json_counter(frame, "id", &id) || !json_counter(frame, "generation", &generation) || generation != 0 ||
+      kind == NULL || payload == NULL || payload->kind != JSON_OBJECT) {
+    malformed("a frame that is not the internal protocol's");
+  }
+  if (strcmp(kind, "cancel") == 0) {
+    // Jobs are served one at a time, in order, so a cancelled job has been answered already.
+    if (payload->first != NULL || !any_id || id > last_id) malformed("a cancel of no job sent");
+  } else if (strcmp(kind, "renderJob") == 0) {
+    const struct json *job = payload->first;
+    if (job == NULL || job->next != NULL || (any_id && id <= last_id)) {
+      malformed("a job must have one operation and a fresh id");
+    }
+    last_id = id;
+    any_id = true;
+    static const struct {
+      const char *name;
+      void (*serve)(uint64_t, const struct json *);
+    } jobs[] = {
+        {"selfTest", serve_self_test},       {"decodeImage", serve_decode_image}, {"encodePng", serve_encode_png},
+        {"loadFont", serve_load_font},       {"unloadFont", serve_unload_font},   {"fontMetrics", serve_font_metrics},
+        {"covers", serve_covers},            {"shapeText", serve_shape_text},     {"rasterGlyph", serve_raster_glyph},
+        {"bidiLevels", serve_bidi_levels},
+    };
+    size_t i = 0;
+    while (i < sizeof jobs / sizeof jobs[0] &&
+           !(job->key_length == strlen(jobs[i].name) && memcmp(job->key, jobs[i].name, job->key_length) == 0)) {
+      i++;
+    }
+    if (i == sizeof jobs / sizeof jobs[0]) malformed("a job that the helper does not know");
+    jobs[i].serve(id, job);
+  } else {
+    malformed("a kind that the supervisor may not send it");
+  }
+  json_free(frame);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) quit(2, "usage: flint-codec FONTS");
+  fonts_folder = argv[1];
+  if (FT_Init_FreeType(&library) != 0) quit(4, "FreeType did not start");
+  struct text input = {0};
+  for (;;) {
+    char buffer[65536];
+    ssize_t got = read(0, buffer, sizeof buffer);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) quit(4, "reading standard input failed");
+    if (got == 0) break;
+    put(&input, buffer, (size_t)got);
+    serve_frames(&input, serve);
+  }
+  return input.length == 0 ? 0 : 2;
+}

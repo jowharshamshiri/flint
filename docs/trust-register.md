@@ -12,7 +12,7 @@ this register does not hold.
 | Upstream's own trusted base and known holes | `toolchain/rattle/rattle/docs/THREAT_MODEL.md` ("What is trusted", "Known holes") and `toolchain/rattle/antt/README.md` ("Trusted base") | Read with each change of the pinned commit (§12 S05) |
 | The compiler executable | `toolchain/rattle/rattle/build/rattle`, which statically links AnTT and musl and has no theorem of its own | The bootstrap's stages 4 and 5 match byte for byte; each probe's verdict is rechecked with AnTT alone and its proved MIR compiled by the bootstrap backend, whose executable then passes the probe's test (`scripts/recheck.sh`, docs/probes.md) |
 | AnTT's Rust implementation and the Rust toolchain that builds it | antt's `rust-toolchain.toml` (nightly-2026-08-15), installed by QuickRust in compat mode for Cargo, and by rules_rust from SHA-256-pinned archives for Bazel | `deps.lock` records each archive's SHA-256; `scripts/bootstrap.sh` checks the installed `rustc` and `cargo` versions |
-| The C toolchain of the native programs: GCC 15.3.0, binutils 2.45.1, glibc 2.44 and Linux 5.10.269's headers | `deps.lock`'s `c-toolchain` (Bootlin's stable Buildroot toolchain x86-64--glibc--stable-2026.08-1), Bazel's `@c-toolchain`; `bazel/native.bzl` builds the launcher, the probe launcher, the network helper and its libraries, and the test children with it alone, statically linked against its glibc | Its archive's SHA-256. Every native program's build ends with `bazel/native.sh check`, which refuses a program whose `.comment` holds the record of any compiler but the pinned GCC (an object of the host's compiler or C library) or that is dynamically linked; `tests/build:native_test` shows each refusal. Nothing a native program holds depends on the host that builds it: one commit builds the same bytes on every host |
+| The C toolchain of the native programs: GCC 15.3.0, binutils 2.45.1, glibc 2.44 and Linux 5.10.269's headers | `deps.lock`'s `c-toolchain` (Bootlin's stable Buildroot toolchain x86-64--glibc--stable-2026.08-1), Bazel's `@c-toolchain`; `bazel/native.bzl` builds the launcher, the probe launcher, the network and codec helpers and their libraries, and the test children with it alone, statically linked against its glibc | Its archive's SHA-256. Every native program's build ends with `bazel/native.sh check`, which refuses a program whose `.comment` holds the record of any compiler but the pinned GCC (an object of the host's compiler or C library) or that is dynamically linked; `tests/build:native_test` shows each refusal. Nothing a native program holds depends on the host that builds it: one commit builds the same bytes on every host |
 | Every other input of the build | `deps.lock` | Each file is checked by its SHA-256 into the repository cache, and every Bazel build runs with downloads blocked (`bazel/downloads.cfg`); `tests/deps/unrecorded_test.sh` shows the refusal |
 | Unicode 18.0.0's data, as the tables of `crates/policy/src/unicode.rt` | `deps.lock`'s `unicode-*` entries (the IDNA Mapping Table, UnicodeData, DerivedNormalizationProps, DerivedBidiClass, DerivedJoiningType), turned into Rattle constants by `crates/policy/tables/generate.py` | `//crates/policy:unicode_tables_test` regenerates the tables from the locked files and compares; WPT's toascii.json and IdnaTestV2 cases run against the result (`//tests/url:url_test`) |
 | CSS Color 4's named colors and the HTML Standard's Rendering CSS, as `crates/css/src/colors.rt` and `crates/css/src/ua.rt` | `deps.lock`'s `csswg-drafts` and `whatwg-html` snapshots, turned into Rattle constants by `crates/css/tables/generate.py` and `crates/css/tables/ua.py`, which also split the Rendering CSS by the sentence that introduces each block | `//crates/css:color_tables_test` and `//crates/css:ua_sheet_test` regenerate the files from the locked snapshots and compare |
@@ -57,7 +57,8 @@ The supervisor and the worker link no C library: they are static position-indepe
 entry is Rattle's own start-up (`toolchain/rattle/rattle/compiler/backend/runtime/src/launch.rt`), which makes
 `sysinfo`, `getrlimit`, `rt_sigprocmask` and `rt_sigaction` before `main`, each allowed by every child's filter
 (measured outside the sandbox with gdb's `catch syscall`). The one sandboxed child with a C library is the network
-helper, whose glibc start-up is under "The network helper" below.
+helper, whose glibc start-up is under "The network helper" below, and the codec helper, whose start-up is the
+same (under "The codec helper").
 
 | Trusted | Checked by |
 |---|---|
@@ -107,7 +108,37 @@ both calls itself and checks EPERM (`network.readlinkRefused`, `network.readlink
 | libcurl connects only to the addresses a fetch names, follows no redirect and uses no proxy | Tested: `helper_test` (an address that is not the fixture's reaches nothing; a 302 is returned, not followed), `tests/navigation:safety_test` (proxy variables in flint's environment are not used) |
 | libcurl and zlib decode chunked and gzip bodies and stop at the fetch's body limit | Tested: `helper_test` compares decoded bodies byte for byte and sees a body over its limit end in RESOURCE_LIMIT |
 | The launcher gives the network helper new user, PID, mount, IPC, UTS and cgroup namespaces (the host's network, by design), a read-only root of only the host's resolver files (`/etc/hosts`, `resolv.conf`, `nsswitch.conf`, `host.conf`, `gai.conf`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows Internet sockets but no bind, listen, accept, execution, process creation or reading a link | Tested, not proved: `flint --self-test` confirms each from inside the helper (`network.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, exec, bind, `readlink` and `readlinkat` refused) |
-| The resolver of the pinned glibc 2.44, statically linked, which reads only those files | The helper's root holds nothing else |
+| The resolver of the pinned glibc 2.44, statically linked, which reads only those files, and resolves hosts through glibc's own `files` and `dns` sources alone (`__nss_configure_lookup`), so that it loads no shared NSS module, whatever `nsswitch.conf` names | The helper's root holds nothing else; `tests/network:helper_test`, outside the sandbox on a host whose `nsswitch.conf` names `mdns4_minimal`, resolves a missing host to an error rather than ending in glibc's assertion |
+
+### The codec helper
+
+`native/codec` (`libexec/flint-codec`) is C over libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi, woff2's decoder,
+brotli's decoder and zlib, built static from `deps.lock`'s archives with its flags (`native/codec/build_libraries.sh`;
+woff2's decoder through `native/codec/woff2_decode.cc`, its C interface). It decodes and encodes images, loads fonts,
+reports their metrics and coverage, shapes runs, rasterizes glyphs and resolves bidi embedding levels, each when a
+`renderJob` frame asks (`schemas/ipc-v1.json`), and decides nothing: which font a text uses, where lines break and how
+a line's runs are ordered are layout's, in Rattle. Review of the adapter: it parses only the
+supervisor's frames, reads no environment, reads only the bundled fonts (`resources/fonts`, deps.lock's Noto
+releases) and the bytes that jobs carry, and checks each input's size before it decodes it: at most 16 MiB of bytes
+and of decoded pixels or font (§11), 64 loaded fonts and 64 MiB of them, sizes up to 4096 px, glyph coverage up to
+4 MiB, runs and paragraphs up to 65536 code points.
+
+The helper links the pinned toolchain's static glibc 2.44, and its start-up before `main` makes the same calls as
+the network helper's: `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`, `getrandom` (twice),
+`prlimit64`, `readlinkat` (refused with EPERM, which glibc takes as "origin unknown") and `mprotect` (`PROT_READ`).
+`main`'s `FT_Init_FreeType` makes none, and serving jobs makes only `read`, `write`, `openat` (a bundled font, for
+reading), `fstat`, `close`, `brk`, `mmap`, `mremap` and `munmap` (measured outside the sandbox with gdb's `catch
+syscall` for the start-up and strace for `tests/codec:helper_test`'s jobs). Each is one of the common calls of the
+filter, which allows it nothing else.
+
+| Trusted | Checked by |
+|---|---|
+| libpng and libjpeg-turbo decode PNG and JPEG images to exact pixels, and refuse what they cannot decode | Tested: `tests/codec:helper_test` compares every pixel of WPT's PNG images with its own PNG decoder's, checks JPEG sizes against the files' frame headers, and sees undecodable, truncated and mislabelled images refused with UNSUPPORTED |
+| The helper refuses an image whose header promises more than 16 MiB of pixels before it decodes any | Tested: `helper_test` decodes a 2048×2048 PNG header and refuses 2049×2048 with RESOURCE_LIMIT |
+| libpng encodes premultiplied pixels to a PNG of the same pixels | Tested: `helper_test` reads the PNG back with its own decoder |
+| FreeType, HarfBuzz and woff2 load TrueType, OpenType and WOFF2 fonts and refuse what is not one; HarfBuzz's metrics, advances and glyph order, and FreeType's coverage, are those the font's design gives | Tested: `helper_test` checks Ahem's metrics, advances and coverage against its design (each glyph a square of 1 em, 0.8 em above the baseline), a WOFF2 font's coverage, refused WOFF2 headers, and the bundled fonts' coverage and monospace advances |
+| FriBidi resolves a paragraph's embedding levels as UAX #9 says | Tested: `helper_test` checks the levels of mixed Latin, Hebrew and digit paragraphs of each base direction |
+| The launcher gives the codec helper new user, PID, network, mount, IPC, UTS and cgroup namespaces, a read-only root of only the bundled fonts (`resources/fonts` bound read-only at `/fonts`), `no_new_privs`, resource limits, only its FIFOs and `/dev/null`, an empty environment, and a seccomp filter that allows opening for reading only and refuses sockets, execution, process creation and reading a link | Tested, not proved: `flint --self-test` confirms each from inside the helper (`codec.*` checks: pid and user namespaces, no_new_privs, `/etc/passwd` absent, opening a font for writing, a socket and exec refused, all 10 bundled fonts readable; `tests/lifecycle/sandbox_test.sh`) |
 
 ## The probe launcher
 

@@ -27,28 +27,33 @@ _TOOLCHAIN_ATTRS = {
 
 def _libraries_impl(ctx):
     prefix = ctx.actions.declare_directory(ctx.label.name)
-    archives = [ctx.file.zlib, ctx.file.openssl, ctx.file.nghttp2, ctx.file.curl]
+    inputs = ctx.files.inputs
     ctx.actions.run(
         outputs = [prefix],
-        inputs = depset(archives + [ctx.file._build], transitive = [ctx.attr._toolchain.files]),
+        inputs = depset(inputs + [ctx.file.script], transitive = [ctx.attr._toolchain.files]),
         executable = ctx.executable._native,
-        arguments = ["libraries", ctx.file._gcc.dirname, TARGET, ctx.file._build.path, prefix.path] +
-                    [archive.path for archive in archives],
+        arguments = ["libraries", ctx.file._gcc.dirname, TARGET, ctx.file.script.path, prefix.path] +
+                    [f.path for f in inputs],
         env = _ENV,
         mnemonic = "NativeLibraries",
-        progress_message = "Building zlib, OpenSSL, nghttp2 and curl for %{label}",
+        progress_message = "Building the libraries of %{label}",
     )
     return [DefaultInfo(files = depset([prefix]))]
 
 native_libraries = rule(
     implementation = _libraries_impl,
-    doc = "zlib, OpenSSL, nghttp2 and libcurl from deps.lock's archives, built static into one prefix by the pinned toolchain.",
+    doc = "Libraries from deps.lock's archives, built static into one prefix by a script with the pinned toolchain.",
     attrs = dict(_TOOLCHAIN_ATTRS, **{
-        "zlib": attr.label(allow_single_file = True, mandatory = True),
-        "openssl": attr.label(allow_single_file = True, mandatory = True),
-        "nghttp2": attr.label(allow_single_file = True, mandatory = True),
-        "curl": attr.label(allow_single_file = True, mandatory = True),
-        "_build": attr.label(default = "//native/network:build_libraries.sh", allow_single_file = True),
+        "script": attr.label(
+            allow_single_file = [".sh"],
+            mandatory = True,
+            doc = "The build script: SCRIPT TARGET PREFIX INPUT..., run with the toolchain first in PATH.",
+        ),
+        "inputs": attr.label_list(
+            allow_files = True,
+            mandatory = True,
+            doc = "The script's inputs after the prefix, in order: deps.lock's archives, and any source of its own.",
+        ),
     }),
 )
 
@@ -60,10 +65,10 @@ def _binary_impl(ctx):
     if ctx.file.libraries:
         prefix = ctx.file.libraries.path
         inputs.append(ctx.file.libraries)
-        includes = ["-I{}/include".format(prefix)]
+        includes = ["-I{}/include".format(prefix)] + ["-I{}/include/{}".format(prefix, d) for d in ctx.attr.includes]
         archives = ["{}/lib/{}".format(prefix, archive) for archive in ctx.attr.archives]
-    elif ctx.attr.archives:
-        fail("archives are named, but no libraries prefix holds them")
+    elif ctx.attr.archives or ctx.attr.includes:
+        fail("archives or includes are named, but no libraries prefix holds them")
     sources = [f.path for f in ctx.files.srcs if f.extension == "c"]
     ctx.actions.run(
         outputs = [out],
@@ -87,5 +92,6 @@ native_binary = rule(
         "linkopts": attr.string_list(doc = "Flags for linking, after the sources and archives."),
         "libraries": attr.label(allow_single_file = True, doc = "A native_libraries prefix, whose include folder is searched."),
         "archives": attr.string_list(doc = "The archives of the libraries prefix's lib folder to link, in order."),
+        "includes": attr.string_list(doc = "Folders of the libraries prefix's include folder to search as well."),
     }),
 )

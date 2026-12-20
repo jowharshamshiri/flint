@@ -13,8 +13,10 @@ each message; this page says where each is produced and checked.
 | `libexec/flint-supervisor` | proved Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
 | `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
 | `libexec/flint-worker` | proved Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
+| `libexec/flint-codec` | C over libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
-`flint` finds the others beside it, and its data in `resources/` (`runtime/package.bzl` assembles that layout). It
+`flint` finds the others beside it, and its data in `resources/`: the CA bundle and the bundled fonts in
+`resources/fonts` (`runtime/package.bzl` assembles that layout). It
 passes the supervisor its own arguments, standard input, output and error, an empty environment, and:
 
 | Descriptor | What it is |
@@ -24,8 +26,8 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 5 | the launcher's private folder: a tmpfs reachable through no path, holding the children's FIFOs |
 | 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
 
-A worker or the network helper gets its input FIFO as descriptor 0, its output FIFO as 1, `/dev/null` as 2, and
-nothing else.
+A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1, `/dev/null` as 2, and nothing else.
+The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
 What each process may do is in docs/trust-register.md, "The launcher boundary".
 
@@ -120,7 +122,7 @@ ends the run with status 4.
 
 | Request payload | The launcher |
 |---|---|
-| `{"op":"spawn","role":"worker"}` or `"network"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, or the network helper, on them |
+| `{"op":"spawn","role":"worker"}`, `"network"` or `"codec"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them |
 | `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends (a writer of `.in`, which kept the child's reads waiting, and a reader of `.out`) and removes their names |
 | `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it |
 
@@ -152,6 +154,31 @@ and the supervisor keeps which document asked for each request.
 A failure before the response is a reply with `ok` false; after it, the last chunk's `error`. `cancel` ends a fetch
 with its last frame. The helper decides nothing (docs/trust-register.md, "The network helper").
 
+### Codec helper jobs
+
+The codec helper's generation is 18446744073709551614 for the launcher; its channel's frames carry generation 0.
+The supervisor sends it `renderJob` frames, and it answers each, in order, with one `renderReply`, whose payload is a
+reply's: `{"ok":true,"streamed","result":{NAME:{...}}}` or `{"ok":false,"error":{code,message}}`. A streamed
+result's bytes follow as chunks. Sizes and positions are integers in 1/64 px (26.6), at 1 px per CSS px; fontId 0 to
+9 are the bundled fonts (Noto Sans regular, bold, italic, bold italic; Noto Serif the same; Noto Sans Mono regular
+and bold), and loaded fonts take the next ids.
+
+| Job | Result |
+|---|---|
+| `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","openPasswd","openWrite","socket","exec","fonts"}` |
+| `{"decodeImage":{"mime","bytes"}}` (PNG or JPEG) | `image`: `{"width","height","stride"}`, streamed: premultiplied RGBA8 |
+| `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `png`: `{}`, streamed: the PNG |
+| `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
+| `{"unloadFont":{"fontId"}}` | `font`: `{"fontId"}` |
+| `{"fontMetrics":{"fontId","size"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |
+| `{"covers":{"fontId","codePoints"}}` | `covers`: `{"covered"}`, a byte a code point, 1 if the font has its glyph |
+| `{"shapeText":{"fontId","size","codePoints","direction","language"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point |
+| `{"rasterGlyph":{"fontId","glyphId","size","x"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge |
+| `{"bidiLevels":{"codePoints","direction"}}` (`ltr`, `rtl` or `auto`) | `bidi`: `{"paragraphLevel","levels"}`, a byte a code point, before a line's reordering |
+
+Bytes that do not decode fail with `UNSUPPORTED`, inputs over a limit with `RESOURCE_LIMIT`, a fontId or glyphId
+that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trust-register.md, "The codec helper").
+
 ## The `wire` crate
 
 `crates/wire` is `#![total]`: every function ends, never panics and stays in bounds, for any input.
@@ -165,7 +192,7 @@ with its last frame. The helper decides nothing (docs/trust-register.md, "The ne
 | `config` | `validate(&[u8]) -> Result<Config, Problem>`, `Problem {field, message}`; `is_pem_bundle`; the §8.1 limits and defaults |
 | `envelope` | `parse(line, &mut Recent) -> Result<Request, Rejection>`; `Method`; `Recent` (the 1024-id window); `Lines`; `success`, `failure`, `ready`, `diagnostic` |
 | `frame` | `header`, `body_length`, `frame`, `Frames`, `MAX_BODY` |
-| `ipc` | `parse(body) -> Result<Frame, Violation>`; `Channel {request, receive, open_requests}`; `Role`; `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
+| `ipc` | `parse(body) -> Result<Frame, Violation>`; `Channel {request, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
 
 Its `#[test]` functions run with `scripts/bazel test //crates/wire:wire_test`; the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame

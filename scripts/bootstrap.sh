@@ -56,7 +56,7 @@ if [ -r "$cgroup/memory.stat" ]; then
 fi
 
 phase "host"
-need git jq curl sha256sum tar gcc qrust awk sed
+need git jq curl sha256sum tar gcc qrust awk sed make perl cmake
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "the toolchain builds only on x86-64 Linux"
 grep -qw avx2 /proc/cpuinfo || fail "the processor lacks AVX2, which Rattle's toolchain needs"
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || fail "Bash 4.4 or later is needed"

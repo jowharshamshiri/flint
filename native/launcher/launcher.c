@@ -15,7 +15,8 @@
 //
 // The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
 // launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
-// program, libexec/flint-worker or libexec/flint-network, as an isolated child with the .in FIFO as its standard
+// program, libexec/flint-worker, libexec/flint-network or libexec/flint-codec, as an isolated child with the .in
+// FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
 // it has, and the launcher then closes its own ends and removes the names. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
@@ -23,7 +24,9 @@
 // Each child has no_new_privs, resource limits, no descriptor but its own three, and a seccomp filter. A worker
 // also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The network
 // helper has the same but for the network, which is the host's, and its read-only root holds only the host's
-// resolver files in /etc; its filter allows Internet sockets but no bind, listen or accept. The filters allow only
+// resolver files in /etc; its filter allows Internet sockets but no bind, listen or accept. The codec helper has a
+// worker's namespaces, and its read-only root holds only the bundled fonts, resources/fonts bound read-only at
+// /fonts, which it opens for reading; its filter allows the common calls and reading only. The filters allow only
 // the system calls of their allowlists, answer the denied calls below with EPERM so that a program sees the
 // refusal, and kill the process for any other call (§12 S01).
 //
@@ -133,7 +136,7 @@ static const int refused[] = {
     SYS_readlinkat,
 };
 
-enum role { SUPERVISOR, WORKER, NETWORK };
+enum role { SUPERVISOR, WORKER, NETWORK, CODEC };
 
 #define COUNT(list) (sizeof(list) / sizeof((list)[0]))
 #define FILTER_SIZE \
@@ -175,13 +178,13 @@ static void install_filter(enum role role) {
   ALLOW;
 
   // openat: a worker opens nothing. The supervisor opens for reading anywhere, and for writing only in the
-  // private folder (its children's FIFOs); it never creates a file. The network helper opens for reading only,
-  // and its root holds nothing but the resolver's files.
+  // private folder (its children's FIFOs); it never creates a file. The network helper and the codec helper open
+  // for reading only, and their roots hold nothing but the resolver's files and the bundled fonts.
   LOAD(nr);
-  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, role == SUPERVISOR ? 8 : role == NETWORK ? 4 : 1);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, role == SUPERVISOR ? 8 : role == WORKER ? 1 : 4);
   if (role == WORKER) {
     REFUSE;
-  } else if (role == NETWORK) {
+  } else if (role == NETWORK || role == CODEC) {
     LOAD(args[2]);
     JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT | O_TRUNC | O_TMPFILE | O_PATH | O_WRONLY | O_RDWR, 0, 1);
     REFUSE;
@@ -341,6 +344,30 @@ static void network_root(void) {
   }
 }
 
+// The package's bundled fonts, resources/fonts beside the launcher: the codec helper's whole root.
+static char fonts_folder[PATH_MAX];
+
+// A read-only tmpfs becomes the codec helper's root, with /fonts the package's fonts bound read-only.
+static void codec_root(void) {
+  if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) sandbox_failed("making mounts private");
+  if (mount("flint", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=4,mode=0755") != 0) {
+    sandbox_failed("mounting the codec helper's root");
+  }
+  if (mkdir("/tmp/fonts", 0555) != 0) sandbox_failed("making the codec helper's /fonts");
+  if (mount(fonts_folder, "/tmp/fonts", NULL, MS_BIND, NULL) != 0) sandbox_failed("binding the bundled fonts");
+  if (mount(NULL, "/tmp/fonts", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) !=
+      0) {
+    sandbox_failed("making the bundled fonts read-only");
+  }
+  if (chdir("/tmp") != 0) sandbox_failed("entering the codec helper's root");
+  if (syscall(SYS_pivot_root, ".", ".") != 0) sandbox_failed("pivot_root");
+  if (umount2(".", MNT_DETACH) != 0) sandbox_failed("detaching the host's root");
+  if (chdir("/") != 0) sandbox_failed("entering the codec helper's root");
+  if (mount(NULL, "/", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+    sandbox_failed("making the codec helper's root read-only");
+  }
+}
+
 // Runs in the child after clone3. `fds` are the descriptors it keeps, in order from 0; `alive` is the read end of
 // the launcher's liveness pipe.
 static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, int alive, int *fds, int count,
@@ -355,8 +382,10 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
     write_file("/proc/self/gid_map", map);
     if (role == WORKER) {
       empty_root();
-    } else {
+    } else if (role == NETWORK) {
       network_root();
+    } else {
+      codec_root();
     }
   }
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) sandbox_failed("PR_SET_PDEATHSIG");
@@ -382,7 +411,7 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
   if (role != SUPERVISOR) {
-    // A worker or the network helper writes no file and starts no process; its outputs are a FIFO and
+    // A worker or a helper writes no file and starts no process; its outputs are a FIFO and
     // /dev/null. The supervisor's standard output and error are the operator's, which may be files.
     limit(RLIMIT_FSIZE, 0, "RLIMIT_FSIZE");
     limit(RLIMIT_NPROC, 0, "RLIMIT_NPROC");
@@ -400,7 +429,7 @@ static gid_t launcher_gid;
 // Starts `program` as a child of `role` with descriptors `fds` as its 0, 1, 2...; returns its pid.
 static pid_t start(enum role role, int program, int *fds, int count, char **argv) {
   struct clone_args args = {.exit_signal = SIGCHLD};
-  if (role == WORKER) {
+  if (role == WORKER || role == CODEC) {
     args.flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS |
                  CLONE_NEWCGROUP;
   }
@@ -432,6 +461,7 @@ static struct child children[MAX_CHILDREN];
 static pid_t supervisor = 0;
 static int worker_program = -1;
 static int network_program = -1;
+static int codec_program = -1;
 static int devnull = -1;
 static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
@@ -475,8 +505,7 @@ static void end_all_children(void) {
   for (int i = 0; i < MAX_CHILDREN; i++) end_child(&children[i]);
 }
 
-// Spawns a child of `role` (a worker or the network helper) for `generation`; returns NULL with errno set if it
-// cannot.
+// Spawns a child of `role` (a worker or a helper) for `generation`; returns NULL with errno set if it cannot.
 static const char *spawn_child(uint64_t generation, enum role role) {
   if (find(generation) != NULL) return "the generation already has a child";
   struct child *slot = NULL;
@@ -508,9 +537,13 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     failure = "making the worker's input blocking";
   } else {
     int fds[3] = {child_in, child_out, devnull};
-    static char worker_name[] = "flint-worker", network_name[] = "flint-network";
-    char *argv[] = {role == WORKER ? worker_name : network_name, NULL};
-    pid_t pid = start(role, role == WORKER ? worker_program : network_program, fds, 3, argv);
+    static char worker_name[] = "flint-worker", network_name[] = "flint-network", codec_name[] = "flint-codec",
+                fonts_inside[] = "/fonts";
+    char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
+         *codec_argv[] = {codec_name, fonts_inside, NULL};
+    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 3, worker_argv)
+                : role == NETWORK ? start(role, network_program, fds, 3, network_argv)
+                                  : start(role, codec_program, fds, 3, codec_argv);
     if (pid < 0) {
       failure = "creating the isolated child";
     } else {
@@ -604,6 +637,9 @@ static bool parse_control(const char *frame, struct control *c) {
     c->role = WORKER;
   } else if (literal(&at, "spawn\",\"role\":\"network\"}}")) {
     c->role = NETWORK;
+    c->op = SPAWN;
+  } else if (literal(&at, "spawn\",\"role\":\"codec\"}}")) {
+    c->role = CODEC;
     c->op = SPAWN;
   } else if (literal(&at, "attached\"}}")) {
     c->op = ATTACHED;
@@ -780,6 +816,17 @@ int main(int argc, char **argv) {
   int supervisor_program = open_program(own, "flint-supervisor");
   worker_program = open_program(own, "flint-worker");
   network_program = open_program(own, "flint-network");
+  codec_program = open_program(own, "flint-codec");
+  struct stat fonts;
+  if ((size_t)snprintf(fonts_folder, sizeof fonts_folder, "%sresources/fonts", own) >= sizeof fonts_folder) {
+    errno = ENAMETOOLONG;
+    startup_failed("finding the package's fonts");
+  }
+  if (stat(fonts_folder, &fonts) != 0) startup_failed("finding the package's fonts");
+  if (!S_ISDIR(fonts.st_mode)) {
+    errno = ENOTDIR;
+    startup_failed("finding the package's fonts");
+  }
   devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
   if (devnull < 0) startup_failed("opening /dev/null");
   for (int i = 0; i < MAX_CHILDREN; i++) children[i] = (struct child){.keep_in = -1, .keep_out = -1};
