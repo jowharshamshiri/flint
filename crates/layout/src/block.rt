@@ -42,6 +42,7 @@ impl Strut {
 /// A placed float: its side and its margin box.
 #[derive(Clone, Copy)]
 pub struct PlacedFloat {
+    pub id: BoxId,
     pub left: bool,
     pub rect: Rect,
 }
@@ -50,11 +51,15 @@ pub struct PlacedFloat {
 #[derive(Clone, Drop)]
 pub struct Floats {
     pub placed: Vec<PlacedFloat>,
+    /// Floats whose place waits for margins above them to resolve: each float's box and the top it was placed at.
+    /// A float inside boxes whose margins collapse through goes where those margins resolve (CSS 2 §8.3.1: their
+    /// top border edges are their parent's).
+    pub tentative: Vec<(BoxId, i32)>,
 }
 
 impl Floats {
     pub fn new() -> Floats {
-        Floats { placed: Vec::new() }
+        Floats { placed: Vec::new(), tentative: Vec::new() }
     }
 
     /// The horizontal band free of floats between `x0` and `x1` for the vertical span `[y, y + h)`.
@@ -114,7 +119,7 @@ impl Floats {
 
     /// Places a float of margin-box size `w × h` on `left` or right, no higher than `y`, within `[x0, x1)`
     /// (CSS 2 §9.5.1), and returns its margin box.
-    pub fn place(&mut self, left: bool, w: i32, h: i32, x0: i32, x1: i32, y: i32) -> Rect {
+    pub fn place(&mut self, id: BoxId, left: bool, w: i32, h: i32, x0: i32, x1: i32, y: i32) -> Rect {
         let mut top = y;
         // Rule 5 and 6: no higher than an earlier float.
         for f in self.placed.iter() {
@@ -126,7 +131,7 @@ impl Floats {
             if geom::sub(r, l) >= w || guard == 0 {
                 let x = if left { l } else { geom::sub(r, w) };
                 let rect = Rect { x0: x, y0: top, x1: geom::add(x, w), y1: geom::add(top, h) };
-                self.placed.push(PlacedFloat { left, rect });
+                self.placed.push(PlacedFloat { id, left, rect });
                 return rect;
             }
             // Rule 8: as high as possible; move below the float whose bottom comes first.
@@ -245,12 +250,32 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let bfc_root = s.establishes_bfc() || self.tree.replaced_of(id).is_some() || is_table_box(s.display);
         let above = strut;
         let mut strut = strut.with(margin[TOP]);
+        // A box whose top its border, padding or formatting context closes resolves the margins above it: the
+        // floats waiting on them go there before anything is placed beside them.
+        if bfc_root || border[TOP] > 0 || padding[TOP] > 0 {
+            if floats.tentative.len() > 0 {
+                let collapsed = geom::add(y, strut.resolve());
+                // A formatting context root that would not fit beside the floats there is separated from them, as by
+                // clearance: the margins above resolve without its own.
+                let target = if bfc_root && !self.fits_beside_waiting(id, &s, cb, &margin, &border, &padding, floats, collapsed) {
+                    geom::add(y, above.resolve())
+                } else {
+                    collapsed
+                };
+                self.settle_floats(floats, 0, target);
+            }
+        }
         // Clearance (CSS 2 §9.5.2): the border box goes below the floats it clears.
         let mut clear_to: Option<i32> = None;
         if let Some(c) = floats.clearance(s.clear) {
             let hypothetical = geom::add(y, strut.resolve());
             if c > hypothetical {
                 clear_to = Some(c);
+                // Clearance resolves the margins above where they are, without the box's own: the floats waiting
+                // on them stay there.
+                if floats.tentative.len() > 0 {
+                    self.settle_floats(floats, 0, geom::add(y, above.resolve()));
+                }
             }
         }
         // Width (CSS 2 §10.3.3, §10.3.4), avoiding floats when the box is a formatting context root.
@@ -264,16 +289,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             // Its border box overlaps no float's margin box (CSS 2 §9.5): it takes the first band beside the
             // floats, over its height if that is definite, that is as wide as its specified width, moving down
             // past float edges until one is.
-            let frame_w = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
-            let frame_h = geom::add(geom::add(geom::add(border[TOP], border[BOTTOM]), padding[TOP]), padding[BOTTOM]);
-            let needed = match self.content_width(id, &s, cb.width, frame_w) {
-                Some(w) => geom::add(geom::add(geom::add(w, frame_w), margin[LEFT]), margin[RIGHT]),
-                None => 0,
-            };
-            let tall = match self.specified_height(&s, &self.quirk_cb(id, &s, cb), &border, &padding) {
-                Some(h) => geom::max(geom::add(h, frame_h), 1),
-                None => 1,
-            };
+            let (needed, tall) = self.fc_extent(id, &s, cb, &margin, &border, &padding);
             let mut at = top_guess;
             let mut guard = floats.placed.len();
             let (mut l, mut r) = floats.band(cb.x, geom::add(cb.x, cb.width), at, tall);
@@ -350,7 +366,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             };
             let mut inner2 = inner;
             inner2.y = start_y;
-            let r = self.contents(id, &inner2, start_y, start_strut, fl, depth);
+            let r = self.contents(id, &inner2, start_y, start_strut, top.is_none(), fl, depth);
             content_bottom = r.bottom;
             child_strut = r.strut;
             baseline = r.baseline;
@@ -470,7 +486,10 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     /// Lays out the contents of block container (or table, or replaced element) `id` from `y` with `strut`
     /// pending; returns where the content ends, the margins pending after it, where `strut` resolved, and the
     /// first baseline.
-    fn contents(&mut self, id: BoxId, cb: &Cb, y: i32, strut: Strut, floats: &mut Floats, depth: usize) -> Contents {
+    ///
+    /// `open` says whether `strut` is still open: the box's top is not yet known, since its margins collapse with
+    /// what follows.
+    fn contents(&mut self, id: BoxId, cb: &Cb, y: i32, strut: Strut, open: bool, floats: &mut Floats, depth: usize) -> Contents {
         if depth >= tree::MAX_DEPTH {
             return Contents { bottom: y, strut, resolved: None, baseline: None, last_baseline: None };
         }
@@ -495,13 +514,15 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
         }
         if inline_content {
-            return inline::lines(self, id, cb, y, strut, floats, depth);
+            return inline::lines(self, id, cb, y, strut, open, floats, depth);
         }
         let mut cursor = y;
         let mut pending = strut;
         let mut resolved: Option<i32> = None;
         let mut baseline: Option<i32> = None;
         let mut last_baseline: Option<i32> = None;
+        // The floats from here on that wait on this box's open margins.
+        let mark = floats.tentative.len();
         for &k in kids.iter() {
             let ks = self.style(k).clone();
             if ks.is_out_of_flow_positioned() {
@@ -512,9 +533,21 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             if ks.is_floated() {
                 let at = geom::add(cursor, pending.resolve());
                 self.float_box(k, cb, at, floats, depth + 1);
+                if open && resolved.is_none() {
+                    floats.tentative.push((k, at));
+                }
                 continue;
             }
             let p = self.flow_block(k, cb, cursor, pending, floats, depth + 1);
+            if open && resolved.is_none() {
+                // The margins above resolved here: the floats waiting on them move there.
+                if let Some(r) = p.resolved {
+                    self.settle_floats(floats, mark, r);
+                }
+            } else {
+                // This box's top is known, so the floats inside its children are where they were placed.
+                floats.tentative.truncate(mark);
+            }
             if resolved.is_none() {
                 resolved = p.resolved;
             }
@@ -534,6 +567,60 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
         }
         Contents { bottom: cursor, strut: pending, resolved, baseline, last_baseline }
+    }
+
+    /// The width a formatting context root needs beside floats (its specified width with its margins, borders and
+    /// paddings; none if its width is auto) and the height it takes there (its definite height, else one unit).
+    fn fc_extent(&mut self, id: BoxId, s: &BoxStyle, cb: &Cb, margin: &[i32; 4], border: &[i32; 4], padding: &[i32; 4]) -> (i32, i32) {
+        let frame_w = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
+        let frame_h = geom::add(geom::add(geom::add(border[TOP], border[BOTTOM]), padding[TOP]), padding[BOTTOM]);
+        let needed = match self.content_width(id, s, cb.width, frame_w) {
+            Some(w) => geom::add(geom::add(geom::add(w, frame_w), margin[LEFT]), margin[RIGHT]),
+            None => 0,
+        };
+        let tall = match self.specified_height(s, &self.quirk_cb(id, s, cb), border, padding) {
+            Some(h) => geom::max(geom::add(h, frame_h), 1),
+            None => 1,
+        };
+        (needed, tall)
+    }
+
+    /// Whether formatting context root `id` fits beside the floats at `top`, the waiting floats moved there.
+    fn fits_beside_waiting(&mut self, id: BoxId, s: &BoxStyle, cb: &Cb, margin: &[i32; 4], border: &[i32; 4], padding: &[i32; 4], floats: &Floats, top: i32) -> bool {
+        let (needed, tall) = self.fc_extent(id, s, cb, margin, border, padding);
+        let mut moved = floats.clone();
+        for &(k, at) in floats.tentative.iter() {
+            let delta = geom::sub(top, at);
+            for f in moved.placed.iter_mut() {
+                if f.id == k {
+                    f.rect = f.rect.translate(0, delta);
+                }
+            }
+        }
+        let (l, r) = moved.band(cb.x, geom::add(cb.x, cb.width), top, tall);
+        geom::sub(r, l) >= needed
+    }
+
+    /// Moves the floats waiting from `mark` on to where the margins above them resolved, `r`, and stops their
+    /// waiting.
+    fn settle_floats(&mut self, floats: &mut Floats, mark: usize, r: i32) {
+        let waiting: Vec<(BoxId, i32)> = match floats.tentative.get(mark..) {
+            Some(w) => w.to_vec(),
+            None => Vec::new(),
+        };
+        floats.tentative.truncate(mark);
+        for &(k, at) in waiting.iter() {
+            let delta = geom::sub(r, at);
+            if delta == 0 {
+                continue;
+            }
+            for f in floats.placed.iter_mut() {
+                if f.id == k {
+                    f.rect = f.rect.translate(0, delta);
+                }
+            }
+            self.shift(k, 0, delta, 0);
+        }
     }
 
     /// The used margins, borders and paddings of `id` against a containing block `cb_width` wide (auto margins as
@@ -862,7 +949,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         };
         let inner = Cb { x: content_x, y: content_y, width, height: used_spec };
         let mut floats = Floats::new();
-        let r = self.contents(id, &inner, content_y, Strut::NONE, &mut floats, depth + 1);
+        let r = self.contents(id, &inner, content_y, Strut::NONE, false, &mut floats, depth + 1);
         // The content's own height: a replaced element's is what its ratio gives its width, or its natural height
         // (CSS Sizing 3 §5.1: its min-content and max-content heights).
         let natural = match self.tree.replaced_of(id) {
@@ -1054,7 +1141,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             Float::Right => false,
             _ => true,
         };
-        let rect = floats.place(left, outer_w, outer_h, cb.x, geom::add(cb.x, cb.width), top);
+        let rect = floats.place(id, left, outer_w, outer_h, cb.x, geom::add(cb.x, cb.width), top);
         let bx = geom::add(rect.x0, margin[LEFT]);
         let by = geom::add(rect.y0, margin[TOP]);
         self.shift(id, bx, by, 0);
