@@ -301,6 +301,15 @@ fn match_simple<S: ElementState>(sel: &Selectors, cx: &Context<S>, simple: &Simp
         }
         Simple::PseudoElement { .. } => Ok(true),
         Simple::Pseudo { kind, list, a, b } => match_pseudo(sel, cx, *kind, *list, *a, *b, element, budget),
+        Simple::Dir(d) => {
+            if text::is_ignoring_case(d, b"ltr") {
+                Ok(!rtl_directionality(dom, element)?)
+            } else if text::is_ignoring_case(d, b"rtl") {
+                rtl_directionality(dom, element)
+            } else {
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -397,6 +406,186 @@ fn case_insensitive_attribute(local: &[u32]) -> bool {
 
 fn is_html(dom: &Dom, element: NodeId, local: &[u8]) -> Result<bool, Exception> {
     Ok(dom.node(element)?.is_html_element(local))
+}
+
+/// The state of an element's dir attribute (HTML Standard, "The dir attribute"); None in the undefined state: no
+/// attribute, a value that is not one of its keywords, or an element that is not an HTML element.
+#[derive(Clone, Copy)]
+enum DirState {
+    Ltr,
+    Rtl,
+    Auto,
+}
+
+fn dir_state(dom: &Dom, element: NodeId) -> Result<Option<DirState>, Exception> {
+    if !dom.element(element)?.namespace.is_html() {
+        return Ok(None);
+    }
+    let v = match dom.attribute_value(element, b"dir")? {
+        Some(v) => text::from_dom(&v),
+        None => return Ok(None),
+    };
+    Ok(if text::is_ignoring_case(&v, b"ltr") {
+        Some(DirState::Ltr)
+    } else if text::is_ignoring_case(&v, b"rtl") {
+        Some(DirState::Rtl)
+    } else if text::is_ignoring_case(&v, b"auto") {
+        Some(DirState::Auto)
+    } else {
+        None
+    })
+}
+
+/// Whether the directionality of `element` is rtl (HTML Standard, "the directionality"): its dir attribute's,
+/// the auto directionality of an element whose dir is auto and of a bdi without one, ltr for a telephone input,
+/// and otherwise its parent element's, ltr at the root.
+fn rtl_directionality(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    let mut at = element;
+    let mut fuel = MAX_DEPTH + 2;
+    while fuel > 0 {
+        fuel -= 1;
+        match dir_state(dom, at)? {
+            Some(DirState::Ltr) => return Ok(false),
+            Some(DirState::Rtl) => return Ok(true),
+            Some(DirState::Auto) => return Ok(auto_rtl(dom, at)?.unwrap_or(false)),
+            None => {}
+        }
+        if is_html(dom, at, b"bdi")? {
+            return Ok(auto_rtl(dom, at)?.unwrap_or(false));
+        }
+        if is_html(dom, at, b"input")? && input_type_is(dom, at, b"tel")? {
+            return Ok(false);
+        }
+        match dom.parent_element(at)? {
+            Some(p) => at = p,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether input `element`'s type attribute is in state `state`: a missing or unknown type is text's.
+fn input_type_is(dom: &Dom, element: NodeId, state: &[u8]) -> Result<bool, Exception> {
+    let known: [&[u8]; 22] = [
+        b"hidden", b"text", b"search", b"tel", b"url", b"email", b"password", b"date", b"month", b"week", b"time",
+        b"datetime-local", b"number", b"range", b"color", b"checkbox", b"radio", b"file", b"submit", b"image",
+        b"reset", b"button",
+    ];
+    let t = match dom.attribute_value(element, b"type")? {
+        Some(v) => text::from_dom(&v),
+        None => return Ok(text::is(&text::ascii(state), b"text")),
+    };
+    for k in known.iter() {
+        if text::is_ignoring_case(&t, k) {
+            return Ok(text::is(&text::ascii(state), k));
+        }
+    }
+    Ok(text::is(&text::ascii(state), b"text"))
+}
+
+/// The auto directionality of `element` (HTML Standard): of an auto-directionality form-associated element, its
+/// value's; of any other, the first strong character of its text, outside bdi, script, style and textarea
+/// elements and elements with a dir attribute in a defined state. None when that decides nothing.
+fn auto_rtl(dom: &Dom, element: NodeId) -> Result<Option<bool>, Exception> {
+    let input_states: [&[u8]; 10] = [b"hidden", b"text", b"search", b"tel", b"url", b"email", b"password", b"submit", b"reset", b"button"];
+    let mut form_value: Option<Text> = None;
+    if is_html(dom, element, b"input")? {
+        let mut auto = false;
+        for s in input_states.iter() {
+            if input_type_is(dom, element, s)? {
+                auto = true;
+            }
+        }
+        if auto {
+            form_value = Some(match dom.attribute_value(element, b"value")? {
+                Some(v) => text::from_dom(&v),
+                None => Vec::new(),
+            });
+        }
+    } else if is_html(dom, element, b"textarea")? {
+        let mut value: Text = Vec::new();
+        for &c in dom.children(element)?.iter() {
+            match &dom.node(c)?.kind {
+                Kind::Text(d) => {
+                    for u in text::from_dom(d).iter() {
+                        value.push(*u);
+                    }
+                }
+                _ => {}
+            }
+        }
+        form_value = Some(value);
+    }
+    if let Some(v) = form_value {
+        // An R or AL character with no L before it makes the value rtl.
+        return Ok(match first_strong_rtl(&v) {
+            Some(rtl) => Some(rtl),
+            None => if v.len() > 0 { Some(false) } else { None },
+        });
+    }
+    // The element's descendants in tree order, skipping the excluded elements' subtrees.
+    let mut stack: Vec<NodeId> = Vec::new();
+    push_children_reversed(dom, element, &mut stack)?;
+    let mut fuel = dom.live().saturating_add(2);
+    while fuel > 0 {
+        fuel -= 1;
+        let d = match stack.pop() {
+            Some(d) => d,
+            None => return Ok(None),
+        };
+        let n = dom.node(d)?;
+        match &n.kind {
+            Kind::Text(data) => {
+                if let Some(rtl) = first_strong_rtl(&text::from_dom(data)) {
+                    return Ok(Some(rtl));
+                }
+            }
+            Kind::Element(_) => {
+                let excluded = n.is_html_element(b"bdi")
+                    || n.is_html_element(b"script")
+                    || n.is_html_element(b"style")
+                    || n.is_html_element(b"textarea")
+                    || dir_state(dom, d)?.is_some();
+                if !excluded {
+                    push_children_reversed(dom, d, &mut stack)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Pushes the children of `node` onto `stack` last first, so that they pop in tree order.
+fn push_children_reversed(dom: &Dom, node: NodeId, stack: &mut Vec<NodeId>) -> Result<(), Exception> {
+    let kids = dom.children(node)?;
+    let mut k = kids.len();
+    while k > 0 {
+        k -= 1;
+        if let Some(&c) = kids.get(k) {
+            stack.push(c);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the first character of `t` whose bidirectional character type is L, R or AL is R or AL; None if it
+/// has none.
+fn first_strong_rtl(t: &[u32]) -> Option<bool> {
+    for &c in t.iter() {
+        match policy::idna::bidi_class(c) {
+            Some(class) => {
+                if class == policy::unicode::BIDI_L {
+                    return Some(false);
+                }
+                if class == policy::unicode::BIDI_R || class == policy::unicode::BIDI_AL {
+                    return Some(true);
+                }
+            }
+            None => {}
+        }
+    }
+    None
 }
 
 fn has_attribute(dom: &Dom, element: NodeId, local: &[u8]) -> Result<bool, Exception> {

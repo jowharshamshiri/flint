@@ -46,6 +46,9 @@ A rule with `values` excludes a case one of whose pages' declarations uses a val
 function the rule's `functions` list names, attr() with a type in a declaration other than `content`, or a
 dimension whose unit is in the rule's `units` list (CSS Values' units) but not among the units the list it names
 (css-properties.json) holds.
+
+A rule with `superseded` or `default_font_metrics` excludes the one case it names; docs/conformance.md says when
+each may.
 """
 
 import hashlib
@@ -576,8 +579,8 @@ def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
-    # ("values", (functions, units outside the css crate), name), ("superseded", case id, name) or
-    # ("unmatchable", (case id, linked reference), name).
+    # ("values", (functions, units outside the css crate), name), ("case", case id, name) for a superseded or
+    # default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
     id_rules = []
     for r in rules["rules"]:
         if "unmatchable" in r:
@@ -605,7 +608,18 @@ def generate(wpt, rules, rules_name, rules_dir):
             for case_path in (r["superseded"], r["asserted_by"]):
                 if not os.path.isfile(os.path.join(wpt, case_path.lstrip("/"))):
                     fail("a superseded rule names %s, which the snapshot does not hold" % case_path)
-            id_rules.append(("superseded", r["superseded"], r["exclusion"]))
+            id_rules.append(("case", r["superseded"], r["exclusion"]))
+            continue
+        if "default_font_metrics" in r:
+            # One case whose result depends on a default font's metrics other than the bundled face's, with which
+            # Flint renders it as the standards say: the rule names the face and the metric layout uses, and the
+            # metric the case assumes.
+            if set(r) != {"default_font_metrics", "face", "uses", "assumes", "exclusion"}:
+                fail("a default_font_metrics rule for %r takes default_font_metrics, face, uses and assumes, all four"
+                     % r["exclusion"])
+            if not os.path.isfile(os.path.join(wpt, r["default_font_metrics"].lstrip("/"))):
+                fail("a default_font_metrics rule names %s, which the snapshot does not hold" % r["default_font_metrics"])
+            id_rules.append(("case", r["default_font_metrics"], r["exclusion"]))
             continue
         if "values" in r:
             if set(r) - {"values", "functions", "units", "exclusion"}:
@@ -664,7 +678,7 @@ def generate(wpt, rules, rules_name, rules_dir):
                     if not (prop.startswith("-") or prop in about_only) or is_about(prop.lstrip("-"), case_id, pages):
                         return name
                 continue
-            if kind == "superseded":
+            if kind == "case":
                 if case_id == patterns:
                     return name
                 continue

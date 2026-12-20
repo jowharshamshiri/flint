@@ -78,6 +78,12 @@ each renders (`case_renders`, `reference_renders`) and gives both files' SHA-256
 `reference_sha256`); generation fails if either file differs or the case no longer links that reference. A case
 that only fails is never excluded this way.
 
+A rule with `default_font_metrics` matches the one case it names: a case that passes only with a default font
+whose metrics differ from those of the bundled face Flint uses for its family. The rule names that face (`face`),
+the metric layout uses and what the standards make of it (`uses`), and the metric the case assumes (`assumes`);
+generation fails if the case is not in the snapshot. A case is named only once Flint's rendering of it has been
+shown to be what the standards give for the bundled face's metrics.
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -244,6 +250,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
 | `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images, and GIF, WebP, AVIF, BMP and ICO images |
 | `platform-fonts` | §2, §5: bundled sans/serif/monospace fonts | Cases that name a platform's installed fonts by family in quotes (`'ui-serif'`, `'ui-monospace'`, Apple's `AppleSystemUI` names): with only the bundled Noto fonts and a page's own, such a name falls back to the default font, as CSS Fonts 4 says, so their results depend on a platform Flint is not (css-fonts' standard-font-family cases) |
+| `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
 | `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted |
@@ -268,6 +275,12 @@ of each starts at 53.79):
 | `/css/CSS2/css21-errata/s-11-1-1b-002.html` | `s-11-1-1b-002-ref.html` | the black square at y 53.79–73.79, clipped by the table box | the black square at y 97.79–117.79: only the reference gives its table `margin-top:60px` |
 | `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
 | `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
+
+The cases that assume a default font's metrics other than the bundled face's:
+
+| Case | Bundled face | Metric layout uses | Metric the case assumes |
+|---|---|---|---|
+| `/css/css-text/tab-size/tab-size-inheritance-001.html` | Noto Sans Mono Regular, the generic monospace | Ascent 1.069 em, descent 0.293 em, no line gap: at 20px CSS 2 §10.8.1 puts the 20px inline-block that sits on the baseline 1.38px below the line's top | A monospace ascent under 1 em (DejaVu Sans Mono's 0.928 em), which puts the inline-block at the line's top |
 
 ## Test262: the F05 JavaScript profile
 
