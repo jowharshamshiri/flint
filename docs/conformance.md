@@ -186,7 +186,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features |
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
 | `css-nesting` | F09's list of features | CSS Nesting: nested style rules, `&`, nested declarations, and conditional or layer rules inside a style rule |
-| `properties-outside-profile` | F09, F10, F11: unsupported declarations follow fallback | Properties no F10 or F11 feature uses (filters, multi-column, ruby, 3D, text emphasis and the like) |
+| `properties-outside-profile` | F09, F10, F11: unsupported declarations follow fallback | Properties no F10 or F11 feature uses (filters, multi-column, ruby, 3D, text emphasis and the like), and `css-conditional/at-supports-font-tech-001`, which takes `font-tech(color-COLRv0)` as supported: color fonts are outside the profile, so the helper renders no COLR glyphs and the condition is rightly false |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | Values the css crate does not parse: `calc-size()`, typed `attr()` outside `content`, and units it does not hold (cap, ic, rcap, ric, rex, rch, the small, large, dynamic and logical viewport units, container query units, frequencies) |
 | `typed-om` | F07, F09: APIs outside profile absent | The CSS Typed OM |
 | `web-animations` | F07: APIs outside profile absent | The Web Animations API |
@@ -267,14 +267,15 @@ The cases a frozen standard contradicts:
 |---|---|---|
 | `/css/CSS2/cascade/inherit-computed-001.html` | CSS Color 4 §15.5 and §6.4: `currentcolor` computes to itself and inherits as a keyword; the case expects CSS 2.1's inheritance of the parent's resolved color | `/css/css-color/currentcolor-002.html` |
 
-The reftests whose linked reference cannot match them (y from the page's top in the 800×600 viewport; the table
-of each starts at 53.79):
+The reftests whose linked reference cannot match them, with what each renders (y from the page's top in the
+800×600 viewport; the errata cases' tables start at 53.79):
 
 | Case | Linked reference | The case renders | The reference renders |
 |---|---|---|---|
 | `/css/CSS2/css21-errata/s-11-1-1b-002.html` | `s-11-1-1b-002-ref.html` | the black square at y 53.79–73.79, clipped by the table box | the black square at y 97.79–117.79: only the reference gives its table `margin-top:60px` |
 | `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
 | `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
+| `/css/css-tables/baseline-empty-cell-001.html` | `baseline-empty-cell-ref.html` | the empty second cell 3px wide | the second cell 7.15px wide: its `&nbsp;` keeps 4.15px of min-content, as CSS Tables 3's outer min-content width of a cell, max(min-width, min-content width), is not narrowed by its `max-width:0` |
 
 The cases that assume a default font's metrics other than the bundled face's:
 
