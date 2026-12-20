@@ -1,9 +1,11 @@
 """Runs the WPT reftests and crashtests that frozen manifests give to a gate, rendering each page with Flint's layout
 and paint through the wpt_render runner and judging them as WPT's runner does (docs/specification.md §14, T04).
 
-    WPT_GATE=GATE [WPT_ONLY=PREFIX] wpt_render_test.py RUNNER SOURCEFILE MANIFEST...
+    WPT_GATE=GATE [WPT_ONLY=PREFIX] wpt_render_test.py RUNNER CODEC FONT SOURCEFILE MANIFEST...
 
-RUNNER is the wpt_render binary; SOURCEFILE is the snapshot's tools/manifest/sourcefile.py, which locates the
+RUNNER is the wpt_render binary; CODEC is the codec and font helper (native/codec), which this starts with the
+folder of FONT, one of the bundled fonts, and gives the runner as its descriptors 3 (the helper's jobs) and 4 (its
+replies); SOURCEFILE is the snapshot's tools/manifest/sourcefile.py, which locates the
 snapshot's root; each MANIFEST is a frozen manifest (tests/profiles/wpt/*.json). GATE is the `run` value whose
 cases run (flow, text, ...). WPT_ONLY keeps the cases whose id starts with PREFIX, for development; the
 gate is every case, so a run with it never passes as the gate. The results go to results.json in Bazel's
@@ -41,8 +43,27 @@ def load_sourcefile(root):
 
 
 class Runner:
-    def __init__(self, binary, root):
-        self.process = subprocess.Popen([binary, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def __init__(self, binary, codec, fonts, root):
+        jobs_read, jobs_write = os.pipe()
+        replies_read, replies_write = os.pipe()
+        self.codec = subprocess.Popen([codec, fonts], stdin=jobs_read, stdout=replies_write, env={})
+        os.close(jobs_read)
+        os.close(replies_write)
+
+        def descriptors():
+            # Through numbers above both, so that neither end is overwritten if it already is 3 or 4.
+            os.dup2(jobs_write, 100)
+            os.dup2(replies_read, 101)
+            os.dup2(100, 3)
+            os.dup2(101, 4)
+            os.close(100)
+            os.close(101)
+
+        # Descriptors are closed after descriptors() runs, all but those named here, by their numbers then.
+        self.process = subprocess.Popen([binary, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        pass_fds=(3, 4), preexec_fn=descriptors)
+        os.close(jobs_write)
+        os.close(replies_read)
 
     def compare(self, a, b, viewport):
         """The largest channel difference and differing pixel count of pages a and b, or a failure message."""
@@ -78,6 +99,10 @@ class Runner:
         code = self.process.wait()
         if code != 0:
             fail("the runner exited with %d" % code)
+        # The runner's end closed the helper's input: it ends with 0 between jobs.
+        helper = self.codec.wait()
+        if helper != 0:
+            fail("the codec helper exited with %d" % helper)
 
 
 def path_of(url):
@@ -141,9 +166,10 @@ def main(argv):
     only = os.environ.get("WPT_ONLY") or None
     outputs = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
     results_path = os.environ.get("WPT_RESULTS") or (os.path.join(outputs, "results.json") if outputs else None)
-    if len(argv) < 3:
-        fail("usage: WPT_GATE=GATE wpt_render_test.py RUNNER SOURCEFILE MANIFEST...")
-    binary, sourcefile_path, manifests = argv[0], argv[1], argv[2:]
+    if len(argv) < 5:
+        fail("usage: WPT_GATE=GATE wpt_render_test.py RUNNER CODEC FONT SOURCEFILE MANIFEST...")
+    binary, codec, font, sourcefile_path, manifests = argv[0], argv[1], argv[2], argv[3], argv[4:]
+    fonts = os.path.dirname(os.path.abspath(font))
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(sourcefile_path))))
     sourcefile = load_sourcefile(root)
     cases = []
@@ -153,7 +179,7 @@ def main(argv):
                 if case["status"] == "included" and case.get("run") == gate:
                     if only is None or case["id"].startswith(only):
                         cases.append(case)
-    runner = Runner(binary, root + "/")
+    runner = Runner(binary, codec, fonts, root + "/")
     cache = {}
     results = []
     passed = 0

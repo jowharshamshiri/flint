@@ -1,0 +1,808 @@
+//! `layout::text::Fonts` over the codec and font helper (native/codec, schemas/ipc-v1.json's renderJob): face
+//! selection by CSS Fonts 4's matching over the bundled fonts and the faces added to it, the helper's metrics,
+//! shaping, glyph coverage and bidi levels, and UAX #14's line-break opportunities (linebreak.rt).
+//!
+//! The helper is reached through two descriptors: `jobs`, which it reads renderJob frames from, and `replies`, which
+//! it writes its renderReply and chunk frames to. Every frame it sends is checked by wire::ipc's codec channel before
+//! it is read. The trait's methods have no failure of their own: if the helper breaks the protocol, ends, or answers
+//! a job with an error that the trait cannot say, the method answers as if the face had nothing (no glyphs, no
+//! coverage, zero metrics) and `failure` says what happened, which the caller must check before it uses the result.
+
+use crate::linebreak;
+use css::text::{self, Text};
+use layout::text::{Break, FaceId, Fonts, Glyph, GlyphMask, Metrics, Request};
+use std::collections::BTreeMap;
+use std::os::linux;
+use std::vec::Vec;
+use wire::frame::Frames;
+use wire::ipc::{self, Channel, Event, Frame, Role};
+use wire::json::{Document, Kind};
+use wire::text::Text as Json;
+
+const EINTR: isize = -4;
+
+/// The bundled faces, as the helper numbers them (ipc-v1.json, renderJob): fontId, generic family, weight, italic.
+const BUNDLED: [(u64, &[u8], i32, bool); 10] = [
+    (0, b"sans-serif", 400, false),
+    (1, b"sans-serif", 700, false),
+    (2, b"sans-serif", 400, true),
+    (3, b"sans-serif", 700, true),
+    (4, b"serif", 400, false),
+    (5, b"serif", 700, false),
+    (6, b"serif", 400, true),
+    (7, b"serif", 700, true),
+    (8, b"monospace", 400, false),
+    (9, b"monospace", 700, false),
+];
+
+/// The generic family that the UA uses when a list names no face that it has: CSS's initial `font-family` is the
+/// UA's, which is serif.
+const DEFAULT_GENERIC: &[u8] = b"serif";
+
+/// Coverage of a code point by a face, as far as asked.
+const UNKNOWN: u8 = 0;
+const COVERED: u8 = 1;
+const MISSING: u8 = 2;
+
+/// A face the helper has: bundled, or added from a font's bytes.
+#[derive(Drop)]
+struct Face {
+    font_id: u64,
+    /// For a bundled face, its generic family; for an added one, its family name, which matching compares without
+    /// regard to ASCII case.
+    family: Text,
+    generic: bool,
+    weight: i32,
+    italic: bool,
+    /// Each code point's coverage by the face, UNKNOWN until asked: indexed by code point.
+    coverage: Vec<u8>,
+}
+
+/// The fonts of one document or test page, through one codec helper.
+#[derive(Drop)]
+pub struct Helper {
+    jobs: u32,
+    replies: u32,
+    channel: Channel,
+    frames: Frames,
+    faces: Vec<Face>,
+    metrics: Vec<(usize, i32, Metrics)>,
+    masks: BTreeMap<u64, Option<GlyphMask>>,
+    failure: Option<Vec<u8>>,
+    /// The faces before this index are the bundled and installed ones; those after it are the page's.
+    installed: usize,
+}
+
+/// A text of ASCII bytes.
+fn ascii(bytes: &[u8]) -> Text {
+    text::ascii(bytes)
+}
+
+/// The signed integer of a JSON number node, if it is one. A number's span is in the frame's source, not in the
+/// document's decoded strings.
+fn integer_of(frame: &Frame, node: usize) -> Option<i64> {
+    let n = frame.document.node(node)?;
+    if n.kind != Kind::Number || n.span.start > n.span.end || n.span.end > frame.source.len() {
+        return None;
+    }
+    let digits = &frame.source[n.span.start..n.span.end];
+    if digits.len() > 1 && digits[0] == b'-' {
+        let value = wire::text::integer(&digits[1..], 0, 0x7fff_ffff)?;
+        return Some(-(value as i64));
+    }
+    let value = wire::text::integer(digits, 0, 0x7fff_ffff)?;
+    Some(value as i64)
+}
+
+/// The counter (a decimal string) of a JSON node, if it is one.
+fn counter_of(document: &Document, node: usize) -> Option<u64> {
+    let n = document.node(node)?;
+    if n.kind != Kind::String {
+        return None;
+    }
+    wire::text::counter(document.text_of(n.span))
+}
+
+/// The bytes of a base64 string node, if it is one.
+fn bytes_of(document: &Document, node: usize) -> Option<Vec<u8>> {
+    let n = document.node(node)?;
+    if n.kind != Kind::String {
+        return None;
+    }
+    transport::base64::decode(document.text_of(n.span))
+}
+
+fn integer_member(frame: &Frame, object: usize, name: &[u8]) -> Option<i64> {
+    integer_of(frame, frame.document.member(object, name)?)
+}
+
+/// Member `name` of a metrics result, in layout units; None if it is not an integer.
+fn metric(frame: &Frame, metrics: usize, name: &[u8]) -> Option<i32> {
+    Some(clamp_i32(integer_member(frame, metrics, name)?))
+}
+
+fn clamp_i32(value: i64) -> i32 {
+    if value > 0x3fff_ffff {
+        0x3fff_ffff
+    } else if value < -0x3fff_ffff {
+        -0x3fff_ffff
+    } else {
+        value as i32
+    }
+}
+
+/// A JSON array of code points.
+fn push_code_points(out: &mut Json, text: &[u32]) {
+    out.raw(b"[");
+    let mut i = 0;
+    while i < text.len() {
+        if i > 0 {
+            out.raw(b",");
+        }
+        // A surrogate or a value past U+10FFFF is not a scalar value: U+FFFD stands for it, as for bad UTF-8.
+        let c = text[i];
+        let scalar = if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { 0xfffd } else { c };
+        out.number(scalar as u64);
+        i += 1;
+    }
+    out.raw(b"]");
+}
+
+/// The key of a glyph mask in the cache: face, size, glyph and the pen's fraction of a pixel.
+fn mask_key(face: usize, size: i32, id: u32, x_fraction: i32) -> u64 {
+    ((face as u64 & 0xff) << 56) | (((size as u64) & 0x3ff_ffff) << 30) | (((id as u64) & 0xff_ffff) << 6) |
+        ((x_fraction as u64) & 63)
+}
+
+/// How well a face's weight matches a desired weight, by CSS Fonts 4's font-weight matching: lower is better.
+fn weight_rank(desired: i32, weight: i32) -> i32 {
+    if weight == desired {
+        return 0;
+    }
+    if desired >= 400 && desired <= 500 {
+        // Heavier up to 500 first, then lighter ones, then heavier past 500.
+        if weight > desired && weight <= 500 {
+            return weight - desired;
+        }
+        if weight < desired {
+            return 1000 + (desired - weight);
+        }
+        return 2000 + (weight - desired);
+    }
+    if desired < 400 {
+        // Lighter first, then heavier.
+        if weight < desired {
+            return desired - weight;
+        }
+        return 1000 + (weight - desired);
+    }
+    // Heavier first, then lighter.
+    if weight > desired {
+        return weight - desired;
+    }
+    1000 + (desired - weight)
+}
+
+impl Helper {
+    /// A helper's client over `jobs` and `replies`, with the 10 bundled faces.
+    pub fn new(jobs: u32, replies: u32) -> Helper {
+        let mut faces: Vec<Face> = Vec::new();
+        let mut i = 0;
+        while i < BUNDLED.len() {
+            let (font_id, family, weight, italic) = BUNDLED[i];
+            faces.push(Face { font_id, family: ascii(family), generic: true, weight, italic, coverage: Vec::new() });
+            i += 1;
+        }
+        Helper {
+            jobs,
+            replies,
+            channel: Channel::new(Role::Codec, 0),
+            frames: Frames::new(),
+            faces,
+            metrics: Vec::new(),
+            masks: BTreeMap::new(),
+            failure: None,
+            installed: BUNDLED.len(),
+        }
+    }
+
+    /// What broke, if the helper did: every result since is empty.
+    pub fn failure(&self) -> Option<&[u8]> {
+        match &self.failure {
+            Some(message) => Some(message.as_slice()),
+            None => None,
+        }
+    }
+
+    fn fail(&mut self, message: &[u8]) {
+        if self.failure.is_none() {
+            let mut owned: Vec<u8> = Vec::new();
+            owned.extend_from_slice(message);
+            self.failure = Some(owned);
+        }
+    }
+
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> bool {
+        let mut rest = bytes;
+        while rest.len() > 0 {
+            let written = linux::write(self.jobs, rest);
+            if written == EINTR {
+                continue;
+            }
+            if written <= 0 || written as usize > rest.len() {
+                return false;
+            }
+            rest = rest.split_at(written as usize).1;
+        }
+        true
+    }
+
+    /// The next whole frame from the helper, checked against the envelope; None if its output ends or breaks it.
+    #[unconfined]
+    fn next_frame(&mut self) -> Option<Frame> {
+        loop {
+            if let Some(body) = self.frames.next() {
+                return ipc::parse(body).ok();
+            }
+            let mut buffer = [0u8; 65536];
+            let got = linux::read(self.replies, &mut buffer);
+            if got == EINTR {
+                continue;
+            }
+            if got <= 0 || got as usize > buffer.len() {
+                return None;
+            }
+            if !self.frames.push(&buffer[..got as usize]) {
+                return None;
+            }
+        }
+    }
+
+    /// Sends a job and waits for its reply: the reply's frame and the node of its result's member `name`, or None
+    /// with `error` set to the code of a failed job. A protocol failure sets `failure` and gives None.
+    #[unconfined]
+    fn job(&mut self, payload: &[u8], name: &[u8], error: &mut Option<Vec<u8>>) -> Option<(Frame, usize)> {
+        if self.failure.is_some() {
+            return None;
+        }
+        let Some((id, framed)) = self.channel.request(payload) else {
+            self.fail(b"the codec helper's channel took no more jobs");
+            return None;
+        };
+        if !self.write_all(&framed) {
+            self.fail(b"the codec helper's input closed");
+            return None;
+        }
+        let Some(frame) = self.next_frame() else {
+            self.fail(b"the codec helper ended or sent a frame that is not the protocol's");
+            return None;
+        };
+        match self.channel.receive(&frame) {
+            Ok(Event::Reply { id: replied, ok, streamed }) => {
+                if replied != id || streamed {
+                    self.fail(b"the codec helper answered another job, or streamed");
+                    return None;
+                }
+                let document = &frame.document;
+                if !ok {
+                    let code = match document.member(frame.payload, b"error") {
+                        Some(e) => match document.member(e, b"code") {
+                            Some(c) => match document.node(c) {
+                                Some(node) => {
+                                    let mut owned: Vec<u8> = Vec::new();
+                                    owned.extend_from_slice(document.text_of(node.span));
+                                    owned
+                                }
+                                None => Vec::new(),
+                            },
+                            None => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    };
+                    *error = Some(code);
+                    return None;
+                }
+                let Some(result) = document.member(frame.payload, b"result") else {
+                    self.fail(b"the codec helper's reply has no result");
+                    return None;
+                };
+                let Some(member) = document.member(result, name) else {
+                    self.fail(b"the codec helper's result is not the job's");
+                    return None;
+                };
+                Some((frame, member))
+            }
+            _ => {
+                self.fail(b"the codec helper broke the internal protocol");
+                None
+            }
+        }
+    }
+
+    /// As `job`, where any failed job is a failure of the helper.
+    fn job_or_fail(&mut self, payload: &[u8], name: &[u8]) -> Option<(Frame, usize)> {
+        let mut error: Option<Vec<u8>> = None;
+        let answer = self.job(payload, name, &mut error);
+        if let Some(code) = error {
+            let mut message: Vec<u8> = Vec::new();
+            message.extend_from_slice(b"the codec helper failed a job: ");
+            message.extend_from_slice(&code);
+            self.fail(&message);
+        }
+        answer
+    }
+
+    /// Adds a face from a TrueType, OpenType, WOFF or WOFF2 font's bytes, for `family` at `weight`, italic or not, as
+    /// a page's @font-face rule does: Err with the helper's error code if it cannot read the font, or if it broke.
+    pub fn add_face(&mut self, family: &[u32], weight: i32, italic: bool, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
+        let mut payload = Json::new();
+        payload.raw(b"{\"loadFont\":{\"bytes\":");
+        let mut encoded: Vec<u8> = Vec::new();
+        transport::base64::push(&mut encoded, bytes);
+        payload.string(&encoded);
+        payload.raw(b"}}");
+        let mut error: Option<Vec<u8>> = None;
+        let Some((frame, font)) = self.job(&payload.bytes, b"font", &mut error) else {
+            return match error {
+                Some(code) => Err(code),
+                None => {
+                    let mut message: Vec<u8> = Vec::new();
+                    message.extend_from_slice(b"the codec helper broke");
+                    Err(message)
+                }
+            };
+        };
+        let document = &frame.document;
+        let font_id = match document.member(font, b"fontId") {
+            Some(node) => counter_of(document, node),
+            None => None,
+        };
+        let Some(font_id) = font_id else {
+            self.fail(b"the codec helper's font result has no fontId");
+            let mut message: Vec<u8> = Vec::new();
+            message.extend_from_slice(b"the codec helper broke");
+            return Err(message);
+        };
+        self.faces.push(Face {
+            font_id,
+            family: text::copy(family),
+            generic: false,
+            weight,
+            italic,
+            coverage: Vec::new(),
+        });
+        Ok(FaceId((self.faces.len() - 1) as u32))
+    }
+
+    /// Adds a face as `add_face` does, as an installed font: one that every page has, as a browser's system fonts.
+    pub fn install_face(&mut self, family: &[u32], weight: i32, italic: bool, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
+        if self.faces.len() != self.installed {
+            let mut message: Vec<u8> = Vec::new();
+            message.extend_from_slice(b"a font is installed only before any page adds one");
+            return Err(message);
+        }
+        let face = self.add_face(family, weight, italic, bytes)?;
+        self.installed = self.faces.len();
+        Ok(face)
+    }
+
+    /// Adds a face of family `family` that is the installed face of family `local`, for an @font-face source
+    /// local(): false if no installed face has that family.
+    pub fn alias_face(&mut self, local: &[u32], family: &[u32], weight: i32, italic: bool) -> bool {
+        let mut i = 0;
+        while i < self.installed {
+            if text::same_ignoring_case(&self.faces[i].family, local) && !self.faces[i].generic {
+                let font_id = self.faces[i].font_id;
+                self.faces.push(Face {
+                    font_id,
+                    family: text::copy(family),
+                    generic: false,
+                    weight,
+                    italic,
+                    coverage: Vec::new(),
+                });
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Ends a page: the faces it added are unloaded from the helper and forgotten, so that the next page sees only
+    /// the bundled and installed fonts.
+    pub fn end_page(&mut self) {
+        if self.faces.len() == self.installed {
+            return;
+        }
+        while self.faces.len() > self.installed {
+            let Some(face) = self.faces.pop() else { break };
+            // An alias shares an installed face's font, which stays loaded.
+            let mut shared = false;
+            let mut i = 0;
+            while i < self.installed {
+                if self.faces[i].font_id == face.font_id {
+                    shared = true;
+                }
+                i += 1;
+            }
+            if !shared {
+                let mut payload = Json::new();
+                payload.raw(b"{\"unloadFont\":{\"fontId\":");
+                payload.counter(face.font_id);
+                payload.raw(b"}}");
+                let _ = self.job_or_fail(&payload.bytes, b"font");
+            }
+        }
+        // Cached metrics and masks are by face index, which the next page's faces reuse.
+        let installed = self.installed;
+        let mut kept: Vec<(usize, i32, Metrics)> = Vec::new();
+        for entry in self.metrics.iter() {
+            if entry.0 < installed {
+                kept.push(*entry);
+            }
+        }
+        self.metrics = kept;
+        self.masks = BTreeMap::new();
+    }
+
+    /// Whether face `face` has a glyph for `c`, asking the helper once per code point and face.
+    fn covers(&mut self, face: usize, c: u32) -> bool {
+        if face >= self.faces.len() || c > 0x10ffff {
+            return false;
+        }
+        if self.faces[face].coverage.len() == 0 {
+            self.faces[face].coverage.resize(0x110000, UNKNOWN);
+        }
+        let known = self.faces[face].coverage[c as usize];
+        if known != UNKNOWN {
+            return known == COVERED;
+        }
+        let mut payload = Json::new();
+        payload.raw(b"{\"covers\":{\"fontId\":");
+        payload.counter(self.faces[face].font_id);
+        payload.raw(b",\"codePoints\":");
+        push_code_points(&mut payload, &[c]);
+        payload.raw(b"}}");
+        let covered = match self.job_or_fail(&payload.bytes, b"covers") {
+            Some((frame, covers)) => {
+                let document = &frame.document;
+                match document.member(covers, b"covered") {
+                    Some(node) => match bytes_of(document, node) {
+                        Some(bytes) => bytes.len() == 1 && bytes[0] == 1,
+                        None => false,
+                    },
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        self.faces[face].coverage[c as usize] = if covered { COVERED } else { MISSING };
+        covered
+    }
+
+    /// The face of `family` (a name, or a generic family) that best matches `weight` and `italic`, by CSS Fonts 4's
+    /// matching: italic faces for italic text if there are any, else upright ones, and then by weight.
+    fn matching(&self, family: &[u32], generic: bool, weight: i32, italic: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_rank: i32 = 0;
+        let mut i = 0;
+        while i < self.faces.len() {
+            let face = &self.faces[i];
+            let named = if generic {
+                face.generic && text::same_ignoring_case(&face.family, family)
+            } else {
+                !face.generic && text::same_ignoring_case(&face.family, family)
+            };
+            if named {
+                let style_rank = if face.italic == italic { 0 } else { 10000 };
+                let rank = style_rank + weight_rank(weight, face.weight);
+                if best.is_none() || rank < best_rank {
+                    best = Some(i);
+                    best_rank = rank;
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+
+    /// The generic family that the bundled fonts give a generic name: sans-serif, serif or monospace.
+    fn bundled_generic(name: &[u32]) -> &'static [u8] {
+        if text::is_ignoring_case(name, b"monospace") || text::is_ignoring_case(name, b"ui-monospace") {
+            return b"monospace";
+        }
+        if text::is_ignoring_case(name, b"sans-serif") || text::is_ignoring_case(name, b"system-ui") ||
+            text::is_ignoring_case(name, b"ui-sans-serif") || text::is_ignoring_case(name, b"ui-rounded")
+        {
+            return b"sans-serif";
+        }
+        b"serif"
+    }
+}
+
+impl Fonts for Helper {
+    fn select(&mut self, request: &Request, c: u32) -> FaceId {
+        let mut first: Option<usize> = None;
+        let mut i = 0;
+        while i < request.families.len() {
+            let family = &request.families[i];
+            let found = if family.generic {
+                let generic = ascii(Helper::bundled_generic(&family.name));
+                self.matching(&generic, true, request.weight, request.italic)
+            } else {
+                self.matching(&family.name, false, request.weight, request.italic)
+            };
+            if let Some(face) = found {
+                if first.is_none() {
+                    first = Some(face);
+                }
+                if self.covers(face, c) {
+                    return FaceId(face as u32);
+                }
+            }
+            i += 1;
+        }
+        // The UA's default, then each bundled family, for a face that has `c`.
+        let fallbacks: [&[u8]; 4] = [DEFAULT_GENERIC, b"sans-serif", b"serif", b"monospace"];
+        let mut k = 0;
+        while k < fallbacks.len() {
+            let generic = ascii(fallbacks[k]);
+            if let Some(face) = self.matching(&generic, true, request.weight, request.italic) {
+                if first.is_none() {
+                    first = Some(face);
+                }
+                if self.covers(face, c) {
+                    return FaceId(face as u32);
+                }
+            }
+            k += 1;
+        }
+        match first {
+            Some(face) => FaceId(face as u32),
+            None => FaceId(4),
+        }
+    }
+
+    fn metrics(&mut self, face: FaceId, size: i32) -> Metrics {
+        let index = face.0 as usize;
+        let mut i = 0;
+        while i < self.metrics.len() {
+            if self.metrics[i].0 == index && self.metrics[i].1 == size {
+                return self.metrics[i].2;
+            }
+            i += 1;
+        }
+        let none = Metrics {
+            ascent: 0,
+            descent: 0,
+            line_gap: 0,
+            x_height: 0,
+            cap_height: 0,
+            zero_advance: 0,
+            space_advance: 0,
+            underline_offset: 0,
+            underline_thickness: 0,
+        };
+        if index >= self.faces.len() || size <= 0 {
+            return none;
+        }
+        let mut payload = Json::new();
+        payload.raw(b"{\"fontMetrics\":{\"fontId\":");
+        payload.counter(self.faces[index].font_id);
+        payload.raw(b",\"size\":");
+        payload.number(size as u64);
+        payload.raw(b"}}");
+        let Some((frame, m)) = self.job_or_fail(&payload.bytes, b"metrics") else { return none };
+        let values = (
+            metric(&frame, m, b"ascent"),
+            metric(&frame, m, b"descent"),
+            metric(&frame, m, b"lineGap"),
+            metric(&frame, m, b"xHeight"),
+            metric(&frame, m, b"capHeight"),
+            metric(&frame, m, b"zeroAdvance"),
+            metric(&frame, m, b"spaceAdvance"),
+            metric(&frame, m, b"underlinePosition"),
+            metric(&frame, m, b"underlineThickness"),
+        );
+        let metrics = match values {
+            (Some(ascent), Some(descent), Some(line_gap), Some(x_height), Some(cap_height), Some(zero), Some(space),
+             Some(underline_offset), Some(underline_thickness)) => Metrics {
+                ascent,
+                descent,
+                line_gap,
+                x_height,
+                cap_height,
+                // CSS Values 4: without a "0", 1ch is 0.5em; without a space, take a quarter em.
+                zero_advance: if zero < 0 { size / 2 } else { zero },
+                space_advance: if space < 0 { size / 4 } else { space },
+                underline_offset,
+                underline_thickness,
+            },
+            _ => {
+                self.fail(b"the codec helper's metrics are not the protocol's");
+                return none;
+            }
+        };
+        self.metrics.push((index, size, metrics));
+        metrics
+    }
+
+    fn shape(&mut self, face: FaceId, size: i32, text: &[u32], rtl: bool) -> Vec<Glyph> {
+        let mut out: Vec<Glyph> = Vec::new();
+        let index = face.0 as usize;
+        if index >= self.faces.len() || size <= 0 || text.len() == 0 {
+            return out;
+        }
+        let mut payload = Json::new();
+        payload.raw(b"{\"shapeText\":{\"fontId\":");
+        payload.counter(self.faces[index].font_id);
+        payload.raw(b",\"size\":");
+        payload.number(size as u64);
+        payload.raw(b",\"codePoints\":");
+        push_code_points(&mut payload, text);
+        payload.raw(b",\"direction\":");
+        payload.raw(if rtl { b"\"rtl\"" } else { b"\"ltr\"" });
+        payload.raw(b",\"language\":\"\"}}");
+        let Some((frame, glyphs)) = self.job_or_fail(&payload.bytes, b"glyphs") else { return out };
+        let document = &frame.document;
+        let mut n = 0;
+        while let Some(g) = document.element(glyphs, n) {
+            let id = match document.member(g, b"glyphId") {
+                Some(node) => counter_of(document, node),
+                None => None,
+            };
+            let cluster = match document.member(g, b"cluster") {
+                Some(node) => counter_of(document, node),
+                None => None,
+            };
+            let advance = integer_member(&frame, g, b"advance");
+            let x = integer_member(&frame, g, b"x");
+            let y = integer_member(&frame, g, b"y");
+            match (id, cluster, advance, x, y) {
+                (Some(id), Some(cluster), Some(advance), Some(x), Some(y)) => {
+                    if id > 0xffff_ffff || cluster as usize >= text.len() {
+                        self.fail(b"the codec helper shaped a glyph out of range");
+                        out.clear();
+                        return out;
+                    }
+                    out.push(Glyph {
+                        id: id as u32,
+                        cluster: cluster as usize,
+                        advance: clamp_i32(advance),
+                        x_offset: clamp_i32(x),
+                        // The helper's y is up; layout's is down.
+                        y_offset: clamp_i32(-y),
+                    });
+                }
+                _ => {
+                    self.fail(b"the codec helper's glyphs are not the protocol's");
+                    out.clear();
+                    return out;
+                }
+            }
+            n += 1;
+        }
+        out
+    }
+
+    fn glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
+        let index = face.0 as usize;
+        if index >= self.faces.len() || size <= 0 || x_fraction < 0 || x_fraction > 63 {
+            return None;
+        }
+        let key = mask_key(index, size, id, x_fraction);
+        if let Some(cached) = self.masks.get(&key) {
+            return cached.clone();
+        }
+        let mut payload = Json::new();
+        payload.raw(b"{\"rasterGlyph\":{\"fontId\":");
+        payload.counter(self.faces[index].font_id);
+        payload.raw(b",\"glyphId\":");
+        payload.counter(id as u64);
+        payload.raw(b",\"size\":");
+        payload.number(size as u64);
+        payload.raw(b",\"x\":");
+        payload.number(x_fraction as u64);
+        payload.raw(b"}}");
+        let mut error: Option<Vec<u8>> = None;
+        let mask = match self.job(&payload.bytes, b"mask", &mut error) {
+            Some((frame, m)) => {
+                let document = &frame.document;
+                let width = integer_member(&frame, m, b"width");
+                let height = integer_member(&frame, m, b"height");
+                let left = integer_member(&frame, m, b"left");
+                let top = integer_member(&frame, m, b"top");
+                let alpha = match document.member(m, b"alpha") {
+                    Some(node) => bytes_of(document, node),
+                    None => None,
+                };
+                match (width, height, left, top, alpha) {
+                    (Some(w), Some(h), Some(left), Some(top), Some(alpha)) => {
+                        if w < 0 || h < 0 || alpha.len() as i64 != w * h {
+                            self.fail(b"the codec helper's glyph mask is not the protocol's");
+                            None
+                        } else if w == 0 || h == 0 {
+                            None
+                        } else {
+                            // The helper's top is the rows above the baseline; layout's is y down from it.
+                            Some(GlyphMask {
+                                width: w as usize,
+                                height: h as usize,
+                                alpha,
+                                left: clamp_i32(left),
+                                top: clamp_i32(-top),
+                            })
+                        }
+                    }
+                    _ => {
+                        self.fail(b"the codec helper's glyph mask is not the protocol's");
+                        None
+                    }
+                }
+            }
+            None => {
+                // A glyph with no outline draws nothing; any other failure is the helper's.
+                match error {
+                    Some(code) => {
+                        if code.as_slice() != b"UNSUPPORTED" {
+                            let mut message: Vec<u8> = Vec::new();
+                            message.extend_from_slice(b"the codec helper failed a glyph: ");
+                            message.extend_from_slice(&code);
+                            self.fail(&message);
+                        }
+                    }
+                    None => {}
+                }
+                None
+            }
+        };
+        if self.failure.is_none() {
+            self.masks.insert(key, mask.clone());
+        }
+        mask
+    }
+
+    fn breaks(&mut self, text: &[u32]) -> Vec<Break> {
+        let opportunities = linebreak::opportunities(text, false);
+        let mut out: Vec<Break> = Vec::new();
+        let mut i = 0;
+        while i < opportunities.len() {
+            out.push(if opportunities[i] == linebreak::MANDATORY {
+                Break::Mandatory
+            } else if opportunities[i] == linebreak::ALLOWED {
+                Break::Allowed
+            } else {
+                Break::None
+            });
+            i += 1;
+        }
+        out
+    }
+
+    fn levels(&mut self, text: &[u32], rtl: bool) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if text.len() == 0 {
+            return out;
+        }
+        let mut payload = Json::new();
+        payload.raw(b"{\"bidiLevels\":{\"codePoints\":");
+        push_code_points(&mut payload, text);
+        payload.raw(b",\"direction\":");
+        payload.raw(if rtl { b"\"rtl\"" } else { b"\"ltr\"" });
+        payload.raw(b"}}");
+        if let Some((frame, bidi)) = self.job_or_fail(&payload.bytes, b"bidi") {
+            let document = &frame.document;
+            if let Some(node) = document.member(bidi, b"levels") {
+                if let Some(levels) = bytes_of(document, node) {
+                    if levels.len() == text.len() {
+                        return levels;
+                    }
+                }
+            }
+            self.fail(b"the codec helper's bidi levels are not one a code point");
+        }
+        out.resize(text.len(), if rtl { 1 } else { 0 });
+        out
+    }
+}
