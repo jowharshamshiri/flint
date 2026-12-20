@@ -8,7 +8,7 @@ use crate::block::{Cb, Contents, Ctx, Floats, Strut};
 use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
 use crate::geom::{self, Rect};
 use crate::style::{BoxStyle, Display, Float, TabSize, TextAlign, UnicodeBidi, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
-use crate::text::{Base, Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
+use crate::text::{Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
 use crate::tree::{self, BoxId, Content};
 use css::text::{self, Text};
 use css::values::Cv;
@@ -69,8 +69,15 @@ struct Ifc {
     glyphs: Vec<Shaped>,
     /// By paragraph index: the bidi level.
     levels: Vec<u8>,
-    /// The bidi paragraphs, in order: the paragraph index each starts at, and whether it runs right to left.
-    paragraphs: Vec<(usize, bool)>,
+    /// By paragraph index: whether it is white space that pre-wrap preserves, which hangs at a line's end.
+    hangs: Vec<bool>,
+    /// Each inline box and the paragraph indices `start..end` of what it holds, its bidi controls and those of the
+    /// boxes inside it included.
+    spans: Vec<(BoxId, usize, usize)>,
+    /// The bidi paragraphs, in order: the paragraph index each starts at, and the direction its lines take, right
+    /// to left or not; None for a plaintext paragraph with no strong character, whose lines take the direction of
+    /// the line before.
+    paragraphs: Vec<(usize, Option<bool>)>,
     /// By paragraph index, for a preserved tab: the distance between its tab stops and the least advance it
     /// takes; empty when the paragraph has no tab.
     tabs: Vec<(i32, i32)>,
@@ -88,6 +95,16 @@ impl Ifc {
     /// The advance of code point `i`.
     fn adv(&self, i: usize) -> i32 {
         geom::at(&self.advance, i)
+    }
+
+    /// Whether code point `i` hangs past a line's end (CSS Text 3 §4.1.3): a collapsible space, or white space
+    /// that pre-wrap preserves.
+    fn hangs_at(&self, i: usize) -> bool {
+        self.is_collapsible(i)
+            || match self.hangs.get(i) {
+                Some(h) => *h,
+                None => false,
+            }
     }
 
     /// Whether code point `i` is a space that collapses away at a line's end.
@@ -159,16 +176,17 @@ impl Ifc {
         geom::clamp(advance)
     }
 
-    /// Whether the bidi paragraph that holds code point `i` runs right to left; None in an empty paragraph text.
-    fn rtl_at(&self, i: usize) -> Option<bool> {
-        let mut rtl = None;
-        for &(start, r) in self.paragraphs.iter() {
+    /// The direction of the lines of the bidi paragraph that holds code point `i`, right to left or not; None for
+    /// a plaintext paragraph with no strong character, and in an empty paragraph text.
+    fn direction_at(&self, i: usize) -> Option<bool> {
+        let mut direction = None;
+        for &(start, d) in self.paragraphs.iter() {
             if start > i {
-                return rtl;
+                return direction;
             }
-            rtl = Some(r);
+            direction = d;
         }
-        rtl
+        direction
     }
 
     /// The bidi level of code point `i`.
@@ -270,6 +288,8 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        hangs: Vec::new(),
+        spans: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
@@ -284,6 +304,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         push_char(&mut ifc, c, id, false);
     }
     resolve_levels(ctx, &mut ifc, &container);
+    let mut previous_rtl = container.rtl;
     shape(ctx, &mut ifc, &container);
     let strut_metrics = style_metrics(ctx.fonts, &container);
     let (strut_a, strut_d) = leading_box(&strut_metrics, &container);
@@ -315,11 +336,14 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         let (mut l, mut r) = floats.band(left, right, line_y, est);
         let indent = if first_line { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
         // The line runs in the direction of the bidi paragraph it starts in, which plaintext gives each paragraph.
+        // A plaintext paragraph with no strong character, and a line that holds no text, take the direction of
+        // the line before, or the container's for the first line (CSS Text 3 §7.5).
         let first = if at > 0 { Some(at) } else { next_index(&ifc, item) };
         let rtl = match first {
-            Some(i) => ifc.rtl_at(i).unwrap_or(container.rtl),
-            None => container.rtl,
+            Some(i) => ifc.direction_at(i).unwrap_or(previous_rtl),
+            None => previous_rtl,
         };
+        previous_rtl = rtl;
         // How far the line starts from the container's start content edge, where tab stops are measured from.
         let origin = geom::add(if rtl { geom::sub(right, r) } else { geom::sub(l, left) }, indent);
         let mut built = build_line(ctx, &mut ifc, item, at, geom::max(geom::sub(geom::sub(r, l), indent), 0), cb, line_y, floats, &mut deferred, &mut placed, origin, rtl, depth);
@@ -388,12 +412,13 @@ fn zeros(n: usize) -> Vec<u8> {
 /// Resolves the bidi embedding level of each code point (UAX #9) one bidi paragraph at a time: a forced line
 /// break, a preserved newline or a <br>, ends one (CSS Writing Modes 3 §2.4.1), and the next starts with the
 /// controls of the container and of the inline boxes open across the break again. A paragraph's base direction
-/// is the container's, or with unicode-bidi: plaintext that of its first strong character. Records where each
-/// paragraph starts and whether it runs right to left.
+/// is the container's, or with unicode-bidi: plaintext that of its first strong character, left to right if it
+/// has none (P2, P3, without HL1: CSS Writing Modes 4 §2.4.2). Records where each paragraph starts and the
+/// direction its lines take.
 fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
-    let base = match cs.unicode_bidi {
-        UnicodeBidi::Plaintext => Base::Auto,
-        _ => if cs.rtl { Base::Rtl } else { Base::Ltr },
+    let plaintext = match cs.unicode_bidi {
+        UnicodeBidi::Plaintext => true,
+        _ => false,
     };
     let (wrap, _) = container_controls(cs);
     // Each paragraph's start, and the controls it starts with.
@@ -441,12 +466,11 @@ fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyl
             for &c in ifc.span(p0, p1).iter() {
                 input.push(c);
             }
-            let rtl_base = match base {
-                Base::Rtl => true,
-                _ => false,
-            };
-            let (level, levels) = if any_rtl(&input) || rtl_base { ctx.fonts.levels(&input, base) } else { (0, zeros(input.len())) };
-            ifc.paragraphs.push((p0, level % 2 == 1));
+            let direction = if plaintext { first_strong(&input) } else { Some(cs.rtl) };
+            let rtl = direction.unwrap_or(false);
+            let levels = if any_rtl(&input) || rtl { ctx.fonts.levels(&input, rtl) } else { zeros(input.len()) };
+            let level: u8 = if rtl { 1 } else { 0 };
+            ifc.paragraphs.push((p0, direction));
             let count = p1 - p0;
             let mut j = 0;
             while j < count {
@@ -462,6 +486,32 @@ fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyl
         }
         k += 1;
     }
+}
+
+/// The direction of the first strong character of `text` outside its isolates (UAX #9 P2), right to left or not:
+/// None if it has none.
+fn first_strong(text: &[u32]) -> Option<bool> {
+    let mut depth: usize = 0;
+    for &c in text.iter() {
+        if c == LRI || c == RLI || c == FSI {
+            depth = depth.saturating_add(1);
+        } else if c == PDI {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            match policy::idna::bidi_class(c) {
+                Some(class) => {
+                    if class == policy::unicode::BIDI_L {
+                        return Some(false);
+                    }
+                    if class == policy::unicode::BIDI_R || class == policy::unicode::BIDI_AL {
+                        return Some(true);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
 }
 
 /// The controls a bidi paragraph that starts inside the inline boxes `open` (outermost first) starts with: the
@@ -599,6 +649,7 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
             continue;
         }
         ifc.items.push(Item::Open(k));
+        let first = ifc.text.len();
         let (opening, closing) = box_controls(&s);
         for &c in opening.iter() {
             push_char(ifc, c, k, false);
@@ -607,11 +658,13 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
         for &c in closing.iter() {
             push_char(ifc, c, k, false);
         }
+        ifc.spans.push((k, first, ifc.text.len()));
         ifc.items.push(Item::Close(k));
     }
 }
 
 fn push_char(ifc: &mut Ifc, c: u32, owner: BoxId, collapsible: bool) {
+    ifc.hangs.push(false);
     ifc.text.push(c);
     ifc.owner.push(owner);
     ifc.advance.push(0);
@@ -642,6 +695,7 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
                     ifc.owner.pop();
                     ifc.advance.pop();
                     ifc.collapsible.pop();
+                    ifc.hangs.pop();
                     ifc.breaks.pop();
                 }
                 push_char(ifc, 0x0A, owner, false);
@@ -667,6 +721,11 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
         let out = transform(&s.text_transform, c, cap_next);
         cap_next = !is_letter_or_digit(c);
         push_char(ifc, out, owner, false);
+        if ws.hang && (out == 0x20 || out == 0x09 || out == 0x3000) {
+            if let Some(h) = ifc.hangs.last_mut() {
+                *h = true;
+            }
+        }
         *last_space = false;
     }
 }
@@ -1174,7 +1233,7 @@ fn build_line<F: Fonts + Drop>(
                         wx = geom::add(wx, ifc.adv(j));
                         j += 1;
                     }
-                    let trailing = trailing_collapsible(ifc, i, j);
+                    let trailing = trailing_hanging(ifc, i, j);
                     // A segment that ends its item takes what follows it up to the next wrap opportunity, which no
                     // break separates from it.
                     let tail = if j >= end { unbreakable_after(ctx, ifc, item, cb.width, geom::add(origin, wx)) } else { 0 };
@@ -1271,18 +1330,33 @@ fn width_of(ifc: &Ifc, a: usize, b: usize) -> i32 {
     geom::clamp(w)
 }
 
-/// The width of the collapsible spaces at the end of `a..b`, which hang past the line's end.
-fn trailing_collapsible(ifc: &Ifc, a: usize, b: usize) -> i32 {
+/// The width of the white space at the end of `a..b` that hangs past the line's end.
+fn trailing_hanging(ifc: &Ifc, a: usize, b: usize) -> i32 {
     let mut w: i64 = 0;
     let mut i = b;
     while i > a {
         i -= 1;
-        if !ifc.is_collapsible(i) {
+        if !ifc.hangs_at(i) {
             break;
         }
         w = w.saturating_add(ifc.adv(i) as i64);
     }
     geom::clamp(w)
+}
+
+/// The width of the hanging white space that ends a line of `pieces`, in logical order: that of its last text,
+/// past the end edges of the inline boxes that close after it.
+fn line_hang(ifc: &Ifc, pieces: &[Piece]) -> i32 {
+    let mut k = pieces.len();
+    while k > 0 {
+        k -= 1;
+        match pieces.get(k) {
+            Some(Piece::Text { a, b, .. }) => return trailing_hanging(ifc, *a, *b),
+            Some(Piece::Close { .. }) => {}
+            _ => return 0,
+        }
+    }
+    0
 }
 
 fn has_visible(ifc: &Ifc, a: usize, b: usize) -> bool {
@@ -1462,11 +1536,21 @@ fn finish_line<F: Fonts + Drop>(
             _ => break,
         }
     }
-    // Bidi reordering (UAX #9 L2) of the line's text and atomic pieces.
-    reorder(ifc, &mut built.pieces);
+    // Preserved white space left at the line's end hangs (CSS Text 3 §4.1.3): alignment does not measure it, but
+    // before a forced break it hangs only where it would not fit.
+    let hang = line_hang(ifc, &built.pieces);
+    // A line ends at a forced break or at the end of the block, where its white space hangs only conditionally:
+    // just the part that would overflow (CSS Text 3 §4.1.3, §8.2).
+    let forced = built.forced || built.next_item >= ifc.items.len();
+    let measured = if forced { geom::max(geom::sub(used, hang), geom::min(used, avail)) } else { geom::sub(used, hang) };
+    // Bidi reordering of the line's text and atomic pieces: the white space that ends the line takes the
+    // paragraph's level (UAX #9 L1), and the runs of each level reverse (L2).
+    let paragraph: u8 = if rtl { 1 } else { 0 };
+    split_trailing_space(ifc, &mut built.pieces, paragraph);
+    reorder(ifc, &mut built.pieces, paragraph);
     // Horizontal alignment.
     let last = !built.forced && built.next_item >= ifc.items.len();
-    let extra = geom::max(geom::sub(avail, used), 0);
+    let extra = geom::max(geom::sub(avail, measured), 0);
     let align = match cs.text_align {
         TextAlign::Start => if rtl { 2 } else { 0 },
         TextAlign::End => if rtl { 0 } else { 2 },
@@ -1495,7 +1579,9 @@ fn finish_line<F: Fonts + Drop>(
             }
         }
     }
-    let x0 = geom::add(left, offset);
+    // White space that hangs lies past the line's end: in a right-to-left line, its left.
+    let hung = geom::sub(used, measured);
+    let x0 = geom::sub(geom::add(left, offset), if rtl { hung } else { 0 });
     // Vertical: each inline box's baseline shift relative to the line's baseline.
     let mut stack: Vec<(BoxId, i32, Metrics)> = Vec::new();
     let root_metrics = style_metrics(ctx.fonts, cs);
@@ -1862,9 +1948,76 @@ fn shift_for(v: &VerticalAlign, parent: i32, pm: &Metrics, parent_size: i32, _m:
     }
 }
 
-/// Reorders the line's pieces visually by their bidi levels (UAX #9 L2), recomputing their positions.
-fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>) {
-    let levels0 = piece_levels(ifc, pieces);
+/// Whether code point `i` is white space that UAX #9 L1 gives the paragraph's level at a line's end: a space,
+/// a tab, a segment break, or a space that hangs or collapses there.
+fn is_line_end_space(ifc: &Ifc, i: usize) -> bool {
+    let c = ifc.ch(i);
+    c == 0x20 || c == 0x09 || c == 0x0A || ifc.hangs_at(i)
+}
+
+/// Whether every code point of `a..b` is white space that UAX #9 L1 gives the paragraph's level at a line's end.
+fn all_line_end_space(ifc: &Ifc, a: usize, b: usize) -> bool {
+    let mut i = a;
+    while i < b {
+        if !is_line_end_space(ifc, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Splits the white space that ends the line's last text, past the end edges of the inline boxes that close after
+/// it, into a piece of its own when that text's level is not the paragraph's level `paragraph`: reordering then
+/// gives the white space the paragraph's level (UAX #9 L1).
+fn split_trailing_space(ifc: &Ifc, pieces: &mut Vec<Piece>, paragraph: u8) {
+    let mut k = pieces.len();
+    while k > 0 {
+        k -= 1;
+        let piece = match pieces.get(k) {
+            Some(p) => *p,
+            None => return,
+        };
+        match piece {
+            Piece::Text { owner, a, b, x, w } => {
+                let mut j = b;
+                while j > a && is_line_end_space(ifc, j - 1) {
+                    j -= 1;
+                }
+                if j > a && j < b && ifc.level(a) != paragraph {
+                    let w1 = width_of(ifc, a, j);
+                    if let Some(p) = pieces.get_mut(k) {
+                        *p = Piece::Text { owner, a, b: j, x, w: w1 };
+                    }
+                    pieces.insert(k + 1, Piece::Text { owner, a: j, b, x: geom::add(x, w1), w: geom::sub(w, w1) });
+                }
+                return;
+            }
+            Piece::Close { .. } => {}
+            _ => return,
+        }
+    }
+}
+
+/// Reorders the line's pieces visually by their bidi levels (UAX #9 L2), recomputing their positions; the white
+/// space pieces that end the line, and the end edges among them, are at the paragraph's level `paragraph` (L1).
+fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>, paragraph: u8) {
+    let mut levels0 = piece_levels(ifc, pieces);
+    let mut e = pieces.len();
+    while e > 0 {
+        e -= 1;
+        let space = match pieces.get(e) {
+            Some(Piece::Text { a, b, .. }) => all_line_end_space(ifc, *a, *b),
+            Some(Piece::Close { .. }) => true,
+            _ => false,
+        };
+        if !space {
+            break;
+        }
+        if let Some(l) = levels0.get_mut(e) {
+            *l = paragraph;
+        }
+    }
     let mut levels: Vec<u8> = Vec::new();
     let mut max_level: u8 = 0;
     for &lv in levels0.iter() {
@@ -1938,9 +2091,22 @@ fn piece_levels(ifc: &Ifc, pieces: &[Piece]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
+        // A box's start edge is at the level of the first code point it holds, its end edge at that of the last:
+        // with the bidi controls of the boxes inside it, that is the box's own level, outside their isolates.
+        let edge = match pieces.get(i) {
+            Some(Piece::Open { id, .. }) => match box_span(ifc, *id) {
+                Some((a, b)) if a < b => Some(ifc.level(a)),
+                _ => None,
+            },
+            Some(Piece::Close { id, .. }) => match box_span(ifc, *id) {
+                Some((a, b)) if a < b => Some(ifc.level(b - 1)),
+                _ => None,
+            },
+            _ => None,
+        };
         let own = match content.get(i) {
             Some(Some(l)) => Some(*l),
-            _ => None,
+            _ => edge,
         };
         let opens = match pieces.get(i) {
             Some(Piece::Open { .. }) => true,
@@ -1962,6 +2128,16 @@ fn piece_levels(ifc: &Ifc, pieces: &[Piece]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// The paragraph indices that inline box `id` holds.
+fn box_span(ifc: &Ifc, id: BoxId) -> Option<(usize, usize)> {
+    for &(b, start, end) in ifc.spans.iter() {
+        if b == id {
+            return Some((start, end));
+        }
+    }
+    None
 }
 
 /// The level of the nearest piece with content after (or before) index `i`.
@@ -2009,6 +2185,8 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        hangs: Vec::new(),
+        spans: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
@@ -2030,6 +2208,9 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     let mut line: i64 = 0;
     let mut piece: i64 = 0;
     let mut piece_trailing: i64 = 0;
+    // The white space that ends the current piece and hangs where a line wraps there, which the min-content size
+    // does not count (CSS Text 3 §8.1): collapsible spaces, and those pre-wrap preserves.
+    let mut piece_hang: i64 = 0;
     let indent = ctx.style(id).text_indent.or_zero(Some(0)) as i64;
     line = line.saturating_add(indent);
     piece = piece.saturating_add(indent);
@@ -2042,15 +2223,17 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                     match ifc.brk(i) {
                         Break::Mandatory => {
                             max = max.max(line.saturating_sub(piece_trailing));
-                            min = min.max(piece.saturating_sub(piece_trailing));
+                            min = min.max(piece.saturating_sub(piece_hang));
                             line = 0;
                             piece = 0;
                             piece_trailing = 0;
+                            piece_hang = 0;
                         }
                         Break::Allowed => {
-                            min = min.max(piece.saturating_sub(piece_trailing));
+                            min = min.max(piece.saturating_sub(piece_hang));
                             piece = 0;
                             piece_trailing = 0;
+                            piece_hang = 0;
                         }
                         Break::None => {}
                     }
@@ -2063,8 +2246,13 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                     piece = piece.saturating_add(a_piece);
                     if ifc.is_collapsible(i) {
                         piece_trailing = piece_trailing.saturating_add(a);
+                        piece_hang = piece_hang.saturating_add(a_piece);
+                    } else if ifc.hangs_at(i) {
+                        piece_trailing = 0;
+                        piece_hang = piece_hang.saturating_add(a_piece);
                     } else {
                         piece_trailing = 0;
+                        piece_hang = 0;
                     }
                     i += 1;
                 }
@@ -2082,9 +2270,10 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
             Item::Atomic { id: a, at } => {
                 if at < ifc.breaks.len() {
                     if let Break::Allowed = ifc.brk(at) {
-                        min = min.max(piece.saturating_sub(piece_trailing));
+                        min = min.max(piece.saturating_sub(piece_hang));
                         piece = 0;
                         piece_trailing = 0;
+                        piece_hang = 0;
                     }
                 }
                 let (amin, amax) = crate::intrinsic::outer(ctx, a, depth + 1);
@@ -2092,13 +2281,15 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                 min = min.max(piece.saturating_add(amin as i64));
                 piece = 0;
                 piece_trailing = 0;
+                piece_hang = 0;
             }
             Item::Break { .. } => {
                 max = max.max(line.saturating_sub(piece_trailing));
-                min = min.max(piece.saturating_sub(piece_trailing));
+                min = min.max(piece.saturating_sub(piece_hang));
                 line = 0;
                 piece = 0;
                 piece_trailing = 0;
+                piece_hang = 0;
             }
             Item::Float(f) => {
                 let (fmin, fmax) = crate::intrinsic::outer(ctx, f, depth + 1);
@@ -2109,6 +2300,6 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         }
     }
     max = max.max(line.saturating_sub(piece_trailing));
-    min = min.max(piece.saturating_sub(piece_trailing));
+    min = min.max(piece.saturating_sub(piece_hang));
     (geom::clamp(min), geom::clamp(max.max(min)))
 }

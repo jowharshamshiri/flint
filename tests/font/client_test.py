@@ -74,9 +74,7 @@ def main():
     k = got.get("kerning", [])
     check(len(k) == 5 and k[0] < k[4] and k[2] == k[4],
           "Noto Sans kerns AV, and A keeps its own advance with the kern feature off")
-    check(got.get("levels") == [0, 0, 0, 1, 1], "an LTR paragraph is level 0: Latin 0 and Hebrew 1 in it")
-    check(got.get("levels-auto") == [1, 1, 1, 2],
-          "a paragraph whose first strong character is Hebrew is RTL: Hebrew and the space 1, Latin 2")
+    check(got.get("levels") == [0, 0, 1, 1], "Latin is level 0 and Hebrew 1 in an LTR paragraph")
     check(got.get("breaks") == [0, 0, 1, 0, 2], "a break after a space, none before LF, a mandatory one after it")
     check("no-failure" in got, "the helper did not fail")
     sys.exit(1 if FAILURES else 0)
