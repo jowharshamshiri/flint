@@ -282,6 +282,13 @@ The cases that assume a default font's metrics other than the bundled face's:
 |---|---|---|---|
 | `/css/css-text/tab-size/tab-size-inheritance-001.html` | Noto Sans Mono Regular, the generic monospace | Ascent 1.069 em, descent 0.293 em, no line gap: at 20px CSS 2 §10.8.1 puts the 20px inline-block that sits on the baseline 1.38px below the line's top | A monospace ascent under 1 em (DejaVu Sans Mono's 0.928 em), which puts the inline-block at the line's top |
 
+Where a standard leaves a value to the user agent, Flint takes the one browsers share, so that pages and cases
+written against them hold:
+
+| Choice | The standard that leaves it open | Flint's value |
+|---|---|---|
+| The absolute-size keywords for the generic family monospace alone | CSS Fonts 4 §2.5, "Absolute Size Keyword Mapping Table": the user agent may fine-tune the keywords' sizes for different fonts | medium is 13px, and xx-small to xxx-large 9, 10, 12, 13, 16, 20, 26 and 39px, as Firefox and Chrome size them; a size in em or a percentage of a size that comes from a keyword follows it, and a family list naming any other family keeps the 16px sizes |
+
 ## Test262: the F05 JavaScript profile
 
 | File | What it holds |
