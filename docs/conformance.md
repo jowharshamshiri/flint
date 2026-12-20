@@ -78,6 +78,12 @@ each renders (`case_renders`, `reference_renders`) and gives both files' SHA-256
 `reference_sha256`); generation fails if either file differs or the case no longer links that reference. A case
 that only fails is never excluded this way.
 
+A rule with `contradicts_frozen` matches the one case it names: a case whose expectation the normative text of a
+standard frozen in `deps.lock` contradicts, where no case of the snapshot asserts the frozen behaviour (else
+`superseded` applies). The rule names the sections and quotes them (`sections`, `quote`), and gives what the case
+expects against what the standard gives (`expected`, `standard_gives`) and the case's SHA-256 (`case_sha256`);
+generation fails if the case's file differs. A case that only fails is never excluded this way.
+
 A rule with `default_font_metrics` matches the one case it names: a case that passes only with a default font
 whose metrics differ from those of the bundled face Flint uses for its family. The rule names that face (`face`),
 the metric layout uses and what the standards make of it (`uses`), and the metric the case assumes (`assumes`);
@@ -197,6 +203,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `cross-origin-documents` | §2 Excluded; F14 | Documents and style sheets of another origin |
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule; css.json has none |
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them, each named by an `unmatchable` rule; css.json has none |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule; css.json has none |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -260,6 +267,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule (below) |
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them in any engine, each named by an `unmatchable` rule (below) |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule (below) |
 
 The cases a frozen standard contradicts:
 
@@ -276,6 +284,12 @@ The reftests whose linked reference cannot match them, with what each renders (y
 | `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
 | `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
 | `/css/css-tables/baseline-empty-cell-001.html` | `baseline-empty-cell-ref.html` | the empty second cell 3px wide | the second cell 7.15px wide: its `&nbsp;` keeps 4.15px of min-content, as CSS Tables 3's outer min-content width of a cell, max(min-width, min-content width), is not narrowed by its `max-width:0` |
+
+The cases a frozen standard's normative text contradicts:
+
+| Case | Frozen text | The case expects | The standard gives |
+|---|---|---|---|
+| `/css/css-tables/table-cell-width-0-excess-width-distribution.html` | CSS Tables 3 #gridmax: GRIDMAX "is the sum of the max-content width of all the columns plus cell spacing or borders"; #used-width-of-table: an auto table's used width "is the greater of min(GRIDMAX, the table's containing block width), the used min-width of the table" | the table filling its 656px container, enlarged by a `width: 1%` column holding 82px | 612.79px, GRIDMAX, which percentages do not enter |
 
 The cases that assume a default font's metrics other than the bundled face's:
 

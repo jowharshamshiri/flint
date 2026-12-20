@@ -579,8 +579,8 @@ def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
-    # ("values", (functions, units outside the css crate), name), ("case", case id, name) for a superseded or
-    # default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
+    # ("values", (functions, units outside the css crate), name), ("case", case id, name) for a superseded,
+    # contradicts_frozen or default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
     id_rules = []
     for r in rules["rules"]:
         if "unmatchable" in r:
@@ -598,6 +598,21 @@ def generate(wpt, rules, rules_name, rules_dir):
                     if hashlib.sha256(f.read()).hexdigest() != r[digest]:
                         fail("an unmatchable rule's %s is for another %s: the rule no longer holds" % (digest, r[key]))
             id_rules.append(("unmatchable", (r["unmatchable"], r["linked_reference"]), r["exclusion"]))
+            continue
+        if "contradicts_frozen" in r:
+            # One case whose expectation the frozen standard's normative text contradicts, where no snapshot case
+            # asserts the frozen behaviour: the rule quotes the sections, gives the values the case expects and the
+            # standard gives, and holds only while the case is the file it names.
+            fields = {"contradicts_frozen", "sections", "quote", "expected", "standard_gives", "case_sha256", "exclusion"}
+            if set(r) != fields:
+                fail("a contradicts_frozen rule for %r takes %s, all of them" % (r["exclusion"], ", ".join(sorted(fields - {"exclusion"}))))
+            file_path = os.path.join(wpt, r["contradicts_frozen"].lstrip("/"))
+            if not os.path.isfile(file_path):
+                fail("a contradicts_frozen rule names %s, which the snapshot does not hold" % r["contradicts_frozen"])
+            with open(file_path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != r["case_sha256"]:
+                    fail("a contradicts_frozen rule's case_sha256 is for another %s: the rule no longer holds" % r["contradicts_frozen"])
+            id_rules.append(("case", r["contradicts_frozen"], r["exclusion"]))
             continue
         if "superseded" in r:
             # One case that asserts behaviour a frozen standard replaced: the rule names the frozen section it
