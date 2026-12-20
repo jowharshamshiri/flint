@@ -211,3 +211,67 @@ The exclusions are css.json's, with the same contract text, applied to these fol
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
+
+## Test262: the F05 JavaScript profile
+
+| File | What it holds |
+|---|---|
+| `tests/profiles/test262/exclusions.json` | The roots in scope and the named exclusions, each with the contract text it maps to and the features, flags, includes, folders and exact paths it removes |
+| `tests/profiles/test262/manifest.py` | Makes the manifest from the Test262 snapshot (2d7b22ad) and the exclusions |
+| `tests/profiles/test262/manifest.tsv` | The manifest: every test file under the roots, included or excluded |
+| `//tests/profiles:test262_manifest_test` | Fails unless `manifest.tsv` is what `manifest.py` makes |
+| `//tests/test262:run` | Runs the manifest's included cases on the engine and writes one result line per case |
+
+Scope: `test/annexB/`, `test/built-ins/`, `test/harness/`, `test/intl402/`, `test/language/` and `test/staging/`.
+
+### A test
+
+A line of `manifest.tsv` is a test file's path, then its cases and `-` when it is in the profile, or `-` and the
+exclusions that match it when it is not. Its cases are the modes Test262's `INTERPRETING.md` runs it in: `module`,
+`raw`, `strict`, `sloppy`, or `sloppy,strict` for a test that runs both ways. A test is out of the profile when one
+of its features, flags or includes, a folder it is in, or its own path is named by an exclusion.
+
+### Exclusions
+
+| Name | Contract | Test files it removes |
+|---|---|---|
+| `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
+| `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
+| `intl` | §9 F05, out of profile: Intl beyond locale-neutral defaults | 3447: ECMA-402 and its locale-sensitive behaviour |
+| `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8358: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition |
+| `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
+| `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
+| `post-es2026-normative-dataview-out-of-bounds` | the same | 6, below |
+| `post-es2026-normative-sort-length-1` | the same | 1, below |
+
+### Cases of a later edition
+
+The engine follows the text of ECMA-262 2026 (deps.lock `ecma262-2026`, tag es2026). A Test262 case of the snapshot
+that checks a normative change merged into ecma262 after that tag, and so contradicts the 2026 text, is excluded by
+its exact path. A case that the 2026 text supports is in the profile whatever it costs to pass.
+
+| Exclusion | ES2026 section | ecma262 change | The cases |
+|---|---|---|---|
+| `post-es2026-normative-iterator-limit` | §27.1.3.3.11 `Iterator.prototype.take`, §27.1.3.3.2 `Iterator.prototype.drop`: a RangeError only for NaN or a negative limit | #3776, merged 2026-08-21: a RangeError also for a finite limit above 2⁵³ − 1 | `limit-rangeerror.js`, `argument-effect-order.js` and `argument-validation-failure-closes-underlying.js` of `test/built-ins/Iterator/prototype/take/` and `drop/` |
+| `post-es2026-normative-dataview-out-of-bounds` | §25.3.4.2 `get DataView.prototype.byteLength`, §25.3.4.3 `get DataView.prototype.byteOffset`: a TypeError for an out-of-bounds view | #3972, merged 2026-10-31: +0 for an out-of-bounds view | `detached-buffer.js`, `resizable-array-buffer-auto.js` and `resizable-array-buffer-fixed.js` of `test/built-ins/DataView/prototype/byteLength/` and `byteOffset/` |
+| `post-es2026-normative-sort-length-1` | §23.1.3.30 `Array.prototype.sort`: SortIndexedProperties reads index 0 and the sort writes it back | #4103, merged 2026-12-17: an object of length 1 has no index read or written | `test/built-ins/Array/prototype/sort/precise-length-1-no-access.js` |
+
+### Running
+
+```sh
+scripts/bazel run //tests/test262:run -- /abs/RESULTS.tsv [--jobs N] [--timeout SECONDS] [PREFIX ...]
+```
+
+runs every included case, or with PREFIXes those whose paths start with one of them, and writes each case's path,
+mode, `pass` or `fail`, and what happened. It exits with 0 only when every case it ran passes.
+
+### Regenerating
+
+A change to the exclusions, or to the snapshot in deps.lock, is followed by:
+
+```sh
+python3 -I tests/profiles/test262/manifest.py --write TEST262/features.txt deps.lock \
+  tests/profiles/test262/exclusions.json tests/profiles/test262/manifest.tsv
+```
+
+where `python3` is deps.lock's Python (`@python`) and `TEST262` the root of the snapshot.
