@@ -14,9 +14,10 @@ undeclared outputs, or to WPT_RESULTS.
 A reftest passes as wptrunner's RefTestImplementation decides: its references are tried in order, depth first,
 each comparison a match (`==`) or a mismatch (`!=`) of the two pages' pixels within the fuzzy ranges WPT's
 manifest code reads from the compared page (`<meta name=fuzzy>`), a reference's own references followed in
-turn; the test passes when some path of comparisons all holds. The comparisons form the graph wptrunner's
+turn; the test passes when some path of comparisons all holds. The comparisons form the tree wptrunner's
 ReftestTest.from_manifest builds: depth first from the test, a reference is left out where its comparison (the
-relation and the pair of pages) is already in the graph, so references that name each other end. A crashtest passes when its page renders.
+relation and the pair of pages) was already made from a page reached before, so references that name each other
+end. A crashtest passes when its page renders.
 """
 
 import json
@@ -138,34 +139,35 @@ def equal(stats, fuzzy):
     return (pixels == 0 and p0 == 0) or (max_channel == 0 and c0 == 0) or (c0 <= max_channel <= c1 and p0 <= pixels <= p1)
 
 
-def reference_graph(sourcefile, root, test_url, references, cache):
-    """Each page's references as wptrunner's ReftestTest.from_manifest keeps them: built depth first from the
-    test, without a comparison already made (its relation and the two pages) and without following a page twice."""
-    graph = {}
+def reference_tree(sourcefile, root, test_url, references, cache):
+    """The comparisons of a reftest as wptrunner's ReftestTest.from_manifest builds them: depth first from the test,
+    a node for each page each time it is reached, whose references are its page's, less any comparison (its
+    relation and its two pages) already made from a page reached before. A node is (url, [(node, relation)])."""
+    seen_urls = set()
     seen = set()
 
-    def visit(url, refs):
-        graph[url] = []
+    def build(url, refs):
+        seen_urls.add(url)
+        out = []
         for ref, relation in refs:
             key = (relation,) + tuple(sorted([url, ref]))
-            if ref in graph and key in seen:
+            if ref in seen_urls and key in seen:
                 continue
             seen.add(key)
-            graph[url].append((ref, relation))
-            if ref not in graph:
-                ref_refs, _ = node(sourcefile, root, ref, cache) if path_of(ref) != "about:blank" else ([], {})
-                visit(ref, ref_refs)
+            ref_refs = node(sourcefile, root, ref, cache)[0]
+            out.append((build(ref, ref_refs), relation))
+        return (url, out)
 
-    visit(test_url, references)
-    return graph
+    return build(test_url, references)
 
 
 def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport):
-    graph = reference_graph(sourcefile, root, test_url, references, cache)
-    stack = [((test_url, ref), relation) for ref, relation in reversed(graph[test_url])]
+    test = reference_tree(sourcefile, root, test_url, references, cache)
+    stack = [((test, ref), relation) for ref, relation in reversed(test[1])]
     last = None
     while stack:
-        (a, b), relation = stack.pop()
+        (na, nb), relation = stack.pop()
+        a, b = na[0], nb[0]
         if path_of(b) == "about:blank":
             b = "/common/blank.html"
         stats, error = runner.compare(path_of(a), path_of(b), viewport)
@@ -176,9 +178,8 @@ def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport)
         is_pass = ok if relation == "==" else not ok
         last = "%s %s %s: max channel difference %d, %d pixels differ" % (a, relation, b, stats[0], stats[1])
         if is_pass:
-            refs = graph.get(b, [])
-            if refs:
-                stack.extend(((b, r), rel) for r, rel in reversed(refs))
+            if nb[1]:
+                stack.extend(((nb, r), rel) for r, rel in reversed(nb[1]))
             else:
                 return True, None
     return False, last
