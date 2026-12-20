@@ -43,7 +43,7 @@ one, excludes the case only when the case is about that property: its id or one 
 it. Such declarations are often there only to switch something off, and are harmlessly ignored.
 
 A rule with `values` excludes a case one of whose pages' declarations uses a value outside the css crate: a
-function the rule's `functions` list names, attr() with a type in a declaration other than `content`, or a
+function the rule's `functions` list names, or a
 dimension whose unit is in the rule's `units` list (CSS Values' units) but not among the units the list it names
 (css-properties.json) holds.
 
@@ -546,9 +546,6 @@ def declarations(wpt, path, text):
 QUOTED = re.compile(r""""[^"]*"|'[^']*'|\burl\([^)]*\)""", re.I)
 DIMENSION = re.compile(r"(?<![\w#.-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-zA-Z]+)\b")
 FUNCTION = re.compile(r"(?<![\w-])([a-zA-Z][a-zA-Z0-9-]*)\(")
-TYPED_ATTR = re.compile(r"\battr\(\s*[-\w|]+\s+[^,)\s]", re.I)
-
-
 def value_outside(declarations_of, functions, units):
     """Whether one of the declarations uses a value outside the css crate (see the `values` rule)."""
     for prop, value in declarations_of:
@@ -556,8 +553,6 @@ def value_outside(declarations_of, functions, units):
         for m in FUNCTION.finditer(bare):
             if m.group(1).lower() in functions:
                 return True
-        if prop != "content" and TYPED_ATTR.search(bare):
-            return True
         for m in DIMENSION.finditer(bare):
             if m.group(1).lower() in units:
                 return True
