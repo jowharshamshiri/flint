@@ -1,0 +1,985 @@
+//! The JSON object (ECMA-262 §25.5): parse with its reviver and the reviver's source context, stringify, rawJSON
+//! and isRawJSON. Parsing is a parser of ECMA-404's grammar over the string's code units, with a stack of its own
+//! rather than native recursion; reviving and serializing recur on nesting, each level an activation.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::Key;
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::object::Kind;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JsonFn {
+    Parse,
+    Stringify,
+    RawJson,
+    IsRawJson,
+}
+
+/// A JSON Parse Record (§25.5.1.2): the value a node made, the source of a primitive, and the records of an
+/// array's elements or an object's entries (by key, the last of a key winning).
+#[derive(Drop)]
+struct Record {
+    value: Value,
+    source: (usize, usize),
+    elements: Vec<usize>,
+    entries: Vec<(Vec<u16>, usize)>,
+}
+
+/// What the parser is in the middle of: an array or an object, its record, and for an object the key of the
+/// value being read.
+#[derive(Drop)]
+enum Open {
+    Array(usize),
+    Object(usize, Vec<u16>),
+}
+
+/// The JSON Serialization Record (§25.5.2.6).
+#[derive(Drop)]
+struct Serialization {
+    replacer: Value,
+    stack: Vec<Value>,
+    indent: Vec<u16>,
+    gap: Vec<u16>,
+    properties: Option<Vec<Key>>,
+}
+
+impl Agent {
+    /// Makes %JSON%.
+    pub fn install_json(&mut self) -> Completion<()> {
+        let object_prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        let json = Value::Object(self.object(Kind::Ordinary, object_prototype)?);
+        self.install_global(b"JSON", json)?;
+        self.method(json, b"isRawJSON", Builtin::Json(JsonFn::IsRawJson), 1)?;
+        self.method(json, b"parse", Builtin::Json(JsonFn::Parse), 2)?;
+        self.method(json, b"rawJSON", Builtin::Json(JsonFn::RawJson), 1)?;
+        self.method(json, b"stringify", Builtin::Json(JsonFn::Stringify), 3)?;
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let name = self.ascii(b"JSON")?;
+        let Value::Object(j) = json else { return Err(Abrupt::Defect) };
+        self.put_own(j, tag, Property { slot: Slot::Data(name, false), enumerable: false, configurable: true })
+    }
+
+    pub fn call_json(&mut self, f: JsonFn, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            JsonFn::Parse => self.json_parse(a0, a1, budget),
+            JsonFn::Stringify => self.json_stringify(a0, a1, argument(arguments, 2), budget),
+            JsonFn::RawJson => self.json_raw(a0, budget),
+            JsonFn::IsRawJson => Ok(Value::Boolean(match a0 {
+                Value::Object(o) => match self.heap.object(o) {
+                    Some(object) => match object.kind {
+                        Kind::RawJson => true,
+                        _ => false,
+                    },
+                    None => return Err(Abrupt::Defect),
+                },
+                _ => false,
+            })),
+        }
+    }
+
+    /// JSON.parse (§25.5.1).
+    fn json_parse(&mut self, text: Value, reviver: Value, budget: u32) -> Completion<Value> {
+        let string = self.to_string(text, budget)?;
+        let Value::String(s) = string else { return Err(Abrupt::Defect) };
+        let units = match self.heap.string(s) {
+            Some(units) => units.to_vec(),
+            None => return Err(Abrupt::Defect),
+        };
+        let base = self.roots.len();
+        let parsed = self.parse_json_text(&units, budget);
+        let (records, root) = match parsed {
+            Ok(parsed) => parsed,
+            Err(abrupt) => {
+                self.roots.truncate(base);
+                return Err(abrupt);
+            }
+        };
+        let unfiltered = match records.get(root) {
+            Some(record) => record.value,
+            None => {
+                self.roots.truncate(base);
+                return Err(Abrupt::Defect);
+            }
+        };
+        if !crate::convert::is_callable(&self.heap, reviver) {
+            self.roots.truncate(base);
+            return Ok(unfiltered);
+        }
+        // Every value a record holds stays reachable while the reviver runs, so that SameValue against it is a
+        // comparison with the very value the text made.
+        let result = self.revive_root(unfiltered, reviver, &records, root, &units, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn revive_root(&mut self, unfiltered: Value, reviver: Value, records: &[Record], root: usize, units: &[u16], budget: u32)
+        -> Completion<Value>
+    {
+        let holder = self.plain_object()?;
+        self.roots.push(Value::Object(holder));
+        let name = self.string(&[])?;
+        let empty = self.empty_atom()?;
+        self.create_data_property_or_throw(holder, Key::String(empty), unfiltered, budget)?;
+        self.internalize(holder, name, reviver, records, Some(root), units, budget)
+    }
+
+    fn empty_atom(&mut self) -> Completion<crate::atom::Atom> {
+        match self.atoms.intern(&[]) {
+            Some(atom) => Ok(atom),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    /// ParseJSON (§25.5.1.1): the values of a valid JSON text and their parse records, or a SyntaxError. The
+    /// values it makes go on the roots, which the caller truncates.
+    fn parse_json_text(&mut self, units: &[u16], budget: u32) -> Completion<(Vec<Record>, usize)> {
+        let mut records: Vec<Record> = Vec::new();
+        let mut open: Vec<Open> = Vec::new();
+        let mut at = skip_space(units, 0);
+        let mut root: Option<usize> = None;
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            // A value starts here.
+            let start = at;
+            let unit = match units.get(at) {
+                Some(&unit) => unit,
+                None => return Err(self.json_syntax_error()),
+            };
+            let mut finished: Option<usize> = None;
+            if unit == 0x5b {
+                let a = self.object(Kind::Array(0, true), self.intrinsic(Intrinsic::ArrayPrototype))?;
+                self.roots.push(Value::Object(a));
+                records.push(Record { value: Value::Object(a), source: (start, start), elements: Vec::new(), entries: Vec::new() });
+                let id = records.len() - 1;
+                at = skip_space(units, at + 1);
+                if units.get(at) == Some(&0x5d) {
+                    at += 1;
+                    finished = Some(id);
+                } else {
+                    open.push(Open::Array(id));
+                    continue;
+                }
+            } else if unit == 0x7b {
+                let o = self.plain_object()?;
+                self.roots.push(Value::Object(o));
+                records.push(Record { value: Value::Object(o), source: (start, start), elements: Vec::new(), entries: Vec::new() });
+                let id = records.len() - 1;
+                at = skip_space(units, at + 1);
+                if units.get(at) == Some(&0x7d) {
+                    at += 1;
+                    finished = Some(id);
+                } else {
+                    let (key, after) = match read_key(units, at) {
+                        Some(read) => read,
+                        None => return Err(self.json_syntax_error()),
+                    };
+                    at = after;
+                    open.push(Open::Object(id, key));
+                    continue;
+                }
+            } else {
+                let (value, end) = match self.json_primitive(units, at)? {
+                    Some(read) => read,
+                    None => return Err(self.json_syntax_error()),
+                };
+                self.roots.push(value);
+                records.push(Record { value, source: (start, end), elements: Vec::new(), entries: Vec::new() });
+                at = end;
+                finished = Some(records.len() - 1);
+            }
+            // Values finished: each goes to the container around it, which may finish in turn.
+            let mut done = finished;
+            let mut inner: u64 = 0;
+            while inner < crate::run::MAX_TICKS {
+                inner += 1;
+                let Some(id) = done else { break };
+                done = None;
+                let Some(container) = open.last() else {
+                    root = Some(id);
+                    break;
+                };
+                let value = match records.get(id) {
+                    Some(record) => record.value,
+                    None => return Err(Abrupt::Defect),
+                };
+                at = skip_space(units, at);
+                match container {
+                    Open::Array(array) => {
+                        let array = *array;
+                        let Some(Record { value: Value::Object(a), .. }) = records.get(array) else {
+                            return Err(Abrupt::Defect);
+                        };
+                        let a = *a;
+                        let index = match records.get(array) {
+                            Some(record) => record.elements.len(),
+                            None => return Err(Abrupt::Defect),
+                        };
+                        let Some(index) = crate::heap::reference(index) else { return Err(Abrupt::Heap) };
+                        self.create_data_property_or_throw(a, Key::Index(index), value, budget)?;
+                        if let Some(record) = records.get_mut(array) {
+                            record.elements.push(id);
+                        }
+                        match units.get(at) {
+                            Some(&0x2c) => {
+                                at = skip_space(units, at + 1);
+                            }
+                            Some(&0x5d) => {
+                                at += 1;
+                                open.pop();
+                                done = Some(array);
+                            }
+                            _ => return Err(self.json_syntax_error()),
+                        }
+                    }
+                    Open::Object(object, key) => {
+                        let object = *object;
+                        let key = key.clone();
+                        let Some(Record { value: Value::Object(o), .. }) = records.get(object) else {
+                            return Err(Abrupt::Defect);
+                        };
+                        let o = *o;
+                        let property_key = match self.atoms.key(&key) {
+                            Some(property_key) => property_key,
+                            None => return Err(Abrupt::Heap),
+                        };
+                        self.create_data_property_or_throw(o, property_key, value, budget)?;
+                        if let Some(record) = records.get_mut(object) {
+                            let mut replaced = false;
+                            for entry in record.entries.iter_mut() {
+                                if entry.0 == key {
+                                    entry.1 = id;
+                                    replaced = true;
+                                }
+                            }
+                            if !replaced {
+                                record.entries.push((key, id));
+                            }
+                        }
+                        match units.get(at) {
+                            Some(&0x2c) => {
+                                at = skip_space(units, at + 1);
+                                let (next_key, after) = match read_key(units, at) {
+                                    Some(read) => read,
+                                    None => return Err(self.json_syntax_error()),
+                                };
+                                at = after;
+                                open.pop();
+                                open.push(Open::Object(object, next_key));
+                            }
+                            Some(&0x7d) => {
+                                at += 1;
+                                open.pop();
+                                done = Some(object);
+                            }
+                            _ => return Err(self.json_syntax_error()),
+                        }
+                    }
+                }
+            }
+            if let Some(root) = root {
+                if skip_space(units, at) != units.len() {
+                    return Err(self.json_syntax_error());
+                }
+                return Ok((records, root));
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    fn json_syntax_error(&mut self) -> Abrupt {
+        self.error(ErrorKind::Syntax, b"Unexpected token in JSON")
+    }
+
+    /// A JSON primitive at `at`: its value and the end of its text, or None if none starts there.
+    fn json_primitive(&mut self, units: &[u16], at: usize) -> Completion<Option<(Value, usize)>> {
+        let Some(&unit) = units.get(at) else { return Ok(None) };
+        if unit == 0x22 {
+            let Some((text, end)) = read_string(units, at) else { return Ok(None) };
+            return Ok(Some((self.string(&text)?, end)));
+        }
+        let words: [(&[u8], Value); 3] = [(b"true", Value::Boolean(true)), (b"false", Value::Boolean(false)), (b"null", Value::Null)];
+        for &(word, value) in &words {
+            if starts_with(units, at, word) {
+                return Ok(Some((value, at + word.len())));
+            }
+        }
+        let Some(end) = number_end(units, at) else { return Ok(None) };
+        let Some(text) = units.get(at..end) else { return Err(Abrupt::Defect) };
+        Ok(Some((Value::Number(crate::operators::string_to_number(text)), end)))
+    }
+
+    /// InternalizeJSONProperty (§25.5.1.3): each nesting level an activation.
+    fn internalize(&mut self, holder: Ref, name: Value, reviver: Value, records: &[Record], parse_record: Option<usize>, units: &[u16],
+        budget: u32) -> Completion<Value>
+    {
+        if budget == 0 {
+            return Err(self.stack_overflow());
+        }
+        let inner = budget - 1;
+        self.charge(1)?;
+        let base = self.roots.len();
+        self.roots.push(name);
+        let result = self.internalize_steps(holder, name, reviver, records, parse_record, units, inner);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn internalize_steps(&mut self, holder: Ref, name: Value, reviver: Value, records: &[Record], parse_record: Option<usize>,
+        units: &[u16], budget: u32) -> Completion<Value>
+    {
+        let name_key = self.to_property_key(name, budget)?;
+        let value = self.get(holder, name_key, Value::Object(holder), budget)?;
+        self.roots.push(value);
+        let context = self.plain_object()?;
+        self.roots.push(Value::Object(context));
+        let mut elements: Vec<usize> = Vec::new();
+        let mut entries: Vec<(Vec<u16>, usize)> = Vec::new();
+        let current_record = match parse_record {
+            Some(r) => records.get(r),
+            None => None,
+        };
+        if let Some(current) = current_record {
+            if crate::convert::same_value(&self.heap, current.value, value) {
+                if !value.is_object() {
+                    let (start, end) = current.source;
+                    let mut source: Vec<u16> = Vec::new();
+                    let mut i = start;
+                    while i < end {
+                        let Some(&unit) = units.get(i) else { return Err(Abrupt::Defect) };
+                        source.push(unit);
+                        i += 1;
+                    }
+                    let source_value = self.string(&source)?;
+                    let source_key = self.key(b"source")?;
+                    self.create_data_property_or_throw(context, source_key, source_value, budget)?;
+                }
+                elements = current.elements.clone();
+                entries = current.entries.clone();
+            }
+        }
+        if let Value::Object(v) = value {
+            if self.is_array(value)? {
+                let length = self.length_of_array_like(v, budget)?;
+                let mut index: u64 = 0;
+                while index < length {
+                    let element_record = if (index as usize) < elements.len() { elements.get(index as usize).copied() } else { None };
+                    let key = self.index_key(index)?;
+                    let prop = self.key_value(key)?;
+                    let revived = self.internalize(v, prop, reviver, records, element_record, units, budget)?;
+                    if revived == Value::Undefined {
+                        self.delete(v, key, budget)?;
+                    } else {
+                        self.create_data_property(v, key, revived, budget)?;
+                    }
+                    index += 1;
+                }
+            } else {
+                let keys = self.enumerable_own_properties(v, crate::builtins::object::Collect::Keys, budget)?;
+                let base = self.roots.len();
+                self.roots.extend_from_slice(&keys);
+                let mut outcome: Completion<()> = Ok(());
+                for &p in &keys {
+                    let Value::String(ps) = p else { continue };
+                    let text = match self.heap.string(ps) {
+                        Some(text) => text.to_vec(),
+                        None => return Err(Abrupt::Defect),
+                    };
+                    let mut entry_record = None;
+                    for (key, id) in &entries {
+                        if *key == text {
+                            entry_record = Some(*id);
+                        }
+                    }
+                    let revived = match self.internalize(v, p, reviver, records, entry_record, units, budget) {
+                        Ok(revived) => revived,
+                        Err(abrupt) => {
+                            outcome = Err(abrupt);
+                            break;
+                        }
+                    };
+                    let key = self.to_property_key(p, budget)?;
+                    let step = if revived == Value::Undefined {
+                        match self.delete(v, key, budget) {
+                            Ok(_) => Ok(()),
+                            Err(abrupt) => Err(abrupt),
+                        }
+                    } else {
+                        match self.create_data_property(v, key, revived, budget) {
+                            Ok(_) => Ok(()),
+                            Err(abrupt) => Err(abrupt),
+                        }
+                    };
+                    if let Err(abrupt) = step {
+                        outcome = Err(abrupt);
+                        break;
+                    }
+                }
+                self.roots.truncate(base);
+                outcome?;
+            }
+        }
+        self.call(reviver, Value::Object(holder), &[name, value, Value::Object(context)], budget)
+    }
+
+    /// JSON.rawJSON (§25.5.3).
+    fn json_raw(&mut self, text: Value, budget: u32) -> Completion<Value> {
+        let string = self.to_string(text, budget)?;
+        let Value::String(s) = string else { return Err(Abrupt::Defect) };
+        let units = match self.heap.string(s) {
+            Some(units) => units.to_vec(),
+            None => return Err(Abrupt::Defect),
+        };
+        if units.len() == 0 || !raw_edge(units.get(0), true) || !raw_edge(units.last(), false) {
+            return Err(self.error(ErrorKind::Syntax, b"Invalid value for JSON.rawJSON"));
+        }
+        let base = self.roots.len();
+        self.roots.push(string);
+        let parsed = self.parse_json_text(&units, budget);
+        let primitive = match &parsed {
+            Ok((records, root)) => match records.get(*root) {
+                Some(record) => !record.value.is_object(),
+                None => false,
+            },
+            Err(_) => false,
+        };
+        self.roots.truncate(base);
+        parsed?;
+        if !primitive {
+            return Err(self.error(ErrorKind::Syntax, b"Invalid value for JSON.rawJSON"));
+        }
+        let o = self.object(Kind::RawJson, Value::Null)?;
+        let key = self.key(b"rawJSON")?;
+        self.put_own(o, key, Property::plain(string))?;
+        self.set_integrity_level(o, true, budget)?;
+        Ok(Value::Object(o))
+    }
+
+    /// JSON.stringify (§25.5.2).
+    fn json_stringify(&mut self, value: Value, replacer: Value, space: Value, budget: u32) -> Completion<Value> {
+        let mut state = Serialization { replacer: Value::Undefined, stack: Vec::new(), indent: Vec::new(), gap: Vec::new(), properties: None };
+        if let Value::Object(r) = replacer {
+            if crate::convert::is_callable(&self.heap, replacer) {
+                state.replacer = replacer;
+            } else if self.is_array(replacer)? {
+                let mut list: Vec<Key> = Vec::new();
+                let length = self.length_of_array_like(r, budget)?;
+                let mut k: u64 = 0;
+                while k < length {
+                    self.charge(1)?;
+                    let key = self.index_key(k)?;
+                    let v = self.get(r, key, replacer, budget)?;
+                    let item = match v {
+                        Value::String(_) => Some(v),
+                        Value::Number(bits) => Some(self.number_to_string(bits)?),
+                        Value::Object(o) => match self.heap.object(o) {
+                            Some(object) => match object.kind {
+                                Kind::Primitive(Value::String(_)) | Kind::Primitive(Value::Number(_)) => Some(self.to_string(v, budget)?),
+                                _ => None,
+                            },
+                            None => return Err(Abrupt::Defect),
+                        },
+                        _ => None,
+                    };
+                    if let Some(item) = item {
+                        let item_key = self.to_property_key(item, budget)?;
+                        if !list.contains(&item_key) {
+                            list.push(item_key);
+                        }
+                    }
+                    k += 1;
+                }
+                state.properties = Some(list);
+            }
+        }
+        let mut space = space;
+        if let Value::Object(o) = space {
+            let primitive = match self.heap.object(o) {
+                Some(object) => match object.kind {
+                    Kind::Primitive(p) => Some(p),
+                    _ => None,
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            match primitive {
+                Some(Value::Number(_)) => space = Value::Number(self.to_number(space, budget)?),
+                Some(Value::String(_)) => space = self.to_string(space, budget)?,
+                _ => {}
+            }
+        }
+        match space {
+            Value::Number(bits) => {
+                let integer = crate::number::integer_or_infinity(bits);
+                let count = match crate::value::to_i64_exact(integer) {
+                    Some(n) => if n < 1 { 0 } else if n > 10 { 10 } else { n as usize },
+                    None => if integer & crate::value::SIGN_BIT == 0 { 10 } else { 0 },
+                };
+                let mut i = 0;
+                while i < count {
+                    state.gap.push(0x20);
+                    i += 1;
+                }
+            }
+            Value::String(s) => match self.heap.string(s) {
+                Some(units) => {
+                    let mut i = 0;
+                    while i < units.len() && i < 10 {
+                        if let Some(&unit) = units.get(i) {
+                            state.gap.push(unit);
+                        }
+                        i += 1;
+                    }
+                }
+                None => return Err(Abrupt::Defect),
+            },
+            _ => {}
+        }
+        let wrapper = self.plain_object()?;
+        let base = self.roots.len();
+        self.roots.push(Value::Object(wrapper));
+        self.roots.push(state.replacer);
+        let empty = self.empty_atom()?;
+        let result = match self.create_data_property_or_throw(wrapper, Key::String(empty), value, budget) {
+            Ok(()) => self.serialize_property(&mut state, Key::String(empty), wrapper, budget),
+            Err(abrupt) => Err(abrupt),
+        };
+        self.roots.truncate(base);
+        match result? {
+            Some(text) => self.string(&text),
+            None => Ok(Value::Undefined),
+        }
+    }
+
+    /// SerializeJSONProperty (§25.5.2.2): the text of `holder[key]`, or None for undefined; each nesting level an
+    /// activation.
+    fn serialize_property(&mut self, state: &mut Serialization, key: Key, holder: Ref, budget: u32) -> Completion<Option<Vec<u16>>> {
+        if budget == 0 {
+            return Err(self.stack_overflow());
+        }
+        let inner = budget - 1;
+        self.charge(1)?;
+        let base = self.roots.len();
+        let result = self.serialize_steps(state, key, holder, inner);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn serialize_steps(&mut self, state: &mut Serialization, key: Key, holder: Ref, budget: u32) -> Completion<Option<Vec<u16>>> {
+        let mut value = self.get(holder, key, Value::Object(holder), budget)?;
+        self.roots.push(value);
+        if value.is_object() || matches_bigint(value) {
+            let to_json_key = self.key(b"toJSON")?;
+            let to_json = self.get_v(value, to_json_key, budget)?;
+            if crate::convert::is_callable(&self.heap, to_json) {
+                let key_value = self.key_value(key)?;
+                value = self.call(to_json, value, &[key_value], budget)?;
+                self.roots.push(value);
+            }
+        }
+        if state.replacer != Value::Undefined {
+            let key_value = self.key_value(key)?;
+            value = self.call(state.replacer, Value::Object(holder), &[key_value, value], budget)?;
+            self.roots.push(value);
+        }
+        if let Value::Object(o) = value {
+            let kind = match self.heap.object(o) {
+                Some(object) => match object.kind {
+                    Kind::RawJson => 1,
+                    Kind::Primitive(Value::Number(_)) => 2,
+                    Kind::Primitive(Value::String(_)) => 3,
+                    Kind::Primitive(Value::Boolean(b)) => if b { 4 } else { 5 },
+                    Kind::Primitive(Value::BigInt(_)) => 6,
+                    _ => 0,
+                },
+                None => return Err(Abrupt::Defect),
+            };
+            match kind {
+                1 => {
+                    let raw_key = self.key(b"rawJSON")?;
+                    let raw = self.get(o, raw_key, value, budget)?;
+                    let Value::String(s) = raw else { return Err(Abrupt::Defect) };
+                    return match self.heap.string(s) {
+                        Some(units) => Ok(Some(units.to_vec())),
+                        None => Err(Abrupt::Defect),
+                    };
+                }
+                2 => value = Value::Number(self.to_number(value, budget)?),
+                3 => value = self.to_string(value, budget)?,
+                4 => value = Value::Boolean(true),
+                5 => value = Value::Boolean(false),
+                6 => {
+                    if let Some(object) = self.heap.object(o) {
+                        if let Kind::Primitive(inner) = object.kind {
+                            value = inner;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match value {
+            Value::Null => Ok(Some(ascii(b"null"))),
+            Value::Boolean(true) => Ok(Some(ascii(b"true"))),
+            Value::Boolean(false) => Ok(Some(ascii(b"false"))),
+            Value::String(s) => match self.heap.string(s) {
+                Some(units) => Ok(Some(quote(units))),
+                None => Err(Abrupt::Defect),
+            },
+            Value::Number(bits) => {
+                if !crate::value::is_finite(bits) {
+                    return Ok(Some(ascii(b"null")));
+                }
+                let text = js_bigint::number_to_string(bits, 10);
+                Ok(Some(ascii(&text)))
+            }
+            Value::BigInt(_) => Err(self.error(ErrorKind::Type, b"Do not know how to serialize a BigInt")),
+            Value::Object(o) => {
+                if crate::convert::is_callable(&self.heap, value) {
+                    return Ok(None);
+                }
+                if self.is_array(value)? {
+                    Ok(Some(self.serialize_array(state, o, budget)?))
+                } else {
+                    Ok(Some(self.serialize_object(state, o, budget)?))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// SerializeJSONObject (§25.5.2.5).
+    fn serialize_object(&mut self, state: &mut Serialization, o: Ref, budget: u32) -> Completion<Vec<u16>> {
+        if state.stack.contains(&Value::Object(o)) {
+            return Err(self.error(ErrorKind::Type, b"Converting circular structure to JSON"));
+        }
+        state.stack.push(Value::Object(o));
+        let step_back = state.indent.clone();
+        state.indent.extend_from_slice(&state.gap.clone());
+        let keys: Vec<Key> = match &state.properties {
+            Some(list) => list.clone(),
+            None => {
+                let values = self.enumerable_own_properties(o, crate::builtins::object::Collect::Keys, budget)?;
+                let mut keys: Vec<Key> = Vec::new();
+                for &v in &values {
+                    keys.push(self.to_property_key(v, budget)?);
+                }
+                keys
+            }
+        };
+        let mut partial: Vec<Vec<u16>> = Vec::new();
+        for &key in &keys {
+            if let Some(text) = self.serialize_property(state, key, o, budget)? {
+                let name = self.key_text(key)?;
+                let mut member = quote(&name);
+                member.push(0x3a);
+                if state.gap.len() > 0 {
+                    member.push(0x20);
+                }
+                member.extend_from_slice(&text);
+                partial.push(member);
+            }
+        }
+        let result = join_members(&partial, 0x7b, 0x7d, &state.gap, &state.indent, &step_back);
+        state.stack.pop();
+        state.indent = step_back;
+        Ok(result)
+    }
+
+    /// SerializeJSONArray (§25.5.2.6).
+    fn serialize_array(&mut self, state: &mut Serialization, a: Ref, budget: u32) -> Completion<Vec<u16>> {
+        if state.stack.contains(&Value::Object(a)) {
+            return Err(self.error(ErrorKind::Type, b"Converting circular structure to JSON"));
+        }
+        state.stack.push(Value::Object(a));
+        let step_back = state.indent.clone();
+        state.indent.extend_from_slice(&state.gap.clone());
+        let length = self.length_of_array_like(a, budget)?;
+        let mut partial: Vec<Vec<u16>> = Vec::new();
+        let mut index: u64 = 0;
+        while index < length {
+            let key = self.index_key(index)?;
+            match self.serialize_property(state, key, a, budget)? {
+                Some(text) => partial.push(text),
+                None => partial.push(ascii(b"null")),
+            }
+            index += 1;
+        }
+        let result = join_members(&partial, 0x5b, 0x5d, &state.gap, &state.indent, &step_back);
+        state.stack.pop();
+        state.indent = step_back;
+        Ok(result)
+    }
+}
+
+/// Whether a code unit may begin (`first`) or end a JSON.rawJSON text (§25.5.3 steps 3 and 4).
+fn raw_edge(unit: Option<&u16>, first: bool) -> bool {
+    match unit {
+        Some(&u) => (u >= 0x61 && u <= 0x7a) || (u >= 0x30 && u <= 0x39) || u == 0x22 || (first && u == 0x2d),
+        None => false,
+    }
+}
+
+fn matches_bigint(value: Value) -> bool {
+    match value {
+        Value::BigInt(_) => true,
+        _ => false,
+    }
+}
+
+fn ascii(word: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &byte in word {
+        out.push(byte as u16);
+    }
+    out
+}
+
+/// The members between `open` and `close`, separated as the gap says (§25.5.2.5 steps 10 and 11).
+fn join_members(partial: &[Vec<u16>], open: u16, close: u16, gap: &[u16], indent: &[u16], step_back: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    out.push(open);
+    if partial.len() == 0 {
+        out.push(close);
+        return out;
+    }
+    let mut first = true;
+    for member in partial {
+        if gap.len() == 0 {
+            if !first {
+                out.push(0x2c);
+            }
+        } else {
+            if !first {
+                out.push(0x2c);
+            }
+            out.push(0x0a);
+            out.extend_from_slice(indent);
+        }
+        out.extend_from_slice(member);
+        first = false;
+    }
+    if gap.len() > 0 {
+        out.push(0x0a);
+        out.extend_from_slice(step_back);
+    }
+    out.push(close);
+    out
+}
+
+/// QuoteJSONString (§25.5.2.3).
+fn quote(units: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    out.push(0x22);
+    let mut i = 0;
+    while i < units.len() {
+        let Some(&unit) = units.get(i) else { break };
+        let escape: Option<u8> = match unit {
+            0x08 => Some(b'b'),
+            0x09 => Some(b't'),
+            0x0a => Some(b'n'),
+            0x0c => Some(b'f'),
+            0x0d => Some(b'r'),
+            0x22 => Some(b'"'),
+            0x5c => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(letter) = escape {
+            out.push(0x5c);
+            out.push(letter as u16);
+        } else if unit < 0x20 {
+            unicode_escape(&mut out, unit);
+        } else if unit >= 0xd800 && unit <= 0xdbff {
+            // A leading surrogate stands only before a trailing one.
+            match units.get(i + 1) {
+                Some(&next) if next >= 0xdc00 && next <= 0xdfff => {
+                    out.push(unit);
+                    out.push(next);
+                    i += 1;
+                }
+                _ => unicode_escape(&mut out, unit),
+            }
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            unicode_escape(&mut out, unit);
+        } else {
+            out.push(unit);
+        }
+        i += 1;
+    }
+    out.push(0x22);
+    out
+}
+
+/// UnicodeEscape (§25.5.2.4): "\u" and four lowercase hexadecimal digits.
+fn unicode_escape(out: &mut Vec<u16>, unit: u16) {
+    out.push(0x5c);
+    out.push(0x75);
+    let digits: [u16; 16] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
+    let nibbles: [u16; 4] = [(unit >> 12) & 0xf, (unit >> 8) & 0xf, (unit >> 4) & 0xf, unit & 0xf];
+    for &nibble in &nibbles {
+        if let Some(&digit) = digits.get(nibble as usize) {
+            out.push(digit);
+        }
+    }
+}
+
+/// The index past JSON whitespace (tab, line feed, carriage return, space) from `at`.
+fn skip_space(units: &[u16], at: usize) -> usize {
+    let mut i = at;
+    while i < units.len() {
+        match units.get(i) {
+            Some(&0x09) | Some(&0x0a) | Some(&0x0d) | Some(&0x20) => i += 1,
+            _ => break,
+        }
+    }
+    i
+}
+
+fn starts_with(units: &[u16], at: usize, word: &[u8]) -> bool {
+    let mut k = 0;
+    while k < word.len() {
+        match (units.get(at.saturating_add(k)), word.get(k)) {
+            (Some(&u), Some(&b)) => {
+                if u != b as u16 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        k += 1;
+    }
+    true
+}
+
+fn is_digit(unit: Option<&u16>) -> bool {
+    match unit {
+        Some(&u) => u >= 0x30 && u <= 0x39,
+        None => false,
+    }
+}
+
+/// The end of a JSON number at `at` (ECMA-404: `-`? int frac? exp?), or None.
+fn number_end(units: &[u16], at: usize) -> Option<usize> {
+    let length = units.len();
+    let mut i = at;
+    if i < length && units.get(i) == Some(&0x2d) {
+        i += 1;
+    }
+    if i >= length || !is_digit(units.get(i)) {
+        return None;
+    }
+    if units.get(i) == Some(&0x30) {
+        i += 1;
+    } else {
+        while i < length && is_digit(units.get(i)) {
+            i += 1;
+        }
+    }
+    if i < length && units.get(i) == Some(&0x2e) {
+        i += 1;
+        if i >= length || !is_digit(units.get(i)) {
+            return None;
+        }
+        while i < length && is_digit(units.get(i)) {
+            i += 1;
+        }
+    }
+    if i < length && (units.get(i) == Some(&0x65) || units.get(i) == Some(&0x45)) {
+        i += 1;
+        if i < length && (units.get(i) == Some(&0x2b) || units.get(i) == Some(&0x2d)) {
+            i += 1;
+        }
+        if i >= length || !is_digit(units.get(i)) {
+            return None;
+        }
+        while i < length && is_digit(units.get(i)) {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+/// A JSON string at `at` (which is its opening quote): its value and the index past its closing quote.
+fn read_string(units: &[u16], at: usize) -> Option<(Vec<u16>, usize)> {
+    let length = units.len();
+    let mut out: Vec<u16> = Vec::new();
+    let mut i = at.checked_add(1)?;
+    while i < length {
+        let unit = *units.get(i)?;
+        if unit == 0x22 {
+            return Some((out, i + 1));
+        }
+        if unit < 0x20 {
+            return None;
+        }
+        if unit != 0x5c {
+            out.push(unit);
+            i += 1;
+            continue;
+        }
+        let escaped = *units.get(i + 1)?;
+        let simple: Option<u16> = match escaped {
+            0x22 => Some(0x22),
+            0x5c => Some(0x5c),
+            0x2f => Some(0x2f),
+            0x62 => Some(0x08),
+            0x66 => Some(0x0c),
+            0x6e => Some(0x0a),
+            0x72 => Some(0x0d),
+            0x74 => Some(0x09),
+            _ => None,
+        };
+        if let Some(value) = simple {
+            out.push(value);
+            i += 2;
+            continue;
+        }
+        if escaped != 0x75 {
+            return None;
+        }
+        let d0 = hex_digit(units.get(i + 2))?;
+        let d1 = hex_digit(units.get(i + 3))?;
+        let d2 = hex_digit(units.get(i + 4))?;
+        let d3 = hex_digit(units.get(i + 5))?;
+        out.push(d0 * 4096 + d1 * 256 + d2 * 16 + d3);
+        i += 6;
+    }
+    None
+}
+
+/// The value of a hexadecimal digit.
+fn hex_digit(unit: Option<&u16>) -> Option<u16>
+    ensures { (d : ℕ) → result ≡ Some d → d < 16 }
+{
+    let digit = *unit?;
+    if digit >= 0x30 && digit <= 0x39 {
+        return Some(digit - 0x30);
+    }
+    if digit >= 0x61 && digit <= 0x66 {
+        return Some(digit - 0x61 + 10);
+    }
+    if digit >= 0x41 && digit <= 0x46 {
+        return Some(digit - 0x41 + 10);
+    }
+    None
+}
+
+/// An object's key at `at` (a string, then `:` with whitespace around): the key and the index of its value.
+fn read_key(units: &[u16], at: usize) -> Option<(Vec<u16>, usize)> {
+    if units.get(at) != Some(&0x22) {
+        return None;
+    }
+    let (key, after) = read_string(units, at)?;
+    let colon = skip_space(units, after);
+    if units.get(colon) != Some(&0x3a) {
+        return None;
+    }
+    Some((key, skip_space(units, colon + 1)))
+}

@@ -1,0 +1,310 @@
+//! The entries of Maps, Sets, WeakMaps and WeakSets (ECMA-262 §24): in insertion order, found by a hash of the key
+//! and compared by SameValueZero. A deletion leaves a hole, so that an iteration in progress goes on in order; the
+//! holes are dropped when they outnumber the entries, and the cursors of the iterations in progress move with the
+//! entries they stand before.
+
+use crate::heap::Heap;
+use crate::value::{self, Value};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The holes past which the entries are compacted, if they also outnumber the entries.
+pub const COMPACT_HOLES: usize = 32;
+
+#[derive(Drop)]
+pub struct Entries {
+    /// Each entry's key and value (undefined for a Set's), or a hole.
+    pub list: Vec<Option<(Value, Value)>>,
+    /// The positions in `list` of each hash's entries.
+    pub buckets: HashMap<u64, Vec<usize>>,
+    pub live: usize,
+    /// The position in `list` of each iteration in progress (an iterator's, or a forEach's), or None once its
+    /// slot is free.
+    pub cursors: Vec<Option<usize>>,
+}
+
+impl Entries {
+    pub fn new() -> Entries {
+        Entries { list: Vec::new(), buckets: HashMap::new(), live: 0, cursors: Vec::new() }
+    }
+
+    /// The position of `key`'s entry.
+    pub fn find(&self, heap: &Heap, key: Value) -> Option<usize> {
+        let positions = self.buckets.get(&hash(heap, key))?;
+        for &at in positions {
+            if let Some(Some((existing, _))) = self.list.get(at) {
+                if crate::convert::same_value_zero(heap, *existing, key) {
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+
+    /// The value of `key`'s entry.
+    pub fn get(&self, heap: &Heap, key: Value) -> Option<Value> {
+        let at = self.find(heap, key)?;
+        match self.list.get(at) {
+            Some(Some((_, value))) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Sets `key`'s value, appending an entry for a new key (with -0 made +0, §24.1.3.9 step 5): whether it
+    /// appended one.
+    pub fn set(&mut self, heap: &Heap, key: Value, value: Value) -> bool {
+        if let Some(at) = self.find(heap, key) {
+            if let Some(Some(entry)) = self.list.get_mut(at) {
+                entry.1 = value;
+            }
+            return false;
+        }
+        let stored = if key == Value::Number(value::NEGATIVE_ZERO_BITS) { Value::Number(value::ZERO_BITS) } else { key };
+        let at = self.list.len();
+        self.list.push(Some((stored, value)));
+        let h = hash(heap, stored);
+        match self.buckets.get_mut(&h) {
+            Some(positions) => positions.push(at),
+            None => {
+                let mut positions: Vec<usize> = Vec::new();
+                positions.push(at);
+                self.buckets.insert(h, positions);
+            }
+        }
+        self.live = self.live.saturating_add(1);
+        true
+    }
+
+    /// Removes `key`'s entry: whether there was one.
+    pub fn delete(&mut self, heap: &Heap, key: Value) -> bool {
+        let Some(at) = self.find(heap, key) else { return false };
+        let h = hash(heap, key);
+        if let Some(positions) = self.buckets.get_mut(&h) {
+            let mut i = 0;
+            while i < positions.len() {
+                if positions.get(i) == Some(&at) {
+                    positions.remove(i);
+                    break;
+                }
+                i += 1;
+            }
+            if positions.len() == 0 {
+                self.buckets.remove(&h);
+            }
+        }
+        if let Some(entry) = self.list.get_mut(at) {
+            *entry = None;
+        }
+        self.live = self.live.saturating_sub(1);
+        self.compact_if_sparse(heap);
+        true
+    }
+
+    /// Removes every entry; the iterations in progress go on from the entries added after.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.buckets = HashMap::new();
+        self.live = 0;
+        for cursor in self.cursors.iter_mut() {
+            if cursor.is_some() {
+                *cursor = Some(0);
+            }
+        }
+    }
+
+    /// Drops the holes when they outnumber the entries, moving each cursor to the entry it stood before.
+    fn compact_if_sparse(&mut self, heap: &Heap) {
+        let holes = self.list.len().saturating_sub(self.live);
+        if holes < COMPACT_HOLES || holes <= self.live {
+            return;
+        }
+        // The new position of each old one: the entries before it.
+        let mut before: Vec<usize> = Vec::new();
+        let mut kept: Vec<Option<(Value, Value)>> = Vec::new();
+        for entry in &self.list {
+            before.push(kept.len());
+            if entry.is_some() {
+                kept.push(*entry);
+            }
+        }
+        let end = kept.len();
+        for cursor in self.cursors.iter_mut() {
+            if let Some(at) = *cursor {
+                *cursor = Some(match before.get(at) {
+                    Some(&moved) => moved,
+                    None => end,
+                });
+            }
+        }
+        self.list = kept;
+        self.rebuild_buckets(heap);
+    }
+
+    /// After the collector dropped a weak collection's dead entries: the holes go, and the buckets are rebuilt.
+    /// A weak collection's keys are objects and symbols, whose hashes are their identities.
+    pub fn drop_holes_of_weak(&mut self) {
+        let mut kept: Vec<Option<(Value, Value)>> = Vec::new();
+        for entry in &self.list {
+            if entry.is_some() {
+                kept.push(*entry);
+            }
+        }
+        self.list = kept;
+        self.buckets = HashMap::new();
+        let mut at = 0;
+        while at < self.list.len() {
+            if let Some(Some((key, _))) = self.list.get(at) {
+                let h = identity_hash(*key);
+                match self.buckets.get_mut(&h) {
+                    Some(positions) => positions.push(at),
+                    None => {
+                        let mut positions: Vec<usize> = Vec::new();
+                        positions.push(at);
+                        self.buckets.insert(h, positions);
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+
+    /// The buckets of the entries as they now stand.
+    pub fn rebuild_buckets(&mut self, heap: &Heap) {
+        self.buckets = HashMap::new();
+        let mut at = 0;
+        while at < self.list.len() {
+            if let Some(Some((key, _))) = self.list.get(at) {
+                let h = hash(heap, *key);
+                match self.buckets.get_mut(&h) {
+                    Some(positions) => positions.push(at),
+                    None => {
+                        let mut positions: Vec<usize> = Vec::new();
+                        positions.push(at);
+                        self.buckets.insert(h, positions);
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+
+    /// A cursor at the first entry: its slot.
+    pub fn open_cursor(&mut self) -> usize {
+        let mut i = 0;
+        while i < self.cursors.len() {
+            if let Some(slot) = self.cursors.get_mut(i) {
+                if slot.is_none() {
+                    *slot = Some(0);
+                    return i;
+                }
+            }
+            i += 1;
+        }
+        self.cursors.push(Some(0));
+        self.cursors.len() - 1
+    }
+
+    pub fn close_cursor(&mut self, cursor: usize) {
+        if let Some(slot) = self.cursors.get_mut(cursor) {
+            *slot = None;
+        }
+    }
+
+    /// The next entry at or after the cursor, which moves past it; None once the entries are done.
+    pub fn advance(&mut self, cursor: usize) -> Option<(Value, Value)> {
+        let mut at = match self.cursors.get(cursor) {
+            Some(&Some(at)) => at,
+            _ => return None,
+        };
+        while at < self.list.len() {
+            let entry = match self.list.get(at) {
+                Some(entry) => *entry,
+                None => None,
+            };
+            at += 1;
+            if let Some(found) = entry {
+                if let Some(slot) = self.cursors.get_mut(cursor) {
+                    *slot = Some(at);
+                }
+                return Some(found);
+            }
+        }
+        if let Some(slot) = self.cursors.get_mut(cursor) {
+            *slot = Some(at);
+        }
+        None
+    }
+
+    /// The bytes the entries take, for the heap budget.
+    pub fn bytes(&self) -> usize {
+        self.list.len().saturating_mul(40).saturating_add(self.cursors.len().saturating_mul(16)).saturating_add(64)
+    }
+
+    /// Every key and value, for the collector of a Map or a Set.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for entry in &self.list {
+            if let Some((key, value)) = entry {
+                out.push(*key);
+                out.push(*value);
+            }
+        }
+    }
+}
+
+/// The hash of a key under SameValueZero: a number's value (one NaN, one zero), a string's or BigInt's contents,
+/// any other value's identity.
+pub fn hash(heap: &Heap, key: Value) -> u64 {
+    match key {
+        Value::Undefined => 1,
+        Value::Null => 2,
+        Value::Boolean(b) => if b { 3 } else { 4 },
+        Value::Number(bits) => {
+            let canonical = if value::is_nan(bits) {
+                value::NAN_BITS
+            } else if bits == value::NEGATIVE_ZERO_BITS {
+                value::ZERO_BITS
+            } else {
+                bits
+            };
+            mix(canonical ^ 0x5bd1_e995)
+        }
+        Value::String(r) => match heap.string(r) {
+            Some(units) => {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &unit in units {
+                    h = (h ^ unit as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            }
+            None => 0,
+        },
+        Value::BigInt(r) => match crate::bigint::get(heap, r) {
+            Some(big) => {
+                let digits = js_bigint::to_string(big, 16);
+                let mut h: u64 = 0x8422_2325_cbf2_9ce4;
+                for &digit in &digits {
+                    h = (h ^ digit as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            }
+            None => 0,
+        },
+        Value::Symbol(_) | Value::Object(_) => identity_hash(key),
+        _ => 5,
+    }
+}
+
+/// The hash of a symbol or an object: its identity.
+fn identity_hash(key: Value) -> u64 {
+    match key {
+        Value::Symbol(r) => mix(0x1000_0000_0000 ^ r as u64),
+        Value::Object(r) => mix(0x2000_0000_0000 ^ r as u64),
+        _ => 5,
+    }
+}
+
+fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    let b = (a ^ (a >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    b ^ (b >> 33)
+}

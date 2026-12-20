@@ -1,0 +1,203 @@
+//! The Error constructor and Error.prototype, the NativeError constructors and AggregateError (ECMA-262 §20.5).
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::argument;
+use crate::object::Kind;
+use crate::ordinary::Descriptor;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorFn {
+    /// Error and each NativeError: the constructor of the instances whose prototype is the intrinsic.
+    Constructor(Intrinsic),
+    Aggregate,
+    IsError,
+    ToString,
+}
+
+pub fn is_constructor(f: ErrorFn) -> bool {
+    match f {
+        ErrorFn::Constructor(_) | ErrorFn::Aggregate => true,
+        _ => false,
+    }
+}
+
+impl Agent {
+    /// Makes %Error%, the NativeError constructors and %AggregateError%, with their prototypes' links.
+    pub fn install_error(&mut self) -> Completion<()> {
+        let error_prototype = self.intrinsic(Intrinsic::ErrorPrototype);
+        let error = self.install_constructor(Builtin::Error(ErrorFn::Constructor(Intrinsic::ErrorPrototype)), 1, b"Error",
+            error_prototype)?;
+        self.set_intrinsic(Intrinsic::Error, error);
+        self.method(error, b"isError", Builtin::Error(ErrorFn::IsError), 1)?;
+        self.method(error_prototype, b"toString", Builtin::Error(ErrorFn::ToString), 0)?;
+        let natives: [(Intrinsic, &[u8]); 6] = [
+            (Intrinsic::EvalErrorPrototype, b"EvalError"),
+            (Intrinsic::RangeErrorPrototype, b"RangeError"),
+            (Intrinsic::ReferenceErrorPrototype, b"ReferenceError"),
+            (Intrinsic::SyntaxErrorPrototype, b"SyntaxError"),
+            (Intrinsic::TypeErrorPrototype, b"TypeError"),
+            (Intrinsic::UriErrorPrototype, b"URIError"),
+        ];
+        for &(prototype, name) in &natives {
+            let p = self.intrinsic(prototype);
+            let constructor = self.install_constructor(Builtin::Error(ErrorFn::Constructor(prototype)), 1, name, p)?;
+            // A NativeError constructor's [[Prototype]] is %Error% (§20.5.6.2).
+            let Value::Object(c) = constructor else { return Err(Abrupt::Defect) };
+            if let Some(object) = self.heap.object_mut(c) {
+                object.prototype = error;
+            }
+        }
+        let aggregate_prototype = self.intrinsic(Intrinsic::AggregateErrorPrototype);
+        let aggregate = self.install_constructor(Builtin::Error(ErrorFn::Aggregate), 2, b"AggregateError", aggregate_prototype)?;
+        let Value::Object(a) = aggregate else { return Err(Abrupt::Defect) };
+        if let Some(object) = self.heap.object_mut(a) {
+            object.prototype = error;
+        }
+        Ok(())
+    }
+
+    pub fn call_error(&mut self, f: ErrorFn, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let target = if new_target == Value::Undefined { function } else { new_target };
+        match f {
+            ErrorFn::Constructor(prototype) => {
+                let o = self.create_from_constructor(target, prototype, Kind::Error, budget)?;
+                self.roots.push(Value::Object(o));
+                let made = self.error_fields(o, argument(arguments, 0), argument(arguments, 1), budget);
+                self.roots.pop();
+                made?;
+                Ok(Value::Object(o))
+            }
+            ErrorFn::Aggregate => {
+                let o = self.create_from_constructor(target, Intrinsic::AggregateErrorPrototype, Kind::Error, budget)?;
+                self.roots.push(Value::Object(o));
+                let made = self.aggregate_fields(o, arguments, budget);
+                self.roots.pop();
+                made?;
+                Ok(Value::Object(o))
+            }
+            ErrorFn::IsError => {
+                let Value::Object(o) = argument(arguments, 0) else { return Ok(Value::Boolean(false)) };
+                match self.heap.object(o) {
+                    Some(object) => Ok(Value::Boolean(match object.kind {
+                        Kind::Error => true,
+                        _ => false,
+                    })),
+                    None => Err(Abrupt::Defect),
+                }
+            }
+            ErrorFn::ToString => self.error_to_string(this, budget),
+        }
+    }
+
+    /// The message and cause of a new error (§20.5.1.1 steps 3 and 4, §20.5.8.1 InstallErrorCause).
+    fn error_fields(&mut self, o: Ref, message: Value, options: Value, budget: u32) -> Completion<()> {
+        if message != Value::Undefined {
+            let text = self.to_string(message, budget)?;
+            let key = self.key(b"message")?;
+            self.define_property_or_throw(o, key, Descriptor::data(text, true, false, true), budget)?;
+        }
+        if let Value::Object(options_object) = options {
+            let cause_key = self.key(b"cause")?;
+            if self.has_property(options_object, cause_key, budget)? {
+                let cause = self.get(options_object, cause_key, options, budget)?;
+                self.define_property_or_throw(o, cause_key, Descriptor::data(cause, true, false, true), budget)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// AggregateError (§20.5.7.1.1): the message and cause, then the errors' list as an array.
+    fn aggregate_fields(&mut self, o: Ref, arguments: &[Value], budget: u32) -> Completion<()> {
+        self.error_fields(o, argument(arguments, 1), argument(arguments, 2), budget)?;
+        let list = self.iterable_to_list(argument(arguments, 0), budget)?;
+        let base = self.roots.len();
+        self.roots.extend_from_slice(&list);
+        let array = self.create_array_from_list(&list, budget);
+        self.roots.truncate(base);
+        let array = array?;
+        let key = self.key(b"errors")?;
+        self.define_property_or_throw(o, key, Descriptor::data(array, true, false, true), budget)
+    }
+
+    /// IteratorToList(GetIterator(value, sync)) (§7.4.12): what an iterable yields; the values are rooted until
+    /// the list is returned.
+    pub fn iterable_to_list(&mut self, value: Value, budget: u32) -> Completion<Vec<Value>> {
+        let (iterator, next) = self.get_iterator(value, budget)?;
+        let base = self.roots.len();
+        self.roots.push(iterator);
+        self.roots.push(next);
+        let mut list: Vec<Value> = Vec::new();
+        let mut steps: u64 = 0;
+        let mut result: Completion<()> = Err(Abrupt::Fuel);
+        while steps < crate::run::MAX_TICKS {
+            steps += 1;
+            if let Err(abrupt) = self.charge(1) {
+                result = Err(abrupt);
+                break;
+            }
+            match self.iterator_step(iterator, next, budget) {
+                Ok(Some(item)) => {
+                    self.roots.push(item);
+                    list.push(item);
+                }
+                Ok(None) => {
+                    result = Ok(());
+                    break;
+                }
+                Err(abrupt) => {
+                    result = Err(abrupt);
+                    break;
+                }
+            }
+        }
+        self.roots.truncate(base);
+        result?;
+        Ok(list)
+    }
+
+    /// Error.prototype.toString (§20.5.3.4).
+    fn error_to_string(&mut self, this: Value, budget: u32) -> Completion<Value> {
+        let Value::Object(o) = this else {
+            return Err(self.error(ErrorKind::Type, b"Error.prototype.toString called on non-object"));
+        };
+        let name_key = self.key(b"name")?;
+        let name = self.get(o, name_key, this, budget)?;
+        let name = if name == Value::Undefined { self.ascii(b"Error")? } else { self.to_string(name, budget)? };
+        self.roots.push(name);
+        let message_key = self.key(b"message")?;
+        let message = self.get(o, message_key, this, budget);
+        let message = match message {
+            Ok(Value::Undefined) => self.ascii(b""),
+            Ok(value) => self.to_string(value, budget),
+            Err(abrupt) => Err(abrupt),
+        };
+        self.roots.pop();
+        let message = message?;
+        let (Value::String(n), Value::String(m)) = (name, message) else { return Err(Abrupt::Defect) };
+        let name_units = match self.heap.string(n) {
+            Some(units) => units.to_vec(),
+            None => return Err(Abrupt::Defect),
+        };
+        let message_units = match self.heap.string(m) {
+            Some(units) => units.to_vec(),
+            None => return Err(Abrupt::Defect),
+        };
+        if name_units.len() == 0 {
+            return Ok(message);
+        }
+        if message_units.len() == 0 {
+            return Ok(name);
+        }
+        let mut text: Vec<u16> = name_units;
+        text.push(0x3a);
+        text.push(0x20);
+        text.extend_from_slice(&message_units);
+        self.string(&text)
+    }
+}
