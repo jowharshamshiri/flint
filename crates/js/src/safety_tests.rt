@@ -1,0 +1,152 @@
+//! The engine's safety tests (docs/specification.md §15 T02, T08): a task past its fuel, a recursion past the
+//! activation limit and an allocation past the heap budget each stop with their defined error and leave the agent
+//! able to run the next task; malformed source fails cleanly; cyclic garbage is collected; and the activation
+//! limit is exact at every depth around it.
+
+use crate::agent::{Abrupt, MAX_ACTIVATIONS};
+use crate::atom::index_text;
+use crate::heap::HEAP_LIMIT;
+use crate::realm::Intrinsic;
+use crate::testing::{agent, is_error, is_text, number, run, value};
+use crate::value::Value;
+use std::vec::Vec;
+
+#[test]
+#[partial]
+fn a_tight_loop_stops_when_its_fuel_runs_out() {
+    let mut a = agent();
+    let outcome = run(&mut a, b"var caught = false; try { while (true) {} } catch (e) { caught = true; }");
+    assert!(outcome == Err(Abrupt::Fuel));
+    assert!(a.frames.len() == 0);
+    // No catch saw it, and the next task has its whole fuel.
+    assert!(value(&mut a, b"caught") == Value::Boolean(false));
+    assert!(value(&mut a, b"var n = 0; for (var i = 0; i < 1000; i++) n += i; n") == number(499_500));
+}
+
+#[test]
+#[partial]
+fn an_endless_tail_recursion_stops_when_its_fuel_runs_out() {
+    let mut a = agent();
+    let outcome = run(&mut a, b"'use strict'; function f(n) { return f(n + 1); } f(0);");
+    assert!(outcome == Err(Abrupt::Fuel));
+    assert!(a.frames.len() == 0);
+    assert!(value(&mut a, b"1 + 1") == number(2));
+}
+
+#[test]
+#[partial]
+fn a_recursion_past_the_activation_limit_is_a_catchable_range_error() {
+    let mut a = agent();
+    value(&mut a, b"var caught; function deep() { return 1 + deep(); } try { deep(); } catch (e) { caught = e; }");
+    let caught = value(&mut a, b"caught");
+    assert!(is_error(&a, caught, Intrinsic::RangeErrorPrototype));
+    assert!(a.frames.len() == 0);
+    // The same recursion through a getter, which runs as a nested loop of its own.
+    value(&mut a, b"var o = { get x() { return 1 + this.x; } }; var again; try { o.x; } catch (e) { again = e; }");
+    let again = value(&mut a, b"again");
+    assert!(is_error(&a, again, Intrinsic::RangeErrorPrototype));
+    assert!(value(&mut a, b"function shallow(n) { return n === 0 ? 0 : 1 + shallow(n - 1); } shallow(100)") == number(100));
+}
+
+/// A script that calls a non-tail recursion `n` activations deep from its top level.
+#[partial]
+fn recursion(n: u32) -> Vec<u8> {
+    let mut source: Vec<u8> = Vec::new();
+    source.extend_from_slice(b"function f(k) { return k === 0 ? 0 : 1 + f(k - 1); } f(");
+    let digits = index_text(n);
+    for &unit in &digits {
+        if unit < 0x80 {
+            source.push(unit as u8);
+        }
+    }
+    source.extend_from_slice(b" - 1);");
+    source
+}
+
+#[test]
+#[partial]
+fn the_activation_limit_counts_every_activation_exactly() {
+    // The script's own code is an activation: a recursion of `n` activations runs if n + 1 <= MAX_ACTIVATIONS.
+    let mut a = agent();
+    let mut depths: Vec<u32> = Vec::new();
+    for &n in &[1u32, 2, 17, 255, 511, 1000, 1020, 1021, 1022, 1023] {
+        depths.push(n);
+    }
+    let mut n: u32 = 1024;
+    while n <= 1030 {
+        depths.push(n);
+        n += 1;
+    }
+    for &depth in &depths {
+        let source = recursion(depth);
+        let outcome = run(&mut a, &source);
+        if (depth as u64) + 1 <= MAX_ACTIVATIONS as u64 {
+            assert!(outcome == Ok(number((depth as u64).saturating_sub(1))));
+        } else {
+            match outcome {
+                Err(Abrupt::Throw(error)) => assert!(is_error(&a, error, Intrinsic::RangeErrorPrototype)),
+                _ => panic!("a RangeError"),
+            }
+        }
+        assert!(a.frames.len() == 0);
+        assert!(a.roots.len() == 0);
+    }
+}
+
+#[test]
+#[partial]
+fn an_allocation_past_the_heap_budget_stops_the_task_and_its_garbage_is_reclaimed() {
+    let mut a = agent();
+    let outcome = run(&mut a, b"var caught = 0; var keep = {}; var i = 0; try { while (true) { keep[i] = { i: i, next: keep[i - 1] }; i++; } } catch (e) { caught = 1; }");
+    assert!(outcome == Err(Abrupt::Heap));
+    assert!(a.frames.len() == 0);
+    assert!(a.heap.bytes <= HEAP_LIMIT);
+    // While the objects are reachable, a task that allocates stops too; one that does not runs. No catch saw it.
+    assert!(run(&mut a, b"'' + i") == Err(Abrupt::Heap));
+    assert!(value(&mut a, b"keep = null; caught") == number(0));
+    // Once they are unreachable, the next task has the heap again.
+    assert!(value(&mut a, b"var o = {}; for (var j = 0; j < 100000; j++) o[j] = { j: j }; o[99999].j") == number(99_999));
+}
+
+#[test]
+#[partial]
+fn malformed_source_is_a_syntax_error_and_changes_nothing() {
+    let mut a = agent();
+    let before = a.units.len();
+    match run(&mut a, b"var x = ;") {
+        Err(Abrupt::Throw(error)) => assert!(is_error(&a, error, Intrinsic::SyntaxErrorPrototype)),
+        _ => panic!("a SyntaxError"),
+    }
+    match a.parse_module(b"export { undeclared };") {
+        Err(Abrupt::Throw(error)) => assert!(is_error(&a, error, Intrinsic::SyntaxErrorPrototype)),
+        _ => panic!("a SyntaxError"),
+    }
+    match run(&mut a, b"\xff\xfe") {
+        Err(Abrupt::Throw(error)) => assert!(is_error(&a, error, Intrinsic::SyntaxErrorPrototype)),
+        _ => panic!("a SyntaxError"),
+    }
+    assert!(a.units.len() == before);
+    assert!(a.modules.len() == 0);
+    let kind = value(&mut a, b"typeof x");
+    assert!(is_text(&a, kind, b"undefined"));
+}
+
+#[test]
+#[partial]
+fn cyclic_garbage_is_collected_as_the_program_runs() {
+    // Two million cycles of two objects: far more than the heap holds unless the unreachable ones are collected.
+    let mut a = agent();
+    let source = b"var last; for (var i = 0; i < 2000000; i++) { var x = { n: i }; var y = { x: x }; x.y = y; last = y; } last.x.n";
+    assert!(value(&mut a, source) == number(1_999_999));
+    assert!(a.heap.bytes <= HEAP_LIMIT);
+}
+
+#[test]
+#[partial]
+fn garbage_is_collected_before_a_heap_mostly_live_runs_out() {
+    // About 96 MiB stays live; then the garbage made is several times the room left in the budget.
+    let mut a = agent();
+    value(&mut a, b"var big = {}; for (var i = 0; i < 500000; i++) big[i] = { i: i };");
+    assert!(a.heap.bytes > HEAP_LIMIT / 2 + HEAP_LIMIT / 8);
+    assert!(value(&mut a, b"for (var j = 0; j < 1000000; j++) { var t = { j: j }; } big[499999].i + j") == number(1_499_999));
+}

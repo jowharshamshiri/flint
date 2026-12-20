@@ -1,0 +1,1674 @@
+//! Modules (ECMA-262 §16.2.1): Source Text Module Records and synthetic ones, the loading of their graphs through
+//! the host (LoadRequestedModules, FinishLoadingImportedModule), linking (Link, InitializeEnvironment,
+//! ResolveExport, GetExportedNames), module namespace exotic objects (§10.4.6), evaluation with top-level await
+//! (Evaluate, ExecuteAsyncModule and the async module execution steps), `import.meta` (§13.3.12.1) and `import()`
+//! (§13.3.10.1 EvaluateImportCall, ContinueDynamicImport).
+//!
+//! The host loads modules. Each module the engine needs becomes a `LoadRequest` (HostLoadImportedModule's
+//! arguments) that the host takes with `take_requests`. The host answers each, in its own time, with `finish_load`
+//! (FinishLoadingImportedModule): a module it parsed with `parse_module` or made with `default_export_module`, which
+//! it must give again for the same specifier and attributes from the same referrer, or the error to throw. The host
+//! keeps its module map; the engine keeps the records. `run_module` loads, links and evaluates a module the host
+//! parsed, as `import()` of it does, and gives the promise that settles once it is evaluated.
+//!
+//! A module's environment is made when it is parsed: the environment of its vars and functions (the module scope)
+//! around the environment of its lexical declarations and imports, which its code runs in. InitializeEnvironment
+//! fills it. An import binding is a slot holding `Value::Indirect` to the slot of the binding it resolves to, which
+//! every read of a slot follows, so the binding is live and in its TDZ while the exporter's is.
+//!
+//! The graph algorithms walk with explicit stacks instead of native recursion, so that no graph, however deep,
+//! exhausts the native stack; each of their steps costs a step of fuel.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::atom::{Atom, Key};
+use crate::builtin::Builtin;
+use crate::env::Environment;
+use crate::object::{Graph, Kind, Namespace, Target};
+use crate::ordinary::Descriptor;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::run::MAX_TICKS;
+use crate::value::{Ref, Value};
+use js_bytecode::{Export, Place};
+use js_compiler::Goal;
+use js_parser::Goals;
+use std::vec::Vec;
+
+/// [[Status]] of a Cyclic Module Record (§16.2.1.6, table 46).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    New,
+    Unlinked,
+    Linking,
+    Linked,
+    Evaluating,
+    EvaluatingAsync,
+    Evaluated,
+}
+
+/// [[AsyncEvaluationOrder]]: unset, the order in which the module became async, or done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AsyncOrder {
+    Unset,
+    Order(u64),
+    Done,
+}
+
+/// A named export entry (§16.2.1.7, table 50) with its names as atoms: a local export's name and binding, or an
+/// indirect export's name, request and imported name (None for `export * as name from`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportEntry {
+    Local(Atom, Place),
+    Indirect(Atom, u32, Option<Atom>),
+}
+
+/// An import entry (table 49): its request, the name it imports (None for a namespace import), and its binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImportEntry {
+    pub request: u32,
+    pub name: Option<Atom>,
+    pub place: Place,
+}
+
+/// A ModuleRequest Record (§16.2.1.3): the specifier and the import attributes as (key, value) strings.
+#[derive(Clone, Drop)]
+pub struct ModuleRequest {
+    pub specifier: Vec<u16>,
+    pub attributes: Vec<(Vec<u16>, Vec<u16>)>,
+}
+
+/// A module record: a Source Text Module Record (with its unit), or a synthetic one (no unit), which is evaluated
+/// from its making and exports its one binding as "default".
+#[derive(Drop)]
+pub struct ModuleRecord {
+    pub unit: Option<u32>,
+    pub status: Status,
+    /// [[Environment]]: the environment of the lexical declarations and imports, which the code runs in.
+    pub environment: Value,
+    /// The environment of the vars and functions, around `environment`.
+    pub variables: Value,
+    /// [[Namespace]], or undefined until made.
+    pub namespace: Value,
+    /// [[EvaluationError]].
+    pub error: Option<Value>,
+    pub dfs_index: u32,
+    pub dfs_ancestor: u32,
+    /// [[RequestedModules]], and [[LoadedModules]] by request.
+    pub requests: Vec<ModuleRequest>,
+    pub loaded: Vec<Option<u32>>,
+    pub imports: Vec<ImportEntry>,
+    pub exports: Vec<ExportEntry>,
+    /// [[StarExportEntries]]: the request of each `export * from`.
+    pub stars: Vec<u32>,
+    /// The function declarations that InitializeEnvironment instantiates: each binding and its code.
+    pub functions: Vec<(Place, u32)>,
+    pub cycle_root: Option<u32>,
+    pub has_tla: bool,
+    pub async_order: AsyncOrder,
+    /// [[TopLevelCapability]]'s promise, or undefined.
+    pub capability: Value,
+    pub async_parents: Vec<u32>,
+    pub pending: u32,
+    /// [[ImportMeta]], or undefined until made.
+    pub meta: Value,
+}
+
+impl ModuleRecord {
+    /// Every value the record refers to, for the collector.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.push(self.environment);
+        out.push(self.variables);
+        out.push(self.namespace);
+        if let Some(error) = self.error {
+            out.push(error);
+        }
+        out.push(self.capability);
+        out.push(self.meta);
+    }
+}
+
+/// What a script's, module's or realm's code imports from: the referrer of HostLoadImportedModule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Referrer {
+    /// A Script Record: the unit of the script.
+    Script(u32),
+    Module(u32),
+    /// The current Realm Record, when no script or module is active.
+    Realm,
+}
+
+/// What a load continues: a graph's loading (a GraphLoadingState object), or an import()'s promise.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Payload {
+    Graph(Value),
+    Dynamic(Value),
+}
+
+/// A load the host has not finished: its referrer, the request's index among a referring module's requests
+/// (None for an import()), and what it continues.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Load {
+    pub referrer: Referrer,
+    pub request: Option<u32>,
+    pub payload: Payload,
+}
+
+/// A module the host is asked to load (HostLoadImportedModule): the id `finish_load` answers, the referrer, and
+/// the request.
+#[derive(Clone, Drop)]
+pub struct LoadRequest {
+    pub id: u64,
+    pub referrer: Referrer,
+    pub request: ModuleRequest,
+}
+
+/// What ResolveExport finds (§16.2.1.7.2.2): nothing, an ambiguity, or a ResolvedBinding of a module's binding or
+/// namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Null,
+    Ambiguous,
+    Binding(u32, Place),
+    Namespace(u32),
+}
+
+/// A call of ResolveExport waiting on its star exports: the module, the name, the next star export entry to try
+/// and the resolution found so far.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Resolving {
+    module: u32,
+    name: Atom,
+    next: usize,
+    found: Resolution,
+}
+
+/// How a call of ResolveExport starts: with its answer, by resolving another (module, name) in its place, or by
+/// trying its star exports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Answer(Resolution),
+    Instead(u32, Atom),
+    Stars,
+}
+
+/// Whether the host supports an import attribute key (HostGetSupportedImportAttributes): `type`, as HTML does.
+pub fn attribute_supported(key: &[u16]) -> bool {
+    key.len() == 4 && key.get(0) == Some(&0x74) && key.get(1) == Some(&0x79) && key.get(2) == Some(&0x70)
+        && key.get(3) == Some(&0x65)
+}
+
+/// Whether two UTF-16 strings are in code unit order, `a` first or equal.
+fn units_ordered(a: &[u16], b: &[u16]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let (Some(&x), Some(&y)) = (a.get(i), b.get(i)) else { return true };
+        if x != y {
+            return x < y;
+        }
+        i += 1;
+    }
+    a.len() <= b.len()
+}
+
+/// A module's index as a builtin captures it, and back.
+fn module_value(m: u32) -> Value {
+    Value::Number(crate::value::from_u32(m))
+}
+
+fn module_of(value: Value) -> Completion<u32> {
+    let Value::Number(bits) = value else { return Err(Abrupt::Defect) };
+    match crate::value::to_i64_exact(bits) {
+        Some(n) => {
+            if n < 0 || n > u32::MAX as i64 {
+                return Err(Abrupt::Defect);
+            }
+            Ok(n as u32)
+        }
+        None => Err(Abrupt::Defect),
+    }
+}
+
+impl Agent {
+    // ---- Records
+
+    fn record(&self, m: u32) -> Completion<&ModuleRecord> {
+        match self.modules.get(m as usize) {
+            Some(record) => Ok(record),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    fn record_mut(&mut self, m: u32) -> Completion<&mut ModuleRecord> {
+        match self.modules.get_mut(m as usize) {
+            Some(record) => Ok(record),
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The value of a thrown error, from the Abrupt that `error` gives; a limit stays a limit.
+    fn thrown(&mut self, abrupt: Abrupt) -> Completion<Value> {
+        match abrupt {
+            Abrupt::Throw(value) => Ok(value),
+            limit => Err(limit),
+        }
+    }
+
+    /// The atom of a unit's string.
+    fn unit_atom(&mut self, unit: u32, id: u32) -> Completion<Atom> {
+        let text = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.strings.get(id as usize) {
+                Some(text) => text.clone(),
+                None => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        match self.atoms.intern(&text) {
+            Some(atom) => Ok(atom),
+            None => Err(Abrupt::Heap),
+        }
+    }
+
+    fn unit_text(&self, unit: u32, id: u32) -> Completion<Vec<u16>> {
+        match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.unit.strings.get(id as usize) {
+                Some(text) => Ok(text.clone()),
+                None => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// ParseModule (§16.2.1.7.1) of `source`: the new module's index, or the SyntaxError to throw. Its environment
+    /// is made empty, for InitializeEnvironment to fill.
+    pub fn parse_module(&mut self, source: &[u8]) -> Completion<u32> {
+        let goals = Goals { module: true, strict: true, new_target: false, super_call: false, super_property: false, no_arguments: false };
+        let Some(m) = crate::heap::reference(self.modules.len()) else { return Err(Abrupt::Heap) };
+        let unit = self.load(source, goals, Goal::Module, true, Some(Referrer::Module(m)))?;
+        let (record, has_tla) = match self.units.get(unit as usize) {
+            Some(loaded) => match (&loaded.unit.module, loaded.unit.codes.get(0)) {
+                (Some(record), Some(code)) => (record.clone(), code.is_async),
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let mut requests: Vec<ModuleRequest> = Vec::new();
+        for request in &record.requests {
+            let specifier = self.unit_text(unit, request.specifier)?;
+            let mut attributes: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+            for &(key, value) in &request.attributes {
+                let key_text = self.unit_text(unit, key)?;
+                let value_text = self.unit_text(unit, value)?;
+                attributes.push((key_text, value_text));
+            }
+            requests.push(ModuleRequest { specifier, attributes });
+        }
+        let mut imports: Vec<ImportEntry> = Vec::new();
+        for import in &record.imports {
+            let name = match import.name {
+                Some(id) => Some(self.unit_atom(unit, id)?),
+                None => None,
+            };
+            imports.push(ImportEntry { request: import.request, name, place: import.place });
+        }
+        let mut exports: Vec<ExportEntry> = Vec::new();
+        let mut stars: Vec<u32> = Vec::new();
+        for export in &record.exports {
+            match *export {
+                Export::Local(name, place) => exports.push(ExportEntry::Local(self.unit_atom(unit, name)?, place)),
+                Export::Indirect(name, request, imported) => {
+                    let name_atom = self.unit_atom(unit, name)?;
+                    let imported_atom = match imported {
+                        Some(id) => Some(self.unit_atom(unit, id)?),
+                        None => None,
+                    };
+                    exports.push(ExportEntry::Indirect(name_atom, request, imported_atom));
+                }
+                Export::Star(request) => stars.push(request),
+            }
+        }
+        let global = self.intrinsic(Intrinsic::GlobalEnvironment);
+        let variables = self.new_scope(unit, record.var_scope, global)?;
+        let environment = self.new_scope(unit, record.lexical_scope, variables)?;
+        let mut loaded: Vec<Option<u32>> = Vec::new();
+        loaded.resize(requests.len(), None);
+        self.modules.push(ModuleRecord {
+            unit: Some(unit),
+            status: Status::New,
+            environment,
+            variables,
+            namespace: Value::Undefined,
+            error: None,
+            dfs_index: 0,
+            dfs_ancestor: 0,
+            requests,
+            loaded,
+            imports,
+            exports,
+            stars,
+            functions: record.functions.clone(),
+            cycle_root: None,
+            has_tla,
+            async_order: AsyncOrder::Unset,
+            capability: Value::Undefined,
+            async_parents: Vec::new(),
+            pending: 0,
+            meta: Value::Undefined,
+        });
+        Ok(m)
+    }
+
+    /// CreateDefaultExportSyntheticModule (§16.2.1.8.3): a module whose one export, "default", is `value` (a JSON
+    /// module's, ParseJSONModule). It is evaluated from its making: its binding holds the value its evaluation
+    /// steps would set, which no code can read before.
+    pub fn default_export_module(&mut self, value: Value) -> Completion<u32> {
+        let Some(m) = crate::heap::reference(self.modules.len()) else { return Err(Abrupt::Heap) };
+        let default_key = self.key(b"default")?;
+        let Key::String(name) = default_key else { return Err(Abrupt::Defect) };
+        let mut slots: Vec<Value> = Vec::new();
+        slots.push(value);
+        let environment = self.environment(Environment::Declarative {
+            unit: u32::MAX,
+            scope: u32::MAX,
+            slots,
+            added: Vec::new(),
+            outer: Value::Undefined,
+        })?;
+        let mut exports: Vec<ExportEntry> = Vec::new();
+        exports.push(ExportEntry::Local(name, Place { lexical: true, slot: 0 }));
+        self.modules.push(ModuleRecord {
+            unit: None,
+            status: Status::Evaluated,
+            environment,
+            variables: Value::Undefined,
+            namespace: Value::Undefined,
+            error: None,
+            dfs_index: 0,
+            dfs_ancestor: 0,
+            requests: Vec::new(),
+            loaded: Vec::new(),
+            imports: Vec::new(),
+            exports,
+            stars: Vec::new(),
+            functions: Vec::new(),
+            cycle_root: Some(m),
+            has_tla: false,
+            async_order: AsyncOrder::Unset,
+            capability: Value::Undefined,
+            async_parents: Vec::new(),
+            pending: 0,
+            meta: Value::Undefined,
+        });
+        Ok(m)
+    }
+
+    /// The module a request of `m` loaded (GetImportedModule, §16.2.1.9).
+    fn imported(&self, m: u32, request: u32) -> Completion<u32> {
+        match self.record(m)?.loaded.get(request as usize) {
+            Some(&Some(dependency)) => Ok(dependency),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    // ---- Loading
+
+    /// The modules the host is asked to load since it last took them.
+    pub fn take_requests(&mut self) -> Vec<LoadRequest> {
+        std::mem::replace(&mut self.requests, Vec::new())
+    }
+
+    /// HostLoadImportedModule (§16.2.1.10): asks the host for the module of `request` from `referrer`.
+    fn host_load(&mut self, referrer: Referrer, index: Option<u32>, request: ModuleRequest, payload: Payload) {
+        let id = self.next_load;
+        self.next_load = self.next_load.saturating_add(1);
+        self.loads.insert(id, crate::module::Load { referrer, request: index, payload });
+        self.requests.push(LoadRequest { id, referrer, request });
+    }
+
+    /// FinishLoadingImportedModule (§16.2.1.10.1): the host's answer to load `id`, a module or the throw of its
+    /// failure; then the graph's loading or the import() goes on. A load the host never asked of is a defect of
+    /// the host.
+    pub fn finish_load(&mut self, id: u64, result: Completion<u32>) -> Completion<()> {
+        self.begin_task();
+        let Some(load) = self.loads.remove(&id) else { return Err(Abrupt::Defect) };
+        let outcome = match result {
+            Ok(m) => {
+                if m as usize >= self.modules.len() {
+                    return Err(Abrupt::Defect);
+                }
+                if let (Referrer::Module(referrer), Some(index)) = (load.referrer, load.request) {
+                    let record = self.record_mut(referrer)?;
+                    match record.loaded.get_mut(index as usize) {
+                        Some(slot) => match *slot {
+                            Some(existing) => {
+                                if existing != m {
+                                    return Err(Abrupt::Defect);
+                                }
+                            }
+                            None => *slot = Some(m),
+                        },
+                        None => return Err(Abrupt::Defect),
+                    }
+                }
+                Ok(m)
+            }
+            Err(Abrupt::Throw(error)) => Err(error),
+            Err(limit) => return Err(limit),
+        };
+        match load.payload {
+            Payload::Graph(graph) => self.continue_module_loading(graph, outcome),
+            Payload::Dynamic(promise) => self.continue_dynamic_import(promise, outcome, true),
+        }
+    }
+
+    /// LoadRequestedModules (§16.2.1.6.1.1): the promise that settles once every module of `m`'s graph is loaded.
+    pub fn load_requested_modules(&mut self, m: u32) -> Completion<Value> {
+        let promise = self.new_promise()?;
+        let graph = Graph { promise, loading: true, pending: 1, visited: Vec::new() };
+        let state = Value::Object(self.object(Kind::Graph(graph), Value::Null)?);
+        self.inner_module_loading(state, m)?;
+        Ok(promise)
+    }
+
+    fn graph_mut(&mut self, state: Value) -> Completion<&mut Graph> {
+        let Value::Object(g) = state else { return Err(Abrupt::Defect) };
+        match self.heap.object_mut(g) {
+            Some(object) => match &mut object.kind {
+                Kind::Graph(graph) => Ok(graph),
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// InnerModuleLoading (§16.2.1.6.1.1.1) from `m`, over a stack of the modules still to visit.
+    fn inner_module_loading(&mut self, state: Value, m: u32) -> Completion<()> {
+        let mut work: Vec<u32> = Vec::new();
+        work.push(m);
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            let Some(module) = work.pop() else { return Ok(()) };
+            self.charge(1)?;
+            if !self.graph_mut(state)?.loading {
+                return Ok(());
+            }
+            let fresh = self.record(module)?.status == Status::New && !self.graph_mut(state)?.visited.contains(&module);
+            if fresh {
+                let count = self.record(module)?.requests.len();
+                let graph = self.graph_mut(state)?;
+                graph.visited.push(module);
+                let Some(more) = crate::heap::reference(count) else { return Err(Abrupt::Defect) };
+                graph.pending = match graph.pending.checked_add(more) {
+                    Some(pending) => pending,
+                    None => return Err(Abrupt::Defect),
+                };
+                self.grew(8)?;
+                let mut next: Vec<u32> = Vec::new();
+                let mut r: usize = 0;
+                while r < count {
+                    let (request, loaded) = match (self.record(module)?.requests.get(r), self.record(module)?.loaded.get(r)) {
+                        (Some(request), Some(&loaded)) => (request.clone(), loaded),
+                        _ => return Err(Abrupt::Defect),
+                    };
+                    let mut supported = true;
+                    for (key, _) in &request.attributes {
+                        if !attribute_supported(key) {
+                            supported = false;
+                        }
+                    }
+                    if !supported {
+                        let error = self.error(ErrorKind::Syntax, b"Unsupported import attribute");
+                        let error = self.thrown(error)?;
+                        self.fail_loading(state, error)?;
+                    } else if let Some(dependency) = loaded {
+                        next.push(dependency);
+                    } else {
+                        let Some(index) = crate::heap::reference(r) else { return Err(Abrupt::Defect) };
+                        self.host_load(Referrer::Module(module), Some(index), request, Payload::Graph(state));
+                    }
+                    if !self.graph_mut(state)?.loading {
+                        return Ok(());
+                    }
+                    r += 1;
+                }
+                // The loaded dependencies are visited in request order, each before the next.
+                let mut k = next.len();
+                while k > 0 {
+                    k -= 1;
+                    if let Some(&dependency) = next.get(k) {
+                        work.push(dependency);
+                    }
+                }
+            }
+            let graph = self.graph_mut(state)?;
+            if graph.pending == 0 {
+                return Err(Abrupt::Defect);
+            }
+            graph.pending -= 1;
+            if graph.pending == 0 {
+                graph.loading = false;
+                let visited = graph.visited.clone();
+                let promise = graph.promise;
+                for &loaded in &visited {
+                    let record = self.record_mut(loaded)?;
+                    if record.status == Status::New {
+                        record.status = Status::Unlinked;
+                    }
+                }
+                self.settle(promise, Value::Undefined, false)?;
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// ContinueModuleLoading (§16.2.1.6.1.1.2).
+    fn continue_module_loading(&mut self, state: Value, outcome: Result<u32, Value>) -> Completion<()> {
+        if !self.graph_mut(state)?.loading {
+            return Ok(());
+        }
+        match outcome {
+            Ok(m) => self.inner_module_loading(state, m),
+            Err(error) => self.fail_loading(state, error),
+        }
+    }
+
+    /// ContinueModuleLoading's failure (§16.2.1.6.1.1.2 step 3): the loading stops and its promise is rejected.
+    fn fail_loading(&mut self, state: Value, error: Value) -> Completion<()> {
+        let graph = self.graph_mut(state)?;
+        graph.loading = false;
+        let promise = graph.promise;
+        self.settle(promise, error, true)
+    }
+
+    /// ContinueDynamicImport (§13.3.10.2): once `m` is loaded, links and evaluates its graph in jobs and settles
+    /// `promise` with its namespace (or, for a module the host runs, undefined) or the error.
+    fn continue_dynamic_import(&mut self, promise: Value, outcome: Result<u32, Value>, namespace: bool) -> Completion<()> {
+        let m = match outcome {
+            Ok(m) => m,
+            Err(error) => return self.settle(promise, error, true),
+        };
+        let load_promise = self.load_requested_modules(m)?;
+        let on_rejected = self.builtin_function(Builtin::ImportRejected, &[promise], 1, b"")?;
+        let link_and_evaluate = self.builtin_function(Builtin::ImportLinkAndEvaluate,
+            &[module_value(m), promise, on_rejected, Value::Boolean(namespace)], 0, b"")?;
+        self.promise_then(load_promise, link_and_evaluate, on_rejected, (Value::Undefined, Value::Undefined, Value::Undefined))
+    }
+
+    /// Loads, links and evaluates the module `m` that the host parsed: the promise that is fulfilled with undefined
+    /// once it is evaluated, or rejected with the error of its loading, linking or evaluation.
+    pub fn run_module(&mut self, m: u32) -> Completion<Value> {
+        if m as usize >= self.modules.len() {
+            return Err(Abrupt::Defect);
+        }
+        self.begin_task();
+        let promise = self.new_promise()?;
+        self.continue_dynamic_import(promise, Ok(m), false)?;
+        Ok(promise)
+    }
+
+    /// The built-ins of module loading and evaluation, which capture what their abstract closures do.
+    pub fn call_module_builtin(&mut self, builtin: Builtin, captured: &[Value], argument: Value, budget: u32) -> Completion<Value> {
+        match builtin {
+            Builtin::ImportRejected => {
+                let Some(&promise) = captured.get(0) else { return Err(Abrupt::Defect) };
+                self.settle(promise, argument, true)?;
+            }
+            Builtin::ImportLinkAndEvaluate => {
+                let (Some(&module), Some(&promise), Some(&on_rejected), Some(&namespace)) =
+                    (captured.get(0), captured.get(1), captured.get(2), captured.get(3)) else { return Err(Abrupt::Defect) };
+                let m = module_of(module)?;
+                match self.link(m) {
+                    Ok(()) => {}
+                    Err(Abrupt::Throw(error)) => {
+                        self.settle(promise, error, true)?;
+                        return Ok(Value::Undefined);
+                    }
+                    Err(limit) => return Err(limit),
+                }
+                let evaluate_promise = self.evaluate(m, budget)?;
+                let on_fulfilled = self.builtin_function(Builtin::ImportFulfilled, &[module, promise, namespace], 0, b"")?;
+                self.promise_then(evaluate_promise, on_fulfilled, on_rejected, (Value::Undefined, Value::Undefined, Value::Undefined))?;
+            }
+            Builtin::ImportFulfilled => {
+                let (Some(&module), Some(&promise), Some(&namespace)) = (captured.get(0), captured.get(1), captured.get(2)) else {
+                    return Err(Abrupt::Defect);
+                };
+                let value = if namespace == Value::Boolean(true) {
+                    self.get_module_namespace(module_of(module)?)?
+                } else {
+                    Value::Undefined
+                };
+                self.resolve_promise(promise, value, budget)?;
+            }
+            Builtin::ModuleFulfilled => {
+                let Some(&module) = captured.get(0) else { return Err(Abrupt::Defect) };
+                self.async_module_fulfilled(module_of(module)?, budget)?;
+            }
+            Builtin::ModuleRejected => {
+                let Some(&module) = captured.get(0) else { return Err(Abrupt::Defect) };
+                self.async_module_rejected(module_of(module)?, argument)?;
+            }
+            _ => return Err(Abrupt::Defect),
+        }
+        Ok(Value::Undefined)
+    }
+
+    // ---- Linking
+
+    /// Link (§16.2.1.6.1.2): links the graph of `m`, or throws its SyntaxError, leaving the modules it was linking
+    /// unlinked.
+    pub fn link(&mut self, m: u32) -> Completion<()> {
+        let mut stack: Vec<u32> = Vec::new();
+        let result = self.inner_module_linking(m, &mut stack);
+        if let Err(abrupt) = result {
+            for &linking in &stack {
+                let record = self.record_mut(linking)?;
+                if record.status != Status::Linking {
+                    return Err(Abrupt::Defect);
+                }
+                record.status = Status::Unlinked;
+            }
+            return Err(abrupt);
+        }
+        Ok(())
+    }
+
+    /// InnerModuleLinking (§16.2.1.6.1.2.1) from `m`: a depth-first walk with an explicit stack of (module, next
+    /// request) frames, which finds the strongly connected components as Tarjan's algorithm does.
+    fn inner_module_linking(&mut self, m: u32, stack: &mut Vec<u32>) -> Completion<()> {
+        let mut index: u32 = 0;
+        let mut frames: Vec<(u32, usize)> = Vec::new();
+        if !self.enter_linking(m, stack, &mut index)? {
+            return Ok(());
+        }
+        frames.push((m, 0));
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            let Some(&(module, next)) = frames.last() else { return Ok(()) };
+            if next < self.record(module)?.requests.len() {
+                if let Some(frame) = frames.last_mut() {
+                    frame.1 = next + 1;
+                }
+                let Some(request) = crate::heap::reference(next) else { return Err(Abrupt::Defect) };
+                let required = self.imported(module, request)?;
+                if self.enter_linking(required, stack, &mut index)? {
+                    frames.push((required, 0));
+                } else {
+                    self.linked_dependency(module, required)?;
+                }
+                continue;
+            }
+            self.initialize_environment(module)?;
+            let record = self.record(module)?;
+            if record.dfs_ancestor > record.dfs_index {
+                return Err(Abrupt::Defect);
+            }
+            if record.dfs_ancestor == record.dfs_index {
+                // The strongly connected component of `module` is linked: the stack down to it.
+                let mut left = stack.len();
+                while left > 0 {
+                    left -= 1;
+                    let Some(required) = stack.pop() else { return Err(Abrupt::Defect) };
+                    self.record_mut(required)?.status = Status::Linked;
+                    if required == module {
+                        break;
+                    }
+                }
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                self.linked_dependency(parent, module)?;
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// The start of InnerModuleLinking of `m`: false if it returns at once (a synthetic module, or one linking or
+    /// linked), else true once it is marked linking and on the stack.
+    fn enter_linking(&mut self, m: u32, stack: &mut Vec<u32>, index: &mut u32) -> Completion<bool> {
+        let record = self.record_mut(m)?;
+        if record.unit.is_none() {
+            return Ok(false);
+        }
+        match record.status {
+            Status::Linking | Status::Linked | Status::EvaluatingAsync | Status::Evaluated => return Ok(false),
+            Status::Unlinked => {}
+            _ => return Err(Abrupt::Defect),
+        }
+        record.status = Status::Linking;
+        record.dfs_index = *index;
+        record.dfs_ancestor = *index;
+        *index = match index.checked_add(1) {
+            Some(next) => next,
+            None => return Err(Abrupt::Defect),
+        };
+        stack.push(m);
+        Ok(true)
+    }
+
+    /// The step of InnerModuleLinking after a dependency's: a dependency still linking lowers the ancestor index.
+    fn linked_dependency(&mut self, m: u32, required: u32) -> Completion<()> {
+        let required_record = self.record(required)?;
+        if required_record.unit.is_none() || required_record.status != Status::Linking {
+            return Ok(());
+        }
+        let ancestor = required_record.dfs_ancestor;
+        let record = self.record_mut(m)?;
+        if ancestor < record.dfs_ancestor {
+            record.dfs_ancestor = ancestor;
+        }
+        Ok(())
+    }
+
+    /// The environment that a place of module `m` is in.
+    fn place_environment(&self, m: u32, place: Place) -> Completion<Ref> {
+        let record = self.record(m)?;
+        let environment = if place.lexical { record.environment } else { record.variables };
+        match environment {
+            Value::Environment(r) => Ok(r),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    fn set_module_slot(&mut self, m: u32, place: Place, value: Value) -> Completion<()> {
+        let environment = self.place_environment(m, place)?;
+        match self.heap.environment_mut(environment) {
+            Some(Environment::Declarative { slots, .. }) => match slots.get_mut(place.slot as usize) {
+                Some(slot) => {
+                    *slot = value;
+                    Ok(())
+                }
+                None => Err(Abrupt::Defect),
+            },
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// InitializeEnvironment (§16.2.1.7.3.1): checks the indirect exports, binds the imports and instantiates the
+    /// function declarations. Its vars are undefined and its lexical bindings uninitialized from the making of
+    /// the environment.
+    fn initialize_environment(&mut self, m: u32) -> Completion<()> {
+        let (exports, imports, functions, unit) = {
+            let record = self.record(m)?;
+            let Some(unit) = record.unit else { return Err(Abrupt::Defect) };
+            (record.exports.clone(), record.imports.clone(), record.functions.clone(), unit)
+        };
+        for &export in &exports {
+            if let ExportEntry::Indirect(name, _, _) = export {
+                match self.resolve_export(m, name)? {
+                    Resolution::Null | Resolution::Ambiguous => {
+                        return Err(self.module_syntax_error(b"The requested module does not provide an export named ", name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &import in &imports {
+            let imported = self.imported(m, import.request)?;
+            let value = match import.name {
+                None => self.get_module_namespace(imported)?,
+                Some(name) => match self.resolve_export(imported, name)? {
+                    Resolution::Null => {
+                        return Err(self.module_syntax_error(b"The requested module does not provide an export named ", name));
+                    }
+                    Resolution::Ambiguous => {
+                        return Err(self.module_syntax_error(b"The requested module has an ambiguous export named ", name));
+                    }
+                    Resolution::Namespace(target) => self.get_module_namespace(target)?,
+                    Resolution::Binding(target, place) => {
+                        // CreateImportBinding (§9.1.1.5.5): an indirect binding to the target's slot.
+                        let environment = self.place_environment(target, place)?;
+                        Value::Indirect(environment, place.slot)
+                    }
+                },
+            };
+            self.set_module_slot(m, import.place, value)?;
+        }
+        let environment = self.record(m)?.environment;
+        for &(place, code) in &functions {
+            let function = self.make_closure(unit, code, environment)?;
+            self.set_module_slot(m, place, function)?;
+        }
+        Ok(())
+    }
+
+    /// The SyntaxError of a link that cannot resolve `name`.
+    fn module_syntax_error(&mut self, prefix: &[u8], name: Atom) -> Abrupt {
+        let text = match self.atoms.text(name) {
+            Some(text) => {
+                let mut units: Vec<u16> = Vec::new();
+                units.extend_from_slice(text);
+                units
+            }
+            None => return Abrupt::Defect,
+        };
+        match self.string(&text) {
+            Ok(value) => self.error_with_prefix(ErrorKind::Syntax, prefix, value),
+            Err(abrupt) => abrupt,
+        }
+    }
+
+    /// The first steps of a call of ResolveExport on (`m`, `name`): circularity, local and indirect exports, and
+    /// "default".
+    fn resolve_start(&mut self, m: u32, name: Atom, set: &mut Vec<(u32, Atom)>) -> Completion<Start> {
+        if set.contains(&(m, name)) {
+            return Ok(Start::Answer(Resolution::Null));
+        }
+        set.push((m, name));
+        self.grew(8)?;
+        let exports = self.record(m)?.exports.clone();
+        for &export in &exports {
+            if let ExportEntry::Local(exported, place) = export {
+                if exported == name {
+                    return Ok(Start::Answer(Resolution::Binding(m, place)));
+                }
+            }
+        }
+        for &export in &exports {
+            if let ExportEntry::Indirect(exported, request, imported) = export {
+                if exported == name {
+                    let module = self.imported(m, request)?;
+                    return Ok(match imported {
+                        None => Start::Answer(Resolution::Namespace(module)),
+                        Some(imported_name) => Start::Instead(module, imported_name),
+                    });
+                }
+            }
+        }
+        let default_key = self.key(b"default")?;
+        if default_key == Key::String(name) {
+            return Ok(Start::Answer(Resolution::Null));
+        }
+        Ok(Start::Stars)
+    }
+
+    /// The request of the `n`th star export entry of `m`, if it has one.
+    fn star_request(&self, m: u32, n: usize) -> Completion<Option<u32>> {
+        Ok(self.record(m)?.stars.get(n).copied())
+    }
+
+    /// ResolveExport (§16.2.1.7.2.2) of `name` from `m`, a depth-first walk over a stack of the calls waiting on
+    /// their star exports, sharing one resolve set.
+    pub fn resolve_export(&mut self, m: u32, name: Atom) -> Completion<Resolution> {
+        let mut set: Vec<(u32, Atom)> = Vec::new();
+        let mut frames: Vec<Resolving> = Vec::new();
+        let mut call: Option<(u32, Atom)> = Some((m, name));
+        let mut answer: Option<Resolution> = None;
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            if let Some((module, wanted)) = call.take() {
+                match self.resolve_start(module, wanted, &mut set)? {
+                    Start::Answer(resolution) => answer = Some(resolution),
+                    Start::Instead(other, other_name) => call = Some((other, other_name)),
+                    Start::Stars => {
+                        frames.push(Resolving { module, name: wanted, next: 0, found: Resolution::Null });
+                        answer = None;
+                    }
+                }
+                continue;
+            }
+            let Some(&frame) = frames.last() else {
+                return match answer {
+                    Some(resolution) => Ok(resolution),
+                    None => Err(Abrupt::Defect),
+                };
+            };
+            if let Some(resolution) = answer.take() {
+                // A star export's resolution, against what the others found (§16.2.1.7.2.2 steps 10.c, 10.d).
+                let found = match (resolution, frame.found) {
+                    (Resolution::Ambiguous, _) => Resolution::Ambiguous,
+                    (Resolution::Null, found) => found,
+                    (resolution, Resolution::Null) => resolution,
+                    (Resolution::Binding(a, p), Resolution::Binding(b, q)) => {
+                        if a == b && p == q { frame.found } else { Resolution::Ambiguous }
+                    }
+                    (Resolution::Namespace(a), Resolution::Namespace(b)) => {
+                        if a == b { frame.found } else { Resolution::Ambiguous }
+                    }
+                    _ => Resolution::Ambiguous,
+                };
+                if found == Resolution::Ambiguous {
+                    frames.pop();
+                    answer = Some(Resolution::Ambiguous);
+                    continue;
+                }
+                if let Some(top) = frames.last_mut() {
+                    top.found = found;
+                }
+                continue;
+            }
+            match self.star_request(frame.module, frame.next)? {
+                Some(request) => {
+                    let Some(after) = frame.next.checked_add(1) else { return Err(Abrupt::Defect) };
+                    if let Some(top) = frames.last_mut() {
+                        top.next = after;
+                    }
+                    let module = self.imported(frame.module, request)?;
+                    call = Some((module, frame.name));
+                }
+                None => {
+                    frames.pop();
+                    answer = Some(frame.found);
+                }
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// GetExportedNames (§16.2.1.7.2.1) of `m`: its own export names, then those of the modules its star exports
+    /// reach (once each), but "default".
+    fn exported_names(&mut self, m: u32) -> Completion<Vec<Atom>> {
+        let default_key = self.key(b"default")?;
+        let mut names: Vec<Atom> = Vec::new();
+        let mut visited: Vec<u32> = Vec::new();
+        let mut work: Vec<u32> = Vec::new();
+        work.push(m);
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            let Some(module) = work.pop() else { return Ok(names) };
+            self.charge(1)?;
+            if visited.contains(&module) {
+                continue;
+            }
+            visited.push(module);
+            let exports = self.record(module)?.exports.clone();
+            let requests = self.record(module)?.stars.clone();
+            let mut stars: Vec<u32> = Vec::new();
+            for &request in &requests {
+                stars.push(self.imported(module, request)?);
+            }
+            for &export in &exports {
+                let name = match export {
+                    ExportEntry::Local(name, _) | ExportEntry::Indirect(name, _, _) => name,
+                };
+                if module != m && default_key == Key::String(name) {
+                    continue;
+                }
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let mut k = stars.len();
+            while k > 0 {
+                k -= 1;
+                if let Some(&star) = stars.get(k) {
+                    work.push(star);
+                }
+            }
+            self.grew(8)?;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// GetModuleNamespace (§16.2.1.12): the namespace of `m`, made once.
+    pub fn get_module_namespace(&mut self, m: u32) -> Completion<Value> {
+        let existing = self.record(m)?.namespace;
+        if existing != Value::Undefined {
+            return Ok(existing);
+        }
+        let names = self.exported_names(m)?;
+        // ModuleNamespaceCreate (§10.4.6.12): the unambiguous names, sorted by code units.
+        let mut exports: Vec<(Vec<u16>, Key, Target)> = Vec::new();
+        for &name in &names {
+            let target = match self.resolve_export(m, name)? {
+                Resolution::Binding(target, place) => Target::Slot(self.place_environment(target, place)?, place.slot),
+                Resolution::Namespace(target) => Target::Namespace(target),
+                Resolution::Null | Resolution::Ambiguous => continue,
+            };
+            let text = match self.atoms.text(name) {
+                Some(text) => {
+                    let mut units: Vec<u16> = Vec::new();
+                    units.extend_from_slice(text);
+                    units
+                }
+                None => return Err(Abrupt::Defect),
+            };
+            let key = match self.atoms.key(&text) {
+                Some(key) => key,
+                None => return Err(Abrupt::Heap),
+            };
+            let mut at = exports.len();
+            while at > 0 {
+                let Some(before) = exports.get(at - 1) else { return Err(Abrupt::Defect) };
+                if units_ordered(&before.0, &text) {
+                    break;
+                }
+                at -= 1;
+            }
+            exports.insert(at, (text, key, target));
+        }
+        let mut entries: Vec<(Key, Target)> = Vec::new();
+        for (_, key, target) in &exports {
+            entries.push((*key, *target));
+        }
+        let o = self.object(Kind::Namespace(Namespace { module: m, exports: entries }), Value::Null)?;
+        let tag = match self.intrinsic(Intrinsic::SymbolToStringTag) {
+            Value::Symbol(s) => Key::Symbol(s),
+            _ => return Err(Abrupt::Defect),
+        };
+        let module_name = self.ascii(b"Module")?;
+        self.put_own(o, tag, Property::fixed(module_name))?;
+        match self.heap.object_mut(o) {
+            Some(object) => object.extensible = false,
+            None => return Err(Abrupt::Defect),
+        }
+        let namespace = Value::Object(o);
+        self.record_mut(m)?.namespace = namespace;
+        Ok(namespace)
+    }
+
+    // ---- Module namespace exotic objects (§10.4.6)
+
+    /// The export target of a namespace's string key, if the object is a namespace: Some(None) for a key it does
+    /// not export.
+    pub fn namespace_export(&self, o: Ref, key: Key) -> Option<Option<Target>> {
+        let object = self.heap.object(o)?;
+        let Kind::Namespace(namespace) = &object.kind else { return None };
+        if let Key::Symbol(_) = key {
+            return None;
+        }
+        for &(exported, target) in &namespace.exports {
+            if exported == key {
+                return Some(Some(target));
+            }
+        }
+        Some(None)
+    }
+
+    /// Whether the object is a module namespace.
+    pub fn is_namespace(&self, o: Ref) -> bool {
+        match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::Namespace(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// A namespace's [[Get]] of an export (§10.4.6.8): the binding's value, or a ReferenceError while it is
+    /// uninitialized.
+    pub fn namespace_value(&mut self, target: Target) -> Completion<Value> {
+        match target {
+            Target::Namespace(m) => self.get_module_namespace(m),
+            Target::Slot(environment, slot) => {
+                let value = match self.heap.environment(environment) {
+                    Some(Environment::Declarative { slots, .. }) => match slots.get(slot as usize) {
+                        Some(&value) => value,
+                        None => return Err(Abrupt::Defect),
+                    },
+                    _ => return Err(Abrupt::Defect),
+                };
+                if value == Value::Empty {
+                    return Err(self.error(ErrorKind::Reference, b"Cannot access a binding before its initialization"));
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    /// A namespace's [[GetOwnProperty]] of a string key (§10.4.6.5).
+    pub fn namespace_own(&mut self, target: Option<Target>) -> Completion<Option<Property>> {
+        let Some(target) = target else { return Ok(None) };
+        let value = self.namespace_value(target)?;
+        Ok(Some(Property { slot: Slot::Data(value, true), enumerable: true, configurable: false }))
+    }
+
+    /// A namespace's [[DefineOwnProperty]] of a string key (§10.4.6.6).
+    pub fn namespace_define(&mut self, target: Option<Target>, desc: Descriptor) -> Completion<bool> {
+        let Some(current) = self.namespace_own(target)? else { return Ok(false) };
+        if desc.configurable == Some(true) || desc.enumerable == Some(false) || desc.is_accessor()
+            || desc.writable == Some(false)
+        {
+            return Ok(false);
+        }
+        match (desc.value, current.slot) {
+            (Some(value), Slot::Data(existing, _)) => Ok(crate::convert::same_value(&self.heap, value, existing)),
+            _ => Ok(true),
+        }
+    }
+
+    /// A namespace's [[OwnPropertyKeys]] (§10.4.6.11): its exports, then its symbol keys.
+    pub fn namespace_keys(&self, o: Ref) -> Completion<Vec<Key>> {
+        let Some(object) = self.heap.object(o) else { return Err(Abrupt::Defect) };
+        let Kind::Namespace(namespace) = &object.kind else { return Err(Abrupt::Defect) };
+        let mut keys: Vec<Key> = Vec::new();
+        for &(key, _) in &namespace.exports {
+            keys.push(key);
+        }
+        for key in object.properties.keys() {
+            if let Key::Symbol(_) = key {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    // ---- Evaluation
+
+    /// Evaluate (§16.2.1.6.1.3) of the linked module `m`: the promise of its cycle root's evaluation.
+    pub fn evaluate(&mut self, m: u32, budget: u32) -> Completion<Value> {
+        let mut module = m;
+        let record = self.record(module)?;
+        match record.status {
+            Status::Linked => {}
+            Status::EvaluatingAsync | Status::Evaluated => {
+                if let Some(root) = record.cycle_root {
+                    module = root;
+                }
+            }
+            _ => return Err(Abrupt::Defect),
+        }
+        let existing = self.record(module)?.capability;
+        if existing != Value::Undefined {
+            return Ok(existing);
+        }
+        let promise = self.new_promise()?;
+        self.record_mut(module)?.capability = promise;
+        let mut stack: Vec<u32> = Vec::new();
+        match self.inner_module_evaluation(module, &mut stack, budget) {
+            Ok(()) => {
+                if stack.len() != 0 {
+                    return Err(Abrupt::Defect);
+                }
+                if self.record(module)?.status == Status::Evaluated {
+                    self.settle(promise, Value::Undefined, false)?;
+                }
+            }
+            Err(Abrupt::Throw(error)) => {
+                for &evaluating in &stack {
+                    let record = self.record_mut(evaluating)?;
+                    if record.status != Status::Evaluating {
+                        return Err(Abrupt::Defect);
+                    }
+                    record.status = Status::Evaluated;
+                    record.error = Some(error);
+                }
+                self.settle(promise, error, true)?;
+            }
+            Err(limit) => return Err(limit),
+        }
+        Ok(promise)
+    }
+
+    /// The start of InnerModuleEvaluation of `m`: false if it returns at once (evaluated, evaluating-async or
+    /// evaluating, or the throw of its evaluation error), else true once it is marked evaluating and on the stack.
+    fn enter_evaluation(&mut self, m: u32, stack: &mut Vec<u32>, index: &mut u32) -> Completion<bool> {
+        let record = self.record_mut(m)?;
+        match record.status {
+            Status::EvaluatingAsync | Status::Evaluated => {
+                return match record.error {
+                    None => Ok(false),
+                    Some(error) => Err(Abrupt::Throw(error)),
+                };
+            }
+            Status::Evaluating => return Ok(false),
+            Status::Linked => {}
+            _ => return Err(Abrupt::Defect),
+        }
+        record.status = Status::Evaluating;
+        record.dfs_index = *index;
+        record.dfs_ancestor = *index;
+        record.pending = 0;
+        *index = match index.checked_add(1) {
+            Some(next) => next,
+            None => return Err(Abrupt::Defect),
+        };
+        stack.push(m);
+        Ok(true)
+    }
+
+    /// The step of InnerModuleEvaluation after a dependency's (§16.2.1.6.1.3.1 step 11.c).
+    fn evaluated_dependency(&mut self, m: u32, dependency: u32) -> Completion<()> {
+        let mut required = dependency;
+        let record = self.record(required)?;
+        if record.unit.is_none() {
+            return Ok(());
+        }
+        if record.status == Status::Evaluating {
+            let ancestor = record.dfs_ancestor;
+            let module = self.record_mut(m)?;
+            if ancestor < module.dfs_ancestor {
+                module.dfs_ancestor = ancestor;
+            }
+        } else {
+            let Some(root) = record.cycle_root else { return Err(Abrupt::Defect) };
+            required = root;
+            let root_record = self.record(required)?;
+            if root_record.status != Status::EvaluatingAsync && root_record.status != Status::Evaluated {
+                return Err(Abrupt::Defect);
+            }
+            if let Some(error) = root_record.error {
+                return Err(Abrupt::Throw(error));
+            }
+        }
+        if let AsyncOrder::Order(_) = self.record(required)?.async_order {
+            let module = self.record_mut(m)?;
+            module.pending = match module.pending.checked_add(1) {
+                Some(pending) => pending,
+                None => return Err(Abrupt::Defect),
+            };
+            self.record_mut(required)?.async_parents.push(m);
+            self.grew(8)?;
+        }
+        Ok(())
+    }
+
+    /// InnerModuleEvaluation (§16.2.1.6.1.3.1) from `m`, over an explicit stack of (module, next request) frames.
+    fn inner_module_evaluation(&mut self, m: u32, stack: &mut Vec<u32>, budget: u32) -> Completion<()> {
+        let mut index: u32 = 0;
+        let mut frames: Vec<(u32, usize)> = Vec::new();
+        if self.record(m)?.unit.is_none() {
+            return Ok(());
+        }
+        if !self.enter_evaluation(m, stack, &mut index)? {
+            return Ok(());
+        }
+        frames.push((m, 0));
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            self.charge(1)?;
+            let Some(&(module, next)) = frames.last() else { return Ok(()) };
+            if next < self.record(module)?.requests.len() {
+                if let Some(frame) = frames.last_mut() {
+                    frame.1 = next + 1;
+                }
+                let Some(request) = crate::heap::reference(next) else { return Err(Abrupt::Defect) };
+                let required = self.imported(module, request)?;
+                if self.record(required)?.unit.is_some() && self.enter_evaluation(required, stack, &mut index)? {
+                    frames.push((required, 0));
+                } else {
+                    self.evaluated_dependency(module, required)?;
+                }
+                continue;
+            }
+            let (pending, has_tla) = {
+                let record = self.record(module)?;
+                (record.pending, record.has_tla)
+            };
+            if pending > 0 || has_tla {
+                if self.record(module)?.async_order != AsyncOrder::Unset {
+                    return Err(Abrupt::Defect);
+                }
+                self.async_count = self.async_count.saturating_add(1);
+                let order = self.async_count;
+                self.record_mut(module)?.async_order = AsyncOrder::Order(order);
+                if pending == 0 {
+                    self.execute_async_module(module, budget)?;
+                }
+            } else {
+                self.execute_module(module, Value::Undefined, budget)?;
+            }
+            let record = self.record(module)?;
+            if record.dfs_ancestor > record.dfs_index {
+                return Err(Abrupt::Defect);
+            }
+            if record.dfs_ancestor == record.dfs_index {
+                // The strongly connected component of `module` is evaluated, or evaluating-async: the stack down to it.
+                let mut left = stack.len();
+                while left > 0 {
+                    left -= 1;
+                    let Some(required) = stack.pop() else { return Err(Abrupt::Defect) };
+                    let record = self.record_mut(required)?;
+                    record.status = match record.async_order {
+                        AsyncOrder::Unset => Status::Evaluated,
+                        AsyncOrder::Order(_) => Status::EvaluatingAsync,
+                        AsyncOrder::Done => return Err(Abrupt::Defect),
+                    };
+                    record.cycle_root = Some(module);
+                    if required == module {
+                        break;
+                    }
+                }
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                self.evaluated_dependency(parent, module)?;
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// ExecuteModule (§16.2.1.7.3.2): runs the module's code; with a capability's promise (a module with top-level
+    /// await) as an async function's body, which settles the promise.
+    fn execute_module(&mut self, m: u32, promise: Value, budget: u32) -> Completion<()> {
+        let (unit, environment, variables) = {
+            let record = self.record(m)?;
+            let Some(unit) = record.unit else { return Err(Abrupt::Defect) };
+            (unit, record.environment, record.variables)
+        };
+        // A module's code has no function: `this` is undefined.
+        let this_environment = self.environment(Environment::This {
+            this: Value::Undefined,
+            new_target: Value::Undefined,
+            function: Value::Undefined,
+            home: Value::Undefined,
+        })?;
+        let mut frame = self.top_frame(unit, environment, this_environment, variables)?;
+        frame.promise = promise;
+        self.run_frame(frame, budget)?;
+        Ok(())
+    }
+
+    /// ExecuteAsyncModule (§16.2.1.6.1.3.2).
+    fn execute_async_module(&mut self, m: u32, budget: u32) -> Completion<()> {
+        let promise = self.new_promise()?;
+        let on_fulfilled = self.builtin_function(Builtin::ModuleFulfilled, &[module_value(m)], 0, b"")?;
+        let on_rejected = self.builtin_function(Builtin::ModuleRejected, &[module_value(m)], 0, b"")?;
+        self.promise_then(promise, on_fulfilled, on_rejected, (Value::Undefined, Value::Undefined, Value::Undefined))?;
+        self.execute_module(m, promise, budget)
+    }
+
+    /// GatherAvailableAncestors (§16.2.1.6.1.3.3): the async parents of `m` that its completion leaves with no
+    /// pending dependency, and theirs when they have no top-level await, in the order the spec's recursion finds
+    /// them.
+    fn gather_available_ancestors(&mut self, m: u32) -> Completion<Vec<u32>> {
+        let mut list: Vec<u32> = Vec::new();
+        // Frames of (module, next parent) for the recursion.
+        let mut frames: Vec<(u32, usize)> = Vec::new();
+        frames.push((m, 0));
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            let Some(&(module, next)) = frames.last() else { return Ok(list) };
+            self.charge(1)?;
+            let parent = match self.record(module)?.async_parents.get(next) {
+                Some(&parent) => parent,
+                None => {
+                    frames.pop();
+                    continue;
+                }
+            };
+            if let Some(frame) = frames.last_mut() {
+                frame.1 = next + 1;
+            }
+            if list.contains(&parent) {
+                continue;
+            }
+            let Some(root) = self.record(parent)?.cycle_root else { return Err(Abrupt::Defect) };
+            if self.record(root)?.error.is_some() {
+                continue;
+            }
+            let record = self.record_mut(parent)?;
+            if record.status != Status::EvaluatingAsync || record.error.is_some() || record.pending == 0 {
+                return Err(Abrupt::Defect);
+            }
+            record.pending -= 1;
+            if record.pending == 0 {
+                let has_tla = record.has_tla;
+                list.push(parent);
+                if !has_tla {
+                    frames.push((parent, 0));
+                }
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// AsyncModuleExecutionFulfilled (§16.2.1.6.1.3.4).
+    fn async_module_fulfilled(&mut self, m: u32, budget: u32) -> Completion<()> {
+        let record = self.record(m)?;
+        if record.status == Status::Evaluated {
+            return if record.error.is_some() { Ok(()) } else { Err(Abrupt::Defect) };
+        }
+        if record.status != Status::EvaluatingAsync || record.error.is_some() {
+            return Err(Abrupt::Defect);
+        }
+        self.finish_async(m)?;
+        let list = self.gather_available_ancestors(m)?;
+        // Sorted by [[AsyncEvaluationOrder]].
+        let mut sorted: Vec<(u64, u32)> = Vec::new();
+        for &module in &list {
+            let AsyncOrder::Order(order) = self.record(module)?.async_order else { return Err(Abrupt::Defect) };
+            let mut at = sorted.len();
+            while at > 0 {
+                let Some(&(before, _)) = sorted.get(at - 1) else { return Err(Abrupt::Defect) };
+                if before <= order {
+                    break;
+                }
+                at -= 1;
+            }
+            sorted.insert(at, (order, module));
+        }
+        for &(_, module) in &sorted {
+            let record = self.record(module)?;
+            if record.status == Status::Evaluated {
+                if record.error.is_none() {
+                    return Err(Abrupt::Defect);
+                }
+            } else if record.has_tla {
+                self.execute_async_module(module, budget)?;
+            } else {
+                match self.execute_module(module, Value::Undefined, budget) {
+                    Ok(()) => self.finish_async(module)?,
+                    Err(Abrupt::Throw(error)) => self.async_module_rejected(module, error)?,
+                    Err(limit) => return Err(limit),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of an async module's evaluation: done, evaluated, and its top-level promise fulfilled.
+    fn finish_async(&mut self, m: u32) -> Completion<()> {
+        let record = self.record_mut(m)?;
+        record.async_order = AsyncOrder::Done;
+        record.status = Status::Evaluated;
+        let capability = record.capability;
+        if capability != Value::Undefined {
+            self.settle(capability, Value::Undefined, false)?;
+        }
+        Ok(())
+    }
+
+    /// AsyncModuleExecutionRejected (§16.2.1.6.1.3.5): `m` and, depth first, its async parents fail with `error`,
+    /// each rejecting its top-level promise before its parents'.
+    fn async_module_rejected(&mut self, m: u32, error: Value) -> Completion<()> {
+        let mut work: Vec<u32> = Vec::new();
+        work.push(m);
+        let mut steps: u64 = 0;
+        while steps < MAX_TICKS {
+            steps += 1;
+            let Some(module) = work.pop() else { return Ok(()) };
+            self.charge(1)?;
+            let record = self.record_mut(module)?;
+            if record.status == Status::Evaluated {
+                if record.error.is_none() {
+                    return Err(Abrupt::Defect);
+                }
+                continue;
+            }
+            if record.status != Status::EvaluatingAsync || record.error.is_some() {
+                return Err(Abrupt::Defect);
+            }
+            record.error = Some(error);
+            record.status = Status::Evaluated;
+            record.async_order = AsyncOrder::Done;
+            let capability = record.capability;
+            let parents = record.async_parents.clone();
+            if capability != Value::Undefined {
+                self.settle(capability, error, true)?;
+            }
+            let mut i = parents.len();
+            while i > 0 {
+                i -= 1;
+                if let Some(&parent) = parents.get(i) {
+                    work.push(parent);
+                }
+            }
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    // ---- import.meta and import()
+
+    /// GetActiveScriptOrModule (§9.4.1): the referrer of the topmost frame whose code has one.
+    fn active_referrer(&self) -> Referrer {
+        let mut i = self.frames.len();
+        while i > 0 {
+            i -= 1;
+            if let Some(frame) = self.frames.get(i) {
+                if let Some(loaded) = self.units.get(frame.unit as usize) {
+                    if let Some(referrer) = loaded.referrer {
+                        return referrer;
+                    }
+                }
+            }
+        }
+        Referrer::Realm
+    }
+
+    /// `import.meta` (§13.3.12.1): the running module's object, made once (with no host properties).
+    pub fn import_meta(&mut self) -> Completion<Value> {
+        let unit = match self.frames.last() {
+            Some(frame) => frame.unit,
+            None => return Err(Abrupt::Defect),
+        };
+        let m = match self.units.get(unit as usize) {
+            Some(loaded) => match loaded.referrer {
+                Some(Referrer::Module(m)) => m,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        let existing = self.record(m)?.meta;
+        if existing != Value::Undefined {
+            return Ok(existing);
+        }
+        let meta = Value::Object(self.object(Kind::Ordinary, Value::Null)?);
+        self.record_mut(m)?.meta = meta;
+        Ok(meta)
+    }
+
+    /// EvaluateImportCall (§13.3.10.1) once its arguments are evaluated: the promise of the import, which a
+    /// failure of the specifier's or options' conversion rejects.
+    pub fn import_call(&mut self, specifier: Value, options: Value, budget: u32) -> Completion<Value> {
+        let referrer = self.active_referrer();
+        let base = self.roots.len();
+        self.roots.push(specifier);
+        self.roots.push(options);
+        let outcome = self.import_request(specifier, options, budget);
+        self.roots.truncate(base);
+        let promise = self.new_promise()?;
+        match outcome? {
+            Ok(request) => self.host_load(referrer, None, request, Payload::Dynamic(promise)),
+            Err(reason) => self.settle(promise, reason, true)?,
+        }
+        Ok(promise)
+    }
+
+    /// The module request of an import() (§13.3.10.1 steps 8 to 12), or the reason to reject its promise with.
+    fn import_request(&mut self, specifier: Value, options: Value, budget: u32) -> Completion<Result<ModuleRequest, Value>> {
+        let text = match self.to_string(specifier, budget) {
+            Ok(Value::String(s)) => match self.heap.string(s) {
+                Some(units) => {
+                    let mut text: Vec<u16> = Vec::new();
+                    text.extend_from_slice(units);
+                    text
+                }
+                None => return Err(Abrupt::Defect),
+            },
+            Ok(_) => return Err(Abrupt::Defect),
+            Err(Abrupt::Throw(error)) => return Ok(Err(error)),
+            Err(limit) => return Err(limit),
+        };
+        let mut attributes: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+        if options != Value::Undefined {
+            let Value::Object(o) = options else {
+                let error = self.type_error(b"The options of import() must be an object");
+                return Ok(Err(self.thrown(error)?));
+            };
+            let with_key = self.key(b"with")?;
+            let with = match self.get(o, with_key, options, budget) {
+                Ok(with) => with,
+                Err(Abrupt::Throw(error)) => return Ok(Err(error)),
+                Err(limit) => return Err(limit),
+            };
+            if with != Value::Undefined {
+                let Value::Object(w) = with else {
+                    let error = self.type_error(b"The 'with' option of import() must be an object");
+                    return Ok(Err(self.thrown(error)?));
+                };
+                self.roots.push(with);
+                // EnumerableOwnProperties(attributesObj, key+value) (§7.3.23).
+                let keys = match self.own_property_keys(w) {
+                    Ok(keys) => keys,
+                    Err(Abrupt::Throw(error)) => return Ok(Err(error)),
+                    Err(limit) => return Err(limit),
+                };
+                let mut entries: Vec<(Vec<u16>, Value)> = Vec::new();
+                for &key in &keys {
+                    let key_text = match key {
+                        Key::Index(n) => crate::atom::index_text(n),
+                        Key::String(atom) => match self.atoms.text(atom) {
+                            Some(text) => {
+                                let mut units: Vec<u16> = Vec::new();
+                                units.extend_from_slice(text);
+                                units
+                            }
+                            None => return Err(Abrupt::Defect),
+                        },
+                        Key::Symbol(_) => continue,
+                    };
+                    let own = match self.get_own_property(w, key) {
+                        Ok(own) => own,
+                        Err(Abrupt::Throw(error)) => return Ok(Err(error)),
+                        Err(limit) => return Err(limit),
+                    };
+                    let Some(property) = own else { continue };
+                    if !property.enumerable {
+                        continue;
+                    }
+                    let value = match self.get(w, key, with, budget) {
+                        Ok(value) => value,
+                        Err(Abrupt::Throw(error)) => return Ok(Err(error)),
+                        Err(limit) => return Err(limit),
+                    };
+                    entries.push((key_text, value));
+                }
+                for (key, value) in &entries {
+                    let Value::String(s) = *value else {
+                        let error = self.type_error(b"Import attribute values must be strings");
+                        return Ok(Err(self.thrown(error)?));
+                    };
+                    let value_text = match self.heap.string(s) {
+                        Some(units) => {
+                            let mut text: Vec<u16> = Vec::new();
+                            text.extend_from_slice(units);
+                            text
+                        }
+                        None => return Err(Abrupt::Defect),
+                    };
+                    attributes.push((key.clone(), value_text));
+                }
+            }
+            for (key, _) in &attributes {
+                if !attribute_supported(key) {
+                    let error = self.type_error(b"Unsupported import attribute");
+                    return Ok(Err(self.thrown(error)?));
+                }
+            }
+            // Sorted by key, in code unit order.
+            let mut sorted: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+            for (key, value) in &attributes {
+                let mut at = sorted.len();
+                while at > 0 {
+                    let Some(before) = sorted.get(at - 1) else { return Err(Abrupt::Defect) };
+                    if units_ordered(&before.0, key) {
+                        break;
+                    }
+                    at -= 1;
+                }
+                sorted.insert(at, (key.clone(), value.clone()));
+            }
+            attributes = sorted;
+        }
+        Ok(Ok(ModuleRequest { specifier: text, attributes }))
+    }
+}

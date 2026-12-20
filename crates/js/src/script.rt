@@ -1,8 +1,9 @@
-//! Running source text: a Script (ScriptEvaluation, ECMA-262 §16.1.6) and eval (PerformEval, §19.2.1.1), from
-//! parsing and compiling to the frame that runs the unit and the jobs it queues.
+//! Running source text: a Script (ParseScript and ScriptEvaluation, ECMA-262 §16.1.5, §16.1.6) and eval
+//! (PerformEval, §19.2.1.1), from parsing and compiling to the frame that runs the unit and the jobs it queues.
 
 use crate::agent::{Abrupt, Agent, Completion, Frame, Loaded, MAX_ACTIVATIONS};
 use crate::env::Environment;
+use crate::module::Referrer;
 use crate::realm::{ErrorKind, Intrinsic};
 use crate::value::Value;
 use js_compiler::{CompileError, Goal, Problem};
@@ -21,9 +22,11 @@ fn compile_error(error: CompileError) -> (ErrorKind, &'static [u8]) {
 }
 
 impl Agent {
-    /// Parses and compiles `source` as `goal` and loads its unit: its index, or the SyntaxError (or RangeError,
-    /// for nesting and size limits) to throw.
-    pub fn load(&mut self, source: &[u8], goals: Goals, goal: Goal, strict: bool) -> Completion<u32> {
+    /// Parses and compiles `source` as `goal` and loads its unit, whose code is of `referrer`: its index, or the
+    /// SyntaxError (or RangeError, for nesting and size limits) to throw.
+    pub fn load(&mut self, source: &[u8], goals: Goals, goal: Goal, strict: bool, referrer: Option<Referrer>)
+        -> Completion<u32>
+    {
         let parsed = match js_parser::parse(source, goals) {
             Ok(parsed) => parsed,
             Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid or unexpected token")),
@@ -41,12 +44,12 @@ impl Agent {
         let mut cells: Vec<Option<crate::value::Ref>> = Vec::new();
         cells.resize(strings, None);
         let Some(index) = crate::heap::reference(self.units.len()) else { return Err(Abrupt::Heap) };
-        self.units.push(Loaded { unit, keys, strings: cells, names: Vec::new(), templates: Vec::new() });
+        self.units.push(Loaded { unit, keys, strings: cells, names: Vec::new(), templates: Vec::new(), referrer });
         Ok(index)
     }
 
     /// A frame of a unit's top-level code running in `environment`.
-    fn top_frame(&self, unit: u32, environment: Value, this_environment: Value, variable: Value) -> Completion<Frame> {
+    pub fn top_frame(&self, unit: u32, environment: Value, this_environment: Value, variable: Value) -> Completion<Frame> {
         let locals = match self.units.get(unit as usize) {
             Some(loaded) => match loaded.unit.codes.get(0) {
                 Some(code) => code.locals,
@@ -76,14 +79,33 @@ impl Agent {
         })
     }
 
-    /// ScriptEvaluation (§16.1.6) of `source`, then the jobs it queued: its completion value.
-    pub fn evaluate_script(&mut self, source: &[u8]) -> Completion<Value> {
+    /// ParseScript (§16.1.5) of `source`: the script's unit, which `import()` in it names as its referrer, or the
+    /// SyntaxError to throw.
+    pub fn parse_script(&mut self, source: &[u8]) -> Completion<u32> {
         let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
-        let unit = self.load(source, goals, Goal::Script, false)?;
+        let unit = self.load(source, goals, Goal::Script, false, None)?;
+        match self.units.get_mut(unit as usize) {
+            Some(loaded) => loaded.referrer = Some(Referrer::Script(unit)),
+            None => return Err(Abrupt::Defect),
+        }
+        Ok(unit)
+    }
+
+    /// ScriptEvaluation (§16.1.6) of a parsed script, then the jobs it queued, as one task: its completion value.
+    pub fn evaluate_script(&mut self, unit: u32) -> Completion<Value> {
+        self.begin_task();
+        match self.units.get(unit as usize) {
+            Some(loaded) => {
+                if loaded.referrer != Some(Referrer::Script(unit)) {
+                    return Err(Abrupt::Defect);
+                }
+            }
+            None => return Err(Abrupt::Defect),
+        }
         let global = self.intrinsic(Intrinsic::GlobalEnvironment);
         let frame = self.top_frame(unit, global, global, global)?;
         let value = self.run_frame(frame, MAX_ACTIVATIONS)?;
-        self.run_jobs(MAX_ACTIVATIONS)?;
+        self.drain_jobs(MAX_ACTIVATIONS)?;
         Ok(value)
     }
 
@@ -92,7 +114,7 @@ impl Agent {
         let Value::String(s) = source else { return Ok(source) };
         let text = self.utf8_of(s)?;
         let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
-        let unit = self.load(&text, goals, Goal::Eval, false)?;
+        let unit = self.load(&text, goals, Goal::Eval, false, None)?;
         let global = self.intrinsic(Intrinsic::GlobalEnvironment);
         let lexical = self.environment(Environment::Declarative {
             unit,
@@ -126,7 +148,7 @@ impl Agent {
             super_property: in_method,
             no_arguments: in_field,
         };
-        let unit = self.load(&text, goals, Goal::Eval, strict_caller)?;
+        let unit = self.load(&text, goals, Goal::Eval, strict_caller, None)?;
         let lexical = self.environment(Environment::Declarative {
             unit,
             scope: u32::MAX,
@@ -152,6 +174,10 @@ impl Agent {
             Some(Environment::This { function, home, .. }) => (*function, *home),
             _ => return Ok((false, false, false, false)),
         };
+        // A module's code has a this-environment but no function.
+        if function == Value::Undefined {
+            return Ok((false, false, false, false));
+        }
         let kind = match self.closure_of(function) {
             Some((_, kind, _)) => kind,
             None => return Ok((true, home.is_object(), false, false)),

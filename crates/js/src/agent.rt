@@ -13,17 +13,20 @@
 //! builtin or an abstract operation into user code runs a nested loop over the same stack, with the activations
 //! left as its explicit budget, which is also what proves that the nesting ends.
 //!
-//! Heap. Allocation past the 128 MiB budget, after a collection, stops the task with `Abrupt::Heap`. The agent
-//! collects only at safepoints between ops, when every live value is reachable from its roots: the frames, the
-//! units, the realm, the jobs, and `roots`, where a builtin keeps what it holds across a call into user code.
+//! Heap. Allocation past the 128 MiB budget stops the task with `Abrupt::Heap`. The agent collects only at
+//! safepoints between ops, keeping a headroom under the budget so that a collection comes before it is reached,
+//! and at the first safepoint of a task that starts near it. At a safepoint every live value is reachable from
+//! its roots: the frames, the units, the realm, the jobs, the modules and the loads the host has not finished, and
+//! `roots`, where a builtin keeps what it holds across a call into user code.
 
 use crate::atom::{Atom, Atoms, Key};
 use crate::env::Environment;
 use crate::heap::{Cell, Heap, Refusal, Symbol};
+use crate::module::{Load, LoadRequest, ModuleRecord, Payload, Referrer};
 use crate::object::{Kind, Object};
 use crate::value::{Ref, Value};
 use js_bytecode::Unit;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 
 /// The fuel of a task (§11: per task bytecode fuel 10 million steps).
@@ -58,6 +61,9 @@ pub struct Loaded {
     pub names: Vec<Option<Vec<Atom>>>,
     /// For each template site of the unit, its template object once made (§13.2.8.4: one per site and realm).
     pub templates: Vec<Option<Ref>>,
+    /// The script or module whose code the unit is ([[ScriptOrModule]]), or None for an eval's, whose
+    /// GetActiveScriptOrModule is its caller's.
+    pub referrer: Option<Referrer>,
 }
 
 /// An activation of a bytecode function.
@@ -120,6 +126,15 @@ pub struct Agent {
     pub jobs: VecDeque<Job>,
     /// The names whose Annex B.3.2.2 var bindings the running scripts and evals made.
     pub annex_b: Vec<Atom>,
+    /// The module records, by index.
+    pub modules: Vec<ModuleRecord>,
+    /// The loads the host has been asked for and not finished, by id.
+    pub loads: HashMap<u64, Load>,
+    /// The loads the host has not yet taken.
+    pub requests: Vec<LoadRequest>,
+    pub next_load: u64,
+    /// The modules that have become async so far (IncrementModuleAsyncEvaluationCount).
+    pub async_count: u64,
 }
 
 /// A job of the queue (§27.2.2): a promise reaction with its argument, or the resolution of a promise by a
@@ -131,6 +146,16 @@ pub enum Job {
 }
 
 impl Agent {
+    /// Starts a task: an entry point of the engine that runs code (`evaluate_script`, `run_jobs`, `finish_load`,
+    /// `run_module`). It has the whole fuel, and no roots that a task stopped by a limit left behind (no builtin
+    /// runs between tasks). A heap within its headroom of the budget is collected at the task's first safepoint:
+    /// what the last task let go of may be what makes room.
+    pub fn begin_task(&mut self) {
+        self.fuel = FUEL;
+        self.roots.clear();
+        self.heap.collect_at_next_safepoint_if_near_budget();
+    }
+
     /// Charges `steps` of fuel.
     pub fn charge(&mut self, steps: u64) -> Completion<()> {
         if self.fuel < steps {
@@ -240,6 +265,14 @@ impl Agent {
                     roots.push(thenable);
                     roots.push(then);
                 }
+            }
+        }
+        for module in &self.modules {
+            module.trace(&mut roots);
+        }
+        for (_, load) in &self.loads {
+            match load.payload {
+                Payload::Graph(value) | Payload::Dynamic(value) => roots.push(value),
             }
         }
         roots

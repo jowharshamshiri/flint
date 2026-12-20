@@ -361,17 +361,33 @@ normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md
 | `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
 | `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
 | `js_math` | the Math functions on double bits, typed array float conversions, `sum_precise`, `Random` |
+| `js` | `Agent::new()`; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
+
+### Modules
+
+The host loads modules and keeps the module map; the agent keeps the module records and runs ECMA-262's loading,
+linking and evaluation (§16.2.1). Each module the agent needs, for a module's imports or for `import()`, becomes a
+`LoadRequest`: its id, its referrer (`Script(unit)`, `Module(module)` or `Realm`) and the request's specifier and
+import attributes, sorted by key. The host takes the requests with `take_requests` and answers each, when it has the
+module, with `finish_load`: a module it parsed with `parse_module`, the same one for the same specifier and attributes
+from the same referrer, or the error to reject the import with (a TypeError for one it cannot fetch, the SyntaxError
+of `parse_module`). The only import attribute key the agent accepts is `type`; any other fails the import before the
+host is asked. `run_module` loads, links and evaluates a module the host parsed and gives a promise that settles once
+it is evaluated: the host then answers requests and runs jobs until it is settled. `import.meta` is an object with no
+properties.
 
 ### Limits
 
-Each task (a script, a module's evaluation, a job) runs within docs/specification.md §11's limits, which the `js`
-crate's agent enforces:
+Each task runs within docs/specification.md §11's limits, which the `js` crate's agent enforces. A task is one call
+of an entry point of the agent that runs code: `evaluate_script` (a script and the jobs it queues), `run_jobs` (a
+microtask checkpoint, the jobs that loads and timers queued), `finish_load` (a module the host loaded, and the
+loading it continues) or `run_module`; each starts with the whole fuel.
 
 | Limit | Value | When it is reached |
 |---|---|---|
 | Fuel | 10,000,000 steps per task | the task stops; no `catch` sees it |
 | Stack | 1,024 function activations at once | a RangeError, which code can catch |
-| Heap | 128 MiB of JavaScript heap | after a collection, the task stops; no `catch` sees it |
+| Heap | 128 MiB of JavaScript heap | the task stops; no `catch` sees it. Collections keep 16 MiB of headroom under the budget, and a task that starts within it collects first |
 
 A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration),
 and each unit of a builtin's or the regexp matcher's work (an element visited, a code unit scanned, a matcher
