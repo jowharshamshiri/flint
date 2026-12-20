@@ -306,6 +306,19 @@ def main():
     result, _ = helper.job({"covers": {"fontId": awesome, "codePoints": [0xf00c, ord("A")]}})
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
           "covers: the WOFF2 font has U+F00C and no A")
+    # WOFF (version 1): M+ 1p, a Japanese font whose ideographs are 1 em wide, as full-width forms are. Shaping
+    # and coverage see the decoded font's tables.
+    result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/mplus-1p-regular.woff"))}})
+    mplus = result.get("font", {}).get("fontId")
+    check(mplus == "12", "loadFont of a WOFF font")
+    result, _ = helper.job({"covers": {"fontId": mplus, "codePoints": [0x4e2d, 0x0e01]}})
+    check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
+          "covers: the WOFF font has U+4E2D and no Thai")
+    result, _ = helper.job({"shapeText": {"fontId": mplus, "size": size, "codePoints": [0x4e2d, 0x6587],
+                                          "direction": "ltr", "language": "ja"}})
+    glyphs = result.get("glyphs", [])
+    check(len(glyphs) == 2 and all(g["advance"] == size and g["glyphId"] != "0" for g in glyphs),
+          "shapeText of the WOFF font: two ideographs of 1 em, neither .notdef")
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("css/WOFF2/support/header-signature-001.woff2"))}})
     check(result.get("error", {}).get("code") == "UNSUPPORTED", "loadFont of a WOFF2 file with a bad signature")
     result, _ = helper.job({"loadFont": {"bytes": b64(b"wOF2" + bytes(60))}})
@@ -329,7 +342,7 @@ def main():
     m = result.get("metrics", {})
     check(0 < m.get("xHeight", 0) < m.get("capHeight", 0) < m.get("ascent", 0) and m.get("descent", 0) > 0 and
           m.get("underlineThickness", 0) > 0 and m.get("underlinePosition", 0) > 0, "sans metrics are plausible")
-    result, _ = helper.job({"fontMetrics": {"fontId": "12", "size": size}})
+    result, _ = helper.job({"fontMetrics": {"fontId": "99", "size": size}})
     check(result.get("error", {}).get("code") == "INVALID_REQUEST", "fontMetrics of no font")
 
     # Bidi (UAX #9): Latin is level 0 and Hebrew 1 in an LTR paragraph; European digits after Hebrew in an RTL

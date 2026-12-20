@@ -46,6 +46,7 @@
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 #include <fribidi.h>
+#include <harfbuzz/hb-ft.h>
 #include <harfbuzz/hb-ot.h>
 #include <harfbuzz/hb.h>
 #include <jpeglib.h>
@@ -421,9 +422,9 @@ static bool open_font(struct font *f, unsigned char *bytes, size_t length) {
     free(bytes);
     return false;
   }
-  hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned)length, HB_MEMORY_MODE_READONLY, NULL, NULL);
-  hb_face_t *hb_face = hb_face_create(blob, 0);
-  hb_blob_destroy(blob);
+  // HarfBuzz reads the font's tables through FreeType, which decodes a WOFF font's compressed tables; read from the
+  // bytes themselves, a WOFF font would have none that HarfBuzz knows.
+  hb_face_t *hb_face = hb_ft_face_create_referenced(face);
   hb_font_t *shaper = hb_font_create(hb_face);
   hb_face_destroy(hb_face);
   hb_ot_font_set_funcs(shaper);

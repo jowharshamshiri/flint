@@ -53,6 +53,11 @@ def main():
     check(got.get("select-ahem") == [10], "a family that has the character is selected")
     check(got.get("select-hebrew") == [10], "with no face that has U+05D0, the first family's face")
     check(got.get("select-sans-bold-italic") == [3], "sans-serif at 700 italic is Noto Sans Bold Italic")
+    check(got.get("ranged-faces") == [11, 12], "two faces of one family, each with its unicode-range")
+    check(got.get("select-ranged") == [11, 12, 4],
+          "a composite family gives A and B from the face whose range holds each, C from the next family (serif)")
+    check(got.get("huge") == [419430, 104858, 1, 524288],
+          "Ahem at 8192px, past the helper's 4096px: ascent 0.8em, descent 0.2em, advance 1em, and the helper lives")
     m = got.get("metrics", [])
     check(m[:7] == [819, 205, 0, 819, 819, 1024, 1024],
           "Ahem at 16px: ascent 12.8px, descent 3.2px, no gap, x-height and cap height 0.8em, '0' and ' ' 1em")
