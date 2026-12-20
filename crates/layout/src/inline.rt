@@ -7,7 +7,7 @@
 use crate::block::{Cb, Contents, Ctx, Floats, Strut};
 use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
 use crate::geom::{self, Rect};
-use crate::style::{BoxStyle, Display, TextAlign, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::style::{BoxStyle, Display, Float, TabSize, TextAlign, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
 use crate::text::{Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
 use crate::tree::{self, BoxId, Content};
 use css::text::{self, Text};
@@ -58,6 +58,9 @@ struct Ifc {
     glyphs: Vec<Shaped>,
     /// By paragraph index: the bidi level.
     levels: Vec<u8>,
+    /// By paragraph index, for a preserved tab: the distance between its tab stops and the least advance it
+    /// takes; empty when the paragraph has no tab.
+    tabs: Vec<(i32, i32)>,
 }
 
 impl Ifc {
@@ -116,6 +119,31 @@ impl Ifc {
             }
             None => false,
         }
+    }
+
+    /// The advance of the preserved tab at paragraph index `i`, `pos` from the start content edge of its block
+    /// container: up to the next tab stop, or the one after it when that is nearer than the least advance (CSS
+    /// Text 3 §4.2). Tab stops lie every tab-size from that edge; a tab-size of 0 renders no tab.
+    fn tab_advance(&self, i: usize, pos: i32) -> i32 {
+        let (interval, least) = match self.tabs.get(i) {
+            Some(t) => *t,
+            None => return 0,
+        };
+        if interval <= 0 {
+            return 0;
+        }
+        let p = pos as i64;
+        let t = interval as i64;
+        let q = if p >= 0 { p / t } else { 0 - (0 - p) / t };
+        let mut next = q.saturating_mul(t);
+        if next <= p {
+            next = next.saturating_add(t);
+        }
+        let mut advance = next.saturating_sub(p);
+        if advance < least as i64 {
+            advance = advance.saturating_add(t);
+        }
+        geom::clamp(advance)
     }
 
     /// The bidi level of code point `i`.
@@ -217,13 +245,14 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        tabs: Vec::new(),
     };
     let mut last_space = true;
     collect(ctx, id, &mut ifc, &mut last_space, 0);
     let container = ctx.style(id).clone();
     let rtl = container.rtl;
     resolve_levels(ctx, &mut ifc, rtl);
-    shape(ctx, &mut ifc);
+    shape(ctx, &mut ifc, &container);
     let strut_metrics = style_metrics(ctx.fonts, &container);
     let (strut_a, strut_d) = leading_box(&strut_metrics, &container);
     let left = cb.x;
@@ -253,7 +282,9 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         let est = geom::add(strut_a, strut_d);
         let (mut l, mut r) = floats.band(left, right, line_y, est);
         let indent = if first_line { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
-        let mut built = build_line(ctx, &ifc, item, at, geom::max(geom::sub(geom::sub(r, l), indent), 0), cb, line_y, floats, &mut deferred, &mut placed, depth);
+        // How far the line starts from the container's start content edge, where tab stops are measured from.
+        let origin = geom::add(if rtl { geom::sub(right, r) } else { geom::sub(l, left) }, indent);
+        let mut built = build_line(ctx, &mut ifc, item, at, geom::max(geom::sub(geom::sub(r, l), indent), 0), cb, line_y, floats, &mut deferred, &mut placed, origin, rtl, depth);
         // A line whose first piece does not fit beside floats, those before it and those it placed, moves down
         // below the next float edge.
         let narrowed = floats.band(left, right, line_y, est);
@@ -483,8 +514,9 @@ fn transform(t: &[u32], c: u32, word_start: bool) -> u32 {
     c
 }
 
-/// Shapes each text item in runs of one face, and fills in advances and break opportunities.
-fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
+/// Shapes each text item in runs of one face, and fills in advances and break opportunities; `cs` is the style
+/// of the block container, whose space the tab stops are counted in.
+fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
     let n = ifc.text.len();
     if n > 0 {
         let breaks = ctx.fonts.breaks(&ifc.text);
@@ -494,6 +526,8 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
             i += 1;
         }
     }
+    // The container's space and half its ch, once a tab needs them.
+    let mut space: Option<(i64, i32)> = None;
     let items = ifc.items.clone();
     for it in items.iter() {
         match *it {
@@ -513,7 +547,7 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
                             let index = run_start.saturating_add(g.cluster);
                             // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its
                             // line and is not drawn.
-                            if index < end && ifc.ch(index) != 0x0A {
+                            if index < end && ifc.ch(index) != 0x0A && ifc.ch(index) != 0x09 {
                                 geom::grow(&mut ifc.advance, index, g.advance as i64);
                                 ifc.glyphs.push(Shaped { index, face: run_face, size: s.font_size, glyph: *g });
                             }
@@ -526,7 +560,8 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
                     }
                     i += 1;
                 }
-                // Letter and word spacing (CSS Text 3 §7, §8), and no wrapping inside nowrap text.
+                // Letter and word spacing (CSS Text 3 §7, §8), and no wrapping inside nowrap text. A preserved tab
+                // draws nothing, and its advance is set where its line is built, from its tab stops.
                 let ws = s.word_spacing.or_zero(Some(s.font_size));
                 let mut k = start;
                 while k < end {
@@ -537,8 +572,22 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
                     if c == 0x20 || c == 0xA0 {
                         geom::grow(&mut ifc.advance, k, ws as i64);
                     }
-                    if c == 0x0A {
+                    if c == 0x0A || c == 0x09 {
                         geom::put(&mut ifc.advance, k, 0);
+                    }
+                    if c == 0x09 {
+                        let (w, least) = match space {
+                            Some(t) => t,
+                            None => container_space(ctx.fonts, cs),
+                        };
+                        space = Some((w, least));
+                        let t = (tab_interval(&s, w), least);
+                        if ifc.tabs.len() < ifc.text.len() {
+                            ifc.tabs.resize(ifc.text.len(), (0, 0));
+                        }
+                        if let Some(e) = ifc.tabs.get_mut(k) {
+                            *e = t;
+                        }
                     }
                     if !s.white_space.wrap && k > start {
                         let b = match ifc.brk(k) {
@@ -588,6 +637,25 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
             }
         }
         i += 1;
+    }
+}
+
+/// The advance of a space of the block container with style `cs`, its letter- and word-spacing included, and half
+/// its `ch`: what a tab's tab stops are counted in, and the least advance a tab takes (CSS Text 3 §4.2).
+fn container_space<F: Fonts + Drop>(fonts: &mut F, cs: &BoxStyle) -> (i64, i32) {
+    let m = style_metrics(fonts, cs);
+    let space = (m.space_advance as i64)
+        .saturating_add(cs.letter_spacing as i64)
+        .saturating_add(cs.word_spacing.or_zero(Some(cs.font_size)) as i64);
+    (space, m.zero_advance / 2)
+}
+
+/// The distance between the tab stops of a tab in style `s`: its tab-size in the container's spaces `space`
+/// wide, or tab-size's length.
+fn tab_interval(s: &BoxStyle, space: i64) -> i32 {
+    match s.tab_size {
+        TabSize::Spaces(n) => geom::clamp(space.saturating_mul(n) / 1000000),
+        TabSize::Length(l) => l,
     }
 }
 
@@ -668,10 +736,12 @@ pub fn start_end(rtl: bool) -> (usize, usize) {
     if rtl { (RIGHT, LEFT) } else { (LEFT, RIGHT) }
 }
 
-/// Fills one line of at most `avail` from item `item` (and paragraph index `at` within it).
+/// Fills one line of at most `avail` from item `item` (and paragraph index `at` within it). The line starts
+/// `origin` from the start content edge of the container, whose direction is rtl or not; the preserved tabs it
+/// holds get their advances.
 fn build_line<F: Fonts + Drop>(
     ctx: &mut Ctx<F>,
-    ifc: &Ifc,
+    ifc: &mut Ifc,
     start_item: usize,
     start_at: usize,
     avail: i32,
@@ -680,6 +750,8 @@ fn build_line<F: Fonts + Drop>(
     floats: &mut Floats,
     deferred: &mut Vec<BoxId>,
     placed: &mut Vec<BoxId>,
+    origin: i32,
+    rtl: bool,
     depth: usize,
 ) -> Built {
     let mut out = Built {
@@ -698,6 +770,7 @@ fn build_line<F: Fonts + Drop>(
     }
     let mut x: i32 = 0;
     let mut room = avail;
+    let mut origin = origin;
     // Inline boxes that a line before opened and did not close continue here, with no start edge.
     let mut open: Vec<BoxId> = Vec::new();
     let mut k = 0;
@@ -727,9 +800,13 @@ fn build_line<F: Fonts + Drop>(
         match ifc.items[item] {
             Item::Open(id) => {
                 let (s, _) = edge_widths(ctx, id, cb.width);
-                // A break opportunity before the next code point lies before this box's start edge.
+                // A break opportunity before the next code point lies before this box's start edge, and a forced
+                // break there ends the line before it.
                 if out.has_content {
                     if let Some(next) = next_index(ifc, item) {
+                        if let Break::Mandatory = ifc.brk(next) {
+                            return end_forced(out, x, item);
+                        }
                         if can_break(ifc, next) {
                             last_break = Some((out.pieces.len(), x, item, 0, false));
                             deferred_at_break = deferred.len();
@@ -784,19 +861,33 @@ fn build_line<F: Fonts + Drop>(
                 let outer = geom::add(geom::add(geom::add(geom::add(geom::add(geom::add(w, m[LEFT]), m[RIGHT]), b[LEFT]), b[RIGHT]), p[LEFT]), p[RIGHT]);
                 // It goes on this line if it fits beside what is on the line and what follows it up to the next
                 // wrap opportunity (in nowrap text, the rest of the line).
-                let ahead = unbreakable_after(ctx, ifc, item, cb.width);
+                let ahead = unbreakable_after(ctx, ifc, item, cb.width, geom::add(origin, x));
                 if geom::add(outer, ahead) <= geom::sub(room, x) || out.pieces.len() == 0 {
                     let rect = ctx.float_box(id, cb, line_y, floats, depth + 1);
                     placed.push(id);
                     let used = geom::sub(rect.x1, rect.x0);
                     room = geom::max(geom::sub(room, used), 0);
+                    // A float on the line's start side moves its start away from the container's edge.
+                    let start_side = match ctx.style(id).float {
+                        Float::Left => !rtl,
+                        Float::Right => rtl,
+                        Float::None => false,
+                    };
+                    if start_side {
+                        origin = geom::add(origin, used);
+                    }
                 } else {
                     deferred.push(id);
                 }
                 item += 1;
             }
             Item::Atomic { id, at: index } => {
-                // A break opportunity before it.
+                // A forced break before it ends the line; a break opportunity before it is the last so far.
+                if out.has_content {
+                    if let Break::Mandatory = ifc.brk(index) {
+                        return end_forced(out, x, item);
+                    }
+                }
                 if out.pieces.len() > 0 && can_break(ifc, index) {
                     last_break = Some((out.pieces.len(), x, item, index, false));
                     deferred_at_break = deferred.len();
@@ -863,13 +954,17 @@ fn build_line<F: Fonts + Drop>(
                                 _ => break,
                             }
                         }
+                        if ifc.ch(j) == 0x09 {
+                            let a = ifc.tab_advance(j, geom::add(origin, wx));
+                            geom::put(&mut ifc.advance, j, a);
+                        }
                         wx = geom::add(wx, ifc.adv(j));
                         j += 1;
                     }
                     let trailing = trailing_collapsible(ifc, i, j);
                     // A segment that ends its item takes what follows it up to the next wrap opportunity, which no
                     // break separates from it.
-                    let tail = if j >= end { unbreakable_after(ctx, ifc, item, cb.width) } else { 0 };
+                    let tail = if j >= end { unbreakable_after(ctx, ifc, item, cb.width, geom::add(origin, wx)) } else { 0 };
                     if geom::sub(geom::add(wx, tail), trailing) > room && out.has_content && last_break.is_some() {
                         if last_break.is_some() {
                             deferred.truncate(deferred_at_break);
@@ -899,8 +994,8 @@ fn build_line<F: Fonts + Drop>(
 
 /// The width of what follows item `item` up to the next wrap opportunity, which must stay on the line with it:
 /// text, and the start and end edges (margins, borders and paddings) of the inline boxes opening and closing
-/// there.
-fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_width: i32) -> i32 {
+/// there. It starts `pos` from the container's start content edge, which a preserved tab's advance depends on.
+fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_width: i32, pos: i32) -> i32 {
     let mut w: i64 = 0;
     // Collapsible spaces count only once something that does not hang follows them.
     let mut spaces: i64 = 0;
@@ -914,10 +1009,15 @@ fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_w
                         Break::None => {}
                         _ => return geom::clamp(w),
                     }
-                    if ifc.is_collapsible(i) {
-                        spaces = spaces.saturating_add(ifc.adv(i) as i64);
+                    let a = if ifc.ch(i) == 0x09 {
+                        ifc.tab_advance(i, geom::add(pos, geom::clamp(w.saturating_add(spaces))))
                     } else {
-                        w = w.saturating_add(spaces).saturating_add(ifc.adv(i) as i64);
+                        ifc.adv(i)
+                    };
+                    if ifc.is_collapsible(i) {
+                        spaces = spaces.saturating_add(a as i64);
+                    } else {
+                        w = w.saturating_add(spaces).saturating_add(a as i64);
                         spaces = 0;
                     }
                     i += 1;
@@ -1006,6 +1106,16 @@ fn can_break(ifc: &Ifc, index: usize) -> bool {
         Break::None => false,
         _ => true,
     }
+}
+
+/// Ends the line `x` wide at a forced break before item `item`, where the next line starts.
+fn end_forced(mut out: Built, x: i32, item: usize) -> Built {
+    out.forced = true;
+    out.has_content = true;
+    out.next_item = item;
+    out.next_at = 0;
+    out.width = x;
+    out
 }
 
 /// Ends the line at the last break opportunity, or here if there is none.
@@ -1664,12 +1774,14 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        tabs: Vec::new(),
     };
     let mut last_space = true;
     collect(ctx, id, &mut ifc, &mut last_space, 0);
     let rtl = ctx.style(id).rtl;
     resolve_levels(ctx, &mut ifc, rtl);
-    shape(ctx, &mut ifc);
+    let cs = ctx.style(id).clone();
+    shape(ctx, &mut ifc, &cs);
     let mut min: i64 = 0;
     let mut max: i64 = 0;
     // The current line (for max) and the current unbreakable piece (for min).
@@ -1700,9 +1812,13 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                         }
                         Break::None => {}
                     }
-                    let a = ifc.adv(i) as i64;
+                    // A preserved tab reaches the next tab stop: on the max-content line from where the line has
+                    // got to, and on its min-content line from the start of its unbreakable piece.
+                    let tab = ifc.ch(i) == 0x09;
+                    let a = if tab { ifc.tab_advance(i, geom::clamp(line)) as i64 } else { ifc.adv(i) as i64 };
+                    let a_piece = if tab { ifc.tab_advance(i, geom::clamp(piece)) as i64 } else { a };
                     line = line.saturating_add(a);
-                    piece = piece.saturating_add(a);
+                    piece = piece.saturating_add(a_piece);
                     if ifc.is_collapsible(i) {
                         piece_trailing = piece_trailing.saturating_add(a);
                     } else {
