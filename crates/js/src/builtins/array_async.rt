@@ -1,0 +1,355 @@
+//! Array.fromAsync (ECMA-262 §23.1.2.2). Its async abstract closure runs as a state machine: each Await leaves a
+//! `FromAsync` state object behind, and the reactions to the awaited promise resume it (`FromAsyncFulfilled` and
+//! `FromAsyncRejected`, which close over the state). The promise it returns settles when the closure completes.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::array::{ArrayFn, MAX_SAFE_LENGTH, number_of};
+use crate::builtins::symbol_key;
+use crate::object::Kind;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::Value;
+
+/// What a suspended Array.fromAsync awaits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// The result of the iterator's next().
+    Next,
+    /// The mapped value of an iterated value.
+    Mapped,
+    /// An array-like's element.
+    Element,
+    /// The mapped value of an array-like's element.
+    ElementMapped,
+    /// The result of the iterator's return(), after which the error is thrown (AsyncIteratorClose of a throw
+    /// completion).
+    Closing(Value),
+}
+
+/// The state of a suspended Array.fromAsync: the capability of its promise, the array being made, the mapper and
+/// its this, the iterator and its next method (undefined for an array-like), the array-like and its length, the
+/// next index, and what it awaits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FromAsync {
+    pub promise: Value,
+    pub resolve: Value,
+    pub reject: Value,
+    pub target: Value,
+    pub mapper: Value,
+    pub this_arg: Value,
+    pub iterator: Value,
+    pub next: Value,
+    pub array_like: Value,
+    pub len: u64,
+    pub k: u64,
+    pub phase: Phase,
+}
+
+impl FromAsync {
+    /// Every value the state holds, for the collector.
+    pub fn trace(&self, out: &mut std::vec::Vec<Value>) {
+        out.push(self.promise);
+        out.push(self.resolve);
+        out.push(self.reject);
+        out.push(self.target);
+        out.push(self.mapper);
+        out.push(self.this_arg);
+        out.push(self.iterator);
+        out.push(self.next);
+        out.push(self.array_like);
+        if let Phase::Closing(error) = self.phase {
+            out.push(error);
+        }
+    }
+}
+
+/// How a step of the closure ends: it awaits (the state is saved), or it is done (the promise is settled).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Await(Value, FromAsync),
+    Done,
+}
+
+impl Agent {
+    /// Array.fromAsync: a promise of %Promise%, settled by the closure that starts here.
+    pub fn array_from_async(&mut self, c: Value, items: Value, mapper: Value, this_arg: Value, budget: u32) -> Completion<Value> {
+        let promise = self.new_promise()?;
+        self.roots.push(promise);
+        let (resolve, reject) = self.resolving_functions(promise)?;
+        self.roots.push(resolve);
+        self.roots.push(reject);
+        let state = FromAsync {
+            promise,
+            resolve,
+            reject,
+            target: Value::Undefined,
+            mapper,
+            this_arg,
+            iterator: Value::Undefined,
+            next: Value::Undefined,
+            array_like: Value::Undefined,
+            len: 0,
+            k: 0,
+            phase: Phase::Next,
+        };
+        let started = self.from_async_start(state, c, items, budget);
+        self.from_async_settle(state, started, budget)?;
+        Ok(promise)
+    }
+
+    /// The closure's steps up to its first Await (§23.1.2.2 steps 1 to 6 and the loops' first rounds).
+    fn from_async_start(&mut self, state: FromAsync, c: Value, items: Value, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        if s.mapper != Value::Undefined && !crate::convert::is_callable(&self.heap, s.mapper) {
+            return Err(self.error(ErrorKind::Type, b"Array.fromAsync: the mapper is not a function"));
+        }
+        let async_key = symbol_key(self.intrinsic(Intrinsic::SymbolAsyncIterator))?;
+        let using_async = self.get_method(items, async_key, budget)?;
+        let mut iterating = false;
+        if using_async == Value::Undefined {
+            let iterator_key = symbol_key(self.intrinsic(Intrinsic::SymbolIterator))?;
+            let using_sync = self.get_method(items, iterator_key, budget)?;
+            if using_sync != Value::Undefined {
+                let (sync_iterator, sync_next) = self.iterator_from(items, using_sync, budget)?;
+                // CreateAsyncFromSyncIterator (§27.1.6.1).
+                let prototype = self.intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype);
+                let wrapper = Value::Object(self.object(Kind::AsyncFromSync(sync_iterator, sync_next), prototype)?);
+                self.roots.push(wrapper);
+                let next_key = self.key(b"next")?;
+                let Value::Object(w) = wrapper else { return Err(Abrupt::Defect) };
+                let next = self.get(w, next_key, wrapper, budget)?;
+                s.iterator = wrapper;
+                s.next = next;
+                iterating = true;
+            }
+        } else {
+            let (iterator, next) = self.iterator_from(items, using_async, budget)?;
+            s.iterator = iterator;
+            s.next = next;
+            iterating = true;
+        }
+        self.roots.push(s.iterator);
+        self.roots.push(s.next);
+        if iterating {
+            let a = if self.is_constructor(c) {
+                self.construct(c, &[], c, budget)?
+            } else {
+                Value::Object(self.array_create_default(0)?)
+            };
+            s.target = a;
+            self.roots.push(a);
+            return self.from_async_next(s, budget);
+        }
+        let array_like = self.to_object(items)?;
+        s.array_like = Value::Object(array_like);
+        self.roots.push(s.array_like);
+        s.len = self.length_of_array_like(array_like, budget)?;
+        let a = if self.is_constructor(c) {
+            self.construct(c, &[number_of(s.len)], c, budget)?
+        } else {
+            Value::Object(self.array_create_default(s.len)?)
+        };
+        s.target = a;
+        self.roots.push(a);
+        self.from_async_element(s, budget)
+    }
+
+    /// The top of the iterating loop (step 6.e): the next result, awaited; or the TypeError past 2^53 - 1 elements.
+    fn from_async_next(&mut self, state: FromAsync, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        self.charge(1)?;
+        if s.k >= MAX_SAFE_LENGTH {
+            let error = self.error(ErrorKind::Type, b"Array.fromAsync: too many elements");
+            return self.from_async_close(s, error, budget);
+        }
+        let result = self.call(s.next, s.iterator, &[], budget)?;
+        s.phase = Phase::Next;
+        Ok(Step::Await(result, s))
+    }
+
+    /// The top of the array-like loop (step 8.f): the element at k, awaited; or the array, done, past the length.
+    fn from_async_element(&mut self, state: FromAsync, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        self.charge(1)?;
+        let Value::Object(a) = s.target else { return Err(Abrupt::Defect) };
+        if s.k >= s.len {
+            self.set_length(a, s.len, budget)?;
+            return self.from_async_return(s, budget);
+        }
+        let Value::Object(array_like) = s.array_like else { return Err(Abrupt::Defect) };
+        let key = self.index_key(s.k)?;
+        let value = self.get(array_like, key, s.array_like, budget)?;
+        s.phase = Phase::Element;
+        Ok(Step::Await(value, s))
+    }
+
+    /// The closure's return of the array: the promise resolved with it.
+    fn from_async_return(&mut self, state: FromAsync, budget: u32) -> Completion<Step> {
+        self.call(state.resolve, Value::Undefined, &[state.target], budget)?;
+        Ok(Step::Done)
+    }
+
+    /// IfAbruptCloseAsyncIterator with a throw completion (§7.4.12 AsyncIteratorClose): the iterator's return()
+    /// is called and awaited, and then the error is thrown; an error getting or calling return() gives way to it.
+    fn from_async_close(&mut self, state: FromAsync, abrupt: Abrupt, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        let Abrupt::Throw(error) = abrupt else { return Err(abrupt) };
+        self.roots.push(error);
+        let return_key = self.key(b"return")?;
+        let method = match self.get_method(s.iterator, return_key, budget) {
+            Ok(method) => method,
+            Err(Abrupt::Throw(_)) => return Err(Abrupt::Throw(error)),
+            Err(limit) => return Err(limit),
+        };
+        if method == Value::Undefined {
+            return Err(Abrupt::Throw(error));
+        }
+        let inner = match self.call(method, s.iterator, &[], budget) {
+            Ok(inner) => inner,
+            Err(Abrupt::Throw(_)) => return Err(Abrupt::Throw(error)),
+            Err(limit) => return Err(limit),
+        };
+        s.phase = Phase::Closing(error);
+        Ok(Step::Await(inner, s))
+    }
+
+    /// Ends a step: an Await saves the state for the reactions to the awaited value's promise; a throw rejects the
+    /// closure's promise; a limit passes on. An Await whose PromiseResolve throws is that step's throw, handled as
+    /// its phase handles a rejection: at most a close, whose own Await failing throws the closing error.
+    fn from_async_settle(&mut self, state: FromAsync, step: Completion<Step>, budget: u32) -> Completion<()> {
+        let mut current = step;
+        let mut rounds: u32 = 0;
+        while rounds < 3 {
+            rounds += 1;
+            match current {
+                Ok(Step::Done) => return Ok(()),
+                Ok(Step::Await(value, saved)) => {
+                    let base = self.roots.len();
+                    self.roots.push(value);
+                    let awaited = self.from_async_await(value, saved, budget);
+                    self.roots.truncate(base);
+                    match awaited {
+                        Ok(()) => return Ok(()),
+                        Err(abrupt) => current = self.from_async_abrupt(saved, abrupt, budget),
+                    }
+                }
+                Err(Abrupt::Throw(error)) => {
+                    self.call(state.reject, Value::Undefined, &[error], budget)?;
+                    return Ok(());
+                }
+                Err(limit) => return Err(limit),
+            }
+        }
+        Err(Abrupt::Defect)
+    }
+
+    /// Await (§27.7.5.3) from the closure: the value's promise of %Promise%, whose reactions resume the saved state.
+    fn from_async_await(&mut self, value: Value, state: FromAsync, budget: u32) -> Completion<()> {
+        let promise = self.promise_resolve(value, budget)?;
+        self.roots.push(promise);
+        let holder = Value::Object(self.object(Kind::FromAsync(state), Value::Null)?);
+        self.roots.push(holder);
+        let fulfilled = self.builtin_function(Builtin::Array(ArrayFn::FromAsyncFulfilled), &[holder], 1, b"")?;
+        self.roots.push(fulfilled);
+        let rejected = self.builtin_function(Builtin::Array(ArrayFn::FromAsyncRejected), &[holder], 1, b"")?;
+        self.roots.push(rejected);
+        self.promise_then(promise, fulfilled, rejected, (Value::Undefined, Value::Undefined, Value::Undefined))
+    }
+
+    /// The reactions to an awaited value: the closure resumes from its saved state with the value, or with the
+    /// rejection thrown at the Await.
+    pub fn from_async_resume(&mut self, function: Value, value: Value, rejected: bool, budget: u32) -> Completion<Value> {
+        let captured = self.captured(function)?;
+        let Some(&Value::Object(holder)) = captured.get(0) else { return Err(Abrupt::Defect) };
+        let state = match self.heap.object(holder) {
+            Some(object) => match object.kind {
+                Kind::FromAsync(state) => state,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        self.roots.push(Value::Object(holder));
+        let step = if rejected {
+            self.from_async_abrupt(state, Abrupt::Throw(value), budget)
+        } else {
+            self.from_async_fulfilled(state, value, budget)
+        };
+        self.from_async_settle(state, step, budget)?;
+        Ok(Value::Undefined)
+    }
+
+    /// The closure's handling of a throw at an Await of `state`'s phase: past a mapped value's Await, the iterator
+    /// is closed with it; past a return()'s Await, the closing error is thrown; otherwise the throw ends the closure.
+    fn from_async_abrupt(&mut self, state: FromAsync, abrupt: Abrupt, budget: u32) -> Completion<Step> {
+        match state.phase {
+            Phase::Mapped => self.from_async_close(state, abrupt, budget),
+            Phase::Closing(error) => Err(Abrupt::Throw(error)),
+            _ => Err(abrupt),
+        }
+    }
+
+    /// The closure from an Await of `state`'s phase that gave `value`.
+    fn from_async_fulfilled(&mut self, state: FromAsync, value: Value, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        let mapping = s.mapper != Value::Undefined;
+        let Value::Object(a) = s.target else { return Err(Abrupt::Defect) };
+        match s.phase {
+            Phase::Next => {
+                let Value::Object(r) = value else {
+                    return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+                };
+                let done_key = self.key(b"done")?;
+                let done = self.get(r, done_key, value, budget)?;
+                if crate::convert::to_boolean(&self.heap, done) {
+                    self.set_length(a, s.k, budget)?;
+                    return self.from_async_return(s, budget);
+                }
+                let value_key = self.key(b"value")?;
+                let next_value = self.get(r, value_key, value, budget)?;
+                if mapping {
+                    let mapped = match self.call(s.mapper, s.this_arg, &[next_value, number_of(s.k)], budget) {
+                        Ok(mapped) => mapped,
+                        Err(abrupt) => return self.from_async_close(s, abrupt, budget),
+                    };
+                    s.phase = Phase::Mapped;
+                    return Ok(Step::Await(mapped, s));
+                }
+                self.from_async_define(s, next_value, budget)
+            }
+            Phase::Mapped => self.from_async_define(s, value, budget),
+            Phase::Element => {
+                if mapping {
+                    let mapped = self.call(s.mapper, s.this_arg, &[value, number_of(s.k)], budget)?;
+                    s.phase = Phase::ElementMapped;
+                    return Ok(Step::Await(mapped, s));
+                }
+                self.from_async_element_define(s, value, budget)
+            }
+            Phase::ElementMapped => self.from_async_element_define(s, value, budget),
+            Phase::Closing(error) => Err(Abrupt::Throw(error)),
+        }
+    }
+
+    /// CreateDataPropertyOrThrow(A, Pk, mappedValue) of the iterating loop, closing the iterator if it throws; then
+    /// the loop's next round.
+    fn from_async_define(&mut self, state: FromAsync, value: Value, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        let Value::Object(a) = s.target else { return Err(Abrupt::Defect) };
+        let key = self.index_key(s.k)?;
+        if let Err(abrupt) = self.create_data_property_or_throw(a, key, value, budget) {
+            return self.from_async_close(s, abrupt, budget);
+        }
+        s.k = s.k.saturating_add(1);
+        self.from_async_next(s, budget)
+    }
+
+    /// CreateDataPropertyOrThrow(A, Pk, mappedValue) of the array-like loop; then its next round.
+    fn from_async_element_define(&mut self, state: FromAsync, value: Value, budget: u32) -> Completion<Step> {
+        let mut s = state;
+        let Value::Object(a) = s.target else { return Err(Abrupt::Defect) };
+        let key = self.index_key(s.k)?;
+        self.create_data_property_or_throw(a, key, value, budget)?;
+        s.k = s.k.saturating_add(1);
+        self.from_async_element(s, budget)
+    }
+}
