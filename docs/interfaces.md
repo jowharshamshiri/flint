@@ -412,3 +412,57 @@ and Test262's URI tests, which decode every four-byte UTF-8 sequence one call at
 by the 64 instructions for the same reason: a match pays in proportion to the instructions it runs, backtracking
 included, and Test262's property-escape and character-class-escape tests, which match patterns against every code
 point, fit. §11's wall-clock deadline stays authoritative over the fuel.
+
+## The `layout` crate
+
+`crates/layout` is `#![total]` and proved: the DOM, its computed styles and the fonts become a box tree and its
+geometry (F10, §6's layout contract). Coordinates are integers in layout units, 1/64 of a CSS pixel (a device pixel
+at the profile's device pixel ratio of 1), and every coordinate layout makes is clamped to ±2^28 units
+(`geom::LIMIT`), so its arithmetic never overflows.
+
+| Module | Public interface |
+|---|---|
+| `tree` | `build` (the DOM and a `css::document::Computer` become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow}`; `Images`, the natural sizes of the images the host loaded |
+| `style` | `BoxStyle::of`: the computed values layout and paint read, typed (lengths, percentages and calc() as `Len`, display, position, floats, borders, fonts, white space, vertical-align, counters, aspect-ratio, outline, opacity, z-index) |
+| `block` | `layout(tree, fonts, width, height)`: the whole page in a viewport; block widths and heights (CSS 2 §10), margin collapsing (§8.3.1), floats and clearance (§9.5), relative and absolute positioning (§9.4.3, §10.3.7, §10.6.4), aspect-ratio and `stretch` (CSS Sizing 4), and the quirks-mode line height and percentage height quirks |
+| `inline` | white space processing (CSS Text 3 §4), shaping in runs of one face, line breaking at UAX #14's opportunities, text-align and justification, UAX #9's reordering of each line (L2), half-leading and vertical-align (CSS 2 §10.8) |
+| `table` | table layout (CSS 2 §17): the grid with row and column spans, automatic and fixed column widths, row heights, captions in the wrapper box, and the separated and collapsing border models |
+| `intrinsic` | min-content and max-content widths (CSS Sizing 3 §5) |
+| `lists` | list marker and counter text: `counter_text` for CSS Counter Styles 3's `decimal`, `decimal-leading-zero`, `lower-alpha`, `upper-alpha`, `lower-latin`, `upper-latin`, `lower-roman` and `upper-roman`, and the `disc`, `circle`, `square` and `disclosure-open`/`-closed` bullets |
+| `frag` | `Layout`: by box, its `Geometry` (border box, margins, borders, paddings, inline fragments, baselines, overflow rectangle), its line boxes, and the page's text runs and collapsed borders |
+| `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which the host implements over the codec and font helper; sizes and positions in 1/64 px |
+| `geom` | layout units, `Rect`, `Pixels`, snapping, and the saturating `add`, `sub`, `scale`, `muldiv` and `wide` all layout arithmetic goes through |
+
+A host builds the tree with `tree::build`, then lays it out with `block::layout` and gives `css::computed::Used` the
+geometry it asks for. Every walk is bounded: the box tree at depth 512 (`tree::MAX_DEPTH`) and 1,048,576 boxes, a
+table at 1,000 columns and 65,535 rows. Layout reaches boxes, geometry and per-character text data only through
+checked lookups, and the proofs (`crates/layout/proofs/Invariants`) give every loop its measure and every
+recursion a size that falls with depth.
+
+Tests: `//crates/layout:layout_test` (block widths and auto margins, margin collapsing, line breaking, floats,
+inline blocks, positioning, tables, counters, clearance, aspect-ratio, quirks, laid out with Ahem's metrics), and
+`//tests/wpt_render:wpt_flow_test`, which renders the frozen manifests' flow reftests and compares their
+pixels (docs/conformance.md).
+
+## The `paint` crate
+
+`crates/paint` is `#![total]` and proved: a laid-out page becomes a display list, and a display list becomes
+premultiplied RGBA8 pixels (F11, §6's paint contract). No floating point is used; colors composite as 8-bit
+premultiplied source-over, exact to the byte.
+
+| Module | Public interface |
+|---|---|
+| `build` | `display_list(tree, layout, fonts)`: the display list in CSS 2 Appendix E's painting order (stacking contexts by z-index, block backgrounds and borders, floats, inline content, positioned descendants, outlines), with overflow clips and opacity layers, and the canvas color (CSS Backgrounds 3 §2.11.2) |
+| `display` | `DisplayList {new, rect, path, mask, push_clip, pop_clip, push_layer, pop_layer}`, `Item`; `render(list, target, scroll_x, scroll_y)`, which fails with `RenderError` on a malformed list (an unmatched pop, a missing path or mask), nesting over 256, or layers over a surface's pixel limit |
+| `surface` | `Surface {new, width, height, data, bounds, get, set, blend, fill, clear, composite}`: a width × height premultiplied RGBA8 buffer, each side 1 to 16,384 pixels and at most 16,777,216 pixels |
+| `path` | `Path {new, move_to, line_to, quad_to, cubic_to, close, rect, rounded_rect, translated, bounds, fill}`: polygons in layout units, curves flattened to at most 64 lines, filled by the nonzero or even-odd rule with 16 sub-scanlines of exact horizontal coverage per pixel row |
+| `color` | `Rgba` (`straight`, `scale`, `unpremultiplied`), `over`, `mul255`, `of_css` |
+
+Borders draw as trapezoids meeting on the corner diagonals, with the solid, double, groove, ridge, inset, outset,
+dashed and dotted styles; text draws as the glyph masks `Fonts` gives, at their pen positions, with its
+underline, overline and line-through. Every pixel a surface holds is read and written through one checked index,
+whose contract is that the four bytes it names lie inside the buffer, so no raster operation writes outside the
+surface it is given (T08).
+
+Tests: `//crates/paint:paint_test` (surfaces and their limits, compositing, snapping, path coverage and fill rules,
+clips, layers, masks, malformed lists, and whole pages painted end to end), and `//tests/wpt_render:wpt_flow_test`.
