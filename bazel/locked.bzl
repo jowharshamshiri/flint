@@ -95,13 +95,24 @@ def _locked_impl(mctx):
             "wpt/url/resources/toascii.json",
             "wpt/url/resources/IdnaTestV2.json",
             "wpt/url/resources/IdnaTestV2-removed.json",
-            # HTML parsing and DOM core (tests/profiles/wpt), and the part of WPT's own tools that says which of
-            # their files are tests.
+            # HTML parsing and DOM core (tests/profiles/wpt/html-dom.json), and the part of WPT's own tools that says
+            # which of their files are tests.
             "wpt/dom",
             "wpt/domparsing",
             "wpt/html/syntax",
             "wpt/html/webappapis/dynamic-markup-insertion",
             "wpt/html/dom/elements/global-attributes",
+            # CSS parsing, selectors and cascade (tests/profiles/wpt/css.json), and the helpers whose calls the css
+            # crate's data runner checks.
+            "wpt/css/css-cascade",
+            "wpt/css/css-conditional",
+            "wpt/css/css-syntax",
+            "wpt/css/css-variables",
+            "wpt/css/cssom",
+            "wpt/css/mediaqueries",
+            "wpt/css/selectors",
+            "wpt/css/support/parsing-testcommon.js",
+            "wpt/css/support/computed-testcommon.js",
             "wpt/tools/__init__.py",
             "wpt/tools/gitignore",
             "wpt/tools/manifest",

@@ -1,22 +1,30 @@
-"""Freezes the WPT cases of HTML parsing and DOM core, with the reason for each exclusion (docs/specification.md
-§14, F03, F04).
+"""Freezes a profile of WPT cases, with the reason for each exclusion and the gate that runs each included case
+(docs/specification.md §14).
 
     generate.py WPT RULES OUT            writes the manifest to OUT
     generate.py --check WPT RULES FILE   fails unless FILE is the manifest it would write
 
-WPT is the root of deps.lock's WPT snapshot (the folder that holds tools/, dom/, html/ and the rest). RULES is
-html-dom.rules.json: the folders in scope, the named exclusions with the contract text each maps to, and the
-rules that apply them. WPT's own manifest code (tools/manifest/sourcefile.py) says which files are tests, their
-types and their ids, so a case here is a case as WPT's runner names it.
+WPT is the root of deps.lock's WPT snapshot (the folder that holds tools/, dom/, html/, css/ and the rest). RULES
+is a profile's rules file (html-dom.rules.json, css.rules.json): the folders in scope, the gates, the named
+exclusions with the contract text each maps to, and the rules that apply them. WPT's own manifest code
+(tools/manifest/sourcefile.py) says which files are tests, their types and their ids, so a case here is a case as
+WPT's runner names it.
 
-Each case is included or excluded. An excluded case names the first rule whose `id` pattern matches its id. An
-included case lists under `partial` each exclusion whose `content` pattern its source matches: the subtests that
-reach for those features are out of profile, reported apart and never counted as passes (§14). An included case
-says where it runs: `html-tree` for the html5lib tree-construction cases that need no script to run, which the html
-crate's data runner checks, and `page` for everything that needs WPT's testharness.js in a page.
+Each case is included or excluded. An excluded case names the first rule whose `id` and `type` patterns match its
+id and type. An included case lists under `partial` each exclusion whose `content` pattern its source matches:
+the subtests that reach for those features are out of profile, reported apart and never counted as passes (§14).
 
-The html5lib wrapper pages (html/syntax/parsing/html5lib_*.html) run one subtest per entry of a .dat file;
-those subtests are listed by name, as resources/test.js names them, so the manifest is case-level for them.
+An included case runs at the first of the rules file's `gates` that takes it:
+
+- runner `html5lib`: the html5lib tree-construction cases (html/syntax/parsing/html5lib_url.html, but the
+  scripted_*.dat files), which need no script to run; the html crate's data runner checks them. Every html5lib
+  wrapper page lists its subtests by name, as resources/test.js names them.
+- runner `css-helpers`: a testharness page whose only scripts are WPT's harness, css/support/parsing-testcommon.js
+  or computed-testcommon.js, and literal calls of their test functions; the css crate's data runner checks each
+  call as the helper does. Such a page lists its subtests, one per call, named as the helper names its test; a
+  subtest whose arguments match a `subtests` pattern names that exclusion, and is out of profile.
+- `types` (with `without`): a case of one of those types whose source does not contain `without`.
+- a gate with no condition takes every case left.
 """
 
 import json
@@ -29,6 +37,25 @@ WRAPPER = re.compile(r"^/html/syntax/parsing/html5lib_(url|write|write_single)\.
 # JavaScript's String.prototype.trim: WhiteSpace and LineTerminator.
 JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" \
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+# The test functions of css/support/parsing-testcommon.js and computed-testcommon.js that the css data runner
+# checks, with the number of arguments each takes at most.
+CSS_HELPERS = {
+    "test_valid_selector": 2,
+    "test_invalid_selector": 1,
+    "test_valid_forgiving_selector": 2,
+    "test_valid_value": 3,
+    "test_invalid_value": 2,
+    "test_valid_rule": 2,
+    "test_invalid_rule": 1,
+    "test_computed_value": 4,
+}
+CSS_HELPER_SCRIPTS = {
+    "/resources/testharness.js",
+    "/resources/testharnessreport.js",
+    "/css/support/parsing-testcommon.js",
+    "/css/support/computed-testcommon.js",
+}
 
 
 def fail(message):
@@ -135,6 +162,269 @@ def html5lib_subtests(wpt, run_type, name):
     return names
 
 
+class NotLiteral(Exception):
+    """A script that is not only literal calls of the CSS helpers."""
+
+
+def js_string(src, i):
+    """The JavaScript string literal at src[i] (quoted by ', " or a ` with no substitution): its value, as UTF-16
+    code units joined back into a str (a surrogate pair becomes its code point), and where it ends."""
+    quote = src[i]
+    i += 1
+    units = []
+    simple = {"n": 0x0A, "t": 0x09, "r": 0x0D, "b": 0x08, "f": 0x0C, "v": 0x0B}
+    while True:
+        if i >= len(src):
+            raise NotLiteral("unterminated string")
+        c = src[i]
+        if c == quote:
+            i += 1
+            break
+        if c in "\r\n" and quote != "`":
+            raise NotLiteral("newline in a string")
+        if quote == "`" and src.startswith("${", i):
+            raise NotLiteral("template substitution")
+        if c != "\\":
+            units.extend(utf16(c))
+            i += 1
+            continue
+        i += 1
+        if i >= len(src):
+            raise NotLiteral("unterminated escape")
+        c = src[i]
+        if c in simple:
+            units.append(simple[c])
+            i += 1
+        elif c == "0" and not (i + 1 < len(src) and src[i + 1].isdigit()):
+            units.append(0)
+            i += 1
+        elif c == "x":
+            units.append(int(hex_digits(src, i + 1, 2), 16))
+            i += 3
+        elif c == "u" and src.startswith("{", i + 1):
+            end = src.find("}", i + 2)
+            if end < 0:
+                raise NotLiteral("bad \\u{} escape")
+            units.extend(utf16(chr(int(hex_digits(src, i + 2, end - i - 2), 16))))
+            i = end + 1
+        elif c == "u":
+            units.append(int(hex_digits(src, i + 1, 4), 16))
+            i += 5
+        elif c == "\r" and src.startswith("\r\n", i):
+            i += 2
+        elif c in "\n\r\u2028\u2029":
+            i += 1
+        elif c.isdigit():
+            raise NotLiteral("legacy octal escape")
+        else:
+            units.extend(utf16(c))
+            i += 1
+    return from_utf16(units), i
+
+
+def hex_digits(src, i, n):
+    digits = src[i:i + n]
+    if n == 0 or len(digits) != n or any(d not in "0123456789abcdefABCDEF" for d in digits):
+        raise NotLiteral("bad hex escape")
+    return digits
+
+
+def utf16(ch):
+    code = ord(ch)
+    if code < 0x10000:
+        return [code]
+    code -= 0x10000
+    return [0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)]
+
+
+def from_utf16(units):
+    out = []
+    i = 0
+    while i < len(units):
+        u = units[i]
+        if 0xD800 <= u <= 0xDBFF and i + 1 < len(units) and 0xDC00 <= units[i + 1] <= 0xDFFF:
+            out.append(chr(0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00)))
+            i += 2
+        else:
+            out.append(chr(u))
+            i += 1
+    return "".join(out)
+
+
+IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+
+def js_space(src, i):
+    while i < len(src):
+        if src[i] in JS_SPACE:
+            i += 1
+        elif src.startswith("//", i):
+            end = src.find("\n", i)
+            i = len(src) if end < 0 else end + 1
+        elif src.startswith("/*", i):
+            end = src.find("*/", i + 2)
+            if end < 0:
+                raise NotLiteral("unterminated comment")
+            i = end + 2
+        else:
+            break
+    return i
+
+
+def js_value(src, i):
+    """A string literal or an array literal of string literals."""
+    i = js_space(src, i)
+    if i < len(src) and src[i] in "'\"`":
+        return js_string(src, i)
+    if i < len(src) and src[i] == "[":
+        items = []
+        i = js_space(src, i + 1)
+        while i < len(src) and src[i] != "]":
+            value, i = js_value(src, i)
+            items.append(value)
+            i = js_space(src, i)
+            if i < len(src) and src[i] == ",":
+                i = js_space(src, i + 1)
+            elif i >= len(src) or src[i] != "]":
+                raise NotLiteral("bad array literal")
+        if i >= len(src):
+            raise NotLiteral("unterminated array literal")
+        return items, i + 1
+    raise NotLiteral("an argument that is not a string or an array of strings")
+
+
+def css_helper_calls(src):
+    """The calls of a script that is a sequence of `helper(literal, ...);` statements, after an optional 'use
+    strict' directive: [(helper, [argument, ...])]."""
+    calls = []
+    i = js_space(src, 0)
+    for directive in ("'use strict'", '"use strict"'):
+        if src.startswith(directive, i):
+            i = js_space(src, i + len(directive))
+            if src.startswith(";", i):
+                i += 1
+    while True:
+        i = js_space(src, i)
+        if i >= len(src):
+            return calls
+        match = IDENT.match(src, i)
+        if match is None or match.group(0) not in CSS_HELPERS:
+            raise NotLiteral("a statement other than a helper call")
+        name = match.group(0)
+        i = js_space(src, match.end())
+        if not src.startswith("(", i):
+            raise NotLiteral("a helper named without a call")
+        args = []
+        i = js_space(src, i + 1)
+        while i < len(src) and src[i] != ")":
+            value, i = js_value(src, i)
+            args.append(value)
+            i = js_space(src, i)
+            if i < len(src) and src[i] == ",":
+                i = js_space(src, i + 1)
+            elif i >= len(src) or src[i] != ")":
+                raise NotLiteral("bad argument list")
+        if i >= len(src):
+            raise NotLiteral("unterminated call")
+        if not 1 <= len(args) <= CSS_HELPERS[name]:
+            raise NotLiteral("%s with %d arguments" % (name, len(args)))
+        i = js_space(src, i + 1)
+        if src.startswith(";", i):
+            i += 1
+        calls.append((name, args))
+
+
+def css_helper_page(path, text):
+    """The helper calls of the page at PATH (its URL path) whose only scripts are the harness, the helpers and
+    literal calls of them, in document order; None for any other page."""
+    import html5lib
+    import posixpath
+    document = html5lib.parse(text, treebuilder="etree", namespaceHTMLElements=False)
+    calls = []
+    for element in document.iter():
+        if not isinstance(element.tag, str):
+            continue
+        if any(name.lower().startswith("on") for name in element.attrib):
+            return None
+        if element.tag != "script":
+            continue
+        src = element.get("src")
+        if src is not None:
+            if not src.startswith("/"):
+                src = posixpath.normpath(posixpath.join(posixpath.dirname(path), src))
+            if src not in CSS_HELPER_SCRIPTS:
+                return None
+            continue
+        try:
+            calls.extend(css_helper_calls(element.text or ""))
+        except NotLiteral:
+            return None
+    return calls or None
+
+
+def js_json(text):
+    """JSON.stringify of a string."""
+    out = ['"']
+    for ch in text:
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch in "\b\f\n\r\t":
+            out.append({"\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif code < 0x20 or 0xD800 <= code <= 0xDFFF:
+            out.append("\\u%04x" % code)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def css_subtest_name(helper, args):
+    """The name the helper gives its test."""
+    if helper in ("test_valid_selector", "test_valid_forgiving_selector"):
+        return js_json(args[0]) + " should be a valid selector"
+    if helper == "test_invalid_selector":
+        return js_json(args[0]) + " should be an invalid selector"
+    if helper == "test_valid_value":
+        return "e.style['" + args[0] + "'] = " + js_json(args[1]) + " should set the property value"
+    if helper == "test_invalid_value":
+        return "e.style['" + args[0] + "'] = " + js_json(args[1]) + " should not set the property value"
+    if helper == "test_valid_rule":
+        return args[0] + " should be a valid rule"
+    if helper == "test_invalid_rule":
+        return args[0] + " should be an invalid rule"
+    if helper == "test_computed_value":
+        extra = args[3] if len(args) > 3 and args[3] else ""
+        return "Property %s value '%s'%s" % (args[0], args[1], " " + extra if extra else "")
+    fail("no name for helper " + helper)
+
+
+def css_subtests(case_id, calls, subtest_rules):
+    subtests = []
+    seen = set()
+    for helper, args in calls:
+        for a in args:
+            if not isinstance(a, str) and helper not in ("test_valid_selector", "test_valid_forgiving_selector",
+                                                         "test_valid_value", "test_valid_rule",
+                                                         "test_computed_value"):
+                fail("%s: %s takes no array" % (case_id, helper))
+        if not isinstance(args[0], str) or (helper.endswith("_value") and not isinstance(args[1], str)):
+            fail("%s: %s with an array where it needs a string" % (case_id, helper))
+        name = css_subtest_name(helper, args)
+        if name in seen:
+            fail("%s: duplicate subtest %r" % (case_id, name))
+        seen.add(name)
+        subtest = {"name": name}
+        text = json.dumps(args, ensure_ascii=False)
+        exclusion = next((n for pattern, n in subtest_rules if pattern.search(text)), None)
+        if exclusion is not None:
+            subtest["exclusion"] = exclusion
+        subtests.append(subtest)
+    return subtests
+
+
 def scope_files(wpt, scope):
     files = []
     for prefix in scope:
@@ -151,13 +441,41 @@ def scope_files(wpt, scope):
     return sorted(set(files))
 
 
-def generate(wpt, rules):
+def generate(wpt, rules, rules_name):
     sourcefile = load_wpt_manifest_code(wpt)
-    id_rules = [(re.compile(r["id"]), r["exclusion"]) for r in rules["rules"]]
+    id_rules = []
+    for r in rules["rules"]:
+        if "id" not in r and "type" not in r:
+            fail("a rule for %r has neither id nor type" % r["exclusion"])
+        id_rules.append((re.compile(r.get("id", "")), re.compile(r.get("type", "")), r["exclusion"]))
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
-    for _, name in id_rules + content_rules:
+    subtest_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules.get("subtests", [])]
+    for name in [r[-1] for r in id_rules] + [r[-1] for r in content_rules + subtest_rules]:
         if name not in rules["exclusions"]:
             fail("a rule names exclusion %r, which is not defined" % name)
+    gates = rules["gates"]
+    runners = {g.get("runner") for g in gates} - {None}
+    if not runners <= {"html5lib", "css-helpers"} or "gate" not in gates[-1] or len(gates[-1]) > 2:
+        fail("the gates must use known runners and end with one that takes every case")
+
+    def gate_of(case_id, item_type, text):
+        for g in gates:
+            runner = g.get("runner")
+            if runner == "html5lib":
+                wrapper = WRAPPER.match(case_id)
+                if wrapper is not None and not wrapper.group(2).startswith("scripted_"):
+                    return g["gate"], None
+            elif runner == "css-helpers":
+                if item_type == "testharness":
+                    calls = css_helper_page(case_id.split("?")[0], text)
+                    if calls is not None:
+                        return g["gate"], calls
+            elif "types" in g:
+                if item_type in g["types"] and ("without" not in g or g["without"] not in text):
+                    return g["gate"], None
+            else:
+                return g["gate"], None
+        fail("no gate takes " + case_id)
 
     cases = []
     for rel in scope_files(wpt, rules["scope"]):
@@ -169,43 +487,58 @@ def generate(wpt, rules):
             text = f.read().decode("utf-8", "replace")
         for item in sorted(items, key=lambda i: i.id):
             case = {"id": item.id, "type": item_type}
-            exclusion = next((name for pattern, name in id_rules if pattern.search(item.id)), None)
-            wrapper = WRAPPER.match(item.id)
+            exclusion = next((name for id_pattern, type_pattern, name in id_rules
+                              if id_pattern.search(item.id) and type_pattern.search(item_type)), None)
+            wrapper = WRAPPER.match(item.id) if "html5lib" in runners else None
+            calls = None
             if exclusion is not None:
                 case["status"] = "excluded"
                 case["exclusion"] = exclusion
             else:
                 case["status"] = "included"
+                gate, calls = gate_of(item.id, item_type, text)
                 partial = sorted({name for pattern, name in content_rules if pattern.search(text)})
-                if wrapper is not None:
-                    # The wrapper's own harness (test.js) is what reaches for iframes and blob URLs; the .dat
-                    # data it runs is plain markup.
+                if wrapper is not None or calls is not None:
+                    # An html5lib wrapper's own harness (test.js) is what reaches for iframes and blob URLs, the
+                    # .dat data it runs being plain markup; a helper page's subtests carry their own exclusions.
                     partial = []
                 if partial:
                     case["partial"] = partial
-                case["run"] = "html-tree" if wrapper is not None and not wrapper.group(2).startswith("scripted_") \
-                    else "page"
+                case["run"] = gate
             if wrapper is not None:
                 case["subtests"] = html5lib_subtests(wpt, wrapper.group(1), wrapper.group(2))
+            if calls is not None:
+                case["subtests"] = css_subtests(item.id, calls, subtest_rules)
             cases.append(case)
 
-    counts = {"cases": len(cases), "included": 0, "excluded": 0, "run_html-tree": 0, "run_page": 0,
-              "html5lib_subtests_html-tree": 0}
+    counts = {"cases": len(cases), "included": 0, "excluded": 0}
+    for g in gates:
+        counts["run_" + g["gate"]] = 0
+    for g in gates:
+        if g.get("runner") is not None:
+            counts["subtests_" + g["gate"]] = 0
+            if g["runner"] == "css-helpers":
+                counts["subtests_out_of_profile_" + g["gate"]] = 0
     by_exclusion = {name: 0 for name in rules["exclusions"]}
     for case in cases:
         counts[case["status"]] += 1
         if case["status"] == "excluded":
             by_exclusion[case["exclusion"]] += 1
-        else:
-            counts["run_" + case["run"]] += 1
-            if case["run"] == "html-tree":
-                counts["html5lib_subtests_html-tree"] += len(case["subtests"])
+            continue
+        counts["run_" + case["run"]] += 1
+        if "subtests_" + case["run"] in counts:
+            for subtest in case["subtests"]:
+                if isinstance(subtest, dict) and "exclusion" in subtest:
+                    counts["subtests_out_of_profile_" + case["run"]] += 1
+                else:
+                    counts["subtests_" + case["run"]] += 1
     return {
         "profile": rules["profile"],
         "suite": rules["suite"],
         "commit": rules["commit"],
-        "generated_by": "tests/profiles/wpt/generate.py from tests/profiles/wpt/html-dom.rules.json",
+        "generated_by": "tests/profiles/wpt/generate.py from tests/profiles/wpt/" + rules_name,
         "scope": rules["scope"],
+        "gates": gates,
         "exclusions": rules["exclusions"],
         "counts": counts,
         "excluded_by": by_exclusion,
@@ -225,7 +558,7 @@ def main(argv):
     wpt, rules_path, out = args
     with open(rules_path, encoding="utf-8") as f:
         rules = json.load(f)
-    text = render(generate(wpt, rules))
+    text = render(generate(wpt, rules, os.path.basename(rules_path)))
     if check:
         with open(out, encoding="utf-8") as f:
             frozen = f.read()
