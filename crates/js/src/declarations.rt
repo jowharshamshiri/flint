@@ -72,12 +72,12 @@ impl Agent {
         self.is_extensible(global, budget)
     }
 
-    /// CreateGlobalVarBinding (§9.1.1.4.17).
-    fn create_global_var(&mut self, env: Ref, global: Ref, name: Atom, budget: u32) -> Completion<()> {
+    /// CreateGlobalVarBinding (§9.1.1.4.17): `deletable` (D) for an eval's vars, whose properties are configurable.
+    fn create_global_var(&mut self, env: Ref, global: Ref, name: Atom, deletable: bool, budget: u32) -> Completion<()> {
         let key = Key::String(name);
         let exists = self.get_own_property(global, key, budget)?.is_some();
         if !exists && self.is_extensible(global, budget)? {
-            self.define_property_or_throw(global, key, Descriptor::data(Value::Undefined, true, true, false), budget)?;
+            self.define_property_or_throw(global, key, Descriptor::data(Value::Undefined, true, true, deletable), budget)?;
         }
         let _ = budget;
         self.add_var_name(env, name)
@@ -100,8 +100,10 @@ impl Agent {
         Ok(())
     }
 
-    /// CreateGlobalFunctionBinding (§9.1.1.4.18).
-    fn create_global_function(&mut self, env: Ref, global: Ref, name: Atom, value: Value, budget: u32) -> Completion<()> {
+    /// CreateGlobalFunctionBinding (§9.1.1.4.18): `deletable` (D) for an eval's functions.
+    fn create_global_function(&mut self, env: Ref, global: Ref, name: Atom, value: Value, deletable: bool, budget: u32)
+        -> Completion<()>
+    {
         let key = Key::String(name);
         let existing = self.get_own_property(global, key, budget)?;
         let fixed = match existing {
@@ -113,7 +115,7 @@ impl Agent {
             desc.value = Some(value);
             desc
         } else {
-            Descriptor::data(value, true, true, false)
+            Descriptor::data(value, true, true, deletable)
         };
         self.define_property_or_throw(global, key, desc, budget)?;
         self.set_or_throw(global, key, value, budget)?;
@@ -168,15 +170,17 @@ impl Agent {
                 return Err(self.error(ErrorKind::Type, b"Cannot declare global variable"));
             }
         }
-        // Annex B.3.2.2: a block function's var binding, when nothing forbids it.
-        let mut annex_b: Vec<Atom> = Vec::new();
+        // Annex B.3.2.2: a block function whose name no lexical declaration takes and that the global object lets
+        // be a var is assigned to the var when its declaration is evaluated; the var is made unless a function or
+        // var of the script already declares it.
+        let mut annex_b: Vec<(Atom, bool)> = Vec::new();
         for &name in &declarations.annex_b {
             let atom = self.atom_of(unit, name)?;
-            if declares(&functions, atom) || self.has_lexical_declaration(env, atom) {
+            if self.has_lexical_declaration(env, atom) {
                 continue;
             }
-            if self.can_declare_global_function(global, atom, budget)? {
-                annex_b.push(atom);
+            if self.can_declare_global_var(global, atom, budget)? {
+                annex_b.push((atom, !declares(&functions, atom) && !vars.contains(&atom)));
             }
         }
         for &(atom, constant) in &lexicals {
@@ -194,13 +198,15 @@ impl Agent {
         let scope = self.frame()?.environments.last().copied().unwrap_or(Value::Undefined);
         for &(atom, code) in &functions {
             let function = self.make_closure(unit, code, scope)?;
-            self.create_global_function(env, global, atom, function, budget)?;
+            self.create_global_function(env, global, atom, function, false, budget)?;
         }
         for &atom in &vars {
-            self.create_global_var(env, global, atom, budget)?;
+            self.create_global_var(env, global, atom, false, budget)?;
         }
-        for &atom in &annex_b {
-            self.create_global_var(env, global, atom, budget)?;
+        for &(atom, create) in &annex_b {
+            if create {
+                self.create_global_var(env, global, atom, false, budget)?;
+            }
             self.mark_annex_b(atom)?;
         }
         Ok(())
@@ -218,14 +224,18 @@ impl Agent {
             Op::DeclareGlobals(id) => self.declare_globals(id, budget),
             Op::DeclareEval(id) => self.declare_eval(id, budget),
             Op::SetAnnexB(name) => {
-                let unit = self.frame()?.unit;
+                let (unit, variable) = match self.frames.last() {
+                    Some(frame) => (frame.unit, frame.variable),
+                    None => return Err(Abrupt::Defect),
+                };
                 let atom = self.atom_of(unit, name)?;
                 if !self.annex_b.contains(&atom) {
                     return Ok(());
                 }
+                // The block function's value goes to the running code's variable environment (B.3.2.2 and B.3.2.3:
+                // gEnv.SetMutableBinding), not to whatever the name resolves to from the block.
                 let value = self.peek(0)?;
-                let base = self.resolve(atom, budget)?;
-                self.set_binding(base, atom, value, false, budget)
+                self.set_binding(variable, atom, value, false, budget)
             }
             _ => self.op_properties(op, budget),
         }
@@ -307,17 +317,21 @@ impl Agent {
                 }
                 for &(atom, code) in &functions {
                     let function = self.make_closure(unit, code, lexical)?;
-                    self.create_global_function(var_env, global_object, atom, function, budget)?;
+                    self.create_global_function(var_env, global_object, atom, function, true, budget)?;
                 }
                 for &atom in &vars {
-                    self.create_global_var(var_env, global_object, atom, budget)?;
+                    self.create_global_var(var_env, global_object, atom, true, budget)?;
                 }
+                // Annex B.3.2.3 for a global variable environment: as for a script, and not for a name that a
+                // lexical declaration between the eval and the global one takes.
                 for &atom in &annex_b {
-                    if self.has_lexical_declaration(var_env, atom) || declares(&functions, atom) {
+                    if self.eval_var_conflicts(lexical, var_env, atom)? || self.has_lexical_declaration(var_env, atom) {
                         continue;
                     }
-                    if self.can_declare_global_function(global_object, atom, budget)? {
-                        self.create_global_var(var_env, global_object, atom, budget)?;
+                    if self.can_declare_global_var(global_object, atom, budget)? {
+                        if !declares(&functions, atom) && !vars.contains(&atom) {
+                            self.create_global_var(var_env, global_object, atom, true, budget)?;
+                        }
                         self.mark_annex_b(atom)?;
                     }
                 }
@@ -336,11 +350,14 @@ impl Agent {
                         self.add_binding(var_env, atom, Value::Undefined)?;
                     }
                 }
+                // Annex B.3.2.3: a block function whose name no lexical declaration between the eval and its
+                // variable environment takes is assigned to the var when its declaration is evaluated; the var is
+                // made unless the eval or the environment already has one.
                 for &atom in &annex_b {
-                    if declares(&functions, atom) {
+                    if self.eval_var_conflicts(lexical, var_env, atom)? {
                         continue;
                     }
-                    if !self.has_binding_of(var_env, atom, budget)? {
+                    if !declares(&functions, atom) && !vars.contains(&atom) && !self.has_binding_of(var_env, atom, budget)? {
                         self.add_binding(var_env, atom, Value::Undefined)?;
                     }
                     self.mark_annex_b(atom)?;

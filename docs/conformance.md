@@ -244,7 +244,10 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `post-es2026-normative-dataview-out-of-bounds` | the same | 6, below |
 | `post-es2026-normative-sort-length-1` | the same | 1, below |
 | `post-es2026-normative-promise-try-wrap` | the same | 2, below |
-| `implementation-extension-caller` | §5: ECMA-262 2026 edition | 23, below |
+| `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
+| `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
+| `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 1, below |
+| `exceeds-resource-budget` | §11: fuel 10 million steps per task, JS heap 128 MiB | 10, below |
 
 ### Cases of a later edition
 
@@ -259,6 +262,14 @@ its exact path. A case that the 2026 text supports is in the profile whatever it
 | `post-es2026-normative-sort-length-1` | §23.1.3.30 `Array.prototype.sort`: SortIndexedProperties reads index 0 and the sort writes it back | #4103, merged 2026-12-17: an object of length 1 has no index read or written | `test/built-ins/Array/prototype/sort/precise-length-1-no-access.js` |
 | `post-es2026-normative-promise-try-wrap` | §27.2.4.8 `Promise.try`: the callback's value resolves a new capability of the constructor, whose promise is returned | #3883, merged 2026-08-28: PromiseResolve of the value, so a promise of the constructor comes back as it is | `avoids-wrap.js` and `avoids-wrap-for-subclass.js` of `test/built-ins/Promise/try/` |
 
+### Cases the edition contradicts
+
+A case that the 2026 text contradicts, with no ecma262 change after the tag behind it, is excluded by its exact path.
+
+| Exclusion | ES2026 text | What the case expects | The case |
+|---|---|---|---|
+| `contradicts-es2026-text` | §15.7: FieldDefinition[Yield, Await] : ClassElementName[?Yield, ?Await] Initializer[+In, ?Yield, ?Await]opt, so a class field's initializer in an async function is read with [Await], where `await;` is an AwaitExpression without its operand: a SyntaxError | `class { x = await; }` in an async function reads a variable named await | `test/staging/sm/fields/await-identifier-script.js` |
+
 ### Implementation extensions
 
 A case that needs an extension the 2026 text leaves to the implementation and does not define, which Flint does not
@@ -266,7 +277,23 @@ add, is excluded by the Test262 feature that marks it.
 
 | Exclusion | ES2026 text | The cases |
 |---|---|---|
-| `implementation-extension-caller` | §10.2.4 and §20.2.3: %Function.prototype% has `caller` and `arguments` accessors that are %ThrowTypeError%; §17.1 only constrains an own `caller` that an implementation adds. Flint adds none, so `f.caller` throws. | The 23 tests with the `caller` feature: `test/built-ins/Function/15.3.5.4_2-Ngs.js` for N of 12, 14 and 75 to 93, and `test/language/arguments-object/10.6-13-a-2.js`, `10.6-13-a-3.js` |
+| `implementation-extension-caller` | §10.2.4 and §20.2.3: %Function.prototype% has `caller` and `arguments` accessors that are %ThrowTypeError%; §17.1 only constrains an own `caller` or `arguments` that an implementation adds. Flint adds none, so `f.caller` and `f.arguments` throw. | The 23 tests with the `caller` feature: `test/built-ins/Function/15.3.5.4_2-Ngs.js` for N of 12, 14 and 75 to 93, and `test/language/arguments-object/10.6-13-a-2.js`, `10.6-13-a-3.js`; and 13 SpiderMonkey staging tests that read `f.caller` or `f.arguments` with no feature: `Function/function-caller-restrictions.js`, `extensions/arguments-property-access-in-function.js`, `censor-strict-caller.js`, `function-caller-skips-eval-frames.js`, `function-properties.js`, and `regress/regress-577648-1.js`, `-577648-2.js`, `-584355.js`, `-586482-1.js` to `-586482-5.js` of `test/staging/sm/` |
+
+### Implementation-defined behaviour
+
+| Exclusion | ES2026 text | The cases |
+|---|---|---|
+| `implementation-defined-date-parse` | §21.4.3.2: a string outside the Date Time String Format and the toString and toUTCString forms may be read by implementation heuristics; Flint has none and returns NaN (docs/interfaces.md) | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
+
+### Resource budgets
+
+A case whose own work passes a budget of §11, measured on the engine, is excluded by its exact path, with the
+measurement. A case that is slow because of an engine defect is never excluded so.
+
+| The cases | Budget | Measured |
+|---|---|---|
+| `test/staging/sm/Date/dst-offset-caching-1-of-8.js` to `-8-of-8.js` | fuel, 10 million steps | about 5 million function calls, about 14 million steps, in each eighth |
+| `test/staging/sm/RegExp/unicode-braced.js`, `unicode-class-braced.js` | heap, 128 MiB | a RegExp of 16.7 million code units live four times at once, about 134 MB |
 
 ### Running
 

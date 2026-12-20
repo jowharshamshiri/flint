@@ -29,6 +29,36 @@ pub fn expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     Ok(p.ast.add(ast::node(Tag::Sequence, start, p.previous_end, list, 0, 0, 0, 0)))
 }
 
+/// The Expression or LeftHandSideExpression at the head of a for statement, before `;`, `in` or `of` says which.
+/// An object literal's initializer (`{a = 1}`) is left for the caller to judge, as only a for-in or for-of
+/// head makes it a pattern: returns the expression and where its first such initializer is, or NONE.
+pub fn for_head(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<(usize, usize), SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    let start = p.token.start;
+    let outer_cover = p.first_cover_initializer;
+    p.first_cover_initializer = NONE;
+    let first = assignment(p, source, ctx, d, true)?;
+    let cover = p.first_cover_initializer;
+    p.first_cover_initializer = outer_cover;
+    if !is_punct(&p.token, Punct::Comma) {
+        return Ok((first, cover));
+    }
+    // A sequence is no assignment target: its initializers are errors now.
+    if cover != NONE {
+        return fail(cover, Message::Initializer);
+    }
+    let mut items: Vec<usize> = Vec::new();
+    items.push(first);
+    while is_punct(&p.token, Punct::Comma) {
+        let before = p.token.start;
+        advance(p, source)?;
+        items.push(assignment(p, source, ctx, d, false)?);
+        progressed(p, source, before)?;
+    }
+    let list = p.ast.add_list(&items);
+    Ok((p.ast.add(ast::node(Tag::Sequence, start, p.previous_end, list, 0, 0, 0, 0)), NONE))
+}
+
 /// Whether the current token begins no AssignmentExpression, so that a `yield` before it has no operand.
 fn ends_operand(p: &Parser) -> bool {
     match p.token.kind {
@@ -144,18 +174,25 @@ pub fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, cover
     if let Some(op) = assignment_operator(&p.token) {
         if op == Op::Assign {
             to_assignment_target(p, left, ctx)?;
-        } else {
+        } else if op == Op::And || op == Op::Or || op == Op::Coalesce {
             require_simple_target(p, left, ctx)?;
+            if inner_cover != NONE {
+                return fail(inner_cover, Message::Initializer);
+            }
+        } else {
+            require_assignable(p, left, ctx)?;
             if inner_cover != NONE {
                 return fail(inner_cover, Message::Initializer);
             }
         }
         advance(p, source)?;
         p.first_yield_or_await = inner_yield;
+        // The right side's own `await` names count as well, as a cover's parameters may still hold them.
+        p.first_await_word = inner_await_word;
         let right = assignment(p, source, ctx, d, false)?;
         p.first_yield_or_await = minimum(outer_yield, p.first_yield_or_await);
         p.first_cover_initializer = outer_cover;
-        p.first_await_word = minimum(outer_await_word, inner_await_word);
+        p.first_await_word = minimum(outer_await_word, p.first_await_word);
         return Ok(p.ast.add(ast::node(Tag::Assign, start, p.previous_end, left, right, 0, 0, op as u32)));
     }
     if inner_cover != NONE && !cover {
@@ -419,13 +456,13 @@ fn update(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usi
         let op = if is_punct(&p.token, Punct::PlusPlus) { Op::PreIncrement } else { Op::PreDecrement };
         advance(p, source)?;
         let operand = unary(p, source, ctx, d)?;
-        require_simple_target(p, operand, ctx)?;
+        require_assignable(p, operand, ctx)?;
         return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
     }
     let operand = left_hand_side(p, source, ctx, d)?;
     if (is_punct(&p.token, Punct::PlusPlus) || is_punct(&p.token, Punct::MinusMinus)) && !p.token.newline_before {
         let op = if is_punct(&p.token, Punct::PlusPlus) { Op::PostIncrement } else { Op::PostDecrement };
-        require_simple_target(p, operand, ctx)?;
+        require_assignable(p, operand, ctx)?;
         advance(p, source)?;
         return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
     }
@@ -461,8 +498,42 @@ pub fn require_simple_target(p: &Parser, index: usize, ctx: Context) -> Result<(
     fail(0, Message::TooDeep)
 }
 
+/// Whether the expression `index`, through parentheses, is a call that non-strict code may assign to: its
+/// AssignmentTargetType is ~web-compat~ (Annex B.3.6), and assigning to it throws a ReferenceError once it is called.
+fn is_web_compat_call(p: &Parser, index: usize, ctx: Context) -> bool {
+    if ctx.strict {
+        return false;
+    }
+    let mut at = index;
+    let mut steps: u32 = 0;
+    while steps < 10_000 {
+        let Some(node) = p.ast.get(at) else { return false };
+        match node.tag {
+            Tag::Call => return true,
+            Tag::Parenthesized => {
+                if node.flags & ARROW_ONLY != 0 {
+                    return false;
+                }
+                at = node.a;
+            }
+            _ => return false,
+        }
+        steps += 1;
+    }
+    false
+}
+
+/// The target of `=`, a compound assignment other than a logical one, `++` or `--`, or a for-in or for-of head
+/// (§13.15.1, §13.4.1, §14.7.5.1): a simple target, or in non-strict code a call (Annex B.3.6).
+pub fn require_assignable(p: &Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
+    if is_web_compat_call(p, index, ctx) {
+        return Ok(());
+    }
+    require_simple_target(p, index, ctx)
+}
+
 /// Turns the expression `index`, the left of `=` or of a for-in or for-of head, into an assignment target: a
-/// simple target, or an array or object literal read again as an AssignmentPattern (§13.15.5).
+/// simple target or a non-strict call, or an array or object literal read again as an AssignmentPattern (§13.15.5).
 pub fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
     let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
     match node.tag {
@@ -474,9 +545,9 @@ pub fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -> Resul
             if inner_tag == Tag::Array || inner_tag == Tag::Object {
                 return fail(node.start, Message::InvalidTarget);
             }
-            require_simple_target(p, index, ctx)
+            require_assignable(p, index, ctx)
         }
-        _ => require_simple_target(p, index, ctx),
+        _ => require_assignable(p, index, ctx),
     }
 }
 
@@ -649,7 +720,14 @@ pub fn check_binding_name(p: &Parser, index: usize, ctx: Context) -> Result<(), 
 pub fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
     let token = p.token;
     if p.class_depth == 0 {
-        return fail(token.start, Message::UndeclaredPrivateName);
+        // Outside every class of the source: valid only in a direct eval in a class that declares it.
+        if !crate::outer_declares(p, token.value) {
+            return fail(token.start, Message::UndeclaredPrivateName);
+        }
+        let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.value.start, token.value.end,
+            0, 0, 0));
+        advance(p, source)?;
+        return Ok(name);
     }
     p.private_uses.push(crate::PrivateUse { name: token.value, at: token.start, class_depth: p.class_depth });
     let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.value.start, token.value.end,

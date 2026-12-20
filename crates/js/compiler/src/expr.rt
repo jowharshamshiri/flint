@@ -39,7 +39,7 @@ impl Reference {
             Reference::Property(_) => 1,
             Reference::Element => 2,
             Reference::Private => 2,
-            Reference::Super => 1,
+            Reference::Super => 2,
         }
     }
 }
@@ -276,6 +276,7 @@ impl<'a> Emitter<'a> {
         let node = self.node(name)?;
         let span = Span { start: node.a, end: node.b };
         let mut at = scope;
+        let mut outermost = ScopeKind::Script;
         let mut steps: u32 = 0;
         while at != NONE && steps < 1_000_000 {
             let (kind, parent, count) = match self.analysis.scopes.get(at) {
@@ -292,10 +293,19 @@ impl<'a> Emitter<'a> {
                     k += 1;
                 }
             }
+            outermost = kind;
             at = parent;
             steps += 1;
         }
-        internal()
+        if outermost != ScopeKind::Eval {
+            return internal();
+        }
+        // A direct eval's use of a private name of a class around it, which the parser has checked: its binding,
+        // named with its `#`, is found by name in the class scope's environment (§19.2.1.1 step 9).
+        let units = self.span_units(span, &[0x23])?;
+        let id = self.string_of(&units)?;
+        self.emit(Op::GetName(id), 1)?;
+        Ok(())
     }
 
     // ---- Literals
@@ -526,10 +536,13 @@ impl<'a> Emitter<'a> {
             Tag::Member | Tag::ComputedMember => {
                 let object = self.node(node.a)?;
                 if object.tag == Tag::Super {
-                    // `delete super.x` evaluates the reference and throws a ReferenceError (§13.5.1.2 step 4).
+                    // `delete super.x` evaluates the reference, which converts no key, and throws a ReferenceError
+                    // (§13.5.1.2 step 4).
+                    // The reference's two parts, its key and its base, are left unused.
                     self.reference(target, scope, d)?;
                     let message = self.string_of_ascii(b"Unsupported reference to 'super'")?;
                     self.emit(Op::ThrowError(0, message), 0)?;
+                    self.emit(Op::Pop, -1)?;
                     self.emit(Op::Pop, -1)?;
                     self.emit(Op::True, 1)?;
                     return Ok(());
@@ -597,7 +610,11 @@ impl<'a> Emitter<'a> {
                 let object = self.node(node.a)?;
                 let name = self.string_of_span(Span { start: node.b, end: node.c })?;
                 if object.tag == Tag::Super {
+                    // §13.3.7.1: GetThisBinding, the key, then MakeSuperPropertyReference's GetSuperBase.
+                    self.emit(Op::This, 1)?;
+                    self.emit(Op::Pop, -1)?;
                     self.emit(Op::String(name), 1)?;
+                    self.emit(Op::SuperBase, 1)?;
                     return Ok(Reference::Super);
                 }
                 self.expression(node.a, scope, d)?;
@@ -606,11 +623,12 @@ impl<'a> Emitter<'a> {
             Tag::ComputedMember => {
                 let object = self.node(node.a)?;
                 if object.tag == Tag::Super {
-                    // GetThisBinding comes before the key (§13.3.7.1).
+                    // §13.3.7.1: GetThisBinding comes before the key, whose ToPropertyKey waits for the reference's
+                    // use; GetSuperBase comes after it.
                     self.emit(Op::This, 1)?;
                     self.emit(Op::Pop, -1)?;
                     self.expression(node.b, scope, d)?;
-                    self.emit(Op::ToPropertyKey, 0)?;
+                    self.emit(Op::SuperBase, 1)?;
                     return Ok(Reference::Super);
                 }
                 self.expression(node.a, scope, d)?;
@@ -669,9 +687,9 @@ impl<'a> Emitter<'a> {
             }
             Reference::Super => {
                 if keep {
-                    self.emit(Op::Dup, 1)?;
+                    self.emit(Op::Dup2, 2)?;
                 }
-                self.emit(Op::GetSuper, 0)?;
+                self.emit(Op::GetSuper, -1)?;
                 Ok(())
             }
         }
@@ -698,7 +716,7 @@ impl<'a> Emitter<'a> {
                 Ok(())
             }
             Reference::Super => {
-                self.emit(Op::SetSuper, -1)?;
+                self.emit(Op::SetSuper, -2)?;
                 Ok(())
             }
         }
@@ -736,6 +754,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A call as an assignment target, which only non-strict code has (Annex B.3.6): the call is evaluated as the
+    /// target's reference would be, then a ReferenceError is thrown. The stack is as before.
+    pub fn call_target(&mut self, target: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+        let d = deeper(depth)?;
+        self.expression(target, scope, d)?;
+        self.emit(Op::Pop, -1)?;
+        let message = self.string_of_ascii(b"Invalid left-hand side in assignment")?;
+        self.emit(Op::ThrowError(0, message), 0)?;
+        Ok(())
+    }
+
     fn assign(&mut self, index: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
         let d = deeper(depth)?;
         let node = self.node(index)?;
@@ -743,6 +772,12 @@ impl<'a> Emitter<'a> {
         let operator = node.flags;
         let target = self.unparenthesized(node.a)?;
         let target_node = self.node(target)?;
+        if target_node.tag == Tag::Call {
+            // The throw comes before the right side; the value the expression would leave is never used.
+            self.call_target(target, scope, d)?;
+            self.emit(Op::Undefined, 1)?;
+            return Ok(());
+        }
         if operator == AstOp::Assign as u32 {
             // Plain assignment.
             if target_node.tag == Tag::ArrayPattern || target_node.tag == Tag::ObjectPattern {
@@ -751,7 +786,9 @@ impl<'a> Emitter<'a> {
                 return self.bind_pattern(target, scope, Store::Assign, d);
             }
             let reference = self.reference(target, scope, d)?;
-            let name = if target_node.tag == Tag::Identifier { self.name_for(target, node.b)? } else { Name::None };
+            // NamedEvaluation only for a target that is an IdentifierRef as written: `(a) = function () {}` names
+            // nothing (§13.15.2 step 1.c, IsIdentifierRef of a ParenthesizedExpression is false).
+            let name = self.name_for(node.a, node.b)?;
             self.named(node.b, scope, name, d)?;
             return self.write_reference(reference, Store::Assign);
         }
@@ -761,7 +798,9 @@ impl<'a> Emitter<'a> {
         if operator == AstOp::And as u32 || operator == AstOp::Or as u32 || operator == AstOp::Coalesce as u32 {
             let short = self.short_circuit(operator)?;
             self.emit(Op::Pop, -1)?;
-            let name = if target_node.tag == Tag::Identifier { self.name_for(target, node.b)? } else { Name::None };
+            // NamedEvaluation only for a target that is an IdentifierRef as written: `(a) = function () {}` names
+            // nothing (§13.15.2 step 1.c, IsIdentifierRef of a ParenthesizedExpression is false).
+            let name = self.name_for(node.a, node.b)?;
             self.named(node.b, scope, name, d)?;
             self.write_reference(reference, Store::Assign)?;
             let end = self.jump(Op::Jump(0), 0)?;
@@ -784,6 +823,13 @@ impl<'a> Emitter<'a> {
         let prefix = op == AstOp::PreIncrement as u32 || op == AstOp::PreDecrement as u32;
         let increment = op == AstOp::PreIncrement as u32 || op == AstOp::PostIncrement as u32;
         let step = if increment { Op::Increment } else { Op::Decrement };
+        let target = self.unparenthesized(node.a)?;
+        if self.node(target)?.tag == Tag::Call {
+            // The throw comes before the old value is read.
+            self.call_target(target, scope, d)?;
+            self.emit(Op::Undefined, 1)?;
+            return Ok(());
+        }
         let reference = self.reference(node.a, scope, d)?;
         self.read_reference(reference, true)?;
         let parts = reference.parts();
@@ -911,15 +957,19 @@ impl<'a> Emitter<'a> {
         let node = self.node(index)?;
         let callee = self.node(node.a)?;
         if callee.tag == Tag::Super {
+            // §13.3.7.1: the super constructor is got before the arguments, and checked to be a constructor after.
+            self.emit(Op::GetSuperConstructor, 1)?;
             match self.arguments(node.b, scope, d)? {
-                Some(count) => self.emit_counts(Op::SuperCall(count), count, 1)?,
-                None => self.emit(Op::SuperCallSpread, 0)?,
+                Some(count) => self.emit_counts(Op::SuperCall(count), crate::plus(count, 1)?, 1)?,
+                None => self.emit(Op::SuperCallSpread, -1)?,
             };
             return Ok(());
         }
-        // A direct eval: the callee is the plain identifier `eval` (§13.3.6.1 step 6).
-        let direct_eval = callee.tag == Tag::Identifier
-            && js_parser::span_is(self.units, Span { start: callee.a, end: callee.b }, b"eval");
+        // A direct eval: the callee is the identifier `eval`, parenthesized or not, whose evaluation is the
+        // Reference named "eval" (§13.3.6.1 step 6).
+        let named = self.node(self.unparenthesized(node.a)?)?;
+        let direct_eval = named.tag == Tag::Identifier
+            && js_parser::span_is(self.units, Span { start: named.a, end: named.b }, b"eval");
         self.callee(node.a, scope, d)?;
         self.finish_call(node.b, scope, direct_eval, d)
     }
@@ -1071,11 +1121,9 @@ impl<'a> Emitter<'a> {
                 Ok(())
             }
             Tag::OptionalChain => self.chain_callee(node.a, scope, pads, d),
-            _ => {
-                self.chain_value(index, scope, pads, d)?;
-                self.emit(Op::Undefined, 1)?;
-                Ok(())
-            }
+            // The chain's base, outside it: a name, or a parenthesized member or chain, is a Reference whose base is
+            // the call's `this` (§13.3.9.1, §13.3.6.2), as for any callee.
+            _ => self.callee(index, scope, d),
         }
     }
 
@@ -1161,8 +1209,9 @@ impl<'a> Emitter<'a> {
                     self.expression(index, scope, d)?;
                     return self.emit_return();
                 }
-                let direct_eval = callee.tag == Tag::Identifier
-                    && js_parser::span_is(self.units, Span { start: callee.a, end: callee.b }, b"eval");
+                let named = self.node(self.unparenthesized(node.a)?)?;
+                let direct_eval = named.tag == Tag::Identifier
+                    && js_parser::span_is(self.units, Span { start: named.a, end: named.b }, b"eval");
                 self.callee(node.a, scope, d)?;
                 match self.arguments(node.b, scope, d)? {
                     Some(count) => {

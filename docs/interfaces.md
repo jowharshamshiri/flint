@@ -363,6 +363,13 @@ normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md
 | `js_math` | the Math functions on double bits, typed array float conversions, `sum_precise`, `Random` |
 | `js` | `Agent::new()`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; `set_current_time(milliseconds)`, the time Date reads; `install_test262_host()` (Test262's `print` and `$262`, for a Test262 runner only) and `take_printed()`; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
 
+### Implementation-defined behaviour
+
+`Date.parse`, and `new Date(string)`, accept the Date Time String Format (§21.4.1.32) in all its forms and the forms
+that `Date.prototype.toString`, `toDateString` and `toUTCString` give, which ECMA-262 2026 §21.4.3.2 requires to read
+back; any other string is NaN. §21.4.3.2 lets an implementation fall back to heuristics or formats of its own, and
+Flint has none, so that a time value never depends on guessing. Local time is UTC.
+
 ### Modules
 
 The host loads modules and keeps the module map; the agent keeps the module records and runs ECMA-262's loading,
@@ -389,13 +396,17 @@ loading it continues) or `run_module`; each starts with the whole fuel.
 | Stack | 1,024 function activations at once | a RangeError, which code can catch |
 | Heap | 128 MiB of JavaScript heap, live or not yet collected | the task stops; no `catch` sees it. The 128 MiB is the cap whatever the collector does: it reserves 16 MiB of it, collecting at the latest once the heap passes 112 MiB, and a task that starts above 112 MiB collects first |
 
-A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration),
-and each unit of a builtin's or the regexp matcher's work (an element visited, 64 code units of text scanned or
-written, a matcher step). The ops between two of these are not charged: there are at most as many as the code has,
-since only a backward jump or a call can run an op again. Every unbounded computation therefore pays for each round
-it makes, which is what the budget bounds, while a loop of a million short iterations costs a million steps rather
-than ten million. Charging one step per op would bound the same computations but spend the budget on straight-line
-code; Test262's generated property-escape tests loop over every code point in script and fit only with the first
-accounting. Text is charged by the 64 code units for the same reason: work on text is still paid in proportion to
-its length, but a call on a short string costs its call's step, and Test262's URI tests, which decode every
-four-byte UTF-8 sequence one call at a time, fit. §11's wall-clock deadline stays authoritative over the fuel.
+A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration), and
+each unit of a builtin's or the regexp matcher's work (an element visited, 64 code units of text scanned or written,
+64 matcher instructions). Compiling a pattern is work on its text, paid by the 64 code units, and the attempt
+RegExpBuiltinExec makes at each start position is one matcher instruction. The ops between two of these are not
+charged: there are at most as many as the code has, since only a backward jump or a call can run an op again. Every
+unbounded computation therefore pays for each round it makes, which is what the budget bounds, while a loop of a
+million short iterations costs a million steps rather than ten million. Charging one step per op would bound the
+same computations but spend the budget on straight-line code; Test262's generated property-escape tests loop over
+every code point in script and fit only with the first accounting. Text is charged by the 64 code units for the same
+reason: work on text is still paid in proportion to its length, but a call on a short string costs its call's step,
+and Test262's URI tests, which decode every four-byte UTF-8 sequence one call at a time, fit. The matcher is charged
+by the 64 instructions for the same reason: a match pays in proportion to the instructions it runs, backtracking
+included, and Test262's property-escape and character-class-escape tests, which match patterns against every code
+point, fit. §11's wall-clock deadline stays authoritative over the fuel.

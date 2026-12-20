@@ -24,10 +24,11 @@ fn compile_error(error: CompileError) -> (ErrorKind, &'static [u8]) {
 impl Agent {
     /// Parses and compiles `source` as `goal` and loads its unit, whose code is of `referrer`: its index, or the
     /// SyntaxError (or RangeError, for nesting and size limits) to throw.
-    pub fn load(&mut self, source: &[u8], goals: Goals, goal: Goal, strict: bool, referrer: Option<Referrer>)
-        -> Completion<u32>
+    /// `outer_private` holds the private names of the classes around a direct eval, without their `#`.
+    pub fn load(&mut self, source: &[u8], goals: Goals, goal: Goal, strict: bool, referrer: Option<Referrer>,
+        outer_private: &[Vec<u16>]) -> Completion<u32>
     {
-        let parsed = match js_parser::parse(source, goals) {
+        let parsed = match js_parser::parse(source, goals, outer_private) {
             Ok(parsed) => parsed,
             Err(_) => return Err(self.error(ErrorKind::Syntax, b"Invalid or unexpected token")),
         };
@@ -100,7 +101,7 @@ impl Agent {
     /// SyntaxError to throw.
     pub fn parse_script(&mut self, source: &[u8]) -> Completion<u32> {
         let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
-        let unit = self.load(source, goals, Goal::Script, false, None)?;
+        let unit = self.load(source, goals, Goal::Script, false, None, &[])?;
         match self.units.get_mut(unit as usize) {
             Some(loaded) => loaded.referrer = Some(Referrer::Script(unit)),
             None => return Err(Abrupt::Defect),
@@ -131,7 +132,7 @@ impl Agent {
         let Value::String(s) = source else { return Ok(source) };
         let text = self.utf8_of(s)?;
         let goals = Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
-        let unit = self.load(&text, goals, Goal::Eval, false, None)?;
+        let unit = self.load(&text, goals, Goal::Eval, false, None, &[])?;
         let global = self.intrinsic(Intrinsic::GlobalEnvironment);
         let lexical = self.environment(Environment::Declarative {
             unit,
@@ -165,7 +166,9 @@ impl Agent {
             super_property: in_method,
             no_arguments: in_field,
         };
-        let unit = self.load(&text, goals, Goal::Eval, strict_caller, None)?;
+        // A direct eval in a class may name the private names of the classes around it (§19.2.1.1 step 9).
+        let outer_private = self.private_names_around(outer)?;
+        let unit = self.load(&text, goals, Goal::Eval, strict_caller, None, &outer_private)?;
         let lexical = self.environment(Environment::Declarative {
             unit,
             scope: u32::MAX,
@@ -181,6 +184,42 @@ impl Agent {
             return Err(self.stack_overflow());
         }
         self.run_frame(frame, budget - 1)
+    }
+
+    /// The private names that the environments from `environment` outwards declare, without their `#`: those of
+    /// the class scopes around a direct eval (the running PrivateEnvironment's chain, §9.2).
+    fn private_names_around(&self, environment: Value) -> Completion<Vec<Vec<u16>>> {
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut at = environment;
+        let mut steps: u32 = 0;
+        while steps < crate::bindings::MAX_ENVIRONMENTS {
+            let Value::Environment(r) = at else { return Ok(names) };
+            let Some(env) = self.heap.environment(r) else { return Err(Abrupt::Defect) };
+            if let Environment::Declarative { unit, scope, .. } = env {
+                if let Some(loaded) = self.units.get(*unit as usize) {
+                    if let Some(template) = loaded.unit.scopes.get(*scope as usize) {
+                        for &id in &template.names {
+                            if let Some(text) = loaded.unit.strings.get(id as usize) {
+                                if text.first() == Some(&0x23) {
+                                    let mut name: Vec<u16> = Vec::new();
+                                    let mut i = 1;
+                                    while i < text.len() {
+                                        if let Some(&code_unit) = text.get(i) {
+                                            name.push(code_unit);
+                                        }
+                                        i += 1;
+                                    }
+                                    names.push(name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            at = env.outer();
+            steps += 1;
+        }
+        Err(Abrupt::Defect)
     }
 
     /// The function contexts of a this-environment: in a non-arrow function, in a method (with a home object), in
@@ -214,8 +253,9 @@ impl Agent {
         }
     }
 
-    /// The UTF-8 bytes of a string value, for the parser; a lone surrogate becomes U+FFFD, which no source text
-    /// can hold.
+    /// The bytes the parser reads for a string value: each code point of it (§6.1.4), a surrogate pair as one, in
+    /// UTF-8; a lone surrogate, which is a code point of source text too (§11.1), in its three-byte form, which the
+    /// lexer's decoder accepts.
     pub fn utf8_of(&self, s: crate::value::Ref) -> Completion<Vec<u8>> {
         let Some(units) = self.heap.string(s) else { return Err(Abrupt::Defect) };
         let mut out: Vec<u8> = Vec::new();
@@ -228,14 +268,8 @@ impl Agent {
                     if low >= 0xdc00 && low <= 0xdfff {
                         code = 0x10000 + (((unit as u32) - 0xd800) << 10) + ((low as u32) - 0xdc00);
                         i += 1;
-                    } else {
-                        code = 0xfffd;
                     }
-                } else {
-                    code = 0xfffd;
                 }
-            } else if unit >= 0xdc00 && unit <= 0xdfff {
-                code = 0xfffd;
             }
             push_utf8(&mut out, code);
             i += 1;

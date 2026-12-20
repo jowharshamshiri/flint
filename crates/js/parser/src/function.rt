@@ -29,7 +29,8 @@ fn function_context(outer: Context, flags: u32) -> Context {
         no_arguments: if arrow { outer.no_arguments } else { false },
         in_iteration: false,
         in_switch: false,
-        static_block: if arrow { outer.static_block && flags & ast::FUNCTION_ASYNC == 0 } else { false },
+        // A function's body, an arrow's included, is outside a class static block for `await` (§15.7.1).
+        static_block: false,
         in_parameters: false,
     }
 }
@@ -175,22 +176,28 @@ fn formal_parameters(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) ->
     Ok(p.ast.add_list(&items))
 }
 
-/// A FunctionBody: `{`, a directive prologue, statements, `}`. Returns the list and whether the body says
-/// "use strict" itself. Labels outside do not reach into it.
+/// A FunctionBody: `{`, a directive prologue, statements, `}`. Returns the list and whether the body has a Use
+/// Strict Directive itself, strict code around it or not (FunctionBodyContainsUseStrict, §15.2.2). Labels outside
+/// do not reach into it.
 fn function_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<(usize, bool), SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     expect(p, source, Punct::LeftBrace)?;
     let outer_labels: Vec<Label> = std::mem::replace(&mut p.labels, Vec::new());
+    // A body's yield and await are its own: no cover around the function holds them (Contains stops at functions).
+    let outer_yield = p.first_yield_or_await;
+    let outer_await_word = p.first_await_word;
     let outcome = function_statements(p, source, ctx, d);
+    p.first_yield_or_await = outer_yield;
+    p.first_await_word = outer_await_word;
     p.labels = outer_labels;
-    let (items, strict) = outcome?;
+    let (items, directive) = outcome?;
     expect(p, source, Punct::RightBrace)?;
-    Ok((p.ast.add_list(&items), strict && !ctx.strict))
+    Ok((p.ast.add_list(&items), directive))
 }
 
 fn function_statements(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<(Vec<usize>, bool), SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    let (mut items, strict) = directive_prologue(p, source, ctx, d)?;
+    let (mut items, strict, directive) = directive_prologue(p, source, ctx, d)?;
     let mut body_ctx = ctx;
     body_ctx.strict = strict;
     while !is_punct(&p.token, Punct::RightBrace) {
@@ -201,7 +208,7 @@ fn function_statements(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) 
         items.push(statement_list_item(p, source, body_ctx, d)?);
         progressed(p, source, before)?;
     }
-    Ok((items, strict))
+    Ok((items, directive))
 }
 
 /// The parameters and body of a function of `flags`, read in `ctx` (already the function's own context), and the
@@ -372,7 +379,11 @@ fn arrow_body(
     }
     let mut body_ctx = ctx;
     body_ctx.in_operator = outer.in_operator;
+    let outer_yield = p.first_yield_or_await;
+    let outer_await_word = p.first_await_word;
     let value = expression::assignment(p, source, body_ctx, d, false)?;
+    p.first_yield_or_await = outer_yield;
+    p.first_await_word = outer_await_word;
     let simple = check_parameters(p, parameters, ctx, true, false, start, d)?;
     let body = p.ast.add_list(&[value]);
     let mut all = flags | ast::FUNCTION_EXPRESSION_BODY;
@@ -399,7 +410,9 @@ pub fn arrow_from_identifier(
     let flags = if is_async { ast::FUNCTION_ARROW | ast::FUNCTION_ASYNC } else { ast::FUNCTION_ARROW };
     let parameter_ctx = function_context(ctx, flags);
     let mut binding_ctx = parameter_ctx;
+    // An arrow's parameters stand where the arrow does: `yield` and a static block's `await` keep their rules.
     binding_ctx.yield_expression = ctx.yield_expression;
+    binding_ctx.static_block = ctx.static_block;
     check_identifier(p, name, binding_ctx, true)?;
     expect(p, source, Punct::Arrow)?;
     let parameter = identifier_node(p, name);
@@ -422,6 +435,7 @@ pub fn arrow_from_cover(
     let flags = if is_async { ast::FUNCTION_ARROW | ast::FUNCTION_ASYNC } else { ast::FUNCTION_ARROW };
     let mut binding_ctx = function_context(ctx, flags);
     binding_ctx.yield_expression = ctx.yield_expression;
+    binding_ctx.static_block = ctx.static_block;
     let mut items: Vec<usize> = Vec::new();
     if is_async {
         let Some(count) = p.ast.count(node.b) else { return fail(start, Message::Unexpected) };
@@ -543,6 +557,11 @@ fn close_private_scope(p: &mut Parser) -> Result<(), SyntaxError> {
             }
             if !declared {
                 if depth <= 1 {
+                    // No class of the source declares it: a class around the direct eval may.
+                    if crate::outer_declares(p, using.name) {
+                        i += 1;
+                        continue;
+                    }
                     return fail(using.at, Message::UndeclaredPrivateName);
                 }
                 using.class_depth = depth - 1;
@@ -674,7 +693,10 @@ fn class_member(
     }
     if !is_async && !generator && (is_word(p, b"get") || is_word(p, b"set")) {
         let next = peek(p, source)?;
-        if !word_is_name(&next) {
+        // `get` and a line break before `*` is a field named get, which the line break ends (§12.10.1): no
+        // accessor's name begins with `*`.
+        let field_before_generator = is_punct(&next, Punct::Star) && next.newline_before;
+        if !word_is_name(&next) && !field_before_generator {
             kind = if is_word(p, b"get") { ast::MEMBER_GETTER } else { ast::MEMBER_SETTER };
             advance(p, source)?;
         }
@@ -907,7 +929,7 @@ pub fn dynamic_function(
     if let Some(unresolved) = p.private_uses.get(0) {
         return fail(unresolved.at, Message::UndeclaredPrivateName);
     }
-    let Parser { lexer, ast, token: _, previous_end: _, labels: _, private_names: _, private_uses: _,
+    let Parser { lexer, ast, token: _, previous_end: _, labels: _, private_names: _, private_uses: _, outer_private: _,
         class_depth: _, first_yield_or_await: _, first_cover_initializer: _, first_await_word: _ } = p;
     let js_lexer::Lexer { at: _, module: _, units, digits } = lexer;
     Ok(crate::Parsed { ast, root, units, digits })
