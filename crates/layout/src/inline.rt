@@ -71,9 +71,6 @@ struct Ifc {
     levels: Vec<u8>,
     /// By paragraph index: whether it is white space that pre-wrap preserves, which hangs at a line's end.
     hangs: Vec<bool>,
-    /// Each inline box and the paragraph indices `start..end` of what it holds, its bidi controls and those of the
-    /// boxes inside it included.
-    spans: Vec<(BoxId, usize, usize)>,
     /// The bidi paragraphs, in order: the paragraph index each starts at, and the direction its lines take, right
     /// to left or not; None for a plaintext paragraph with no strong character, whose lines take the direction of
     /// the line before.
@@ -289,7 +286,6 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         glyphs: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
-        spans: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
@@ -649,7 +645,6 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
             continue;
         }
         ifc.items.push(Item::Open(k));
-        let first = ifc.text.len();
         let (opening, closing) = box_controls(&s);
         for &c in opening.iter() {
             push_char(ifc, c, k, false);
@@ -658,7 +653,6 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
         for &c in closing.iter() {
             push_char(ifc, c, k, false);
         }
-        ifc.spans.push((k, first, ifc.text.len()));
         ifc.items.push(Item::Close(k));
     }
 }
@@ -1076,13 +1070,12 @@ fn build_line<F: Fonts + Drop>(
                             return end_forced(out, x, item);
                         }
                         if can_break(ifc, next) {
-                            last_break = Some((out.pieces.len(), x, item, 0, false));
+                            let here = (out.pieces.len(), x, item, 0, false);
+                            last_break = Some(here);
                             deferred_at_break = deferred.len();
                             if geom::add(x, s) > room {
-                                if last_break.is_some() {
-                                    deferred.truncate(deferred_at_break);
-                                }
-                                return wrap_at(out, last_break, x, item, 0);
+                                deferred.truncate(deferred_at_break);
+                                return wrap_at(out, here);
                             }
                         }
                     }
@@ -1161,11 +1154,13 @@ fn build_line<F: Fonts + Drop>(
                     deferred_at_break = deferred.len();
                 }
                 let w = atomic_width(ctx, id, cb, depth);
+                // It goes to the next line only where a break opportunity lets the line end before it; otherwise
+                // it overflows the line, as nowrap content does.
                 if geom::add(x, w) > room && out.has_content {
-                    if last_break.is_some() {
+                    if let Some(at) = last_break {
                         deferred.truncate(deferred_at_break);
+                        return wrap_at(out, at);
                     }
-                    return wrap_at(out, last_break, x, item, index);
                 }
                 out.pieces.push(Piece::Atomic { id, at: index, x, w });
                 x = geom::add(x, w);
@@ -1237,11 +1232,11 @@ fn build_line<F: Fonts + Drop>(
                     // A segment that ends its item takes what follows it up to the next wrap opportunity, which no
                     // break separates from it.
                     let tail = if j >= end { unbreakable_after(ctx, ifc, item, cb.width, geom::add(origin, wx)) } else { 0 };
-                    if geom::sub(geom::add(wx, tail), trailing) > room && out.has_content && last_break.is_some() {
-                        if last_break.is_some() {
+                    if geom::sub(geom::add(wx, tail), trailing) > room && out.has_content {
+                        if let Some(at) = last_break {
                             deferred.truncate(deferred_at_break);
+                            return wrap_at(out, at);
                         }
-                        return wrap_at(out, last_break, x, item, i);
                     }
                     out.pieces.push(Piece::Text { owner, a: i, b: j, x, w: geom::sub(wx, x) });
                     if has_visible(ifc, i, j) {
@@ -1405,22 +1400,13 @@ fn end_forced(mut out: Built, x: i32, item: usize) -> Built {
     out
 }
 
-/// Ends the line at the last break opportunity, or here if there is none.
-fn wrap_at(mut out: Built, last_break: Option<(usize, i32, usize, usize, bool)>, x: i32, item: usize, at: usize) -> Built {
-    match last_break {
-        Some((count, bx, bitem, bat, _)) => {
-            out.pieces.truncate(count);
-            out.next_item = bitem;
-            out.next_at = bat;
-            out.width = bx;
-        }
-        None => {
-            out.next_item = item;
-            out.next_at = at;
-            out.width = x;
-            out.overflowed = true;
-        }
-    }
+/// Ends the line at break opportunity `at`: the piece count, x, item and paragraph index where it lies.
+fn wrap_at(mut out: Built, at: (usize, i32, usize, usize, bool)) -> Built {
+    let (count, bx, bitem, bat, _) = at;
+    out.pieces.truncate(count);
+    out.next_item = bitem;
+    out.next_at = bat;
+    out.width = bx;
     out
 }
 
@@ -1547,7 +1533,14 @@ fn finish_line<F: Fonts + Drop>(
     // paragraph's level (UAX #9 L1), and the runs of each level reverse (L2).
     let paragraph: u8 = if rtl { 1 } else { 0 };
     split_trailing_space(ifc, &mut built.pieces, paragraph);
-    reorder(ifc, &mut built.pieces, paragraph);
+    let mut directions: Vec<(BoxId, bool)> = Vec::new();
+    for p in built.pieces.iter() {
+        match *p {
+            Piece::Open { id, .. } | Piece::Close { id, .. } => directions.push((id, ctx.style(id).rtl)),
+            _ => {}
+        }
+    }
+    reorder(ifc, &mut built.pieces, paragraph, &directions);
     // Horizontal alignment.
     let last = !built.forced && built.next_item >= ifc.items.len();
     let extra = geom::max(geom::sub(avail, measured), 0);
@@ -1999,164 +1992,250 @@ fn split_trailing_space(ifc: &Ifc, pieces: &mut Vec<Piece>, paragraph: u8) {
     }
 }
 
-/// Reorders the line's pieces visually by their bidi levels (UAX #9 L2), recomputing their positions; the white
-/// space pieces that end the line, and the end edges among them, are at the paragraph's level `paragraph` (L1).
-fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>, paragraph: u8) {
-    let mut levels0 = piece_levels(ifc, pieces);
-    let mut e = pieces.len();
+/// Reorders the line's pieces visually (CSS 2.1 §8.6, UAX #9 L1 and L2), recomputing their positions. Its text
+/// and atomic pieces reverse by their bidi levels, the white space that ends the line at the paragraph's level
+/// `paragraph`; inline box edges are no characters and do not take part. Each box's start edge then goes on the
+/// start side of its content on the line, the left of its leftmost piece for an ltr box and the right of its
+/// rightmost for an rtl one, and its end edge on the end side; `directions` says which boxes are rtl. A box with
+/// no content on the line keeps its edges before the content that follows it.
+fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>, paragraph: u8, directions: &[(BoxId, bool)]) {
+    // The content pieces in logical order, with their levels and the boxes open around each, outermost first.
+    let mut content: Vec<Piece> = Vec::new();
+    let mut levels: Vec<u8> = Vec::new();
+    let mut around: Vec<Vec<BoxId>> = Vec::new();
+    // The edges, each with the number of content pieces before it in logical order.
+    let mut edges: Vec<(Piece, usize)> = Vec::new();
+    let mut open: Vec<BoxId> = Vec::new();
+    for p in pieces.iter() {
+        match *p {
+            Piece::Text { a, .. } => {
+                content.push(*p);
+                levels.push(ifc.level(a));
+                around.push(open.clone());
+            }
+            Piece::Atomic { at, .. } => {
+                content.push(*p);
+                levels.push(ifc.level(at));
+                around.push(open.clone());
+            }
+            Piece::Open { id, .. } => {
+                edges.push((*p, content.len()));
+                open.push(id);
+            }
+            Piece::Close { id, .. } => {
+                edges.push((*p, content.len()));
+                let mut still: Vec<BoxId> = Vec::new();
+                for &b in open.iter() {
+                    if b != id {
+                        still.push(b);
+                    }
+                }
+                open = still;
+            }
+        }
+    }
+    // UAX #9 L1: the white space that ends the line is at the paragraph's level.
+    let mut e = content.len();
     while e > 0 {
         e -= 1;
-        let space = match pieces.get(e) {
+        let space = match content.get(e) {
             Some(Piece::Text { a, b, .. }) => all_line_end_space(ifc, *a, *b),
-            Some(Piece::Close { .. }) => true,
             _ => false,
         };
         if !space {
             break;
         }
-        if let Some(l) = levels0.get_mut(e) {
+        if let Some(l) = levels.get_mut(e) {
             *l = paragraph;
         }
     }
-    let mut levels: Vec<u8> = Vec::new();
+    // UAX #9 L2 on the content's logical indices: from the highest level down to the lowest odd one, reverse each
+    // run at that level or above.
+    let mut order: Vec<usize> = Vec::new();
     let mut max_level: u8 = 0;
-    for &lv in levels0.iter() {
-        levels.push(lv);
+    let mut i = 0;
+    while i < levels.len() {
+        order.push(i);
+        let lv = level_at(&levels, i);
         if lv > max_level {
             max_level = lv;
         }
+        i += 1;
     }
-    if max_level == 0 {
-        return;
-    }
-    // From the highest level down to the lowest odd one, reverse each run of pieces at that level or above.
     let mut level = max_level;
     while level >= 1 {
-        let mut next_pieces: Vec<Piece> = Vec::new();
-        let mut next_levels: Vec<u8> = Vec::new();
+        let mut next: Vec<usize> = Vec::new();
         let mut i = 0;
-        while i < pieces.len() {
-            if level_at(&levels, i) >= level {
+        while i < order.len() {
+            if level_at(&levels, index_at(&order, i)) >= level {
                 let mut j = i + 1;
-                while j < pieces.len() && level_at(&levels, j) >= level {
+                while j < order.len() && level_at(&levels, index_at(&order, j)) >= level {
                     j += 1;
                 }
                 let mut k = j;
                 while k > i {
                     k -= 1;
-                    if let Some(p) = pieces.get(k) {
-                        next_pieces.push(*p);
-                        next_levels.push(level_at(&levels, k));
-                    }
+                    next.push(index_at(&order, k));
                 }
                 i = j;
             } else {
-                if let Some(p) = pieces.get(i) {
-                    next_pieces.push(*p);
-                    next_levels.push(level_at(&levels, i));
-                }
+                next.push(index_at(&order, i));
                 i += 1;
             }
         }
-        *pieces = next_pieces;
-        levels = next_levels;
+        order = next;
         level -= 1;
     }
-    // New positions from the visual order.
+    // Each content piece's visual position.
+    let mut visual: Vec<usize> = Vec::new();
+    visual.resize(content.len(), 0);
+    let mut v = 0;
+    while v < order.len() {
+        if let Some(e) = visual.get_mut(index_at(&order, v)) {
+            *e = v;
+        }
+        v += 1;
+    }
+    // Where each edge goes: before (false) or after (true) the content piece at a visual position, or at the end.
+    let mut before: Vec<Vec<Piece>> = Vec::new();
+    let mut after: Vec<Vec<Piece>> = Vec::new();
+    before.resize(content.len(), Vec::new());
+    after.resize(content.len(), Vec::new());
+    let mut trailing: Vec<Piece> = Vec::new();
+    for &(edge, logical) in edges.iter() {
+        let (id, opens) = match edge {
+            Piece::Open { id, .. } => (id, true),
+            Piece::Close { id, .. } => (id, false),
+            _ => continue,
+        };
+        let rtl = is_rtl_box(directions, id);
+        // The visual extent of the box's content on the line.
+        let mut lo: Option<usize> = None;
+        let mut hi: Option<usize> = None;
+        let mut i = 0;
+        while i < around.len() {
+            let inside = match around.get(i) {
+                Some(boxes) => position_of(boxes, id).is_some(),
+                None => false,
+            };
+            if inside {
+                let v = index_at(&visual, i);
+                lo = Some(match lo {
+                    Some(l) => if v < l { v } else { l },
+                    None => v,
+                });
+                hi = Some(match hi {
+                    Some(h) => if v > h { v } else { h },
+                    None => v,
+                });
+            }
+            i += 1;
+        }
+        match (lo, hi) {
+            (Some(l), Some(h)) => {
+                // The start side is the left of an ltr box and the right of an rtl one; the end side the other.
+                let left = opens != rtl;
+                if left {
+                    if let Some(list) = before.get_mut(l) {
+                        // Outer boxes' edges are further out: they were met first, so they go first on the left.
+                        if opens {
+                            list.push(edge);
+                        } else {
+                            list.insert(0, edge);
+                        }
+                    }
+                } else if let Some(list) = after.get_mut(h) {
+                    if opens {
+                        list.insert(0, edge);
+                    } else {
+                        list.push(edge);
+                    }
+                }
+            }
+            _ => {
+                // No content of the box on the line: its edges stay before what follows them.
+                let v = if logical < content.len() { Some(index_at(&visual, logical)) } else { None };
+                match v {
+                    Some(v) => {
+                        if let Some(list) = before.get_mut(v) {
+                            list.push(edge);
+                        }
+                    }
+                    None => trailing.push(edge),
+                }
+            }
+        }
+    }
+    let mut out: Vec<Piece> = Vec::new();
+    let mut v = 0;
+    while v < order.len() {
+        let i = index_at(&order, v);
+        if let Some(list) = before.get(v) {
+            for &p in list.iter() {
+                out.push(p);
+            }
+        }
+        if let Some(p) = content.get(i) {
+            out.push(*p);
+        }
+        if let Some(list) = after.get(v) {
+            for &p in list.iter() {
+                out.push(p);
+            }
+        }
+        v += 1;
+    }
+    for &p in trailing.iter() {
+        out.push(p);
+    }
+    // New positions from the visual order. A box's first edge there opens its fragment on the line and its second
+    // closes it, whichever of its start and end edges each is (an rtl box's end edge comes first), so that the
+    // line's boxes nest as its pieces go from left to right.
+    let mut placed: Vec<Piece> = Vec::new();
+    let mut seen: Vec<BoxId> = Vec::new();
     let mut x: i32 = 0;
-    for p in pieces.iter_mut() {
+    for p in out.iter() {
         let (moved, w) = match *p {
             Piece::Text { owner, a, b, w, .. } => (Piece::Text { owner, a, b, x, w }, w),
             Piece::Atomic { id, at, w, .. } => (Piece::Atomic { id, at, x, w }, w),
-            Piece::Open { id, w, .. } => (Piece::Open { id, x, w }, w),
-            Piece::Close { id, w, .. } => (Piece::Close { id, x, w }, w),
-        };
-        *p = moved;
-        x = geom::add(x, w);
-    }
-}
-
-/// The bidi level of each of a line's pieces: text its first code point's, an atomic inline its U+FFFC's, and an
-/// inline box's edges, which are no characters, that of the content they border: a start edge the next piece's,
-/// an end edge the previous one's, so that a box's edges never split a run of one level.
-fn piece_levels(ifc: &Ifc, pieces: &[Piece]) -> Vec<u8> {
-    let mut content: Vec<Option<u8>> = Vec::new();
-    for p in pieces.iter() {
-        content.push(match *p {
-            Piece::Text { a, .. } => Some(ifc.level(a)),
-            Piece::Atomic { at, .. } => Some(ifc.level(at)),
-            _ => None,
-        });
-    }
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        // A box's start edge is at the level of the first code point it holds, its end edge at that of the last:
-        // with the bidi controls of the boxes inside it, that is the box's own level, outside their isolates.
-        let edge = match pieces.get(i) {
-            Some(Piece::Open { id, .. }) => match box_span(ifc, *id) {
-                Some((a, b)) if a < b => Some(ifc.level(a)),
-                _ => None,
-            },
-            Some(Piece::Close { id, .. }) => match box_span(ifc, *id) {
-                Some((a, b)) if a < b => Some(ifc.level(b - 1)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let own = match content.get(i) {
-            Some(Some(l)) => Some(*l),
-            _ => edge,
-        };
-        let opens = match pieces.get(i) {
-            Some(Piece::Open { .. }) => true,
-            _ => false,
-        };
-        let next = first_level(&content, i, true);
-        let previous = first_level(&content, i, false);
-        let level = match own {
-            Some(l) => l,
-            None => {
-                let (near, far) = if opens { (next, previous) } else { (previous, next) };
-                match near {
-                    Some(l) => l,
-                    None => far.unwrap_or(0),
+            Piece::Open { id, w, .. } | Piece::Close { id, w, .. } => {
+                if position_of(&seen, id).is_some() {
+                    (Piece::Close { id, x, w }, w)
+                } else {
+                    seen.push(id);
+                    (Piece::Open { id, x, w }, w)
                 }
             }
         };
-        out.push(level);
-        i += 1;
+        placed.push(moved);
+        x = geom::add(x, w);
     }
-    out
+    *pieces = placed;
 }
 
-/// The paragraph indices that inline box `id` holds.
-fn box_span(ifc: &Ifc, id: BoxId) -> Option<(usize, usize)> {
-    for &(b, start, end) in ifc.spans.iter() {
+/// Element `i` of `v`; 0 past its end.
+fn index_at(v: &[usize], i: usize) -> usize {
+    match v.get(i) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+/// Whether box `id` is rtl, as `directions` says.
+fn is_rtl_box(directions: &[(BoxId, bool)], id: BoxId) -> bool {
+    for &(b, rtl) in directions.iter() {
         if b == id {
-            return Some((start, end));
+            return rtl;
         }
     }
-    None
+    false
 }
 
-/// The level of the nearest piece with content after (or before) index `i`.
-fn first_level(content: &[Option<u8>], i: usize, after: bool) -> Option<u8> {
-    if after {
-        let mut j = i.saturating_add(1);
-        'ahead: while j < content.len() {
-            if let Some(Some(l)) = content.get(j) {
-                return Some(*l);
-            }
-            j += 1;
-        }
-    } else {
-        let mut j = if i < content.len() { i } else { content.len() };
-        'behind: while j > 0 {
-            j -= 1;
-            if let Some(Some(l)) = content.get(j) {
-                return Some(*l);
-            }
+/// The position of box `id` in `boxes`.
+fn position_of(boxes: &[BoxId], id: BoxId) -> Option<usize> {
+    for (i, &b) in boxes.iter().enumerate() {
+        if b == id {
+            return Some(i);
         }
     }
     None
@@ -2186,7 +2265,6 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         glyphs: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
-        spans: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
