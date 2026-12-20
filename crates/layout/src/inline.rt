@@ -27,8 +27,8 @@ enum Item {
     Close(BoxId),
     /// An atomic inline, at paragraph index `at` (its U+FFFC).
     Atomic { id: BoxId, at: usize },
-    /// A forced line break after paragraph index `at` (a `<br>`, or a preserved newline at `at - 1`).
-    Break { at: usize },
+    /// A forced line break after paragraph index `at`: the `<br>` box `id`.
+    Break { at: usize, id: BoxId },
     Float(BoxId),
     Abs(BoxId),
 }
@@ -193,8 +193,10 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         let avail = geom::max(r - l - indent, 0);
         item = built.next_item;
         at = built.next_at;
-        if built.pieces.len() == 0 || !built.has_content {
-            // A line with nothing that takes space makes no line box; its out-of-flow boxes still go here.
+        // A line with nothing that takes space makes no line box; a forced break counts as content, so a line that
+        // holds only a <br> keeps its height.
+        if !built.has_content {
+            // Its out-of-flow boxes still go here.
             place_out_of_flow(ctx, id, &built, left, l, line_y);
             continue;
         }
@@ -259,7 +261,7 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
                 continue;
             }
             Content::LineBreak => {
-                ifc.items.push(Item::Break { at: ifc.text.len() });
+                ifc.items.push(Item::Break { at: ifc.text.len(), id: k });
                 *last_space = true;
                 continue;
             }
@@ -502,6 +504,8 @@ struct Built {
     /// Absolutely positioned boxes met on the line, with their x from the line's start and whether content that
     /// takes room came before them on it.
     abs: Vec<(BoxId, i32, bool)>,
+    /// The `<br>` that ends the line, if one does.
+    brk: Option<BoxId>,
 }
 
 /// The inline box edges an inline box adds at its start and end: margin, border and padding.
@@ -535,6 +539,7 @@ fn build_line<F: Fonts + Drop>(
         forced: false,
         width: 0,
         abs: Vec::new(),
+        brk: None,
     };
     let mut x: i32 = 0;
     let mut room = avail;
@@ -591,9 +596,10 @@ fn build_line<F: Fonts + Drop>(
                 }
                 item += 1;
             }
-            Item::Break { .. } => {
+            Item::Break { id, .. } => {
                 out.forced = true;
                 out.has_content = true;
+                out.brk = Some(id);
                 out.next_item = item + 1;
                 out.next_at = 0;
                 out.width = x;
@@ -878,8 +884,16 @@ fn finish_line<F: Fonts + Drop>(
     // Vertical: each inline box's baseline shift relative to the line's baseline.
     let mut stack: Vec<(BoxId, i32, Metrics)> = Vec::new();
     let root_metrics = style_metrics(ctx.fonts, cs);
-    let mut lo = -strut_a;
-    let mut hi = strut_d;
+    // In quirks mode an inline box with no text and no vertical edges, the root's strut among them, adds nothing
+    // to the line's height until text appears inside it (Quirks Mode §3.3); in standards mode everything counts.
+    let quirks = ctx.tree.quirks;
+    // In quirks mode the line's extent starts empty and grows only by what counts.
+    let mut lo = if quirks { i32::MAX } else { -strut_a };
+    let mut hi = if quirks { i32::MIN } else { strut_d };
+    // Contributions held back in quirks mode, by nesting level (0 the root's strut): text releases the one of the
+    // box that directly contains it.
+    let mut held: Vec<Option<(i32, i32)>> = Vec::new();
+    held.push(if quirks { Some((-strut_a, strut_d)) } else { None });
     let mut shifts: Vec<i32> = Vec::new();
     let mut aligned_top_bottom: Vec<(usize, bool, i32)> = Vec::new();
     let mut pi = 0;
@@ -898,26 +912,46 @@ fn finish_line<F: Fonts + Drop>(
                 let m = style_metrics(ctx.fonts, &s);
                 let (a, d) = leading_box(&m, &s);
                 let (sh, special) = shift_for(&s.vertical_align, parent_shift, &parent_metrics, parent_size, &m, a, d, s.line_height_with(a + d));
+                let (mg, bd, pd) = ctx.edges(id, 0);
+                let vertical_edges = mg[TOP] != 0 || mg[BOTTOM] != 0 || bd[TOP] != 0 || bd[BOTTOM] != 0 || pd[TOP] != 0 || pd[BOTTOM] != 0;
+                let mut pending: Option<(i32, i32)> = None;
                 match special {
                     Some(top) => aligned_top_bottom.push((pi, top, a + d)),
                     None => {
-                        lo = geom::min(lo, sh - a);
-                        hi = geom::max(hi, sh + d);
+                        if quirks && !vertical_edges {
+                            pending = Some((sh - a, sh + d));
+                        } else {
+                            lo = geom::min(lo, sh - a);
+                            hi = geom::max(hi, sh + d);
+                        }
                     }
                 }
+                held.push(pending);
                 stack.push((id, sh, m));
                 shifts.push(sh);
             }
             Piece::Close { .. } => {
                 stack.pop();
+                if held.len() > 1 {
+                    held.pop();
+                }
                 shifts.push(parent_shift);
             }
-            Piece::Text { owner, .. } => {
+            Piece::Text { owner, a: ta, b: tb, .. } => {
                 let s = ctx.style(owner).clone();
                 let m = style_metrics(ctx.fonts, &s);
                 let (a, d) = leading_box(&m, &s);
-                lo = geom::min(lo, parent_shift - a);
-                hi = geom::max(hi, parent_shift + d);
+                if !quirks || has_visible(ifc, ta, tb) {
+                    lo = geom::min(lo, parent_shift - a);
+                    hi = geom::max(hi, parent_shift + d);
+                    // Text releases what the box that directly contains it held back.
+                    let level = held.len() - 1;
+                    if let Some((l, h)) = held[level] {
+                        lo = geom::min(lo, l);
+                        hi = geom::max(hi, h);
+                        held[level] = None;
+                    }
+                }
                 shifts.push(parent_shift);
             }
             Piece::Atomic { id, .. } => {
@@ -944,6 +978,23 @@ fn finish_line<F: Fonts + Drop>(
             }
         }
         pi += 1;
+    }
+    // A <br> that ends the line counts as its own text, with its own line height; in quirks mode only on a line
+    // with no other text (then its line height is the line's).
+    let line_has_text = built.pieces.iter().any(|p| match *p {
+        Piece::Text { a, b, .. } => has_visible(ifc, a, b),
+        _ => false,
+    });
+    if let (Some(br), true) = (built.brk, !quirks || !line_has_text) {
+        let s = ctx.style(br).clone();
+        let m = style_metrics(ctx.fonts, &s);
+        let (a, d) = leading_box(&m, &s);
+        lo = geom::min(lo, -a);
+        hi = geom::max(hi, d);
+    }
+    if lo > hi {
+        lo = 0;
+        hi = 0;
     }
     // Top- and bottom-aligned boxes may make the line taller.
     for &(_, _, h) in aligned_top_bottom.iter() {
