@@ -1,0 +1,1016 @@
+//! Tables (CSS 2 §17): the anonymous table objects that complete a table's structure, and table layout: the grid
+//! of rows, columns and cells with their spans, column widths by the automatic or fixed algorithm, row heights,
+//! cell alignment, captions, and the separated and collapsing border models.
+
+use crate::block::{Cb, Ctx};
+use crate::frag::Geometry;
+use crate::geom::{self, Rect};
+use crate::intrinsic;
+use crate::style::{BorderStyle, CaptionSide, Display, Len, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::text::Fonts;
+use crate::tree::{self, BoxId, Content, LayoutBox, Tree, TreeError, MAX_DEPTH};
+use std::vec::Vec;
+
+/// The most columns and rows a table may have; cells beyond them are not laid out.
+pub const MAX_COLUMNS: usize = 1000;
+pub const MAX_ROWS: usize = 65535;
+
+/// Completes the table structure from `id` down (CSS 2 §17.2.1): drops what tables ignore, wraps misparented table
+/// parts in anonymous parents, and wraps what a table, row group or row cannot hold in anonymous rows and cells.
+pub fn fix(t: &mut Tree, id: BoxId, depth: usize) -> Result<(), TreeError> {
+    if depth >= MAX_DEPTH {
+        return Err(TreeError::TooLarge);
+    }
+    let kids = match t.get(id) {
+        Some(b) => b.children.clone(),
+        None => return Ok(()),
+    };
+    for &k in kids.iter() {
+        fix(t, k, depth + 1)?;
+    }
+    let d = t.display(id);
+    let mut list = kids;
+    // 1. Remove irrelevant boxes.
+    match d {
+        Display::TableColumn => list = Vec::new(),
+        Display::TableColumnGroup => list = keep(t, &list, |t, k| match t.display(k) {
+            Display::TableColumn => true,
+            _ => false,
+        }),
+        _ => {}
+    }
+    if is_tabular_container(d) {
+        list = drop_collapsible_space(t, &list);
+    }
+    // 2. Generate missing child wrappers.
+    match d {
+        Display::Table | Display::InlineTable => {
+            list = wrap_runs(t, id, depth, &list, Display::TableRow, |t, k| proper_table_child(t.display(k)))?;
+        }
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+            list = wrap_runs(t, id, depth, &list, Display::TableRow, |t, k| match t.display(k) {
+                Display::TableRow => true,
+                _ => false,
+            })?;
+        }
+        Display::TableRow => {
+            list = wrap_runs(t, id, depth, &list, Display::TableCell, |t, k| match t.display(k) {
+                Display::TableCell => true,
+                _ => false,
+            })?;
+        }
+        _ => {}
+    }
+    // 3. Generate missing parents: runs of misparented cells get rows, and runs of misparented rows, row groups,
+    // columns, column groups and captions get a table.
+    let parent_is_row = match d {
+        Display::TableRow => true,
+        _ => false,
+    };
+    if !parent_is_row {
+        list = wrap_runs(t, id, depth, &list, Display::TableRow, |t, k| match t.display(k) {
+            Display::TableCell => false,
+            _ => true,
+        })?;
+    }
+    let parent_is_table = match d {
+        Display::Table | Display::InlineTable => true,
+        _ => false,
+    };
+    let parent_is_group = match d {
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => true,
+        _ => false,
+    };
+    if !parent_is_table && !parent_is_group {
+        let inline_table = !tree::is_block_container(t, id);
+        let table_display = if inline_table { Display::InlineTable } else { Display::Table };
+        list = wrap_runs(t, id, depth, &list, table_display, |t, k| match t.display(k) {
+            Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            | Display::TableColumn | Display::TableColumnGroup | Display::TableCaption => false,
+            _ => true,
+        })?;
+    }
+    if id < t.boxes.len() {
+        for &c in list.iter() {
+            if c < t.boxes.len() {
+                t.boxes[c].parent = Some(id);
+            }
+        }
+        t.boxes[id].children = list;
+    }
+    Ok(())
+}
+
+fn is_tabular_container(d: Display) -> bool {
+    match d {
+        Display::Table | Display::InlineTable | Display::TableRowGroup | Display::TableHeaderGroup
+        | Display::TableFooterGroup | Display::TableRow | Display::TableColumnGroup => true,
+        _ => false,
+    }
+}
+
+/// Whether a box is a proper table child (CSS 2 §17.2.1).
+fn proper_table_child(d: Display) -> bool {
+    match d {
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableRow
+        | Display::TableColumn | Display::TableColumnGroup | Display::TableCaption => true,
+        _ => false,
+    }
+}
+
+fn keep<F: Fn(&Tree, BoxId) -> bool + Drop>(t: &Tree, list: &[BoxId], f: F) -> Vec<BoxId> {
+    let mut out: Vec<BoxId> = Vec::new();
+    for &k in list.iter() {
+        if f(t, k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// `list` without its text boxes that hold only white space which collapses (CSS 2 §17.2.1 step 1.3–1.5).
+fn drop_collapsible_space(t: &Tree, list: &[BoxId]) -> Vec<BoxId> {
+    let mut out: Vec<BoxId> = Vec::new();
+    for &k in list.iter() {
+        let drop = match t.get(k) {
+            Some(b) => match &b.content {
+                Content::Text(s) => b.style.white_space.collapse && all_space(s),
+                _ => false,
+            },
+            None => false,
+        };
+        if !drop {
+            out.push(k);
+        }
+    }
+    out
+}
+
+fn all_space(s: &[u32]) -> bool {
+    for &c in s.iter() {
+        if !(c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `list` with each run of consecutive boxes for which `fits` is false wrapped in a new anonymous box of
+/// `display`, whose style is anonymous inside `parent`'s.
+fn wrap_runs<F: Fn(&Tree, BoxId) -> bool + Drop>(t: &mut Tree, parent: BoxId, depth: usize, list: &[BoxId], display: Display, fits: F) -> Result<Vec<BoxId>, TreeError> {
+    let mut out: Vec<BoxId> = Vec::new();
+    let mut run: Vec<BoxId> = Vec::new();
+    let pstyle = match t.get(parent) {
+        Some(b) => b.style.clone(),
+        None => return Ok(out),
+    };
+    let mut i = 0;
+    while i <= list.len() {
+        let end = i == list.len();
+        let wrap_this = !end && !fits(t, list[i]);
+        if wrap_this {
+            run.push(list[i]);
+        } else {
+            if run.len() > 0 {
+                // A run of only collapsible white space is dropped, not wrapped.
+                let only_space = drop_collapsible_space(t, &run).len() == 0;
+                if !only_space {
+                    let mut style = tree::anonymous_style(&pstyle, display);
+                    if let Display::Table = display {
+                        style.border_collapse = pstyle.border_collapse;
+                    }
+                    if t.boxes.len() >= tree::MAX_BOXES {
+                        return Err(TreeError::TooLarge);
+                    }
+                    let taken = core::mem::replace(&mut run, Vec::new());
+                    t.boxes.push(LayoutBox {
+                        content: Content::Anonymous,
+                        style,
+                        parent: Some(parent),
+                        children: Vec::new(),
+                        node: None,
+                        replaced: None,
+                        continues_before: false,
+                        continues_after: false,
+                        col_span: 1,
+                        row_span: 1,
+                    });
+                    let w = t.boxes.len() - 1;
+                    for &c in taken.iter() {
+                        t.boxes[c].parent = Some(w);
+                    }
+                    t.boxes[w].children = taken;
+                    // The new wrapper's own content may need wrappers of its own (a row wrapping text needs a cell).
+                    fix(t, w, depth + 1)?;
+                    out.push(w);
+                } else {
+                    run = Vec::new();
+                }
+            }
+            if !end {
+                out.push(list[i]);
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// A cell in the grid.
+#[derive(Clone, Copy)]
+struct Slot {
+    cell: BoxId,
+    row: usize,
+    col: usize,
+    rows: usize,
+    cols: usize,
+}
+
+/// A table's grid.
+#[derive(Clone, Drop)]
+struct Grid {
+    /// The rows in visual order, and the row group (or the table) each belongs to.
+    rows: Vec<BoxId>,
+    groups: Vec<BoxId>,
+    slots: Vec<Slot>,
+    columns: usize,
+    /// The column box for each column, if any.
+    column_boxes: Vec<Option<BoxId>>,
+    captions: Vec<BoxId>,
+}
+
+fn grid(t: &Tree, table: BoxId) -> Grid {
+    let mut g = Grid { rows: Vec::new(), groups: Vec::new(), slots: Vec::new(), columns: 0, column_boxes: Vec::new(), captions: Vec::new() };
+    let kids = t.boxes[table].children.clone();
+    // The first header group goes first and the first footer group last (CSS 2 §17.2).
+    let mut header: Option<BoxId> = None;
+    let mut footer: Option<BoxId> = None;
+    for &k in kids.iter() {
+        match t.display(k) {
+            Display::TableHeaderGroup => {
+                if header.is_none() {
+                    header = Some(k);
+                }
+            }
+            Display::TableFooterGroup => {
+                if footer.is_none() {
+                    footer = Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut order: Vec<BoxId> = Vec::new();
+    if let Some(h) = header {
+        order.push(h);
+    }
+    for &k in kids.iter() {
+        let is_h = match header {
+            Some(h) => h == k,
+            None => false,
+        };
+        let is_f = match footer {
+            Some(f) => f == k,
+            None => false,
+        };
+        if !is_h && !is_f {
+            order.push(k);
+        }
+    }
+    if let Some(f) = footer {
+        order.push(f);
+    }
+    // Occupancy of rows by cells spanning down: for each row, the columns taken.
+    let mut taken: Vec<Vec<bool>> = Vec::new();
+    for &k in order.iter() {
+        match t.display(k) {
+            Display::TableCaption => g.captions.push(k),
+            Display::TableColumnGroup => {
+                let cols = t.boxes[k].children.clone();
+                if cols.len() == 0 {
+                    let n = t.boxes[k].col_span as usize;
+                    let mut i = 0;
+                    while i < n && g.column_boxes.len() < MAX_COLUMNS {
+                        g.column_boxes.push(Some(k));
+                        i += 1;
+                    }
+                } else {
+                    for &c in cols.iter() {
+                        let n = t.boxes[c].col_span as usize;
+                        let mut i = 0;
+                        while i < n && g.column_boxes.len() < MAX_COLUMNS {
+                            g.column_boxes.push(Some(c));
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            Display::TableColumn => {
+                let n = t.boxes[k].col_span as usize;
+                let mut i = 0;
+                while i < n && g.column_boxes.len() < MAX_COLUMNS {
+                    g.column_boxes.push(Some(k));
+                    i += 1;
+                }
+            }
+            Display::TableRow => add_row(t, &mut g, &mut taken, k, table, usize::MAX),
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+                let group_start = g.rows.len();
+                let rows = t.boxes[k].children.clone();
+                let group_rows = rows.len();
+                for &r in rows.iter() {
+                    add_row(t, &mut g, &mut taken, r, k, group_start.saturating_add(group_rows));
+                }
+            }
+            _ => {}
+        }
+    }
+    g.columns = geom::max_usize(g.columns, g.column_boxes.len());
+    while g.column_boxes.len() < g.columns {
+        g.column_boxes.push(None);
+    }
+    g
+}
+
+/// Adds row `r` of group `group` to the grid, placing its cells in the first free columns (HTML §4.9.12.1).
+/// `group_end` is the row index after the group's last, where rowspan 0 stops.
+fn add_row(t: &Tree, g: &mut Grid, taken: &mut Vec<Vec<bool>>, r: BoxId, group: BoxId, group_end: usize) {
+    if g.rows.len() >= MAX_ROWS {
+        return;
+    }
+    let row = g.rows.len();
+    g.rows.push(r);
+    g.groups.push(group);
+    while taken.len() <= row {
+        taken.push(Vec::new());
+    }
+    let mut col = 0;
+    let cells = t.boxes[r].children.clone();
+    for &c in cells.iter() {
+        match t.display(c) {
+            Display::TableCell => {}
+            _ => continue,
+        }
+        while col < taken[row].len() && taken[row][col] {
+            col += 1;
+        }
+        if col >= MAX_COLUMNS {
+            break;
+        }
+        let cols = geom::min_usize(t.boxes[c].col_span as usize, MAX_COLUMNS - col);
+        let rows = match t.boxes[c].row_span {
+            0 => geom::max_usize(group_end.saturating_sub(row), 1),
+            n => n as usize,
+        };
+        let rows = geom::min_usize(rows, MAX_ROWS - row);
+        let mut dr = 0;
+        while dr < rows {
+            while taken.len() <= row + dr {
+                taken.push(Vec::new());
+            }
+            while taken[row + dr].len() < col + cols {
+                taken[row + dr].push(false);
+            }
+            let mut dc = 0;
+            while dc < cols {
+                taken[row + dr][col + dc] = true;
+                dc += 1;
+            }
+            dr += 1;
+        }
+        g.slots.push(Slot { cell: c, row, col, rows, cols });
+        g.columns = geom::max_usize(g.columns, col + cols);
+        col += cols;
+    }
+}
+
+/// Spacing between cells: `border-spacing` in the separated model, none when borders collapse.
+fn spacing(s: &crate::style::BoxStyle) -> (i32, i32) {
+    if s.border_collapse { (0, 0) } else { s.border_spacing }
+}
+
+/// The min-content and max-content width of each column (CSS 2 §17.5.2.2, as browsers do it): from the cells
+/// spanning one column, then widened for the cells spanning several.
+fn column_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, depth: usize) -> (Vec<i32>, Vec<i32>) {
+    let mut min: Vec<i32> = Vec::new();
+    let mut max: Vec<i32> = Vec::new();
+    min.resize(g.columns, 0);
+    max.resize(g.columns, 0);
+    let (hs, _) = spacing(ctx.style(table));
+    // Column boxes with fixed widths.
+    let mut c = 0;
+    while c < g.columns {
+        if let Some(cb) = g.column_boxes[c] {
+            if let Len::Fixed(w) = ctx.style(cb).width {
+                min[c] = geom::max(min[c], w);
+                max[c] = geom::max(max[c], w);
+            }
+        }
+        c += 1;
+    }
+    let mut pass = 0;
+    while pass < 2 {
+        for slot in g.slots.iter() {
+            if (pass == 0) != (slot.cols == 1) {
+                continue;
+            }
+            let (cmin, cmax) = cell_widths(ctx, slot.cell, depth);
+            if slot.cols == 1 {
+                min[slot.col] = geom::max(min[slot.col], cmin);
+                max[slot.col] = geom::max(max[slot.col], cmax);
+                continue;
+            }
+            // Spread what the spanned columns lack, in proportion to their max widths (or equally).
+            let gaps = geom::clamp((slot.cols as i64 - 1) * hs as i64);
+            let end = geom::min_usize(slot.col + slot.cols, g.columns);
+            let mut sum_min: i64 = 0;
+            let mut sum_max: i64 = 0;
+            let mut k = slot.col;
+            while k < end {
+                sum_min += min[k] as i64;
+                sum_max += max[k] as i64;
+                k += 1;
+            }
+            let need_min = cmin as i64 - gaps as i64 - sum_min;
+            let need_max = cmax as i64 - gaps as i64 - sum_max;
+            let weights = max.clone();
+            spread(&mut min, slot.col, end, need_min, &weights);
+            spread(&mut max, slot.col, end, need_max, &weights);
+        }
+        pass += 1;
+    }
+    let mut k = 0;
+    while k < g.columns {
+        max[k] = geom::max(max[k], min[k]);
+        k += 1;
+    }
+    (min, max)
+}
+
+/// Adds `need` (if positive) to `v[a..b]`, in proportion to `weights` (equally if they are all zero).
+fn spread(v: &mut Vec<i32>, a: usize, b: usize, need: i64, weights: &[i32]) {
+    if need <= 0 || b <= a {
+        return;
+    }
+    let mut total: i64 = 0;
+    let mut k = a;
+    while k < b {
+        total += weights[k] as i64;
+        k += 1;
+    }
+    let n = (b - a) as i64;
+    let mut given: i64 = 0;
+    let mut k = a;
+    while k < b {
+        let share = if k + 1 == b {
+            need - given
+        } else if total > 0 {
+            need * weights[k] as i64 / total
+        } else {
+            need / n
+        };
+        v[k] = geom::clamp(v[k] as i64 + share);
+        given += share;
+        k += 1;
+    }
+}
+
+/// A cell's min-content and max-content border-box widths, with a fixed specified width as the floor of its
+/// min and its max.
+fn cell_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, cell: BoxId, depth: usize) -> (i32, i32) {
+    let s = ctx.style(cell).clone();
+    let (_, b, p) = ctx.edges(cell, 0);
+    let frame = geom::clamp(b[LEFT] as i64 + b[RIGHT] as i64 + p[LEFT] as i64 + p[RIGHT] as i64);
+    let (cmin, cmax) = intrinsic::widths(ctx, cell, depth + 1);
+    let mut min = geom::clamp(cmin as i64 + frame as i64);
+    let mut max = geom::clamp(cmax as i64 + frame as i64);
+    if let Len::Fixed(w) = s.width {
+        let bw = if s.border_box_sizing { w } else { geom::clamp(w as i64 + frame as i64) };
+        min = geom::max(min, bw);
+        max = geom::max(min, bw);
+    }
+    (min, geom::max(min, max))
+}
+
+/// The min-content and max-content widths of a table's content box: its columns' and the spacing between them.
+pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, depth: usize) -> (i32, i32) {
+    let g = grid(ctx.tree, table);
+    let (hs, _) = spacing(ctx.style(table));
+    let (min, max) = column_widths(ctx, table, &g, depth);
+    let gaps = if g.columns > 0 { (g.columns as i64 + 1) * hs as i64 } else { 0 };
+    let mut sum_min = gaps;
+    let mut sum_max = gaps;
+    for &m in min.iter() {
+        sum_min += m as i64;
+    }
+    for &m in max.iter() {
+        sum_max += m as i64;
+    }
+    // Captions are as wide as the table at least.
+    let mut cap_min: i32 = 0;
+    for &c in g.captions.iter() {
+        let (cm, _) = intrinsic::outer(ctx, c, depth + 1);
+        cap_min = geom::max(cap_min, cm);
+    }
+    let min = geom::max(geom::clamp(sum_min), cap_min);
+    (min, geom::max(min, geom::clamp(sum_max)))
+}
+
+/// The used widths of the columns for a table whose content box is `width` wide.
+fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: i32, depth: usize) -> Vec<i32> {
+    let s = ctx.style(table).clone();
+    let (hs, _) = spacing(&s);
+    let gaps = if g.columns > 0 { (g.columns as i64 + 1) * hs as i64 } else { 0 };
+    let avail = geom::max(geom::clamp(width as i64 - gaps), 0);
+    let mut out: Vec<i32> = Vec::new();
+    if s.table_layout_fixed && !s.width.is_auto() {
+        // Fixed layout (CSS 2 §17.5.2.1): column boxes, then the first row's cells; the rest share what is left.
+        let mut fixed: Vec<Option<i32>> = Vec::new();
+        fixed.resize(g.columns, None);
+        let mut c = 0;
+        while c < g.columns {
+            if let Some(cb) = g.column_boxes[c] {
+                if let Some(w) = ctx.style(cb).width.resolve(Some(width)) {
+                    fixed[c] = Some(w);
+                }
+            }
+            c += 1;
+        }
+        for slot in g.slots.iter() {
+            if slot.row != 0 {
+                continue;
+            }
+            let cs = ctx.style(slot.cell).clone();
+            let (_, b, p) = ctx.edges(slot.cell, width);
+            let frame = geom::clamp(b[LEFT] as i64 + b[RIGHT] as i64 + p[LEFT] as i64 + p[RIGHT] as i64);
+            if let Some(w) = cs.width.resolve(Some(width)) {
+                let bw = if cs.border_box_sizing { w } else { geom::clamp(w as i64 + frame as i64) };
+                let per = bw / slot.cols as i32;
+                let mut k = slot.col;
+                while k < slot.col + slot.cols && k < g.columns {
+                    if fixed[k].is_none() {
+                        fixed[k] = Some(per);
+                    }
+                    k += 1;
+                }
+            }
+        }
+        let mut used: i64 = 0;
+        let mut free = 0;
+        for f in fixed.iter() {
+            match f {
+                Some(w) => used += *w as i64,
+                None => free += 1,
+            }
+        }
+        let rest = geom::max(geom::clamp(avail as i64 - used), 0);
+        let mut given = 0;
+        for f in fixed.iter() {
+            out.push(match f {
+                Some(w) => *w,
+                None => {
+                    given += 1;
+                    if given == free { rest - (rest / free) * (free - 1) } else { rest / free }
+                }
+            });
+        }
+        // Columns wider than the table: the table grows (its width was set to the larger already).
+        return out;
+    }
+    let (min, max) = column_widths(ctx, table, g, depth);
+    let mut sum_min: i64 = 0;
+    let mut sum_max: i64 = 0;
+    for &m in min.iter() {
+        sum_min += m as i64;
+    }
+    for &m in max.iter() {
+        sum_max += m as i64;
+    }
+    let a = avail as i64;
+    let mut given: i64 = 0;
+    let mut k = 0;
+    while k < g.columns {
+        let w = if a >= sum_max {
+            // Extra space in proportion to the max widths (equally if every column is empty).
+            let extra = a - sum_max;
+            let share = if sum_max > 0 { extra * max[k] as i64 / sum_max } else { extra / g.columns as i64 };
+            max[k] as i64 + share
+        } else if a >= sum_min && sum_max > sum_min {
+            min[k] as i64 + (max[k] as i64 - min[k] as i64) * (a - sum_min) / (sum_max - sum_min)
+        } else {
+            min[k] as i64
+        };
+        let w = if k + 1 == g.columns && a >= sum_min { geom::max_i64(a - given, min[k] as i64) } else { w };
+        out.push(geom::clamp(w));
+        given += w;
+        k += 1;
+    }
+    out
+}
+
+/// Lays out table `table` whose content box starts at `(cb.x, y)` and is `cb.width` wide; returns where it ends
+/// and its baseline (its first row's).
+pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, depth: usize) -> (i32, Option<i32>) {
+    if depth >= MAX_DEPTH {
+        return (y, None);
+    }
+    let s = ctx.style(table).clone();
+    let g = grid(ctx.tree, table);
+    let (hs, vs) = spacing(&s);
+    let mut cursor = y;
+    // Top captions.
+    let mut bottom_captions: Vec<BoxId> = Vec::new();
+    for &c in g.captions.iter() {
+        match ctx.style(c).caption_side {
+            CaptionSide::Top => {
+                let mut floats = crate::block::Floats::new();
+                let p = ctx.flow_block(c, cb, cursor, crate::block::Strut::NONE, &mut floats, depth + 1);
+                cursor = geom::clamp(p.bottom as i64 + p.strut.resolve() as i64);
+            }
+            CaptionSide::Bottom => bottom_captions.push(c),
+        }
+    }
+    let widths = distribute(ctx, table, &g, cb.width, depth);
+    let mut col_x: Vec<i32> = Vec::new();
+    let mut x = geom::clamp(cb.x as i64 + hs as i64);
+    for &w in widths.iter() {
+        col_x.push(x);
+        x = geom::clamp(x as i64 + w as i64 + hs as i64);
+    }
+    col_x.push(x);
+    let grid_top = cursor;
+    // Lay out each cell at its column, then size the rows.
+    let nrows = g.rows.len();
+    let mut heights: Vec<i32> = Vec::new();
+    heights.resize(nrows, 0);
+    let mut baselines: Vec<i32> = Vec::new();
+    baselines.resize(nrows, i32::MIN);
+    let row_cb = Cb { x: cb.x, y: cb.y, width: cb.width, height: None };
+    let mut r = 0;
+    while r < nrows {
+        let rs = ctx.style(g.rows[r]).clone();
+        if let Some(h) = rs.height.resolve(None) {
+            heights[r] = geom::max(heights[r], h);
+        }
+        r += 1;
+    }
+    let mut cell_heights: Vec<i32> = Vec::new();
+    for slot in g.slots.iter() {
+        let end = geom::min_usize(slot.col + slot.cols, g.columns);
+        let w = geom::clamp(col_x[end] as i64 - col_x[slot.col] as i64 - hs as i64);
+        let (_, b, p) = ctx.edges(slot.cell, cb.width);
+        let frame = geom::clamp(b[LEFT] as i64 + b[RIGHT] as i64 + p[LEFT] as i64 + p[RIGHT] as i64);
+        let content_w = geom::max(w - frame, 0);
+        let cell_cb = Cb { x: col_x[slot.col], y: 0, width: w, height: None };
+        let h = ctx.root_box(slot.cell, &cell_cb, col_x[slot.col], 0, content_w, depth + 1);
+        // A cell's specified height is a minimum.
+        let cs = ctx.style(slot.cell).clone();
+        let spec = match cs.height.resolve(None) {
+            Some(v) => if cs.border_box_sizing { v } else { geom::clamp(v as i64 + b[TOP] as i64 + b[BOTTOM] as i64 + p[TOP] as i64 + p[BOTTOM] as i64) },
+            None => 0,
+        };
+        let h = geom::max(h, spec);
+        cell_heights.push(h);
+        let _ = row_cb;
+        if slot.rows == 1 && slot.row < nrows {
+            let g2 = &ctx.out.geometry[slot.cell];
+            let base = match (cs.vertical_align.clone(), g2.baseline) {
+                (VerticalAlign::Baseline, Some(bl)) => Some(bl - g2.border_box.y0),
+                (VerticalAlign::Baseline, None) => Some(g2.content_box().y1 - g2.border_box.y0),
+                _ => None,
+            };
+            if let Some(bo) = base {
+                baselines[slot.row] = geom::max(baselines[slot.row], bo);
+            }
+            heights[slot.row] = geom::max(heights[slot.row], h);
+        }
+    }
+    // Baseline-aligned cells may need the row taller: their content below the baseline.
+    let mut i = 0;
+    while i < g.slots.len() {
+        let slot = g.slots[i];
+        if slot.rows == 1 && slot.row < nrows && baselines[slot.row] != i32::MIN {
+            let cs = ctx.style(slot.cell).clone();
+            if let VerticalAlign::Baseline = cs.vertical_align {
+                let g2 = &ctx.out.geometry[slot.cell];
+                let own = match g2.baseline {
+                    Some(bl) => bl - g2.border_box.y0,
+                    None => g2.content_box().y1 - g2.border_box.y0,
+                };
+                let needed = geom::clamp(baselines[slot.row] as i64 - own as i64 + cell_heights[i] as i64);
+                heights[slot.row] = geom::max(heights[slot.row], needed);
+            }
+        }
+        i += 1;
+    }
+    // Cells spanning rows: the last spanned row grows if the rows are too short.
+    let mut i = 0;
+    while i < g.slots.len() {
+        let slot = g.slots[i];
+        if slot.rows > 1 {
+            let end = geom::min_usize(slot.row + slot.rows, nrows);
+            let mut total: i64 = 0;
+            let mut k = slot.row;
+            while k < end {
+                total += heights[k] as i64;
+                k += 1;
+            }
+            total += (end as i64 - slot.row as i64 - 1) * vs as i64;
+            if (cell_heights[i] as i64) > total && end > slot.row {
+                heights[end - 1] = geom::clamp(heights[end - 1] as i64 + cell_heights[i] as i64 - total);
+            }
+        }
+        i += 1;
+    }
+    // A table with a definite height taller than its rows gives the rest to the rows (CSS 2 §17.5.3).
+    if let Some(th) = cb.height {
+        let mut total: i64 = vs as i64;
+        for &h in heights.iter() {
+            total += h as i64 + vs as i64;
+        }
+        let extra = th as i64 - total;
+        if extra > 0 && nrows > 0 {
+            let mut weights: Vec<i32> = Vec::new();
+            for &h in heights.iter() {
+                weights.push(h);
+            }
+            spread(&mut heights, 0, nrows, extra, &weights);
+        }
+    }
+    let mut row_y: Vec<i32> = Vec::new();
+    let mut ry = if nrows > 0 { geom::clamp(cursor as i64 + vs as i64) } else { cursor };
+    for &h in heights.iter() {
+        row_y.push(ry);
+        ry = geom::clamp(ry as i64 + h as i64 + vs as i64);
+    }
+    let grid_bottom = if nrows > 0 { ry } else { cursor };
+    let grid_left = cb.x;
+    let grid_right = geom::clamp(cb.x as i64 + cb.width as i64);
+    // Rows and row groups span the grid's width.
+    let mut r = 0;
+    while r < nrows {
+        let mut gm = Geometry::empty();
+        gm.placed = true;
+        gm.border_box = Rect { x0: geom::clamp(grid_left as i64 + hs as i64), y0: row_y[r], x1: geom::clamp(grid_right as i64 - hs as i64), y1: geom::clamp(row_y[r] as i64 + heights[r] as i64) };
+        gm.overflow = gm.border_box;
+        if baselines[r] != i32::MIN {
+            gm.baseline = Some(geom::clamp(row_y[r] as i64 + baselines[r] as i64));
+        }
+        let rid = g.rows[r];
+        ctx.out.geometry[rid] = gm.clone();
+        let grp = g.groups[r];
+        if grp != table {
+            let gg = &mut ctx.out.geometry[grp];
+            if gg.placed {
+                gg.border_box = crate::block::union(&gg.border_box, &gm.border_box);
+            } else {
+                *gg = gm;
+            }
+            gg.overflow = gg.border_box;
+        }
+        r += 1;
+    }
+    // Columns and column groups span the grid's height.
+    let mut c = 0;
+    while c < g.columns {
+        if let Some(cbx) = g.column_boxes[c] {
+            let rect = Rect { x0: col_x[c], y0: geom::clamp(grid_top as i64 + vs as i64), x1: geom::clamp(col_x[c + 1] as i64 - hs as i64), y1: geom::clamp(grid_bottom as i64 - vs as i64) };
+            let gc = &mut ctx.out.geometry[cbx];
+            gc.border_box = if gc.placed { crate::block::union(&gc.border_box, &rect) } else { rect };
+            gc.placed = true;
+            gc.overflow = gc.border_box;
+        }
+        c += 1;
+    }
+    // Place each cell in its rows, its content aligned within them (CSS 2 §17.5.3).
+    let mut i = 0;
+    while i < g.slots.len() {
+        let slot = g.slots[i];
+        if slot.row >= nrows {
+            i += 1;
+            continue;
+        }
+        let end = geom::min_usize(slot.row + slot.rows, nrows);
+        let top = row_y[slot.row];
+        let bottom = if end > 0 { geom::clamp(row_y[end - 1] as i64 + heights[end - 1] as i64) } else { top };
+        let full = geom::max(bottom - top, 0);
+        let h = cell_heights[i];
+        let cs = ctx.style(slot.cell).clone();
+        let g2 = ctx.out.geometry[slot.cell].clone();
+        let dy = match cs.vertical_align {
+            VerticalAlign::Middle => (full - h) / 2,
+            VerticalAlign::Bottom => full - h,
+            VerticalAlign::Top => 0,
+            _ => {
+                if slot.rows == 1 && baselines[slot.row] != i32::MIN {
+                    let own = match g2.baseline {
+                        Some(bl) => bl - g2.border_box.y0,
+                        None => g2.content_box().y1 - g2.border_box.y0,
+                    };
+                    baselines[slot.row] - own
+                } else {
+                    0
+                }
+            }
+        };
+        ctx.shift(slot.cell, 0, geom::clamp(top as i64 + dy as i64), depth + 1);
+        let gc = &mut ctx.out.geometry[slot.cell];
+        gc.border_box.y0 = top;
+        gc.border_box.y1 = bottom;
+        gc.overflow = crate::block::union(&gc.overflow, &gc.border_box);
+        i += 1;
+    }
+    let mut end = grid_bottom;
+    for &c in bottom_captions.iter() {
+        let mut floats = crate::block::Floats::new();
+        let p = ctx.flow_block(c, cb, end, crate::block::Strut::NONE, &mut floats, depth + 1);
+        end = geom::clamp(p.bottom as i64 + p.strut.resolve() as i64);
+    }
+    let baseline = if nrows > 0 { ctx.out.geometry[g.rows[0]].baseline } else { None };
+    (end, baseline)
+}
+
+/// The rank of a border style in conflict resolution (CSS 2 §17.6.2.1): hidden wins, then wider, then this order.
+fn style_rank(s: BorderStyle) -> u8 {
+    match s {
+        BorderStyle::Hidden => 10,
+        BorderStyle::Double => 8,
+        BorderStyle::Solid => 7,
+        BorderStyle::Dashed => 6,
+        BorderStyle::Dotted => 5,
+        BorderStyle::Ridge => 4,
+        BorderStyle::Outset => 3,
+        BorderStyle::Groove => 2,
+        BorderStyle::Inset => 1,
+        BorderStyle::None => 0,
+    }
+}
+
+/// A border as conflict resolution compares it.
+#[derive(Clone, Drop)]
+struct Candidate {
+    style: BorderStyle,
+    width: i32,
+    color: css::color::Color,
+}
+
+fn candidate(s: &crate::style::BoxStyle, side: usize) -> Candidate {
+    let color = if s.border_color[side].current { s.color.clone() } else { s.border_color[side].clone() };
+    Candidate { style: s.border_style[side], width: s.border_width[side], color }
+}
+
+/// The collapsed borders of every table from `id` down whose borders collapse (CSS 2 §17.6.2), recorded in
+/// `out.collapsed` for each of their cells and for the table itself.
+pub fn collapse_all<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) {
+    if depth >= MAX_DEPTH || id >= ctx.tree.boxes.len() {
+        return;
+    }
+    let is_table = match ctx.tree.boxes[id].style.display {
+        Display::Table | Display::InlineTable => true,
+        _ => false,
+    };
+    if is_table && ctx.tree.boxes[id].style.border_collapse {
+        let g = grid(ctx.tree, id);
+        collapse_borders(ctx, id, &g);
+    }
+    let kids = ctx.tree.boxes[id].children.clone();
+    for &k in kids.iter() {
+        collapse_all(ctx, k, depth + 1);
+    }
+}
+
+/// In the collapsing border model, gives each cell on each side the border that wins against its neighbour's, its
+/// row's, row group's, column's and column group's, and at the edge the table's.
+fn collapse_borders<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid) {
+    let ts = ctx.style(table).clone();
+    let nrows = g.rows.len();
+    let mut at: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut r = 0;
+    while r < nrows {
+        let mut row: Vec<Option<usize>> = Vec::new();
+        row.resize(g.columns, None);
+        at.push(row);
+        r += 1;
+    }
+    let mut i = 0;
+    while i < g.slots.len() {
+        let s = g.slots[i];
+        let mut dr = 0;
+        while dr < s.rows && s.row + dr < nrows {
+            let mut dc = 0;
+            while dc < s.cols && s.col + dc < g.columns {
+                at[s.row + dr][s.col + dc] = Some(i);
+                dc += 1;
+            }
+            dr += 1;
+        }
+        i += 1;
+    }
+    let mut edge: [Option<Candidate>; 4] = [None, None, None, None];
+    for slot in g.slots.iter() {
+        let cs = ctx.style(slot.cell).clone();
+        let row_style = ctx.style(g.rows[geom::min_usize(slot.row, nrows.saturating_sub(1))]).clone();
+        let group = g.groups[geom::min_usize(slot.row, nrows.saturating_sub(1))];
+        let group_style = ctx.style(group).clone();
+        let mut won: Vec<Candidate> = Vec::new();
+        let mut side = 0;
+        while side < 4 {
+            let mut best = candidate(&cs, side);
+            let (nr, nc): (i64, i64) = match side {
+                0 => (slot.row as i64 - 1, slot.col as i64),
+                1 => (slot.row as i64, (slot.col + slot.cols) as i64),
+                2 => ((slot.row + slot.rows) as i64, slot.col as i64),
+                _ => (slot.row as i64, slot.col as i64 - 1),
+            };
+            let opposite = (side + 2) % 4;
+            let neighbour = if nr >= 0 && nc >= 0 && (nr as usize) < nrows && (nc as usize) < g.columns {
+                at[nr as usize][nc as usize]
+            } else {
+                None
+            };
+            let on_edge = neighbour.is_none();
+            match neighbour {
+                Some(n) => {
+                    let ns = ctx.style(g.slots[n].cell).clone();
+                    best = stronger(best, candidate(&ns, opposite));
+                }
+                None => {}
+            }
+            if side == 0 || side == 2 {
+                best = stronger(best, candidate(&row_style, side));
+                if group != table {
+                    best = stronger(best, candidate(&group_style, side));
+                }
+            } else {
+                let col = if side == 1 { slot.col + slot.cols - 1 } else { slot.col };
+                if col < g.column_boxes.len() {
+                    if let Some(cb) = g.column_boxes[col] {
+                        let cbs = ctx.style(cb).clone();
+                        best = stronger(best, candidate(&cbs, side));
+                    }
+                }
+            }
+            if on_edge {
+                best = stronger(best, candidate(&ts, side));
+                let wider = match &edge[side] {
+                    Some(e) => used_width(&best) > used_width(e),
+                    None => true,
+                };
+                if wider {
+                    edge[side] = Some(best.clone());
+                }
+            }
+            won.push(best);
+            side += 1;
+        }
+        let w = [
+            collapsed(&won[0]),
+            collapsed(&won[1]),
+            collapsed(&won[2]),
+            collapsed(&won[3]),
+        ];
+        ctx.out.collapsed[slot.cell] = Some(w);
+    }
+    let table_sides = [
+        edge_of(&edge[0], &ts, 0),
+        edge_of(&edge[1], &ts, 1),
+        edge_of(&edge[2], &ts, 2),
+        edge_of(&edge[3], &ts, 3),
+    ];
+    ctx.out.collapsed[table] = Some(table_sides);
+}
+
+fn used_width(c: &Candidate) -> i32 {
+    match c.style {
+        BorderStyle::None | BorderStyle::Hidden => 0,
+        _ => c.width,
+    }
+}
+
+fn collapsed(c: &Candidate) -> crate::frag::CollapsedBorder {
+    crate::frag::CollapsedBorder { width: used_width(c), style: c.style, color: c.color.clone() }
+}
+
+fn edge_of(e: &Option<Candidate>, ts: &crate::style::BoxStyle, side: usize) -> crate::frag::CollapsedBorder {
+    match e {
+        Some(c) => collapsed(c),
+        None => collapsed(&candidate(ts, side)),
+    }
+}
+
+/// The border that wins between two (CSS 2 §17.6.2.1): hidden, then the wider, then by style; the first wins ties.
+fn stronger(a: Candidate, b: Candidate) -> Candidate {
+    if let BorderStyle::Hidden = a.style {
+        return a;
+    }
+    if let BorderStyle::Hidden = b.style {
+        return b;
+    }
+    let aw = if style_rank(a.style) == 0 { -1 } else { a.width };
+    let bw = if style_rank(b.style) == 0 { -1 } else { b.width };
+    if bw > aw || bw == aw && style_rank(b.style) > style_rank(a.style) {
+        b
+    } else {
+        a
+    }
+}

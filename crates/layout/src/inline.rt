@@ -1,0 +1,1258 @@
+//! Inline layout (CSS 2 §9.4.2, §10.8; CSS Text 3; CSS Inline 3): a block container's inline content becomes
+//! line boxes. White space is processed across the whole inline formatting context, the text is shaped in runs of
+//! one face, lines break greedily at the opportunities UAX #14 gives (and never inside `nowrap` text), floats met
+//! on the way are placed beside the line or below it, each line is aligned by `text-align` and reordered by its
+//! bidi levels, and its height comes from the inline boxes' half-leading and `vertical-align`.
+
+use crate::block::{Cb, Contents, Ctx, Floats, Strut};
+use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
+use crate::geom::{self, Rect};
+use crate::style::{BoxStyle, Display, TextAlign, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::text::{Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
+use crate::tree::{self, BoxId, Content};
+use css::text::{self, Text};
+use css::values::Cv;
+use std::vec::Vec;
+
+/// The object replacement character, which stands for an atomic inline in the paragraph text.
+const OBJECT: u32 = 0xFFFC;
+
+/// One element of an inline formatting context, in order.
+#[derive(Clone, Copy)]
+enum Item {
+    /// Code points `start..end` of the paragraph text, in text box `owner`.
+    Text { owner: BoxId, start: usize, end: usize },
+    /// The start or end of an inline box.
+    Open(BoxId),
+    Close(BoxId),
+    /// An atomic inline, at paragraph index `at` (its U+FFFC).
+    Atomic { id: BoxId, at: usize },
+    /// A forced line break after paragraph index `at` (a `<br>`, or a preserved newline at `at - 1`).
+    Break { at: usize },
+    Float(BoxId),
+    Abs(BoxId),
+}
+
+/// A shaped glyph of the paragraph: the index of its cluster's first code point, its face and size, and the glyph.
+#[derive(Clone, Copy)]
+struct Shaped {
+    index: usize,
+    face: FaceId,
+    size: i32,
+    glyph: Glyph,
+}
+
+/// The inline formatting context of one block container.
+#[derive(Drop)]
+struct Ifc {
+    items: Vec<Item>,
+    text: Text,
+    /// By paragraph index: the box the code point belongs to (a text box, or an atomic inline).
+    owner: Vec<BoxId>,
+    /// By paragraph index: its advance, letter- and word-spacing included.
+    advance: Vec<i32>,
+    /// By paragraph index: whether it is a space that collapses away at a line's end.
+    collapsible: Vec<bool>,
+    /// By paragraph index: the break opportunity before it.
+    breaks: Vec<Break>,
+    glyphs: Vec<Shaped>,
+    /// By paragraph index: the bidi level.
+    levels: Vec<u8>,
+}
+
+/// The font request a style makes.
+pub fn request(s: &BoxStyle) -> Request {
+    let mut families: Vec<Family> = Vec::new();
+    let mut name: Text = Vec::new();
+    let mut generic = false;
+    for c in s.font_family.parts.iter() {
+        match c {
+            Cv::Comma => {
+                if name.len() > 0 {
+                    families.push(Family { name: core::mem::replace(&mut name, Vec::new()), generic });
+                }
+                generic = false;
+            }
+            Cv::String(t) => {
+                text::push_all(&mut name, t);
+                generic = false;
+            }
+            Cv::Ident(t) => {
+                if name.len() > 0 {
+                    name.push(0x20);
+                }
+                text::push_all(&mut name, t);
+                generic = false;
+            }
+            Cv::Keyword(k) => {
+                if name.len() > 0 {
+                    name.push(0x20);
+                }
+                text::push_all(&mut name, k);
+                generic = is_generic(k);
+            }
+            _ => {}
+        }
+    }
+    if name.len() > 0 {
+        families.push(Family { name, generic });
+    }
+    Request { families, weight: s.font_weight, italic: s.font_italic, size: s.font_size }
+}
+
+fn is_generic(k: &[u32]) -> bool {
+    let names: [&[u8]; 9] = [b"serif", b"sans-serif", b"monospace", b"cursive", b"fantasy", b"system-ui", b"math", b"ui-serif", b"ui-sans-serif"];
+    for n in names.iter() {
+        if text::is(k, n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The metrics of the face a style draws a space with.
+pub fn style_metrics<F: Fonts + Drop>(fonts: &mut F, s: &BoxStyle) -> Metrics {
+    let req = request(s);
+    let face = fonts.select(&req, 0x20);
+    fonts.metrics(face, s.font_size)
+}
+
+/// A style's used line height and the ascent and descent above and below the baseline that its half-leading
+/// gives (CSS 2 §10.8.1).
+fn leading_box(m: &Metrics, s: &BoxStyle) -> (i32, i32) {
+    let normal = geom::clamp(m.ascent as i64 + m.descent as i64 + m.line_gap as i64);
+    let lh = s.line_height_with(normal);
+    let content = geom::clamp(m.ascent as i64 + m.descent as i64);
+    let half = geom::clamp((lh as i64 - content as i64) / 2);
+    let a = geom::clamp(m.ascent as i64 + half as i64);
+    (a, geom::clamp(lh as i64 - a as i64))
+}
+
+/// Lays out the inline content of block container `id` in `cb` from `y`, with `strut` pending above it.
+pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, strut: Strut, floats: &mut Floats, depth: usize) -> Contents {
+    let mut ifc = Ifc {
+        items: Vec::new(),
+        text: Vec::new(),
+        owner: Vec::new(),
+        advance: Vec::new(),
+        collapsible: Vec::new(),
+        breaks: Vec::new(),
+        glyphs: Vec::new(),
+        levels: Vec::new(),
+    };
+    let mut last_space = true;
+    collect(ctx, id, &mut ifc, &mut last_space, 0);
+    shape(ctx, &mut ifc);
+    let container = ctx.style(id).clone();
+    let rtl = container.rtl;
+    ifc.levels = if any_rtl(&ifc.text) || rtl { ctx.fonts.levels(&ifc.text, rtl) } else { zeros(ifc.text.len()) };
+    while ifc.levels.len() < ifc.text.len() {
+        ifc.levels.push(0);
+    }
+    let strut_metrics = style_metrics(ctx.fonts, &container);
+    let (strut_a, strut_d) = leading_box(&strut_metrics, &container);
+    let left = cb.x;
+    let right = geom::clamp(cb.x as i64 + cb.width as i64);
+    let top = geom::clamp(y as i64 + strut.resolve() as i64);
+    let mut line_y = top;
+    let mut first_line = true;
+    let mut any_line = false;
+    let mut baseline: Option<i32> = None;
+    let mut last_baseline: Option<i32> = None;
+    let mut bottom = y;
+    // The position in the item list and, within a text item, the paragraph index reached.
+    let mut item = 0;
+    let mut at = 0;
+    let mut deferred: Vec<BoxId> = Vec::new();
+    let mut guard = ifc.items.len().saturating_mul(4).saturating_add(ifc.text.len().saturating_mul(2)).saturating_add(8);
+    while item < ifc.items.len() && guard > 0 {
+        guard -= 1;
+        // Floats deferred from the line before go at this line's top.
+        for &f in deferred.iter() {
+            ctx.float_box(f, cb, line_y, floats, depth + 1);
+        }
+        deferred = Vec::new();
+        let est = geom::clamp(strut_a as i64 + strut_d as i64);
+        let (mut l, mut r) = floats.band(left, right, line_y, est);
+        let indent = if first_line { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
+        let mut built = build_line(ctx, &ifc, item, at, geom::max(r - l - indent, 0), cb, line_y, floats, &mut deferred, depth);
+        // A line whose first piece does not fit beside floats moves down below the next float edge.
+        if built.overflowed && floats.placed.len() > 0 && r - l < cb.width {
+            match floats.next_edge(line_y) {
+                Some(e) if e > line_y => {
+                    line_y = e;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Floats placed while building narrow this line.
+        let band2 = floats.band(left, right, line_y, est);
+        l = band2.0;
+        r = band2.1;
+        let avail = geom::max(r - l - indent, 0);
+        item = built.next_item;
+        at = built.next_at;
+        if built.pieces.len() == 0 || !built.has_content {
+            // A line with nothing that takes space makes no line box; its out-of-flow boxes still go here.
+            place_out_of_flow(ctx, id, &built, l, line_y);
+            continue;
+        }
+        let line = finish_line(ctx, id, &ifc, &mut built, &container, l + if rtl { 0 } else { indent }, avail, line_y, strut_a, strut_d, depth);
+        any_line = true;
+        first_line = false;
+        if baseline.is_none() {
+            baseline = Some(line.baseline);
+        }
+        last_baseline = Some(line.baseline);
+        line_y = line.rect.y1;
+        bottom = line.rect.y1;
+        ctx.out.lines[id].push(line);
+    }
+    for &f in deferred.iter() {
+        ctx.float_box(f, cb, line_y, floats, depth + 1);
+    }
+    if any_line {
+        Contents { bottom, strut: Strut::NONE, resolved: Some(top), baseline, last_baseline }
+    } else {
+        Contents { bottom: y, strut, resolved: None, baseline: None, last_baseline: None }
+    }
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.resize(n, 0);
+    v
+}
+
+/// Whether the text has a code point of a right-to-left script or a bidi control.
+fn any_rtl(t: &[u32]) -> bool {
+    for &c in t.iter() {
+        if (c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF)
+            || (c >= 0x10800 && c <= 0x10FFF) || (c >= 0x1E800 && c <= 0x1EFFF)
+            || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0x200F || c == 0x061C
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walks the inline content of `id`, appending items and processed text (CSS Text 3 §4.1.1).
+fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_space: &mut bool, depth: usize) {
+    if depth >= tree::MAX_DEPTH {
+        return;
+    }
+    let kids = ctx.tree.boxes[id].children.clone();
+    for &k in kids.iter() {
+        let b = &ctx.tree.boxes[k];
+        let s = b.style.clone();
+        match &b.content {
+            Content::Text(t) => {
+                let t = t.clone();
+                let start = ifc.text.len();
+                process_text(ifc, k, &s, &t, last_space);
+                let end = ifc.text.len();
+                if end > start {
+                    ifc.items.push(Item::Text { owner: k, start, end });
+                }
+                continue;
+            }
+            Content::LineBreak => {
+                ifc.items.push(Item::Break { at: ifc.text.len() });
+                *last_space = true;
+                continue;
+            }
+            _ => {}
+        }
+        if s.is_out_of_flow_positioned() {
+            ifc.items.push(Item::Abs(k));
+            continue;
+        }
+        if s.is_floated() {
+            ifc.items.push(Item::Float(k));
+            continue;
+        }
+        let atomic = b.replaced.is_some() || match s.display {
+            Display::Inline => false,
+            _ => true,
+        };
+        if atomic {
+            let at = ifc.text.len();
+            push_char(ifc, OBJECT, k, false);
+            ifc.items.push(Item::Atomic { id: k, at });
+            *last_space = false;
+            continue;
+        }
+        ifc.items.push(Item::Open(k));
+        collect(ctx, k, ifc, last_space, depth + 1);
+        ifc.items.push(Item::Close(k));
+    }
+}
+
+fn push_char(ifc: &mut Ifc, c: u32, owner: BoxId, collapsible: bool) {
+    ifc.text.push(c);
+    ifc.owner.push(owner);
+    ifc.advance.push(0);
+    ifc.collapsible.push(collapsible);
+    ifc.breaks.push(Break::None);
+}
+
+/// Appends the text of text box `owner` after white-space processing and text-transform.
+fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space: &mut bool) {
+    let ws = s.white_space;
+    let mut i = 0;
+    let mut cap_next = *last_space;
+    while i < t.len() {
+        let mut c = t[i];
+        i += 1;
+        if c == 0x0D {
+            // CR and CRLF are segment breaks (normalized by the parser already; kept for robustness).
+            if i < t.len() && t[i] == 0x0A {
+                continue;
+            }
+            c = 0x0A;
+        }
+        if ws.collapse {
+            if c == 0x0A && ws.keep_breaks {
+                // pre-line: spaces before the break go, the break stays.
+                while ifc.text.len() > 0 && ifc.collapsible[ifc.text.len() - 1] && ifc.text[ifc.text.len() - 1] == 0x20 && ifc.owner[ifc.text.len() - 1] == owner {
+                    ifc.text.pop();
+                    ifc.owner.pop();
+                    ifc.advance.pop();
+                    ifc.collapsible.pop();
+                    ifc.breaks.pop();
+                }
+                push_char(ifc, 0x0A, owner, false);
+                *last_space = true;
+                continue;
+            }
+            if c == 0x0A || c == 0x09 || c == 0x0C || c == 0x20 {
+                if *last_space {
+                    continue;
+                }
+                push_char(ifc, 0x20, owner, true);
+                *last_space = true;
+                cap_next = true;
+                continue;
+            }
+        } else {
+            if c == 0x0A {
+                push_char(ifc, 0x0A, owner, false);
+                *last_space = false;
+                continue;
+            }
+        }
+        let out = transform(&s.text_transform, c, cap_next);
+        cap_next = !is_letter_or_digit(c);
+        push_char(ifc, out, owner, false);
+        *last_space = false;
+    }
+}
+
+fn is_letter_or_digit(c: u32) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)
+}
+
+/// `text-transform` of one code point: Latin letters change case (CSS Text 3 §2.1, for the scripts the bundled
+/// fonts cover in this profile; others stay as they are).
+fn transform(t: &[u32], c: u32, word_start: bool) -> u32 {
+    let upper = text::is(t, b"uppercase") || text::is(t, b"capitalize") && word_start;
+    let lower = text::is(t, b"lowercase");
+    if upper {
+        if (c >= 0x61 && c <= 0x7A) || (c >= 0xE0 && c <= 0xFE && c != 0xF7) {
+            return c - 32;
+        }
+        if c >= 0x100 && c <= 0x17F && c % 2 == 1 {
+            return c - 1;
+        }
+    }
+    if lower {
+        if (c >= 0x41 && c <= 0x5A) || (c >= 0xC0 && c <= 0xDE && c != 0xD7) {
+            return c + 32;
+        }
+        if c >= 0x100 && c <= 0x17F && c % 2 == 0 {
+            return c + 1;
+        }
+    }
+    if text::is(t, b"full-width") && c >= 0x21 && c <= 0x7E {
+        return c + 0xFEE0;
+    }
+    c
+}
+
+/// Shapes each text item in runs of one face, and fills in advances and break opportunities.
+fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
+    let n = ifc.text.len();
+    if n > 0 {
+        let breaks = ctx.fonts.breaks(&ifc.text);
+        let mut i = 0;
+        while i < n && i < breaks.len() {
+            ifc.breaks[i] = breaks[i];
+            i += 1;
+        }
+    }
+    let items = ifc.items.clone();
+    for it in items.iter() {
+        match *it {
+            Item::Text { owner, start, end } => {
+                let s = ctx.tree.boxes[owner].style.clone();
+                let req = request(&s);
+                let mut run_start = start;
+                let mut run_face = ctx.fonts.select(&req, ifc.text[start]);
+                let mut i = start + 1;
+                while i <= end {
+                    let face = if i < end { ctx.fonts.select(&req, ifc.text[i]) } else { run_face };
+                    if i == end || face.0 != run_face.0 {
+                        let glyphs = ctx.fonts.shape(run_face, s.font_size, &ifc.text[run_start..i], s.rtl);
+                        for g in glyphs.iter() {
+                            let index = run_start.saturating_add(g.cluster);
+                            if index < end {
+                                ifc.advance[index] = geom::clamp(ifc.advance[index] as i64 + g.advance as i64);
+                                ifc.glyphs.push(Shaped { index, face: run_face, size: s.font_size, glyph: *g });
+                            }
+                        }
+                        run_start = i;
+                        run_face = face;
+                    }
+                    i += 1;
+                }
+                // Letter and word spacing (CSS Text 3 §7, §8), and no wrapping inside nowrap text.
+                let ws = s.word_spacing.or_zero(Some(s.font_size));
+                let mut k = start;
+                while k < end {
+                    let c = ifc.text[k];
+                    if c != 0x0A {
+                        ifc.advance[k] = geom::clamp(ifc.advance[k] as i64 + s.letter_spacing as i64);
+                    }
+                    if c == 0x20 || c == 0xA0 {
+                        ifc.advance[k] = geom::clamp(ifc.advance[k] as i64 + ws as i64);
+                    }
+                    if c == 0x0A {
+                        ifc.advance[k] = 0;
+                    }
+                    if !s.white_space.wrap && k > start {
+                        ifc.breaks[k] = match ifc.breaks[k] {
+                            Break::Mandatory => Break::Mandatory,
+                            _ => Break::None,
+                        };
+                    }
+                    k += 1;
+                }
+                // A preserved newline forces a break after it.
+                let mut k = start;
+                while k < end {
+                    if ifc.text[k] == 0x0A && k + 1 < ifc.breaks.len() {
+                        ifc.breaks[k + 1] = Break::Mandatory;
+                    }
+                    k += 1;
+                }
+                if !s.white_space.wrap && start < ifc.breaks.len() && start > 0 {
+                    // The boundary into nowrap text after a space still allows a break (the space's style allows it).
+                    if !ifc.collapsible[start - 1] {
+                        if let Break::Allowed = ifc.breaks[start] {
+                            ifc.breaks[start] = Break::None;
+                        }
+                    }
+                }
+            }
+            Item::Atomic { at, .. } => {
+                // Atomic inlines break like ideographs (CSS Text 3 §5.1): before and after, unless nowrap.
+                if at < ifc.breaks.len() && at > 0 {
+                    if let Break::None = ifc.breaks[at] {
+                        ifc.breaks[at] = Break::Allowed;
+                    }
+                }
+                if at + 1 < ifc.breaks.len() {
+                    if let Break::None = ifc.breaks[at + 1] {
+                        ifc.breaks[at + 1] = Break::Allowed;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A piece of a line, before vertical alignment.
+#[derive(Clone, Copy)]
+enum Piece {
+    /// Paragraph indices `a..b` of a text item, starting `x` from the line's start.
+    Text { owner: BoxId, a: usize, b: usize, x: i32, w: i32 },
+    /// An atomic inline, its margin box `w` wide.
+    Atomic { id: BoxId, x: i32, w: i32 },
+    /// The start and end edges of an inline box.
+    Open { id: BoxId, x: i32, w: i32 },
+    Close { id: BoxId, x: i32, w: i32 },
+}
+
+#[derive(Drop)]
+struct Built {
+    pieces: Vec<Piece>,
+    /// Where the next line starts.
+    next_item: usize,
+    next_at: usize,
+    /// The line holds something that gives it a line box.
+    has_content: bool,
+    /// The first unbreakable piece did not fit.
+    overflowed: bool,
+    /// The line ended at a forced break.
+    forced: bool,
+    width: i32,
+    /// Absolutely positioned boxes met on the line, with their x from the line's start.
+    abs: Vec<(BoxId, i32)>,
+}
+
+/// The inline box edges an inline box adds at its start and end: margin, border and padding.
+fn edge_widths<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId, cb_width: i32) -> (i32, i32) {
+    let (m, b, p) = ctx.edges(id, cb_width);
+    (
+        geom::clamp(m[LEFT] as i64 + b[LEFT] as i64 + p[LEFT] as i64),
+        geom::clamp(m[RIGHT] as i64 + b[RIGHT] as i64 + p[RIGHT] as i64),
+    )
+}
+
+/// Fills one line of at most `avail` from item `item` (and paragraph index `at` within it).
+fn build_line<F: Fonts + Drop>(
+    ctx: &mut Ctx<F>,
+    ifc: &Ifc,
+    start_item: usize,
+    start_at: usize,
+    avail: i32,
+    cb: &Cb,
+    line_y: i32,
+    floats: &mut Floats,
+    deferred: &mut Vec<BoxId>,
+    depth: usize,
+) -> Built {
+    let mut out = Built {
+        pieces: Vec::new(),
+        next_item: ifc.items.len(),
+        next_at: 0,
+        has_content: false,
+        overflowed: false,
+        forced: false,
+        width: 0,
+        abs: Vec::new(),
+    };
+    let mut x: i32 = 0;
+    let mut room = avail;
+    // Inline boxes that a line before opened and did not close continue here, with no start edge.
+    let mut open: Vec<BoxId> = Vec::new();
+    let mut k = 0;
+    while k < start_item && k < ifc.items.len() {
+        match ifc.items[k] {
+            Item::Open(id) => open.push(id),
+            Item::Close(_) => {
+                open.pop();
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    for &id in open.iter() {
+        out.pieces.push(Piece::Open { id, x: 0, w: 0 });
+    }
+    // The last break opportunity on the line: the piece count, x, item and index to restart from.
+    let mut last_break: Option<(usize, i32, usize, usize, bool)> = None;
+    let mut item = start_item;
+    let mut at = start_at;
+    let mut fuel = ifc.items.len().saturating_add(ifc.text.len()).saturating_mul(2).saturating_add(4);
+    while item < ifc.items.len() && fuel > 0 {
+        fuel -= 1;
+        match ifc.items[item] {
+            Item::Open(id) => {
+                let (s, _) = edge_widths(ctx, id, cb.width);
+                out.pieces.push(Piece::Open { id, x, w: s });
+                x = geom::clamp(x as i64 + s as i64);
+                if s != 0 || has_vertical_edges(ctx, id, cb.width) {
+                    out.has_content = true;
+                }
+                item += 1;
+            }
+            Item::Close(id) => {
+                let (_, e) = edge_widths(ctx, id, cb.width);
+                out.pieces.push(Piece::Close { id, x, w: e });
+                x = geom::clamp(x as i64 + e as i64);
+                if e != 0 {
+                    out.has_content = true;
+                }
+                item += 1;
+            }
+            Item::Break { .. } => {
+                out.forced = true;
+                out.has_content = true;
+                out.next_item = item + 1;
+                out.next_at = 0;
+                out.width = x;
+                return out;
+            }
+            Item::Abs(id) => {
+                out.abs.push((id, x));
+                item += 1;
+            }
+            Item::Float(id) => {
+                let (m, b, p) = ctx.edges(id, cb.width);
+                let w = ctx.root_width(id, cb, depth + 1);
+                let outer = geom::clamp(w as i64 + m[LEFT] as i64 + m[RIGHT] as i64 + b[LEFT] as i64 + b[RIGHT] as i64 + p[LEFT] as i64 + p[RIGHT] as i64);
+                if outer <= room - x || out.pieces.len() == 0 {
+                    let rect = ctx.float_box(id, cb, line_y, floats, depth + 1);
+                    let used = rect.x1 - rect.x0;
+                    room = geom::max(room - used, 0);
+                } else {
+                    deferred.push(id);
+                }
+                item += 1;
+            }
+            Item::Atomic { id, at: index } => {
+                // A break opportunity before it.
+                if out.pieces.len() > 0 && can_break(ifc, index) {
+                    last_break = Some((out.pieces.len(), x, item, index, false));
+                }
+                let w = atomic_width(ctx, id, cb, depth);
+                if x + w > room && out.has_content {
+                    return wrap_at(out, last_break, x, item, index);
+                }
+                out.pieces.push(Piece::Atomic { id, x, w });
+                x = geom::clamp(x as i64 + w as i64);
+                out.has_content = true;
+                if x > room && last_break.is_none() {
+                    out.overflowed = true;
+                }
+                item += 1;
+            }
+            Item::Text { owner, start, end } => {
+                let mut i = if at > start && at < end { at } else { start };
+                // Spaces that collapse at the start of a line go (CSS Text 3 §4.1.2).
+                if !out.has_content {
+                    while i < end && ifc.collapsible[i] {
+                        i += 1;
+                    }
+                }
+                while i < end {
+                    // The opportunity before i: within the item, or at its start after what came before.
+                    if out.pieces.len() > 0 || i > start {
+                        match ifc.breaks[i] {
+                            Break::Mandatory => {
+                                if i > start || out.has_content {
+                                    out.forced = true;
+                                    out.has_content = true;
+                                    out.next_item = item;
+                                    out.next_at = i;
+                                    out.width = x;
+                                    return out;
+                                }
+                            }
+                            Break::Allowed => last_break = Some((out.pieces.len(), x, item, i, true)),
+                            Break::None => {}
+                        }
+                    }
+                    // The segment up to the next opportunity.
+                    let mut j = i;
+                    let mut wx = x;
+                    while j < end {
+                        if j > i {
+                            match ifc.breaks[j] {
+                                Break::None => {}
+                                _ => break,
+                            }
+                        }
+                        wx = geom::clamp(wx as i64 + ifc.advance[j] as i64);
+                        j += 1;
+                    }
+                    let trailing = trailing_collapsible(ifc, i, j);
+                    if geom::clamp(wx as i64 - trailing as i64) > room && out.has_content && last_break.is_some() {
+                        return wrap_at(out, last_break, x, item, i);
+                    }
+                    out.pieces.push(Piece::Text { owner, a: i, b: j, x, w: geom::clamp(wx as i64 - x as i64) });
+                    if has_visible(ifc, i, j) {
+                        out.has_content = true;
+                    }
+                    if geom::clamp(wx as i64 - trailing as i64) > room && last_break.is_none() {
+                        out.overflowed = true;
+                    }
+                    x = wx;
+                    i = j;
+                }
+                item += 1;
+                at = 0;
+            }
+        }
+    }
+    out.next_item = ifc.items.len();
+    out.next_at = 0;
+    out.width = x;
+    out
+}
+
+fn width_of(ifc: &Ifc, a: usize, b: usize) -> i32 {
+    let mut w: i64 = 0;
+    let mut i = a;
+    while i < b && i < ifc.advance.len() {
+        w += ifc.advance[i] as i64;
+        i += 1;
+    }
+    geom::clamp(w)
+}
+
+/// The width of the collapsible spaces at the end of `a..b`, which hang past the line's end.
+fn trailing_collapsible(ifc: &Ifc, a: usize, b: usize) -> i32 {
+    let mut w: i64 = 0;
+    let mut i = b;
+    while i > a {
+        i -= 1;
+        if !ifc.collapsible[i] {
+            break;
+        }
+        w += ifc.advance[i] as i64;
+    }
+    geom::clamp(w)
+}
+
+fn has_visible(ifc: &Ifc, a: usize, b: usize) -> bool {
+    let mut i = a;
+    while i < b {
+        if !ifc.collapsible[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn can_break(ifc: &Ifc, index: usize) -> bool {
+    if index >= ifc.breaks.len() {
+        return false;
+    }
+    match ifc.breaks[index] {
+        Break::None => false,
+        _ => true,
+    }
+}
+
+/// Ends the line at the last break opportunity, or here if there is none.
+fn wrap_at(mut out: Built, last_break: Option<(usize, i32, usize, usize, bool)>, x: i32, item: usize, at: usize) -> Built {
+    match last_break {
+        Some((count, bx, bitem, bat, _)) => {
+            out.pieces.truncate(count);
+            out.next_item = bitem;
+            out.next_at = bat;
+            out.width = bx;
+        }
+        None => {
+            out.next_item = item;
+            out.next_at = at;
+            out.width = x;
+            out.overflowed = true;
+        }
+    }
+    out
+}
+
+fn has_vertical_edges<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId, cb_width: i32) -> bool {
+    let (_, b, p) = ctx.edges(id, cb_width);
+    b[TOP] > 0 || b[BOTTOM] > 0 || p[TOP] > 0 || p[BOTTOM] > 0
+}
+
+/// Lays out an atomic inline at the origin and returns its margin box's width.
+fn atomic_width<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, depth: usize) -> i32 {
+    if !ctx.out.geometry[id].placed {
+        let w = ctx.root_width(id, cb, depth + 1);
+        let _ = ctx.root_box(id, cb, 0, 0, w, depth + 1);
+    }
+    ctx.out.geometry[id].margin_box().x1 - ctx.out.geometry[id].margin_box().x0
+}
+
+fn place_out_of_flow<F: Fonts + Drop>(ctx: &mut Ctx<F>, parent: BoxId, built: &Built, x: i32, y: i32) {
+    for &(id, dx) in built.abs.iter() {
+        ctx.defer_positioned(id, parent, geom::clamp(x as i64 + dx as i64), y);
+    }
+}
+
+/// The vertical extent of an inline-level thing relative to the line's baseline (y down): top and bottom.
+#[derive(Clone, Copy)]
+struct Span {
+    top: i32,
+    bottom: i32,
+}
+
+/// Aligns a built line horizontally and vertically and makes its line box, text runs and fragments.
+fn finish_line<F: Fonts + Drop>(
+    ctx: &mut Ctx<F>,
+    container: BoxId,
+    ifc: &Ifc,
+    built: &mut Built,
+    cs: &BoxStyle,
+    left: i32,
+    avail: i32,
+    line_y: i32,
+    strut_a: i32,
+    strut_d: i32,
+    depth: usize,
+) -> Line {
+    // Trailing collapsible spaces hang and are not counted (CSS Text 3 §4.1.2).
+    let mut used = built.width;
+    let mut k = built.pieces.len();
+    while k > 0 {
+        k -= 1;
+        match built.pieces[k] {
+            Piece::Text { a, b, .. } => {
+                let t = trailing_collapsible(ifc, a, b);
+                used = geom::clamp(used as i64 - t as i64);
+                if t < width_of(ifc, a, b) {
+                    break;
+                }
+            }
+            Piece::Close { .. } => {}
+            _ => break,
+        }
+    }
+    // Bidi reordering (UAX #9 L2) of the line's text and atomic pieces.
+    reorder(ifc, &mut built.pieces);
+    // Horizontal alignment.
+    let last = !built.forced && built.next_item >= ifc.items.len();
+    let extra = geom::max(avail - used, 0);
+    let align = match cs.text_align {
+        TextAlign::Start => if cs.rtl { 2 } else { 0 },
+        TextAlign::End => if cs.rtl { 0 } else { 2 },
+        TextAlign::Left => 0,
+        TextAlign::Right => 2,
+        TextAlign::Center => 1,
+        TextAlign::Justify => if last || built.forced { if cs.rtl { 2 } else { 0 } } else { 3 },
+    };
+    let offset = match align {
+        1 => extra / 2,
+        2 => extra,
+        _ => 0,
+    };
+    // Justification: the extra space spread over the line's collapsible spaces.
+    let mut gaps = 0;
+    if align == 3 {
+        for p in built.pieces.iter() {
+            if let Piece::Text { a, b, .. } = *p {
+                let mut i = a;
+                while i < b {
+                    if ifc.text[i] == 0x20 && i + 1 < b {
+                        gaps += 1;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    let x0 = geom::clamp(left as i64 + offset as i64);
+    // Vertical: each inline box's baseline shift relative to the line's baseline.
+    let mut stack: Vec<(BoxId, i32, Metrics)> = Vec::new();
+    let root_metrics = style_metrics(ctx.fonts, cs);
+    let mut lo = -strut_a;
+    let mut hi = strut_d;
+    let mut shifts: Vec<i32> = Vec::new();
+    let mut aligned_top_bottom: Vec<(usize, bool, i32)> = Vec::new();
+    let mut pi = 0;
+    while pi < built.pieces.len() {
+        let (parent_shift, parent_metrics, parent_style_id) = match stack.last() {
+            Some(&(id, sh, m)) => (sh, m, Some(id)),
+            None => (0, root_metrics, None),
+        };
+        let parent_size = match parent_style_id {
+            Some(pid) => ctx.style(pid).font_size,
+            None => cs.font_size,
+        };
+        match built.pieces[pi] {
+            Piece::Open { id, .. } => {
+                let s = ctx.style(id).clone();
+                let m = style_metrics(ctx.fonts, &s);
+                let (a, d) = leading_box(&m, &s);
+                let (sh, special) = shift_for(&s.vertical_align, parent_shift, &parent_metrics, parent_size, &m, a, d, s.line_height_with(a + d));
+                match special {
+                    Some(top) => aligned_top_bottom.push((pi, top, a + d)),
+                    None => {
+                        lo = geom::min(lo, sh - a);
+                        hi = geom::max(hi, sh + d);
+                    }
+                }
+                stack.push((id, sh, m));
+                shifts.push(sh);
+            }
+            Piece::Close { .. } => {
+                stack.pop();
+                shifts.push(parent_shift);
+            }
+            Piece::Text { owner, .. } => {
+                let s = ctx.style(owner).clone();
+                let m = style_metrics(ctx.fonts, &s);
+                let (a, d) = leading_box(&m, &s);
+                lo = geom::min(lo, parent_shift - a);
+                hi = geom::max(hi, parent_shift + d);
+                shifts.push(parent_shift);
+            }
+            Piece::Atomic { id, .. } => {
+                let s = ctx.style(id).clone();
+                let g = ctx.out.geometry[id].clone();
+                let mb = g.margin_box();
+                let h = mb.y1 - mb.y0;
+                // The baseline of an inline block is its last line box's, unless it clips or has none; then its
+                // bottom margin edge (CSS 2 §10.8.1).
+                let base = match (s.clips_overflow(), g.last_baseline, ctx.tree.boxes[id].replaced.is_some()) {
+                    (false, Some(b), false) => geom::clamp(b as i64 - mb.y0 as i64),
+                    _ => h,
+                };
+                let m = style_metrics(ctx.fonts, &s);
+                let (sh, special) = shift_for(&s.vertical_align, parent_shift, &parent_metrics, parent_size, &m, base, h - base, h);
+                match special {
+                    Some(top) => aligned_top_bottom.push((pi, top, h)),
+                    None => {
+                        lo = geom::min(lo, sh - base);
+                        hi = geom::max(hi, sh + h - base);
+                    }
+                }
+                shifts.push(sh);
+            }
+        }
+        pi += 1;
+    }
+    // Top- and bottom-aligned boxes may make the line taller.
+    for &(_, _, h) in aligned_top_bottom.iter() {
+        if hi - lo < h {
+            hi = geom::clamp(lo as i64 + h as i64);
+        }
+    }
+    let baseline = geom::clamp(line_y as i64 - lo as i64);
+    let line_bottom = geom::clamp(line_y as i64 + hi as i64 - lo as i64);
+    for &(i, top, h) in aligned_top_bottom.iter() {
+        // The shift that puts the box's top at the line's top, or its bottom at the line's bottom.
+        let base = match built.pieces[i] {
+            Piece::Atomic { id, .. } => {
+                let g = &ctx.out.geometry[id];
+                let mb = g.margin_box();
+                match (g.last_baseline, ctx.style(id).clips_overflow()) {
+                    (Some(b), false) => geom::clamp(b as i64 - mb.y0 as i64),
+                    _ => mb.y1 - mb.y0,
+                }
+            }
+            _ => h,
+        };
+        shifts[i] = if top { geom::clamp(lo as i64 + base as i64) } else { geom::clamp(hi as i64 - h as i64 + base as i64) };
+    }
+    // Place the pieces.
+    let mut items: Vec<LineItem> = Vec::new();
+    let mut extra_x: i64 = 0;
+    let per_gap = if gaps > 0 { extra as i64 / gaps as i64 } else { 0 };
+    let mut rem_gap = if gaps > 0 { extra as i64 % gaps as i64 } else { 0 };
+    let mut open: Vec<(BoxId, i32, i32)> = Vec::new();
+    let mut i = 0;
+    while i < built.pieces.len() {
+        let sh = shifts[i];
+        match built.pieces[i] {
+            Piece::Text { owner, a, b, x, w } => {
+                let px = geom::clamp(x0 as i64 + x as i64 + extra_x);
+                let s = ctx.style(owner).clone();
+                let m = style_metrics(ctx.fonts, &s);
+                let base_y = geom::clamp(baseline as i64 + sh as i64);
+                let mut glyphs: Vec<PlacedGlyph> = Vec::new();
+                // Pen positions: each code point's advance in logical order; glyphs at their cluster's pen.
+                let mut pen: Vec<i32> = Vec::new();
+                let mut acc: i64 = px as i64;
+                let mut j = a;
+                while j < b {
+                    pen.push(geom::clamp(acc));
+                    acc += ifc.advance[j] as i64;
+                    if align == 3 && ifc.text[j] == 0x20 && j + 1 < b {
+                        let add = per_gap + if rem_gap > 0 { 1 } else { 0 };
+                        if rem_gap > 0 {
+                            rem_gap -= 1;
+                        }
+                        acc += add;
+                        extra_x += add;
+                    }
+                    j += 1;
+                }
+                // Within a cluster, glyphs follow one another from the cluster's pen.
+                let mut last_index = usize::MAX;
+                let mut within: i64 = 0;
+                for gl in ifc.glyphs.iter() {
+                    if gl.index >= a && gl.index < b {
+                        if gl.index != last_index {
+                            within = 0;
+                            last_index = gl.index;
+                        }
+                        let p = pen[gl.index - a] as i64 + within + gl.glyph.x_offset as i64;
+                        glyphs.push(PlacedGlyph {
+                            face: gl.face,
+                            size: gl.size,
+                            id: gl.glyph.id,
+                            x: geom::clamp(p),
+                            y: geom::clamp(base_y as i64 + gl.glyph.y_offset as i64),
+                        });
+                        within += gl.glyph.advance as i64;
+                    }
+                }
+                let end_x = geom::clamp(px as i64 + w as i64 + if align == 3 { extra_x - (px as i64 - x0 as i64 - x as i64) } else { 0 });
+                let run = TextRun {
+                    owner,
+                    glyphs,
+                    rect: Rect { x0: px, y0: geom::clamp(base_y as i64 - m.ascent as i64), x1: geom::max(end_x, px), y1: geom::clamp(base_y as i64 + m.descent as i64) },
+                    baseline: base_y,
+                    underline_offset: m.underline_offset,
+                    underline_thickness: m.underline_thickness,
+                };
+                ctx.out.runs.push(run);
+                items.push(LineItem::Text(ctx.out.runs.len() - 1));
+            }
+            Piece::Atomic { id, x, .. } => {
+                let g = ctx.out.geometry[id].clone();
+                let mb = g.margin_box();
+                let base = match (g.last_baseline, ctx.style(id).clips_overflow(), ctx.tree.boxes[id].replaced.is_some()) {
+                    (Some(bl), false, false) => geom::clamp(bl as i64 - mb.y0 as i64),
+                    _ => mb.y1 - mb.y0,
+                };
+                let target_x = geom::clamp(x0 as i64 + x as i64 + extra_x);
+                let target_y = geom::clamp(baseline as i64 + sh as i64 - base as i64);
+                ctx.shift(id, target_x - mb.x0, target_y - mb.y0, depth + 1);
+                items.push(LineItem::Atomic(id));
+            }
+            Piece::Open { id, x, .. } => {
+                let px = geom::clamp(x0 as i64 + x as i64 + extra_x);
+                open.push((id, px, sh));
+            }
+            Piece::Close { id, x, w } => {
+                let end = geom::clamp(x0 as i64 + x as i64 + w as i64 + extra_x);
+                let mut k = open.len();
+                while k > 0 {
+                    k -= 1;
+                    if open[k].0 == id {
+                        let (_, start, osh) = open.remove(k);
+                        fragment(ctx, id, start, end, baseline, osh, true);
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // Inline boxes still open continue on the next line.
+    let line_end = geom::clamp(x0 as i64 + used as i64 + extra_x);
+    while let Some((id, start, osh)) = open.pop() {
+        fragment(ctx, id, start, line_end, baseline, osh, false);
+    }
+    for &(id, dx) in built.abs.iter() {
+        ctx.defer_positioned(id, container, geom::clamp(x0 as i64 + dx as i64), line_y);
+    }
+    Line { rect: Rect { x0: left, y0: line_y, x1: geom::clamp(left as i64 + avail as i64), y1: line_bottom }, baseline, items }
+}
+
+/// Records inline box `id`'s fragment on a line, from `start` to `end` (its margin edges on this line), its
+/// content area around its baseline `baseline + shift`, with its padding and border.
+fn fragment<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, start: i32, end: i32, baseline: i32, shift: i32, ends: bool) {
+    let s = ctx.style(id).clone();
+    let m = style_metrics(ctx.fonts, &s);
+    let (margin, border, padding) = ctx.edges(id, 0);
+    let starts = ctx.out.geometry[id].fragments.len() == 0;
+    let left_margin = if starts { margin[LEFT] } else { 0 };
+    let right_margin = if ends { margin[RIGHT] } else { 0 };
+    let base = geom::clamp(baseline as i64 + shift as i64);
+    let rect = Rect {
+        x0: geom::clamp(start as i64 + left_margin as i64),
+        y0: geom::clamp(base as i64 - m.ascent as i64 - padding[TOP] as i64 - border[TOP] as i64),
+        x1: geom::clamp(end as i64 - right_margin as i64),
+        y1: geom::clamp(base as i64 + m.descent as i64 + padding[BOTTOM] as i64 + border[BOTTOM] as i64),
+    };
+    let g = &mut ctx.out.geometry[id];
+    g.placed = true;
+    g.margin = margin;
+    g.border = border;
+    g.padding = padding;
+    g.fragments.push(InlineFragment { rect, starts, ends });
+    g.border_box = if starts { rect } else { crate::block::union(&g.border_box, &rect) };
+    g.overflow = g.border_box;
+    if g.baseline.is_none() {
+        g.baseline = Some(base);
+    }
+}
+
+/// An inline box's or atomic's baseline shift for `vertical-align` relative to its parent's (y down), and for
+/// `top` and `bottom` which way it aligns to the line instead (CSS 2 §10.8.1). `a` and `d` are its extent above
+/// and below its baseline, `lh` its line height.
+fn shift_for(v: &VerticalAlign, parent: i32, pm: &Metrics, parent_size: i32, _m: &Metrics, a: i32, d: i32, lh: i32) -> (i32, Option<bool>) {
+    match v {
+        VerticalAlign::Baseline => (parent, None),
+        // The parent's subscript and superscript offsets: a fifth and a third of its font size.
+        VerticalAlign::Sub => (geom::clamp(parent as i64 + parent_size as i64 / 5), None),
+        VerticalAlign::Super => (geom::clamp(parent as i64 - parent_size as i64 / 3), None),
+        VerticalAlign::TextTop => (geom::clamp(parent as i64 - pm.ascent as i64 + a as i64), None),
+        VerticalAlign::TextBottom => (geom::clamp(parent as i64 + pm.descent as i64 - d as i64), None),
+        VerticalAlign::Middle => {
+            // Its vertical midpoint at the parent's baseline plus half its x-height.
+            let mid = geom::clamp(parent as i64 - pm.x_height as i64 / 2);
+            (geom::clamp(mid as i64 + (a as i64 - d as i64) / 2), None)
+        }
+        VerticalAlign::Top => (0, Some(true)),
+        VerticalAlign::Bottom => (0, Some(false)),
+        VerticalAlign::Shift(len) => {
+            let up = len.or_zero(Some(lh));
+            (geom::clamp(parent as i64 - up as i64), None)
+        }
+    }
+}
+
+/// Reorders the line's pieces visually by their bidi levels (UAX #9 L2), recomputing their positions.
+fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>) {
+    let mut max_level: u8 = 0;
+    let mut levels: Vec<u8> = Vec::new();
+    for p in pieces.iter() {
+        let lv = match *p {
+            Piece::Text { a, .. } => if a < ifc.levels.len() { ifc.levels[a] } else { 0 },
+            Piece::Atomic { .. } => 0,
+            _ => 0,
+        };
+        levels.push(lv);
+        if lv > max_level {
+            max_level = lv;
+        }
+    }
+    if max_level == 0 {
+        return;
+    }
+    // From the highest level down to the lowest odd one, reverse each run of pieces at that level or above.
+    let mut level = max_level;
+    while level >= 1 {
+        let mut i = 0;
+        while i < pieces.len() {
+            if levels[i] >= level {
+                let mut j = i;
+                while j < pieces.len() && levels[j] >= level {
+                    j += 1;
+                }
+                let (mut a, mut b) = (i, j - 1);
+                while a < b {
+                    pieces.swap(a, b);
+                    levels.swap(a, b);
+                    a += 1;
+                    b -= 1;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        level -= 1;
+    }
+    // New positions from the visual order.
+    let mut x: i32 = 0;
+    let mut k = 0;
+    while k < pieces.len() {
+        pieces[k] = match pieces[k] {
+            Piece::Text { owner, a, b, w, .. } => Piece::Text { owner, a, b, x, w },
+            Piece::Atomic { id, w, .. } => Piece::Atomic { id, x, w },
+            Piece::Open { id, w, .. } => Piece::Open { id, x, w },
+            Piece::Close { id, w, .. } => Piece::Close { id, x, w },
+        };
+        let w = match pieces[k] {
+            Piece::Text { w, .. } | Piece::Atomic { w, .. } | Piece::Open { w, .. } | Piece::Close { w, .. } => w,
+        };
+        x = geom::clamp(x as i64 + w as i64);
+        k += 1;
+    }
+}
+
+/// The min-content and max-content widths of block container `id`'s inline content (CSS Sizing 3 §5): the
+/// widest unbreakable piece, and the widest line with breaks only where forced. Atomic inlines contribute their
+/// own outer sizes.
+pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> (i32, i32) {
+    let mut ifc = Ifc {
+        items: Vec::new(),
+        text: Vec::new(),
+        owner: Vec::new(),
+        advance: Vec::new(),
+        collapsible: Vec::new(),
+        breaks: Vec::new(),
+        glyphs: Vec::new(),
+        levels: Vec::new(),
+    };
+    let mut last_space = true;
+    collect(ctx, id, &mut ifc, &mut last_space, 0);
+    shape(ctx, &mut ifc);
+    let mut min: i64 = 0;
+    let mut max: i64 = 0;
+    // The current line (for max) and the current unbreakable piece (for min).
+    let mut line: i64 = 0;
+    let mut piece: i64 = 0;
+    let mut piece_trailing: i64 = 0;
+    let indent = ctx.style(id).text_indent.or_zero(Some(0)) as i64;
+    line += indent;
+    piece += indent;
+    let items = ifc.items.clone();
+    for it in items.iter() {
+        match *it {
+            Item::Text { start, end, .. } => {
+                let mut i = start;
+                while i < end {
+                    match ifc.breaks[i] {
+                        Break::Mandatory => {
+                            max = max.max(line - piece_trailing);
+                            min = min.max(piece - piece_trailing);
+                            line = 0;
+                            piece = 0;
+                            piece_trailing = 0;
+                        }
+                        Break::Allowed => {
+                            min = min.max(piece - piece_trailing);
+                            piece = 0;
+                            piece_trailing = 0;
+                        }
+                        Break::None => {}
+                    }
+                    let a = ifc.advance[i] as i64;
+                    line += a;
+                    piece += a;
+                    if ifc.collapsible[i] {
+                        piece_trailing += a;
+                    } else {
+                        piece_trailing = 0;
+                    }
+                    i += 1;
+                }
+            }
+            Item::Open(b) => {
+                let (s, _) = edge_widths(ctx, b, 0);
+                line += s as i64;
+                piece += s as i64;
+            }
+            Item::Close(b) => {
+                let (_, e) = edge_widths(ctx, b, 0);
+                line += e as i64;
+                piece += e as i64;
+            }
+            Item::Atomic { id: a, at } => {
+                if at < ifc.breaks.len() {
+                    if let Break::Allowed = ifc.breaks[at] {
+                        min = min.max(piece - piece_trailing);
+                        piece = 0;
+                        piece_trailing = 0;
+                    }
+                }
+                let (amin, amax) = crate::intrinsic::outer(ctx, a, depth + 1);
+                line += amax as i64;
+                min = min.max(piece + amin as i64);
+                piece = 0;
+                piece_trailing = 0;
+            }
+            Item::Break { .. } => {
+                max = max.max(line - piece_trailing);
+                min = min.max(piece - piece_trailing);
+                line = 0;
+                piece = 0;
+                piece_trailing = 0;
+            }
+            Item::Float(f) => {
+                let (fmin, fmax) = crate::intrinsic::outer(ctx, f, depth + 1);
+                min = min.max(fmin as i64);
+                line += fmax as i64;
+            }
+            Item::Abs(_) => {}
+        }
+    }
+    max = max.max(line - piece_trailing);
+    min = min.max(piece - piece_trailing);
+    (geom::clamp(min), geom::clamp(max.max(min)))
+}

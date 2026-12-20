@@ -1,0 +1,951 @@
+//! Block layout (CSS 2 §8–10): widths and heights of block-level boxes, margin collapsing, floats and clearance,
+//! relative offsets, and absolutely positioned boxes; and the entry point that lays out a document.
+//!
+//! Coordinates are page coordinates in layout units. A box's vertical position is not known until the margins
+//! above it have collapsed, so a block is laid out from a cursor (the bottom edge of what came before) and the
+//! margins pending after it (a `Strut`); the position resolves where the first content that stops collapsing is.
+
+use crate::frag::{Geometry, Layout};
+use crate::geom::{self, Rect};
+use crate::inline;
+use crate::intrinsic;
+use crate::style::{BoxStyle, Clear, Display, Float, Len, Position, BOTTOM, LEFT, RIGHT, TOP};
+use crate::table;
+use crate::text::Fonts;
+use crate::tree::{self, BoxId, Content, Tree};
+use std::vec::Vec;
+
+/// Margins that are adjoining and collapse: the largest positive one and the most negative one (CSS 2 §8.3.1).
+#[derive(Clone, Copy)]
+pub struct Strut {
+    pub positive: i32,
+    pub negative: i32,
+}
+
+impl Strut {
+    pub const NONE: Strut = Strut { positive: 0, negative: 0 };
+
+    pub fn with(self, m: i32) -> Strut {
+        Strut { positive: geom::max(self.positive, m), negative: geom::min(self.negative, m) }
+    }
+
+    pub fn join(self, other: Strut) -> Strut {
+        Strut { positive: geom::max(self.positive, other.positive), negative: geom::min(self.negative, other.negative) }
+    }
+
+    /// The collapsed margin's size.
+    pub fn resolve(self) -> i32 {
+        geom::clamp(self.positive as i64 + self.negative as i64)
+    }
+}
+
+/// A placed float: its side and its margin box.
+#[derive(Clone, Copy)]
+pub struct PlacedFloat {
+    pub left: bool,
+    pub rect: Rect,
+}
+
+/// The floats of one block formatting context.
+#[derive(Clone, Drop)]
+pub struct Floats {
+    pub placed: Vec<PlacedFloat>,
+}
+
+impl Floats {
+    pub fn new() -> Floats {
+        Floats { placed: Vec::new() }
+    }
+
+    /// The horizontal band free of floats between `x0` and `x1` for the vertical span `[y, y + h)`.
+    pub fn band(&self, x0: i32, x1: i32, y: i32, h: i32) -> (i32, i32) {
+        let bottom = geom::clamp(y as i64 + geom::max(h, 1) as i64);
+        let (mut l, mut r) = (x0, x1);
+        for f in self.placed.iter() {
+            if f.rect.y1 > y && f.rect.y0 < bottom && f.rect.x1 > f.rect.x0 - 1 {
+                if f.left {
+                    l = geom::max(l, f.rect.x1);
+                } else {
+                    r = geom::min(r, f.rect.x0);
+                }
+            }
+        }
+        (l, r)
+    }
+
+    /// The lowest float bottom on `side` (or both) below which a box with clearance is placed.
+    pub fn clearance(&self, clear: Clear) -> Option<i32> {
+        let mut out: Option<i32> = None;
+        for f in self.placed.iter() {
+            let applies = match clear {
+                Clear::Left => f.left,
+                Clear::Right => !f.left,
+                Clear::Both => true,
+                Clear::None => false,
+            };
+            if applies {
+                out = Some(match out {
+                    Some(v) => geom::max(v, f.rect.y1),
+                    None => f.rect.y1,
+                });
+            }
+        }
+        out
+    }
+
+    /// The lowest float bottom of all, for a formatting context root's auto height.
+    pub fn bottom(&self) -> Option<i32> {
+        self.clearance(Clear::Both)
+    }
+
+    /// The next float bottom below `y`, where the band may widen.
+    pub fn next_edge(&self, y: i32) -> Option<i32> {
+        let mut out: Option<i32> = None;
+        for f in self.placed.iter() {
+            if f.rect.y1 > y {
+                out = Some(match out {
+                    Some(v) => geom::min(v, f.rect.y1),
+                    None => f.rect.y1,
+                });
+            }
+        }
+        out
+    }
+
+    /// Places a float of margin-box size `w × h` on `left` or right, no higher than `y`, within `[x0, x1)`
+    /// (CSS 2 §9.5.1), and returns its margin box.
+    pub fn place(&mut self, left: bool, w: i32, h: i32, x0: i32, x1: i32, y: i32) -> Rect {
+        let mut top = y;
+        // Rule 5 and 6: no higher than an earlier float.
+        for f in self.placed.iter() {
+            top = geom::max(top, f.rect.y0);
+        }
+        let mut guard = self.placed.len() + 1;
+        loop {
+            let (l, r) = self.band(x0, x1, top, h);
+            if r - l >= w || guard == 0 {
+                let x = if left { l } else { geom::clamp(r as i64 - w as i64) };
+                let rect = Rect { x0: x, y0: top, x1: geom::clamp(x as i64 + w as i64), y1: geom::clamp(top as i64 + h as i64) };
+                self.placed.push(PlacedFloat { left, rect });
+                return rect;
+            }
+            // Rule 8: as high as possible; move below the float whose bottom comes first.
+            match self.next_edge(top) {
+                Some(e) => top = e,
+                None => guard = 0,
+            }
+            guard = guard.saturating_sub(1);
+        }
+    }
+}
+
+/// A containing block: its content box's left edge and width, and its height if it is definite.
+#[derive(Clone, Copy)]
+pub struct Cb {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: Option<i32>,
+}
+
+/// An absolutely positioned box waiting for its containing block to be laid out: the box, its containing block,
+/// its parent, and its static position, which moves when its parent is moved.
+#[derive(Clone, Copy)]
+struct Pending {
+    id: BoxId,
+    cb: Option<BoxId>,
+    parent: BoxId,
+    dx: i32,
+    dy: i32,
+}
+
+/// What laying out a block-level box in flow gives its parent.
+#[derive(Clone, Copy)]
+pub struct Placed {
+    /// The border box's bottom edge.
+    pub bottom: i32,
+    /// The margins after the box that may collapse with what follows.
+    pub strut: Strut,
+    /// Whether the box's top and bottom margins collapse through it (it has no in-flow content or edges).
+    pub through: bool,
+    /// Where the strut passed in resolved, if content resolved it.
+    pub resolved: Option<i32>,
+}
+
+/// The layout state.
+pub struct Ctx<'a, F: Fonts + Drop> {
+    pub tree: &'a Tree,
+    pub fonts: &'a mut F,
+    pub out: Layout,
+    pending: Vec<Pending>,
+}
+
+/// Lays out `tree` in a viewport of `width × height` CSS pixels.
+pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i32) -> Layout {
+    let viewport = Rect::px(0, 0, width, height);
+    let mut ctx = Ctx { tree, fonts, out: Layout::new(tree.boxes.len(), viewport), pending: Vec::new() };
+    if let Some(root) = tree.root {
+        let cb = Cb { x: viewport.x0, y: viewport.y0, width: viewport.x1 - viewport.x0, height: Some(viewport.y1 - viewport.y0) };
+        table::collapse_all(&mut ctx, root, 0);
+        let mut floats = Floats::new();
+        let placed = ctx.flow_block(root, &cb, viewport.y0, Strut::NONE, &mut floats, 0);
+        let _ = placed;
+        ctx.finish_positioned(None, 0);
+        let g = ctx.out.geometry[root].clone();
+        let mut page = viewport;
+        page.x1 = geom::max(page.x1, g.overflow.x1);
+        page.y1 = geom::max(page.y1, geom::max(g.overflow.y1, g.margin_box().y1));
+        ctx.out.page = page;
+    }
+    ctx.out
+}
+
+impl<'a, F: Fonts + Drop> Ctx<'a, F> {
+    pub fn style(&self, id: BoxId) -> &BoxStyle {
+        &self.tree.boxes[id].style
+    }
+
+    /// Lays out the in-flow block-level box `id` inside `cb`, below `y` with `strut` pending above it.
+    pub fn flow_block(&mut self, id: BoxId, cb: &Cb, y: i32, strut: Strut, floats: &mut Floats, depth: usize) -> Placed {
+        if depth >= tree::MAX_DEPTH || id >= self.tree.boxes.len() {
+            return Placed { bottom: y, strut, through: true, resolved: None };
+        }
+        let s = self.style(id).clone();
+        let (margin, border, padding) = self.edges(id, cb.width);
+        let bfc_root = s.establishes_bfc() || self.tree.boxes[id].replaced.is_some() || is_table_box(s.display);
+        let mut strut = strut.with(margin[TOP]);
+        // Clearance (CSS 2 §9.5.2): the border box goes below the floats it clears.
+        let mut clear_to: Option<i32> = None;
+        if let Some(c) = floats.clearance(s.clear) {
+            let hypothetical = geom::clamp(y as i64 + strut.resolve() as i64);
+            if c > hypothetical {
+                clear_to = Some(c);
+            }
+        }
+        // Width (CSS 2 §10.3.3, §10.3.4), avoiding floats when the box is a formatting context root.
+        let mut x0 = cb.x;
+        let mut avail = cb.width;
+        let top_guess = match clear_to {
+            Some(c) => c,
+            None => geom::clamp(y as i64 + strut.resolve() as i64),
+        };
+        if bfc_root && floats.placed.len() > 0 {
+            let (l, r) = floats.band(cb.x, geom::clamp(cb.x as i64 + cb.width as i64), top_guess, 1);
+            x0 = l;
+            avail = geom::max(r - l, 0);
+        }
+        let (width, ml, mr) = self.block_width(id, &s, avail, cb.width, &margin, &border, &padding);
+        let border_x = geom::clamp(x0 as i64 + ml as i64);
+        let mut g = Geometry::empty();
+        g.placed = true;
+        g.margin = [margin[TOP], mr, margin[BOTTOM], ml];
+        g.border = border;
+        g.padding = padding;
+        let content_x = geom::clamp(border_x as i64 + border[LEFT] as i64 + padding[LEFT] as i64);
+        let height_spec = self.specified_height(&s, cb, &border, &padding);
+        let top_closed = bfc_root || border[TOP] > 0 || padding[TOP] > 0 || clear_to.is_some();
+        // Where the border box's top goes, if it is known now.
+        let mut top: Option<i32> = if top_closed {
+            Some(match clear_to {
+                Some(c) => c,
+                None => geom::clamp(y as i64 + strut.resolve() as i64),
+            })
+        } else {
+            None
+        };
+        let inner = Cb { x: content_x, y: 0, width, height: height_spec };
+        let mut own_floats = Floats::new();
+        let mut content_bottom: i32;
+        let mut child_strut: Strut;
+        let mut through = false;
+        let mut resolved: Option<i32> = top;
+        let mut baseline: Option<i32> = None;
+        let mut last_baseline: Option<i32> = None;
+        {
+            let fl: &mut Floats = if bfc_root { &mut own_floats } else { floats };
+            let (start_y, start_strut) = match top {
+                Some(t) => (geom::clamp(t as i64 + border[TOP] as i64 + padding[TOP] as i64), Strut::NONE),
+                None => (y, strut),
+            };
+            let mut inner2 = inner;
+            inner2.y = start_y;
+            let r = self.contents(id, &inner2, start_y, start_strut, fl, depth);
+            content_bottom = r.bottom;
+            child_strut = r.strut;
+            baseline = r.baseline;
+            last_baseline = r.last_baseline;
+            if top.is_none() {
+                match r.resolved {
+                    Some(at) => {
+                        top = Some(at);
+                        resolved = Some(at);
+                    }
+                    None => {
+                        // Nothing inside resolved the margins: the box's top is where they would resolve.
+                        through = true;
+                    }
+                }
+            }
+            if bfc_root {
+                if let Some(b) = fl.bottom() {
+                    if s.height.is_auto() {
+                        content_bottom = geom::max(content_bottom, b);
+                    }
+                }
+            }
+        }
+        let border_top = match top {
+            Some(t) => t,
+            None => geom::clamp(y as i64 + strut.resolve() as i64),
+        };
+        let content_top = geom::clamp(border_top as i64 + border[TOP] as i64 + padding[TOP] as i64);
+        // Height (CSS 2 §10.6.3, §10.7).
+        let bottom_closed = bfc_root || border[BOTTOM] > 0 || padding[BOTTOM] > 0 || height_spec.is_some();
+        let mut content_h = match height_spec {
+            Some(h) => h,
+            None => {
+                if bottom_closed && !through {
+                    // The last child's bottom margin stays inside.
+                    geom::max(geom::clamp(content_bottom as i64 + child_strut.resolve() as i64 - content_top as i64), 0)
+                } else if through {
+                    0
+                } else {
+                    geom::max(content_bottom - content_top, 0)
+                }
+            }
+        };
+        content_h = self.clamp_height(&s, content_h, cb, &border, &padding);
+        if content_h > 0 && through {
+            through = false;
+        }
+        // A box that does not collapse through resolves the margins above it at its own top.
+        if !through && resolved.is_none() {
+            resolved = Some(border_top);
+        }
+        let border_bottom = geom::clamp(content_top as i64 + content_h as i64 + padding[BOTTOM] as i64 + border[BOTTOM] as i64);
+        g.border_box = Rect { x0: border_x, y0: border_top, x1: geom::clamp(border_x as i64 + width as i64 + border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64), y1: border_bottom };
+        g.baseline = baseline;
+        g.last_baseline = last_baseline;
+        g.overflow = g.border_box;
+        self.out.geometry[id] = g;
+        let out_strut = if through {
+            strut.with(margin[BOTTOM]).join(child_strut)
+        } else if bottom_closed || height_spec.is_some() {
+            Strut::NONE.with(margin[BOTTOM])
+        } else {
+            child_strut.with(margin[BOTTOM])
+        };
+        if s.is_positioned() {
+            self.finish_positioned(Some(id), depth);
+        }
+        self.relative(id, cb);
+        self.grow_overflow(id);
+        Placed { bottom: if through { y } else { border_bottom }, strut: out_strut, through, resolved }
+    }
+
+    /// Lays out the contents of block container (or table, or replaced element) `id` from `y` with `strut`
+    /// pending; returns where the content ends, the margins pending after it, where `strut` resolved, and the
+    /// first baseline.
+    fn contents(&mut self, id: BoxId, cb: &Cb, y: i32, strut: Strut, floats: &mut Floats, depth: usize) -> Contents {
+        let b = &self.tree.boxes[id];
+        if b.replaced.is_some() {
+            return Contents { bottom: y, strut, resolved: None, baseline: None, last_baseline: None };
+        }
+        match b.style.display {
+            Display::Table | Display::InlineTable => {
+                let r = table::layout(self, id, cb, y, depth);
+                return Contents { bottom: r.0, strut: Strut::NONE, resolved: Some(y), baseline: r.1, last_baseline: r.1 };
+            }
+            _ => {}
+        }
+        let kids = b.children.clone();
+        let inline_content = kids.iter().any(|&k| self.tree.is_inline_level(k));
+        if inline_content {
+            return inline::lines(self, id, cb, y, strut, floats, depth);
+        }
+        let mut cursor = y;
+        let mut pending = strut;
+        let mut resolved: Option<i32> = None;
+        let mut baseline: Option<i32> = None;
+        let mut last_baseline: Option<i32> = None;
+        for &k in kids.iter() {
+            let ks = self.style(k).clone();
+            if ks.is_out_of_flow_positioned() {
+                let at = geom::clamp(cursor as i64 + pending.resolve() as i64);
+                self.defer_positioned(k, id, cb.x, at);
+                continue;
+            }
+            if ks.is_floated() {
+                let at = geom::clamp(cursor as i64 + pending.resolve() as i64);
+                self.float_box(k, cb, at, floats, depth + 1);
+                continue;
+            }
+            let p = self.flow_block(k, cb, cursor, pending, floats, depth + 1);
+            if resolved.is_none() {
+                if let Some(r) = p.resolved {
+                    resolved = Some(geom::clamp(r as i64 - 0));
+                }
+            }
+            if baseline.is_none() {
+                baseline = self.out.geometry[k].baseline;
+            }
+            if self.out.geometry[k].last_baseline.is_some() {
+                last_baseline = self.out.geometry[k].last_baseline;
+            }
+            if p.through {
+                pending = p.strut;
+            } else {
+                cursor = p.bottom;
+                pending = p.strut;
+            }
+        }
+        Contents { bottom: cursor, strut: pending, resolved, baseline, last_baseline }
+    }
+
+    /// The used margins, borders and paddings of `id` against a containing block `cb_width` wide (auto margins as
+    /// zero here; `block_width` resolves them).
+    pub fn edges(&self, id: BoxId, cb_width: i32) -> ([i32; 4], [i32; 4], [i32; 4]) {
+        let b = &self.tree.boxes[id];
+        let s = &b.style;
+        let mut margin = [0; 4];
+        let mut padding = [0; 4];
+        let mut border = s.border_width;
+        let mut k = 0;
+        while k < 4 {
+            margin[k] = s.margin[k].or_zero(Some(cb_width));
+            padding[k] = geom::max(s.padding[k].or_zero(Some(cb_width)), 0);
+            k += 1;
+        }
+        // The parts of a split inline box lose the edges on the sides where they continue.
+        if b.continues_before {
+            margin[LEFT] = 0;
+            padding[LEFT] = 0;
+            border[LEFT] = 0;
+        }
+        if b.continues_after {
+            margin[RIGHT] = 0;
+            padding[RIGHT] = 0;
+            border[RIGHT] = 0;
+        }
+        if s.border_collapse && is_table_box(s.display) {
+            padding = [0; 4];
+        }
+        // In the collapsing border model, a cell and a table take half of each collapsed border (CSS 2 §17.6.2).
+        if let Some(c) = &self.out.collapsed[id] {
+            let mut k = 0;
+            while k < 4 {
+                border[k] = c[k].width / 2;
+                k += 1;
+            }
+        }
+        (margin, border, padding)
+    }
+
+    /// The used content width and horizontal margins of an in-flow block-level box (CSS 2 §10.3.3, with min and max
+    /// widths, §10.4), given `avail` beside floats and the containing block's width.
+    fn block_width(&mut self, id: BoxId, s: &BoxStyle, avail: i32, cb_width: i32, margin: &[i32; 4], border: &[i32; 4], padding: &[i32; 4]) -> (i32, i32, i32) {
+        let frame = geom::clamp(border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64);
+        let auto_l = s.margin[LEFT].is_auto();
+        let auto_r = s.margin[RIGHT].is_auto();
+        let shrink = is_table_box(s.display) || self.tree.boxes[id].replaced.is_some();
+        let mut width = match self.content_width(id, s, cb_width, frame) {
+            Some(w) => w,
+            None => {
+                if shrink {
+                    let (min, max) = intrinsic::widths(self, id, 0);
+                    let room = geom::max(avail - margin[LEFT] - margin[RIGHT] - frame, 0);
+                    geom::min(geom::max(min, room), max)
+                } else {
+                    geom::max(avail - margin[LEFT] - margin[RIGHT] - frame, 0)
+                }
+            }
+        };
+        width = self.clamp_width(id, s, width, cb_width, frame);
+        let used = geom::clamp(width as i64 + frame as i64);
+        let rest = geom::clamp(avail as i64 - used as i64);
+        let (ml, mr) = if auto_l && auto_r {
+            let half = rest / 2;
+            (geom::max(half, 0), geom::max(rest - half, 0))
+        } else if auto_l {
+            (geom::clamp(rest as i64 - margin[RIGHT] as i64), margin[RIGHT])
+        } else if auto_r {
+            (margin[LEFT], geom::clamp(rest as i64 - margin[LEFT] as i64))
+        } else if s.rtl {
+            // Over-constrained: the start margin wins (CSS 2 §10.3.3).
+            (geom::clamp(rest as i64 - margin[RIGHT] as i64), margin[RIGHT])
+        } else {
+            (margin[LEFT], geom::clamp(rest as i64 - margin[LEFT] as i64))
+        };
+        (width, ml, mr)
+    }
+
+    /// The content width `width` resolves to, if it is not auto, with box-sizing applied.
+    pub fn content_width(&mut self, id: BoxId, s: &BoxStyle, cb_width: i32, frame: i32) -> Option<i32> {
+        let w = match &s.width {
+            Len::Intrinsic(k) => {
+                let (min, max) = intrinsic::widths(self, id, 0);
+                if css::text::is(k, b"min-content") {
+                    min
+                } else if css::text::is(k, b"max-content") {
+                    max
+                } else {
+                    geom::min(geom::max(min, cb_width - frame), max)
+                }
+            }
+            other => {
+                let v = other.resolve(Some(cb_width))?;
+                if s.border_box_sizing { geom::max(v - frame, 0) } else { geom::max(v, 0) }
+            }
+        };
+        Some(w)
+    }
+
+    /// `width` within the box's min and max widths (CSS 2 §10.4).
+    pub fn clamp_width(&mut self, id: BoxId, s: &BoxStyle, width: i32, cb_width: i32, frame: i32) -> i32 {
+        let _ = id;
+        let adjust = |v: i32| -> i32 { if s.border_box_sizing { geom::max(v - frame, 0) } else { v } };
+        let mut w = width;
+        if let Some(max) = s.max_width.resolve(Some(cb_width)) {
+            w = geom::min(w, adjust(max));
+        }
+        if let Some(min) = s.min_width.resolve(Some(cb_width)) {
+            w = geom::max(w, adjust(min));
+        }
+        geom::max(w, 0)
+    }
+
+    /// The content height `height` gives, if it is definite: a length, or a percentage of a definite containing
+    /// block height (CSS 2 §10.5).
+    pub fn specified_height(&self, s: &BoxStyle, cb: &Cb, border: &[i32; 4], padding: &[i32; 4]) -> Option<i32> {
+        let v = s.height.resolve(cb.height)?;
+        let frame = geom::clamp(border[TOP] as i64 + border[BOTTOM] as i64 + padding[TOP] as i64 + padding[BOTTOM] as i64);
+        Some(if s.border_box_sizing { geom::max(v - frame, 0) } else { geom::max(v, 0) })
+    }
+
+    /// `h` within the box's min and max heights.
+    pub fn clamp_height(&self, s: &BoxStyle, h: i32, cb: &Cb, border: &[i32; 4], padding: &[i32; 4]) -> i32 {
+        let frame = geom::clamp(border[TOP] as i64 + border[BOTTOM] as i64 + padding[TOP] as i64 + padding[BOTTOM] as i64);
+        let adjust = |v: i32| -> i32 { if s.border_box_sizing { geom::max(v - frame, 0) } else { v } };
+        let mut out = h;
+        if let Some(max) = s.max_height.resolve(cb.height) {
+            out = geom::min(out, adjust(max));
+        }
+        let min = match &s.min_height {
+            Len::Auto => Some(0),
+            other => other.resolve(cb.height).or(if other.has_percent() { Some(0) } else { None }),
+        };
+        if let Some(m) = min {
+            out = geom::max(out, adjust(m));
+        }
+        geom::max(out, 0)
+    }
+
+    /// Lays out a box that establishes its own formatting context with its border box's top left at `(x, y)` and
+    /// content width `width`; returns its border-box height. Used for floats, inline blocks, table cells and
+    /// positioned boxes, whose widths their own rules give.
+    pub fn root_box(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, depth: usize) -> i32 {
+        if depth >= tree::MAX_DEPTH {
+            return 0;
+        }
+        let s = self.style(id).clone();
+        let (margin, border, padding) = self.edges(id, cb.width);
+        let height_spec = self.specified_height(&s, cb, &border, &padding);
+        let content_x = geom::clamp(x as i64 + border[LEFT] as i64 + padding[LEFT] as i64);
+        let content_y = geom::clamp(y as i64 + border[TOP] as i64 + padding[TOP] as i64);
+        let inner = Cb { x: content_x, y: content_y, width, height: height_spec };
+        let mut floats = Floats::new();
+        let r = self.contents(id, &inner, content_y, Strut::NONE, &mut floats, depth + 1);
+        let natural = {
+            let mut bottom = geom::clamp(r.bottom as i64 + r.strut.resolve() as i64);
+            if let Some(fb) = floats.bottom() {
+                bottom = geom::max(bottom, fb);
+            }
+            geom::max(bottom - content_y, 0)
+        };
+        let mut h = match height_spec {
+            Some(h) => h,
+            None => match self.tree.boxes[id].replaced {
+                Some(rep) => self.replaced_height(id, &s, rep, width, cb),
+                None => natural,
+            },
+        };
+        h = self.clamp_height(&s, h, cb, &border, &padding);
+        let mut g = Geometry::empty();
+        g.placed = true;
+        g.margin = margin;
+        g.border = border;
+        g.padding = padding;
+        g.border_box = Rect {
+            x0: x,
+            y0: y,
+            x1: geom::clamp(x as i64 + width as i64 + border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64),
+            y1: geom::clamp(content_y as i64 + h as i64 + padding[BOTTOM] as i64 + border[BOTTOM] as i64),
+        };
+        g.baseline = r.baseline;
+        g.last_baseline = r.last_baseline;
+        g.overflow = g.border_box;
+        self.out.geometry[id] = g;
+        if s.is_positioned() {
+            self.finish_positioned(Some(id), depth);
+        }
+        self.grow_overflow(id);
+        self.out.geometry[id].border_box.y1 - y
+    }
+
+    /// A replaced element's used width (CSS 2 §10.3.2) for a containing block `cb_width` wide.
+    pub fn replaced_width(&mut self, id: BoxId, s: &BoxStyle, r: crate::tree::Replaced, cb: &Cb, frame: i32) -> i32 {
+        if let Some(w) = self.content_width(id, s, cb.width, frame) {
+            return self.clamp_width(id, s, w, cb.width, frame);
+        }
+        let (_, border, padding) = self.edges(id, cb.width);
+        let h = self.specified_height(s, cb, &border, &padding);
+        let w = match (r.width, r.height, h) {
+            (Some(nw), Some(nh), Some(h)) if nh > 0 => geom::clamp(h as i64 * nw as i64 / nh as i64),
+            (Some(nw), _, _) => nw,
+            (None, _, _) => 300 * 64,
+        };
+        self.clamp_width(id, s, w, cb.width, frame)
+    }
+
+    /// A replaced element's used height (CSS 2 §10.6.2) given its used width.
+    pub fn replaced_height(&self, id: BoxId, s: &BoxStyle, r: crate::tree::Replaced, width: i32, cb: &Cb) -> i32 {
+        let _ = (id, s, cb);
+        match (r.width, r.height) {
+            (Some(nw), Some(nh)) if nw > 0 => geom::clamp(width as i64 * nh as i64 / nw as i64),
+            (_, Some(nh)) => nh,
+            _ => 150 * 64,
+        }
+    }
+
+    /// The used content width of a box sized by shrink-to-fit (CSS 2 §10.3.5): floats, inline blocks, and
+    /// absolutely positioned boxes with auto width.
+    pub fn shrink_to_fit(&mut self, id: BoxId, avail: i32, depth: usize) -> i32 {
+        let (min, max) = intrinsic::widths(self, id, depth);
+        geom::min(geom::max(min, avail), max)
+    }
+
+    /// The used content width of a float, inline block or table cell in `cb`.
+    pub fn root_width(&mut self, id: BoxId, cb: &Cb, depth: usize) -> i32 {
+        let s = self.style(id).clone();
+        let (margin, border, padding) = self.edges(id, cb.width);
+        let frame = geom::clamp(border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64);
+        if let Some(r) = self.tree.boxes[id].replaced {
+            return self.replaced_width(id, &s, r, cb, frame);
+        }
+        let w = match self.content_width(id, &s, cb.width, frame) {
+            Some(w) => w,
+            None => {
+                let avail = geom::max(geom::clamp(cb.width as i64 - margin[LEFT] as i64 - margin[RIGHT] as i64 - frame as i64), 0);
+                self.shrink_to_fit(id, avail, depth)
+            }
+        };
+        self.clamp_width(id, &s, w, cb.width, frame)
+    }
+
+    /// Places float `id` in `cb` no higher than `y` (CSS 2 §9.5.1, §10.3.5, §10.6.6).
+    pub fn float_box(&mut self, id: BoxId, cb: &Cb, y: i32, floats: &mut Floats, depth: usize) -> Rect {
+        let s = self.style(id).clone();
+        let (margin, border, padding) = self.edges(id, cb.width);
+        let width = self.root_width(id, cb, depth);
+        let outer_w = geom::clamp(width as i64 + border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64 + margin[LEFT] as i64 + margin[RIGHT] as i64);
+        let mut top = y;
+        if let Some(c) = floats.clearance(s.clear) {
+            top = geom::max(top, c);
+        }
+        // Lay out at the origin first to learn the height, then move it into place.
+        let h = self.root_box(id, cb, 0, 0, width, depth);
+        let outer_h = geom::clamp(h as i64 + margin[TOP] as i64 + margin[BOTTOM] as i64);
+        let left = match s.float {
+            Float::Right => false,
+            _ => true,
+        };
+        let rect = floats.place(left, outer_w, outer_h, cb.x, geom::clamp(cb.x as i64 + cb.width as i64), top);
+        let bx = geom::clamp(rect.x0 as i64 + margin[LEFT] as i64);
+        let by = geom::clamp(rect.y0 as i64 + margin[TOP] as i64);
+        self.shift(id, bx, by, 0);
+        self.relative(id, cb);
+        rect
+    }
+
+    /// Records absolutely positioned box `id`, whose parent is `parent`, with its static position `(x, y)`.
+    pub fn defer_positioned(&mut self, id: BoxId, parent: BoxId, x: i32, y: i32) {
+        let cb = self.positioned_cb(id);
+        self.pending.push(Pending { id, cb, parent, dx: x, dy: y });
+    }
+
+    /// The box that is `id`'s containing block for absolute positioning: the nearest positioned ancestor, or None
+    /// for the initial containing block (and for fixed positioning, the viewport).
+    fn positioned_cb(&self, id: BoxId) -> Option<BoxId> {
+        if let Position::Fixed = self.style(id).position {
+            return None;
+        }
+        let mut at = self.tree.boxes[id].parent;
+        let mut fuel = tree::MAX_DEPTH;
+        while let Some(p) = at {
+            if fuel == 0 {
+                return None;
+            }
+            fuel -= 1;
+            if self.tree.boxes[p].style.is_positioned() {
+                return Some(p);
+            }
+            at = self.tree.boxes[p].parent;
+        }
+        None
+    }
+
+    /// Lays out the absolutely positioned boxes whose containing block is `cb` (None: the initial containing
+    /// block), now that it is laid out (CSS 2 §10.3.7, §10.6.4).
+    pub fn finish_positioned(&mut self, cb: Option<BoxId>, depth: usize) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = self.pending[i];
+            let mine = match (p.cb, cb) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if !mine {
+                i += 1;
+                continue;
+            }
+            self.pending.remove(i);
+            self.absolute(p, depth + 1);
+        }
+    }
+
+    fn absolute(&mut self, p: Pending, depth: usize) {
+        let id = p.id;
+        let s = self.style(id).clone();
+        let area = match p.cb {
+            Some(c) => self.out.geometry[c].padding_box(),
+            None => self.out.viewport,
+        };
+        let cb = Cb { x: area.x0, y: area.y0, width: geom::max(area.x1 - area.x0, 0), height: Some(geom::max(area.y1 - area.y0, 0)) };
+        let (mut margin, border, padding) = self.edges(id, cb.width);
+        let frame_w = geom::clamp(border[LEFT] as i64 + border[RIGHT] as i64 + padding[LEFT] as i64 + padding[RIGHT] as i64);
+        let frame_h = geom::clamp(border[TOP] as i64 + border[BOTTOM] as i64 + padding[TOP] as i64 + padding[BOTTOM] as i64);
+        let left = s.inset[LEFT].resolve(Some(cb.width));
+        let right = s.inset[RIGHT].resolve(Some(cb.width));
+        let top = s.inset[TOP].resolve(cb.height);
+        let bottom = s.inset[BOTTOM].resolve(cb.height);
+        // Horizontal (CSS 2 §10.3.7).
+        let specified_w = match self.tree.boxes[id].replaced {
+            Some(r) => Some(self.replaced_width(id, &s, r, &cb, frame_w)),
+            None => self.content_width(id, &s, cb.width, frame_w).map(|w| self.clamp_width(id, &s, w, cb.width, frame_w)),
+        };
+        let static_x = p.dx;
+        let (x, width) = match (left, specified_w, right) {
+            (Some(l), Some(w), Some(r)) => {
+                let rest = geom::clamp(cb.width as i64 - l as i64 - r as i64 - w as i64 - frame_w as i64);
+                if s.margin[LEFT].is_auto() && s.margin[RIGHT].is_auto() {
+                    let half = rest / 2;
+                    if half >= 0 || !s.rtl {
+                        margin[LEFT] = if half >= 0 { half } else { 0 };
+                        margin[RIGHT] = rest - margin[LEFT];
+                    }
+                } else if s.margin[LEFT].is_auto() {
+                    margin[LEFT] = rest - margin[RIGHT];
+                } else if s.margin[RIGHT].is_auto() {
+                    margin[RIGHT] = rest - margin[LEFT];
+                }
+                (geom::clamp(cb.x as i64 + l as i64 + margin[LEFT] as i64), w)
+            }
+            (l, Some(w), r) => {
+                let x = match (l, r) {
+                    (Some(l), _) => geom::clamp(cb.x as i64 + l as i64 + margin[LEFT] as i64),
+                    (None, Some(r)) => geom::clamp(cb.x as i64 + cb.width as i64 - r as i64 - margin[RIGHT] as i64 - w as i64 - frame_w as i64),
+                    (None, None) => geom::clamp(static_x as i64 + margin[LEFT] as i64),
+                };
+                (x, w)
+            }
+            (l, None, r) => {
+                let room = geom::clamp(cb.width as i64 - l.unwrap_or(0) as i64 - r.unwrap_or(0) as i64 - margin[LEFT] as i64 - margin[RIGHT] as i64 - frame_w as i64);
+                let w = match (l, r) {
+                    (Some(_), Some(_)) => geom::max(room, 0),
+                    _ => self.shrink_to_fit(id, geom::max(room, 0), depth),
+                };
+                let w = self.clamp_width(id, &s, w, cb.width, frame_w);
+                let x = match (l, r) {
+                    (Some(l), _) => geom::clamp(cb.x as i64 + l as i64 + margin[LEFT] as i64),
+                    (None, Some(r)) => geom::clamp(cb.x as i64 + cb.width as i64 - r as i64 - margin[RIGHT] as i64 - w as i64 - frame_w as i64),
+                    (None, None) => geom::clamp(static_x as i64 + margin[LEFT] as i64),
+                };
+                (x, w)
+            }
+        };
+        // Lay out at the static vertical position to learn the height, then place it (CSS 2 §10.6.4).
+        let static_y = p.dy;
+        let h = self.root_box(id, &cb, x, 0, width, depth);
+        let content_h = geom::max(h - frame_h, 0);
+        let y = match (top, bottom) {
+            (Some(t), _) => geom::clamp(cb.y as i64 + t as i64 + margin[TOP] as i64),
+            (None, Some(b)) => geom::clamp(cb.y as i64 + cb.height.unwrap_or(0) as i64 - b as i64 - margin[BOTTOM] as i64 - h as i64),
+            (None, None) => geom::clamp(static_y as i64 + margin[TOP] as i64),
+        };
+        // With top, bottom and auto height, the height stretches between them.
+        if let (Some(t), Some(b), true) = (top, bottom, s.height.is_auto()) {
+            let stretch = geom::clamp(cb.height.unwrap_or(0) as i64 - t as i64 - b as i64 - margin[TOP] as i64 - margin[BOTTOM] as i64 - frame_h as i64);
+            let target = self.clamp_height(&s, geom::max(stretch, content_h), &cb, &border, &padding);
+            if target > content_h {
+                let g = &mut self.out.geometry[id];
+                g.border_box.y1 = geom::clamp(g.border_box.y0 as i64 + target as i64 + frame_h as i64);
+            }
+        }
+        let _ = content_h;
+        let mut g = self.out.geometry[id].clone();
+        g.margin = margin;
+        self.out.geometry[id] = g;
+        self.shift(id, 0, y, 0);
+    }
+
+    /// Moves box `id` and everything laid out inside it by `(dx, dy)`.
+    pub fn shift(&mut self, id: BoxId, dx: i32, dy: i32, depth: usize) {
+        if (dx == 0 && dy == 0) || depth >= tree::MAX_DEPTH || id >= self.out.geometry.len() {
+            return;
+        }
+        {
+            let g = &mut self.out.geometry[id];
+            g.border_box = g.border_box.translate(dx, dy);
+            g.overflow = g.overflow.translate(dx, dy);
+            if let Some(b) = g.baseline {
+                g.baseline = Some(geom::clamp(b as i64 + dy as i64));
+            }
+            if let Some(b) = g.last_baseline {
+                g.last_baseline = Some(geom::clamp(b as i64 + dy as i64));
+            }
+            let mut i = 0;
+            while i < g.fragments.len() {
+                g.fragments[i].rect = g.fragments[i].rect.translate(dx, dy);
+                i += 1;
+            }
+        }
+        let mut li = 0;
+        while li < self.out.lines[id].len() {
+            let line = &mut self.out.lines[id][li];
+            line.rect = line.rect.translate(dx, dy);
+            line.baseline = geom::clamp(line.baseline as i64 + dy as i64);
+            let items = line.items.clone();
+            for it in items.iter() {
+                if let crate::frag::LineItem::Text(r) = *it {
+                    if r < self.out.runs.len() {
+                        let run = &mut self.out.runs[r];
+                        run.rect = run.rect.translate(dx, dy);
+                        run.baseline = geom::clamp(run.baseline as i64 + dy as i64);
+                        let mut k = 0;
+                        while k < run.glyphs.len() {
+                            run.glyphs[k].x = geom::clamp(run.glyphs[k].x as i64 + dx as i64);
+                            run.glyphs[k].y = geom::clamp(run.glyphs[k].y as i64 + dy as i64);
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            li += 1;
+        }
+        let mut pi = 0;
+        while pi < self.pending.len() {
+            if self.pending[pi].parent == id {
+                self.pending[pi].dx = geom::clamp(self.pending[pi].dx as i64 + dx as i64);
+                self.pending[pi].dy = geom::clamp(self.pending[pi].dy as i64 + dy as i64);
+            }
+            pi += 1;
+        }
+        let kids = self.tree.boxes[id].children.clone();
+        for &k in kids.iter() {
+            // An absolutely positioned descendant whose containing block is outside this box is placed later.
+            let pending = self.pending.iter().any(|p| p.id == k);
+            if !pending {
+                self.shift(k, dx, dy, depth + 1);
+            }
+        }
+    }
+
+    /// Applies a relatively positioned box's offset (CSS 2 §9.4.3).
+    pub fn relative(&mut self, id: BoxId, cb: &Cb) {
+        let s = self.style(id).clone();
+        match s.position {
+            Position::Relative | Position::Sticky => {}
+            _ => return,
+        }
+        if let Position::Sticky = s.position {
+            // Sticky offsets need a scroll position; at rest they are none.
+            return;
+        }
+        let left = s.inset[LEFT].resolve(Some(cb.width));
+        let right = s.inset[RIGHT].resolve(Some(cb.width));
+        let top = s.inset[TOP].resolve(cb.height);
+        let bottom = s.inset[BOTTOM].resolve(cb.height);
+        let dx = match (left, right) {
+            (Some(l), Some(r)) => if s.rtl { -r } else { l },
+            (Some(l), None) => l,
+            (None, Some(r)) => -r,
+            (None, None) => 0,
+        };
+        let dy = match (top, bottom) {
+            (Some(t), _) => t,
+            (None, Some(b)) => -b,
+            (None, None) => 0,
+        };
+        self.shift(id, dx, dy, 0);
+    }
+
+    /// Grows `id`'s overflow rectangle by its children's, unless it clips them.
+    pub fn grow_overflow(&mut self, id: BoxId) {
+        let clips = self.style(id).clips_overflow();
+        let mut o = self.out.geometry[id].border_box;
+        if !clips {
+            let kids = self.tree.boxes[id].children.clone();
+            for &k in kids.iter() {
+                if k < self.out.geometry.len() && self.out.geometry[k].placed {
+                    let ko = self.out.geometry[k].overflow;
+                    if !ko.is_empty() {
+                        o = union(&o, &ko);
+                    }
+                }
+            }
+            for line in self.out.lines[id].iter() {
+                o = union(&o, &line.rect);
+            }
+        }
+        self.out.geometry[id].overflow = o;
+    }
+}
+
+/// What a block container's contents give its box.
+#[derive(Clone, Copy)]
+pub struct Contents {
+    pub bottom: i32,
+    pub strut: Strut,
+    pub resolved: Option<i32>,
+    pub baseline: Option<i32>,
+    pub last_baseline: Option<i32>,
+}
+
+pub fn is_table_box(d: Display) -> bool {
+    match d {
+        Display::Table | Display::InlineTable => true,
+        _ => false,
+    }
+}
+
+pub fn union(a: &Rect, b: &Rect) -> Rect {
+    if a.is_empty() {
+        return *b;
+    }
+    if b.is_empty() {
+        return *a;
+    }
+    Rect { x0: geom::min(a.x0, b.x0), y0: geom::min(a.y0, b.y0), x1: geom::max(a.x1, b.x1), y1: geom::max(a.y1, b.y1) }
+}
+
+/// Whether the box makes line boxes of its own content (for the empty-box test of margin collapsing).
+pub fn is_text(t: &Tree, id: BoxId) -> bool {
+    match t.get(id) {
+        Some(b) => match b.content {
+            Content::Text(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
