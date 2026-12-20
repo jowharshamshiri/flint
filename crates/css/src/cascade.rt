@@ -1,0 +1,1124 @@
+//! The cascade (CSS Cascade 5): which declaration wins for each property of an element, then the defaulting of
+//! what none sets, and the substitution of custom properties (CSS Variables 1).
+//!
+//! The style sheets are the user agent's (the HTML Standard's Rendering CSS) and the author's in their final
+//! order; presentational hints from the element's attributes (`hints`) form the author presentational hint
+//! origin; the `style` attribute's declarations are element-attached. Declarations sort by origin and
+//! importance, whether they are element-attached, cascade layer (later wins for normal declarations, earlier for
+//! important ones, unlayered declarations being an implicit final layer), specificity, and order of appearance.
+//! `revert` rolls back to the previous origin (the hint origin counting as author), `revert-layer` to the
+//! previous layer, `revert-rule` to the previous rule.
+
+use crate::decl::{Block, Declaration, Name};
+use crate::matching::{self, ElementState};
+use crate::media::{Env, MediaList};
+use crate::parse::Stream;
+use crate::props::{self, Specified, Wide};
+use crate::selector::{PseudoElement, Selectors, Specificity};
+use crate::sheet::{Origin, Rule, Sheet};
+use crate::text::{self, Text};
+use crate::token::Kind;
+use crate::ua;
+use dom::node::{Dom, Exception, NodeId};
+use std::vec::Vec;
+
+/// How deeply @import may nest.
+const MAX_IMPORT_DEPTH: usize = 16;
+/// How deeply rules may nest in groups.
+const MAX_NESTING: usize = 32;
+
+/// A document's style sheets and what their media queries are evaluated against.
+#[derive(Clone, Drop)]
+pub struct Styles {
+    /// The user agent style sheet, its quirks mode rules, and its rules for drop-down select elements.
+    pub ua: Sheet,
+    pub ua_quirks: Sheet,
+    pub ua_drop_down: Sheet,
+    /// The presentational hints that the HTML Standard states as CSS, and those of them that apply only where a
+    /// table's border attribute is not equivalent to zero.
+    pub hints: Sheet,
+    pub hints_bordered: Sheet,
+    /// Every author sheet, top-level and imported.
+    pub sheets: Vec<Sheet>,
+    /// The top-level author sheets in the document's final CSS style sheets order.
+    pub order: Vec<usize>,
+    pub env: Env,
+    pub quirks: bool,
+}
+
+/// The cascade order of a declaration's origin and importance (CSS Cascade 5, "Cascade Sorting Order").
+fn origin_rank(origin: Origin, hint: bool, important: bool) -> u8 {
+    match (origin, hint, important) {
+        (Origin::UserAgent, _, false) => 0,
+        (Origin::Author, true, false) => 1,
+        (Origin::Author, false, false) => 2,
+        (Origin::Author, _, true) => 3,
+        (Origin::UserAgent, _, true) => 4,
+    }
+}
+
+/// Where a style rule came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Ua,
+    UaQuirks,
+    UaDropDown,
+    Hints,
+    HintsBordered,
+    Author(usize),
+}
+
+/// A style rule in effect: its sheet and rule, its origin, its layer's position in its origin's layer order,
+/// and its order of appearance.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub source: Source,
+    /// Whether the rule is a presentational hint (the author presentational hint origin, zero specificity).
+    pub hint: bool,
+    /// Whether the rule applies only to select elements rendered as a drop-down box.
+    pub drop_down: bool,
+    /// Whether the rule applies only where the table's border attribute is not equivalent to zero.
+    pub bordered: bool,
+    pub rule: usize,
+    pub origin: Origin,
+    pub layer: usize,
+    pub order: usize,
+}
+
+/// A layer tree: each layer by its full dotted name, its parent, and its children in order of first appearance.
+#[derive(Clone, Drop)]
+struct Layers {
+    names: Vec<Text>,
+    parents: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+}
+
+impl Layers {
+    fn new() -> Layers {
+        // Layer 0 is the implicit outer layer: unlayered rules.
+        let mut l = Layers { names: Vec::new(), parents: Vec::new(), children: Vec::new() };
+        l.names.push(Vec::new());
+        l.parents.push(None);
+        l.children.push(Vec::new());
+        l
+    }
+
+    /// The layer named `name` (dotted) under `parent`, declared if it is new.
+    fn declare(&mut self, parent: usize, name: &[u32]) -> usize {
+        let mut current = parent;
+        // Each dotted segment is a nested layer.
+        let mut start = 0;
+        let mut i = 0;
+        while i <= name.len() {
+            if i == name.len() || name[i] == 0x2E {
+                let segment = &name[start..i];
+                let mut full: Text = Vec::new();
+                if current < self.names.len() && self.names[current].len() > 0 {
+                    text::push_all(&mut full, &self.names[current]);
+                    full.push(0x2E);
+                }
+                text::push_all(&mut full, segment);
+                current = self.child(current, full);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        current
+    }
+
+    fn child(&mut self, parent: usize, full: Text) -> usize {
+        let mut k = 0;
+        while k < self.names.len() {
+            if text::same(&self.names[k], &full) && self.parents[k] == Some(parent) {
+                return k;
+            }
+            k += 1;
+        }
+        self.names.push(full);
+        self.parents.push(Some(parent));
+        self.children.push(Vec::new());
+        let id = self.names.len() - 1;
+        if parent < self.children.len() {
+            self.children[parent].push(id);
+        }
+        id
+    }
+
+    /// A new anonymous layer under `parent`.
+    fn anonymous(&mut self, parent: usize) -> usize {
+        self.names.push(Vec::new());
+        self.parents.push(Some(parent));
+        self.children.push(Vec::new());
+        let id = self.names.len() - 1;
+        if parent < self.children.len() {
+            self.children[parent].push(id);
+        }
+        id
+    }
+
+    /// Each layer's position in the layer order: children in order before their parent's own rules.
+    fn ranks(&self) -> Vec<usize> {
+        let mut rank: Vec<usize> = Vec::new();
+        for _ in self.names.iter() {
+            rank.push(0);
+        }
+        // Post-order with an explicit stack: (layer, next child to visit).
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        stack.push((0, 0));
+        let mut next = 0;
+        let mut fuel = self.names.len() * 2 + 2;
+        while let Some((node, child)) = stack.pop() {
+            if fuel == 0 {
+                break;
+            }
+            fuel -= 1;
+            if node < self.children.len() && child < self.children[node].len() {
+                stack.push((node, child + 1));
+                stack.push((self.children[node][child], 0));
+            } else {
+                if node < rank.len() {
+                    rank[node] = next;
+                }
+                next += 1;
+            }
+        }
+        rank
+    }
+}
+
+/// The style rules in effect, in order, with their layers ranked.
+#[derive(Clone, Drop)]
+pub struct Collected {
+    pub entries: Vec<Entry>,
+    /// The rank of each layer of the user agent origin and of the author origin, by entry layer id.
+    ua_ranks: Vec<usize>,
+    author_ranks: Vec<usize>,
+    /// The layer rank that element-attached and hint declarations take (the implicit outer layer's).
+    author_outer: usize,
+    /// @keyframes rules in effect: (source, rule), later ones winning for a name.
+    pub keyframes: Vec<(Source, usize)>,
+    /// @font-face rules in effect.
+    pub font_faces: Vec<(Source, usize)>,
+}
+
+impl Styles {
+    /// The styles of a document with no author sheets yet.
+    pub fn new(env: Env, quirks: bool) -> Styles {
+        let ua = Sheet::parse(&text::from_utf8(ua::SHEET), Origin::UserAgent, false);
+        let ua_quirks = Sheet::parse(&text::from_utf8(ua::QUIRKS), Origin::UserAgent, false);
+        let ua_drop_down = Sheet::parse(&text::from_utf8(ua::DROP_DOWN), Origin::UserAgent, false);
+        let hints = Sheet::parse(&text::from_utf8(ua::HINTS), Origin::Author, false);
+        let hints_bordered = Sheet::parse(&text::from_utf8(ua::BORDERED), Origin::Author, false);
+        Styles { ua, ua_quirks, ua_drop_down, hints, hints_bordered, sheets: Vec::new(), order: Vec::new(), env, quirks }
+    }
+
+    /// Adds an author sheet; `top` makes it one of the document's top-level sheets, at the end of the order.
+    pub fn add_sheet(&mut self, sheet: Sheet, top: bool) -> usize {
+        self.sheets.push(sheet);
+        let i = self.sheets.len() - 1;
+        if top {
+            self.order.push(i);
+        }
+        i
+    }
+
+    fn sheet(&self, source: Source) -> Option<&Sheet> {
+        match source {
+            Source::Ua => Some(&self.ua),
+            Source::UaQuirks => Some(&self.ua_quirks),
+            Source::UaDropDown => Some(&self.ua_drop_down),
+            Source::Hints => Some(&self.hints),
+            Source::HintsBordered => Some(&self.hints_bordered),
+            Source::Author(i) => {
+                if i < self.sheets.len() { Some(&self.sheets[i]) } else { None }
+            }
+        }
+    }
+
+    /// The style rules in effect for the environment: media queries and @supports conditions hold, and
+    /// disabled sheets are skipped.
+    pub fn collect(&self) -> Collected {
+        let mut out = Collected {
+            entries: Vec::new(),
+            ua_ranks: Vec::new(),
+            author_ranks: Vec::new(),
+            author_outer: 0,
+            keyframes: Vec::new(),
+            font_faces: Vec::new(),
+        };
+        let mut ua_layers = Layers::new();
+        let mut author_layers = Layers::new();
+        let mut order = 0;
+        self.walk_sheet(Source::Ua, 0, &mut ua_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        if self.quirks {
+            self.walk_sheet(Source::UaQuirks, 0, &mut ua_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        }
+        self.walk_sheet(Source::UaDropDown, 0, &mut ua_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        let mut hint_layers = Layers::new();
+        self.walk_sheet(Source::Hints, 0, &mut hint_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        self.walk_sheet(Source::HintsBordered, 0, &mut hint_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        for &i in self.order.iter() {
+            self.walk_sheet(Source::Author(i), 0, &mut author_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        }
+        out.ua_ranks = ua_layers.ranks();
+        out.author_ranks = author_layers.ranks();
+        out.author_outer = if out.author_ranks.len() > 0 { out.author_ranks[0] } else { 0 };
+        out
+    }
+
+    fn walk_sheet(&self, source: Source, layer: usize, layers: &mut Layers, out: &mut Collected, order: &mut usize, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        let sheet = match self.sheet(source) {
+            Some(s) => s,
+            None => return,
+        };
+        if sheet.disabled || !sheet.media.matches(&self.env) {
+            return;
+        }
+        let top = sheet.top.clone();
+        self.walk_rules(source, &top, layer, layers, out, order, depth, MAX_NESTING);
+    }
+
+    fn walk_rules(&self, source: Source, rules: &[usize], layer: usize, layers: &mut Layers, out: &mut Collected, order: &mut usize, depth: usize, nesting: usize) {
+        if nesting == 0 {
+            return;
+        }
+        let sheet = match self.sheet(source) {
+            Some(s) => s,
+            None => return,
+        };
+        for &r in rules.iter() {
+            if r >= sheet.rules.len() {
+                continue;
+            }
+            match &sheet.rules[r] {
+                Rule::Style { .. } => {
+                    out.entries.push(Entry {
+                        source,
+                        hint: source == Source::Hints || source == Source::HintsBordered,
+                        bordered: source == Source::HintsBordered,
+                        drop_down: source == Source::UaDropDown,
+                        rule: r,
+                        origin: sheet.origin,
+                        layer,
+                        order: *order,
+                    });
+                    *order += 1;
+                }
+                Rule::Media { media, rules } => {
+                    if media.matches(&self.env) {
+                        let rs = rules.clone();
+                        self.walk_rules(source, &rs, layer, layers, out, order, depth, nesting - 1);
+                    }
+                }
+                Rule::Supports { matches, rules, .. } => {
+                    if *matches {
+                        let rs = rules.clone();
+                        self.walk_rules(source, &rs, layer, layers, out, order, depth, nesting - 1);
+                    }
+                }
+                Rule::LayerBlock { name, rules } => {
+                    let inner = match name {
+                        Some(n) => layers.declare(layer, n),
+                        None => layers.anonymous(layer),
+                    };
+                    let rs = rules.clone();
+                    self.walk_rules(source, &rs, inner, layers, out, order, depth, nesting - 1);
+                }
+                Rule::LayerStatement { names } => {
+                    for n in names.iter() {
+                        let _ = layers.declare(layer, n);
+                    }
+                }
+                Rule::Import { layer: import_layer, supports, media, sheet: child, .. } => {
+                    let applies = media.matches(&self.env) && match supports {
+                        Some((_, ok)) => *ok,
+                        None => true,
+                    };
+                    let inner = match import_layer {
+                        Some(Some(n)) => layers.declare(layer, n),
+                        Some(None) => layers.anonymous(layer),
+                        None => layer,
+                    };
+                    if applies {
+                        match child {
+                            Some(c) => self.walk_sheet(Source::Author(*c), inner, layers, out, order, depth - 1),
+                            None => {}
+                        }
+                    }
+                }
+                Rule::Keyframes { .. } => out.keyframes.push((source, r)),
+                Rule::FontFace { .. } => out.font_faces.push((source, r)),
+                Rule::Namespace { .. } | Rule::Keyframe { .. } => {}
+            }
+        }
+    }
+
+    /// The selectors and declarations of an entry's rule.
+    fn rule_of(&self, e: &Entry) -> Option<(&Selectors, &Block, &Sheet)> {
+        let sheet = self.sheet(e.source)?;
+        if e.rule >= sheet.rules.len() {
+            return None;
+        }
+        match &sheet.rules[e.rule] {
+            Rule::Style { selectors, block } => Some((selectors, block, sheet)),
+            _ => None,
+        }
+    }
+}
+
+/// A declaration competing in the cascade, with what it sorts by.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    rank: u8,
+    attached: bool,
+    layer: usize,
+    specificity: Specificity,
+    order: usize,
+    /// Where the declaration is: an entry's rule (`entry` set), the style attribute, or the hints.
+    entry: Option<usize>,
+    index: usize,
+    from: From,
+    origin: Origin,
+    hint: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum From {
+    Rule,
+    Attribute,
+    Hint,
+    Extra,
+}
+
+/// Whether `a` loses to `b` in the cascade.
+fn loses(a: &Candidate, b: &Candidate) -> bool {
+    if a.rank != b.rank {
+        return a.rank < b.rank;
+    }
+    if a.attached != b.attached {
+        return !a.attached;
+    }
+    if a.layer != b.layer {
+        // Normal: the later layer wins; important: the earlier.
+        let important = a.rank >= 3;
+        return if important { a.layer > b.layer } else { a.layer < b.layer };
+    }
+    if a.specificity != b.specificity {
+        return b.specificity.greater(a.specificity);
+    }
+    a.order < b.order
+}
+
+/// The declared values of an element after the cascade: for each longhand, the winning declaration's value; for
+/// custom properties, their cascaded values by name.
+#[derive(Clone, Drop)]
+pub struct Cascaded {
+    pub longhands: Vec<Option<Specified>>,
+    pub customs: Vec<(Text, Specified)>,
+}
+
+/// What the cascade needs about one element besides its rules.
+#[derive(Clone, Copy)]
+pub struct Element<'a> {
+    pub id: NodeId,
+    /// The element's style attribute's declarations.
+    pub attribute: &'a Block,
+    /// Its presentational hints.
+    pub hints: &'a Block,
+    /// User agent declarations that depend on more than selectors can say (as `th`'s centering, which depends on
+    /// its parent's computed text-align); they cascade as a user agent rule of specificity (0, 0, 1) before the
+    /// user agent style sheet.
+    pub ua_extra: &'a Block,
+    /// Its direction, for mapping logical properties to physical ones.
+    pub rtl: bool,
+    /// The pseudo-element styled, if any.
+    pub pseudo: Option<PseudoElement>,
+}
+
+impl Styles {
+    /// The cascaded values of an element (or of its pseudo-element).
+    pub fn cascade<S: ElementState + Drop>(&self, collected: &Collected, dom: &Dom, state: &S, el: &Element) -> Result<Cascaded, Exception> {
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let cx = matching::Context { dom, state, scope: None };
+        let mut k = 0;
+        while k < collected.entries.len() {
+            let e = collected.entries[k];
+            if (e.drop_down && !is_drop_down(dom, el.id)?) || (e.bordered && !table_bordered(dom, el.id)?) {
+                k += 1;
+                continue;
+            }
+            match self.rule_of(&e) {
+                Some((selectors, block, _)) => {
+                    let mut best: Option<Specificity> = None;
+                    if selectors.lists.len() > 0 {
+                        for complex in selectors.lists[0].complexes.iter() {
+                            if Selectors::pseudo_element_of(complex) != el.pseudo {
+                                continue;
+                            }
+                            if matching::matches_complex(selectors, &cx, complex, el.id)? {
+                                let s = selectors.complex_specificity(complex, crate::selector::MAX_NESTING + 1);
+                                best = Some(match best {
+                                    Some(b) => b.max(s),
+                                    None => s,
+                                });
+                            }
+                        }
+                    }
+                    match best {
+                        Some(found) => {
+                            let ranks = if e.origin == Origin::UserAgent { &collected.ua_ranks } else { &collected.author_ranks };
+                            let layer = if e.hint { collected.author_outer } else if e.layer < ranks.len() { ranks[e.layer] } else { 0 };
+                            let spec = if e.hint { Specificity::ZERO } else { found };
+                            let mut d = 0;
+                            while d < block.decls.len() {
+                                let imp = block.decls[d].important;
+                                candidates.push(Candidate {
+                                    rank: origin_rank(e.origin, e.hint, imp),
+                                    attached: false,
+                                    layer,
+                                    specificity: spec,
+                                    order: e.order,
+                                    entry: Some(k),
+                                    index: d,
+                                    from: From::Rule,
+                                    origin: e.origin,
+                                    hint: e.hint,
+                                });
+                                d += 1;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            k += 1;
+        }
+        if el.pseudo.is_none() {
+            let mut x = 0;
+            while x < el.ua_extra.decls.len() {
+                candidates.push(Candidate {
+                    rank: origin_rank(Origin::UserAgent, false, el.ua_extra.decls[x].important),
+                    attached: false,
+                    layer: if collected.ua_ranks.len() > 0 { collected.ua_ranks[0] } else { 0 },
+                    specificity: Specificity { a: 0, b: 0, c: 1 },
+                    order: 0,
+                    entry: None,
+                    index: x,
+                    from: From::Extra,
+                    origin: Origin::UserAgent,
+                    hint: false,
+                });
+                x += 1;
+            }
+            let mut d = 0;
+            while d < el.hints.decls.len() {
+                candidates.push(Candidate {
+                    rank: origin_rank(Origin::Author, true, false),
+                    attached: false,
+                    layer: collected.author_outer,
+                    specificity: Specificity::ZERO,
+                    order: d,
+                    entry: None,
+                    index: d,
+                    from: From::Hint,
+                    origin: Origin::Author,
+                    hint: true,
+                });
+                d += 1;
+            }
+            let mut d2 = 0;
+            while d2 < el.attribute.decls.len() {
+                let imp = el.attribute.decls[d2].important;
+                candidates.push(Candidate {
+                    rank: origin_rank(Origin::Author, false, imp),
+                    attached: true,
+                    layer: collected.author_outer,
+                    specificity: Specificity::ZERO,
+                    order: usize::MAX - el.attribute.decls.len() + d2,
+                    entry: None,
+                    index: d2,
+                    from: From::Attribute,
+                    origin: Origin::Author,
+                    hint: false,
+                });
+                d2 += 1;
+            }
+        }
+        sort(&mut candidates);
+        // For each property, the winner is the last candidate that sets it and is not rolled back.
+        let mut out = Cascaded { longhands: Vec::new(), customs: Vec::new() };
+        let mut id = 0;
+        while id < props::COUNT {
+            out.longhands.push(None);
+            id += 1;
+        }
+        let mut seen_custom: Vec<Text> = Vec::new();
+        let mut c = candidates.len();
+        while c > 0 {
+            c -= 1;
+            let d = match self.decl_of(collected, el, &candidates[c]) {
+                Some(d) => d,
+                None => continue,
+            };
+            match &d.name {
+                Name::Long(raw) => {
+                    let target = match props::physical(*raw, el.rtl) {
+                        Some(p) => p,
+                        None => *raw,
+                    };
+                    if target < out.longhands.len() && out.longhands[target].is_none() {
+                        let v = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        out.longhands[target] = Some(v);
+                    }
+                }
+                Name::Custom(n) => {
+                    let mut known = false;
+                    for s in seen_custom.iter() {
+                        if text::same(s, n) {
+                            known = true;
+                        }
+                    }
+                    if !known {
+                        seen_custom.push(text::copy(n));
+                        let v = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        out.customs.push((text::copy(n), v));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decl_of<'b>(&'b self, collected: &Collected, el: &'b Element, c: &Candidate) -> Option<&'b Declaration> {
+        match c.from {
+            From::Hint => el.hints.decls.get(c.index),
+            From::Attribute => el.attribute.decls.get(c.index),
+            From::Extra => el.ua_extra.decls.get(c.index),
+            From::Rule => {
+                let e = collected.entries.get(c.entry?)?;
+                let (_, block, _) = self.rule_of(e)?;
+                block.decls.get(c.index)
+            }
+        }
+    }
+
+    /// The value property `name` cascades to when candidate `start` is the first to set it, rolling back
+    /// through `revert`, `revert-layer` and `revert-rule`.
+    fn resolve(&self, collected: &Collected, el: &Element, candidates: &[Candidate], start: usize, name: &Name) -> Result<Specified, Exception> {
+        // Excluded: origins (revert), layers of an origin (revert-layer), and rules (revert-rule).
+        let mut skip_author = false;
+        let mut skip_all = false;
+        let mut skip_layers: Vec<(u8, usize, bool)> = Vec::new();
+        let mut skip_entries: Vec<Option<usize>> = Vec::new();
+        let mut c = start + 1;
+        let mut fuel = candidates.len() + 1;
+        while c > 0 && fuel > 0 {
+            fuel -= 1;
+            c -= 1;
+            let cand = &candidates[c];
+            let d = match self.decl_of(collected, el, cand) {
+                Some(d) => d,
+                None => continue,
+            };
+            if !same_target(&d.name, name, el.rtl) {
+                continue;
+            }
+            if skip_all || (skip_author && cand.origin == Origin::Author) {
+                continue;
+            }
+            let origin_key: u8 = if cand.origin == Origin::Author { if cand.hint { 1 } else { 2 } } else { 0 };
+            let mut skipped = false;
+            for (o, l, attached) in skip_layers.iter() {
+                if *o == origin_key && *l == cand.layer && *attached == cand.attached {
+                    skipped = true;
+                }
+            }
+            for e in skip_entries.iter() {
+                if cand.from == From::Rule && *e == cand.entry {
+                    skipped = true;
+                }
+            }
+            if skipped {
+                continue;
+            }
+            match &d.value {
+                Specified::Wide(Wide::Revert) => {
+                    if cand.origin == Origin::UserAgent {
+                        skip_all = true;
+                    } else {
+                        skip_author = true;
+                    }
+                }
+                Specified::Wide(Wide::RevertLayer) => skip_layers.push((origin_key, cand.layer, cand.attached)),
+                Specified::Wide(Wide::RevertRule) => {
+                    if cand.from == From::Rule {
+                        skip_entries.push(cand.entry);
+                    } else {
+                        skip_layers.push((origin_key, cand.layer, cand.attached));
+                    }
+                }
+                v => return Ok(v.clone()),
+            }
+        }
+        // Rolled back past every declaration: the property is unset.
+        Ok(Specified::Wide(Wide::Unset))
+    }
+}
+
+/// Whether `element` is a select element rendered as a drop-down box: no `multiple` attribute and a display
+/// size of 1 (HTML Standard, "The select element").
+fn is_drop_down(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    if !dom.node(element)?.is_html_element(b"select") {
+        return Ok(false);
+    }
+    if dom.attribute_value(element, b"multiple")?.is_some() {
+        return Ok(false);
+    }
+    match dom.attribute_value(element, b"size")? {
+        Some(v) => match crate::hints::non_negative_integer(&v) {
+            Some(n) => Ok(n <= 1),
+            None => Ok(true),
+        },
+        None => Ok(true),
+    }
+}
+
+/// Whether the nearest inclusive ancestor table of `element` has a border attribute that is not equivalent to zero:
+/// one that does not parse as a non-negative integer, or parses to one other than zero (HTML Standard, "Tables").
+fn table_bordered(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    let mut at = Some(element);
+    let mut fuel = dom::node::MAX_DEPTH + 2;
+    while let Some(n) = at {
+        if fuel == 0 {
+            return Ok(false);
+        }
+        fuel -= 1;
+        if dom.node(n)?.is_html_element(b"table") {
+            return Ok(match dom.attribute_value(n, b"border")? {
+                Some(v) => match crate::hints::non_negative_integer(&v) {
+                    Some(b) => b != 0,
+                    None => true,
+                },
+                None => false,
+            });
+        }
+        at = dom.parent_element(n)?;
+    }
+    Ok(false)
+}
+
+/// Whether declaration name `a` sets the same property as `b` once logical properties are mapped.
+fn same_target(a: &Name, b: &Name, rtl: bool) -> bool {
+    match (a, b) {
+        (Name::Long(x), Name::Long(y)) => {
+            let px = props::physical(*x, rtl).unwrap_or(*x);
+            let py = props::physical(*y, rtl).unwrap_or(*y);
+            px == py
+        }
+        (Name::Custom(x), Name::Custom(y)) => text::same(x, y),
+        _ => false,
+    }
+}
+
+/// Sorts candidates from losing to winning (a stable merge sort).
+fn sort(v: &mut Vec<Candidate>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut width = 1;
+    let mut src: Vec<Candidate> = v.clone();
+    let mut fuel = 64;
+    while width < n && fuel > 0 {
+        fuel -= 1;
+        let mut dst: Vec<Candidate> = Vec::new();
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if mid + width < n { mid + width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            while i < mid || j < hi {
+                if i < mid && (j >= hi || !loses(&src[j], &src[i])) {
+                    dst.push(src[i]);
+                    i += 1;
+                } else if j < hi {
+                    dst.push(src[j]);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            lo = hi;
+        }
+        src = dst;
+        width = width.saturating_mul(2);
+    }
+    *v = src;
+}
+
+// ---- Custom properties (CSS Variables 1 and 2)
+
+/// How deeply var() references may chain.
+const MAX_VAR_DEPTH: usize = 32;
+/// The longest value substitution may build, in code points (CSS Variables: a value that grows past what the UA
+/// supports is invalid at computed-value time).
+const MAX_SUBSTITUTED: usize = 1048576;
+
+/// The computed custom properties of an element: inherited ones overridden by its own, with var() substituted;
+/// one whose substitution fails, or that is in a cycle, is the guaranteed-invalid value (absent here).
+pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)]) -> Vec<(Text, Text)> {
+    // The specified values: own declarations, else inherited (custom properties inherit).
+    let mut raw: Vec<(Text, Option<Text>)> = Vec::new();
+    for (n, v) in parent.iter() {
+        raw.push((text::copy(n), Some(text::copy(v))));
+    }
+    for (n, v) in own.iter() {
+        let value: Option<Text> = match v {
+            Specified::Pending { text: t, .. } => Some(text::copy(t)),
+            Specified::Wide(Wide::Initial) => None,
+            Specified::Wide(Wide::Inherit) | Specified::Wide(Wide::Unset) | Specified::Wide(Wide::Revert)
+            | Specified::Wide(Wide::RevertLayer) | Specified::Wide(Wide::RevertRule) => {
+                lookup_inherited(parent, n)
+            }
+            Specified::Value(_) => None,
+        };
+        let mut found = false;
+        let mut k = 0;
+        while k < raw.len() {
+            if text::same(&raw[k].0, n) {
+                raw[k].1 = match &value {
+                    Some(t) => Some(text::copy(t)),
+                    None => None,
+                };
+                found = true;
+            }
+            k += 1;
+        }
+        if !found {
+            raw.push((text::copy(n), value));
+        }
+    }
+    // Substitute each own value; inherited values are already substituted.
+    let mut out: Vec<(Text, Text)> = Vec::new();
+    let mut k = 0;
+    while k < raw.len() {
+        let name = text::copy(&raw[k].0);
+        let own_value = own_declares(own, &name);
+        let value = match &raw[k].1 {
+            Some(v) => {
+                if own_value {
+                    let mut stack: Vec<Text> = Vec::new();
+                    stack.push(text::copy(&name));
+                    substitute_custom(v, &raw, &mut stack, MAX_VAR_DEPTH)
+                } else {
+                    Some(text::copy(v))
+                }
+            }
+            None => None,
+        };
+        match value {
+            Some(v) => out.push((name, v)),
+            None => {}
+        }
+        k += 1;
+    }
+    out
+}
+
+fn own_declares(own: &[(Text, Specified)], name: &[u32]) -> bool {
+    for (n, _) in own.iter() {
+        if text::same(n, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn lookup_inherited(parent: &[(Text, Text)], name: &[u32]) -> Option<Text> {
+    for (n, v) in parent.iter() {
+        if text::same(n, name) {
+            return Some(text::copy(v));
+        }
+    }
+    None
+}
+
+/// Where var() takes its values from.
+trait VarLookup {
+    /// Appends the value of custom property `name` to `out` and gives Some(true); Some(false) if it has none (the
+    /// fallback is used); None if substitution must fail.
+    fn lookup(&mut self, name: &[u32], out: &mut Text) -> Option<bool>;
+}
+
+/// Specified custom property values, substituted as they are looked up; `stack` holds the names being
+/// substituted, to find cycles.
+#[derive(Drop)]
+struct Specifieds<'a> {
+    raw: &'a [(Text, Option<Text>)],
+    stack: Vec<Text>,
+    depth: usize,
+}
+
+impl<'a> VarLookup for Specifieds<'a> {
+    fn lookup(&mut self, name: &[u32], out: &mut Text) -> Option<bool> {
+        for st in self.stack.iter() {
+            if text::same(st, name) {
+                return None;
+            }
+        }
+        if self.depth == 0 {
+            return None;
+        }
+        let mut found: Option<Text> = None;
+        for (rn, rv) in self.raw.iter() {
+            if text::same(rn, name) {
+                found = match rv {
+                    Some(v) => Some(text::copy(v)),
+                    None => None,
+                };
+            }
+        }
+        match found {
+            Some(v) => {
+                self.stack.push(text::copy(name));
+                self.depth -= 1;
+                let s = Stream::new(&v);
+                let n = s.len();
+                let mut sub: Text = Vec::new();
+                let ok = substitute_range(&s, 0, n, &mut sub, self, MAX_VAR_DEPTH);
+                self.depth += 1;
+                self.stack.pop();
+                if !ok {
+                    return None;
+                }
+                text::push_all(out, &sub);
+                Some(true)
+            }
+            None => Some(false),
+        }
+    }
+}
+
+/// Computed custom property values.
+#[derive(Drop)]
+struct Computeds<'a> {
+    customs: &'a [(Text, Text)],
+}
+
+impl<'a> VarLookup for Computeds<'a> {
+    fn lookup(&mut self, name: &[u32], out: &mut Text) -> Option<bool> {
+        for (cn, cv) in self.customs.iter() {
+            if text::same(cn, name) {
+                text::push_all(out, cv);
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// A custom property's value with var() substituted from the specified values `raw`; `stack` holds the names
+/// being substituted.
+fn substitute_custom(value: &[u32], raw: &[(Text, Option<Text>)], stack: &mut Vec<Text>, depth: usize) -> Option<Text> {
+    let s = Stream::new(value);
+    let n = s.len();
+    let mut out: Text = Vec::new();
+    let mut names: Vec<Text> = Vec::new();
+    for st in stack.iter() {
+        names.push(text::copy(st));
+    }
+    let mut lookup = Specifieds { raw, stack: names, depth };
+    if !substitute_range(&s, 0, n, &mut out, &mut lookup, MAX_VAR_DEPTH) || out.len() > MAX_SUBSTITUTED {
+        return None;
+    }
+    Some(out)
+}
+
+/// Substitutes var() in a value of a property: the value's text with every var() replaced by its custom
+/// property's computed value or its fallback; None if a var() names a guaranteed-invalid custom property and has
+/// no fallback (the declaration is then invalid at computed-value time).
+pub fn substitute(value: &[u32], customs: &[(Text, Text)]) -> Option<Text> {
+    let s = Stream::new(value);
+    let n = s.len();
+    let mut out: Text = Vec::new();
+    let mut lookup = Computeds { customs };
+    if !substitute_range(&s, 0, n, &mut out, &mut lookup, MAX_VAR_DEPTH) || out.len() > MAX_SUBSTITUTED {
+        return None;
+    }
+    Some(out)
+}
+
+/// Copies `start..end` of `s` into `out` with each var() substituted: `lookup(name, out)` appends the value of
+/// a custom property and gives Some(true), gives Some(false) if it has none (the fallback is used), or None if
+/// substitution must fail.
+fn substitute_range<L: VarLookup>(s: &Stream, start: usize, end: usize, out: &mut Text, lookup: &mut L, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let mut i = start;
+    let mut copied_to = if start < s.len() { s.toks[start].start } else { s.source.len() };
+    let mut fuel = end - start.min(end) + 1;
+    while i < end && i < s.len() && fuel > 0 {
+        fuel -= 1;
+        let t = &s.toks[i];
+        if t.kind == Kind::Function && t.is_function(b"var") {
+            // The text before this var().
+            let mut k = copied_to;
+            while k < t.start && k < s.source.len() {
+                out.push(s.source[k]);
+                k += 1;
+            }
+            let after = s.next(i);
+            let (a, b) = s.inside(i, end);
+            // var( <name> [, <fallback>]? ), the name possibly in a {}-block.
+            let (name_start, name_end, fallback) = match var_parts(s, a, b) {
+                Some(x) => x,
+                None => return false,
+            };
+            let name_text = s.text_of(name_start, name_end);
+            let name = text::trim(&name_text);
+            let mut piece: Text = Vec::new();
+            match lookup.lookup(&name, &mut piece) {
+                None => return false,
+                Some(true) => text::push_all(out, &piece),
+                Some(false) => match fallback {
+                    Some((fa, fb)) => {
+                        let mut f: Text = Vec::new();
+                        if !substitute_range(s, fa, fb, &mut f, lookup, depth - 1) {
+                            return false;
+                        }
+                        text::push_all(out, &text::trim(&f));
+                    }
+                    None => return false,
+                },
+            }
+            copied_to = if after < s.len() { s.toks[after].start } else if after > 0 && after - 1 < s.len() { s.toks[after - 1].end } else { s.source.len() };
+            i = after;
+            continue;
+        }
+        let n = s.next(i);
+        if t.kind == Kind::Function || t.kind == Kind::OpenParen || t.kind == Kind::OpenSquare || t.kind == Kind::OpenCurly {
+            // A block or function may hold var() inside: descend.
+            let mut has = false;
+            let mut j = i + 1;
+            while j < n && j < s.len() {
+                if s.toks[j].is_function(b"var") {
+                    has = true;
+                }
+                j += 1;
+            }
+            if has {
+                let mut k = copied_to;
+                // Up to and including the opening token.
+                while k < t.end && k < s.source.len() {
+                    out.push(s.source[k]);
+                    k += 1;
+                }
+                let (a, b) = s.inside(i, end);
+                if !substitute_range(s, a, b, out, lookup, depth - 1) {
+                    return false;
+                }
+                // The closing token, if there is one.
+                if b < s.len() && b < n {
+                    let close = &s.toks[b];
+                    let mut m = close.start;
+                    while m < close.end && m < s.source.len() {
+                        out.push(s.source[m]);
+                        m += 1;
+                    }
+                }
+                copied_to = if n < s.len() { s.toks[n].start } else if n > 0 && n - 1 < s.len() { s.toks[n - 1].end } else { s.source.len() };
+                i = n;
+                continue;
+            }
+        }
+        i = if n > i { n } else { i + 1 };
+    }
+    // The text after the last var().
+    let stop = if end < s.len() { s.toks[end].start } else if end > 0 && end - 1 < s.len() { s.toks[end - 1].end } else { s.source.len() };
+    let mut k = copied_to;
+    while k < stop && k < s.source.len() {
+        out.push(s.source[k]);
+        k += 1;
+    }
+    true
+}
+
+/// The parts of var()'s arguments `a..b`: the name's range and the fallback's range, if there is one. A
+/// {}-block as a whole argument stands for its contents (CSS Values 5, "commas in function arguments").
+fn var_parts(s: &Stream, a: usize, b: usize) -> Option<(usize, usize, Option<(usize, usize)>)> {
+    let pieces = s.split_commas(a, b);
+    if pieces.len() == 0 {
+        return None;
+    }
+    let (n0, n1) = pieces[0];
+    let (name_start, name_end) = unwrap_braces(s, n0, n1)?;
+    if s.is_blank(name_start, name_end) {
+        return None;
+    }
+    // The name must be one dashed ident once braces are removed.
+    let i = s.skip_ws(name_start, name_end);
+    let t = s.tok(i)?;
+    if t.kind != Kind::Ident || !props::is_custom(&t.value) || !s.is_blank(i + 1, name_end) {
+        // A name that is not a <custom-property-name> fails at computed-value time.
+        return None;
+    }
+    if pieces.len() == 1 {
+        return Some((i, i + 1, None));
+    }
+    // The fallback is everything after the first comma (commas included), or a {}-block's contents.
+    let fb_start = pieces[1].0;
+    let fallback = if pieces.len() == 2 {
+        match unwrap_braces(s, fb_start, b) {
+            Some(r) => r,
+            None => return None,
+        }
+    } else {
+        // More commas: a {}-wrapped fallback may not be followed by more.
+        let first = s.skip_ws(fb_start, b);
+        if s.is(first, Kind::OpenCurly) {
+            return None;
+        }
+        (fb_start, b)
+    };
+    Some((i, i + 1, Some(fallback)))
+}
+
+/// A range that is one {}-block, as its contents; any range without a top-level {}-block, as itself; None for a
+/// {}-block mixed with other values.
+fn unwrap_braces(s: &Stream, a: usize, b: usize) -> Option<(usize, usize)> {
+    let i = s.skip_ws(a, b);
+    let stop = s.trim_end(i, b);
+    if i >= stop {
+        return Some((a, b));
+    }
+    let mut has_block = false;
+    let mut j = i;
+    while j < stop {
+        if s.is(j, Kind::OpenCurly) {
+            has_block = true;
+        }
+        let n = s.next(j);
+        j = if n > j { n } else { j + 1 };
+    }
+    if !has_block {
+        return Some((a, b));
+    }
+    if s.is(i, Kind::OpenCurly) && s.next(i) >= stop {
+        return Some(s.inside(i, stop));
+    }
+    None
+}
+
+/// The media list conditions of a `style` or `link` element's `media` attribute.
+pub fn media_of(attribute: Option<&[u16]>) -> MediaList {
+    match attribute {
+        Some(a) => crate::media::of_dom(a),
+        None => MediaList::empty(),
+    }
+}

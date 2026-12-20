@@ -1,0 +1,227 @@
+//! A document's styles: its style sheets, and the computed style of each element (docs/specification.md §6 CSS:
+//! DOM + style sheets + viewport → computed style map).
+//!
+//! The `<style>` elements of the document give their sheets in tree order; the host adds the sheets that
+//! `<link>` elements and `@import` rules load. Computed styles are kept per element once computed,
+//! and dropped together when anything they depend on changes (`invalidate`).
+
+use crate::cascade::{self, Collected, Element, Styles};
+use crate::computed::{self, Style, Viewport};
+use crate::decl::Block;
+use crate::hints;
+use crate::matching::ElementState;
+use crate::media::Env;
+use crate::selector::PseudoElement;
+use crate::sheet::{Origin, Sheet};
+use crate::text::{self, Text};
+use dom::node::{Dom, Exception, Kind, Mode, NodeId, MAX_DEPTH};
+use std::vec::Vec;
+
+/// The sheets of the document's `<style>` elements, in tree order: an element whose `type` is neither absent,
+/// empty, nor `text/css` has none (HTML Standard, "The style element").
+pub fn style_element_sheets(dom: &Dom, document: NodeId, quirks: bool) -> Result<Vec<Sheet>, Exception> {
+    let mut out: Vec<Sheet> = Vec::new();
+    for n in dom.subtree(document)? {
+        let node = dom.node(n)?;
+        if !node.is_html_element(b"style") {
+            continue;
+        }
+        match dom.attribute_value(n, b"type")? {
+            Some(t) => {
+                let tt = text::from_dom(&t);
+                if tt.len() > 0 && !text::is_ignoring_case(&tt, b"text/css") {
+                    continue;
+                }
+            }
+            None => {}
+        }
+        // The child text content.
+        let mut source: Text = Vec::new();
+        for &c in dom.children(n)?.iter() {
+            match &dom.node(c)?.kind {
+                Kind::Text(d) => text::push_all(&mut source, &text::from_dom(d)),
+                _ => {}
+            }
+        }
+        let mut sheet = Sheet::parse(&source, Origin::Author, quirks);
+        sheet.media = cascade::media_of(dom.attribute_value(n, b"media")?.as_deref());
+        out.push(sheet);
+    }
+    Ok(out)
+}
+
+/// Whether the document is in quirks mode.
+pub fn is_quirks(dom: &Dom, document: NodeId) -> Result<bool, Exception> {
+    Ok(dom.document_data(document)?.mode == Mode::Quirks)
+}
+
+/// A document's styles and the computed styles worked out so far.
+#[derive(Drop)]
+pub struct Computer {
+    pub styles: Styles,
+    pub viewport: Viewport,
+    collected: Collected,
+    /// Computed styles by node id.
+    cache: Vec<Option<Style>>,
+    initial: Style,
+}
+
+impl Computer {
+    /// The styles of `document`, with its `<style>` sheets, for a viewport of `width` × `height` CSS px with the
+    /// light color scheme (§9: media queries report the configured viewport and the default light preference).
+    pub fn new(dom: &Dom, document: NodeId, width: text::Num, height: text::Num) -> Result<Computer, Exception> {
+        let quirks = is_quirks(dom, document)?;
+        let mut styles = Styles::new(Env { width, height, dark: false }, quirks);
+        for sheet in style_element_sheets(dom, document, quirks)? {
+            let _ = styles.add_sheet(sheet, true);
+        }
+        let collected = styles.collect();
+        Ok(Computer {
+            styles,
+            viewport: Viewport { width, height },
+            collected,
+            cache: Vec::new(),
+            initial: computed::initial_style(),
+        })
+    }
+
+    /// Forgets every computed style (after a change to the DOM, the sheets, the element state or the viewport).
+    pub fn invalidate(&mut self) {
+        self.collected = self.styles.collect();
+        self.cache = Vec::new();
+    }
+
+    /// The computed style of `element`, computing its ancestors' first.
+    pub fn style<S: ElementState + Drop>(&mut self, dom: &Dom, element: NodeId, state: &S) -> Result<Style, Exception> {
+        // The element and its ancestor elements, root first.
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut at = Some(element);
+        let mut fuel = MAX_DEPTH + 2;
+        while let Some(n) = at {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            chain.push(n);
+            at = dom.parent_element(n)?;
+        }
+        chain.reverse();
+        let mut parent: Option<NodeId> = None;
+        for &n in chain.iter() {
+            if self.cached(n).is_none() {
+                let s = self.compute_one(dom, n, parent, state, None)?;
+                self.store(n, s);
+            }
+            parent = Some(n);
+        }
+        match self.cached(element) {
+            Some(s) => Ok(s.clone()),
+            None => Err(Exception::Corrupt),
+        }
+    }
+
+    /// The computed style of a pseudo-element of `element`.
+    pub fn pseudo_style<S: ElementState + Drop>(&mut self, dom: &Dom, element: NodeId, pseudo: PseudoElement, state: &S) -> Result<Style, Exception> {
+        let _ = self.style(dom, element, state)?;
+        self.compute_one(dom, element, Some(element), state, Some(pseudo))
+    }
+
+    fn cached(&self, n: NodeId) -> Option<&Style> {
+        if n < self.cache.len() {
+            match &self.cache[n] {
+                Some(s) => Some(s),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn store(&mut self, n: NodeId, s: Style) {
+        while self.cache.len() <= n {
+            self.cache.push(None);
+        }
+        if n < self.cache.len() {
+            self.cache[n] = Some(s);
+        }
+    }
+
+    /// The computed style of `element` (or its pseudo-element) given its parent's, which is computed already.
+    fn compute_one<S: ElementState + Drop>(&mut self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>) -> Result<Style, Exception> {
+        let quirks = self.styles.quirks;
+        let parent_style = match parent {
+            Some(p) => match self.cached(p) {
+                Some(s) => s.clone(),
+                None => self.initial.clone(),
+            },
+            None => self.initial.clone(),
+        };
+        let attribute = if pseudo.is_none() {
+            match dom.attribute_value(element, b"style")? {
+                Some(v) => Block::parse_text(&text::from_dom(&v), quirks),
+                None => Block::new(),
+            }
+        } else {
+            Block::new()
+        };
+        let hint_block = if pseudo.is_none() { hints::hints(dom, element, quirks)? } else { Block::new() };
+        let ua_extra = if pseudo.is_none() { th_centering(dom, element, &parent_style)? } else { Block::new() };
+        let parent_rtl = {
+            let d = crate::props::id_of(b"direction");
+            d < parent_style.values.len() && parent_style.values[d].is_keyword(b"rtl")
+        };
+        let parent_display = {
+            let d = crate::props::id_of(b"display");
+            if pseudo.is_some() {
+                None
+            } else if d < parent_style.values.len() && parent.is_some() {
+                Some(parent_style.values[d].clone())
+            } else {
+                None
+            }
+        };
+        let is_root = parent.is_none() && pseudo.is_none();
+        let viewport = self.viewport;
+        let collected = self.collected.clone();
+        let mut rtl = parent_rtl;
+        let mut style: Option<Style> = None;
+        let mut pass = 0;
+        while pass < 2 {
+            let el = Element { id: element, attribute: &attribute, hints: &hint_block, ua_extra: &ua_extra, rtl, pseudo };
+            let cascaded = self.styles.cascade(&collected, dom, state, &el)?;
+            let s = computed::compute(&cascaded, &parent_style, &viewport, is_root, parent_display.as_ref());
+            let d = crate::props::id_of(b"direction");
+            let own_rtl = d < s.values.len() && s.values[d].is_keyword(b"rtl");
+            style = Some(s);
+            if own_rtl == rtl {
+                break;
+            }
+            // The direction decides how logical properties map: cascade again with the element's own.
+            rtl = own_rtl;
+            pass += 1;
+        }
+        match style {
+            Some(s) => Ok(s),
+            None => Err(Exception::Corrupt),
+        }
+    }
+
+    /// `getComputedStyle(element).getPropertyValue(property)` with no layout: the resolved value.
+    pub fn get_computed_style<S: ElementState + Drop>(&mut self, dom: &Dom, element: NodeId, property: &[u32], state: &S) -> Result<Text, Exception> {
+        let s = self.style(dom, element, state)?;
+        Ok(computed::resolved_by_name(&s, property, &computed::NoLayout))
+    }
+}
+
+/// The user agent rule that centers `th` elements whose parent's computed text-align is its initial value (HTML
+/// Standard, "Tables"), which no selector can express.
+fn th_centering(dom: &Dom, element: NodeId, parent: &Style) -> Result<Block, Exception> {
+    if !dom.node(element)?.is_html_element(b"th") {
+        return Ok(Block::new());
+    }
+    let t = crate::props::id_of(b"text-align");
+    if t < parent.values.len() && parent.values[t].is_keyword(b"start") {
+        return Ok(Block::parse_text(&text::ascii(b"text-align: center"), false));
+    }
+    Ok(Block::new())
+}

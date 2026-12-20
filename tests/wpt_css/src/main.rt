@@ -1,0 +1,505 @@
+//! Runs the subtests of WPT's CSS parsing and computed-value helpers that tests/wpt_css/wpt_css_test.py sends, and
+//! answers whether each passes, checking what css/support/parsing-testcommon.js and computed-testcommon.js check.
+//!
+//! Each subtest is one frame of wire::frame on standard input: the helper (a byte: 0 test_valid_selector, 1
+//! test_invalid_selector, 2 test_valid_forgiving_selector, 3 test_valid_value, 4 test_invalid_value, 5
+//! test_valid_rule, 6 test_invalid_rule, 7 test_computed_value), the page's UTF-8 as a 4-byte big-endian length
+//! and its bytes, then the arguments: a 4-byte count, and for each a byte (0 for a string, 1 for an array of
+//! strings), a 4-byte count of strings, and each string as a 4-byte length and its UTF-8. Each answer is one frame
+//! on standard output: 1 for a pass or 0 for a failure, then the failure's message as UTF-8.
+//!
+//! The page is parsed into a document as navigation parses one, its scripts not run (their only effect is the
+//! helpers' calls, which this runs). A selector or value checked against "the element" uses `#target` when the
+//! page has one and a new `div` otherwise, as the helpers do.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use css::decl::Block;
+use css::document::Computer;
+use css::matching::Attributes;
+use css::props;
+use css::selector;
+use css::shorthand;
+use css::sheet::{List, Origin, Sheet};
+use css::supports;
+use css::text::{self, Num, Text};
+use dom::name::{self, DomString};
+use dom::node::{Dom, Exception, NodeId};
+use html::elements::Elements;
+use html::parser::{Parser, Yield};
+use std::os::linux;
+use std::vec::Vec;
+use wire::frame::{self, Frames};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const EINTR: isize = -4;
+
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(OUTPUT, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+/// A helper call's argument: a string or an array of strings.
+#[derive(Drop)]
+enum Arg {
+    One(Text),
+    Many(Vec<Text>),
+}
+
+impl Arg {
+    fn text(&self) -> Text {
+        match self {
+            Arg::One(t) => text::copy(t),
+            Arg::Many(v) => match v.first() {
+                Some(t) => text::copy(t),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// The permitted values: the string, or each of the array's.
+    fn all(&self) -> Vec<Text> {
+        match self {
+            Arg::One(t) => {
+                let mut out: Vec<Text> = Vec::new();
+                out.push(text::copy(t));
+                out
+            }
+            Arg::Many(v) => {
+                let mut out: Vec<Text> = Vec::new();
+                for t in v.iter() {
+                    out.push(text::copy(t));
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        if self.at < self.data.len() {
+            let b = self.data[self.at];
+            self.at += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn u32(&mut self) -> Option<usize> {
+        let mut v: usize = 0;
+        let mut k = 0;
+        while k < 4 {
+            v = (v << 8) | self.byte()? as usize;
+            k += 1;
+        }
+        Some(v)
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u32()?;
+        if self.at > self.data.len() || self.data.len() - self.at < n {
+            return None;
+        }
+        let out = &self.data[self.at..self.at + n];
+        self.at += n;
+        Some(out)
+    }
+}
+
+fn utf16(t: &[u32]) -> DomString {
+    text::to_dom(t)
+}
+
+fn concat(a: &[u32], b: &[u8]) -> Text {
+    let mut out = text::copy(a);
+    text::push_ascii(&mut out, b);
+    out
+}
+
+/// A message: `what` and the values, as testharness.js words a failed assertion.
+fn message(what: &[u8], expected: &[Text], actual: &[u32]) -> Text {
+    let mut out = text::ascii(what);
+    text::push_ascii(&mut out, b" expected ");
+    let mut first = true;
+    for e in expected.iter() {
+        if !first {
+            text::push_ascii(&mut out, b" or ");
+        }
+        first = false;
+        selector::write_string(&mut out, e);
+    }
+    text::push_ascii(&mut out, b" but got ");
+    selector::write_string(&mut out, actual);
+    out
+}
+
+fn contains(list: &[Text], t: &[u32]) -> bool {
+    for x in list.iter() {
+        if text::same(x, t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses the page into a new document.
+fn parse_page(dom: &mut Dom, page: &[u8]) -> Result<NodeId, Exception> {
+    let document = dom.create_document(true, b"text/html")?;
+    let mut parser = Parser::for_document(document, true);
+    let mut elements = Elements::new();
+    parser.feed(page);
+    parser.end();
+    let mut fuel = page.len() + 16;
+    while fuel > 0 {
+        fuel -= 1;
+        match parser.run(dom, &mut elements)? {
+            Yield::Done => {
+                elements.run_microtasks(dom, &[])?;
+                return Ok(document);
+            }
+            Yield::Script(_) => parser.script_done()?,
+            Yield::NeedInput => return Err(Exception::Corrupt),
+        }
+    }
+    Err(Exception::Corrupt)
+}
+
+/// insertRule(text, index) on an empty-or-not sheet's top list.
+fn insert(sheet: &mut Sheet, rule: &[u32]) -> Result<usize, Exception> {
+    sheet.insert_rule(List::Top, rule, 0)
+}
+
+fn first_rule_text(sheet: &Sheet, selector_text: bool) -> Text {
+    match sheet.top.first() {
+        Some(&i) => {
+            if selector_text { sheet.selector_text(i) } else { sheet.css_text(i) }
+        }
+        None => Vec::new(),
+    }
+}
+
+/// test_valid_selector: querySelector does not throw; insertRule and selectorText give a permitted serialization,
+/// which round-trips; CSS.supports(selector(...)) is true unless the selector is valid only as forgiving.
+fn valid_selector(sel: &[u32], permitted: &[Text], forgiving: bool) -> Result<(), Text> {
+    if selector::parse_text(sel).is_none() {
+        return Err(text::ascii(b"querySelector threw"));
+    }
+    let mut sheet = Sheet::empty(Origin::Author, false);
+    if insert(&mut sheet, &concat(sel, b"{}")).is_err() || sheet.top.len() != 1 {
+        return Err(text::ascii(b"insertRule threw or did not add one rule"));
+    }
+    let read = first_rule_text(&sheet, true);
+    if !contains(permitted, &read) {
+        return Err(message(b"serialization should be canonical", permitted, &read));
+    }
+    if sheet.delete_rule(List::Top, 0).is_err() || sheet.top.len() != 0 {
+        return Err(text::ascii(b"deleteRule failed"));
+    }
+    if insert(&mut sheet, &concat(&read, b"{}")).is_err() || sheet.top.len() != 1 {
+        return Err(text::ascii(b"insertRule of the serialization threw"));
+    }
+    let again = first_rule_text(&sheet, true);
+    if !text::same(&again, &read) {
+        let one = [read];
+        return Err(message(b"serialization should round-trip", &one, &again));
+    }
+    let mut condition = text::ascii(b"selector(");
+    text::push_all(&mut condition, sel);
+    condition.push(0x29);
+    if supports::supports_condition(&condition) != !forgiving {
+        return Err(text::ascii(b"CSS.supports() did not report the expected value"));
+    }
+    Ok(())
+}
+
+fn invalid_selector(sel: &[u32]) -> Result<(), Text> {
+    if selector::parse_text(sel).is_some() {
+        return Err(text::ascii(b"querySelector should throw a SyntaxError"));
+    }
+    let mut sheet = Sheet::empty(Origin::Author, false);
+    match insert(&mut sheet, &concat(sel, b"{}")) {
+        Err(Exception::Syntax) => Ok(()),
+        Err(_) => Err(text::ascii(b"insertRule threw something other than a SyntaxError")),
+        Ok(_) => Err(text::ascii(b"insertRule should throw a SyntaxError")),
+    }
+}
+
+/// The element the value helpers use: #target, or a new div.
+fn element(dom: &mut Dom, document: NodeId) -> Result<NodeId, Exception> {
+    match dom.get_element_by_id(document, &name::ascii(b"target"))? {
+        Some(t) => Ok(t),
+        None => dom.create_element(document, dom::name::Namespace::Html, None, name::ascii(b"div")),
+    }
+}
+
+fn style_block(dom: &Dom, e: NodeId) -> Result<Block, Exception> {
+    Ok(match dom.attribute_value(e, b"style")? {
+        Some(v) => Block::parse_text(&text::from_dom(&v), false),
+        None => Block::new(),
+    })
+}
+
+/// test_valid_value: setting the property gives a permitted serialization, which round-trips.
+fn valid_value(dom: &mut Dom, document: NodeId, property: &[u32], value: &[u32], permitted: &[Text]) -> Result<(), Text> {
+    let e = match element(dom, document) {
+        Ok(e) => e,
+        Err(_) => return Err(text::ascii(b"no element")),
+    };
+    let mut block = match style_block(dom, e) {
+        Ok(b) => b,
+        Err(_) => return Err(text::ascii(b"no style")),
+    };
+    let none: Text = Vec::new();
+    block.set_property(property, &none, &none, false);
+    block.set_property(property, value, &none, false);
+    let read = block.get_property_value(property);
+    if read.len() == 0 {
+        return Err(text::ascii(b"property should be set"));
+    }
+    if !contains(permitted, &read) {
+        return Err(message(b"serialization should be canonical", permitted, &read));
+    }
+    block.set_property(property, &read, &none, false);
+    let again = block.get_property_value(property);
+    if !text::same(&again, &read) {
+        let one = [read];
+        return Err(message(b"serialization should round-trip", &one, &again));
+    }
+    Ok(())
+}
+
+fn invalid_value(dom: &mut Dom, document: NodeId, property: &[u32], value: &[u32]) -> Result<(), Text> {
+    let e = match element(dom, document) {
+        Ok(e) => e,
+        Err(_) => return Err(text::ascii(b"no element")),
+    };
+    let mut block = match style_block(dom, e) {
+        Ok(b) => b,
+        Err(_) => return Err(text::ascii(b"no style")),
+    };
+    let none: Text = Vec::new();
+    block.set_property(property, &none, &none, false);
+    block.set_property(property, value, &none, false);
+    let read = block.get_property_value(property);
+    if read.len() != 0 {
+        let empty = [none];
+        return Err(message(b"assert_equals:", &empty, &read));
+    }
+    Ok(())
+}
+
+fn valid_rule(rule: &[u32], permitted: &[Text]) -> Result<(), Text> {
+    let mut sheet = Sheet::empty(Origin::Author, false);
+    if insert(&mut sheet, rule).is_err() || sheet.top.len() != 1 {
+        return Err(text::ascii(b"insertRule threw or did not add one rule"));
+    }
+    let read = first_rule_text(&sheet, false);
+    if !contains(permitted, &read) {
+        return Err(message(b"serialization should be canonical", permitted, &read));
+    }
+    if sheet.delete_rule(List::Top, 0).is_err() || sheet.top.len() != 0 {
+        return Err(text::ascii(b"deleteRule failed"));
+    }
+    if insert(&mut sheet, &read).is_err() || sheet.top.len() != 1 {
+        return Err(text::ascii(b"insertRule of the serialization threw"));
+    }
+    let again = first_rule_text(&sheet, false);
+    if !text::same(&again, &read) {
+        let one = [read];
+        return Err(message(b"serialization should round-trip", &one, &again));
+    }
+    Ok(())
+}
+
+fn invalid_rule(rule: &[u32]) -> Result<(), Text> {
+    let mut sheet = Sheet::empty(Origin::Author, false);
+    match insert(&mut sheet, rule) {
+        Err(Exception::Syntax) => Ok(()),
+        Err(_) => Err(text::ascii(b"insertRule threw something other than a SyntaxError")),
+        Ok(_) => Err(text::ascii(b"insertRule should throw a SyntaxError")),
+    }
+}
+
+/// Sets `property` to `value` in #target's style attribute (after clearing it), and reads the computed value.
+fn computed_after(dom: &mut Dom, document: NodeId, target: NodeId, property: &[u32], value: &[u32]) -> Result<Text, Exception> {
+    let mut block = style_block(dom, target)?;
+    let none: Text = Vec::new();
+    block.set_property(property, &none, &none, false);
+    block.set_property(property, value, &none, false);
+    dom.set_attribute(target, &name::ascii(b"style"), utf16(&block.css_text()))?;
+    let mut computer = Computer::new(dom, document, Num::of_int(800), Num::of_int(600))?;
+    computer.get_computed_style(dom, target, property, &Attributes::none())
+}
+
+fn computed_value(dom: &mut Dom, document: NodeId, property: &[u32], specified: &[u32], permitted: &[Text]) -> Result<(), Text> {
+    let target = match dom.get_element_by_id(document, &name::ascii(b"target")) {
+        Ok(Some(t)) => t,
+        _ => return Err(text::ascii(b"the page has no #target")),
+    };
+    if props::lookup(property).is_none() && shorthand::lookup(property).is_none() && !props::is_custom(property) {
+        return Err(text::ascii(b"the property is not supported in the computed style"));
+    }
+    if !supports::supports_property(property, specified) {
+        return Err(text::ascii(b"the value is not a supported value for the property"));
+    }
+    let read = match computed_after(dom, document, target, property, specified) {
+        Ok(r) => r,
+        Err(_) => return Err(text::ascii(b"computing the style failed")),
+    };
+    if !contains(permitted, &read) {
+        return Err(message(b"assert_equals:", permitted, &read));
+    }
+    if !text::same(&read, specified) {
+        let again = match computed_after(dom, document, target, property, &read) {
+            Ok(r) => r,
+            Err(_) => return Err(text::ascii(b"computing the style failed")),
+        };
+        if !text::same(&again, &read) {
+            let one = [read];
+            return Err(message(b"computed value should round-trip", &one, &again));
+        }
+    }
+    Ok(())
+}
+
+fn run(body: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader { data: body, at: 0 };
+    let helper = r.byte()?;
+    let page = r.bytes()?;
+    let count = r.u32()?;
+    let mut args: Vec<Arg> = Vec::new();
+    let mut k = 0;
+    while k < count {
+        let kind = r.byte()?;
+        let n = r.u32()?;
+        let mut strings: Vec<Text> = Vec::new();
+        let mut j = 0;
+        while j < n {
+            strings.push(text::from_utf8(r.bytes()?));
+            j += 1;
+        }
+        if kind == 0 {
+            args.push(Arg::One(strings.pop().unwrap_or(Vec::new())));
+        } else {
+            args.push(Arg::Many(strings));
+        }
+        k += 1;
+    }
+    let arg = |i: usize| -> Text {
+        match args.get(i) {
+            Some(a) => a.text(),
+            None => Vec::new(),
+        }
+    };
+    // The permitted serializations: argument `i`, or, if it is absent, argument `fallback`.
+    let permitted = |i: usize, fallback: usize| -> Vec<Text> {
+        match args.get(i) {
+            Some(a) => a.all(),
+            None => {
+                let mut out: Vec<Text> = Vec::new();
+                out.push(arg(fallback));
+                out
+            }
+        }
+    };
+    let mut dom = Dom::new();
+    let document = match parse_page(&mut dom, page) {
+        Ok(d) => d,
+        Err(_) => {
+            let mut out: Vec<u8> = Vec::new();
+            out.push(0);
+            out.extend_from_slice(b"the page did not parse");
+            return Some(out);
+        }
+    };
+    let result = match helper {
+        0 => valid_selector(&arg(0), &permitted(1, 0), false),
+        1 => invalid_selector(&arg(0)),
+        2 => valid_selector(&arg(0), &permitted(1, 0), true),
+        3 => valid_value(&mut dom, document, &arg(0), &arg(1), &permitted(2, 1)),
+        4 => invalid_value(&mut dom, document, &arg(0), &arg(1)),
+        5 => valid_rule(&arg(0), &permitted(1, 0)),
+        6 => invalid_rule(&arg(0)),
+        7 => computed_value(&mut dom, document, &arg(0), &arg(1), &permitted(2, 1)),
+        _ => Err(text::ascii(b"unknown helper")),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    match result {
+        Ok(()) => out.push(1),
+        Err(m) => {
+            out.push(0);
+            push_utf8(&mut out, &m);
+        }
+    }
+    Some(out)
+}
+
+fn push_utf8(out: &mut Vec<u8>, t: &[u32]) {
+    for &c in t.iter() {
+        let c = if c >= 0xD800 && c <= 0xDFFF || c > 0x10FFFF { 0xFFFD } else { c };
+        if c < 0x80 {
+            out.push(c as u8);
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else if c < 0x10000 {
+            out.push((0xE0 | (c >> 12)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        } else {
+            out.push((0xF0 | (c >> 18)) as u8);
+            out.push((0x80 | ((c >> 12) & 0x3F)) as u8);
+            out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            out.push((0x80 | (c & 0x3F)) as u8);
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut frames = Frames::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let got = linux::read(INPUT, &mut buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == 0 {
+            return if frames.between() { 0 } else { 2 };
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return 1;
+        }
+        if !frames.push(&buffer[..got as usize]) {
+            return 2;
+        }
+        while let Some(body) = frames.next() {
+            let Some(reply) = run(body.as_slice()) else { return 2 };
+            let Some(framed) = frame::frame(reply.as_slice()) else { return 2 };
+            if !write_all(framed.as_slice()) {
+                return 1;
+            }
+        }
+    }
+}
