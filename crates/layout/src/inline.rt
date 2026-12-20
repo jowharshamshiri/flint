@@ -7,8 +7,8 @@
 use crate::block::{Cb, Contents, Ctx, Floats, Strut};
 use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
 use crate::geom::{self, Rect};
-use crate::style::{BoxStyle, Display, Float, TabSize, TextAlign, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
-use crate::text::{Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
+use crate::style::{BoxStyle, Display, Float, TabSize, TextAlign, UnicodeBidi, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::text::{Base, Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
 use crate::tree::{self, BoxId, Content};
 use css::text::{self, Text};
 use css::values::Cv;
@@ -16,6 +16,17 @@ use std::vec::Vec;
 
 /// The object replacement character, which stands for an atomic inline in the paragraph text.
 const OBJECT: u32 = 0xFFFC;
+
+/// The bidi controls (UAX #9 §2) that inline boxes put around their content.
+const LRE: u32 = 0x202A;
+const RLE: u32 = 0x202B;
+const PDF: u32 = 0x202C;
+const LRO: u32 = 0x202D;
+const RLO: u32 = 0x202E;
+const LRI: u32 = 0x2066;
+const RLI: u32 = 0x2067;
+const FSI: u32 = 0x2068;
+const PDI: u32 = 0x2069;
 
 /// One element of an inline formatting context, in order.
 #[derive(Clone, Copy)]
@@ -58,6 +69,8 @@ struct Ifc {
     glyphs: Vec<Shaped>,
     /// By paragraph index: the bidi level.
     levels: Vec<u8>,
+    /// The bidi paragraphs, in order: the paragraph index each starts at, and whether it runs right to left.
+    paragraphs: Vec<(usize, bool)>,
     /// By paragraph index, for a preserved tab: the distance between its tab stops and the least advance it
     /// takes; empty when the paragraph has no tab.
     tabs: Vec<(i32, i32)>,
@@ -144,6 +157,18 @@ impl Ifc {
             advance = advance.saturating_add(t);
         }
         geom::clamp(advance)
+    }
+
+    /// Whether the bidi paragraph that holds code point `i` runs right to left; None in an empty paragraph text.
+    fn rtl_at(&self, i: usize) -> Option<bool> {
+        let mut rtl = None;
+        for &(start, r) in self.paragraphs.iter() {
+            if start > i {
+                return rtl;
+            }
+            rtl = Some(r);
+        }
+        rtl
     }
 
     /// The bidi level of code point `i`.
@@ -245,13 +270,20 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
     let mut last_space = true;
-    collect(ctx, id, &mut ifc, &mut last_space, 0);
     let container = ctx.style(id).clone();
-    let rtl = container.rtl;
-    resolve_levels(ctx, &mut ifc, rtl);
+    let (opening, closing) = container_controls(&container);
+    for &c in opening.iter() {
+        push_char(&mut ifc, c, id, false);
+    }
+    collect(ctx, id, &mut ifc, &mut last_space, 0);
+    for &c in closing.iter() {
+        push_char(&mut ifc, c, id, false);
+    }
+    resolve_levels(ctx, &mut ifc, &container);
     shape(ctx, &mut ifc, &container);
     let strut_metrics = style_metrics(ctx.fonts, &container);
     let (strut_a, strut_d) = leading_box(&strut_metrics, &container);
@@ -282,6 +314,12 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         let est = geom::add(strut_a, strut_d);
         let (mut l, mut r) = floats.band(left, right, line_y, est);
         let indent = if first_line { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
+        // The line runs in the direction of the bidi paragraph it starts in, which plaintext gives each paragraph.
+        let first = if at > 0 { Some(at) } else { next_index(&ifc, item) };
+        let rtl = match first {
+            Some(i) => ifc.rtl_at(i).unwrap_or(container.rtl),
+            None => container.rtl,
+        };
         // How far the line starts from the container's start content edge, where tab stops are measured from.
         let origin = geom::add(if rtl { geom::sub(right, r) } else { geom::sub(l, left) }, indent);
         let mut built = build_line(ctx, &mut ifc, item, at, geom::max(geom::sub(geom::sub(r, l), indent), 0), cb, line_y, floats, &mut deferred, &mut placed, origin, rtl, depth);
@@ -311,7 +349,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
             place_out_of_flow(ctx, id, &built, left, l, line_y);
             continue;
         }
-        let line = finish_line(ctx, id, &ifc, &mut built, &container, geom::add(l, if rtl { 0 } else { indent }), avail, line_y, strut_a, strut_d, left, depth);
+        let line = finish_line(ctx, id, &ifc, &mut built, &container, rtl, geom::add(l, if rtl { 0 } else { indent }), avail, line_y, strut_a, strut_d, left, depth);
         any_line = true;
         first_line = false;
         if baseline.is_none() {
@@ -347,12 +385,155 @@ fn zeros(n: usize) -> Vec<u8> {
     v
 }
 
-/// The bidi embedding level of each code point of the paragraph (UAX #9), whose base direction is rtl or not.
-fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, rtl: bool) {
-    ifc.levels = if any_rtl(&ifc.text) || rtl { ctx.fonts.levels(&ifc.text, rtl) } else { zeros(ifc.text.len()) };
-    while ifc.levels.len() < ifc.text.len() {
-        ifc.levels.push(0);
+/// Resolves the bidi embedding level of each code point (UAX #9) one bidi paragraph at a time: a forced line
+/// break, a preserved newline or a <br>, ends one (CSS Writing Modes 3 §2.4.1), and the next starts with the
+/// controls of the container and of the inline boxes open across the break again. A paragraph's base direction
+/// is the container's, or with unicode-bidi: plaintext that of its first strong character. Records where each
+/// paragraph starts and whether it runs right to left.
+fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
+    let base = match cs.unicode_bidi {
+        UnicodeBidi::Plaintext => Base::Auto,
+        _ => if cs.rtl { Base::Rtl } else { Base::Ltr },
+    };
+    let (wrap, _) = container_controls(cs);
+    // Each paragraph's start, and the controls it starts with.
+    let mut starts: Vec<(usize, Vec<u32>)> = Vec::new();
+    starts.push((0, Vec::new()));
+    let mut open: Vec<BoxId> = Vec::new();
+    let items = ifc.items.clone();
+    for it in items.iter() {
+        match *it {
+            Item::Open(b) => open.push(b),
+            Item::Close(_) => {
+                open.pop();
+            }
+            Item::Text { start, end, .. } => {
+                let mut i = start;
+                while i < end {
+                    if ifc.ch(i) == 0x0A {
+                        starts.push((i.saturating_add(1), reopening(ctx, &wrap, &open)));
+                    }
+                    i += 1;
+                }
+            }
+            Item::Break { at, .. } => starts.push((at, reopening(ctx, &wrap, &open))),
+            _ => {}
+        }
     }
+    ifc.levels = zeros(ifc.text.len());
+    ifc.paragraphs = Vec::new();
+    let mut k = 0;
+    while k < starts.len() {
+        let p0 = match starts.get(k) {
+            Some(s) => s.0,
+            None => break,
+        };
+        let p1 = match starts.get(k.saturating_add(1)) {
+            Some(s) => geom::min_usize(s.0, ifc.text.len()),
+            None => ifc.text.len(),
+        };
+        if p0 < p1 {
+            let mut input: Vec<u32> = match starts.get(k) {
+                Some(s) => s.1.clone(),
+                None => Vec::new(),
+            };
+            let skip = input.len();
+            for &c in ifc.span(p0, p1).iter() {
+                input.push(c);
+            }
+            let rtl_base = match base {
+                Base::Rtl => true,
+                _ => false,
+            };
+            let (level, levels) = if any_rtl(&input) || rtl_base { ctx.fonts.levels(&input, base) } else { (0, zeros(input.len())) };
+            ifc.paragraphs.push((p0, level % 2 == 1));
+            let count = p1 - p0;
+            let mut j = 0;
+            while j < count {
+                let l = match levels.get(skip.saturating_add(j)) {
+                    Some(l) => *l,
+                    None => level,
+                };
+                if let Some(e) = ifc.levels.get_mut(p0.saturating_add(j)) {
+                    *e = l;
+                }
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+}
+
+/// The controls a bidi paragraph that starts inside the inline boxes `open` (outermost first) starts with: the
+/// container's `wrap`, then each box's opening controls.
+fn reopening<F: Fonts + Drop>(ctx: &Ctx<F>, wrap: &[u32], open: &[BoxId]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for &c in wrap.iter() {
+        out.push(c);
+    }
+    for &b in open.iter() {
+        let (opening, _) = box_controls(ctx.style(b));
+        for &c in opening.iter() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The bidi controls an inline box with style `s` puts before and after its content (CSS Writing Modes 3
+/// §2.4.2): an embedding, isolation or override in its direction, both for isolate-override, or a first-strong
+/// isolation for plaintext.
+fn box_controls(s: &BoxStyle) -> (Vec<u32>, Vec<u32>) {
+    let mut opening: Vec<u32> = Vec::new();
+    let mut closing: Vec<u32> = Vec::new();
+    match s.unicode_bidi {
+        UnicodeBidi::Normal => {}
+        UnicodeBidi::Embed => {
+            opening.push(if s.rtl { RLE } else { LRE });
+            closing.push(PDF);
+        }
+        UnicodeBidi::Isolate => {
+            opening.push(if s.rtl { RLI } else { LRI });
+            closing.push(PDI);
+        }
+        UnicodeBidi::BidiOverride => {
+            opening.push(if s.rtl { RLO } else { LRO });
+            closing.push(PDF);
+        }
+        UnicodeBidi::IsolateOverride => {
+            opening.push(if s.rtl { RLI } else { LRI });
+            opening.push(if s.rtl { RLO } else { LRO });
+            closing.push(PDF);
+            closing.push(PDI);
+        }
+        UnicodeBidi::Plaintext => {
+            opening.push(FSI);
+            closing.push(PDI);
+        }
+    }
+    (opening, closing)
+}
+
+/// The controls a block container with style `s` puts around all its inline content: an override in its
+/// direction for bidi-override and isolate-override (CSS Writing Modes 3 §2.4.2). A block container is a bidi
+/// paragraph of its own already, so embed and isolate add nothing, and plaintext chooses each paragraph's base
+/// direction instead.
+fn container_controls(s: &BoxStyle) -> (Vec<u32>, Vec<u32>) {
+    let mut opening: Vec<u32> = Vec::new();
+    let mut closing: Vec<u32> = Vec::new();
+    match s.unicode_bidi {
+        UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => {
+            opening.push(if s.rtl { RLO } else { LRO });
+            closing.push(PDF);
+        }
+        _ => {}
+    }
+    (opening, closing)
+}
+
+/// Whether `c` is one of the bidi controls that inline boxes put around their content.
+fn is_bidi_control(c: u32) -> bool {
+    (c >= LRE && c <= RLO) || (c >= LRI && c <= PDI)
 }
 
 /// Whether the text has a code point of a right-to-left script or a bidi control.
@@ -418,7 +599,14 @@ fn collect<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, ifc: &mut Ifc, last_spa
             continue;
         }
         ifc.items.push(Item::Open(k));
+        let (opening, closing) = box_controls(&s);
+        for &c in opening.iter() {
+            push_char(ifc, c, k, false);
+        }
         collect(ctx, k, ifc, last_space, depth + 1);
+        for &c in closing.iter() {
+            push_char(ifc, c, k, false);
+        }
         ifc.items.push(Item::Close(k));
     }
 }
@@ -635,6 +823,27 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
                     }
                 }
             }
+        }
+        i += 1;
+    }
+    // The bidi controls around inline boxes are in no text item, so a line cannot end before one: a break
+    // opportunity there goes to the character after it.
+    let mut i = 0;
+    while i < n {
+        if is_bidi_control(ifc.ch(i)) {
+            let b = ifc.brk(i);
+            let moves = match b {
+                Break::None => false,
+                Break::Allowed => match ifc.brk(i.saturating_add(1)) {
+                    Break::None => true,
+                    _ => false,
+                },
+                Break::Mandatory => true,
+            };
+            if moves {
+                ifc.set_brk(i.saturating_add(1), b);
+            }
+            ifc.set_brk(i, Break::None);
         }
         i += 1;
     }
@@ -1197,6 +1406,7 @@ fn finish_line<F: Fonts + Drop>(
     ifc: &Ifc,
     built: &mut Built,
     cs: &BoxStyle,
+    rtl: bool,
     left: i32,
     avail: i32,
     line_y: i32,
@@ -1254,12 +1464,12 @@ fn finish_line<F: Fonts + Drop>(
     let last = !built.forced && built.next_item >= ifc.items.len();
     let extra = geom::max(geom::sub(avail, used), 0);
     let align = match cs.text_align {
-        TextAlign::Start => if cs.rtl { 2 } else { 0 },
-        TextAlign::End => if cs.rtl { 0 } else { 2 },
+        TextAlign::Start => if rtl { 2 } else { 0 },
+        TextAlign::End => if rtl { 0 } else { 2 },
         TextAlign::Left => 0,
         TextAlign::Right => 2,
         TextAlign::Center => 1,
-        TextAlign::Justify => if last || built.forced { if cs.rtl { 2 } else { 0 } } else { 3 },
+        TextAlign::Justify => if last || built.forced { if rtl { 2 } else { 0 } } else { 3 },
     };
     let offset = match align {
         1 => extra / 2,
@@ -1795,13 +2005,20 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         breaks: Vec::new(),
         glyphs: Vec::new(),
         levels: Vec::new(),
+        paragraphs: Vec::new(),
         tabs: Vec::new(),
     };
     let mut last_space = true;
-    collect(ctx, id, &mut ifc, &mut last_space, 0);
-    let rtl = ctx.style(id).rtl;
-    resolve_levels(ctx, &mut ifc, rtl);
     let cs = ctx.style(id).clone();
+    let (opening, closing) = container_controls(&cs);
+    for &c in opening.iter() {
+        push_char(&mut ifc, c, id, false);
+    }
+    collect(ctx, id, &mut ifc, &mut last_space, 0);
+    for &c in closing.iter() {
+        push_char(&mut ifc, c, id, false);
+    }
+    resolve_levels(ctx, &mut ifc, &cs);
     shape(ctx, &mut ifc, &cs);
     let mut min: i64 = 0;
     let mut max: i64 = 0;
