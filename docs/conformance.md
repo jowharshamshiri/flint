@@ -243,6 +243,8 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
 | `post-es2026-normative-dataview-out-of-bounds` | the same | 6, below |
 | `post-es2026-normative-sort-length-1` | the same | 1, below |
+| `post-es2026-normative-promise-try-wrap` | the same | 2, below |
+| `implementation-extension-caller` | §5: ECMA-262 2026 edition | 23, below |
 
 ### Cases of a later edition
 
@@ -255,6 +257,16 @@ its exact path. A case that the 2026 text supports is in the profile whatever it
 | `post-es2026-normative-iterator-limit` | §27.1.3.3.11 `Iterator.prototype.take`, §27.1.3.3.2 `Iterator.prototype.drop`: a RangeError only for NaN or a negative limit | #3776, merged 2026-08-21: a RangeError also for a finite limit above 2⁵³ − 1 | `limit-rangeerror.js`, `argument-effect-order.js` and `argument-validation-failure-closes-underlying.js` of `test/built-ins/Iterator/prototype/take/` and `drop/` |
 | `post-es2026-normative-dataview-out-of-bounds` | §25.3.4.2 `get DataView.prototype.byteLength`, §25.3.4.3 `get DataView.prototype.byteOffset`: a TypeError for an out-of-bounds view | #3972, merged 2026-10-31: +0 for an out-of-bounds view | `detached-buffer.js`, `resizable-array-buffer-auto.js` and `resizable-array-buffer-fixed.js` of `test/built-ins/DataView/prototype/byteLength/` and `byteOffset/` |
 | `post-es2026-normative-sort-length-1` | §23.1.3.30 `Array.prototype.sort`: SortIndexedProperties reads index 0 and the sort writes it back | #4103, merged 2026-12-17: an object of length 1 has no index read or written | `test/built-ins/Array/prototype/sort/precise-length-1-no-access.js` |
+| `post-es2026-normative-promise-try-wrap` | §27.2.4.8 `Promise.try`: the callback's value resolves a new capability of the constructor, whose promise is returned | #3883, merged 2026-08-28: PromiseResolve of the value, so a promise of the constructor comes back as it is | `avoids-wrap.js` and `avoids-wrap-for-subclass.js` of `test/built-ins/Promise/try/` |
+
+### Implementation extensions
+
+A case that needs an extension the 2026 text leaves to the implementation and does not define, which Flint does not
+add, is excluded by the Test262 feature that marks it.
+
+| Exclusion | ES2026 text | The cases |
+|---|---|---|
+| `implementation-extension-caller` | §10.2.4 and §20.2.3: %Function.prototype% has `caller` and `arguments` accessors that are %ThrowTypeError%; §17.1 only constrains an own `caller` that an implementation adds. Flint adds none, so `f.caller` throws. | The 23 tests with the `caller` feature: `test/built-ins/Function/15.3.5.4_2-Ngs.js` for N of 12, 14 and 75 to 93, and `test/language/arguments-object/10.6-13-a-2.js`, `10.6-13-a-3.js` |
 
 ### Running
 
