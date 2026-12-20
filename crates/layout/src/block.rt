@@ -5,11 +5,13 @@
 //! above it have collapsed, so a block is laid out from a cursor (the bottom edge of what came before) and the
 //! margins pending after it (a `Strut`); the position resolves where the first content that stops collapsing is.
 
+use crate::align::Pos;
 use crate::frag::{Geometry, Layout};
 use crate::geom::{self, Rect};
 use crate::inline;
 use crate::intrinsic;
 use crate::style::{BoxStyle, Clear, Display, Float, Len, Overflow, Position, BOTTOM, LEFT, RIGHT, TOP};
+use crate::flex;
 use crate::table;
 use crate::text::Fonts;
 use crate::tree::{self, BoxId, Content, Tree};
@@ -159,14 +161,17 @@ impl Floats {
     }
 }
 
-/// The left border edge of an absolutely positioned box `w` wide inside its borders and paddings `frame_w` with
-/// neither 'left' nor 'right': its left margin edge at static position `x`, or in a right-to-left static-position
-/// containing block its right margin edge (CSS 2 §10.3.7).
-fn from_static(x: i32, rtl: bool, margin: &[i32; 4], w: i32, frame_w: i32) -> i32 {
-    if rtl {
-        geom::sub(geom::sub(geom::sub(x, margin[RIGHT]), w), frame_w)
+
+/// Where the margin box of pending box `p`, `size` long, starts at its CSS 2 static position along x
+/// (`horizontal`) or y: its left margin edge there, or its right one in a right-to-left static-position containing
+/// block (CSS 2 §10.3.7).
+fn unaligned_static(p: &Pending, horizontal: bool, size: i32) -> i32 {
+    if !horizontal {
+        p.dy
+    } else if p.rtl {
+        geom::sub(p.dx, size)
     } else {
-        geom::add(x, margin[LEFT])
+        p.dx
     }
 }
 
@@ -232,8 +237,30 @@ pub struct Cb {
     pub height: Option<i32>,
 }
 
+/// Where the static position of an absolutely positioned child of a flex or grid container goes: aligned as if it
+/// were the container's sole item (CSS Flexbox 1 §4.1, CSS Grid 2 §9.3), its margin box at the start (0), center
+/// (1) or end (2) of the container's content box along each physical axis.
+#[derive(Clone, Copy)]
+pub struct StaticAlign {
+    pub x: u8,
+    pub y: u8,
+}
+
+/// The grid area that is the containing block of an absolutely positioned child of a grid container that is its
+/// containing block (CSS Grid 2 §9.1): each edge's offset from the container's content box's top left, or None
+/// for the padding edge (an auto line).
+#[derive(Clone, Copy)]
+pub struct GridArea {
+    pub x0: Option<i32>,
+    pub y0: Option<i32>,
+    pub x1: Option<i32>,
+    pub y1: Option<i32>,
+}
+
 /// An absolutely positioned box waiting for its containing block to be laid out: the box, its containing block,
-/// its parent, and its static position, which moves when its parent is moved.
+/// its parent, and its static position, which moves when its parent is moved, with how it is aligned if its
+/// parent is a flex or grid container, and the grid area its containing block is if its parent is a grid
+/// container that is its containing block.
 #[derive(Clone, Copy)]
 struct Pending {
     id: BoxId,
@@ -244,6 +271,30 @@ struct Pending {
     /// The static position is where the box's right margin edge goes, as in a right-to-left static-position
     /// containing block; else its left.
     rtl: bool,
+    align: Option<StaticAlign>,
+    area: Option<GridArea>,
+}
+
+/// Where a margin box `size` long starts when aligned by `how` (0 start, 1 center, 2 end) in `room` from `start`.
+fn aligned(start: i32, room: i32, size: i32, how: u8) -> i32 {
+    let free = geom::sub(room, size);
+    match how {
+        1 => geom::add(start, free / 2),
+        2 => geom::add(start, free),
+        _ => start,
+    }
+}
+
+/// How `Ctx::root_box` decides a box's content height.
+#[derive(Clone, Copy)]
+pub enum HeightRule {
+    /// As the box's style says: its height, else its content's, within its min and max heights.
+    Style,
+    /// Its content's (or its aspect ratio's), whatever its style says: a flex item's content size.
+    Content,
+    /// This content height, which a flex or grid container has resolved, and against which percentages inside
+    /// resolve.
+    Exact(i32),
 }
 
 /// What laying out a block-level box in flow gives its parent.
@@ -307,6 +358,8 @@ pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i
             let _ = placed;
         }
         ctx.finish_positioned(None, 0);
+        crate::sticky::apply(&mut ctx);
+        crate::ellipsis::apply(&mut ctx);
         let mut page = viewport;
         if let Some(g) = ctx.geometry(root) {
             page.x1 = geom::max(page.x1, g.overflow.x1);
@@ -634,7 +687,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         } else {
             child_strut.with(margin[BOTTOM])
         };
-        if s.is_positioned() {
+        if s.is_positioned() || crate::matrix::has(self.tree, id) {
             self.finish_positioned(Some(id), depth);
         }
         self.relative(id, cb);
@@ -667,6 +720,8 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 let r = table::layout(self, id, cb, y, depth);
                 return Contents { bottom: r.0, strut: Strut::NONE, resolved: Some(y), baseline: r.1, last_baseline: r.1 };
             }
+            Display::Flex | Display::InlineFlex => return flex::layout(self, id, cb, y, depth),
+            Display::Grid | Display::InlineGrid => return crate::grid::layout(self, id, cb, y, depth),
             _ => {}
         }
         let mut inline_content = false;
@@ -676,6 +731,10 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
         }
         if inline_content {
+            // A box laid out again (a flex item, measured before it is placed) replaces its line boxes.
+            if let Some(l) = self.out.lines.get_mut(id) {
+                l.clear();
+            }
             return inline::lines(self, id, cb, y, strut, open, floats, depth);
         }
         let mut cursor = y;
@@ -848,7 +907,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     fn measure_height(&mut self, id: BoxId, cb: &Cb, width: i32, depth: usize) -> i32 {
         let runs = self.out.runs.len();
         let pending = self.pending.len();
-        let h = self.root_box(id, cb, 0, 0, width, depth);
+        let h = self.root_box(id, cb, 0, 0, width, HeightRule::Style, depth);
         self.out.runs.truncate(runs);
         self.pending.truncate(pending);
         let mut stack: Vec<BoxId> = Vec::new();
@@ -1048,6 +1107,12 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     pub fn keyword_width(&mut self, id: BoxId, k: &[u32], cb_width: i32, frame: i32) -> i32 {
         let (m, _, _) = self.edges(id, cb_width);
         let room = geom::max(geom::sub(geom::sub(geom::sub(cb_width, m[LEFT]), m[RIGHT]), frame), 0);
+        self.keyword_width_in(id, k, room)
+    }
+
+    /// The content width sizing keyword `k` gives box `id` with `room` for its content box: its min-content or
+    /// max-content width, fit-content's min(max-content, max(min-content, room)), or stretch's room.
+    pub fn keyword_width_in(&mut self, id: BoxId, k: &[u32], room: i32) -> i32 {
         if css::text::is(k, b"stretch") {
             return room;
         }
@@ -1329,10 +1394,10 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         (min, max)
     }
 
-    /// Lays out a box that establishes its own formatting context with its border box's top left at `(x, y)` and
-    /// content width `width`; returns its border-box height. Used for floats, inline blocks, table cells and
-    /// positioned boxes, whose widths their own rules give.
-    pub fn root_box(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, depth: usize) -> i32 {
+    /// Lays out a box that establishes its own formatting context with its border box's top left at `(x, y)`,
+    /// content width `width` and the content height `rule` decides; returns its border-box height. Used for floats,
+    /// inline blocks, table cells, positioned boxes and flex and grid items, whose widths their own rules give.
+    pub fn root_box(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, rule: HeightRule, depth: usize) -> i32 {
         if depth >= tree::MAX_DEPTH {
             return 0;
         }
@@ -1340,9 +1405,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let s = self.style(id).clone();
         let (margin, border, padding) = self.edges(id, cb.width);
         let quirk_cb = self.quirk_cb(id, &s, cb);
-        let height_spec = match self.imposed {
-            Some((c, h, Imposed::Height)) if c == id => Some(h),
-            _ => self.specified_height(id, &s, &quirk_cb, &border, &padding),
+        let height_spec = match (self.imposed, rule) {
+            (Some((c, h, Imposed::Height)), _) if c == id => Some(h),
+            (_, HeightRule::Style) => self.specified_height(id, &s, &quirk_cb, &border, &padding),
+            (_, HeightRule::Content) => None,
+            (_, HeightRule::Exact(h)) => Some(geom::max(h, 0)),
         };
         // A table's captions, in its wrapper box, above and below its border box (CSS 2 §17.4).
         let table_box = is_table_box(s.display);
@@ -1355,10 +1422,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let content_y = geom::add(geom::add(y, border[TOP]), padding[TOP]);
         // Percentages inside resolve against the used height, within min-height and max-height (CSS 2 §10.5), or
         // in a cell's second pass against its used height.
-        let used_spec = match (self.imposed, height_spec) {
-            (Some((c, h, _)), _) if c == id => Some(h),
-            (_, Some(h)) => Some(self.clamp_height(&s, h, h, cb, &border, &padding)),
-            _ => self.ratio_height(id, &s, width, cb, &border, &padding),
+        let used_spec = match (self.imposed, height_spec, rule) {
+            (Some((c, h, _)), _, _) if c == id => Some(h),
+            (_, Some(h), HeightRule::Exact(_)) => Some(h),
+            (_, Some(h), _) => Some(self.clamp_height(&s, h, h, cb, &border, &padding)),
+            (_, None, _) => self.ratio_height(id, &s, width, cb, &border, &padding),
         };
         let inner = Cb { x: content_x, y: content_y, width, height: used_spec };
         let mut floats = Floats::new();
@@ -1402,7 +1470,9 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 (None, None) => natural,
             },
         };
-        h = self.clamp_height(&s, h, natural, cb, &border, &padding);
+        if let HeightRule::Style = rule {
+            h = self.clamp_height(&s, h, natural, cb, &border, &padding);
+        }
         if is_cell || is_table_box(s.display) {
             // max-height does not cut a table cell or a table, which is as tall as its content at least.
             h = geom::max(h, natural);
@@ -1423,7 +1493,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         g.overflow = g.border_box;
         self.set_geometry(id, g);
         self.narrow_table(id);
-        if s.is_positioned() {
+        if s.is_positioned() || crate::matrix::has(self.tree, id) {
             self.finish_positioned(Some(id), depth);
         }
         self.grow_overflow(id);
@@ -1471,9 +1541,15 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         Some(self.clamp_height(s, h, h, cb, border, padding))
     }
 
-    /// The content height that `ratio` gives a content width, in the box that `box-sizing` names.
+    /// Whether a box's aspect ratio relates its border box: only `aspect-ratio`'s own ratio, without `auto`, under
+    /// `box-sizing: border-box`; a natural ratio and `auto <ratio>` relate the content box (CSS Sizing 4 §5.1).
+    pub fn ratio_on_border_box(s: &BoxStyle) -> bool {
+        s.border_box_sizing && s.aspect_ratio.is_some() && !s.aspect_auto
+    }
+
+    /// The content height that `ratio` gives a content width, in the box `ratio_on_border_box` names.
     pub fn height_from_ratio(s: &BoxStyle, ratio: (i64, i64), width: i32, frame_w: i32, frame_h: i32) -> i32 {
-        if s.border_box_sizing {
+        if Ctx::<F>::ratio_on_border_box(s) {
             let bw = width as i64 + frame_w as i64;
             geom::max(geom::clamp(geom::muldiv(bw, ratio.1, ratio.0).saturating_sub(frame_h as i64)), 0)
         } else {
@@ -1481,9 +1557,9 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         }
     }
 
-    /// The content width that `ratio` gives a content height, in the box that `box-sizing` names.
+    /// The content width that `ratio` gives a content height, in the box `ratio_on_border_box` names.
     pub fn width_from_ratio(s: &BoxStyle, ratio: (i64, i64), height: i32, frame_w: i32, frame_h: i32) -> i32 {
-        if s.border_box_sizing {
+        if Ctx::<F>::ratio_on_border_box(s) {
             let bh = height as i64 + frame_h as i64;
             geom::max(geom::clamp(geom::muldiv(bh, ratio.0, ratio.1).saturating_sub(frame_w as i64)), 0)
         } else {
@@ -1794,7 +1870,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             top = geom::max(top, c);
         }
         // Lay out at the origin first to learn the height, then move it into place.
-        let h = self.root_box(id, cb, 0, 0, width, depth);
+        let h = self.root_box(id, cb, 0, 0, width, HeightRule::Style, depth);
         let outer_h = geom::add(geom::add(h, margin[TOP]), margin[BOTTOM]);
         let left = match s.float {
             Float::Right => false,
@@ -1816,15 +1892,24 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     /// Records absolutely positioned box `id`, whose parent is `parent`, with its static position `(x, y)`.
     pub fn defer_positioned(&mut self, id: BoxId, parent: BoxId, x: i32, y: i32, rtl: bool) {
         let cb = self.positioned_cb(id);
-        self.pending.push(Pending { id, cb, parent, dx: x, dy: y, rtl });
+        self.pending.push(Pending { id, cb, parent, dx: x, dy: y, rtl, align: None, area: None });
     }
 
-    /// The box that is `id`'s containing block for absolute positioning: the nearest positioned ancestor, or None
-    /// for the initial containing block (and for fixed positioning, the viewport).
+    /// Records absolutely positioned box `id`, a child of flex or grid container `parent`, whose static position
+    /// `align` gives; `area` is its grid area, which is its containing block if `parent` is.
+    pub fn defer_positioned_aligned(&mut self, id: BoxId, parent: BoxId, align: StaticAlign, area: Option<GridArea>) {
+        let cb = self.positioned_cb(id);
+        self.pending.push(Pending { id, cb, parent, dx: 0, dy: 0, rtl: false, align: Some(align), area });
+    }
+
+    /// The box that is `id`'s containing block for absolute positioning: the nearest positioned or transformed
+    /// ancestor, or None for the initial containing block; for fixed positioning, the nearest transformed ancestor,
+    /// or None for the viewport (CSS Transforms 1 §2).
     fn positioned_cb(&self, id: BoxId) -> Option<BoxId> {
-        if let Position::Fixed = self.style(id).position {
-            return None;
-        }
+        let fixed = match self.style(id).position {
+            Position::Fixed => true,
+            _ => false,
+        };
         let mut at = self.tree.parent_of(id);
         let mut fuel = tree::MAX_DEPTH;
         while let Some(p) = at {
@@ -1832,7 +1917,8 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 return None;
             }
             fuel -= 1;
-            if self.style(p).is_positioned() {
+            let ps = self.style(p);
+            if crate::matrix::has(self.tree, p) || !fixed && ps.is_positioned() {
                 return Some(p);
             }
             at = self.tree.parent_of(p);
@@ -1878,9 +1964,36 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     fn absolute(&mut self, p: Pending, depth: usize) {
         let id = p.id;
         let s = self.style(id).clone();
+        // A grid container that is the containing block of its own child: the child's grid area, which is also
+        // where its static position aligns.
+        let mut grid_area: Option<Rect> = None;
         let area = match p.cb {
             Some(c) => match self.geometry(c) {
-                Some(g) => g.padding_box(),
+                Some(g) => {
+                    let pad = g.padding_box();
+                    let content = g.content_box();
+                    match p.area {
+                        Some(a) => {
+                            if c == p.parent {
+                                let r = Rect {
+                                    x0: match a.x0 { Some(v) => geom::add(content.x0, v), None => pad.x0 },
+                                    y0: match a.y0 { Some(v) => geom::add(content.y0, v), None => pad.y0 },
+                                    x1: match a.x1 { Some(v) => geom::add(content.x0, v), None => pad.x1 },
+                                    y1: match a.y1 { Some(v) => geom::add(content.y0, v), None => pad.y1 },
+                                };
+                                // With a line, the area is where the static position aligns; with none, the content box
+                                // (CSS Grid 2 §9.3).
+                                if a.x0.is_some() || a.x1.is_some() || a.y0.is_some() || a.y1.is_some() {
+                                    grid_area = Some(r);
+                                }
+                                r
+                            } else {
+                                pad
+                            }
+                        }
+                        None => pad,
+                    }
+                }
                 None => self.out.viewport,
             },
             None => self.out.viewport,
@@ -1897,12 +2010,22 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         // Horizontal (CSS 2 §10.3.7).
         let specified_w = match self.tree.replaced_of(id) {
             Some(r) => Some(self.replaced_width(id, &s, r, &cb, frame_w)),
-            None => match self.content_width(id, &s, cb.width, frame_w) {
-                Some(w) => Some(self.clamp_width(id, &s, w, cb.width, frame_w)),
-                None => None,
+            None => match &s.width {
+                // A sizing keyword's room is the inset-modified containing block, at least empty (CSS Positioned
+                // Layout 3 §3.5.2), less the box's margins, borders and paddings.
+                Len::Intrinsic(k) => {
+                    let imcb = geom::max(geom::sub(geom::sub(cb.width, left.unwrap_or(0)), right.unwrap_or(0)), 0);
+                    let room = geom::max(geom::sub(geom::sub(geom::sub(imcb, margin[LEFT]), margin[RIGHT]), frame_w), 0);
+                    let w = self.keyword_width_in(id, k, room);
+                    Some(self.clamp_width(id, &s, w, cb.width, frame_w))
+                }
+                _ => match self.content_width(id, &s, cb.width, frame_w) {
+                    Some(w) => Some(self.clamp_width(id, &s, w, cb.width, frame_w)),
+                    None => None,
+                },
             },
         };
-        let static_x = p.dx;
+        let margins_w = geom::add(margin[LEFT], margin[RIGHT]);
         let (x, width) = match (left, specified_w, right) {
             (Some(l), Some(w), Some(r)) => {
                 let rest = geom::sub(geom::sub(geom::sub(geom::sub(cb.width, l), r), w), frame_w);
@@ -1917,13 +2040,22 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 } else if s.margin[RIGHT].is_auto() {
                     margin[RIGHT] = geom::sub(rest, margin[LEFT]);
                 }
-                (geom::add(geom::add(cb.x, l), margin[LEFT]), w)
+                // Without auto margins, the self-alignment places the box in the inset-modified containing block.
+                let x = match self.inset_alignment(&p, &s, true) {
+                    Some(how) => {
+                        let room = geom::sub(geom::sub(cb.width, l), r);
+                        let size = geom::add(geom::add(w, frame_w), geom::add(margin[LEFT], margin[RIGHT]));
+                        geom::add(aligned(geom::add(cb.x, l), room, size, how), margin[LEFT])
+                    }
+                    None => geom::add(geom::add(cb.x, l), margin[LEFT]),
+                };
+                (x, w)
             }
             (l, Some(w), r) => {
                 let x = match (l, r) {
                     (Some(l), _) => geom::add(geom::add(cb.x, l), margin[LEFT]),
                     (None, Some(r)) => geom::sub(geom::sub(geom::sub(geom::sub(geom::add(cb.x, cb.width), r), margin[RIGHT]), w), frame_w),
-                    (None, None) => from_static(static_x, p.rtl, &margin, w, frame_w),
+                    (None, None) => geom::add(self.static_start(&p, grid_area, true, geom::add(geom::add(w, frame_w), margins_w)), margin[LEFT]),
                 };
                 (x, w)
             }
@@ -1937,7 +2069,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 let x = match (l, r) {
                     (Some(l), _) => geom::add(geom::add(cb.x, l), margin[LEFT]),
                     (None, Some(r)) => geom::sub(geom::sub(geom::sub(geom::sub(geom::add(cb.x, cb.width), r), margin[RIGHT]), w), frame_w),
-                    (None, None) => from_static(static_x, p.rtl, &margin, w, frame_w),
+                    (None, None) => geom::add(self.static_start(&p, grid_area, true, geom::add(geom::add(w, frame_w), margins_w)), margin[LEFT]),
                 };
                 (x, w)
             }
@@ -1946,7 +2078,6 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         // room between them, its auto margins 0, and lays out its content with that height; otherwise it lays out
         // at the static position to learn its height, and with top, height and bottom all set, its auto margins
         // take what is left, in equal parts when both are.
-        let static_y = p.dy;
         let cb_h = cb.height.unwrap_or(0);
         let stretches = top.is_some() && bottom.is_some() && s.height.is_auto() && self.tree.replaced_of(id).is_none();
         if stretches {
@@ -1955,14 +2086,14 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             let target = self.clamp_height(&s, room, room, &cb, &border, &padding);
             self.imposed = Some((id, target, Imposed::Height));
         }
-        let h = self.root_box(id, &cb, x, 0, width, depth);
+        let h = self.root_box(id, &cb, x, 0, width, HeightRule::Style, depth);
         if stretches {
             self.imposed = None;
         }
+        let auto_t = s.margin[TOP].is_auto();
+        let auto_b = s.margin[BOTTOM].is_auto();
         if let (Some(t), Some(b), false) = (top, bottom, stretches) {
             let rest = geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(cb_h, t), b), h), margin[TOP]), margin[BOTTOM]);
-            let auto_t = s.margin[TOP].is_auto();
-            let auto_b = s.margin[BOTTOM].is_auto();
             if auto_t && auto_b {
                 let half = geom::add(margin[TOP], margin[BOTTOM]);
                 let all = geom::add(rest, half);
@@ -1974,15 +2105,114 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 margin[BOTTOM] = geom::add(margin[BOTTOM], rest);
             }
         }
-        let y = match (top, bottom) {
-            (Some(t), _) => geom::add(geom::add(cb.y, t), margin[TOP]),
-            (None, Some(b)) => geom::sub(geom::sub(geom::sub(geom::add(cb.y, cb_h), b), margin[BOTTOM]), h),
-            (None, None) => geom::add(static_y, margin[TOP]),
+        // Without auto margins, a box with both insets and a height aligns in the room between them (CSS Positioned
+        // Layout 3 §4.3).
+        let inset_aligned = match (top, bottom, stretches || auto_t || auto_b) {
+            (Some(t), Some(b), false) => match self.inset_alignment(&p, &s, false) {
+                Some(how) => {
+                    let room = geom::sub(geom::sub(cb_h, t), b);
+                    let size = geom::add(geom::add(h, margin[TOP]), margin[BOTTOM]);
+                    Some(geom::add(aligned(geom::add(cb.y, t), room, size, how), margin[TOP]))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let y = match (inset_aligned, top, bottom) {
+            (Some(y), _, _) => y,
+            (None, Some(t), _) => geom::add(geom::add(cb.y, t), margin[TOP]),
+            (None, None, Some(b)) => geom::sub(geom::sub(geom::sub(geom::add(cb.y, cb_h), b), margin[BOTTOM]), h),
+            (None, None, None) => geom::add(self.static_start(&p, grid_area, false, geom::add(geom::add(h, margin[TOP]), margin[BOTTOM])), margin[TOP]),
         };
         if let Some(g) = self.geometry_mut(id) {
             g.margin = margin;
         }
         self.shift(id, 0, y, 0);
+    }
+
+    /// How box `p`, styled `s`, with both insets along x (`horizontal`) or y set, a definite size and no auto
+    /// margins, aligns in its inset-modified containing block by its justify-self or align-self (CSS Box Alignment 3
+    /// §6.1, CSS Positioned Layout 3 §4.3): 0 start, 1 centre, 2 end, physically; None for `normal`, the start-wise
+    /// values and the others, which keep CSS 2's placement.
+    fn inset_alignment(&self, p: &Pending, s: &BoxStyle, horizontal: bool) -> Option<u8> {
+        let (m0, m1) = if horizontal { (&s.margin[LEFT], &s.margin[RIGHT]) } else { (&s.margin[TOP], &s.margin[BOTTOM]) };
+        if m0.is_auto() || m1.is_auto() {
+            return None;
+        }
+        let rtl = horizontal && match p.cb {
+            Some(c) => self.style(c).rtl,
+            None => false,
+        };
+        let pos = if horizontal { s.align.justify_self.pos } else { s.align.align_self.pos };
+        match pos {
+            Pos::Center => Some(1),
+            Pos::End | Pos::FlexEnd => Some(if rtl { 0 } else { 2 }),
+            Pos::SelfEnd => Some(if horizontal && s.rtl { 0 } else { 2 }),
+            Pos::Right => if horizontal { Some(2) } else { None },
+            Pos::Start | Pos::FlexStart => if rtl { Some(2) } else { None },
+            Pos::SelfStart => if horizontal && s.rtl { Some(2) } else { None },
+            _ => None,
+        }
+    }
+
+    /// Where the margin box of pending box `p`, `size` long, starts at its static position along x (`horizontal`)
+    /// or y: aligned in its grid area `grid_area` when that is its containing block, else in its flex or grid
+    /// container's content box.
+    fn static_start(&self, p: &Pending, grid_area: Option<Rect>, horizontal: bool, size: i32) -> i32 {
+        let (a, g) = match (p.align, self.geometry(p.parent)) {
+            (Some(a), Some(g)) => (a, g),
+            (None, Some(g)) => return self.block_static_start(p, &g, horizontal, size),
+            _ => return unaligned_static(p, horizontal, size),
+        };
+        let area = match grid_area {
+            Some(r) => r,
+            None => g.content_box(),
+        };
+        if horizontal {
+            aligned(area.x0, geom::sub(area.x1, area.x0), size, a.x)
+        } else {
+            aligned(area.y0, geom::sub(area.y1, area.y0), size, a.y)
+        }
+    }
+
+    /// Where the margin box of pending box `p`, `size` long, starts at its static position along x (`horizontal`)
+    /// or y in block layout, its parent's geometry `g` (CSS Positioned Layout 3 §3.5): a block-level box aligns by
+    /// its justify-self in the static-position rectangle, which spans its parent's content box along the inline
+    /// axis, and by its align-self about that zero-thickness rectangle at its block-start static position;
+    /// `auto` takes the parent's justify-items or align-items, and the start-wise values keep CSS 2's position.
+    fn block_static_start(&self, p: &Pending, g: &Geometry, horizontal: bool, size: i32) -> i32 {
+        let fallback = unaligned_static(p, horizontal, size);
+        let s = self.style(p.id);
+        let parent = self.style(p.parent);
+        if s.was_inline || crate::flex::is_flex(parent.display) || crate::grid::is_grid(parent.display) {
+            return fallback;
+        }
+        let own = if horizontal { s.align.justify_self.pos } else { s.align.align_self.pos };
+        let pos = match own {
+            Pos::Auto => if horizontal { parent.align.justify_items.pos } else { parent.align.align_items.pos },
+            other => other,
+        };
+        // 0 start, 1 centre, 2 end, physically; None for the start-wise values, which keep CSS 2's static position.
+        let rtl = if horizontal { parent.rtl } else { false };
+        let how: Option<u8> = match pos {
+            Pos::Center => Some(1),
+            Pos::End | Pos::FlexEnd | Pos::LastBaseline => Some(if rtl { 0 } else { 2 }),
+            Pos::SelfEnd => Some(if horizontal && s.rtl { 0 } else { 2 }),
+            Pos::SelfStart => if horizontal && s.rtl != parent.rtl { Some(if s.rtl { 2 } else { 0 }) } else { None },
+            Pos::Right => if horizontal { Some(2) } else { None },
+            Pos::Left => if horizontal { Some(0) } else { None },
+            _ => None,
+        };
+        let how = match how {
+            Some(h) => h,
+            None => return fallback,
+        };
+        if horizontal {
+            let area = g.content_box();
+            aligned(area.x0, geom::sub(area.x1, area.x0), size, how)
+        } else {
+            aligned(p.dy, 0, size, how)
+        }
     }
 
     /// Moves box `id` and everything laid out inside it by `(dx, dy)`.
@@ -2058,7 +2288,8 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let s = self.style(id);
         match s.position {
             Position::Relative => {}
-            // Sticky offsets need a scroll position; at rest they are none.
+            // A sticky box's offset needs its containing block and scrollport laid out: sticky::apply gives it
+            // once the document is.
             _ => return (0, 0),
         }
         let left = s.inset[LEFT].resolve(Some(cb.width));
@@ -2091,7 +2322,12 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             for &k in kids.iter() {
                 if let Some(kg) = self.geometry(k) {
                     if kg.placed && !kg.overflow.is_empty() {
-                        o = union(&o, &kg.overflow);
+                        // A transformed child overflows where its transform puts it.
+                        let ko = match crate::matrix::of_box(self.tree, k, &kg.border_box) {
+                            Some(m) => m.bounds(&kg.overflow),
+                            None => kg.overflow,
+                        };
+                        o = union(&o, &ko);
                     }
                 }
             }

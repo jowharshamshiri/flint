@@ -1,0 +1,450 @@
+//! Inline overflow markers (CSS Overflow 4 §5.1, `text-overflow`): a line of a block container that clips its
+//! overflow and whose inline content overflows a line box edge hides the characters and atomic inlines that would
+//! cover the marker there, and shows the marker, an ellipsis or a string, right after what it keeps.
+//!
+//! Lines are final once the document is laid out, so markers are placed then, as a pass over the layout.
+
+use crate::block::Ctx;
+use crate::frag::{LineItem, PlacedGlyph, TextRun};
+use crate::geom::{self, Rect};
+use crate::inline;
+use crate::style::{BoxStyle, Overflow};
+use crate::text::{FaceId, Fonts};
+use crate::transform;
+use crate::tree::{self, BoxId, Content};
+use css::computed::Style;
+use css::text::{self, Text};
+use css::values::Cv;
+use std::vec::Vec;
+
+/// What one line box edge shows when content overflows it.
+#[derive(Clone, Drop)]
+pub enum Marker {
+    Clip,
+    Ellipsis,
+    Text(Text),
+    /// `fade` and `fade()`: the content clips, fading out over the given distance (a length or a percentage of
+    /// the line box) near the edge; no fade distance is the UA's.
+    Fade(Option<crate::style::Len>),
+}
+
+/// `text-overflow`: one value for the end edge, or two for the line-left and line-right edges.
+#[derive(Clone, Drop)]
+pub struct TextOverflow {
+    pub first: Marker,
+    pub second: Option<Marker>,
+}
+
+impl TextOverflow {
+    /// The initial value, clip.
+    pub fn initial() -> TextOverflow {
+        TextOverflow { first: Marker::Clip, second: None }
+    }
+
+    /// The computed `text-overflow` of `s`.
+    pub fn of(s: &Style) -> TextOverflow {
+        let v = match crate::align::value(s, b"text-overflow") {
+            Some(v) => v,
+            None => return TextOverflow::initial(),
+        };
+        let mut markers: Vec<Marker> = Vec::new();
+        let mut i = 0;
+        while i < v.parts.len() {
+            match v.parts.get(i) {
+                Some(Cv::Keyword(k)) => {
+                    if text::is(k, b"ellipsis") {
+                        markers.push(Marker::Ellipsis);
+                    } else if text::is(k, b"fade") {
+                        markers.push(Marker::Fade(None));
+                    } else {
+                        markers.push(Marker::Clip);
+                    }
+                    i += 1;
+                }
+                Some(Cv::String(t)) => {
+                    markers.push(Marker::Text(t.clone()));
+                    i += 1;
+                }
+                Some(Cv::Function { len, .. }) => {
+                    let mut arg = css::values::Value::new();
+                    if let Some(c) = v.parts.get(i + 1) {
+                        arg.parts.push(c.clone());
+                    }
+                    arg.calc = v.calc.clone();
+                    markers.push(Marker::Fade(Some(crate::style::of_value(&arg))));
+                    i = i.saturating_add(1).saturating_add(*len);
+                }
+                Some(_) => i += 1,
+                None => break,
+            }
+        }
+        let first = match markers.get(0) {
+            Some(m) => m.clone(),
+            None => Marker::Clip,
+        };
+        let second = match markers.get(1) {
+            Some(m) => Some(m.clone()),
+            None => None,
+        };
+        TextOverflow { first, second }
+    }
+
+    /// The markers of the line-left and line-right edges, for a block container of direction `rtl`: one value
+    /// applies to the end edge.
+    fn sides(&self, rtl: bool) -> (Marker, Marker) {
+        match &self.second {
+            Some(second) => (self.first.clone(), second.clone()),
+            None => {
+                if rtl {
+                    (self.first.clone(), Marker::Clip)
+                } else {
+                    (Marker::Clip, self.first.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Whether a box's overflow in the inline axis is clipped or scrolls: text-overflow applies only then.
+fn clips_inline(s: &BoxStyle) -> bool {
+    if !s.overflow_applies() {
+        return false;
+    }
+    match s.overflow_x {
+        Overflow::Visible => false,
+        _ => true,
+    }
+}
+
+/// The box whose `text-overflow` and `overflow` the lines of box `id` follow: `id`, or for an anonymous block
+/// container that a block container made its nearest ancestor that is not anonymous.
+fn styled_owner<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId) -> BoxId {
+    let mut at = id;
+    let mut fuel = tree::MAX_DEPTH;
+    while fuel > 0 {
+        fuel -= 1;
+        let anonymous = match ctx.tree.get(at) {
+            Some(b) => match b.content {
+                Content::Anonymous => true,
+                _ => false,
+            },
+            None => false,
+        };
+        if !anonymous {
+            return at;
+        }
+        // An anonymous flex or grid item is a box of its own: text-overflow applies to block containers, and its
+        // container is none.
+        match ctx.tree.parent_of(at) {
+            Some(p) => {
+                let d = ctx.style(p).display;
+                if crate::flex::is_flex(d) || crate::grid::is_grid(d) {
+                    return at;
+                }
+                at = p;
+            }
+            None => return at,
+        }
+    }
+    at
+}
+
+/// Places the overflow markers of every line that needs one.
+pub fn apply<F: Fonts + Drop>(ctx: &mut Ctx<F>) {
+    let n = ctx.out.lines.len();
+    let mut id = 0;
+    while id < n {
+        let has_lines = match ctx.out.lines.get(id) {
+            Some(l) => l.len() > 0,
+            None => false,
+        };
+        if has_lines {
+            let owner = styled_owner(ctx, id);
+            let s = ctx.style(owner).clone();
+            if clips_inline(&s) {
+                let (left, right) = s.text_overflow.sides(s.rtl);
+                let content = match ctx.geometry(owner) {
+                    Some(g) => g.content_box(),
+                    None => Rect { x0: 0, y0: 0, x1: 0, y1: 0 },
+                };
+                let count = match ctx.out.lines.get(id) {
+                    Some(l) => l.len(),
+                    None => 0,
+                };
+                let mut k = 0;
+                while k < count {
+                    mark_line(ctx, id, &s, k, &left, &right, &content);
+                    k += 1;
+                }
+            }
+        }
+        id += 1;
+    }
+}
+
+/// The marker text of `m`: an ellipsis, or the string with its forced line breaks collapsed as collapsible
+/// segment breaks are (to one space); None for clip and fade.
+fn marker_text(m: &Marker) -> Option<Text> {
+    match m {
+        Marker::Ellipsis => {
+            let mut t: Text = Vec::new();
+            t.push(0x2026);
+            Some(t)
+        }
+        Marker::Text(s) => {
+            let mut t: Text = Vec::new();
+            let mut in_break = false;
+            for &c in s.iter() {
+                let forced = c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029;
+                if forced {
+                    if !in_break {
+                        t.push(0x20);
+                    }
+                    in_break = true;
+                } else {
+                    t.push(c);
+                    in_break = false;
+                }
+            }
+            Some(t)
+        }
+        _ => None,
+    }
+}
+
+/// The glyphs of marker text `t` in style `s`, each with its advance, and their total width: the text shaped as a
+/// paragraph's is, in runs of one face and one script, each with the text around it as its context.
+fn shape_marker<F: Fonts + Drop>(ctx: &mut Ctx<F>, s: &BoxStyle, t: &[u32]) -> (Vec<(FaceId, u32, i32)>, i32) {
+    let req = inline::request(s);
+    let faces = inline::cluster_faces(ctx.fonts, t, &req, 0, t.len());
+    let scripts = transform::resolve_scripts(t);
+    let mut out: Vec<(FaceId, u32, i32)> = Vec::new();
+    let mut width: i64 = 0;
+    let mut start = 0;
+    while start < t.len() {
+        let face = inline::face_at(&faces, start);
+        let script = inline::script_at(&scripts, start);
+        let mut end = start + 1;
+        while end < t.len() && inline::face_at(&faces, end).0 == face.0 && inline::script_at(&scripts, end) == script {
+            end += 1;
+        }
+        let glyphs = ctx.fonts.shape(face, s.font_size, inline::span_of(t, start, end), inline::span_of(t, 0, start), inline::span_of(t, end, t.len()), false, transform::script_tag(script), &s.font_features, &s.lang);
+        for g in glyphs.iter() {
+            out.push((face, g.id, g.advance));
+            width = width.saturating_add(g.advance as i64);
+        }
+        start = end;
+    }
+    (out, geom::clamp(width))
+}
+
+/// The horizontal extent of each glyph of run `r`: from its pen position to the next glyph's to its right, or
+/// the run's end.
+fn glyph_extents(r: &TextRun) -> Vec<(i32, i32)> {
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    for g in r.glyphs.iter() {
+        let mut right = r.rect.x1;
+        for h in r.glyphs.iter() {
+            if h.x > g.x && h.x < right {
+                right = h.x;
+            }
+        }
+        out.push((g.x, geom::max(right, g.x)));
+    }
+    out
+}
+
+/// The horizontal extent of line `k` of box `id`: the union of its text runs and atomic inlines.
+fn line_extent<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId, k: usize) -> Option<(i32, i32)> {
+    let line = ctx.out.lines.get(id)?.get(k)?;
+    let mut out: Option<(i32, i32)> = None;
+    for it in line.items.iter() {
+        let r = match *it {
+            LineItem::Text(r) => match ctx.out.runs.get(r) {
+                Some(run) => {
+                    if run.glyphs.len() == 0 {
+                        continue;
+                    }
+                    (run.rect.x0, run.rect.x1)
+                }
+                None => continue,
+            },
+            LineItem::Atomic(a) => match ctx.geometry(a) {
+                Some(g) => {
+                    let m = g.margin_box();
+                    (m.x0, m.x1)
+                }
+                None => continue,
+            },
+        };
+        out = Some(match out {
+            Some((a, b)) => (geom::min(a, r.0), geom::max(b, r.1)),
+            None => r,
+        });
+    }
+    out
+}
+
+/// Places the markers of line `k` of box `id` on the edges its content overflows.
+fn mark_line<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, s: &BoxStyle, k: usize, left: &Marker, right: &Marker, content: &Rect) {
+    let (x0, x1) = match line_extent(ctx, id, k) {
+        Some(e) => e,
+        None => return,
+    };
+    if x1 > content.x1 {
+        if let Some(t) = marker_text(right) {
+            truncate(ctx, id, s, k, &t, content, true);
+        }
+    }
+    if x0 < content.x0 {
+        if let Some(t) = marker_text(left) {
+            truncate(ctx, id, s, k, &t, content, false);
+        }
+    }
+}
+
+/// Hides what of line `k` of box `id` would cover marker `t` at its right edge (`at_right`) or left edge, and
+/// places the marker beside what stays.
+fn truncate<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, s: &BoxStyle, k: usize, t: &[u32], content: &Rect, at_right: bool) {
+    let (glyphs, width) = shape_marker(ctx, s, t);
+    // What stays ends at or before `limit` (starts at or after it, on the left).
+    let limit = if at_right { geom::sub(content.x1, width) } else { geom::add(content.x0, width) };
+    let (items, baseline, line_rect) = match ctx.out.lines.get(id) {
+        Some(lines) => match lines.get(k) {
+            Some(line) => (line.items.clone(), line.baseline, line.rect),
+            None => return,
+        },
+        None => return,
+    };
+    // The line's first character or atomic inline is clipped rather than ellipsed: it stays whatever the marker
+    // needs (CSS Overflow 4 §5.1). It is the one whose start is the line's start edge (end edge, on the left).
+    let mut first_edge: Option<i32> = None;
+    for it in items.iter() {
+        let edge = match *it {
+            LineItem::Text(r) => match ctx.out.runs.get(r) {
+                Some(run) => {
+                    let mut e: Option<i32> = None;
+                    for &(gx0, gx1) in glyph_extents(run).iter() {
+                        let v = if at_right { gx0 } else { gx1 };
+                        e = Some(match e {
+                            Some(x) => if at_right { geom::min(x, v) } else { geom::max(x, v) },
+                            None => v,
+                        });
+                    }
+                    e
+                }
+                None => None,
+            },
+            LineItem::Atomic(a) => match ctx.geometry(a) {
+                Some(g) => {
+                    let m = g.margin_box();
+                    Some(if at_right { m.x0 } else { m.x1 })
+                }
+                None => None,
+            },
+        };
+        if let Some(v) = edge {
+            first_edge = Some(match first_edge {
+                Some(x) => if at_right { geom::min(x, v) } else { geom::max(x, v) },
+                None => v,
+            });
+        }
+    }
+    let mut first_kept = false;
+    // The edge of what stays: its rightmost end (leftmost start, on the left); the content edge if nothing does.
+    let mut kept: Option<i32> = None;
+    for it in items.iter() {
+        match *it {
+            LineItem::Text(r) => {
+                let run = match ctx.out.runs.get(r) {
+                    Some(run) => run.clone(),
+                    None => continue,
+                };
+                let extents = glyph_extents(&run);
+                let mut stay: Vec<PlacedGlyph> = Vec::new();
+                let mut i: usize = 0;
+                for g in run.glyphs.iter() {
+                    let (gx0, gx1) = match extents.get(i) {
+                        Some(e) => *e,
+                        None => (g.x, g.x),
+                    };
+                    i = i.saturating_add(1);
+                    let is_first = !first_kept && first_edge == Some(if at_right { gx0 } else { gx1 });
+                    if is_first {
+                        first_kept = true;
+                    }
+                    let fits = is_first || if at_right { gx1 <= limit } else { gx0 >= limit };
+                    if fits {
+                        stay.push(*g);
+                        kept = Some(match kept {
+                            Some(e) => if at_right { geom::max(e, gx1) } else { geom::min(e, gx0) },
+                            None => if at_right { gx1 } else { gx0 },
+                        });
+                    }
+                }
+                if let Some(target) = ctx.out.runs.get_mut(r) {
+                    target.glyphs = stay;
+                }
+            }
+            LineItem::Atomic(a) => {
+                let m = match ctx.geometry(a) {
+                    Some(g) => g.margin_box(),
+                    None => continue,
+                };
+                let is_first = !first_kept && first_edge == Some(if at_right { m.x0 } else { m.x1 });
+                if is_first {
+                    first_kept = true;
+                }
+                let fits = is_first || if at_right { m.x1 <= limit } else { m.x0 >= limit };
+                if fits {
+                    kept = Some(match kept {
+                        Some(e) => if at_right { geom::max(e, m.x1) } else { geom::min(e, m.x0) },
+                        None => if at_right { m.x1 } else { m.x0 },
+                    });
+                } else {
+                    hide(ctx, a, 0);
+                }
+            }
+        }
+    }
+    let start = match kept {
+        Some(e) => if at_right { e } else { geom::sub(e, width) },
+        None => if at_right { content.x0 } else { geom::sub(content.x1, width) },
+    };
+    let metrics = inline::style_metrics(ctx.fonts, s);
+    let mut placed: Vec<PlacedGlyph> = Vec::new();
+    let mut pen = start;
+    for &(face, gid, advance) in glyphs.iter() {
+        placed.push(PlacedGlyph { face, size: s.font_size, id: gid, x: pen, y: baseline });
+        pen = geom::add(pen, advance);
+    }
+    let run = TextRun {
+        owner: id,
+        glyphs: placed,
+        rect: Rect { x0: start, y0: line_rect.y0, x1: geom::add(start, width), y1: line_rect.y1 },
+        baseline,
+        underline_offset: metrics.underline_offset,
+        underline_thickness: metrics.underline_thickness,
+    };
+    let index = ctx.out.runs.len();
+    ctx.out.runs.push(run);
+    if let Some(lines) = ctx.out.lines.get_mut(id) {
+        if let Some(line) = lines.get_mut(k) {
+            line.items.push(LineItem::Text(index));
+        }
+    }
+}
+
+/// Hides atomic inline `a` and what it holds: layout leaves it unplaced, so it paints nothing.
+fn hide<F: Fonts + Drop>(ctx: &mut Ctx<F>, a: BoxId, depth: usize) {
+    if depth >= tree::MAX_DEPTH {
+        return;
+    }
+    if let Some(g) = ctx.geometry_mut(a) {
+        g.placed = false;
+    }
+    let kids = ctx.tree.children_of(a);
+    for &c in kids.iter() {
+        hide(ctx, c, depth + 1);
+    }
+}

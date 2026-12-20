@@ -16,7 +16,7 @@ use css::color::Color;
 use layout::decor::Area;
 use layout::frag::{Geometry, Layout, Line, LineItem};
 use layout::geom::{self, Point, Rect};
-use layout::style::{BorderStyle, Display, Position, Visibility, BOTTOM, LEFT, RIGHT, TOP};
+use layout::style::{BorderStyle, Display, Overflow, Position, Visibility, BOTTOM, LEFT, RIGHT, TOP};
 use layout::text::{FaceId, Fonts, GlyphMask};
 use layout::tree::{self, BoxId, Content, Tree};
 use std::collections::HashMap;
@@ -160,15 +160,46 @@ fn is_stacking_context(tree: &Tree, id: BoxId) -> bool {
     match tree.get(id) {
         Some(b) => match b.content {
             Content::Text(_) | Content::LineBreak => false,
-            _ => b.style.makes_stacking_context(),
+            // A flex or grid item with a z-index stacks though it is not positioned (CSS Flexbox 1 §4.3, CSS Grid 1
+            // §9.5).
+            // A transformed box stacks too (CSS Transforms 1 §2).
+            _ => b.style.makes_stacking_context() || b.style.z_index.is_some() && is_item(tree, id) || layout::matrix::has(tree, id),
         },
         None => false,
     }
 }
 
+/// Whether box `id` is a flex or grid container.
+fn lays_out_items(tree: &Tree, id: BoxId) -> bool {
+    match tree.get(id) {
+        Some(b) => match b.style.display {
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => b.replaced.is_none(),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether box `id` is a flex or grid item: an in-flow child of a flex or grid container.
+fn is_item(tree: &Tree, id: BoxId) -> bool {
+    match tree.parent_of(id) {
+        Some(p) => lays_out_items(tree, p) && !tree.is_out_of_flow(id),
+        None => false,
+    }
+}
+
+/// Box `id`'s stack level: its z-index where that applies, to positioned boxes and flex and grid items (CSS 2
+/// §9.9.1, CSS Flexbox 1 §4.3, CSS Grid 1 §9.5); 0 for any other box, such as one a transform alone makes a
+/// stacking context.
 fn z(tree: &Tree, id: BoxId) -> i32 {
     match tree.get(id) {
-        Some(b) => b.style.z_index.unwrap_or(0),
+        Some(b) => {
+            if b.style.is_positioned() || is_item(tree, id) {
+                b.style.z_index.unwrap_or(0)
+            } else {
+                0
+            }
+        }
         None => 0,
     }
 }
@@ -202,6 +233,21 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         match self.geometry(id) {
             Some(g) => g.padding_box(),
             None => Rect { x0: 0, y0: 0, x1: 0, y1: 0 },
+        }
+    }
+
+    /// What box `id` clips its content to: its padding box, unbounded along an axis whose overflow is `visible`
+    /// beside `clip` in the other, the one pairing that clips a single axis (CSS Overflow 3 §3.1).
+    fn clip_box(&self, id: BoxId) -> Rect {
+        let r = self.padding_box(id);
+        let (x, y) = match self.tree.get(id) {
+            Some(b) => (b.style.overflow_x, b.style.overflow_y),
+            None => return r,
+        };
+        match (x, y) {
+            (Overflow::Visible, Overflow::Clip) => Rect { x0: 0 - geom::LIMIT, y0: r.y0, x1: geom::LIMIT, y1: r.y1 },
+            (Overflow::Clip, Overflow::Visible) => Rect { x0: r.x0, y0: 0 - geom::LIMIT, x1: r.x1, y1: geom::LIMIT },
+            _ => r,
         }
     }
 
@@ -275,6 +321,14 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 }
             }
         }
+        // A transformed stacking context paints everything it holds through its transform.
+        let matrix = match (self.tree.get(id), self.geometry(id)) {
+            (Some(_), Some(g)) => layout::matrix::of_box(self.tree, id, &g.border_box),
+            _ => None,
+        };
+        if let Some(m) = matrix {
+            self.list.push_transform(m);
+        }
         let layered = opacity < 1000000;
         if layered {
             let o = if opacity < 0 { 0 } else { opacity };
@@ -315,6 +369,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         self.outlines(id, depth + 1);
         if layered {
             self.list.pop_layer();
+        }
+        if matrix.is_some() {
+            self.list.pop_transform();
         }
     }
 
@@ -390,8 +447,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 break;
             }
             fuel -= 1;
+            // A transformed ancestor is a containing block for absolutely positioned descendants too.
             let positioned = match self.tree.get(p) {
-                Some(b) => b.style.is_positioned(),
+                Some(b) => b.style.is_positioned() || layout::matrix::has(self.tree, p),
                 None => break,
             };
             if !escaping || positioned {
@@ -407,11 +465,11 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         out
     }
 
-    /// The rectangle box `id` clips its content to, if it clips: its padding box when it clips its overflow, its
-    /// border box when it is a table cell spanning a collapsed track.
+    /// The rectangle box `id` clips its content to, if it clips: its padding box when it clips its overflow (along
+    /// the axes it clips, `clip_box`), its border box when it is a table cell spanning a collapsed track.
     fn clip_of(&self, id: BoxId) -> Option<Rect> {
         if self.clips(id) {
-            return Some(self.padding_box(id));
+            return Some(self.clip_box(id));
         }
         match self.geometry(id) {
             Some(g) => if g.clips_to_border { Some(g.border_box) } else { None },
@@ -502,7 +560,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     }
 
     fn block_backgrounds(&mut self, id: BoxId, depth: usize) {
-        if depth >= tree::MAX_DEPTH {
+        // A flex or grid container's items paint atomically, with its inline content.
+        if depth >= tree::MAX_DEPTH || lays_out_items(self.tree, id) {
             return;
         }
         let kids = self.children(id);
@@ -518,7 +577,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     }
 
     fn floats(&mut self, id: BoxId, depth: usize) {
-        if depth >= tree::MAX_DEPTH {
+        if depth >= tree::MAX_DEPTH || lays_out_items(self.tree, id) {
             return;
         }
         let kids = self.children(id);
@@ -559,6 +618,17 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if depth >= tree::MAX_DEPTH {
             return;
         }
+        // Flex and grid items paint as inline blocks do, each atomically, in order-modified document order (the
+        // order of the container's children).
+        if lays_out_items(self.tree, id) {
+            let kids = self.tree.children_of(id);
+            for &k in kids.iter() {
+                if self.in_flow(k) {
+                    self.atomic(k, depth + 1);
+                }
+            }
+            return;
+        }
         let has_lines = match self.layout.lines.get(id) {
             Some(l) => l.len() > 0,
             None => false,
@@ -594,6 +664,19 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         };
         for line in lines.iter() {
             self.line_content(id, id, line, depth + 1);
+            // Runs the block container owns itself, text-overflow's markers (CSS Overflow 4 §5.1), paint after
+            // the line's content.
+            for it in line.items.iter() {
+                if let LineItem::Text(r) = *it {
+                    let own = match self.layout.runs.get(r) {
+                        Some(run) => run.owner == id,
+                        None => false,
+                    };
+                    if own {
+                        self.text_run(r, id, line.baseline);
+                    }
+                }
+            }
         }
     }
 

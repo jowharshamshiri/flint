@@ -1,0 +1,1484 @@
+//! Flex layout (CSS Flexbox 1 §9): a flex container's items are sized along its main axis by their flex base
+//! sizes, grow and shrink factors and min and max sizes, collected into lines, and aligned in both axes (CSS Box
+//! Alignment 3); its min-content and max-content widths; and the flex properties of a box.
+//!
+//! Only horizontal writing modes are in scope, so a row's main axis is horizontal and a column's vertical. Items
+//! are laid out with `Ctx::root_box`: once at the origin to learn their sizes, then where they go.
+
+use crate::align::{self, Align, Pos};
+use crate::block::{Cb, Contents, Ctx, HeightRule, Strut};
+use crate::geom;
+use crate::intrinsic;
+use crate::style::{BoxStyle, Display, Len, Visibility, BOTTOM, LEFT, RIGHT, TOP};
+use crate::text::Fonts;
+use crate::tree::{self, BoxId};
+use css::computed::Style;
+use css::text;
+use css::values::Cv;
+use std::vec::Vec;
+
+/// `flex-basis`.
+#[derive(Clone, Drop)]
+pub enum Basis {
+    Auto,
+    Content,
+    /// A length, a percentage, a calc() or a sizing keyword.
+    Size(Len),
+}
+
+/// The flex properties of one box: the container's direction and wrapping, and the item's factors, basis and
+/// order.
+#[derive(Clone, Drop)]
+pub struct FlexStyle {
+    pub column: bool,
+    pub reverse: bool,
+    pub wrap: bool,
+    pub wrap_reverse: bool,
+    /// `flex-wrap: balance` (CSS Flexbox 2 §9.3): lines as even as they can be.
+    pub balance: bool,
+    /// `flex-grow` and `flex-shrink`, in millionths.
+    pub grow: i64,
+    pub shrink: i64,
+    pub basis: Basis,
+    pub order: i32,
+}
+
+impl FlexStyle {
+    /// The initial values, which anonymous boxes take.
+    pub fn initial() -> FlexStyle {
+        FlexStyle { column: false, reverse: false, wrap: false, wrap_reverse: false, balance: false, grow: 0, shrink: 1000000, basis: Basis::Auto, order: 0 }
+    }
+
+    /// The computed flex properties of `s`.
+    pub fn of(s: &Style) -> FlexStyle {
+        let mut f = FlexStyle::initial();
+        if let Some(v) = align::value(s, b"flex-direction") {
+            for k in align::keywords(v).iter() {
+                if text::is(k, b"column") {
+                    f.column = true;
+                } else if text::is(k, b"column-reverse") {
+                    f.column = true;
+                    f.reverse = true;
+                } else if text::is(k, b"row-reverse") {
+                    f.reverse = true;
+                }
+            }
+        }
+        if let Some(v) = align::value(s, b"flex-wrap") {
+            for k in align::keywords(v).iter() {
+                if text::is(k, b"wrap") {
+                    f.wrap = true;
+                } else if text::is(k, b"wrap-reverse") {
+                    f.wrap = true;
+                    f.wrap_reverse = true;
+                } else if text::is(k, b"balance") {
+                    f.wrap = true;
+                    f.balance = true;
+                }
+            }
+        }
+        f.grow = number(s, b"flex-grow", 0);
+        f.shrink = number(s, b"flex-shrink", 1000000);
+        f.order = match align::value(s, b"order") {
+            Some(v) => match v.parts.first() {
+                Some(Cv::Number { n, .. }) => geom::clamp(n.trunc()),
+                _ => 0,
+            },
+            None => 0,
+        };
+        f.basis = match align::value(s, b"flex-basis") {
+            Some(v) => match v.parts.first() {
+                Some(Cv::Keyword(k)) => {
+                    if text::is(k, b"content") {
+                        Basis::Content
+                    } else if text::is(k, b"auto") {
+                        Basis::Auto
+                    } else {
+                        Basis::Size(crate::style::of_value(v))
+                    }
+                }
+                Some(_) => Basis::Size(crate::style::of_value(v)),
+                None => Basis::Auto,
+            },
+            None => Basis::Auto,
+        };
+        f
+    }
+}
+
+/// A non-negative number property in millionths.
+fn number(s: &Style, name: &[u8], default: i64) -> i64 {
+    match align::value(s, name) {
+        Some(v) => match v.parts.first() {
+            Some(Cv::Number { n, .. }) => {
+                if n.micros < 0 { 0 } else { n.micros }
+            }
+            _ => default,
+        },
+        None => default,
+    }
+}
+
+/// Whether `d` is a flex container's display.
+pub fn is_flex(d: Display) -> bool {
+    match d {
+        Display::Flex | Display::InlineFlex => true,
+        _ => false,
+    }
+}
+
+/// One flex item while its container is laid out. Sizes are of its content box unless named outer; main and cross
+/// are the container's axes.
+#[derive(Clone, Copy)]
+struct Item {
+    id: BoxId,
+    margin: [i32; 4],
+    border: [i32; 4],
+    padding: [i32; 4],
+    /// Which margins are auto, by side.
+    auto_margin: [bool; 4],
+    /// Borders and paddings along the main and cross axes.
+    frame_main: i32,
+    frame_cross: i32,
+    /// Margins along the main and cross axes.
+    margin_main: i32,
+    margin_cross: i32,
+    base: i32,
+    hypo: i32,
+    min_main: i32,
+    max_main: i32,
+    grow: i64,
+    shrink: i64,
+    target: i32,
+    frozen: bool,
+    /// The content-box cross size, and whether it is the stretched, definite one.
+    cross: i32,
+    stretched: bool,
+    /// For a baseline-aligned item: its baseline below its outer cross-start edge, and its outer cross size below
+    /// that baseline.
+    ascent: i32,
+    descent: i32,
+    baseline: bool,
+    last_baseline: bool,
+    /// The item's alignment in the cross axis.
+    align: Align,
+    /// Where the item's outer box starts along the main and cross axes, from the line's start.
+    main_pos: i32,
+    cross_pos: i32,
+}
+
+impl Item {
+    fn outer_hypo(&self) -> i32 {
+        geom::add(geom::add(self.hypo, self.frame_main), self.margin_main)
+    }
+
+    fn outer_target(&self) -> i32 {
+        geom::add(geom::add(self.target, self.frame_main), self.margin_main)
+    }
+
+    fn outer_cross(&self) -> i32 {
+        geom::add(geom::add(self.cross, self.frame_cross), self.margin_cross)
+    }
+}
+
+/// A flex line: its items (indices into the items), its cross size, where it starts on the cross axis, and the
+/// largest ascent of its baseline-aligned items.
+#[derive(Clone, Drop)]
+struct Line {
+    items: Vec<usize>,
+    cross: i32,
+    pos: i32,
+    ascent: i32,
+    /// The largest descent of its baseline-aligned items below their baseline.
+    descent: i32,
+    /// The largest descent below the last baseline of its last-baseline-aligned items.
+    last_descent: i32,
+}
+
+/// The axes of a flex container, in physical terms: whether the main axis is vertical, whether main-start is on
+/// the right or the bottom, whether cross-start is on the right or the bottom.
+#[derive(Clone, Copy)]
+struct Axes {
+    column: bool,
+    main_flipped: bool,
+    cross_flipped: bool,
+    /// The container's direction is right to left.
+    rtl: bool,
+    reverse: bool,
+    wrap_reverse: bool,
+}
+
+/// The sides on which the main axis starts and ends, and the cross axis starts and ends.
+fn sides(a: &Axes) -> (usize, usize, usize, usize) {
+    if a.column {
+        let (ms, me) = if a.main_flipped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
+        let (cs, ce) = if a.cross_flipped { (RIGHT, LEFT) } else { (LEFT, RIGHT) };
+        (ms, me, cs, ce)
+    } else {
+        let (ms, me) = if a.main_flipped { (RIGHT, LEFT) } else { (LEFT, RIGHT) };
+        let (cs, ce) = if a.cross_flipped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
+        (ms, me, cs, ce)
+    }
+}
+
+fn side(v: &[i32; 4], k: usize) -> i32 {
+    match v.get(k) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+fn flag(v: &[bool; 4], k: usize) -> bool {
+    match v.get(k) {
+        Some(x) => *x,
+        None => false,
+    }
+}
+
+/// The in-flow children of flex container `id` that are its items, in order-modified document order (the tree
+/// keeps its children in that order).
+fn item_ids<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId) -> Vec<BoxId> {
+    let mut out: Vec<BoxId> = Vec::new();
+    for &k in ctx.tree.children_of(id).iter() {
+        if ctx.tree.is_out_of_flow(k) || !ctx.style(k).display.is_block_level() && !ctx.tree.is_inline_level(k) {
+            continue;
+        }
+        if crate::block::is_text(ctx.tree, k) {
+            continue;
+        }
+        out.push(k);
+    }
+    out
+}
+
+/// The alignment of item `k` in the cross axis: its `align-self`, `auto` taking the container's `align-items`.
+fn self_alignment(container: &BoxStyle, item: &BoxStyle) -> Align {
+    match item.align.align_self.pos {
+        Pos::Auto => container.align.align_items,
+        _ => item.align.align_self,
+    }
+}
+
+/// The content-box limits of the container's height: its min-height and max-height against its parent's definite
+/// height, in the box `box-sizing` names.
+fn height_limits<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId, s: &BoxStyle, width: i32) -> (i32, i32) {
+    let (_, border, padding) = ctx.edges(id, width);
+    let parent_h = match ctx.tree.parent_of(id) {
+        Some(p) => ctx.definite_height(p),
+        None => Some(geom::sub(ctx.out.viewport.y1, ctx.out.viewport.y0)),
+    };
+    let cb = Cb { x: 0, y: 0, width, height: parent_h };
+    let lo = ctx.clamp_height(s, 0, 0, &cb, &border, &padding);
+    let hi = ctx.clamp_height(s, geom::LIMIT, geom::LIMIT, &cb, &border, &padding);
+    (lo, geom::max(hi, lo))
+}
+
+/// Lays out flex container `id`, whose content box starts at `(cb.x, y)`, is `cb.width` wide and `cb.height` tall
+/// if that is definite; returns where its content ends and its baselines.
+pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, depth: usize) -> Contents {
+    let none = Contents { bottom: y, strut: Strut::NONE, resolved: Some(y), baseline: None, last_baseline: None };
+    if depth >= tree::MAX_DEPTH {
+        return none;
+    }
+    let s = ctx.style(id).clone();
+    let axes = Axes {
+        column: s.flex.column,
+        main_flipped: if s.flex.column { s.flex.reverse } else { s.flex.reverse != s.rtl },
+        cross_flipped: if s.flex.column { s.flex.wrap_reverse != s.rtl } else { s.flex.wrap_reverse },
+        rtl: s.rtl,
+        reverse: s.flex.reverse,
+        wrap_reverse: s.flex.wrap_reverse,
+    };
+    let (ms, me, cs, ce) = sides(&axes);
+    let ids = item_ids(ctx, id);
+    // The container's main and cross gaps.
+    let (main_gap, cross_gap) = if axes.column {
+        (align::gap(&s.align.row_gap, cb.height), align::gap(&s.align.column_gap, Some(cb.width)))
+    } else {
+        (align::gap(&s.align.column_gap, Some(cb.width)), align::gap(&s.align.row_gap, cb.height))
+    };
+    let (h_min, h_max) = height_limits(ctx, id, &s, cb.width);
+    // The available main space, if it is definite: a row's width; a column's definite height, else its max-height.
+    let main_definite: Option<i32> = if axes.column { cb.height } else { Some(cb.width) };
+    let cross_definite: Option<i32> = if axes.column { Some(cb.width) } else { cb.height };
+    let single_line = !s.flex.wrap;
+    // Item cb: percentages of the items' sizes resolve against the container's content box.
+    let item_cb = Cb { x: cb.x, y, width: cb.width, height: cb.height };
+
+    // Flex base sizes and hypothetical main sizes (§9.2).
+    let mut items: Vec<Item> = Vec::new();
+    for &k in ids.iter() {
+        let it = measure_item(ctx, &s, &axes, k, &item_cb, main_definite, cross_definite, single_line, depth);
+        items.push(it);
+    }
+
+    // Collapsed items (§4.4): a first round of the layout gives each its strut, the cross size of its line; the
+    // layout then collects lines with them at zero main size and ignores them otherwise, but for keeping each line
+    // at least as thick as the struts of the collapsed items it took (§9 step 8).
+    let n_all = items.len();
+    let mut collapsed: Vec<bool> = Vec::new();
+    let mut struts: Vec<i32> = Vec::new();
+    let mut any_collapsed = false;
+    let mut c: usize = 0;
+    'collapse_marks: while c < n_all {
+        let hidden = match ids.get(c) {
+            Some(&k) => match ctx.style(k).visibility {
+                Visibility::Collapse => true,
+                _ => false,
+            },
+            None => false,
+        };
+        any_collapsed = any_collapsed || hidden;
+        collapsed.push(hidden);
+        struts.push(0);
+        c += 1;
+    }
+    if any_collapsed {
+        let mut first = items.clone();
+        let mut total: i64 = gaps(n_all, main_gap);
+        let mut t: usize = 0;
+        'first_total: while t < n_all {
+            if let Some(it) = first.get(t) {
+                total = total.saturating_add(it.outer_hypo() as i64);
+            }
+            t += 1;
+        }
+        let first_main = match main_definite {
+            Some(m) => m,
+            None => {
+                let v = geom::clamp(total);
+                if axes.column { geom::min(geom::max(v, h_min), h_max) } else { v }
+            }
+        };
+        let first_limit = match main_definite {
+            Some(m) => m,
+            None => if axes.column { h_max } else { first_main },
+        };
+        let mut first_lines = collect_lines(&first, single_line, first_limit, main_gap);
+        let n_first = first_lines.len();
+        let mut f: usize = 0;
+        'first_flex: while f < n_first {
+            if let Some(line) = first_lines.get(f) {
+                resolve_flexible(&mut first, &line.items, first_main, main_gap);
+            }
+            f += 1;
+        }
+        let mut i: usize = 0;
+        'first_cross: while i < n_all {
+            if let Some(it) = first.get(i) {
+                let mut it = *it;
+                hypothetical_cross(ctx, &s, &axes, &mut it, &item_cb, depth);
+                if let Some(e) = first.get_mut(i) {
+                    *e = it;
+                }
+            }
+            i += 1;
+        }
+        let mut f: usize = 0;
+        'first_lines: while f < n_first {
+            if let Some(line) = first_lines.get_mut(f) {
+                line_cross(&first, line, &axes, single_line, cross_definite);
+                let cross = line.cross;
+                let members = line.items.clone();
+                let mut m: usize = 0;
+                'first_members: while m < members.len() {
+                    if let Some(&ix) = members.get(m) {
+                        if marked(&collapsed, ix) {
+                            if let Some(st) = struts.get_mut(ix) {
+                                *st = cross;
+                            }
+                        }
+                    }
+                    m += 1;
+                }
+            }
+            f += 1;
+        }
+        // In the layout, a collapsed item takes no main space.
+        let mut z: usize = 0;
+        'zero_main: while z < n_all {
+            if marked(&collapsed, z) {
+                if let Some(it) = items.get_mut(z) {
+                    it.base = 0;
+                    it.hypo = 0;
+                    it.target = 0;
+                    it.min_main = 0;
+                    it.max_main = 0;
+                    it.frame_main = 0;
+                    it.margin_main = 0;
+                    it.grow = 0;
+                    it.shrink = 0;
+                }
+            }
+            z += 1;
+        }
+    }
+
+    // The main size of the container: definite, or its items' with gaps, within its min and max heights.
+    let main_size = match main_definite {
+        Some(m) => m,
+        None => {
+            let mut total: i64 = 0;
+            for it in items.iter() {
+                total = total.saturating_add(it.outer_hypo() as i64);
+            }
+            total = total.saturating_add(gaps(n_all, main_gap));
+            let t = geom::clamp(total);
+            if axes.column { geom::min(geom::max(t, h_min), h_max) } else { t }
+        }
+    };
+    // For collecting lines, an indefinite column wraps at its max-height.
+    let line_limit = match main_definite {
+        Some(m) => m,
+        None => if axes.column { h_max } else { main_size },
+    };
+
+    // Lines (§9.3).
+    let mut lines = collect_lines(&items, single_line, line_limit, main_gap);
+    // Balanced lines (CSS Flexbox 2 §9.3): as many as the greedy collection makes of sizes floored at zero, the
+    // items spread over them as evenly as they go.
+    if s.flex.balance && !single_line {
+        let mut sizes: Vec<i64> = Vec::new();
+        for it in items.iter() {
+            sizes.push(geom::max(it.outer_hypo(), 0) as i64);
+        }
+        let count = greedy_lines(&sizes, line_limit as i64, main_gap as i64);
+        let ends = balance(&sizes, count, line_limit as i64, main_gap as i64);
+        let mut balanced: Vec<Line> = Vec::new();
+        let mut start: usize = 0;
+        for &end in ends.iter() {
+            let mut ixs: Vec<usize> = Vec::new();
+            let mut k = start;
+            while k < end {
+                ixs.push(k);
+                k += 1;
+            }
+            balanced.push(Line { items: ixs, cross: 0, pos: 0, ascent: 0, descent: 0, last_descent: 0 });
+            start = end;
+        }
+        if balanced.len() > 0 {
+            lines = balanced;
+        }
+    }
+
+    // Collapsed items leave their lines, which keep their largest strut.
+    let mut line_struts: Vec<i32> = Vec::new();
+    let n_collected = lines.len();
+    let mut l: usize = 0;
+    'leave: while l < n_collected {
+        if let Some(line) = lines.get_mut(l) {
+            let mut strut = 0;
+            let mut kept: Vec<usize> = Vec::new();
+            let members = line.items.clone();
+            let mut m: usize = 0;
+            'leave_members: while m < members.len() {
+                if let Some(&ix) = members.get(m) {
+                    if marked(&collapsed, ix) {
+                        if let Some(&st) = struts.get(ix) {
+                            strut = geom::max(strut, st);
+                        }
+                    } else {
+                        kept.push(ix);
+                    }
+                }
+                m += 1;
+            }
+            line.items = kept;
+            line_struts.push(strut);
+        }
+        l += 1;
+    }
+
+    // Flexible lengths (§9.7), line by line.
+    for line in lines.iter() {
+        resolve_flexible(&mut items, &line.items, main_size, main_gap);
+    }
+
+    // Hypothetical cross sizes (§9.4): lay each item out at its used main size.
+    let mut i = 0;
+    while i < items.len() {
+        if marked(&collapsed, i) {
+            i += 1;
+            continue;
+        }
+        if let Some(it) = items.get(i) {
+            let mut it = *it;
+            hypothetical_cross(ctx, &s, &axes, &mut it, &item_cb, depth);
+            if let Some(e) = items.get_mut(i) {
+                *e = it;
+            }
+        }
+        i += 1;
+    }
+
+    // Line cross sizes (§9.4 steps 8 to 10), at least the struts of the collapsed items each took.
+    let n_lines = lines.len();
+    let mut li: usize = 0;
+    for line in lines.iter_mut() {
+        line_cross(&items, line, &axes, single_line, cross_definite);
+        if let Some(&st) = line_struts.get(li) {
+            line.cross = geom::max(line.cross, st);
+        }
+        li = li.saturating_add(1);
+    }
+    // An indefinite single-line row container's line is as tall as the container will be: within its min and max
+    // heights (§9.4 step 15, with the container's own sizing).
+    if single_line && cross_definite.is_none() && !axes.column {
+        if let Some(line) = lines.get_mut(0) {
+            line.cross = geom::min(geom::max(line.cross, h_min), h_max);
+        }
+    }
+    let mut lines_total: i64 = 0;
+    for line in lines.iter() {
+        lines_total = lines_total.saturating_add(line.cross as i64);
+    }
+    lines_total = lines_total.saturating_add(gaps(n_lines, cross_gap));
+    let cross_size = match cross_definite {
+        Some(c) => c,
+        None => {
+            let t = geom::clamp(lines_total);
+            geom::min(geom::max(t, h_min), h_max)
+        }
+    };
+
+    // align-content (§9.4 step 15, §9.6).
+    let ac = s.align.align_content;
+    let free_cross = geom::clamp((cross_size as i64).saturating_sub(lines_total));
+    let stretch_lines = match ac.pos {
+        Pos::Normal | Pos::Stretch => true,
+        _ => false,
+    };
+    if stretch_lines && free_cross > 0 && !single_line && n_lines > 0 {
+        let count = geom::count(n_lines);
+        let each = geom::clamp(geom::muldiv(free_cross as i64, 1, count));
+        let mut given: i64 = 0;
+        let mut k: usize = 0;
+        for line in lines.iter_mut() {
+            k = k.saturating_add(1);
+            let add = if k == n_lines { geom::clamp((free_cross as i64).saturating_sub(given)) } else { each };
+            line.cross = geom::add(line.cross, add);
+            given = given.saturating_add(add as i64);
+        }
+    }
+    let (lead, between) = if single_line {
+        (0, 0)
+    } else {
+        let free_now = {
+            let mut t: i64 = 0;
+            for line in lines.iter() {
+                t = t.saturating_add(line.cross as i64);
+            }
+            geom::clamp((cross_size as i64).saturating_sub(t.saturating_add(gaps(n_lines, cross_gap))))
+        };
+        let end = content_end(ac.pos, &axes, true);
+        align::distribute(ac.pos, end, ac.safe, free_now, n_lines)
+    };
+    {
+        let mut at = lead;
+        for line in lines.iter_mut() {
+            line.pos = at;
+            at = geom::add(geom::add(geom::add(at, line.cross), between), cross_gap);
+        }
+    }
+
+    // Stretch (§9.4 step 11) and cross-axis placement within each line (§9.6).
+    for line in lines.iter() {
+        for &ix in line.items.iter() {
+            if let Some(it) = items.get(ix) {
+                let mut it = *it;
+                place_cross(ctx, &s, &axes, &mut it, line, cs, ce, &item_cb, depth);
+                if let Some(e) = items.get_mut(ix) {
+                    *e = it;
+                }
+            }
+        }
+    }
+
+    // Main-axis placement (§9.5).
+    let jc = s.align.justify_content;
+    for line in lines.iter() {
+        let mut used: i64 = 0;
+        let mut autos: i64 = 0;
+        for &ix in line.items.iter() {
+            if let Some(it) = items.get(ix) {
+                used = used.saturating_add(it.outer_target() as i64);
+                if flag(&it.auto_margin, ms) {
+                    autos = autos.saturating_add(1);
+                }
+                if flag(&it.auto_margin, me) {
+                    autos = autos.saturating_add(1);
+                }
+            }
+        }
+        let n = line.items.len();
+        used = used.saturating_add(gaps(n, main_gap));
+        let mut free = geom::clamp((main_size as i64).saturating_sub(used));
+        // Auto margins take the free space first.
+        let auto_each = if free > 0 && autos > 0 { geom::clamp(geom::muldiv(free as i64, 1, autos)) } else { 0 };
+        if free > 0 && autos > 0 {
+            free = 0;
+        }
+        let end = content_end(jc.pos, &axes, false);
+        let (lead, between) = align::distribute(jc.pos, end, jc.safe, free, n);
+        let mut at = lead;
+        for &ix in line.items.iter() {
+            if let Some(it) = items.get_mut(ix) {
+                if flag(&it.auto_margin, ms) {
+                    put_side(&mut it.margin, ms, auto_each);
+                    it.margin_main = geom::add(side(&it.margin, ms), side(&it.margin, me));
+                }
+                if flag(&it.auto_margin, me) {
+                    put_side(&mut it.margin, me, auto_each);
+                    it.margin_main = geom::add(side(&it.margin, ms), side(&it.margin, me));
+                }
+                it.main_pos = at;
+                at = geom::add(geom::add(geom::add(at, it.outer_target()), between), main_gap);
+            }
+        }
+    }
+
+    // Place the items: lay each out where it goes.
+    let content_main_extent = main_size;
+    let (origin_x, origin_y) = (cb.x, y);
+    let mut last_base: Option<i32> = None;
+    let mut li: usize = 0;
+    for line in lines.iter() {
+        li = li.saturating_add(1);
+        for &ix in line.items.iter() {
+            let it = match items.get(ix) {
+                Some(it) => *it,
+                None => continue,
+            };
+            // The margin box's start along each axis, from the content box's start edges.
+            let outer_main = it.outer_target();
+            let outer_cross = it.outer_cross();
+            let main_off = if axes.main_flipped { geom::sub(geom::sub(content_main_extent, it.main_pos), outer_main) } else { it.main_pos };
+            let cross_start = geom::add(line.pos, it.cross_pos);
+            let cross_off = if axes.cross_flipped { geom::sub(geom::sub(cross_size, cross_start), outer_cross) } else { cross_start };
+            let (mx, my) = if axes.column { (cross_off, main_off) } else { (main_off, cross_off) };
+            let bx = geom::add(geom::add(origin_x, mx), side(&it.margin, LEFT));
+            let by = geom::add(geom::add(origin_y, my), side(&it.margin, TOP));
+            let (width, rule) = if axes.column {
+                (it.cross, HeightRule::Exact(it.target))
+            } else if it.stretched {
+                (it.target, HeightRule::Exact(it.cross))
+            } else {
+                (it.target, HeightRule::Style)
+            };
+            let _ = ctx.root_box(it.id, &item_cb, bx, by, width, rule, depth + 1);
+            if let Some(g) = ctx.geometry_mut(it.id) {
+                g.margin = it.margin;
+            }
+            if li == n_lines {
+                last_base = Some(item_last_baseline(ctx, it.id));
+            }
+            ctx.relative(it.id, &item_cb);
+        }
+    }
+    // The first line's baseline-aligned item gives the container's baseline, else its first item.
+    let mut container_base: Option<i32> = None;
+    if let Some(line) = lines.get(0) {
+        for &ix in line.items.iter() {
+            if let Some(it) = items.get(ix) {
+                if it.baseline && !axes.column {
+                    container_base = Some(item_baseline(ctx, it.id));
+                    break;
+                }
+            }
+        }
+        if container_base.is_none() {
+            if let Some(&ix) = line.items.first() {
+                if let Some(it) = items.get(ix) {
+                    container_base = Some(item_baseline(ctx, it.id));
+                }
+            }
+        }
+    }
+    let extent = if axes.column { main_size } else { cross_size };
+    // Absolutely positioned children: their static position is where they would be as the sole item (§4.1),
+    // aligned by justify-content and their own align-self in the content box.
+    let kids = ctx.tree.children_of(id);
+    for &k in kids.iter() {
+        if ctx.tree.is_out_of_flow(k) {
+            let ks = ctx.style(k).clone();
+            let main = physical(jc.pos, content_end(jc.pos, &axes, false), axes.main_flipped);
+            let a = self_alignment(&s, &ks);
+            let cross = physical(a.pos, self_end(a.pos, &axes, &ks), axes.cross_flipped);
+            let (x, yy) = if axes.column { (cross, main) } else { (main, cross) };
+            ctx.defer_positioned_aligned(k, id, crate::block::StaticAlign { x, y: yy }, None);
+        }
+    }
+    Contents { bottom: geom::add(y, extent), strut: Strut::NONE, resolved: Some(y), baseline: container_base, last_baseline: match last_base { Some(b) => Some(b), None => container_base } }
+}
+
+/// A physical alignment (0 left or top, 1 center, 2 right or bottom) of a position that packs toward the end of
+/// its axis (`end`) or its start, on an axis whose start is on the right or bottom (`flipped`).
+/// The lines items gather into (§9.3 step 5): all in one when `single_line`, else each line as many items as fit
+/// in `limit` with `gap` between them, and at least one.
+fn collect_lines(items: &Vec<Item>, single_line: bool, limit: i32, gap: i32) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut used: i64 = 0;
+    let mut i = 0;
+    while i < items.len() {
+        let outer = match items.get(i) {
+            Some(it) => it.outer_hypo() as i64,
+            None => 0,
+        };
+        let with_gap = if cur.len() > 0 { outer.saturating_add(gap as i64) } else { outer };
+        if !single_line && cur.len() > 0 && used.saturating_add(with_gap) > limit as i64 {
+            let taken = core::mem::replace(&mut cur, Vec::new());
+            lines.push(Line { items: taken, cross: 0, pos: 0, ascent: 0, descent: 0, last_descent: 0 });
+            used = outer;
+        } else {
+            used = used.saturating_add(with_gap);
+        }
+        cur.push(i);
+        i += 1;
+    }
+    if cur.len() > 0 || lines.len() == 0 {
+        lines.push(Line { items: cur, cross: 0, pos: 0, ascent: 0, descent: 0, last_descent: 0 });
+    }
+    lines
+}
+
+/// Sets `line`'s cross size and baselines from its items' hypothetical outer cross sizes (§9.4 steps 8 to 10): the
+/// largest of its items' outside a baseline-sharing group and its first and last baseline groups' extents; a
+/// single-line container's definite cross size `cross_definite` instead.
+fn line_cross(items: &Vec<Item>, line: &mut Line, axes: &Axes, single_line: bool, cross_definite: Option<i32>) {
+    let mut ascent = 0;
+    let mut descent = 0;
+    let mut last_ascent = 0;
+    let mut last_descent = 0;
+    let mut largest = 0;
+    for &ix in line.items.iter() {
+        if let Some(it) = items.get(ix) {
+            if it.baseline && !axes.column {
+                ascent = geom::max(ascent, it.ascent);
+                descent = geom::max(descent, it.descent);
+            } else if it.last_baseline && !axes.column {
+                last_ascent = geom::max(last_ascent, it.ascent);
+                last_descent = geom::max(last_descent, it.descent);
+            } else {
+                largest = geom::max(largest, it.outer_cross());
+            }
+        }
+    }
+    line.ascent = ascent;
+    line.descent = descent;
+    line.last_descent = last_descent;
+    line.cross = geom::max(geom::max(largest, geom::add(ascent, descent)), geom::add(last_ascent, last_descent));
+    if single_line {
+        if let Some(c) = cross_definite {
+            line.cross = c;
+        }
+    }
+}
+
+/// Whether `v` marks index `k`.
+fn marked(v: &[bool], k: usize) -> bool {
+    match v.get(k) {
+        Some(b) => *b,
+        None => false,
+    }
+}
+
+fn physical(pos: Pos, end: bool, flipped: bool) -> u8 {
+    match pos {
+        Pos::Center | Pos::SpaceAround | Pos::SpaceEvenly => 1,
+        _ => if end != flipped { 2 } else { 0 },
+    }
+}
+
+/// Whether an item's self-alignment `pos` packs it toward the cross axis's end.
+fn self_end(pos: Pos, a: &Axes, item: &BoxStyle) -> bool {
+    match pos {
+        Pos::FlexEnd => true,
+        // last baseline falls back to end where there is no baseline to share (CSS Box Alignment 3 §4.2).
+        Pos::End | Pos::LastBaseline => !a.wrap_reverse,
+        Pos::Start => a.wrap_reverse,
+        Pos::SelfStart => if a.column { item.rtl != (a.rtl != a.wrap_reverse) } else { a.wrap_reverse },
+        Pos::SelfEnd => if a.column { item.rtl == (a.rtl != a.wrap_reverse) } else { !a.wrap_reverse },
+        _ => false,
+    }
+}
+
+/// How many lines collecting items of outer sizes `sizes` one by one, until the next would not fit `limit`, makes.
+fn greedy_lines(sizes: &[i64], limit: i64, gap: i64) -> usize {
+    let mut lines: usize = 0;
+    let mut used: i64 = 0;
+    let mut open = false;
+    for &x in sizes.iter() {
+        if open && used.saturating_add(gap).saturating_add(x) > limit {
+            lines = lines.saturating_add(1);
+            used = x;
+        } else {
+            used = if open { used.saturating_add(gap).saturating_add(x) } else { x };
+        }
+        open = true;
+    }
+    if open { lines.saturating_add(1) } else { 1 }
+}
+
+/// The ends of `count` lines (exclusive indices) dividing items of outer sizes `sizes` into contiguous, non-empty
+/// lines that fit `limit` (unless one item alone overflows), with the least sum of squared slack, ties going to
+/// the division with the most items on the first line, then the second, and so on (CSS Flexbox 2 §9.3.1).
+fn balance(sizes: &[i64], count: usize, limit: i64, gap: i64) -> Vec<usize> {
+    let n = sizes.len();
+    let mut out: Vec<usize> = Vec::new();
+    if n == 0 || count == 0 || count > n || n > 4096 {
+        return out;
+    }
+    // cost[l][i]: the least error of putting items i.. on l lines; NONE where it cannot be done.
+    let none = i64::MAX;
+    let width = n.saturating_add(1);
+    let mut cost: Vec<i64> = Vec::new();
+    cost.resize(width.saturating_mul(count.saturating_add(1)), none);
+    if let Some(c) = cost.get_mut(n) {
+        *c = 0;
+    }
+    let mut l: usize = 1;
+    while l <= count {
+        let mut i: usize = 0;
+        while i < n {
+            let mut best = none;
+            let mut used: i64 = 0;
+            let mut j = i;
+            while j < n {
+                let x = match sizes.get(j) {
+                    Some(&x) => x,
+                    None => 0,
+                };
+                used = if j == i { x } else { used.saturating_add(gap).saturating_add(x) };
+                j += 1;
+                if used > limit && j > i.saturating_add(1) {
+                    break;
+                }
+                let rest = match cost.get((l - 1).saturating_mul(width).saturating_add(j)) {
+                    Some(&c) => c,
+                    None => none,
+                };
+                if rest == none {
+                    continue;
+                }
+                let slack = limit.saturating_sub(used);
+                let total = rest.saturating_add(slack.saturating_mul(slack));
+                if total <= best {
+                    best = total;
+                }
+            }
+            if let Some(c) = cost.get_mut(l.saturating_mul(width).saturating_add(i)) {
+                *c = best;
+            }
+            i += 1;
+        }
+        l += 1;
+    }
+    // From the first line, the longest line that keeps the least error.
+    let mut i: usize = 0;
+    let mut left = count;
+    while left > 0 && i < n {
+        let target = match cost.get(left.saturating_mul(width).saturating_add(i)) {
+            Some(&c) => c,
+            None => none,
+        };
+        if target == none {
+            return Vec::new();
+        }
+        let mut used: i64 = 0;
+        let mut pick: Option<usize> = None;
+        let mut j = i;
+        while j < n {
+            let x = match sizes.get(j) {
+                Some(&x) => x,
+                None => 0,
+            };
+            used = if j == i { x } else { used.saturating_add(gap).saturating_add(x) };
+            j += 1;
+            if used > limit && j > i.saturating_add(1) {
+                break;
+            }
+            let rest = match cost.get((left - 1).saturating_mul(width).saturating_add(j)) {
+                Some(&c) => c,
+                None => none,
+            };
+            if rest == none {
+                continue;
+            }
+            let slack = limit.saturating_sub(used);
+            if rest.saturating_add(slack.saturating_mul(slack)) == target {
+                pick = Some(j);
+            }
+        }
+        match pick {
+            Some(j) => {
+                out.push(j);
+                i = j;
+            }
+            None => return Vec::new(),
+        }
+        left -= 1;
+    }
+    out
+}
+
+fn put_side(v: &mut [i32; 4], k: usize, x: i32) {
+    if let Some(e) = v.get_mut(k) {
+        *e = x;
+    }
+}
+
+/// `n` items' gaps between them.
+fn gaps(n: usize, gap: i32) -> i64 {
+    if n == 0 { 0 } else { geom::count(n - 1).saturating_mul(gap as i64) }
+}
+
+/// Whether a content-distribution or position value packs toward the end of the main axis (`cross` false) or of
+/// the cross axis (`cross` true).
+fn content_end(pos: Pos, a: &Axes, cross: bool) -> bool {
+    if cross {
+        // Cross-start is the top of a row and the inline start of a column, flipped by wrap-reverse.
+        match pos {
+            Pos::FlexEnd => true,
+            Pos::End | Pos::SelfEnd => !a.wrap_reverse,
+            Pos::Start | Pos::SelfStart => a.wrap_reverse,
+            _ => false,
+        }
+    } else {
+        match pos {
+            Pos::FlexEnd => true,
+            Pos::End => !a.reverse,
+            Pos::Start => a.reverse,
+            // left and right are physical in a row; in a column they behave as start.
+            Pos::Left => if a.column { a.reverse } else { a.main_flipped },
+            Pos::Right => if a.column { a.reverse } else { !a.main_flipped },
+            _ => false,
+        }
+    }
+}
+
+/// Measures item `k`: its edges, flex base size, min and max main sizes, hypothetical main size, and for a
+/// column its cross size (§9.2).
+fn measure_item<F: Fonts + Drop>(ctx: &mut Ctx<F>, cs: &BoxStyle, a: &Axes, k: BoxId, cb: &Cb, main_definite: Option<i32>, cross_definite: Option<i32>, single_line: bool, depth: usize) -> Item {
+    let s = ctx.style(k).clone();
+    let (margin, border, padding) = ctx.edges(k, cb.width);
+    let (ms, me, cs_side, ce_side) = sides(a);
+    let auto_margin = [s.margin[TOP].is_auto(), s.margin[RIGHT].is_auto(), s.margin[BOTTOM].is_auto(), s.margin[LEFT].is_auto()];
+    let frame_w = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
+    let frame_h = geom::add(geom::add(geom::add(border[TOP], border[BOTTOM]), padding[TOP]), padding[BOTTOM]);
+    let (frame_main, frame_cross) = if a.column { (frame_h, frame_w) } else { (frame_w, frame_h) };
+    let margin_main = geom::add(side(&margin, ms), side(&margin, me));
+    let margin_cross = geom::add(side(&margin, cs_side), side(&margin, ce_side));
+    let align = self_alignment(cs, &s);
+    let cross_auto_margin = flag(&auto_margin, cs_side) || flag(&auto_margin, ce_side);
+    let stretch = match align.pos {
+        Pos::Stretch | Pos::Normal => true,
+        _ => false,
+    };
+    let mut it = Item {
+        id: k,
+        margin,
+        border,
+        padding,
+        auto_margin,
+        frame_main,
+        frame_cross,
+        margin_main,
+        margin_cross,
+        base: 0,
+        hypo: 0,
+        min_main: 0,
+        max_main: geom::LIMIT,
+        grow: s.flex.grow,
+        shrink: s.flex.shrink,
+        target: 0,
+        frozen: false,
+        cross: 0,
+        stretched: false,
+        ascent: 0,
+        descent: 0,
+        baseline: align.is_baseline() && !cross_auto_margin,
+        last_baseline: match align.pos {
+            Pos::LastBaseline => !cross_auto_margin,
+            _ => false,
+        },
+        align,
+        main_pos: 0,
+        cross_pos: 0,
+    };
+    if depth >= tree::MAX_DEPTH {
+        return it;
+    }
+    if a.column {
+        // A column item's width: stretched to a single line's definite width, else fit-content (§9.2 step 3).
+        let w = if stretch && s.width.is_auto() && !cross_auto_margin && single_line && cross_definite.is_some() {
+            it.stretched = true;
+            let room = geom::sub(geom::sub(cb.width, margin_cross), frame_w);
+            ctx.clamp_width(k, &s, geom::max(room, 0), cb.width, frame_w)
+        } else {
+            ctx.root_width(k, cb, depth + 1)
+        };
+        it.cross = w;
+        // The height the item's content takes at that width, and the height its style gives.
+        let content_h = geom::max(geom::sub(ctx.root_box(k, cb, 0, 0, w, HeightRule::Content, depth + 1), frame_h), 0);
+        let specified = ctx.specified_height(k, &s, cb, &border, &padding);
+        let basis = basis_size(&s, main_definite, frame_h);
+        it.base = match (basis, &s.flex.basis) {
+            (Some(b), _) => b,
+            (None, Basis::Content) => content_h,
+            (None, _) => match specified {
+                Some(h) => h,
+                None => content_h,
+            },
+        };
+        let lo_spec = ctx.clamp_height(&s, 0, content_h, cb, &border, &padding);
+        let hi = ctx.clamp_height(&s, geom::LIMIT, content_h, cb, &border, &padding);
+        let auto_min = if s.min_height.is_auto() && !crate::viewport::is_scroll_container(&s) {
+            // The content-based minimum size (§4.5): the smaller of the specified size and the content size,
+            // within the max size.
+            let suggestion = match specified {
+                Some(h) => geom::min(h, content_h),
+                None => content_h,
+            };
+            geom::min(suggestion, hi)
+        } else {
+            0
+        };
+        it.min_main = geom::max(lo_spec, auto_min);
+        it.max_main = geom::max(hi, it.min_main);
+    } else {
+        let specified = ctx.content_width(k, &s, cb.width, frame_w);
+        // The content's sizes, a replaced element's or an aspect ratio's through a definite height (§4.5's content
+        // size suggestion).
+        let (min_c, max_c) = intrinsic::widths(ctx, k, depth + 1);
+        // An auto height's min-height and max-height transfer through an aspect ratio (CSS Sizing 4 §5.2).
+        let (t_floor, t_cap) = intrinsic::transferred_widths(ctx, k);
+        let limit = |v: i32| -> i32 {
+            let v = geom::max(v, t_floor);
+            match t_cap {
+                Some(c) => geom::min(v, geom::max(c, t_floor)),
+                None => v,
+            }
+        };
+        let (min_c, max_c) = (limit(min_c), limit(max_c));
+        let content_w = max_c;
+        let basis = basis_size(&s, main_definite, frame_w);
+        it.base = match (basis, &s.flex.basis) {
+            (Some(b), _) => b,
+            (None, Basis::Content) => content_w,
+            (None, _) => match specified {
+                Some(w) => w,
+                None => content_w,
+            },
+        };
+        // A table is never narrower than its columns' minimum (CSS 2 §17.5.2), whatever its min-width says.
+        let table_min = if crate::block::is_table_box(s.display) { min_c } else { 0 };
+        let lo_spec = geom::max(clamp_min_width(ctx, k, &s, cb.width, frame_w), table_min);
+        let hi = clamp_max_width(ctx, k, &s, cb.width, frame_w);
+        let auto_min = if s.min_width.is_auto() && !crate::viewport::is_scroll_container(&s) {
+            let content_min = min_c;
+            let suggestion = match specified {
+                Some(w) => geom::min(w, content_min),
+                None => content_min,
+            };
+            geom::min(suggestion, hi)
+        } else {
+            0
+        };
+        it.min_main = geom::max(lo_spec, auto_min);
+        it.max_main = geom::max(hi, it.min_main);
+    }
+    it.hypo = geom::min(geom::max(it.base, it.min_main), it.max_main);
+    it.target = it.hypo;
+    it
+}
+
+/// The definite flex basis of an item, as a content size: a length, or a percentage of a definite main size, in
+/// the box `box-sizing` names; None for auto, content and an indefinite percentage.
+fn basis_size(s: &BoxStyle, main_definite: Option<i32>, frame: i32) -> Option<i32> {
+    match &s.flex.basis {
+        Basis::Size(l) => {
+            let v = l.resolve(main_definite)?;
+            Some(if s.border_box_sizing { geom::max(geom::sub(v, frame), 0) } else { geom::max(v, 0) })
+        }
+        _ => None,
+    }
+}
+
+/// The item's min-width as a content size (0 for auto).
+fn clamp_min_width<F: Fonts + Drop>(ctx: &mut Ctx<F>, k: BoxId, s: &BoxStyle, cb_width: i32, frame: i32) -> i32 {
+    let mut t = s.clone();
+    t.max_width = Len::None;
+    ctx.clamp_width(k, &t, 0, cb_width, frame)
+}
+
+/// The item's max-width as a content size (the limit for none).
+fn clamp_max_width<F: Fonts + Drop>(ctx: &mut Ctx<F>, k: BoxId, s: &BoxStyle, cb_width: i32, frame: i32) -> i32 {
+    let mut t = s.clone();
+    t.min_width = Len::Auto;
+    ctx.clamp_width(k, &t, geom::LIMIT, cb_width, frame)
+}
+
+/// Resolves the flexible lengths of the items of one line in a main size of `main` (§9.7).
+fn resolve_flexible(items: &mut Vec<Item>, line: &[usize], main: i32, gap: i32) {
+    let mut used: i64 = gaps(line.len(), gap);
+    for &ix in line.iter() {
+        if let Some(it) = items.get(ix) {
+            used = used.saturating_add(it.outer_hypo() as i64);
+        }
+    }
+    let growing = used < main as i64;
+    // Inflexible items are frozen at their hypothetical sizes.
+    for &ix in line.iter() {
+        if let Some(it) = items.get_mut(ix) {
+            it.target = it.hypo;
+            let factor = if growing { it.grow } else { it.shrink };
+            it.frozen = factor == 0 || growing && it.base > it.hypo || !growing && it.base < it.hypo;
+        }
+    }
+    let initial_free = free_space(items, line, main, gap);
+    let mut rounds = line.len().saturating_add(1);
+    while rounds > 0 {
+        rounds -= 1;
+        let mut open = false;
+        let mut factors: i64 = 0;
+        let mut scaled: i64 = 0;
+        for &ix in line.iter() {
+            if let Some(it) = items.get(ix) {
+                if !it.frozen {
+                    open = true;
+                    factors = factors.saturating_add(if growing { it.grow } else { it.shrink });
+                    scaled = scaled.saturating_add(geom::muldiv(it.shrink, it.base as i64, 1000000));
+                }
+            }
+        }
+        if !open {
+            return;
+        }
+        let mut remaining = free_space(items, line, main, gap);
+        // Factors that sum below one take only that part of the initial free space.
+        if factors < 1000000 {
+            let part = portion(initial_free, factors, 1000000);
+            if abs(part) < abs(remaining) {
+                remaining = part;
+            }
+        }
+        // Distribute it.
+        for &ix in line.iter() {
+            if let Some(it) = items.get_mut(ix) {
+                if it.frozen {
+                    continue;
+                }
+                if remaining == 0 {
+                    it.target = it.base;
+                } else if growing {
+                    let share = portion(remaining, it.grow, factors);
+                    it.target = geom::clamp((it.base as i64).saturating_add(share));
+                } else {
+                    let mine = geom::muldiv(it.shrink, it.base as i64, 1000000);
+                    let share = portion(remaining, mine, scaled);
+                    it.target = geom::clamp((it.base as i64).saturating_add(share));
+                }
+            }
+        }
+        // Fix min and max violations, and freeze.
+        let mut total: i64 = 0;
+        for &ix in line.iter() {
+            if let Some(it) = items.get(ix) {
+                if !it.frozen {
+                    let clamped = geom::max(geom::min(it.target, it.max_main), it.min_main);
+                    total = total.saturating_add((clamped as i64).saturating_sub(it.target as i64));
+                }
+            }
+        }
+        for &ix in line.iter() {
+            if let Some(it) = items.get_mut(ix) {
+                if it.frozen {
+                    continue;
+                }
+                let clamped = geom::max(geom::min(it.target, it.max_main), it.min_main);
+                let freeze = if total == 0 {
+                    true
+                } else if total > 0 {
+                    clamped > it.target
+                } else {
+                    clamped < it.target
+                };
+                it.target = clamped;
+                if freeze {
+                    it.frozen = true;
+                }
+            }
+        }
+    }
+}
+
+/// `total × part / whole` without overflow: `part` and `whole` (both non-negative, `part` at most `whole`) are
+/// halved together until `whole` fits in 31 bits; zero when `whole` is not positive.
+fn portion(total: i64, part: i64, whole: i64) -> i64 {
+    if whole <= 0 || part <= 0 {
+        return 0;
+    }
+    let (mut p, mut w) = (part, whole);
+    let mut guard: usize = 64;
+    while w > 2147483647 && guard > 0 {
+        guard -= 1;
+        p = p / 2;
+        w = w / 2;
+    }
+    geom::muldiv(total, p, w)
+}
+
+fn abs(v: i64) -> i64 {
+    if v < 0 { 0i64.saturating_sub(v) } else { v }
+}
+
+/// The free space of a line: its main size less the items' outer sizes (targets of frozen items, flex base sizes
+/// of the others) and the gaps.
+fn free_space(items: &Vec<Item>, line: &[usize], main: i32, gap: i32) -> i64 {
+    let mut used: i64 = gaps(line.len(), gap);
+    for &ix in line.iter() {
+        if let Some(it) = items.get(ix) {
+            let size = if it.frozen { it.target } else { it.base };
+            used = used.saturating_add(geom::add(geom::add(size, it.frame_main), it.margin_main) as i64);
+        }
+    }
+    (main as i64).saturating_sub(used)
+}
+
+/// Lays out item `it` at its used main size to learn its hypothetical cross size, and its baseline (§9.4 step 7).
+fn hypothetical_cross<F: Fonts + Drop>(ctx: &mut Ctx<F>, _cs: &BoxStyle, a: &Axes, it: &mut Item, cb: &Cb, depth: usize) {
+    if a.column || depth >= tree::MAX_DEPTH {
+        // A column item's cross size is its width, known already.
+        return;
+    }
+    let h = ctx.root_box(it.id, cb, 0, 0, it.target, HeightRule::Style, depth + 1);
+    it.cross = geom::max(geom::sub(h, it.frame_cross), 0);
+    if it.baseline || it.last_baseline {
+        let top_margin = side(&it.margin, TOP);
+        let g_base = if it.last_baseline { item_last_baseline(ctx, it.id) } else { item_baseline(ctx, it.id) };
+        // The item was laid out with its border box at y 0.
+        it.ascent = geom::add(top_margin, g_base);
+        it.descent = geom::sub(it.outer_cross(), it.ascent);
+    }
+}
+
+/// The first baseline of laid-out box `k`, from its border box's top: its own, else synthesized from its border
+/// box's bottom edge.
+fn item_baseline<F: Fonts + Drop>(ctx: &Ctx<F>, k: BoxId) -> i32 {
+    match ctx.geometry(k) {
+        Some(g) => match g.baseline {
+            Some(b) => b,
+            None => g.border_box.y1,
+        },
+        None => 0,
+    }
+}
+
+fn item_last_baseline<F: Fonts + Drop>(ctx: &Ctx<F>, k: BoxId) -> i32 {
+    match ctx.geometry(k) {
+        Some(g) => match g.last_baseline {
+            Some(b) => b,
+            None => g.border_box.y1,
+        },
+        None => 0,
+    }
+}
+
+/// Stretches item `it` to its line if it stretches, and places it on the cross axis within the line (§9.4 step
+/// 11, §9.6).
+fn place_cross<F: Fonts + Drop>(ctx: &mut Ctx<F>, cs: &BoxStyle, a: &Axes, it: &mut Item, line: &Line, c_start: usize, c_end: usize, cb: &Cb, depth: usize) {
+    let s = ctx.style(it.id).clone();
+    let auto_start = flag(&it.auto_margin, c_start);
+    let auto_end = flag(&it.auto_margin, c_end);
+    let cross_auto = if a.column { s.width.is_auto() } else { s.height.is_auto() };
+    let stretch = match it.align.pos {
+        Pos::Stretch | Pos::Normal => true,
+        _ => false,
+    };
+    if stretch && cross_auto && !auto_start && !auto_end {
+        let room = geom::max(geom::sub(geom::sub(line.cross, it.margin_cross), it.frame_cross), 0);
+        let used = if a.column {
+            ctx.clamp_width(it.id, &s, room, cb.width, it.frame_cross)
+        } else {
+            let natural = it.cross;
+            ctx.clamp_height(&s, room, natural, cb, &it.border, &it.padding)
+        };
+        if a.column && used != it.cross {
+            it.cross = used;
+        } else if !a.column {
+            it.cross = used;
+        }
+        it.stretched = true;
+    }
+    let _ = depth;
+    let _ = cs;
+    let free = geom::sub(line.cross, it.outer_cross());
+    // Auto margins in the cross axis absorb the free space (§8.1).
+    if auto_start || auto_end {
+        if free > 0 {
+            if auto_start && auto_end {
+                let half = free / 2;
+                put_side(&mut it.margin, c_start, half);
+                put_side(&mut it.margin, c_end, geom::sub(free, half));
+            } else if auto_start {
+                put_side(&mut it.margin, c_start, free);
+            } else {
+                put_side(&mut it.margin, c_end, free);
+            }
+        } else {
+            if auto_start {
+                put_side(&mut it.margin, c_start, 0);
+            }
+            if auto_end {
+                put_side(&mut it.margin, c_end, 0);
+            }
+        }
+        it.margin_cross = geom::add(side(&it.margin, c_start), side(&it.margin, c_end));
+        it.cross_pos = 0;
+        return;
+    }
+    if it.baseline && !a.column {
+        // The baseline-sharing group sits at the line's cross-start: its top, or its bottom in wrap-reverse,
+        // where offsets run up from the bottom (CSS Box Alignment 3 §9.3).
+        it.cross_pos = if a.cross_flipped { geom::sub(line.descent, it.descent) } else { geom::sub(line.ascent, it.ascent) };
+        return;
+    }
+    if it.last_baseline && !a.column {
+        it.cross_pos = geom::sub(geom::sub(line.cross, line.last_descent), it.ascent);
+        return;
+    }
+    // self-start and self-end follow the item's own direction on a column's (inline) cross axis.
+    let end = self_end(it.align.pos, a, &s);
+    let unsafe_free = if it.align.safe && free < 0 { 0 } else { free };
+    it.cross_pos = match it.align.pos {
+        Pos::Center => if it.align.safe && free < 0 { 0 } else { free / 2 },
+        _ => if end { unsafe_free } else { 0 },
+    };
+}
+
+/// A row flex item's min-content and max-content contributions to its container's main size (§9.9.1): the larger
+/// of its outer min-content (max-content) width and its outer preferred width if that is a length, at most its outer
+/// flex base size if it cannot grow and at least that if it cannot shrink, within its min and max widths.
+fn main_contributions<F: Fonts + Drop>(ctx: &mut Ctx<F>, k: BoxId, depth: usize) -> (i32, i32) {
+    if depth >= tree::MAX_DEPTH {
+        return (0, 0);
+    }
+    let s = ctx.style(k).clone();
+    let (cmin, cmax) = intrinsic::widths(ctx, k, depth + 1);
+    let (frame, margins) = intrinsic::horizontal_extras(ctx, k);
+    let extra = geom::add(frame, margins);
+    // A length's outer size, in the box box-sizing names.
+    let outer_of = |l: &Len| -> Option<i32> {
+        match l {
+            Len::Fixed(v) => Some(geom::add(if s.border_box_sizing { geom::max(geom::sub(*v, frame), 0) } else { geom::max(*v, 0) }, extra)),
+            _ => None,
+        }
+    };
+    let preferred = outer_of(&s.width);
+    let mut min = geom::add(cmin, extra);
+    let mut max = geom::add(cmax, extra);
+    if let Some(p) = preferred {
+        min = geom::max(min, p);
+        max = geom::max(max, p);
+    }
+    let base = match &s.flex.basis {
+        Basis::Size(l) => match outer_of(l) {
+            Some(v) => v,
+            None => geom::add(cmax, extra),
+        },
+        Basis::Auto => match preferred {
+            Some(p) => p,
+            None => geom::add(cmax, extra),
+        },
+        Basis::Content => geom::add(cmax, extra),
+    };
+    if s.flex.grow == 0 {
+        min = geom::min(min, base);
+        max = geom::min(max, base);
+    }
+    if s.flex.shrink == 0 {
+        min = geom::max(min, base);
+        max = geom::max(max, base);
+    }
+    if let Some(hi) = outer_of(&s.max_width) {
+        min = geom::min(min, hi);
+        max = geom::min(max, hi);
+    }
+    if let Some(lo) = outer_of(&s.min_width) {
+        min = geom::max(min, lo);
+        max = geom::max(max, lo);
+    }
+    (min, geom::max(min, max))
+}
+
+/// The min-content and max-content widths of flex container `id`'s content box (CSS Flexbox 1 §9.9): a row's
+/// items side by side, a column's the widest.
+pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> (i32, i32) {
+    if depth >= tree::MAX_DEPTH {
+        return (0, 0);
+    }
+    let s = ctx.style(id).clone();
+    let ids = item_ids(ctx, id);
+    let gap = if s.flex.column { 0 } else { align::gap(&s.align.column_gap, None) };
+    let mut sum_min: i64 = 0;
+    let mut sum_max: i64 = 0;
+    let mut most_min = 0;
+    let mut most_max = 0;
+    for &k in ids.iter() {
+        let (kmin, kmax) = if s.flex.column { intrinsic::outer(ctx, k, depth + 1) } else { main_contributions(ctx, k, depth + 1) };
+        sum_min = sum_min.saturating_add(kmin as i64);
+        sum_max = sum_max.saturating_add(kmax as i64);
+        most_min = geom::max(most_min, kmin);
+        most_max = geom::max(most_max, kmax);
+    }
+    let g = gaps(ids.len(), gap);
+    if s.flex.column {
+        (most_min, geom::max(most_min, most_max))
+    } else if s.flex.wrap {
+        (most_min, geom::max(most_min, geom::clamp(sum_max.saturating_add(g))))
+    } else {
+        let min = geom::clamp(sum_min.saturating_add(g));
+        (min, geom::max(min, geom::clamp(sum_max.saturating_add(g))))
+    }
+}
+
+/// The children of a flex or grid container in order-modified document order (CSS Flexbox 1 §5.4): each child
+/// is given with its `order`; they come out sorted by it, stably.
+pub fn sort_by_order(children: &[(i32, BoxId)]) -> Vec<BoxId> {
+    let mut out: Vec<BoxId> = Vec::new();
+    let mut taken: Vec<bool> = Vec::new();
+    taken.resize(children.len(), false);
+    let mut round = 0;
+    while round < children.len() {
+        // The first child not yet taken with the least order.
+        let mut best: Option<(usize, i32)> = None;
+        let mut i: usize = 0;
+        for &(order, _) in children.iter() {
+            let free = match taken.get(i) {
+                Some(t) => !*t,
+                None => false,
+            };
+            if free {
+                let better = match best {
+                    Some((_, o)) => order < o,
+                    None => true,
+                };
+                if better {
+                    best = Some((i, order));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if let Some((at, _)) = best {
+            if let Some(t) = taken.get_mut(at) {
+                *t = true;
+            }
+            if let Some(&(_, id)) = children.get(at) {
+                out.push(id);
+            }
+        }
+        round += 1;
+    }
+    out
+}
