@@ -10,7 +10,7 @@ within the limits of §11 (docs/interfaces.md, Limits).
 |---|---|
 | `agent`, `realm` | the engine's state, its limits and frames; the intrinsics and the errors the engine throws |
 | `run`, `calls`, `call`, `suspend` | the interpreter loop, calls and constructs, generators, async functions and promise jobs |
-| `access`, `ordinary`, `proxy`, `module` | the internal methods of objects: ordinary, arrays, String objects, module namespaces, proxies |
+| `access`, `ordinary`, `proxy`, `module` | the internal methods of objects: ordinary, arrays, String objects, module namespaces, proxies; typed arrays' are in `builtins::typed_array` |
 | `bindings`, `declarations`, `env` | environments and name resolution |
 | `script`, `module` | parsing and running scripts, eval, dynamic functions and modules |
 | `builtins` | the built-in library, one module per family |
@@ -33,15 +33,15 @@ A builtin that keeps state between calls holds it in its captured values (`built
 family needs by name is an `Intrinsic` (`src/realm.rt`), added at the end of the enum with `INTRINSICS` updated.
 
 The families installed: Object, Function (with GeneratorFunction, AsyncFunction, AsyncGeneratorFunction), Symbol,
-Promise, Reflect, Proxy, Array (with the Array Iterators), the Error constructors (with AggregateError and Error.isError), Boolean, Number and BigInt
-(with the global parseInt, parseFloat, isNaN and isFinite), Math, JSON, Date (in UTC, with Annex B's getYear, setYear
-and toGMTString), Map, Set, WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), the URI functions
-and Annex B's escape and unescape, String (with Annex B's substr, HTML methods, trimLeft and trimRight) and RegExp
-(with Annex B's compile; the legacy static properties such as RegExp.$1 are outside the profile). String's case
-mapping, normalization and localeCompare come from `js_string`; RegExp's matching from `js_regexp`, whose steps are
-the task's fuel; Date's arithmetic, forms and parser from `js_date`; Number's conversions from `js_bigint`; and Math's
-functions from `js_math`. The others of F05 (ArrayBuffer, the typed arrays and
-DataView) are not installed yet.
+Promise, Reflect, Proxy, Array (with the Array Iterators), ArrayBuffer, the typed arrays and DataView, the Error
+constructors (with AggregateError and Error.isError), Boolean, Number and BigInt (with the global parseInt,
+parseFloat, isNaN and isFinite), Math, JSON, Date (in UTC, with Annex B's getYear, setYear and toGMTString), Map, Set,
+WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), the URI functions and Annex B's escape and
+unescape, String (with Annex B's substr, HTML methods, trimLeft and trimRight) and RegExp (with Annex B's compile; the
+legacy static properties such as RegExp.$1 are outside the profile). String's case mapping, normalization and
+localeCompare come from `js_string`; RegExp's matching from `js_regexp`, whose steps are the task's fuel; Date's
+arithmetic, forms and parser from `js_date`; Number's conversions from `js_bigint`; and Math's functions from
+`js_math`.
 
 `host262` is not a family of the realm: it is Test262's host-defined `print` and `$262` (`createRealm`, `evalScript`,
 `gc`, `global`), which only a Test262 runner installs, with `install_test262_host`.

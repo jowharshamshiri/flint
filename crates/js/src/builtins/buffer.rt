@@ -1,0 +1,932 @@
+//! ArrayBuffer (ECMA-262 §25.1), fixed-length and resizable, and DataView (§25.3), with the element types of the
+//! typed arrays (§23.2, table 71) and the conversions between their values and the bytes of a buffer
+//! (NumericToRawBytes, RawBytesToNumeric, GetValueFromBuffer, SetValueInBuffer). Buffers are little-endian
+//! ([[LittleEndian]] is true). SharedArrayBuffer is outside the engine's profile.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::array::{MAX_SAFE_LENGTH, number_of};
+use crate::builtins::{argument, symbol_key};
+use crate::object::Kind;
+use crate::property::{Property, Slot};
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{Ref, Value};
+use std::vec::Vec;
+
+/// A TypedArray element type (§23.2, table 71), in the table's order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ElementType {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    BigInt64,
+    BigUint64,
+    Float16,
+    Float32,
+    Float64,
+}
+
+/// Every element type, in the order of table 71.
+pub const ELEMENT_TYPES: [ElementType; 12] = [
+    ElementType::Int8,
+    ElementType::Uint8,
+    ElementType::Uint8Clamped,
+    ElementType::Int16,
+    ElementType::Uint16,
+    ElementType::Int32,
+    ElementType::Uint32,
+    ElementType::BigInt64,
+    ElementType::BigUint64,
+    ElementType::Float16,
+    ElementType::Float32,
+    ElementType::Float64,
+];
+
+impl ElementType {
+    /// The Element Size.
+    pub fn size(&self) -> u64
+        ensures { 0 < result }
+    {
+        match *self {
+            ElementType::Int8 | ElementType::Uint8 | ElementType::Uint8Clamped => 1,
+            ElementType::Int16 | ElementType::Uint16 | ElementType::Float16 => 2,
+            ElementType::Int32 | ElementType::Uint32 | ElementType::Float32 => 4,
+            ElementType::BigInt64 | ElementType::BigUint64 | ElementType::Float64 => 8,
+        }
+    }
+
+    /// IsBigIntElementType (§25.1.3.11): whether the [[ContentType]] is bigint.
+    pub fn is_bigint(&self) -> bool {
+        *self == ElementType::BigInt64 || *self == ElementType::BigUint64
+    }
+
+    /// The Constructor Name, which is also the [[TypedArrayName]].
+    pub fn name(&self) -> &'static [u8] {
+        match *self {
+            ElementType::Int8 => b"Int8Array",
+            ElementType::Uint8 => b"Uint8Array",
+            ElementType::Uint8Clamped => b"Uint8ClampedArray",
+            ElementType::Int16 => b"Int16Array",
+            ElementType::Uint16 => b"Uint16Array",
+            ElementType::Int32 => b"Int32Array",
+            ElementType::Uint32 => b"Uint32Array",
+            ElementType::BigInt64 => b"BigInt64Array",
+            ElementType::BigUint64 => b"BigUint64Array",
+            ElementType::Float16 => b"Float16Array",
+            ElementType::Float32 => b"Float32Array",
+            ElementType::Float64 => b"Float64Array",
+        }
+    }
+
+    /// The constructor's intrinsic.
+    pub fn constructor(&self) -> Intrinsic {
+        match *self {
+            ElementType::Int8 => Intrinsic::Int8Array,
+            ElementType::Uint8 => Intrinsic::Uint8Array,
+            ElementType::Uint8Clamped => Intrinsic::Uint8ClampedArray,
+            ElementType::Int16 => Intrinsic::Int16Array,
+            ElementType::Uint16 => Intrinsic::Uint16Array,
+            ElementType::Int32 => Intrinsic::Int32Array,
+            ElementType::Uint32 => Intrinsic::Uint32Array,
+            ElementType::BigInt64 => Intrinsic::BigInt64Array,
+            ElementType::BigUint64 => Intrinsic::BigUint64Array,
+            ElementType::Float16 => Intrinsic::Float16Array,
+            ElementType::Float32 => Intrinsic::Float32Array,
+            ElementType::Float64 => Intrinsic::Float64Array,
+        }
+    }
+
+    /// The prototype's intrinsic.
+    pub fn prototype(&self) -> Intrinsic {
+        match *self {
+            ElementType::Int8 => Intrinsic::Int8ArrayPrototype,
+            ElementType::Uint8 => Intrinsic::Uint8ArrayPrototype,
+            ElementType::Uint8Clamped => Intrinsic::Uint8ClampedArrayPrototype,
+            ElementType::Int16 => Intrinsic::Int16ArrayPrototype,
+            ElementType::Uint16 => Intrinsic::Uint16ArrayPrototype,
+            ElementType::Int32 => Intrinsic::Int32ArrayPrototype,
+            ElementType::Uint32 => Intrinsic::Uint32ArrayPrototype,
+            ElementType::BigInt64 => Intrinsic::BigInt64ArrayPrototype,
+            ElementType::BigUint64 => Intrinsic::BigUint64ArrayPrototype,
+            ElementType::Float16 => Intrinsic::Float16ArrayPrototype,
+            ElementType::Float32 => Intrinsic::Float32ArrayPrototype,
+            ElementType::Float64 => Intrinsic::Float64ArrayPrototype,
+        }
+    }
+}
+
+/// An ArrayBuffer's slots (§25.1.6): [[ArrayBufferData]] (None once detached; its length is
+/// [[ArrayBufferByteLength]]), [[ArrayBufferMaxByteLength]] for a resizable buffer, and [[ArrayBufferDetachKey]].
+#[derive(Drop)]
+pub struct Buffer {
+    pub data: Option<Vec<u8>>,
+    pub max: Option<u64>,
+    pub detach_key: Value,
+}
+
+impl Buffer {
+    /// The bytes the buffer takes, for the heap budget.
+    pub fn bytes(&self) -> usize {
+        match &self.data {
+            Some(data) => data.len().saturating_add(32),
+            None => 32,
+        }
+    }
+}
+
+/// A DataView's slots (§25.3.5): [[ViewedArrayBuffer]], [[ByteLength]] (None for ~auto~) and [[ByteOffset]].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ViewSlots {
+    pub buffer: Ref,
+    pub byte_length: Option<u64>,
+    pub byte_offset: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BufferFn {
+    Constructor,
+    IsView,
+    Species,
+    ByteLength,
+    Detached,
+    MaxByteLength,
+    Resizable,
+    Resize,
+    Slice,
+    Transfer,
+    TransferToFixedLength,
+    ViewConstructor,
+    ViewBuffer,
+    ViewByteLength,
+    ViewByteOffset,
+    Get(ElementType),
+    Set(ElementType),
+}
+
+/// IsConstructor of the family's functions: ArrayBuffer and DataView.
+pub fn is_constructor(f: BufferFn) -> bool {
+    f == BufferFn::Constructor || f == BufferFn::ViewConstructor
+}
+
+/// The most bytes a buffer may hold: the heap's whole budget. A larger Data Block cannot be created (§6.2.9.1
+/// CreateByteDataBlock's RangeError).
+pub const MAX_BYTE_LENGTH: u64 = crate::heap::HEAP_LIMIT as u64;
+
+/// The raw bits of a Number stored as an element of type `t` (NumericToRawBytes, §25.1.3.17, before the bytes are
+/// laid out): the low `t.size()` bytes are the element's, little-endian. A BigInt type has no Number form.
+pub fn number_to_raw(t: ElementType, bits: u64) -> u64 {
+    match t {
+        ElementType::Uint8Clamped => to_uint8_clamp(bits),
+        ElementType::Float16 => js_math::to_f16_bits(bits) as u64,
+        ElementType::Float32 => js_math::to_f32_bits(bits) as u64,
+        ElementType::Float64 => bits,
+        // ToInt8 to ToUint32: the residue of the truncated value, whose low bytes are the two's complement encoding.
+        _ => crate::number::modular(bits),
+    }
+}
+
+/// The Number an element of type `t` holds, from its raw little-endian bits (RawBytesToNumeric, §25.1.3.14). A NaN
+/// reads as the engine's one NaN.
+pub fn raw_to_number(t: ElementType, raw: u64) -> u64 {
+    match t {
+        ElementType::Int8 => signed(raw % 0x100, 0x80, 0x100),
+        ElementType::Uint8 | ElementType::Uint8Clamped => crate::value::from_u64(raw % 0x100),
+        ElementType::Int16 => signed(raw % 0x1_0000, 0x8000, 0x1_0000),
+        ElementType::Uint16 => crate::value::from_u64(raw % 0x1_0000),
+        ElementType::Int32 => signed(raw % 0x1_0000_0000, 0x8000_0000, 0x1_0000_0000),
+        ElementType::Uint32 => crate::value::from_u64(raw % 0x1_0000_0000),
+        ElementType::Float16 => canonical(js_math::from_f16_bits((raw % 0x1_0000) as u16)),
+        ElementType::Float32 => canonical(js_math::from_f32_bits((raw % 0x1_0000_0000) as u32)),
+        ElementType::Float64 => canonical(raw),
+        ElementType::BigInt64 | ElementType::BigUint64 => crate::value::NAN_BITS,
+    }
+}
+
+/// The Number of a two's complement value `low` of a width whose sign bit is `sign` and whose range is `range`.
+fn signed(low: u64, sign: u64, range: u64) -> u64 {
+    if low >= sign && low < range {
+        let magnitude = range - low;
+        return crate::value::from_u64(magnitude) | crate::value::SIGN_BIT;
+    }
+    crate::value::from_u64(low)
+}
+
+fn canonical(bits: u64) -> u64 {
+    if crate::value::is_nan(bits) { crate::value::NAN_BITS } else { bits }
+}
+
+/// ToUint8Clamp (§7.1.12) of a Number's bits: rounded half to even, clamped to 0 to 255.
+pub fn to_uint8_clamp(bits: u64) -> u64 {
+    if crate::value::is_nan(bits) || crate::value::is_zero(bits) || bits & crate::value::SIGN_BIT != 0 {
+        return 0;
+    }
+    let max = crate::value::from_u64(255);
+    if crate::number::less_than(bits, max) != Some(true) {
+        return 255;
+    }
+    let f = js_math::floor(bits);
+    let whole = match crate::value::to_i64_exact(f) {
+        Some(v) => if v >= 0 && v < 255 { v as u64 } else { 0 },
+        None => 0,
+    };
+    let fraction = crate::number::subtract(bits, f);
+    let half: u64 = 0x3fe0_0000_0000_0000;
+    if crate::number::less_than(fraction, half) == Some(true) {
+        return whole;
+    }
+    if crate::number::less_than(half, fraction) == Some(true) {
+        return whole + 1;
+    }
+    if whole % 2 == 0 { whole } else { whole + 1 }
+}
+
+/// The raw bits of `size` bytes of `data` from `index`, little-endian unless `little` is false; None past the end.
+pub fn read_raw(data: &[u8], index: u64, size: u64, little: bool) -> Option<u64> {
+    if size > 8 {
+        return None;
+    }
+    let end = index.checked_add(size)?;
+    if end > data.len() as u64 {
+        return None;
+    }
+    let mut raw: u64 = 0;
+    let mut i: u64 = 0;
+    while i < size {
+        // Byte i of the value: at index + i little-endian, at the far end big-endian.
+        let at = if little { index + i } else { end - 1 - i };
+        let byte = match data.get(at as usize) {
+            Some(&byte) => byte as u64,
+            None => return None,
+        };
+        raw = raw | (byte << (8 * i));
+        i += 1;
+    }
+    Some(raw)
+}
+
+/// Writes the low `size` bytes of `raw` into `data` from `index`, little-endian unless `little` is false. False past
+/// the end.
+pub fn write_raw(data: &mut Vec<u8>, index: u64, size: u64, raw: u64, little: bool) -> bool {
+    if size > 8 {
+        return false;
+    }
+    let Some(end) = index.checked_add(size) else { return false };
+    if end > data.len() as u64 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < size {
+        let at = if little { index + i } else { end - 1 - i };
+        let byte = ((raw >> (8 * i)) % 0x100) as u8;
+        match data.get_mut(at as usize) {
+            Some(slot) => *slot = byte,
+            None => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Agent {
+    /// Makes %ArrayBuffer%, %ArrayBuffer.prototype%, %DataView% and %DataView.prototype%.
+    pub fn install_buffer(&mut self) -> Completion<()> {
+        let object_prototype = self.intrinsic(Intrinsic::ObjectPrototype);
+        let prototype = Value::Object(self.object(Kind::Ordinary, object_prototype)?);
+        self.set_intrinsic(Intrinsic::ArrayBufferPrototype, prototype);
+        let constructor = self.install_constructor(Builtin::Buffer(BufferFn::Constructor), 1, b"ArrayBuffer", prototype)?;
+        self.set_intrinsic(Intrinsic::ArrayBuffer, constructor);
+        self.method(constructor, b"isView", Builtin::Buffer(BufferFn::IsView), 1)?;
+        let species = symbol_key(self.intrinsic(Intrinsic::SymbolSpecies))?;
+        self.install_accessor(constructor, species, b"[Symbol.species]", Builtin::Buffer(BufferFn::Species), None)?;
+        let accessors: [(&[u8], BufferFn); 4] = [
+            (b"byteLength", BufferFn::ByteLength),
+            (b"detached", BufferFn::Detached),
+            (b"maxByteLength", BufferFn::MaxByteLength),
+            (b"resizable", BufferFn::Resizable),
+        ];
+        for &(name, f) in &accessors {
+            let key = self.key(name)?;
+            self.install_accessor(prototype, key, name, Builtin::Buffer(f), None)?;
+        }
+        let methods: [(&[u8], BufferFn, u32); 4] = [
+            (b"resize", BufferFn::Resize, 1),
+            (b"slice", BufferFn::Slice, 2),
+            (b"transfer", BufferFn::Transfer, 0),
+            (b"transferToFixedLength", BufferFn::TransferToFixedLength, 0),
+        ];
+        for &(name, f, length) in &methods {
+            self.method(prototype, name, Builtin::Buffer(f), length)?;
+        }
+        self.install_tag(prototype, b"ArrayBuffer")?;
+        let view_prototype = Value::Object(self.object(Kind::Ordinary, object_prototype)?);
+        self.set_intrinsic(Intrinsic::DataViewPrototype, view_prototype);
+        self.install_constructor(Builtin::Buffer(BufferFn::ViewConstructor), 1, b"DataView", view_prototype)?;
+        let view_accessors: [(&[u8], BufferFn); 3] = [
+            (b"buffer", BufferFn::ViewBuffer),
+            (b"byteLength", BufferFn::ViewByteLength),
+            (b"byteOffset", BufferFn::ViewByteOffset),
+        ];
+        for &(name, f) in &view_accessors {
+            let key = self.key(name)?;
+            self.install_accessor(view_prototype, key, name, Builtin::Buffer(f), None)?;
+        }
+        let views: [(&[u8], &[u8], ElementType); 11] = [
+            (b"getBigInt64", b"setBigInt64", ElementType::BigInt64),
+            (b"getBigUint64", b"setBigUint64", ElementType::BigUint64),
+            (b"getFloat16", b"setFloat16", ElementType::Float16),
+            (b"getFloat32", b"setFloat32", ElementType::Float32),
+            (b"getFloat64", b"setFloat64", ElementType::Float64),
+            (b"getInt8", b"setInt8", ElementType::Int8),
+            (b"getInt16", b"setInt16", ElementType::Int16),
+            (b"getInt32", b"setInt32", ElementType::Int32),
+            (b"getUint8", b"setUint8", ElementType::Uint8),
+            (b"getUint16", b"setUint16", ElementType::Uint16),
+            (b"getUint32", b"setUint32", ElementType::Uint32),
+        ];
+        for &(get, _, t) in &views {
+            self.method(view_prototype, get, Builtin::Buffer(BufferFn::Get(t)), 1)?;
+        }
+        for &(_, set, t) in &views {
+            self.method(view_prototype, set, Builtin::Buffer(BufferFn::Set(t)), 2)?;
+        }
+        self.install_tag(view_prototype, b"DataView")
+    }
+
+    /// A prototype's @@toStringTag (§18: not writable or enumerable, configurable).
+    pub fn install_tag(&mut self, target: Value, name: &[u8]) -> Completion<()> {
+        let Value::Object(t) = target else { return Err(Abrupt::Defect) };
+        let tag = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        let value = self.ascii(name)?;
+        self.put_own(t, tag, Property { slot: Slot::Data(value, false), enumerable: false, configurable: true })
+    }
+
+    /// The functions of the family; what they hold across calls into user code goes on the roots, let go here.
+    pub fn call_buffer(&mut self, f: BufferFn, this: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let base = self.roots.len();
+        let result = self.buffer_function(f, this, arguments, new_target, budget);
+        self.roots.truncate(base);
+        result
+    }
+
+    fn buffer_function(&mut self, f: BufferFn, this: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        let a0 = argument(arguments, 0);
+        let a1 = argument(arguments, 1);
+        match f {
+            BufferFn::Constructor => {
+                if new_target == Value::Undefined {
+                    return Err(self.error(ErrorKind::Type, b"Constructor ArrayBuffer requires 'new'"));
+                }
+                let byte_length = self.to_index(a0, budget)?;
+                let max = self.max_byte_length_option(a1, budget)?;
+                let buffer = self.allocate_array_buffer(new_target, byte_length, max, budget)?;
+                Ok(Value::Object(buffer))
+            }
+            BufferFn::IsView => Ok(Value::Boolean(match a0 {
+                Value::Object(o) => match self.heap.object(o) {
+                    Some(object) => match object.kind {
+                        Kind::TypedArray(_) | Kind::DataView(_) => true,
+                        _ => false,
+                    },
+                    None => return Err(Abrupt::Defect),
+                },
+                _ => false,
+            })),
+            BufferFn::Species => Ok(this),
+            BufferFn::ByteLength => {
+                let o = self.this_buffer(this, b"ArrayBuffer.prototype.byteLength")?;
+                Ok(number_of(self.buffer_byte_length(o)?.unwrap_or(0)))
+            }
+            BufferFn::Detached => {
+                let o = self.this_buffer(this, b"ArrayBuffer.prototype.detached")?;
+                Ok(Value::Boolean(self.buffer_byte_length(o)?.is_none()))
+            }
+            BufferFn::MaxByteLength => {
+                let o = self.this_buffer(this, b"ArrayBuffer.prototype.maxByteLength")?;
+                let Some(length) = self.buffer_byte_length(o)? else { return Ok(number_of(0)) };
+                match self.buffer_max(o)? {
+                    Some(max) => Ok(number_of(max)),
+                    None => Ok(number_of(length)),
+                }
+            }
+            BufferFn::Resizable => {
+                let o = self.this_buffer(this, b"ArrayBuffer.prototype.resizable")?;
+                Ok(Value::Boolean(self.buffer_max(o)?.is_some()))
+            }
+            BufferFn::Resize => self.buffer_resize(this, a0, budget),
+            BufferFn::Slice => self.buffer_slice(this, a0, a1, budget),
+            BufferFn::Transfer => self.buffer_copy_and_detach(this, a0, true, budget),
+            BufferFn::TransferToFixedLength => self.buffer_copy_and_detach(this, a0, false, budget),
+            BufferFn::ViewConstructor => self.data_view_construct(arguments, new_target, budget),
+            BufferFn::ViewBuffer => {
+                let (_, view) = self.this_view(this, b"DataView.prototype.buffer")?;
+                Ok(Value::Object(view.buffer))
+            }
+            BufferFn::ViewByteLength => {
+                let (_, view) = self.this_view(this, b"DataView.prototype.byteLength")?;
+                match self.view_byte_length(view)? {
+                    Some(size) => Ok(number_of(size)),
+                    None => Err(self.error(ErrorKind::Type, b"DataView is out of bounds")),
+                }
+            }
+            BufferFn::ViewByteOffset => {
+                let (_, view) = self.this_view(this, b"DataView.prototype.byteOffset")?;
+                match self.view_byte_length(view)? {
+                    Some(_) => Ok(number_of(view.byte_offset)),
+                    None => Err(self.error(ErrorKind::Type, b"DataView is out of bounds")),
+                }
+            }
+            BufferFn::Get(t) => {
+                // getInt8 and getUint8 read one byte, for which the order does not matter.
+                self.get_view_value(this, a0, a1, t, budget)
+            }
+            BufferFn::Set(t) => self.set_view_value(this, a0, argument(arguments, 2), t, a1, budget),
+        }
+    }
+
+    /// ToIndex (§7.1.22).
+    pub fn to_index(&mut self, value: Value, budget: u32) -> Completion<u64> {
+        let n = self.to_integer_parts(value, budget)?;
+        if n.negative || n.magnitude > MAX_SAFE_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Invalid index: not an integer from 0 to 2^53 - 1"));
+        }
+        Ok(n.magnitude)
+    }
+
+    /// GetArrayBufferMaxByteLengthOption (§25.1.3.7).
+    fn max_byte_length_option(&mut self, options: Value, budget: u32) -> Completion<Option<u64>> {
+        let Value::Object(o) = options else { return Ok(None) };
+        let key = self.key(b"maxByteLength")?;
+        let max = self.get(o, key, options, budget)?;
+        if max == Value::Undefined {
+            return Ok(None);
+        }
+        Ok(Some(self.to_index(max, budget)?))
+    }
+
+    /// CreateByteDataBlock (§6.2.9.1): `size` zero bytes, a RangeError past what the heap can hold.
+    fn create_byte_data_block(&mut self, size: u64) -> Completion<Vec<u8>> {
+        if size > MAX_BYTE_LENGTH {
+            return Err(self.error(ErrorKind::Range, b"Array buffer allocation failed"));
+        }
+        let mut data: Vec<u8> = Vec::new();
+        data.resize(size as usize, 0);
+        Ok(data)
+    }
+
+    /// AllocateArrayBuffer (§25.1.3.1) with `constructor` as new.target, and with `max` for a resizable buffer.
+    pub fn allocate_array_buffer(&mut self, constructor: Value, byte_length: u64, max: Option<u64>, budget: u32) -> Completion<Ref> {
+        if let Some(max) = max {
+            if byte_length > max {
+                return Err(self.error(ErrorKind::Range, b"Array buffer length exceeds its maximum length"));
+            }
+        }
+        let prototype = self.prototype_from_constructor(constructor, Intrinsic::ArrayBufferPrototype, budget)?;
+        let data = self.create_byte_data_block(byte_length)?;
+        if let Some(max) = max {
+            if max > MAX_BYTE_LENGTH {
+                return Err(self.error(ErrorKind::Range, b"Array buffer maximum length is too large"));
+            }
+        }
+        self.object(Kind::ArrayBuffer(Buffer { data: Some(data), max, detach_key: Value::Undefined }), prototype)
+    }
+
+    /// AllocateArrayBuffer(%ArrayBuffer%, byteLength): a fixed-length buffer, whose prototype reads nothing that code
+    /// can change.
+    pub fn new_array_buffer(&mut self, byte_length: u64) -> Completion<Ref> {
+        let prototype = self.intrinsic(Intrinsic::ArrayBufferPrototype);
+        let data = self.create_byte_data_block(byte_length)?;
+        self.object(Kind::ArrayBuffer(Buffer { data: Some(data), max: None, detach_key: Value::Undefined }), prototype)
+    }
+
+    /// The ArrayBuffer a value is (RequireInternalSlot(O, [[ArrayBufferData]])), or a TypeError naming `name`.
+    fn this_buffer(&mut self, value: Value, name: &[u8]) -> Completion<Ref> {
+        if let Value::Object(o) = value {
+            if let Some(object) = self.heap.object(o) {
+                if let Kind::ArrayBuffer(_) = object.kind {
+                    return Ok(o);
+                }
+            }
+        }
+        Err(self.error_with_suffix_bytes(name, b" called on an object that is not an ArrayBuffer"))
+    }
+
+    /// A TypeError whose message is `name` then `suffix`.
+    pub fn error_with_suffix_bytes(&mut self, name: &[u8], suffix: &[u8]) -> Abrupt {
+        let mut message: Vec<u8> = Vec::new();
+        message.extend_from_slice(name);
+        message.extend_from_slice(suffix);
+        self.error(ErrorKind::Type, &message)
+    }
+
+    /// Whether `o` is an ArrayBuffer.
+    pub fn is_array_buffer(&self, o: Ref) -> bool {
+        match self.heap.object(o) {
+            Some(object) => match object.kind {
+                Kind::ArrayBuffer(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The byte length of a buffer, or None when it is detached (IsDetachedBuffer, ArrayBufferByteLength).
+    pub fn buffer_byte_length(&self, o: Ref) -> Completion<Option<u64>> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::ArrayBuffer(buffer) => match &buffer.data {
+                    Some(data) => Ok(Some(data.len() as u64)),
+                    None => Ok(None),
+                },
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A buffer's [[ArrayBufferMaxByteLength]], None for a fixed-length buffer (IsFixedLengthArrayBuffer).
+    pub fn buffer_max(&self, o: Ref) -> Completion<Option<u64>> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::ArrayBuffer(buffer) => Ok(buffer.max),
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The bytes of a buffer that is not detached.
+    pub fn buffer_data(&self, o: Ref) -> Completion<&Vec<u8>> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::ArrayBuffer(buffer) => match &buffer.data {
+                    Some(data) => Ok(data),
+                    None => Err(Abrupt::Defect),
+                },
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The bytes of a buffer that is not detached, to change.
+    pub fn buffer_data_mut(&mut self, o: Ref) -> Completion<&mut Vec<u8>> {
+        match self.heap.object_mut(o) {
+            Some(object) => match &mut object.kind {
+                Kind::ArrayBuffer(buffer) => match &mut buffer.data {
+                    Some(data) => Ok(data),
+                    None => Err(Abrupt::Defect),
+                },
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// CopyDataBlockBytes (§6.2.9.3) between two buffers, or within one when `from` is `to` (as the typed arrays'
+    /// copies of a buffer into itself do, through a clone the spec makes): `count` bytes.
+    pub fn copy_buffer_bytes(&mut self, to: Ref, to_index: u64, from: Ref, from_index: u64, count: u64) -> Completion<()> {
+        let mut bytes: Vec<u8> = Vec::new();
+        {
+            let data = self.buffer_data(from)?;
+            let Some(end) = from_index.checked_add(count) else { return Err(Abrupt::Defect) };
+            if end > data.len() as u64 {
+                return Err(Abrupt::Defect);
+            }
+            let mut i = from_index;
+            while i < end {
+                match data.get(i as usize) {
+                    Some(&byte) => bytes.push(byte),
+                    None => return Err(Abrupt::Defect),
+                }
+                i += 1;
+            }
+        }
+        let target = self.buffer_data_mut(to)?;
+        let Some(end) = to_index.checked_add(count) else { return Err(Abrupt::Defect) };
+        if end > target.len() as u64 {
+            return Err(Abrupt::Defect);
+        }
+        let mut j: u64 = 0;
+        for &byte in &bytes {
+            match target.get_mut(to_index.saturating_add(j) as usize) {
+                Some(slot) => *slot = byte,
+                None => return Err(Abrupt::Defect),
+            }
+            j += 1;
+        }
+        Ok(())
+    }
+
+    /// DetachArrayBuffer (§25.1.3.5) with the key undefined.
+    pub fn detach_array_buffer(&mut self, o: Ref) -> Completion<()> {
+        let key = match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::ArrayBuffer(buffer) => buffer.detach_key,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if key != Value::Undefined {
+            return Err(self.error(ErrorKind::Type, b"The ArrayBuffer cannot be detached without its key"));
+        }
+        if let Some(object) = self.heap.object_mut(o) {
+            if let Kind::ArrayBuffer(buffer) = &mut object.kind {
+                buffer.data = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// ArrayBuffer.prototype.resize (§25.1.6.6).
+    fn buffer_resize(&mut self, this: Value, new_length: Value, budget: u32) -> Completion<Value> {
+        let o = self.this_buffer(this, b"ArrayBuffer.prototype.resize")?;
+        let Some(max) = self.buffer_max(o)? else {
+            return Err(self.error(ErrorKind::Type, b"ArrayBuffer.prototype.resize called on a fixed-length ArrayBuffer"));
+        };
+        let new_byte_length = self.to_index(new_length, budget)?;
+        let Some(old) = self.buffer_byte_length(o)? else {
+            return Err(self.error(ErrorKind::Type, b"Cannot resize a detached ArrayBuffer"));
+        };
+        if new_byte_length > max {
+            return Err(self.error(ErrorKind::Range, b"ArrayBuffer.prototype.resize: length exceeds the maximum length"));
+        }
+        if new_byte_length > old {
+            self.grew((new_byte_length - old) as usize)?;
+        }
+        let data = self.buffer_data_mut(o)?;
+        data.resize(new_byte_length as usize, 0);
+        Ok(Value::Undefined)
+    }
+
+    /// ArrayBuffer.prototype.slice (§25.1.6.7).
+    fn buffer_slice(&mut self, this: Value, start: Value, end: Value, budget: u32) -> Completion<Value> {
+        let o = self.this_buffer(this, b"ArrayBuffer.prototype.slice")?;
+        let Some(len) = self.buffer_byte_length(o)? else {
+            return Err(self.error(ErrorKind::Type, b"Cannot slice a detached ArrayBuffer"));
+        };
+        let start_int = self.to_integer_parts(start, budget)?;
+        let first = start_int.relative_to(len);
+        let last = self.relative_argument(end, len, len, budget)?;
+        let new_len = last.saturating_sub(first);
+        let default = self.intrinsic(Intrinsic::ArrayBuffer);
+        let constructor = self.species_constructor(Value::Object(o), default, budget)?;
+        self.roots.push(constructor);
+        let made = self.construct(constructor, &[number_of(new_len)], constructor, budget)?;
+        self.roots.push(made);
+        let new = match made {
+            Value::Object(n) => {
+                if !self.is_array_buffer(n) {
+                    return Err(self.error(ErrorKind::Type, b"ArrayBuffer species constructor did not return an ArrayBuffer"));
+                }
+                n
+            }
+            _ => return Err(self.error(ErrorKind::Type, b"ArrayBuffer species constructor did not return an ArrayBuffer")),
+        };
+        let Some(new_length) = self.buffer_byte_length(new)? else {
+            return Err(self.error(ErrorKind::Type, b"ArrayBuffer species constructor returned a detached ArrayBuffer"));
+        };
+        if new == o {
+            return Err(self.error(ErrorKind::Type, b"ArrayBuffer species constructor returned the same ArrayBuffer"));
+        }
+        if new_length < new_len {
+            return Err(self.error(ErrorKind::Type, b"ArrayBuffer species constructor returned a too small ArrayBuffer"));
+        }
+        let Some(current) = self.buffer_byte_length(o)? else {
+            return Err(self.error(ErrorKind::Type, b"The ArrayBuffer was detached while slicing"));
+        };
+        if first < current {
+            let rest = current - first;
+            let count = if new_len < rest { new_len } else { rest };
+            self.copy_buffer_bytes(new, 0, o, first, count)?;
+        }
+        Ok(made)
+    }
+
+    /// ArrayBufferCopyAndDetach (§25.1.3.3): transfer keeps a resizable buffer resizable when `preserve` asks.
+    fn buffer_copy_and_detach(&mut self, this: Value, new_length: Value, preserve: bool, budget: u32) -> Completion<Value> {
+        let o = self.this_buffer(this, if preserve { b"ArrayBuffer.prototype.transfer" } else { b"ArrayBuffer.prototype.transferToFixedLength" })?;
+        let new_byte_length = if new_length == Value::Undefined {
+            self.buffer_byte_length(o)?.unwrap_or(0)
+        } else {
+            self.to_index(new_length, budget)?
+        };
+        let Some(old) = self.buffer_byte_length(o)? else {
+            return Err(self.error(ErrorKind::Type, b"Cannot transfer a detached ArrayBuffer"));
+        };
+        let new_max = if preserve { self.buffer_max(o)? } else { None };
+        let key = match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::ArrayBuffer(buffer) => buffer.detach_key,
+                _ => return Err(Abrupt::Defect),
+            },
+            None => return Err(Abrupt::Defect),
+        };
+        if key != Value::Undefined {
+            return Err(self.error(ErrorKind::Type, b"The ArrayBuffer cannot be detached without its key"));
+        }
+        let constructor = self.intrinsic(Intrinsic::ArrayBuffer);
+        let new = self.allocate_array_buffer(constructor, new_byte_length, new_max, budget)?;
+        let count = if new_byte_length < old { new_byte_length } else { old };
+        self.copy_buffer_bytes(new, 0, o, 0, count)?;
+        self.detach_array_buffer(o)?;
+        Ok(Value::Object(new))
+    }
+
+    /// The DataView a value is (RequireInternalSlot(O, [[DataView]])), with its slots.
+    fn this_view(&mut self, value: Value, name: &[u8]) -> Completion<(Ref, ViewSlots)> {
+        if let Value::Object(o) = value {
+            if let Some(object) = self.heap.object(o) {
+                if let Kind::DataView(view) = object.kind {
+                    return Ok((o, view));
+                }
+            }
+        }
+        Err(self.error_with_suffix_bytes(name, b" called on an object that is not a DataView"))
+    }
+
+    /// GetViewByteLength (§25.3.1.3) when the view is in bounds, None when IsViewOutOfBounds (§25.3.1.2).
+    pub fn view_byte_length(&self, view: ViewSlots) -> Completion<Option<u64>> {
+        let Some(buffer_length) = self.buffer_byte_length(view.buffer)? else { return Ok(None) };
+        let start = view.byte_offset;
+        let end = match view.byte_length {
+            Some(length) => start.saturating_add(length),
+            None => buffer_length,
+        };
+        if start > buffer_length || end > buffer_length {
+            return Ok(None);
+        }
+        Ok(Some(end - start))
+    }
+
+    /// The DataView constructor (§25.3.2.1).
+    fn data_view_construct(&mut self, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+        if new_target == Value::Undefined {
+            return Err(self.error(ErrorKind::Type, b"Constructor DataView requires 'new'"));
+        }
+        let buffer_value = argument(arguments, 0);
+        let buffer = match buffer_value {
+            Value::Object(b) => {
+                if !self.is_array_buffer(b) {
+                    return Err(self.error(ErrorKind::Type, b"First argument to DataView constructor must be an ArrayBuffer"));
+                }
+                b
+            }
+            _ => return Err(self.error(ErrorKind::Type, b"First argument to DataView constructor must be an ArrayBuffer")),
+        };
+        let offset = self.to_index(argument(arguments, 1), budget)?;
+        let Some(buffer_length) = self.buffer_byte_length(buffer)? else {
+            return Err(self.error(ErrorKind::Type, b"Cannot construct a DataView on a detached ArrayBuffer"));
+        };
+        if offset > buffer_length {
+            return Err(self.error(ErrorKind::Range, b"Start offset is outside the bounds of the buffer"));
+        }
+        let fixed = self.buffer_max(buffer)?.is_none();
+        let length_argument = argument(arguments, 2);
+        let view_byte_length = if length_argument == Value::Undefined {
+            if fixed { Some(buffer_length - offset) } else { None }
+        } else {
+            let length = self.to_index(length_argument, budget)?;
+            if offset.saturating_add(length) > buffer_length {
+                return Err(self.error(ErrorKind::Range, b"Invalid DataView length"));
+            }
+            Some(length)
+        };
+        let view = ViewSlots { buffer, byte_length: view_byte_length, byte_offset: offset };
+        let o = self.create_from_constructor(new_target, Intrinsic::DataViewPrototype, Kind::DataView(view), budget)?;
+        let Some(buffer_length) = self.buffer_byte_length(buffer)? else {
+            return Err(self.error(ErrorKind::Type, b"Cannot construct a DataView on a detached ArrayBuffer"));
+        };
+        if offset > buffer_length {
+            return Err(self.error(ErrorKind::Range, b"Start offset is outside the bounds of the buffer"));
+        }
+        if length_argument != Value::Undefined {
+            if let Some(length) = view_byte_length {
+                if offset.saturating_add(length) > buffer_length {
+                    return Err(self.error(ErrorKind::Range, b"Invalid DataView length"));
+                }
+            }
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// GetViewValue (§25.3.1.5).
+    fn get_view_value(&mut self, view_value: Value, request_index: Value, little_endian: Value, t: ElementType, budget: u32)
+        -> Completion<Value>
+    {
+        let (_, _) = self.this_view(view_value, b"DataView.prototype.get")?;
+        let get_index = self.to_index(request_index, budget)?;
+        let little = crate::convert::to_boolean(&self.heap, little_endian);
+        // The view's slots read after the conversions, which may have run code (but not changed them).
+        let (_, view) = self.this_view(view_value, b"DataView.prototype.get")?;
+        let Some(view_size) = self.view_byte_length(view)? else {
+            return Err(self.error(ErrorKind::Type, b"DataView is out of bounds"));
+        };
+        if get_index.saturating_add(t.size()) > view_size {
+            return Err(self.error(ErrorKind::Range, b"Offset is outside the bounds of the DataView"));
+        }
+        let index = get_index.saturating_add(view.byte_offset);
+        self.get_value_from_buffer(view.buffer, index, t, little)
+    }
+
+    /// SetViewValue (§25.3.1.6).
+    fn set_view_value(&mut self, view_value: Value, request_index: Value, little_endian: Value, t: ElementType, value: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let (_, _) = self.this_view(view_value, b"DataView.prototype.set")?;
+        let get_index = self.to_index(request_index, budget)?;
+        let numeric = self.to_element_value(t, value, budget)?;
+        self.roots.push(numeric);
+        let little = crate::convert::to_boolean(&self.heap, little_endian);
+        let (_, view) = self.this_view(view_value, b"DataView.prototype.set")?;
+        let Some(view_size) = self.view_byte_length(view)? else {
+            return Err(self.error(ErrorKind::Type, b"DataView is out of bounds"));
+        };
+        if get_index.saturating_add(t.size()) > view_size {
+            return Err(self.error(ErrorKind::Range, b"Offset is outside the bounds of the DataView"));
+        }
+        let index = get_index.saturating_add(view.byte_offset);
+        self.set_value_in_buffer(view.buffer, index, t, numeric, little)?;
+        Ok(Value::Undefined)
+    }
+
+    /// ToNumber, or ToBigInt for a BigInt element type: the value an element of `t` is converted from.
+    pub fn to_element_value(&mut self, t: ElementType, value: Value, budget: u32) -> Completion<Value> {
+        if t.is_bigint() {
+            return self.to_bigint(value, budget);
+        }
+        Ok(Value::Number(self.to_number(value, budget)?))
+    }
+
+    /// ToBigInt (§7.1.13).
+    pub fn to_bigint(&mut self, value: Value, budget: u32) -> Completion<Value> {
+        let primitive = self.to_primitive(value, crate::operators::Hint::Number, budget)?;
+        match primitive {
+            Value::BigInt(_) => Ok(primitive),
+            Value::Boolean(b) => {
+                let n = js_bigint::from_biguint64(if b { 1 } else { 0 });
+                self.bigint_value(n)
+            }
+            Value::String(s) => {
+                let parsed = match self.heap.string(s) {
+                    Some(units) => crate::operators::string_to_bigint(units),
+                    None => return Err(Abrupt::Defect),
+                };
+                match parsed {
+                    Some(n) => self.bigint_value(n),
+                    None => Err(self.error(ErrorKind::Syntax, b"Cannot convert the string to a BigInt")),
+                }
+            }
+            Value::Undefined | Value::Null => Err(self.error(ErrorKind::Type, b"Cannot convert undefined or null to a BigInt")),
+            Value::Number(_) => Err(self.error(ErrorKind::Type, b"Cannot convert a Number to a BigInt")),
+            Value::Symbol(_) => Err(self.error(ErrorKind::Type, b"Cannot convert a Symbol to a BigInt")),
+            _ => Err(Abrupt::Defect),
+        }
+    }
+
+    /// GetValueFromBuffer (§25.1.3.15) of a buffer that is not detached, with the bounds checked by the caller.
+    pub fn get_value_from_buffer(&mut self, buffer: Ref, index: u64, t: ElementType, little: bool) -> Completion<Value> {
+        let raw = match read_raw(self.buffer_data(buffer)?, index, t.size(), little) {
+            Some(raw) => raw,
+            None => return Err(Abrupt::Defect),
+        };
+        match t {
+            ElementType::BigInt64 => {
+                let signed_value = if raw >= 0x8000_0000_0000_0000 {
+                    let magnitude = (u64::MAX - raw) as i64;
+                    -magnitude - 1
+                } else {
+                    raw as i64
+                };
+                self.bigint_value(js_bigint::from_bigint64(signed_value))
+            }
+            ElementType::BigUint64 => self.bigint_value(js_bigint::from_biguint64(raw)),
+            _ => Ok(Value::Number(raw_to_number(t, raw))),
+        }
+    }
+
+    /// SetValueInBuffer (§25.1.3.18) of a converted value (a Number, or a BigInt for a BigInt type) into a buffer
+    /// that is not detached, with the bounds checked by the caller.
+    pub fn set_value_in_buffer(&mut self, buffer: Ref, index: u64, t: ElementType, value: Value, little: bool) -> Completion<()> {
+        let raw = match value {
+            Value::Number(bits) => number_to_raw(t, bits),
+            Value::BigInt(r) => match crate::bigint::get(&self.heap, r) {
+                Some(n) => js_bigint::to_biguint64(n),
+                None => return Err(Abrupt::Defect),
+            },
+            _ => return Err(Abrupt::Defect),
+        };
+        let data = self.buffer_data_mut(buffer)?;
+        if !write_raw(data, index, t.size(), raw, little) {
+            return Err(Abrupt::Defect);
+        }
+        Ok(())
+    }
+}
