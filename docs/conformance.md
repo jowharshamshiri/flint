@@ -72,6 +72,12 @@ section the case contradicts (`contradicts`) and the snapshot's case that assert
 (`asserted_by`); generation fails if either case is not in the snapshot. A case that is only hard to pass is never
 excluded this way.
 
+A rule with `unmatchable` matches the one reftest it names, whose linked reference (`linked_reference`) cannot
+match it in any engine: what the reference draws lies where nothing of the case can render. The rule says where
+each renders (`case_renders`, `reference_renders`) and gives both files' SHA-256 (`case_sha256`,
+`reference_sha256`); generation fails if either file differs or the case no longer links that reference. A case
+that only fails is never excluded this way.
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -184,6 +190,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `workers` | §2 Excluded: service/shared/dedicated workers | Workers |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents and style sheets of another origin |
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule; css.json has none |
+| `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them, each named by an `unmatchable` rule; css.json has none |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -245,12 +252,22 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule (below) |
+| `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them in any engine, each named by an `unmatchable` rule (below) |
 
 The cases a frozen standard contradicts:
 
 | Case | Frozen section it contradicts | The case that asserts the frozen behaviour |
 |---|---|---|
 | `/css/CSS2/cascade/inherit-computed-001.html` | CSS Color 4 §15.5 and §6.4: `currentcolor` computes to itself and inherits as a keyword; the case expects CSS 2.1's inheritance of the parent's resolved color | `/css/css-color/currentcolor-002.html` |
+
+The reftests whose linked reference cannot match them (y from the page's top in the 800×600 viewport; the table
+of each starts at 53.79):
+
+| Case | Linked reference | The case renders | The reference renders |
+|---|---|---|---|
+| `/css/CSS2/css21-errata/s-11-1-1b-002.html` | `s-11-1-1b-002-ref.html` | the black square at y 53.79–73.79, clipped by the table box | the black square at y 97.79–117.79: only the reference gives its table `margin-top:60px` |
+| `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
+| `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
 
 ## Test262: the F05 JavaScript profile
 

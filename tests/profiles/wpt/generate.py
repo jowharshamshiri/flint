@@ -48,6 +48,7 @@ dimension whose unit is in the rule's `units` list (CSS Values' units) but not a
 (css-properties.json) holds.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -575,9 +576,26 @@ def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
     rule_fields = ("id", "type", "reference", "source")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
-    # ("values", (functions, units outside the css crate), name) or ("superseded", case id, name).
+    # ("values", (functions, units outside the css crate), name), ("superseded", case id, name) or
+    # ("unmatchable", (case id, linked reference), name).
     id_rules = []
     for r in rules["rules"]:
+        if "unmatchable" in r:
+            # One reftest whose linked reference cannot match it in any engine: the rule gives the case, the
+            # reference, each file's SHA-256 and where each renders, and holds only while both files are those.
+            fields = {"unmatchable", "linked_reference", "case_sha256", "reference_sha256", "case_renders",
+                      "reference_renders", "exclusion"}
+            if set(r) != fields:
+                fail("an unmatchable rule for %r takes %s, all of them" % (r["exclusion"], ", ".join(sorted(fields - {"exclusion"}))))
+            for key, digest in (("unmatchable", "case_sha256"), ("linked_reference", "reference_sha256")):
+                file_path = os.path.join(wpt, r[key].lstrip("/"))
+                if not os.path.isfile(file_path):
+                    fail("an unmatchable rule names %s, which the snapshot does not hold" % r[key])
+                with open(file_path, "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() != r[digest]:
+                        fail("an unmatchable rule's %s is for another %s: the rule no longer holds" % (digest, r[key]))
+            id_rules.append(("unmatchable", (r["unmatchable"], r["linked_reference"]), r["exclusion"]))
+            continue
         if "superseded" in r:
             # One case that asserts behaviour a frozen standard replaced: the rule names the frozen section it
             # contradicts and the snapshot's case that asserts the frozen behaviour.
@@ -648,6 +666,13 @@ def generate(wpt, rules, rules_name, rules_dir):
                 continue
             if kind == "superseded":
                 if case_id == patterns:
+                    return name
+                continue
+            if kind == "unmatchable":
+                unmatchable, linked = patterns
+                if case_id == unmatchable:
+                    if linked not in [path for path, _ in pages[1:]]:
+                        fail("%s no longer links %s, which its unmatchable rule names" % (case_id, linked))
                     return name
                 continue
             if "id" in patterns and not patterns["id"].search(case_id):
