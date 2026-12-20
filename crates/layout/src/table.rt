@@ -658,17 +658,19 @@ fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: 
     let avail = geom::max(geom::clamp((width as i64).saturating_sub(gaps)), 0);
     let mut out: Vec<i32> = Vec::new();
     if s.table_layout_fixed && !s.width.is_auto() {
-        // Fixed layout (CSS 2 §17.5.2.1): column boxes, then the first row's cells; the rest share what is left.
+        // Fixed layout (CSS 2 §17.5.2.1, CSS Tables 3 "Changes to width distribution in fixed mode"): column boxes,
+        // then the first row's cells; percentages are of the assignable width, a cell's without its border and
+        // padding, and scale down to fit it; the rest share what is left.
+        let a = avail as i64;
         let mut fixed: Vec<Option<i32>> = Vec::new();
+        let mut percent: Vec<i64> = Vec::new();
         fixed.resize(g.columns, None);
+        percent.resize(g.columns, 0);
         let mut c = 0;
         while c < g.columns {
             if let Some(Some(cb)) = g.column_boxes.get(c) {
-                if let Some(w) = ctx.style(*cb).width.resolve(Some(width)) {
-                    if let Some(f) = fixed.get_mut(c) {
-                        *f = Some(w);
-                    }
-                }
+                let w = ctx.style(*cb).width.clone();
+                set_fixed(&mut fixed, &mut percent, c, &w, a);
             }
             c += 1;
         }
@@ -679,71 +681,388 @@ fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: 
             let cs = ctx.style(slot.cell).clone();
             let (_, b, p) = ctx.edges(slot.cell, width);
             let frame = geom::add(geom::add(geom::add(b[LEFT], b[RIGHT]), p[LEFT]), p[RIGHT]);
-            if let Some(w) = cs.width.resolve(Some(width)) {
-                let bw = if cs.border_box_sizing { w } else { geom::add(w, frame) };
-                let per = geom::clamp(geom::muldiv(bw as i64, 1, geom::count(slot.cols)));
-                let end = geom::min_usize(slot.col.saturating_add(slot.cols), g.columns);
-                let mut k = slot.col;
-                while k < end {
-                    if let Some(f) = fixed.get_mut(k) {
-                        if f.is_none() {
-                            *f = Some(per);
-                        }
-                    }
-                    k += 1;
+            let extra = if cs.border_box_sizing { 0 } else { frame };
+            let cols = geom::count(slot.cols);
+            let end = geom::min_usize(slot.col.saturating_add(slot.cols), g.columns);
+            let mut k = slot.col;
+            while k < end {
+                if let Some(None) = fixed.get(k) {
+                    let share = match &cs.width {
+                        Len::Percent(pc) => Len::Percent(geom::muldiv(*pc, 1, cols)),
+                        Len::Auto => Len::Auto,
+                        other => match (other.resolve(Some(avail)), other.resolve(Some(0))) {
+                            // A sum of a percentage and a length: its percentage part of the assignable width as a
+                            // percentage column, and its length, the frame ignored as for any percentage.
+                            (Some(full), Some(length)) if full != length => {
+                                let part = geom::sub(full, length);
+                                let pc = if a > 0 { geom::muldiv(part as i64, 100000000, a) } else { 0 };
+                                set_fixed(&mut fixed, &mut percent, k, &Len::Percent(geom::muldiv(pc, 1, cols)), a);
+                                if let Some(Some(f)) = fixed.get_mut(k) {
+                                    *f = geom::add(*f, geom::clamp(geom::muldiv(length as i64, 1, cols)));
+                                }
+                                k += 1;
+                                continue;
+                            }
+                            (_, Some(w)) => Len::Fixed(geom::clamp(geom::muldiv(geom::add(w, extra) as i64, 1, cols))),
+                            _ => Len::Auto,
+                        },
+                    };
+                    set_fixed(&mut fixed, &mut percent, k, &share, a);
                 }
+                k += 1;
+            }
+        }
+        // Percentages that overflow the assignable width are scaled so the columns fill it exactly.
+        let mut lengths: i64 = 0;
+        let mut percents: i64 = 0;
+        let mut pct_total: i64 = 0;
+        let mut k = 0;
+        while k < g.columns {
+            if let Some(Some(w)) = fixed.get(k) {
+                if geom::at64(&percent, k) > 0 {
+                    percents = percents.saturating_add(*w as i64);
+                    pct_total = pct_total.saturating_add(geom::at64(&percent, k));
+                } else {
+                    lengths = lengths.saturating_add(*w as i64);
+                }
+            }
+            k += 1;
+        }
+        if pct_total > 0 && lengths.saturating_add(percents) > a {
+            let room = geom::max_i64(a.saturating_sub(lengths), 0);
+            let mut k = 0;
+            while k < g.columns {
+                let pk = geom::at64(&percent, k);
+                if pk > 0 {
+                    if let Some(f) = fixed.get_mut(k) {
+                        *f = Some(geom::clamp(geom::muldiv(room, pk, pct_total)));
+                    }
+                }
+                k += 1;
             }
         }
         let mut used: i64 = 0;
-        let mut free: usize = 0;
         for f in fixed.iter() {
-            match f {
-                Some(w) => used = used.saturating_add(*w as i64),
-                None => free = free.saturating_add(1),
+            if let Some(w) = f {
+                used = used.saturating_add(*w as i64);
             }
         }
         let rest = geom::max(geom::clamp((avail as i64).saturating_sub(used)), 0) as i64;
-        let free_n = geom::count(free);
-        let each = geom::muldiv(rest, 1, free_n);
-        let mut given: usize = 0;
         for f in fixed.iter() {
             out.push(match f {
                 Some(w) => *w,
-                None => {
-                    given = given.saturating_add(1);
-                    // The last free column takes what rounding leaves.
-                    if given == free { geom::clamp(rest.saturating_sub(each.saturating_mul(free_n.saturating_sub(1)))) } else { geom::clamp(each) }
-                }
+                None => 0,
             });
         }
-        // Columns wider than the table: the table grows (its width was set to the larger already).
+        // The excess goes to the columns with no width; else in proportion to the lengths; else to the
+        // percentages; else equally to the columns of no size.
+        let mut weights: Vec<i64> = Vec::new();
+        let mut rule: usize = 0;
+        while rule < 4 {
+            weights = Vec::new();
+            let mut any = false;
+            let mut k = 0;
+            while k < g.columns {
+                let f = match fixed.get(k) {
+                    Some(f) => *f,
+                    None => None,
+                };
+                let pk = geom::at64(&percent, k);
+                let w: i64 = match (rule, f) {
+                    (0, None) => 1,
+                    (1, Some(v)) => if pk == 0 && v > 0 { v as i64 } else { 0 },
+                    (2, Some(_)) => pk,
+                    (3, Some(v)) => if v == 0 { 1 } else { 0 },
+                    (3, None) => 1,
+                    _ => 0,
+                };
+                if w > 0 {
+                    any = true;
+                }
+                weights.push(w);
+                k += 1;
+            }
+            if any {
+                break;
+            }
+            rule += 1;
+        }
+        grow_by(&mut out, &weights, rest);
         return out;
     }
     let (min, max) = column_widths(ctx, table, g, depth);
-    let sum_min = geom::sum(&min);
-    let sum_max = geom::sum(&max);
+    let pct = percentages(ctx, g);
+    let (constrained, originating) = column_kinds(ctx, g);
     let a = avail as i64;
-    let mut given: i64 = 0;
-    let mut k = 0;
-    while k < g.columns {
-        let lo = geom::at(&min, k) as i64;
-        let hi = geom::at(&max, k) as i64;
-        let w = if a >= sum_max {
-            // Extra space in proportion to the max widths (equally if every column is empty).
-            let extra = a.saturating_sub(sum_max);
-            let share = if sum_max > 0 { geom::muldiv(extra, hi, sum_max) } else { geom::muldiv(extra, 1, geom::count(g.columns)) };
-            hi.saturating_add(share)
-        } else if a >= sum_min && sum_max > sum_min {
-            lo.saturating_add(geom::muldiv(hi.saturating_sub(lo), a.saturating_sub(sum_min), sum_max.saturating_sub(sum_min)))
-        } else {
-            lo
-        };
-        let w = if k + 1 == g.columns && a >= sum_min { geom::max_i64(a.saturating_sub(given), lo) } else { w };
-        out.push(geom::clamp(w));
-        given = given.saturating_add(w);
-        k += 1;
+    // The sizing-guesses (CSS Tables 3, "Distribution algorithm"): min-content; percent-columns at their
+    // percentage of the assignable width; constrained columns at their max-content too; then every other column
+    // at its max-content.
+    let n = g.columns;
+    let mut guesses: Vec<Vec<i32>> = Vec::new();
+    let mut step: usize = 0;
+    while step < 4 {
+        let mut guess: Vec<i32> = Vec::new();
+        let mut c = 0;
+        while c < n {
+            let lo = geom::at(&min, c);
+            let hi = geom::at(&max, c);
+            let p = geom::at64(&pct, c);
+            let w = if p > 0 && step > 0 {
+                geom::max(lo, geom::clamp(geom::muldiv(a, p, 100000000)))
+            } else if step == 3 || (step == 2 && is_set(&constrained, c)) {
+                hi
+            } else {
+                lo
+            };
+            guess.push(w);
+            c += 1;
+        }
+        guesses.push(guess);
+        step += 1;
     }
+    let mut sums: Vec<i64> = Vec::new();
+    for guess in guesses.iter() {
+        sums.push(geom::sum(guess));
+    }
+    let last = geom::at64(&sums, 3);
+    if a <= last {
+        // Between the two consecutive guesses whose sums bound the assignable width, linearly.
+        let mut k: usize = 0;
+        while k < 2 && a > geom::at64(&sums, k.saturating_add(1)) {
+            k += 1;
+        }
+        let next = k.saturating_add(1);
+        let lo_sum = geom::at64(&sums, k);
+        let hi_sum = geom::at64(&sums, next);
+        let empty: Vec<i32> = Vec::new();
+        let lo = match guesses.get(k) {
+            Some(guess) => guess,
+            None => &empty,
+        };
+        let hi = match guesses.get(next) {
+            Some(guess) => guess,
+            None => &empty,
+        };
+        let mut c = 0;
+        while c < n {
+            let l = geom::at(lo, c) as i64;
+            let h = geom::at(hi, c) as i64;
+            let w = if hi_sum > lo_sum { l.saturating_add(geom::muldiv(h.saturating_sub(l), geom::max_i64(a.saturating_sub(lo_sum), 0), hi_sum.saturating_sub(lo_sum))) } else { h };
+            out.push(geom::clamp(w));
+            c += 1;
+        }
+        fill_to(&mut out, a);
+        return out;
+    }
+    // Past the max-content guess, the excess goes to the first group of columns the rules allow to grow.
+    out = match guesses.get(3) {
+        Some(guess) => guess.clone(),
+        None => Vec::new(),
+    };
+    let excess = a.saturating_sub(last);
+    let mut weights: Vec<i64> = Vec::new();
+    let mut rule: usize = 0;
+    while rule < 6 {
+        weights = Vec::new();
+        let mut any = false;
+        let mut c = 0;
+        while c < n {
+            let p = geom::at64(&pct, c);
+            let con = is_set(&constrained, c);
+            let orig = is_set(&originating, c);
+            let hi = geom::at(&max, c) as i64;
+            let w = match rule {
+                0 => if !con && p == 0 && orig && hi > 0 { hi } else { 0 },
+                1 => if !con && p == 0 && orig { 1 } else { 0 },
+                2 => if con && p == 0 && hi > 0 { hi } else { 0 },
+                3 => if p > 0 { p } else { 0 },
+                4 => if orig { 1 } else { 0 },
+                _ => 1,
+            };
+            if w > 0 {
+                any = true;
+            }
+            weights.push(w);
+            c += 1;
+        }
+        if any {
+            break;
+        }
+        rule += 1;
+    }
+    grow_by(&mut out, &weights, excess);
     out
+}
+
+/// Sets column `k`'s fixed-mode width from `w`: a length as it is, a percentage of the assignable width `a`.
+fn set_fixed(fixed: &mut Vec<Option<i32>>, percent: &mut Vec<i64>, k: usize, w: &Len, a: i64) {
+    match w {
+        Len::Fixed(v) => {
+            if let Some(f) = fixed.get_mut(k) {
+                *f = Some(geom::max(*v, 0));
+            }
+        }
+        Len::Percent(p) => {
+            if let Some(f) = fixed.get_mut(k) {
+                *f = Some(geom::clamp(geom::muldiv(a, geom::max_i64(*p, 0), 100000000)));
+            }
+            if let Some(q) = percent.get_mut(k) {
+                *q = geom::max_i64(*p, 0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_set(v: &[bool], k: usize) -> bool {
+    match v.get(k) {
+        Some(b) => *b,
+        None => false,
+    }
+}
+
+/// Adds `excess` to the columns in proportion to `weights`, the last weighted column taking what rounding leaves.
+fn grow_by(out: &mut Vec<i32>, weights: &[i64], excess: i64) {
+    let total = geom::sum64(weights);
+    if total <= 0 || excess <= 0 {
+        return;
+    }
+    let mut given: i64 = 0;
+    let mut last: Option<usize> = None;
+    let mut c = 0;
+    while c < out.len() {
+        let w = geom::at64(weights, c);
+        if w > 0 {
+            let share = geom::muldiv(excess, w, total);
+            geom::grow(out, c, share);
+            given = given.saturating_add(share);
+            last = Some(c);
+        }
+        c += 1;
+    }
+    if let Some(l) = last {
+        geom::grow(out, l, excess.saturating_sub(given));
+    }
+}
+
+/// Makes the columns' widths add up to `a` exactly, the last column taking what rounding left.
+fn fill_to(out: &mut Vec<i32>, a: i64) {
+    let sum = geom::sum(out);
+    let n = out.len();
+    if n > 0 && sum < a {
+        geom::grow(out, n - 1, a.saturating_sub(sum));
+    }
+}
+
+/// Each column's intrinsic percentage width (CSS Tables 3), in millionths of a percent: the largest percentage
+/// contribution of its column box and of the cells spanning only it, each min(percentage width, percentage
+/// max-width); a cell spanning several columns with none gives its own in proportion to their max-content
+/// widths. The running total is clamped to 100%.
+fn percentages<F: Fonts + Drop>(ctx: &Ctx<F>, g: &Grid) -> Vec<i64> {
+    let mut pct: Vec<i64> = Vec::new();
+    pct.resize(g.columns, 0);
+    let mut c = 0;
+    while c < g.columns {
+        if let Some(Some(cb)) = g.column_boxes.get(c) {
+            let p = percentage_contribution(ctx.style(*cb));
+            if let Some(v) = pct.get_mut(c) {
+                *v = geom::max_i64(*v, p);
+            }
+        }
+        c += 1;
+    }
+    for slot in g.slots.iter() {
+        let p = percentage_contribution(ctx.style(slot.cell));
+        if p <= 0 {
+            continue;
+        }
+        if slot.cols == 1 {
+            if let Some(v) = pct.get_mut(slot.col) {
+                *v = geom::max_i64(*v, p);
+            }
+            continue;
+        }
+        let end = geom::min_usize(slot.col.saturating_add(slot.cols), g.columns);
+        let mut taken: i64 = 0;
+        let mut free: i64 = 0;
+        let mut k = slot.col;
+        while k < end {
+            let v = geom::at64(&pct, k);
+            taken = taken.saturating_add(v);
+            if v == 0 {
+                free = free.saturating_add(1);
+            }
+            k += 1;
+        }
+        let rest = p.saturating_sub(taken);
+        if rest > 0 && free > 0 {
+            let each = geom::muldiv(rest, 1, free);
+            let mut k = slot.col;
+            while k < end {
+                if let Some(v) = pct.get_mut(k) {
+                    if *v == 0 {
+                        *v = each;
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    let mut total: i64 = 0;
+    for v in pct.iter_mut() {
+        let room = geom::max_i64((100000000 as i64).saturating_sub(total), 0);
+        *v = geom::min_i64(*v, room);
+        total = total.saturating_add(*v);
+    }
+    pct
+}
+
+/// The percentage contribution of a cell or column (CSS Tables 3): min(percentage width, percentage max-width),
+/// 0 when its width is not a percentage.
+fn percentage_contribution(s: &BoxStyle) -> i64 {
+    match s.width {
+        Len::Percent(p) => {
+            let cap = match s.max_width {
+                Len::Percent(m) => m,
+                _ => i64::MAX,
+            };
+            geom::max_i64(geom::min_i64(p, cap), 0)
+        }
+        _ => 0,
+    }
+}
+
+/// For each column, whether it is constrained (CSS Tables 3: its column box, or a cell spanning only it, has a
+/// width that is neither auto nor a percentage) and whether a cell originates in it.
+fn column_kinds<F: Fonts + Drop>(ctx: &Ctx<F>, g: &Grid) -> (Vec<bool>, Vec<bool>) {
+    let mut constrained: Vec<bool> = Vec::new();
+    let mut originating: Vec<bool> = Vec::new();
+    constrained.resize(g.columns, false);
+    originating.resize(g.columns, false);
+    let mut c = 0;
+    while c < g.columns {
+        if let Some(Some(cb)) = g.column_boxes.get(c) {
+            if let Len::Fixed(_) = ctx.style(*cb).width {
+                if let Some(v) = constrained.get_mut(c) {
+                    *v = true;
+                }
+            }
+        }
+        c += 1;
+    }
+    for slot in g.slots.iter() {
+        if let Some(v) = originating.get_mut(slot.col) {
+            *v = true;
+        }
+        if slot.cols == 1 {
+            if let Len::Fixed(_) = ctx.style(slot.cell).width {
+                if let Some(v) = constrained.get_mut(slot.col) {
+                    *v = true;
+                }
+            }
+        }
+    }
+    (constrained, originating)
 }
 
 /// Lays out table `table` whose content box starts at `(cb.x, y)` and is `cb.width` wide; returns where it ends
