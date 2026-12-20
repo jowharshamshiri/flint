@@ -1,0 +1,300 @@
+//! The URI handling functions (ECMA-262 §19.2.6) and Annex B's escape and unescape (§B.2.1), as global functions.
+//! Each converts its argument with ToString, pays a step of fuel per code unit it reads, and works on the code
+//! units alone.
+
+use crate::agent::{Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::argument;
+use crate::realm::ErrorKind;
+use crate::value::Value;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UriFn {
+    DecodeUri,
+    DecodeUriComponent,
+    EncodeUri,
+    EncodeUriComponent,
+    Escape,
+    Unescape,
+}
+
+/// What encodeURI leaves unescaped beyond the always unescaped set, and what decodeURI keeps escaped.
+const URI_RESERVED: &[u8] = b";/?:@&=+$,#";
+
+impl Agent {
+    pub fn install_uri(&mut self) -> Completion<()> {
+        let functions: [(&[u8], UriFn); 6] = [
+            (b"decodeURI", UriFn::DecodeUri),
+            (b"decodeURIComponent", UriFn::DecodeUriComponent),
+            (b"encodeURI", UriFn::EncodeUri),
+            (b"encodeURIComponent", UriFn::EncodeUriComponent),
+            (b"escape", UriFn::Escape),
+            (b"unescape", UriFn::Unescape),
+        ];
+        for &(name, f) in &functions {
+            let function = self.builtin_function(Builtin::Uri(f), &[], 1, name)?;
+            self.install_global(name, function)?;
+        }
+        Ok(())
+    }
+
+    pub fn call_uri(&mut self, f: UriFn, arguments: &[Value], budget: u32) -> Completion<Value> {
+        let base = self.roots.len();
+        let text = self.text_of(argument(arguments, 0), budget);
+        let units = match text {
+            Ok(s) => self.text_units(s),
+            Err(abrupt) => Err(abrupt),
+        };
+        self.roots.truncate(base);
+        let units = units?;
+        self.charge(units.len() as u64)?;
+        let result = match f {
+            UriFn::DecodeUri => decode(&units, URI_RESERVED),
+            UriFn::DecodeUriComponent => decode(&units, b""),
+            UriFn::EncodeUri => encode(&units, URI_RESERVED),
+            UriFn::EncodeUriComponent => encode(&units, b""),
+            UriFn::Escape => Some(escape(&units)),
+            UriFn::Unescape => Some(unescape(&units)),
+        };
+        match result {
+            Some(out) => self.text(out),
+            None => Err(self.error(ErrorKind::Uri, b"URI malformed")),
+        }
+    }
+}
+
+/// Whether `unit` is an ASCII word character (§22.2.2.9.4: a letter, a digit or `_`).
+fn is_word(unit: u16) -> bool {
+    (unit >= 0x30 && unit <= 0x39) || (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a) || unit == 0x5f
+}
+
+/// Whether `set` holds `unit`.
+fn holds(set: &[u8], unit: u16) -> bool {
+    for &b in set {
+        if u16::from(b) == unit {
+            return true;
+        }
+    }
+    false
+}
+
+/// The value of a hexadecimal digit.
+fn hex_value(unit: u16) -> Option<u16>
+    ensures { (d : ℕ) → result ≡ Some d → d < 16 }
+{
+    if unit >= 0x30 && unit <= 0x39 {
+        return Some(unit - 0x30);
+    }
+    if unit >= 0x41 && unit <= 0x46 {
+        return Some(unit - 0x41 + 10);
+    }
+    if unit >= 0x61 && unit <= 0x66 {
+        return Some(unit - 0x61 + 10);
+    }
+    None
+}
+
+/// ParseHexOctet (§19.2.6.4) at `at`.
+fn hex_octet(units: &[u16], at: usize) -> Option<u16>
+    ensures { (d : ℕ) → result ≡ Some d → d < 256 }
+{
+    let high = hex_value(*units.get(at)?)?;
+    let low = hex_value(*units.get(at.checked_add(1)?)?)?;
+    Some(high * 16 + low)
+}
+
+/// The uppercase hexadecimal digit of `n` (below 16).
+fn hex_digit(n: u16) -> u16 {
+    if n < 10 { 0x30 + n } else if n < 16 { 0x41 + n - 10 } else { 0x3f }
+}
+
+/// Appends `%` and the two uppercase hexadecimal digits of `octet`.
+fn push_octet(out: &mut Vec<u16>, octet: u32) {
+    out.push(0x25);
+    out.push(hex_digit(((octet >> 4) & 0xf) as u16));
+    out.push(hex_digit((octet & 0xf) as u16));
+}
+
+/// Encode (§19.2.6.5): None where a surrogate is unpaired, which is a URIError.
+fn encode(units: &[u16], extra: &[u8]) -> Option<Vec<u16>> {
+    let always: &[u8] = b"-.!~*'()";
+    let mut out: Vec<u16> = Vec::new();
+    let length = units.len();
+    let mut k: usize = 0;
+    while k < length {
+        let c = *units.get(k)?;
+        if is_word(c) || holds(always, c) || holds(extra, c) {
+            out.push(c);
+            k += 1;
+            continue;
+        }
+        let second = match units.get(k.checked_add(1)?) {
+            Some(&unit) => Some(unit),
+            None => None,
+        };
+        let (code_point, taken) = crate::builtins::string::code_point_at(c, second);
+        if code_point >= 0xd800 && code_point <= 0xdfff {
+            return None;
+        }
+        k = k.checked_add(taken)?;
+        if code_point < 0x80 {
+            push_octet(&mut out, code_point);
+        } else if code_point < 0x800 {
+            push_octet(&mut out, 0xc0 | (code_point >> 6));
+            push_octet(&mut out, 0x80 | (code_point & 0x3f));
+        } else if code_point < 0x10000 {
+            push_octet(&mut out, 0xe0 | (code_point >> 12));
+            push_octet(&mut out, 0x80 | ((code_point >> 6) & 0x3f));
+            push_octet(&mut out, 0x80 | (code_point & 0x3f));
+        } else {
+            push_octet(&mut out, 0xf0 | ((code_point >> 18) & 0x7));
+            push_octet(&mut out, 0x80 | ((code_point >> 12) & 0x3f));
+            push_octet(&mut out, 0x80 | ((code_point >> 6) & 0x3f));
+            push_octet(&mut out, 0x80 | (code_point & 0x3f));
+        }
+    }
+    Some(out)
+}
+
+/// The number of octets a UTF-8 sequence starting with `octet` has: 0 for ASCII, None for a continuation octet
+/// or one past four leading ones, which Decode refuses.
+fn sequence_length(octet: u16) -> Option<usize> {
+    if octet < 0x80 {
+        Some(0)
+    } else if octet & 0xe0 == 0xc0 {
+        Some(2)
+    } else if octet & 0xf0 == 0xe0 {
+        Some(3)
+    } else if octet & 0xf8 == 0xf0 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// The code point of a UTF-8 sequence, or None unless it is a valid encoding of one (not overlong, not a
+/// surrogate, at most U+10FFFF).
+fn utf8_code_point(octets: &[u16]) -> Option<u32>
+    ensures { (cp : ℕ) → result ≡ Some cp → cp ≤ 1114111 }
+{
+    let first = u32::from(*octets.first()?);
+    let (mut code_point, least): (u32, u32) = match octets.len() {
+        2 => (first & 0x1f, 0x80),
+        3 => (first & 0x0f, 0x800),
+        4 => (first & 0x07, 0x10000),
+        _ => return None,
+    };
+    for &octet in octets.get(1..)? {
+        if octet & 0xc0 != 0x80 {
+            return None;
+        }
+        code_point = ((code_point & 0x7fff) << 6) | (u32::from(octet) & 0x3f);
+    }
+    if code_point < least || code_point > 0x10ffff || (code_point >= 0xd800 && code_point <= 0xdfff) {
+        return None;
+    }
+    Some(code_point)
+}
+
+/// Decode (§19.2.6.6): None where an escape is malformed or its octets are not UTF-8, which is a URIError.
+fn decode(units: &[u16], preserve: &[u8]) -> Option<Vec<u16>> {
+    let mut out: Vec<u16> = Vec::new();
+    let length = units.len();
+    let mut k: usize = 0;
+    while k < length {
+        let c = *units.get(k)?;
+        if c != 0x25 {
+            out.push(c);
+            k += 1;
+            continue;
+        }
+        let first = hex_octet(units, k.checked_add(1)?)?;
+        let start = k;
+        k = k.checked_add(3)?;
+        let n = sequence_length(first)?;
+        if n == 0 {
+            if holds(preserve, first) {
+                out.extend_from_slice(units.get(start..k)?);
+            } else {
+                out.push(first);
+            }
+            continue;
+        }
+        let mut octets: Vec<u16> = Vec::new();
+        octets.push(first);
+        let mut j: usize = 1;
+        while j < n {
+            if *units.get(k)? != 0x25 {
+                return None;
+            }
+            octets.push(hex_octet(units, k.checked_add(1)?)?);
+            k = k.checked_add(3)?;
+            j += 1;
+        }
+        let code_point = utf8_code_point(&octets)?;
+        crate::builtins::string::push_code_point(&mut out, code_point);
+    }
+    Some(out)
+}
+
+/// escape (§B.2.1.1).
+fn escape(units: &[u16]) -> Vec<u16> {
+    let unescaped: &[u8] = b"@*+-./";
+    let mut out: Vec<u16> = Vec::new();
+    for &c in units {
+        if is_word(c) || holds(unescaped, c) {
+            out.push(c);
+        } else if c < 256 {
+            push_octet(&mut out, u32::from(c));
+        } else {
+            out.push(0x25);
+            out.push(0x75);
+            out.push(hex_digit((c >> 12) & 0xf));
+            out.push(hex_digit((c >> 8) & 0xf));
+            out.push(hex_digit((c >> 4) & 0xf));
+            out.push(hex_digit(c & 0xf));
+        }
+    }
+    out
+}
+
+/// The code unit of the escape at `at` (a `%`) and how many units it takes: `%uXXXX` or `%XX`.
+/// `%uXXXX` (true) or `%XX` (false).
+fn unescape_at(units: &[u16], at: usize) -> Option<(u16, bool)> {
+    if *units.get(at.checked_add(1)?)? == 0x75 && at.checked_add(5)? < units.len() {
+        let a = hex_value(*units.get(at + 2)?)?;
+        let b = hex_value(*units.get(at + 3)?)?;
+        let c = hex_value(*units.get(at + 4)?)?;
+        let d = hex_value(*units.get(at + 5)?)?;
+        return Some((a * 4096 + b * 256 + c * 16 + d, true));
+    }
+    Some((hex_octet(units, at + 1)?, false))
+}
+
+/// unescape (§B.2.1.2): an escape that is not well formed stays as it is.
+fn unescape(units: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let length = units.len();
+    let mut k: usize = 0;
+    while k < length {
+        let c = match units.get(k) {
+            Some(&c) => c,
+            None => return out,
+        };
+        if c == 0x25 {
+            if let Some((unit, long)) = unescape_at(units, k) {
+                out.push(unit);
+                let next = if long { k.checked_add(6) } else { k.checked_add(3) };
+                match next {
+                    Some(n) => k = n,
+                    None => return out,
+                }
+                continue;
+            }
+        }
+        out.push(c);
+        k += 1;
+    }
+    out
+}
