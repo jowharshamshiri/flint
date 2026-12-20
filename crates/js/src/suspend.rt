@@ -3,7 +3,7 @@
 //! A suspended frame leaves the agent's stack for the object that resumes it: a generator, or an await's
 //! continuation, which the promise reactions of the awaited value resume as jobs.
 
-use crate::agent::{Abrupt, Agent, Completion, Frame, Job};
+use crate::agent::{Abrupt, Agent, Completion, Delegate, DelegateWait, Frame, Job};
 use crate::atom::Key;
 use crate::builtin::Builtin;
 use crate::object::{Generator, GeneratorState, Kind, Promise, PromiseState, Reaction, Request, Resume};
@@ -215,6 +215,11 @@ impl Agent {
     /// awaited value resume. Ends the run when the frame was its base, with the frame's promise.
     fn await_value(&mut self, value: Value, base: usize, budget: u32) -> Completion<Flow> {
         let promise = self.promise_resolve(value, budget)?;
+        self.await_promise(promise, base)
+    }
+
+    /// Await's steps after PromiseResolve: the frame waits on `promise` as a continuation.
+    fn await_promise(&mut self, promise: Value, base: usize) -> Completion<Flow> {
         let Some(frame) = self.frames.pop() else { return Err(Abrupt::Defect) };
         let own_promise = frame.promise;
         let continuation = Value::Object(self.object(Kind::Continuation(Some(Box::new(frame))), Value::Null)?);
@@ -242,9 +247,17 @@ impl Agent {
         };
         let Some(frame) = frame else { return Err(Abrupt::Defect) };
         let generator = self.async_generator_of(frame.generator);
+        // A `yield*` that awaits takes the outcome itself, as [value, rejected].
+        let delegating = match frame.delegate {
+            Some(delegate) => delegate.wait != DelegateWait::Request,
+            None => false,
+        };
         let base = self.frames.len();
         self.frames.push(*frame);
-        let resumed = if rejected { self.throw_into(base, value)? } else {
+        let resumed = if delegating {
+            self.push_pair(value, Value::Boolean(rejected))?;
+            true
+        } else if rejected { self.throw_into(base, value)? } else {
             self.push(value)?;
             true
         };
@@ -484,79 +497,195 @@ impl Agent {
         }
     }
 
-    /// `yield*` (§15.5.5): [iterable] on the first run, then [received, mode] on each resumption; it calls the
-    /// inner iterator's method for the mode and either suspends with its result (repeating this op when resumed)
-    /// or ends with [value, returning].
+    /// `yield*` (§15.5.5): [iterable] on the first run, then, as the frame's `delegate` says, [received, mode] when
+    /// a request resumes it or [value, rejected] when an await does. Each run takes one step of the loop: it calls
+    /// the inner iterator's method for the request, and in an async generator awaits what that returns; it then
+    /// suspends with the inner result (repeating this op when resumed) or ends with [value, returning].
     fn yield_delegate(&mut self, base: usize, budget: u32) -> Completion<Flow> {
-        let delegate = self.frame()?.delegate;
-        let (iterator, next, received, mode) = match delegate {
-            None => {
-                let iterable = self.pop()?;
-                let (iterator, next) = self.get_iterator(iterable, budget)?;
-                self.frame()?.delegate = Some((iterator, next));
-                (iterator, next, Value::Undefined, 0)
+        let is_async = self.is_async_generator_frame();
+        let Some(at) = self.frames.len().checked_sub(1) else { return Err(Abrupt::Defect) };
+        let result = self.yield_delegate_step(is_async, base, budget);
+        if result.is_err() {
+            // The throw leaves the `yield*`, whose iterator the frame lets go.
+            if let Some(frame) = self.frames.get_mut(at) {
+                frame.delegate = None;
             }
-            Some((iterator, next)) => {
-                let mode = self.pop()?;
-                let received = self.pop()?;
-                let code = match mode {
-                    Value::Number(bits) => crate::number::to_uint32(bits),
-                    _ => return Err(Abrupt::Defect),
-                };
-                (iterator, next, received, code)
-            }
+        }
+        result
+    }
+
+    fn yield_delegate_step(&mut self, is_async: bool, base: usize, budget: u32) -> Completion<Flow> {
+        let Some(delegate) = self.frame()?.delegate else {
+            // GetIterator(value, generatorKind), then received is NormalCompletion(undefined).
+            let iterable = self.pop()?;
+            let (iterator, next) = if is_async {
+                self.get_async_iterator(iterable, budget)?
+            } else {
+                self.get_iterator(iterable, budget)?
+            };
+            self.frame()?.delegate = Some(Delegate { iterator, next, wait: DelegateWait::Request });
+            return self.delegate_request(is_async, Value::Undefined, Resume::Next, base, budget);
         };
-        let result = match mode {
-            0 => self.call(next, iterator, &[received], budget),
-            1 => {
+        let second = self.pop()?;
+        let first = self.pop()?;
+        if delegate.wait == DelegateWait::Request {
+            let mode = match second {
+                Value::Number(bits) => match crate::number::to_uint32(bits) {
+                    0 => Resume::Next,
+                    1 => Resume::Throw,
+                    _ => Resume::Return,
+                },
+                _ => return Err(Abrupt::Defect),
+            };
+            if is_async && mode == Resume::Return {
+                // AsyncGeneratorUnwrapYieldResumption (§27.6.3.7): a return request's value is awaited first.
+                return self.delegate_await(first, DelegateWait::Unwrap, base, budget);
+            }
+            return self.delegate_request(is_async, first, mode, base, budget);
+        }
+        let rejected = match second {
+            Value::Boolean(rejected) => rejected,
+            _ => return Err(Abrupt::Defect),
+        };
+        if delegate.wait == DelegateWait::Unwrap {
+            // A rejected value makes the request a throw (§27.6.3.7 step 3).
+            let mode = if rejected { Resume::Throw } else { Resume::Return };
+            return self.delegate_request(is_async, first, mode, base, budget);
+        }
+        if rejected {
+            return Err(Abrupt::Throw(first));
+        }
+        match delegate.wait {
+            DelegateWait::Inner => self.delegate_result(is_async, first, false, base, budget),
+            DelegateWait::InnerReturn => self.delegate_result(is_async, first, true, base, budget),
+            DelegateWait::Close => {
+                if !first.is_object() {
+                    return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+                }
+                Err(self.error(ErrorKind::Type, b"The iterator does not provide a 'throw' method"))
+            }
+            DelegateWait::Returned => self.delegate_end(first, true),
+            DelegateWait::Request | DelegateWait::Unwrap => Err(Abrupt::Defect),
+        }
+    }
+
+    /// The step of `yield*` for a received completion (§15.5.5 steps 8.a, 8.b and 8.c): calls the inner
+    /// iterator's next, throw or return.
+    fn delegate_request(&mut self, is_async: bool, received: Value, mode: Resume, base: usize, budget: u32)
+        -> Completion<Flow>
+    {
+        let Some(delegate) = self.frame()?.delegate else { return Err(Abrupt::Defect) };
+        let iterator = delegate.iterator;
+        match mode {
+            Resume::Next => {
+                let inner = self.call(delegate.next, iterator, &[received], budget)?;
+                if is_async {
+                    return self.delegate_await(inner, DelegateWait::Inner, base, budget);
+                }
+                self.delegate_result(is_async, inner, false, base, budget)
+            }
+            Resume::Throw => {
                 let throw_key = self.key(b"throw")?;
                 let method = self.get_method(iterator, throw_key, budget)?;
                 if method == Value::Undefined {
-                    // The inner iterator has no throw: close it and throw a TypeError (§15.5.5 step 7.b.iii).
-                    self.frame()?.delegate = None;
-                    self.iterator_close(iterator, budget)?;
-                    return Err(self.error(ErrorKind::Type, b"The iterator does not provide a 'throw' method"));
+                    // The inner iterator has no throw: close it, then throw a TypeError (step 8.b.iii).
+                    if !is_async {
+                        self.iterator_close(iterator, budget)?;
+                        return Err(self.error(ErrorKind::Type, b"The iterator does not provide a 'throw' method"));
+                    }
+                    // AsyncIteratorClose (§7.4.13) with a normal completion.
+                    let return_key = self.key(b"return")?;
+                    let close = self.get_method(iterator, return_key, budget)?;
+                    if close == Value::Undefined {
+                        return Err(self.error(ErrorKind::Type, b"The iterator does not provide a 'throw' method"));
+                    }
+                    let inner = self.call(close, iterator, &[], budget)?;
+                    return self.delegate_await(inner, DelegateWait::Close, base, budget);
                 }
-                self.call(method, iterator, &[received], budget)
+                let inner = self.call(method, iterator, &[received], budget)?;
+                if is_async {
+                    return self.delegate_await(inner, DelegateWait::Inner, base, budget);
+                }
+                self.delegate_result(is_async, inner, false, base, budget)
             }
-            _ => {
+            Resume::Return => {
                 let return_key = self.key(b"return")?;
                 let method = self.get_method(iterator, return_key, budget)?;
                 if method == Value::Undefined {
-                    self.frame()?.delegate = None;
-                    self.push(received)?;
-                    self.push(Value::Boolean(true))?;
-                    return Ok(Flow::Next);
+                    if is_async {
+                        return self.delegate_await(received, DelegateWait::Returned, base, budget);
+                    }
+                    return self.delegate_end(received, true);
                 }
-                self.call(method, iterator, &[received], budget)
+                let inner = self.call(method, iterator, &[received], budget)?;
+                if is_async {
+                    return self.delegate_await(inner, DelegateWait::InnerReturn, base, budget);
+                }
+                self.delegate_result(is_async, inner, true, base, budget)
             }
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(abrupt) => {
-                self.frame()?.delegate = None;
-                return Err(abrupt);
-            }
-        };
-        if !result.is_object() {
-            self.frame()?.delegate = None;
+        }
+    }
+
+    /// The inner result of `yield*`'s step: it ends the `yield*` when done (with a return when `returning`), or
+    /// else the generator yields it, as it is in a sync generator and its value in an async one.
+    fn delegate_result(&mut self, is_async: bool, inner: Value, returning: bool, base: usize, budget: u32)
+        -> Completion<Flow>
+    {
+        let Value::Object(r) = inner else {
             return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        };
+        let roots = self.roots.len();
+        self.roots.push(inner);
+        let outcome = self.iterator_result_parts(r, inner, is_async, budget);
+        self.roots.truncate(roots);
+        let (done, value) = outcome?;
+        if done {
+            if returning && is_async {
+                return self.delegate_await(value, DelegateWait::Returned, base, budget);
+            }
+            return self.delegate_end(value, returning);
         }
-        let done_key = self.key(b"done")?;
-        let Value::Object(r) = result else { return Err(Abrupt::Defect) };
-        let done = self.get(r, done_key, result, budget)?;
-        if crate::convert::to_boolean(&self.heap, done) {
-            self.frame()?.delegate = None;
-            let value_key = self.key(b"value")?;
-            let value = self.get(r, value_key, result, budget)?;
-            self.push(value)?;
-            self.push(Value::Boolean(mode == 2))?;
-            return Ok(Flow::Next);
-        }
-        // Suspend, yielding the result object itself; the resumption runs this op again.
         let frame = self.frame()?;
         frame.pc = frame.pc.saturating_sub(1);
-        self.yield_value(result, base)
+        if let Some(delegate) = &mut frame.delegate {
+            delegate.wait = DelegateWait::Request;
+        }
+        if is_async {
+            return self.async_generator_yield(value, base, budget);
+        }
+        self.yield_value(inner, base)
+    }
+
+    /// IteratorComplete of an inner result, then its IteratorValue when it is done or `always` asks for it.
+    fn iterator_result_parts(&mut self, r: Ref, inner: Value, always: bool, budget: u32) -> Completion<(bool, Value)> {
+        let done_key = self.key(b"done")?;
+        let done = self.get(r, done_key, inner, budget)?;
+        let done = crate::convert::to_boolean(&self.heap, done);
+        if !done && !always {
+            return Ok((false, Value::Undefined));
+        }
+        let value_key = self.key(b"value")?;
+        let value = self.get(r, value_key, inner, budget)?;
+        Ok((done, value))
+    }
+
+    /// The end of `yield*`: [value, returning] for the code after it.
+    fn delegate_end(&mut self, value: Value, returning: bool) -> Completion<Flow> {
+        self.frame()?.delegate = None;
+        self.push(value)?;
+        self.push(Value::Boolean(returning))?;
+        Ok(Flow::Next)
+    }
+
+    /// Await (§27.7.5.3) inside `yield*`: the frame resumes this op with [value, rejected] and the wait recorded.
+    fn delegate_await(&mut self, value: Value, wait: DelegateWait, base: usize, budget: u32) -> Completion<Flow> {
+        let promise = self.promise_resolve(value, budget)?;
+        let frame = self.frame()?;
+        frame.pc = frame.pc.saturating_sub(1);
+        if let Some(delegate) = &mut frame.delegate {
+            delegate.wait = wait;
+        }
+        self.await_promise(promise, base)
     }
 
     /// The suspending ops, which end or leave the run: dispatched from `step` with the run's base.
