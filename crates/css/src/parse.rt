@@ -1,0 +1,526 @@
+//! The parser (CSS Syntax 3, "Parsing"), on a flat token list.
+//!
+//! A `Stream` holds the tokens of a text and, for each opening token (`(`, `[`, `{` and functions), the index of
+//! the token that closes it, or the length of the list where the input ends first. A component value is then an
+//! index: a simple block or a function spans from its opening token to its closing one, any other token is
+//! itself. A list of component values is a range of indices whose top-level items are walked with `next`.
+//!
+//! The consumers follow the standard's algorithms. A declaration is kept only if the `Checker` given says it is
+//! valid in its context, since a declaration that is not is consumed again as a qualified rule. Rules are returned
+//! whether valid or not; whoever interprets them drops the invalid ones, which changes nothing here because the
+//! crate merges a style rule's lists of declarations (it has no nesting, see `sheet`).
+
+use crate::text::{self, Text};
+use crate::token::{self, Kind, Token};
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Stream {
+    /// The preprocessed text.
+    pub source: Text,
+    pub toks: Vec<Token>,
+    /// For an opening token, the index of its closing token, or `toks.len()` if the input ends first; for any
+    /// other token, its own index.
+    pub close: Vec<usize>,
+}
+
+/// A declaration: its name, the range of its value's tokens (trimmed of whitespace, without `!important`), and
+/// whether it is important.
+#[derive(Clone, Drop)]
+pub struct Decl {
+    pub name: Text,
+    pub start: usize,
+    pub end: usize,
+    pub important: bool,
+}
+
+/// A rule: an at-rule (with its name) or a qualified rule; the range of its prelude; and the range inside its
+/// `{}` block, if it has one.
+#[derive(Clone, Drop)]
+pub struct Rule {
+    pub at: bool,
+    pub name: Text,
+    pub prelude_start: usize,
+    pub prelude_end: usize,
+    pub block: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Drop)]
+pub enum Item {
+    Decl(Decl),
+    Rule(Rule),
+}
+
+/// Says whether a declaration is valid where it was found.
+pub trait Checker {
+    fn valid(&self, stream: &Stream, decl: &Decl) -> bool;
+}
+
+/// A checker for places where no declaration is valid (a stylesheet's top level, a conditional group rule).
+#[derive(Clone, Copy)]
+pub struct NoDeclarations;
+
+impl Checker for NoDeclarations {
+    fn valid(&self, _stream: &Stream, _decl: &Decl) -> bool {
+        false
+    }
+}
+
+/// A checker that keeps every declaration that parses.
+#[derive(Clone, Copy)]
+pub struct AnyDeclaration;
+
+impl Checker for AnyDeclaration {
+    fn valid(&self, _stream: &Stream, _decl: &Decl) -> bool {
+        true
+    }
+}
+
+fn opens(kind: Kind) -> bool {
+    kind == Kind::OpenParen || kind == Kind::OpenSquare || kind == Kind::OpenCurly || kind == Kind::Function
+}
+
+fn mirror(kind: Kind) -> Kind {
+    match kind {
+        Kind::OpenSquare => Kind::CloseSquare,
+        Kind::OpenCurly => Kind::CloseCurly,
+        _ => Kind::CloseParen,
+    }
+}
+
+impl Stream {
+    /// The tokens of `text` (code points, not yet preprocessed).
+    pub fn new(input: &[u32]) -> Stream {
+        let source = token::preprocess(input);
+        let toks = token::tokenize(&source);
+        let close = match_blocks(&toks);
+        Stream { source, toks, close }
+    }
+
+    /// A stream of the DOMString `text`.
+    pub fn of_dom(input: &[u16]) -> Stream {
+        Stream::new(&text::from_dom(input))
+    }
+
+    pub fn len(&self) -> usize {
+        self.toks.len()
+    }
+
+    pub fn kind(&self, i: usize) -> Option<Kind> {
+        if i < self.toks.len() { Some(self.toks[i].kind) } else { None }
+    }
+
+    pub fn tok(&self, i: usize) -> Option<&Token> {
+        if i < self.toks.len() { Some(&self.toks[i]) } else { None }
+    }
+
+    pub fn is(&self, i: usize, kind: Kind) -> bool {
+        i < self.toks.len() && self.toks[i].kind == kind
+    }
+
+    /// The index after the component value at `i`.
+    pub fn next(&self, i: usize) -> usize {
+        if i >= self.toks.len() {
+            return self.toks.len();
+        }
+        if i < self.close.len() && opens(self.toks[i].kind) {
+            let c = self.close[i];
+            if c <= i {
+                return i + 1;
+            }
+            return if c >= self.toks.len() { self.toks.len() } else { c + 1 };
+        }
+        i + 1
+    }
+
+    /// The range inside the block or function at `i`, up to `end` (the input may end before the block closes).
+    pub fn inside(&self, i: usize, end: usize) -> (usize, usize) {
+        let start = if i + 1 < end { i + 1 } else { end };
+        let mut stop = if i < self.close.len() { self.close[i] } else { end };
+        if stop > end {
+            stop = end;
+        }
+        if stop < start {
+            stop = start;
+        }
+        (start, stop)
+    }
+
+    /// The first index in `i..end` that is not whitespace.
+    pub fn skip_ws(&self, i: usize, end: usize) -> usize {
+        let mut at = i;
+        while at < end && at < self.toks.len() && self.toks[at].kind == Kind::Whitespace {
+            at += 1;
+        }
+        at
+    }
+
+    /// The end of `start..end` with trailing whitespace removed.
+    pub fn trim_end(&self, start: usize, end: usize) -> usize {
+        let mut e = end;
+        while e > start && e - 1 < self.toks.len() && self.toks[e - 1].kind == Kind::Whitespace {
+            e -= 1;
+        }
+        e
+    }
+
+    /// The text that the tokens `start..end` were made from.
+    pub fn text_of(&self, start: usize, end: usize) -> Text {
+        if start >= end || start >= self.toks.len() {
+            return Vec::new();
+        }
+        let last = if end > self.toks.len() { self.toks.len() } else { end };
+        let from = self.toks[start].start;
+        let to = self.toks[last - 1].end;
+        let mut out: Text = Vec::new();
+        let mut i = from;
+        while i < to && i < self.source.len() {
+            out.push(self.source[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// The top-level items of `start..end`, split at commas: the ranges between them.
+    pub fn split_commas(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut from = start;
+        let mut i = start;
+        let mut fuel = end - start.min(end) + 1;
+        while i < end && fuel > 0 {
+            fuel -= 1;
+            if self.is(i, Kind::Comma) {
+                out.push((from, i));
+                from = i + 1;
+            }
+            let n = self.next(i);
+            i = if n > i { n } else { i + 1 };
+        }
+        out.push((from, if end > from { end } else { from }));
+        out
+    }
+
+    /// Whether `start..end` holds nothing but whitespace.
+    pub fn is_blank(&self, start: usize, end: usize) -> bool {
+        self.skip_ws(start, end) >= end
+    }
+
+    /// The rules of a stylesheet (CSS Syntax 3, "consume a stylesheet's contents").
+    pub fn stylesheet(&self) -> Vec<Rule> {
+        let mut rules: Vec<Rule> = Vec::new();
+        let end = self.toks.len();
+        let mut i = 0;
+        let mut fuel = end + 1;
+        while i < end && fuel > 0 {
+            fuel -= 1;
+            let k = self.toks[i].kind;
+            if k == Kind::Whitespace || k == Kind::Cdo || k == Kind::Cdc {
+                i += 1;
+                continue;
+            }
+            let before = i;
+            if k == Kind::AtKeyword {
+                let (rule, after) = self.at_rule(i, end, false);
+                rules.push(rule);
+                i = after;
+            } else {
+                let (rule, after) = self.qualified_rule(i, end, false, false);
+                match rule {
+                    Some(r) => rules.push(r),
+                    None => {}
+                }
+                i = after;
+            }
+            if i <= before {
+                i = before + 1;
+            }
+        }
+        rules
+    }
+
+    /// CSS Syntax 3's "parse a rule" over the whole stream: the rule, or None for a syntax error.
+    pub fn one_rule(&self) -> Option<Rule> {
+        let end = self.toks.len();
+        let i = self.skip_ws(0, end);
+        if i >= end {
+            return None;
+        }
+        let (rule, after) = if self.toks[i].kind == Kind::AtKeyword {
+            let (r, a) = self.at_rule(i, end, false);
+            (Some(r), a)
+        } else {
+            self.qualified_rule(i, end, false, false)
+        };
+        let rule = match rule {
+            Some(r) => r,
+            None => return None,
+        };
+        if self.skip_ws(after, end) < end {
+            return None;
+        }
+        Some(rule)
+    }
+
+    /// Consumes an at-rule at `i` (an at-keyword): the rule and the index after it.
+    pub fn at_rule(&self, i: usize, end: usize, nested: bool) -> (Rule, usize) {
+        let name = match self.tok(i) {
+            Some(t) => text::copy(&t.value),
+            None => Vec::new(),
+        };
+        let prelude_start = if i + 1 < end { i + 1 } else { end };
+        let mut at = prelude_start;
+        let mut fuel = end + 1;
+        while at < end && fuel > 0 {
+            fuel -= 1;
+            let k = self.toks[at].kind;
+            if k == Kind::Semicolon {
+                return (Rule { at: true, name, prelude_start, prelude_end: at, block: None }, at + 1);
+            }
+            if k == Kind::CloseCurly && nested {
+                return (Rule { at: true, name, prelude_start, prelude_end: at, block: None }, at);
+            }
+            if k == Kind::OpenCurly {
+                let inside = self.inside(at, end);
+                let after = self.next(at);
+                return (Rule { at: true, name, prelude_start, prelude_end: at, block: Some(inside) }, after);
+            }
+            let n = self.next(at);
+            at = if n > at { n } else { at + 1 };
+        }
+        let stop = if at > end { end } else { at };
+        (Rule { at: true, name, prelude_start, prelude_end: stop, block: None }, stop)
+    }
+
+    /// Consumes a qualified rule from `i`: the rule (None where the standard returns nothing) and the index after
+    /// it. `stop_semicolon` makes `;` the stop token.
+    pub fn qualified_rule(&self, i: usize, end: usize, nested: bool, stop_semicolon: bool) -> (Option<Rule>, usize) {
+        let mut at = i;
+        let mut fuel = end + 1;
+        while at < end && fuel > 0 {
+            fuel -= 1;
+            let k = self.toks[at].kind;
+            if stop_semicolon && k == Kind::Semicolon {
+                return (None, at);
+            }
+            if k == Kind::CloseCurly && nested {
+                return (None, at);
+            }
+            if k == Kind::OpenCurly {
+                if self.looks_like_custom_property(i, at) {
+                    if nested {
+                        let after = self.bad_declaration(at, end, true);
+                        return (None, after);
+                    }
+                    return (None, self.next(at));
+                }
+                let inside = self.inside(at, end);
+                let after = self.next(at);
+                let rule = Rule { at: false, name: Vec::new(), prelude_start: i, prelude_end: at, block: Some(inside) };
+                return (Some(rule), after);
+            }
+            let n = self.next(at);
+            at = if n > at { n } else { at + 1 };
+        }
+        (None, if at > end { end } else { at })
+    }
+
+    /// Whether the prelude `start..end` starts with an ident beginning `--` and a colon.
+    fn looks_like_custom_property(&self, start: usize, end: usize) -> bool {
+        let a = self.skip_ws(start, end);
+        if a >= end || a >= self.toks.len() {
+            return false;
+        }
+        let t = &self.toks[a];
+        if t.kind != Kind::Ident || t.value.len() < 2 || t.value[0] != 0x2D || t.value[1] != 0x2D {
+            return false;
+        }
+        let b = self.skip_ws(a + 1, end);
+        self.is(b, Kind::Colon) && b < end
+    }
+
+    /// Consumes the remnants of a bad declaration from `i`: the index after them.
+    fn bad_declaration(&self, i: usize, end: usize, nested: bool) -> usize {
+        let mut at = i;
+        let mut fuel = end + 1;
+        while at < end && fuel > 0 {
+            fuel -= 1;
+            let k = self.toks[at].kind;
+            if k == Kind::Semicolon {
+                return at + 1;
+            }
+            if k == Kind::CloseCurly {
+                if nested {
+                    return at;
+                }
+                at += 1;
+                continue;
+            }
+            let n = self.next(at);
+            at = if n > at { n } else { at + 1 };
+        }
+        if at > end { end } else { at }
+    }
+
+    /// Consumes a declaration from `i`: the declaration (None where the standard returns nothing) and the index
+    /// after it.
+    pub fn declaration(&self, i: usize, end: usize, nested: bool) -> (Option<Decl>, usize) {
+        if !self.is(i, Kind::Ident) || i >= end {
+            return (None, self.bad_declaration(i, end, nested));
+        }
+        let name = text::copy(&self.toks[i].value);
+        let a = self.skip_ws(i + 1, end);
+        if !self.is(a, Kind::Colon) || a >= end {
+            return (None, self.bad_declaration(a, end, nested));
+        }
+        let start = self.skip_ws(a + 1, end);
+        // Consume a list of component values with `;` as the stop token.
+        let mut at = start;
+        let mut fuel = end + 1;
+        while at < end && fuel > 0 {
+            fuel -= 1;
+            let k = self.toks[at].kind;
+            if k == Kind::Semicolon || (k == Kind::CloseCurly && nested) {
+                break;
+            }
+            let n = self.next(at);
+            at = if n > at { n } else { at + 1 };
+        }
+        let value_end = if at > end { end } else { at };
+        let after = if self.is(value_end, Kind::Semicolon) && value_end < end { value_end + 1 } else { value_end };
+        let mut stop = self.trim_end(start, value_end);
+        let mut important = false;
+        // `!` and `important`, the last two non-whitespace tokens.
+        if stop > start && self.toks[stop - 1].is_ident(b"important") {
+            let before = self.trim_end(start, stop - 1);
+            if before > start && self.toks[before - 1].is_delim(0x21) {
+                important = true;
+                stop = self.trim_end(start, before - 1);
+            }
+        }
+        let custom = name.len() >= 2 && name[0] == 0x2D && name[1] == 0x2D;
+        if !custom {
+            // A top-level {}-block is allowed only as the whole value.
+            let mut has_block = false;
+            let mut has_other = false;
+            let mut j = start;
+            let mut fuel2 = end + 1;
+            while j < stop && fuel2 > 0 {
+                fuel2 -= 1;
+                let k = self.toks[j].kind;
+                if k == Kind::OpenCurly {
+                    has_block = true;
+                } else if k != Kind::Whitespace {
+                    has_other = true;
+                }
+                let n = self.next(j);
+                j = if n > j { n } else { j + 1 };
+            }
+            if has_block && has_other {
+                return (None, after);
+            }
+        }
+        (Some(Decl { name, start, end: stop, important }), after)
+    }
+
+    /// The items of a block's contents `start..end` (CSS Syntax 3, "consume a block's contents"): declarations
+    /// that `checker` finds valid, and rules, in order.
+    pub fn block_contents<C: Checker>(&self, start: usize, end: usize, checker: &C) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
+        let mut i = start;
+        let mut fuel = end - start.min(end) + 1;
+        while i < end && fuel > 0 {
+            fuel -= 1;
+            let before = i;
+            let k = self.toks[i].kind;
+            if k == Kind::Whitespace || k == Kind::Semicolon {
+                i += 1;
+                continue;
+            }
+            if k == Kind::CloseCurly {
+                // Only reachable when `end` overshoots the block; the block ends here.
+                break;
+            }
+            if k == Kind::AtKeyword {
+                let (rule, after) = self.at_rule(i, end, true);
+                items.push(Item::Rule(rule));
+                i = after;
+            } else {
+                let (decl, after) = self.declaration(i, end, true);
+                let mut kept = false;
+                match decl {
+                    Some(d) => {
+                        if checker.valid(self, &d) {
+                            items.push(Item::Decl(d));
+                            i = after;
+                            kept = true;
+                        }
+                    }
+                    None => {}
+                }
+                if !kept {
+                    let (rule, after_rule) = self.qualified_rule(i, end, true, true);
+                    match rule {
+                        Some(r) => items.push(Item::Rule(r)),
+                        None => {}
+                    }
+                    i = after_rule;
+                }
+            }
+            if i <= before {
+                i = before + 1;
+            }
+        }
+        items
+    }
+
+    /// The declarations of a block's contents that `checker` finds valid (rules among them are dropped).
+    pub fn declarations<C: Checker>(&self, start: usize, end: usize, checker: &C) -> Vec<Decl> {
+        let mut out: Vec<Decl> = Vec::new();
+        for item in self.block_contents(start, end, checker) {
+            match item {
+                Item::Decl(d) => out.push(d),
+                Item::Rule(_) => {}
+            }
+        }
+        out
+    }
+}
+
+/// For each opening token, the index of the token that closes it (CSS Syntax 3, "consume a simple block" and
+/// "consume a function"), or `toks.len()` if none does; every other token maps to itself.
+fn match_blocks(toks: &[Token]) -> Vec<usize> {
+    let mut close: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        close.push(i);
+        i += 1;
+    }
+    // Open blocks, innermost last: (index, the kind that closes it).
+    let mut open: Vec<(usize, Kind)> = Vec::new();
+    let mut j = 0;
+    while j < toks.len() {
+        let k = toks[j].kind;
+        let mut closed = false;
+        let top = open.len();
+        if top > 0 {
+            let (o, want) = open[top - 1];
+            if k == want {
+                if o < close.len() {
+                    close[o] = j;
+                }
+                open.pop();
+                closed = true;
+            }
+        }
+        if !closed && opens(k) {
+            open.push((j, mirror(k)));
+        }
+        j += 1;
+    }
+    for (o, _) in open {
+        if o < close.len() {
+            close[o] = toks.len();
+        }
+    }
+    close
+}

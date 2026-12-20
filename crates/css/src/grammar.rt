@@ -1,0 +1,930 @@
+//! The value grammars that properties share beyond single types: positions, images and gradients, shadows,
+//! transforms, easing functions, grid tracks and lines, font families, the box alignment values, ratios.
+//!
+//! Each parser takes a cursor and pushes the components it accepts into a value; it returns false, having
+//! pushed nothing that the caller keeps, when the input does not match (the caller restores the cursor and
+//! truncates the value).
+
+use crate::text::{self, Num, Text};
+use crate::token::Kind;
+use crate::values::{Cv, Range, Value, P};
+use std::vec::Vec;
+
+/// Restores `p` and `v` to a saved state.
+pub fn reset(p: &mut P, v: &mut Value, at: usize, len: usize) {
+    p.restore(at);
+    v.parts.truncate(len);
+}
+
+/// Parses a function at the cursor whose name is one of `names`: pushes its `Function` component, runs `inner` on
+/// a cursor over its arguments, fixes the argument count, and moves past it.
+fn function_named(p: &mut P, names: &[&[u8]]) -> Option<Text> {
+    let t = p.peek()?;
+    if t.kind != Kind::Function {
+        return None;
+    }
+    for n in names.iter() {
+        if t.is_function(n) {
+            return Some(text::ascii(n));
+        }
+    }
+    None
+}
+
+/// Opens a function component in `v`: returns its index, to close with `close_function`.
+fn open_function(v: &mut Value, name: Text) -> usize {
+    v.parts.push(Cv::Function { name, len: 0 });
+    v.parts.len() - 1
+}
+
+fn close_function(v: &mut Value, at: usize) {
+    let len = v.parts.len() - at.min(v.parts.len()) - 1;
+    if at < v.parts.len() {
+        let name = match &v.parts[at] {
+            Cv::Function { name, .. } => text::copy(name),
+            _ => Vec::new(),
+        };
+        v.parts[at] = Cv::Function { name, len };
+    }
+}
+
+// ---- <position> (CSS Values 4)
+
+const HORIZONTAL: [&[u8]; 2] = [b"left", b"right"];
+const VERTICAL: [&[u8]; 2] = [b"top", b"bottom"];
+
+/// A <position>: one to four components, as CSS Values 4's grammar allows.
+pub fn position(p: &mut P, v: &mut Value) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    // Up to four items: keywords (left, right, top, bottom, center) and <length-percentage>s.
+    let mut items: Vec<u8> = Vec::new(); // 0 lp, 1 horizontal kw, 2 vertical kw, 3 center
+    let mut n = 0;
+    while n < 4 {
+        if p.kw(v, &HORIZONTAL) {
+            items.push(1);
+        } else if p.kw(v, &VERTICAL) {
+            items.push(2);
+        } else if p.eat_keyword(b"center") {
+            v.parts.push(Cv::Keyword(text::ascii(b"center")));
+            items.push(3);
+        } else if p.length_percentage(v, Range::All) {
+            items.push(0);
+        } else {
+            break;
+        }
+        n += 1;
+    }
+    let ok = match items.len() {
+        1 => true,
+        2 => {
+            // [left|center|right|lp] [top|center|bottom|lp], or the keywords in either order.
+            let a = items[0];
+            let b = items[1];
+            (a != 2 && b != 1) || (a == 2 && (b == 1 || b == 3)) || (a == 3 && b != 0 && b != 3) || (a == 3 && b == 3)
+        }
+        3 => {
+            // Three-value syntax: keyword lp keyword, or keyword keyword lp, with one center allowed.
+            let a = items[0];
+            let b = items[1];
+            let c = items[2];
+            (a == 1 || a == 2) && ((b == 0 && (c == 1 || c == 2 || c == 3) && c != a) || ((b == 1 || b == 2 || b == 3) && b != a && c == 0 && b != 3))
+                || (a == 3 && (b == 1 || b == 2) && c == 0)
+        }
+        4 => {
+            let a = items[0];
+            let b = items[1];
+            let c = items[2];
+            let d = items[3];
+            (a == 1 || a == 2) && b == 0 && (c == 1 || c == 2) && c != a && d == 0
+        }
+        _ => false,
+    };
+    if !ok {
+        reset(p, v, at, len);
+        return false;
+    }
+    true
+}
+
+/// One axis of a background position: `center`, or a side keyword with an optional offset, or an offset.
+pub fn position_axis(p: &mut P, v: &mut Value, sides: &[&[u8]]) -> bool {
+    if p.eat_keyword(b"center") {
+        v.parts.push(Cv::Keyword(text::ascii(b"center")));
+        return true;
+    }
+    if p.kw(v, sides) {
+        let _ = p.length_percentage(v, Range::All);
+        return true;
+    }
+    p.length_percentage(v, Range::All)
+}
+
+// ---- <image> and gradients (CSS Images 3)
+
+const SIDES: [&[u8]; 4] = [b"left", b"right", b"top", b"bottom"];
+
+/// An <image>: a <url>, or a linear gradient (F11's images and linear gradients).
+pub fn image(p: &mut P, v: &mut Value) -> bool {
+    if p.url(v) {
+        return true;
+    }
+    let names: [&[u8]; 2] = [b"linear-gradient", b"repeating-linear-gradient"];
+    let name = match function_named(p, &names) {
+        Some(n) => n,
+        None => return false,
+    };
+    let len = v.parts.len();
+    let (a, b) = p.inside();
+    let f = open_function(v, name);
+    let mut q = P::new(p.s, a, b);
+    q.quirks = false;
+    // [ <angle> | to <side-or-corner> ] ,
+    let mut has_direction = false;
+    if q.angle(v) {
+        has_direction = true;
+    } else if q.eat_keyword(b"to") {
+        v.parts.push(Cv::Keyword(text::ascii(b"to")));
+        let first = match q.keyword(&SIDES) {
+            Some(k) => k,
+            None => {
+                v.parts.truncate(len);
+                return false;
+            }
+        };
+        let first_horizontal = text::is(&first, b"left") || text::is(&first, b"right");
+        v.parts.push(Cv::Keyword(first));
+        let second: [&[u8]; 2] = if first_horizontal { [b"top", b"bottom"] } else { [b"left", b"right"] };
+        let _ = q.kw(v, &second);
+        has_direction = true;
+    }
+    if has_direction {
+        if !q.eat_comma() {
+            v.parts.truncate(len);
+            return false;
+        }
+        v.parts.push(Cv::Comma);
+    }
+    if !color_stop_list(&mut q, v) || !q.done() {
+        v.parts.truncate(len);
+        return false;
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+/// <color-stop-list>: stops (a color and up to two positions) and hints (a position), comma-separated, with at
+/// least two stops and no two hints in a row.
+fn color_stop_list(q: &mut P, v: &mut Value) -> bool {
+    let mut stops = 0;
+    let mut last_was_hint = true;
+    let mut fuel = q.end + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        if q.color(v) {
+            let _ = q.length_percentage(v, Range::All) && q.length_percentage(v, Range::All);
+            stops += 1;
+            last_was_hint = false;
+        } else if !last_was_hint && q.length_percentage(v, Range::All) {
+            last_was_hint = true;
+        } else {
+            return false;
+        }
+        if q.eat_comma() {
+            v.parts.push(Cv::Comma);
+            continue;
+        }
+        break;
+    }
+    stops >= 2 && !last_was_hint
+}
+
+// ---- <shadow> (CSS Backgrounds 3, box-shadow)
+
+/// One <shadow>: <color>? && <length>{2,4} && inset?
+pub fn shadow(p: &mut P, v: &mut Value) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    let mut color = false;
+    let mut inset = false;
+    let mut lengths = false;
+    let mut n = 0;
+    while n < 3 {
+        if !inset && p.eat_keyword(b"inset") {
+            v.parts.push(Cv::Keyword(text::ascii(b"inset")));
+            inset = true;
+        } else if !color && p.color(v) {
+            color = true;
+        } else if !lengths && p.length(v, Range::All) {
+            if !p.length(v, Range::All) {
+                reset(p, v, at, len);
+                return false;
+            }
+            if p.length(v, Range::NonNegative) {
+                let _ = p.length(v, Range::All);
+            }
+            lengths = true;
+        } else {
+            break;
+        }
+        n += 1;
+    }
+    if !lengths {
+        reset(p, v, at, len);
+        return false;
+    }
+    true
+}
+
+// ---- <transform-function> (CSS Transforms 1, the 2D functions)
+
+/// One 2D transform function.
+pub fn transform_function(p: &mut P, v: &mut Value) -> bool {
+    let names: [&[u8]; 11] = [
+        b"matrix", b"translate", b"translatex", b"translatey", b"scale", b"scalex", b"scaley", b"rotate", b"skew",
+        b"skewx", b"skewy",
+    ];
+    let name = match function_named(p, &names) {
+        Some(n) => n,
+        None => return false,
+    };
+    let len = v.parts.len();
+    let (a, b) = p.inside();
+    // The canonical names keep their capitals: translateX and the rest.
+    let written: &[u8] = if text::is(&name, b"translatex") {
+        b"translateX"
+    } else if text::is(&name, b"translatey") {
+        b"translateY"
+    } else if text::is(&name, b"scalex") {
+        b"scaleX"
+    } else if text::is(&name, b"scaley") {
+        b"scaleY"
+    } else if text::is(&name, b"skewx") {
+        b"skewX"
+    } else if text::is(&name, b"skewy") {
+        b"skewY"
+    } else {
+        b""
+    };
+    let f = open_function(v, if written.len() > 0 { text::ascii(written) } else { text::copy(&name) });
+    let mut q = P::new(p.s, a, b);
+    let ok = if text::is(&name, b"matrix") {
+        let mut k = 0;
+        let mut good = true;
+        while k < 6 {
+            if k > 0 {
+                if !q.eat_comma() {
+                    good = false;
+                    break;
+                }
+                v.parts.push(Cv::Comma);
+            }
+            if !q.number(v, Range::All, false) {
+                good = false;
+                break;
+            }
+            k += 1;
+        }
+        good
+    } else if text::is(&name, b"translate") {
+        q.length_percentage(v, Range::All) && (!q.eat_comma() || {
+            v.parts.push(Cv::Comma);
+            q.length_percentage(v, Range::All)
+        })
+    } else if text::is(&name, b"translatex") || text::is(&name, b"translatey") {
+        q.length_percentage(v, Range::All)
+    } else if text::is(&name, b"scale") {
+        number_or_percentage(&mut q, v) && (!q.eat_comma() || {
+            v.parts.push(Cv::Comma);
+            number_or_percentage(&mut q, v)
+        })
+    } else if text::is(&name, b"scalex") || text::is(&name, b"scaley") {
+        number_or_percentage(&mut q, v)
+    } else if text::is(&name, b"skew") {
+        q.angle_or_zero(v) && (!q.eat_comma() || {
+            v.parts.push(Cv::Comma);
+            q.angle_or_zero(v)
+        })
+    } else {
+        // rotate, skewX, skewY
+        q.angle_or_zero(v)
+    };
+    if !ok || !q.done() {
+        v.parts.truncate(len);
+        return false;
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+fn number_or_percentage(q: &mut P, v: &mut Value) -> bool {
+    q.number(v, Range::All, false) || q.percentage(v, Range::All)
+}
+
+// ---- <easing-function> (CSS Easing 1)
+
+const EASING_KEYWORDS: [&[u8]; 7] = [b"linear", b"ease", b"ease-in", b"ease-out", b"ease-in-out", b"step-start", b"step-end"];
+
+pub fn easing(p: &mut P, v: &mut Value) -> bool {
+    if p.kw(v, &EASING_KEYWORDS) {
+        return true;
+    }
+    let names: [&[u8]; 2] = [b"cubic-bezier", b"steps"];
+    let name = match function_named(p, &names) {
+        Some(n) => n,
+        None => return false,
+    };
+    let len = v.parts.len();
+    let (a, b) = p.inside();
+    let f = open_function(v, text::copy(&name));
+    let mut q = P::new(p.s, a, b);
+    let ok = if text::is(&name, b"cubic-bezier") {
+        let mut good = true;
+        let mut k = 0;
+        while k < 4 {
+            if k > 0 {
+                if !q.eat_comma() {
+                    good = false;
+                    break;
+                }
+                v.parts.push(Cv::Comma);
+            }
+            let before = v.parts.len();
+            if !q.number(v, Range::All, false) {
+                good = false;
+                break;
+            }
+            // x1 and x2 lie in [0, 1].
+            if k % 2 == 0 && before < v.parts.len() {
+                match &v.parts[before] {
+                    Cv::Number { n, .. } => {
+                        if n.is_negative() || Num::of_int(1).less(*n) {
+                            good = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        good
+    } else {
+        let mut good = q.number(v, Range::Positive, true);
+        if good && q.eat_comma() {
+            v.parts.push(Cv::Comma);
+            let positions: [&[u8]; 6] = [b"jump-start", b"jump-end", b"jump-none", b"jump-both", b"start", b"end"];
+            good = q.kw(v, &positions);
+        }
+        good
+    };
+    if !ok || !q.done() {
+        v.parts.truncate(len);
+        return false;
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+// ---- Font families (CSS Fonts 4)
+
+const GENERIC_FAMILIES: [&[u8]; 9] = [
+    b"serif", b"sans-serif", b"cursive", b"fantasy", b"monospace", b"system-ui", b"math", b"ui-serif", b"ui-sans-serif",
+];
+
+/// One family: a string, a generic family keyword, or a sequence of identifiers (kept with single spaces).
+pub fn family(p: &mut P, v: &mut Value) -> bool {
+    if p.string(v) {
+        return true;
+    }
+    let t = match p.peek() {
+        Some(t) => t,
+        None => return false,
+    };
+    if t.kind != Kind::Ident {
+        return false;
+    }
+    // A generic family alone.
+    let at = p.save();
+    match p.keyword(&GENERIC_FAMILIES) {
+        Some(k) => {
+            let done_here = p.done() || p.at_comma();
+            if done_here {
+                v.parts.push(Cv::Keyword(k));
+                return true;
+            }
+            p.restore(at);
+        }
+        None => {}
+    }
+    // A family name of identifiers; none of them a CSS-wide keyword or `default` when alone.
+    let mut name: Text = Vec::new();
+    let mut count = 0;
+    let mut fuel = p.end + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        let t2 = match p.peek() {
+            Some(t2) => t2,
+            None => break,
+        };
+        if t2.kind != Kind::Ident {
+            break;
+        }
+        if count > 0 {
+            name.push(0x20);
+        }
+        text::push_all(&mut name, &t2.value);
+        count += 1;
+        p.bump();
+    }
+    if count == 0 {
+        return false;
+    }
+    if count == 1 && (crate::values::is_wide_keyword(&name) || text::is_ignoring_case(&name, b"default")) {
+        p.restore(at);
+        return false;
+    }
+    v.parts.push(Cv::Ident(name));
+    true
+}
+
+/// A comma-separated list of families.
+pub fn families(p: &mut P, v: &mut Value) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    let mut fuel = p.end + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        if !family(p, v) {
+            reset(p, v, at, len);
+            return false;
+        }
+        if p.eat_comma() {
+            v.parts.push(Cv::Comma);
+            continue;
+        }
+        break;
+    }
+    true
+}
+
+// ---- Grid (CSS Grid 1)
+
+/// <line-names>: `[ <custom-ident>* ]`, pushed as a `[]` function of identifiers.
+fn line_names(p: &mut P, v: &mut Value) -> bool {
+    let t = match p.peek() {
+        Some(t) => t,
+        None => return false,
+    };
+    if t.kind != Kind::OpenSquare {
+        return false;
+    }
+    let (a, b) = p.inside();
+    let len = v.parts.len();
+    let f = open_function(v, Vec::new());
+    let mut q = P::new(p.s, a, b);
+    let excluded: [&[u8]; 1] = [b"span"];
+    let mut fuel = b - a.min(b) + 1;
+    while !q.done() && fuel > 0 {
+        fuel -= 1;
+        if !q.custom_ident(v, &excluded) {
+            v.parts.truncate(len);
+            return false;
+        }
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+/// <track-breadth>: <length-percentage [0,∞]> | <flex> | min-content | max-content | auto. `fixed` takes only the
+/// <fixed-breadth> part, `inflexible` excludes <flex>.
+fn track_breadth(p: &mut P, v: &mut Value, inflexible: bool, fixed: bool) -> bool {
+    if p.length_percentage(v, Range::NonNegative) {
+        return true;
+    }
+    if fixed {
+        return false;
+    }
+    if !inflexible && p.flex(v) {
+        return true;
+    }
+    let keywords: [&[u8]; 3] = [b"min-content", b"max-content", b"auto"];
+    p.kw(v, &keywords)
+}
+
+/// <track-size>: a breadth, `minmax(<inflexible-breadth>, <track-breadth>)`, or `fit-content(<lp>)`.
+pub fn track_size(p: &mut P, v: &mut Value) -> bool {
+    if track_breadth(p, v, false, false) {
+        return true;
+    }
+    let names: [&[u8]; 2] = [b"minmax", b"fit-content"];
+    let name = match function_named(p, &names) {
+        Some(n) => n,
+        None => return false,
+    };
+    let len = v.parts.len();
+    let (a, b) = p.inside();
+    let f = open_function(v, text::copy(&name));
+    let mut q = P::new(p.s, a, b);
+    let ok = if text::is(&name, b"minmax") {
+        track_breadth(&mut q, v, true, false) && q.eat_comma() && {
+            v.parts.push(Cv::Comma);
+            track_breadth(&mut q, v, false, false)
+        }
+    } else {
+        q.length_percentage(v, Range::NonNegative)
+    };
+    if !ok || !q.done() {
+        v.parts.truncate(len);
+        return false;
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+/// `repeat( [ <integer [1,∞]> | auto-fill | auto-fit ] , [ <line-names>? <track-size> ]+ <line-names>? )`.
+fn track_repeat(p: &mut P, v: &mut Value) -> bool {
+    let names: [&[u8]; 1] = [b"repeat"];
+    if function_named(p, &names).is_none() {
+        return false;
+    }
+    let len = v.parts.len();
+    let (a, b) = p.inside();
+    let f = open_function(v, text::ascii(b"repeat"));
+    let mut q = P::new(p.s, a, b);
+    let auto_kw: [&[u8]; 2] = [b"auto-fill", b"auto-fit"];
+    let count_ok = q.number(v, Range::Positive, true) || q.kw(v, &auto_kw);
+    if !count_ok || !q.eat_comma() {
+        v.parts.truncate(len);
+        return false;
+    }
+    v.parts.push(Cv::Comma);
+    let mut sizes = 0;
+    let mut fuel = b - a.min(b) + 1;
+    while !q.done() && fuel > 0 {
+        fuel -= 1;
+        if line_names(&mut q, v) {
+            continue;
+        }
+        if track_size(&mut q, v) {
+            sizes += 1;
+            continue;
+        }
+        v.parts.truncate(len);
+        return false;
+    }
+    if sizes == 0 {
+        v.parts.truncate(len);
+        return false;
+    }
+    close_function(v, f);
+    p.bump();
+    true
+}
+
+/// `grid-template-rows` and `grid-template-columns`: none, or a track list.
+pub fn track_list(p: &mut P, v: &mut Value) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    let mut tracks = 0;
+    let mut fuel = p.end + 1;
+    while !p.done() && fuel > 0 {
+        fuel -= 1;
+        if line_names(p, v) {
+            continue;
+        }
+        if track_repeat(p, v) || track_size(p, v) {
+            tracks += 1;
+            continue;
+        }
+        break;
+    }
+    if tracks == 0 {
+        reset(p, v, at, len);
+        return false;
+    }
+    true
+}
+
+/// `grid-auto-rows` and `grid-auto-columns`: one or more track sizes.
+pub fn track_sizes(p: &mut P, v: &mut Value) -> bool {
+    let mut n = 0;
+    let mut fuel = p.end + 1;
+    while !p.done() && fuel > 0 {
+        fuel -= 1;
+        if !track_size(p, v) {
+            break;
+        }
+        n += 1;
+    }
+    n > 0
+}
+
+/// `grid-template-areas`: none, or strings whose cells form rectangles of one name each.
+pub fn template_areas(p: &mut P, v: &mut Value) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    let mut rows: Vec<Vec<Text>> = Vec::new();
+    let mut fuel = p.end + 1;
+    while !p.done() && fuel > 0 {
+        fuel -= 1;
+        let t = match p.peek() {
+            Some(t) => t,
+            None => break,
+        };
+        if t.kind != Kind::String {
+            break;
+        }
+        let cells = match area_cells(&t.value) {
+            Some(c) => c,
+            None => {
+                reset(p, v, at, len);
+                return false;
+            }
+        };
+        if cells.len() == 0 || (rows.len() > 0 && rows[0].len() != cells.len()) {
+            reset(p, v, at, len);
+            return false;
+        }
+        rows.push(cells);
+        let _ = p.string(v);
+    }
+    if rows.len() == 0 || !areas_are_rectangles(&rows) {
+        reset(p, v, at, len);
+        return false;
+    }
+    true
+}
+
+/// The cells of one `grid-template-areas` row: names, and `.` sequences as null cells (written `.`). None if the
+/// row holds anything else.
+fn area_cells(row: &[u32]) -> Option<Vec<Text>> {
+    let mut cells: Vec<Text> = Vec::new();
+    let mut i = 0;
+    let mut fuel = row.len() + 1;
+    while i < row.len() && fuel > 0 {
+        fuel -= 1;
+        let c = row[i];
+        if text::is_whitespace(c) {
+            i += 1;
+            continue;
+        }
+        if c == 0x2E {
+            while i < row.len() && row[i] == 0x2E {
+                i += 1;
+            }
+            cells.push(text::ascii(b"."));
+            continue;
+        }
+        if text::is_ident_char(c) {
+            let mut name: Text = Vec::new();
+            while i < row.len() && text::is_ident_char(row[i]) {
+                name.push(row[i]);
+                i += 1;
+            }
+            cells.push(name);
+            continue;
+        }
+        return None;
+    }
+    Some(cells)
+}
+
+/// Whether every named area's cells form one filled rectangle.
+fn areas_are_rectangles(rows: &[Vec<Text>]) -> bool {
+    let width = if rows.len() > 0 { rows[0].len() } else { 0 };
+    let mut r = 0;
+    while r < rows.len() {
+        let mut c = 0;
+        while c < rows[r].len() && c < width {
+            let name = &rows[r][c];
+            if !text::is(name, b".") {
+                // The rectangle's bounds: the first and last row and column holding the name.
+                let (mut r0, mut r1, mut c0, mut c1) = (rows.len(), 0, width, 0);
+                let mut rr = 0;
+                while rr < rows.len() {
+                    let mut cc = 0;
+                    while cc < rows[rr].len() && cc < width {
+                        if text::same(&rows[rr][cc], name) {
+                            r0 = r0.min(rr);
+                            r1 = r1.max(rr);
+                            c0 = c0.min(cc);
+                            c1 = c1.max(cc);
+                        }
+                        cc += 1;
+                    }
+                    rr += 1;
+                }
+                let mut rr2 = r0;
+                while rr2 <= r1 && rr2 < rows.len() {
+                    let mut cc2 = c0;
+                    while cc2 <= c1 && cc2 < rows[rr2].len() {
+                        if !text::same(&rows[rr2][cc2], name) {
+                            return false;
+                        }
+                        cc2 += 1;
+                    }
+                    rr2 += 1;
+                }
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    true
+}
+
+/// <grid-line>: auto | <custom-ident> | [ <integer> && <custom-ident>? ] | [ span && [ <integer [1,∞]> ||
+/// <custom-ident> ] ].
+pub fn grid_line(p: &mut P, v: &mut Value) -> bool {
+    if p.eat_keyword(b"auto") {
+        v.parts.push(Cv::Keyword(text::ascii(b"auto")));
+        return true;
+    }
+    let at = p.save();
+    let len = v.parts.len();
+    let excluded: [&[u8]; 2] = [b"span", b"auto"];
+    let mut span = false;
+    let mut integer = false;
+    let mut ident = false;
+    let mut n = 0;
+    while n < 3 {
+        if !span && p.eat_keyword(b"span") {
+            span = true;
+        } else if !integer && p.number(v, Range::All, true) {
+            integer = true;
+        } else if !ident && p.custom_ident(v, &excluded) {
+            ident = true;
+        } else {
+            break;
+        }
+        n += 1;
+    }
+    let mut ok = integer || ident;
+    if integer {
+        // The integer may not be zero, and is positive with span.
+        let mut k = len;
+        while k < v.parts.len() {
+            match &v.parts[k] {
+                Cv::Number { n: value, .. } => {
+                    if value.is_zero() || (span && value.is_negative()) {
+                        ok = false;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    if !ok {
+        reset(p, v, at, len);
+        return false;
+    }
+    if span {
+        // `span` serializes first.
+        v.parts.insert(len, Cv::Keyword(text::ascii(b"span")));
+    }
+    true
+}
+
+// ---- Box alignment (CSS Box Alignment 3)
+
+const SELF_POSITION: [&[u8]; 9] = [b"center", b"start", b"end", b"self-start", b"self-end", b"flex-start", b"flex-end", b"left", b"right"];
+const CONTENT_POSITION: [&[u8]; 7] = [b"center", b"start", b"end", b"flex-start", b"flex-end", b"left", b"right"];
+const DISTRIBUTION: [&[u8]; 4] = [b"space-between", b"space-around", b"space-evenly", b"stretch"];
+
+fn baseline(p: &mut P, v: &mut Value) -> bool {
+    if p.eat_keyword(b"baseline") {
+        v.parts.push(Cv::Keyword(text::ascii(b"baseline")));
+        return true;
+    }
+    let pos: [&[u8]; 2] = [b"first", b"last"];
+    let at = p.save();
+    let len = v.parts.len();
+    match p.keyword(&pos) {
+        Some(k) => {
+            if p.eat_keyword(b"baseline") {
+                // `first baseline` serializes as `baseline`.
+                if !text::is(&k, b"first") {
+                    v.parts.push(Cv::Keyword(k));
+                }
+                v.parts.push(Cv::Keyword(text::ascii(b"baseline")));
+                return true;
+            }
+            reset(p, v, at, len);
+            false
+        }
+        None => false,
+    }
+}
+
+/// `<overflow-position>? <position>`, where `left` and `right` are allowed only by `allow_lr` and take no
+/// overflow position.
+fn positioned(p: &mut P, v: &mut Value, positions: &[&[u8]], allow_lr: bool) -> bool {
+    let at = p.save();
+    let len = v.parts.len();
+    let overflow: [&[u8]; 2] = [b"unsafe", b"safe"];
+    let has_overflow = p.kw(v, &overflow);
+    match p.keyword(positions) {
+        Some(k) => {
+            let lr = text::is(&k, b"left") || text::is(&k, b"right");
+            if lr && !allow_lr {
+                reset(p, v, at, len);
+                return false;
+            }
+            let _ = has_overflow;
+            v.parts.push(Cv::Keyword(k));
+            true
+        }
+        None => {
+            reset(p, v, at, len);
+            false
+        }
+    }
+}
+
+/// `align-content` and `justify-content`.
+pub fn content_alignment(p: &mut P, v: &mut Value, justify: bool) -> bool {
+    if p.eat_keyword(b"normal") {
+        v.parts.push(Cv::Keyword(text::ascii(b"normal")));
+        return true;
+    }
+    if !justify && baseline(p, v) {
+        return true;
+    }
+    if p.kw(v, &DISTRIBUTION) {
+        return true;
+    }
+    positioned(p, v, &CONTENT_POSITION, justify)
+}
+
+/// `align-items`, `align-self`, `justify-items` and `justify-self`. `self_` allows `auto`; `justify` allows
+/// left and right; `items` with `justify` allows `legacy`.
+pub fn item_alignment(p: &mut P, v: &mut Value, self_: bool, justify: bool) -> bool {
+    let plain: [&[u8]; 2] = [b"normal", b"stretch"];
+    if p.kw(v, &plain) {
+        return true;
+    }
+    if self_ && p.eat_keyword(b"auto") {
+        v.parts.push(Cv::Keyword(text::ascii(b"auto")));
+        return true;
+    }
+    if baseline(p, v) {
+        return true;
+    }
+    if justify && !self_ {
+        // legacy && [left | right | center], or legacy alone.
+        let at = p.save();
+        let len = v.parts.len();
+        let lrc: [&[u8]; 3] = [b"left", b"right", b"center"];
+        if p.eat_keyword(b"legacy") {
+            v.parts.push(Cv::Keyword(text::ascii(b"legacy")));
+            let _ = p.kw(v, &lrc);
+            return true;
+        }
+        match p.keyword(&lrc) {
+            Some(k) => {
+                if p.eat_keyword(b"legacy") {
+                    v.parts.push(Cv::Keyword(text::ascii(b"legacy")));
+                    v.parts.push(Cv::Keyword(k));
+                    return true;
+                }
+                reset(p, v, at, len);
+            }
+            None => {}
+        }
+    }
+    positioned(p, v, &SELF_POSITION, justify)
+}
+
+// ---- <ratio> (CSS Values 4)
+
+/// <ratio>: <number [0,∞]> [ / <number [0,∞]> ]?
+pub fn ratio(p: &mut P, v: &mut Value) -> bool {
+    if !p.number(v, Range::NonNegative, false) {
+        return false;
+    }
+    if p.eat_delim(0x2F) {
+        v.parts.push(Cv::Slash);
+        if !p.number(v, Range::NonNegative, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether components `start..` of `v` are all keywords or idents equal to `k`.
+pub fn is_only(v: &Value, start: usize, k: &[u8]) -> bool {
+    if start + 1 != v.parts.len() {
+        return false;
+    }
+    match &v.parts[start] {
+        Cv::Keyword(w) => text::is(w, k),
+        _ => false,
+    }
+}

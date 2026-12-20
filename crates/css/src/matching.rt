@@ -1,0 +1,701 @@
+//! Matching selectors against elements (Selectors Level 4, "Evaluating a Selector"; HTML Standard, "Pseudo-classes"
+//! and "Case-sensitivity of selectors").
+//!
+//! Complex selectors match right to left. The state that the DOM does not hold (which element is hovered, active
+//! or focused, and the checkedness that script and the user change) comes from an `ElementState` that the host
+//! gives; `Attributes` is the one that reads checkedness from the content attributes alone.
+//!
+//! Every walk is bounded: one up the tree by the DOM's depth limit, one along siblings by the number of nodes,
+//! and every recursive call spends one unit of a budget that starts at `BUDGET`. A selector so deep that it runs
+//! out does not match.
+
+use crate::selector::{AttrOp, CaseFlag, Combinator, Complex, Ns, Pseudo, Selectors, Simple};
+use crate::text::{self, Text};
+use dom::name::{self, Namespace};
+use dom::node::{Dom, Exception, Kind, NodeId, MAX_DEPTH};
+use std::vec::Vec;
+
+/// What the DOM does not record about an element.
+pub trait ElementState {
+    /// Whether `element` is the element the pointer is over or one of its ancestors (`:hover`).
+    fn hovered(&self, dom: &Dom, element: NodeId) -> bool;
+    /// Whether `element` is being activated or is an ancestor of the element that is (`:active`).
+    fn active(&self, dom: &Dom, element: NodeId) -> bool;
+    /// Whether `element` is the focused element (`:focus`).
+    fn focused(&self, dom: &Dom, element: NodeId) -> bool;
+    /// The checkedness of an input or the selectedness of an option, if the host tracks it; None to read the
+    /// `checked` or `selected` content attribute.
+    fn checked(&self, dom: &Dom, element: NodeId) -> Option<bool>;
+}
+
+/// An element state with no pointer and no focus, and checkedness from the content attributes.
+#[derive(Clone, Drop)]
+pub struct Attributes {
+    pub hovered: Option<NodeId>,
+    pub active: Option<NodeId>,
+    pub focused: Option<NodeId>,
+}
+
+impl Attributes {
+    pub fn none() -> Attributes {
+        Attributes { hovered: None, active: None, focused: None }
+    }
+}
+
+impl ElementState for Attributes {
+    fn hovered(&self, dom: &Dom, element: NodeId) -> bool {
+        match self.hovered {
+            Some(h) => is_inclusive_ancestor(dom, element, h),
+            None => false,
+        }
+    }
+
+    fn active(&self, dom: &Dom, element: NodeId) -> bool {
+        match self.active {
+            Some(h) => is_inclusive_ancestor(dom, element, h),
+            None => false,
+        }
+    }
+
+    fn focused(&self, _dom: &Dom, element: NodeId) -> bool {
+        self.focused == Some(element)
+    }
+
+    fn checked(&self, _dom: &Dom, _element: NodeId) -> Option<bool> {
+        None
+    }
+}
+
+fn is_inclusive_ancestor(dom: &Dom, ancestor: NodeId, node: NodeId) -> bool {
+    match dom.is_inclusive_ancestor(ancestor, node) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+/// How many recursive steps one match may take.
+pub const BUDGET: usize = 4096;
+
+/// What a match needs besides the element: the DOM, the element state, and the :scope element.
+#[derive(Drop)]
+pub struct Context<'a, S: ElementState> {
+    pub dom: &'a Dom,
+    pub state: &'a S,
+    pub scope: Option<NodeId>,
+}
+
+/// Whether `element` matches some complex selector of list 0 of `sel`.
+pub fn matches<S: ElementState>(sel: &Selectors, cx: &Context<S>, element: NodeId) -> Result<bool, Exception> {
+    match_list(sel, cx, 0, element, BUDGET)
+}
+
+/// Whether `element` matches `complex`, a selector of `sel`'s list 0 (pseudo-elements are matched as if absent:
+/// the cascade asks for the element a pseudo-element belongs to).
+pub fn matches_complex<S: ElementState>(sel: &Selectors, cx: &Context<S>, complex: &Complex, element: NodeId) -> Result<bool, Exception> {
+    let n = complex.compounds.len();
+    if n == 0 {
+        return Ok(false);
+    }
+    match_from(sel, cx, complex, n - 1, element, None, BUDGET)
+}
+
+fn match_list<S: ElementState>(sel: &Selectors, cx: &Context<S>, list: usize, element: NodeId, budget: usize) -> Result<bool, Exception> {
+    if budget == 0 || list >= sel.lists.len() {
+        return Ok(false);
+    }
+    for complex in sel.lists[list].complexes.iter() {
+        let n = complex.compounds.len();
+        if n == 0 {
+            continue;
+        }
+        if match_from(sel, cx, complex, n - 1, element, None, budget - 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `element` matches compound `k` of `complex` and the compounds left of it. For a relative selector,
+/// `anchor` is the element the first compound's combinator relates to.
+fn match_from<S: ElementState>(sel: &Selectors, cx: &Context<S>, complex: &Complex, k: usize, element: NodeId, anchor: Option<NodeId>, budget: usize) -> Result<bool, Exception> {
+    if budget == 0 || k >= complex.compounds.len() {
+        return Ok(false);
+    }
+    if !match_compound(sel, cx, &complex.compounds[k].simples, element, budget - 1)? {
+        return Ok(false);
+    }
+    let combinator = complex.compounds[k].combinator;
+    if k == 0 {
+        if !complex.relative {
+            return Ok(true);
+        }
+        let a = match anchor {
+            Some(a) => a,
+            None => return Ok(false),
+        };
+        return related(cx.dom, combinator, element, a);
+    }
+    match combinator {
+        Combinator::Child => match cx.dom.parent_element(element)? {
+            Some(p) => match_from(sel, cx, complex, k - 1, p, anchor, budget - 1),
+            None => Ok(false),
+        },
+        Combinator::Descendant => {
+            let mut at = cx.dom.parent_element(element)?;
+            let mut fuel = MAX_DEPTH + 2;
+            let mut left = budget - 1;
+            while let Some(p) = at {
+                if fuel == 0 || left == 0 {
+                    return Ok(false);
+                }
+                fuel -= 1;
+                left -= 1;
+                if match_from(sel, cx, complex, k - 1, p, anchor, left)? {
+                    return Ok(true);
+                }
+                at = cx.dom.parent_element(p)?;
+            }
+            Ok(false)
+        }
+        Combinator::NextSibling => match cx.dom.previous_element_sibling(element)? {
+            Some(p) => match_from(sel, cx, complex, k - 1, p, anchor, budget - 1),
+            None => Ok(false),
+        },
+        Combinator::SubsequentSibling => {
+            let mut at = cx.dom.previous_element_sibling(element)?;
+            let mut fuel = cx.dom.live() + 2;
+            let mut left = budget - 1;
+            while let Some(p) = at {
+                if fuel == 0 || left == 0 {
+                    return Ok(false);
+                }
+                fuel -= 1;
+                left -= 1;
+                if match_from(sel, cx, complex, k - 1, p, anchor, left)? {
+                    return Ok(true);
+                }
+                at = cx.dom.previous_element_sibling(p)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Whether `element` stands in `combinator`'s relation to `anchor` (anchor on the left).
+fn related(dom: &Dom, combinator: Combinator, element: NodeId, anchor: NodeId) -> Result<bool, Exception> {
+    match combinator {
+        Combinator::Child => Ok(dom.parent_element(element)? == Some(anchor)),
+        Combinator::Descendant => Ok(element != anchor && dom.is_inclusive_ancestor(anchor, element)?),
+        Combinator::NextSibling => Ok(dom.previous_element_sibling(element)? == Some(anchor)),
+        Combinator::SubsequentSibling => {
+            let mut at = dom.previous_element_sibling(element)?;
+            let mut fuel = dom.live() + 2;
+            while let Some(p) = at {
+                if fuel == 0 {
+                    return Ok(false);
+                }
+                fuel -= 1;
+                if p == anchor {
+                    return Ok(true);
+                }
+                at = dom.previous_element_sibling(p)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn match_compound<S: ElementState>(sel: &Selectors, cx: &Context<S>, simples: &[Simple], element: NodeId, budget: usize) -> Result<bool, Exception> {
+    for simple in simples.iter() {
+        if !match_simple(sel, cx, simple, element, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The document's flags that case-sensitivity depends on: (HTML document, quirks mode).
+fn document_flags(dom: &Dom, element: NodeId) -> Result<(bool, bool), Exception> {
+    let doc = dom.node_document(element)?;
+    match &dom.node(doc)?.kind {
+        Kind::Document(d) => Ok((d.html, d.mode == dom::node::Mode::Quirks)),
+        _ => Ok((false, false)),
+    }
+}
+
+fn namespace_matches(ns: &Ns, namespace: &Namespace) -> bool {
+    match ns {
+        Ns::Any => true,
+        Ns::None => namespace.is_none(),
+        Ns::Url(url) => match namespace.url() {
+            Some(u) => text::same(&text::from_dom(&u), url),
+            None => false,
+        },
+    }
+}
+
+fn match_simple<S: ElementState>(sel: &Selectors, cx: &Context<S>, simple: &Simple, element: NodeId, budget: usize) -> Result<bool, Exception> {
+    let dom = cx.dom;
+    let e = dom.element(element)?;
+    match simple {
+        Simple::Type { prefix: _, ns, local, lower } => {
+            if !namespace_matches(ns, &e.namespace) {
+                return Ok(false);
+            }
+            match local {
+                None => Ok(true),
+                Some(l) => {
+                    let (html, _) = document_flags(dom, element)?;
+                    let own = text::from_dom(&e.local);
+                    if html && e.namespace.is_html() {
+                        Ok(text::same(&own, lower))
+                    } else {
+                        Ok(text::same(&own, l))
+                    }
+                }
+            }
+        }
+        Simple::Id(id) => {
+            let (_, quirks) = document_flags(dom, element)?;
+            for a in e.attributes.iter() {
+                if a.namespace.is_none() && name::is(&a.local, b"id") {
+                    let v = text::from_dom(&a.value);
+                    return Ok(if quirks { text::same_ignoring_case(&v, id) } else { text::same(&v, id) });
+                }
+            }
+            Ok(false)
+        }
+        Simple::Class(class) => {
+            let (_, quirks) = document_flags(dom, element)?;
+            for a in e.attributes.iter() {
+                if a.namespace.is_none() && name::is(&a.local, b"class") {
+                    let v = text::from_dom(&a.value);
+                    return Ok(has_token(&v, class, quirks));
+                }
+            }
+            Ok(false)
+        }
+        Simple::Attr { prefix: _, ns, name: attr_name, lower, op, value, case } => {
+            let (html, _) = document_flags(dom, element)?;
+            let html_element = html && e.namespace.is_html();
+            for a in e.attributes.iter() {
+                let local = text::from_dom(&a.local);
+                let name_matches = if html_element { text::same(&local, lower) } else { text::same(&local, attr_name) };
+                if !name_matches || !namespace_matches(ns, &a.namespace) {
+                    continue;
+                }
+                if *op == AttrOp::Exists {
+                    return Ok(true);
+                }
+                let insensitive = match case {
+                    CaseFlag::Insensitive => true,
+                    CaseFlag::Sensitive => false,
+                    CaseFlag::Unwritten => html_element && a.namespace.is_none() && case_insensitive_attribute(&local),
+                };
+                let v = text::from_dom(&a.value);
+                if attr_value_matches(*op, &v, value, insensitive) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Simple::PseudoElement { .. } => Ok(true),
+        Simple::Pseudo { kind, list, a, b } => match_pseudo(sel, cx, *kind, *list, *a, *b, element, budget),
+    }
+}
+
+/// Whether the whitespace-separated `list` holds `token`.
+fn has_token(list: &[u32], token: &[u32], insensitive: bool) -> bool {
+    if token.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    let mut fuel = list.len() + 1;
+    while i < list.len() && fuel > 0 {
+        fuel -= 1;
+        while i < list.len() && is_space(list[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < list.len() && !is_space(list[i]) {
+            i += 1;
+        }
+        if i > start {
+            let word = &list[start..i];
+            let same = if insensitive { text::same_ignoring_case(word, token) } else { text::same(word, token) };
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// ASCII whitespace, which separates the tokens of `class` and `~=`.
+fn is_space(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D
+}
+
+fn eq(a: &[u32], b: &[u32], insensitive: bool) -> bool {
+    if insensitive { text::same_ignoring_case(a, b) } else { text::same(a, b) }
+}
+
+fn attr_value_matches(op: AttrOp, v: &[u32], want: &[u32], insensitive: bool) -> bool {
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => eq(v, want, insensitive),
+        AttrOp::Includes => {
+            // A value with whitespace never matches; an empty one neither.
+            let mut has_space = false;
+            for &c in want.iter() {
+                if is_space(c) {
+                    has_space = true;
+                }
+            }
+            !has_space && has_token(v, want, insensitive)
+        }
+        AttrOp::DashMatch => {
+            if eq(v, want, insensitive) {
+                return true;
+            }
+            if v.len() > want.len() && v[want.len()] == 0x2D {
+                return eq(&v[..want.len()], want, insensitive);
+            }
+            false
+        }
+        AttrOp::Prefix => want.len() > 0 && v.len() >= want.len() && eq(&v[..want.len()], want, insensitive),
+        AttrOp::Suffix => want.len() > 0 && v.len() >= want.len() && eq(&v[v.len() - want.len()..], want, insensitive),
+        AttrOp::Substring => {
+            if want.len() == 0 || v.len() < want.len() {
+                return false;
+            }
+            if !insensitive {
+                return text::contains(v, want);
+            }
+            text::contains(&text::lowercase(v), &text::lowercase(want))
+        }
+    }
+}
+
+/// The attributes whose values selectors match ASCII case-insensitively on HTML elements in HTML documents (HTML
+/// Standard, "Case-sensitivity of selectors").
+fn case_insensitive_attribute(local: &[u32]) -> bool {
+    let names: [&[u8]; 46] = [
+        b"accept", b"accept-charset", b"align", b"alink", b"axis", b"bgcolor", b"charset", b"checked", b"clear",
+        b"codetype", b"color", b"compact", b"declare", b"defer", b"dir", b"direction", b"disabled", b"enctype",
+        b"face", b"frame", b"hreflang", b"http-equiv", b"lang", b"language", b"link", b"media", b"method",
+        b"multiple", b"nohref", b"noresize", b"noshade", b"nowrap", b"readonly", b"rel", b"rev", b"rules", b"scope",
+        b"scrolling", b"selected", b"shape", b"target", b"text", b"type", b"valign", b"valuetype", b"vlink",
+    ];
+    for n in names.iter() {
+        if text::is(local, n) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_html(dom: &Dom, element: NodeId, local: &[u8]) -> Result<bool, Exception> {
+    Ok(dom.node(element)?.is_html_element(local))
+}
+
+fn has_attribute(dom: &Dom, element: NodeId, local: &[u8]) -> Result<bool, Exception> {
+    Ok(dom.attribute_value(element, local)?.is_some())
+}
+
+/// An element is "actually disabled" (HTML Standard, "Enabling and disabling form controls").
+fn actually_disabled(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    let n = dom.node(element)?;
+    if n.is_html_element(b"button") || n.is_html_element(b"input") || n.is_html_element(b"select") || n.is_html_element(b"textarea") || n.is_html_element(b"fieldset") {
+        if has_attribute(dom, element, b"disabled")? {
+            return Ok(true);
+        }
+        return in_disabled_fieldset(dom, element);
+    }
+    if n.is_html_element(b"optgroup") {
+        return has_attribute(dom, element, b"disabled");
+    }
+    if n.is_html_element(b"option") {
+        if has_attribute(dom, element, b"disabled")? {
+            return Ok(true);
+        }
+        match dom.parent_element(element)? {
+            Some(p) => {
+                if is_html(dom, p, b"optgroup")? && has_attribute(dom, p, b"disabled")? {
+                    return Ok(true);
+                }
+            }
+            None => {}
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+/// Whether `element` is a descendant of a disabled fieldset and not of that fieldset's first legend child.
+fn in_disabled_fieldset(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    let mut child = element;
+    let mut at = dom.parent_element(element)?;
+    let mut fuel = MAX_DEPTH + 2;
+    while let Some(p) = at {
+        if fuel == 0 {
+            return Ok(false);
+        }
+        fuel -= 1;
+        if is_html(dom, p, b"fieldset")? && has_attribute(dom, p, b"disabled")? {
+            // The fieldset's first legend child exempts its descendants.
+            let mut first_legend: Option<NodeId> = None;
+            for c in dom.element_children(p)? {
+                if is_html(dom, c, b"legend")? {
+                    first_legend = Some(c);
+                    break;
+                }
+            }
+            if first_legend != Some(child) {
+                return Ok(true);
+            }
+        }
+        child = p;
+        at = dom.parent_element(p)?;
+    }
+    Ok(false)
+}
+
+/// The elements that :enabled and :disabled apply to.
+fn can_be_disabled(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    let n = dom.node(element)?;
+    Ok(n.is_html_element(b"button")
+        || n.is_html_element(b"input")
+        || n.is_html_element(b"select")
+        || n.is_html_element(b"textarea")
+        || n.is_html_element(b"optgroup")
+        || n.is_html_element(b"option")
+        || n.is_html_element(b"fieldset"))
+}
+
+fn checked<S: ElementState>(cx: &Context<S>, element: NodeId) -> Result<bool, Exception> {
+    let dom = cx.dom;
+    let n = dom.node(element)?;
+    if n.is_html_element(b"input") {
+        let t = match dom.attribute_value(element, b"type")? {
+            Some(t) => text::lowercase(&text::from_dom(&t)),
+            None => Vec::new(),
+        };
+        if !text::is(&t, b"checkbox") && !text::is(&t, b"radio") {
+            return Ok(false);
+        }
+        return match cx.state.checked(dom, element) {
+            Some(c) => Ok(c),
+            None => has_attribute(dom, element, b"checked"),
+        };
+    }
+    if n.is_html_element(b"option") {
+        return match cx.state.checked(dom, element) {
+            Some(c) => Ok(c),
+            None => has_attribute(dom, element, b"selected"),
+        };
+    }
+    Ok(false)
+}
+
+/// The element's position among its element siblings, counted from 1, from the start or the end, among those
+/// that pass `filter`: all, the same type, or those matching list `of`.
+fn position<S: ElementState>(sel: &Selectors, cx: &Context<S>, element: NodeId, from_end: bool, same_type: bool, of: Option<usize>, budget: usize) -> Result<i64, Exception> {
+    let dom = cx.dom;
+    let me = dom.element(element)?;
+    let mut count: i64 = 1;
+    let mut at = if from_end { dom.next_element_sibling(element)? } else { dom.previous_element_sibling(element)? };
+    let mut fuel = dom.live() + 2;
+    while let Some(s) = at {
+        if fuel == 0 {
+            break;
+        }
+        fuel -= 1;
+        let counts = if same_type {
+            let other = dom.element(s)?;
+            other.namespace == me.namespace && name::is_same(&other.local, &me.local)
+        } else {
+            match of {
+                Some(l) => match_list(sel, cx, l, s, budget)?,
+                None => true,
+            }
+        };
+        if counts && count < i64::MAX {
+            count += 1;
+        }
+        at = if from_end { dom.next_element_sibling(s)? } else { dom.previous_element_sibling(s)? };
+    }
+    Ok(count)
+}
+
+/// Whether some n ≥ 0 has a·n + b = index.
+fn anb_matches(a: i64, b: i64, index: i64) -> bool {
+    let d = index - b;
+    if a == 0 {
+        return d == 0;
+    }
+    if d % a != 0 {
+        return false;
+    }
+    d / a >= 0
+}
+
+fn match_pseudo<S: ElementState>(sel: &Selectors, cx: &Context<S>, kind: Pseudo, list: Option<usize>, a: i64, b: i64, element: NodeId, budget: usize) -> Result<bool, Exception> {
+    let dom = cx.dom;
+    if budget == 0 {
+        return Ok(false);
+    }
+    match kind {
+        Pseudo::Is | Pseudo::Where => match list {
+            Some(l) => match_list(sel, cx, l, element, budget - 1),
+            None => Ok(false),
+        },
+        Pseudo::Not => match list {
+            Some(l) => Ok(!match_list(sel, cx, l, element, budget - 1)?),
+            None => Ok(false),
+        },
+        Pseudo::Has => match list {
+            Some(l) => match_has(sel, cx, l, element, budget - 1),
+            None => Ok(false),
+        },
+        Pseudo::NthChild | Pseudo::NthLastChild => {
+            if dom.parent(element)?.is_none() {
+                return Ok(false);
+            }
+            match list {
+                Some(l) => {
+                    if !match_list(sel, cx, l, element, budget - 1)? {
+                        return Ok(false);
+                    }
+                }
+                None => {}
+            }
+            let i = position(sel, cx, element, kind == Pseudo::NthLastChild, false, list, budget - 1)?;
+            Ok(anb_matches(a, b, i))
+        }
+        Pseudo::NthOfType | Pseudo::NthLastOfType => {
+            if dom.parent(element)?.is_none() {
+                return Ok(false);
+            }
+            let i = position(sel, cx, element, kind == Pseudo::NthLastOfType, true, None, budget - 1)?;
+            Ok(anb_matches(a, b, i))
+        }
+        Pseudo::FirstChild => Ok(dom.parent(element)?.is_some() && dom.previous_element_sibling(element)?.is_none()),
+        Pseudo::LastChild => Ok(dom.parent(element)?.is_some() && dom.next_element_sibling(element)?.is_none()),
+        Pseudo::OnlyChild => Ok(dom.parent(element)?.is_some()
+            && dom.previous_element_sibling(element)?.is_none()
+            && dom.next_element_sibling(element)?.is_none()),
+        Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::OnlyOfType => {
+            if dom.parent(element)?.is_none() {
+                return Ok(false);
+            }
+            let first = position(sel, cx, element, false, true, None, budget - 1)? == 1;
+            let last = position(sel, cx, element, true, true, None, budget - 1)? == 1;
+            Ok(match kind {
+                Pseudo::FirstOfType => first,
+                Pseudo::LastOfType => last,
+                _ => first && last,
+            })
+        }
+        Pseudo::Root => match dom.parent(element)? {
+            Some(p) => Ok(dom.node(p)?.is_document()),
+            None => Ok(false),
+        },
+        Pseudo::Empty => {
+            for &c in dom.children(element)?.iter() {
+                let n = dom.node(c)?;
+                if n.is_element() {
+                    return Ok(false);
+                }
+                match &n.kind {
+                    Kind::Text(d) => {
+                        for &u in d.iter() {
+                            if !(u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0C) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(true)
+        }
+        Pseudo::Scope => match cx.scope {
+            Some(s) => Ok(s == element),
+            None => match dom.parent(element)? {
+                Some(p) => Ok(dom.node(p)?.is_document()),
+                None => Ok(false),
+            },
+        },
+        Pseudo::Hover => Ok(cx.state.hovered(dom, element)),
+        Pseudo::Active => Ok(cx.state.active(dom, element)),
+        Pseudo::Focus => Ok(cx.state.focused(dom, element)),
+        Pseudo::Disabled => Ok(can_be_disabled(dom, element)? && actually_disabled(dom, element)?),
+        Pseudo::Enabled => Ok(can_be_disabled(dom, element)? && !actually_disabled(dom, element)?),
+        Pseudo::Checked => checked(cx, element),
+        Pseudo::Link | Pseudo::AnyLink => {
+            let n = dom.node(element)?;
+            Ok((n.is_html_element(b"a") || n.is_html_element(b"area")) && has_attribute(dom, element, b"href")?)
+        }
+        Pseudo::Visited => Ok(false),
+    }
+}
+
+/// `:has()`: whether some element related to `anchor` matches a relative selector of list `l`.
+fn match_has<S: ElementState>(sel: &Selectors, cx: &Context<S>, l: usize, anchor: NodeId, budget: usize) -> Result<bool, Exception> {
+    let dom = cx.dom;
+    if budget == 0 || l >= sel.lists.len() {
+        return Ok(false);
+    }
+    // Candidates: the anchor's descendants, its following siblings and their descendants.
+    let mut candidates: Vec<NodeId> = dom.descendant_elements(anchor)?;
+    let mut at = dom.next_element_sibling(anchor)?;
+    let mut fuel = dom.live() + 2;
+    while let Some(s) = at {
+        if fuel == 0 {
+            break;
+        }
+        fuel -= 1;
+        candidates.push(s);
+        for d in dom.descendant_elements(s)? {
+            candidates.push(d);
+        }
+        at = dom.next_element_sibling(s)?;
+    }
+    let mut left = budget;
+    for complex in sel.lists[l].complexes.iter() {
+        let n = complex.compounds.len();
+        if n == 0 {
+            continue;
+        }
+        for &c in candidates.iter() {
+            if left == 0 {
+                return Ok(false);
+            }
+            left -= 1;
+            if match_from(sel, cx, complex, n - 1, c, Some(anchor), left)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A Matcher for the DOM's querySelector, closest and matches: a selector list, with a static element state.
+#[derive(Drop)]
+pub struct DomMatcher<'a, S: ElementState> {
+    pub selectors: &'a Selectors,
+    pub state: &'a S,
+}
+
+impl<'a, S: ElementState + Drop> dom::query::Matcher for DomMatcher<'a, S> {
+    fn matches(&self, dom: &Dom, element: NodeId, scope: Option<NodeId>) -> Result<bool, Exception> {
+        let cx = Context { dom, state: self.state, scope };
+        matches(self.selectors, &cx, element)
+    }
+}
+
+/// The ASCII lowercase of a DOMString, as code points.
+pub fn lower_dom(s: &[u16]) -> Text {
+    text::lowercase(&text::from_dom(s))
+}

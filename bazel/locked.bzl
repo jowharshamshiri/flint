@@ -124,6 +124,30 @@ def _locked_impl(mctx):
         ],
     )
 
+    csswg = _entry(lock, "csswg-drafts")
+    snapshot_members(
+        name = "csswg-drafts",
+        url = csswg["url"],
+        sha256 = csswg["sha256"],
+        members = [
+            # The named colors and system colors of CSS Color 4, which crates/css/tables/generate.py turns into
+            # crates/css/src/colors.rt.
+            "csswg-drafts/css-color-4/Overview.bs",
+        ],
+    )
+
+    html = _entry(lock, "whatwg-html")
+    snapshot_members(
+        name = "whatwg-html",
+        url = html["url"],
+        sha256 = html["sha256"],
+        members = [
+            # The source of the HTML Standard, whose Rendering section's CSS crates/css/tables/ua.py turns into
+            # crates/css/src/ua.rt.
+            "whatwg-html/source",
+        ],
+    )
+
     # Single data files, each as @NAME//file:downloaded.
     for name in [
         "unicode-idna-mapping",

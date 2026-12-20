@@ -1,0 +1,736 @@
+//! Media queries (Media Queries 4) and their serialization (CSSOM, "Serializing Media Queries").
+//!
+//! F09's media features are `width`, `height` (with `min-` and `max-` and the range forms), `orientation` and
+//! `prefers-color-scheme`. A feature this profile does not support, and any other <general-enclosed>, is kept as
+//! written and evaluates to unknown, which is false where the query is evaluated (Media Queries 4, "Evaluating
+//! Media Queries"). A media query that does not parse is `not all`.
+
+use crate::calc;
+use crate::parse::Stream;
+use crate::selector;
+use crate::text::{self, Num, Text};
+use crate::token::Kind;
+use crate::values::{Cv, Range, Value, P};
+use std::vec::Vec;
+
+/// What a media query is evaluated against: the viewport in CSS px and the preferred color scheme.
+#[derive(Clone, Copy)]
+pub struct Env {
+    pub width: Num,
+    pub height: Num,
+    pub dark: bool,
+}
+
+/// The features this profile evaluates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feature {
+    Width,
+    Height,
+    Orientation,
+    PrefersColorScheme,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+#[derive(Clone, Drop)]
+pub enum Cond {
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
+    /// A condition in parentheses.
+    Group(usize),
+    /// `(name)`.
+    Boolean { feature: Feature, name: Text },
+    /// `(name: value)`, `name` as written lowercased (with its min-/max- prefix).
+    Plain { feature: Feature, name: Text, value: Value },
+    /// `(name op value)` or `(value op name)` (`name_first`), or `(v1 op name op v2)`.
+    Range { feature: Feature, name: Text, first: Option<(Value, Op)>, last: Option<(Op, Value)> },
+    /// A <general-enclosed> or an unsupported feature: its text, unknown when evaluated.
+    Unknown(Text),
+}
+
+#[derive(Clone, Drop)]
+pub struct Query {
+    pub invalid: bool,
+    pub negated: bool,
+    pub only: bool,
+    /// The media type, lowercased, if one was written.
+    pub media_type: Option<Text>,
+    pub condition: Option<usize>,
+}
+
+#[derive(Clone, Drop)]
+pub struct MediaList {
+    pub queries: Vec<Query>,
+    pub nodes: Vec<Cond>,
+}
+
+const MAX_NESTING: usize = 32;
+
+fn feature_of(name: &[u32]) -> Option<(Feature, u8)> {
+    let lower = text::lowercase(name);
+    let (prefix, base): (u8, &[u32]) = if text::starts_ignoring_case(&lower, b"min-") {
+        (1, &lower[4..])
+    } else if text::starts_ignoring_case(&lower, b"max-") {
+        (2, &lower[4..])
+    } else {
+        (0, &lower[..])
+    };
+    let f = if text::is(base, b"width") {
+        Feature::Width
+    } else if text::is(base, b"height") {
+        Feature::Height
+    } else if text::is(base, b"orientation") {
+        Feature::Orientation
+    } else if text::is(base, b"prefers-color-scheme") {
+        Feature::PrefersColorScheme
+    } else {
+        return None;
+    };
+    // Only the range features take min- and max-.
+    if prefix != 0 && f != Feature::Width && f != Feature::Height {
+        return None;
+    }
+    Some((f, prefix))
+}
+
+impl MediaList {
+    pub fn empty() -> MediaList {
+        MediaList { queries: Vec::new(), nodes: Vec::new() }
+    }
+
+    /// Parses `start..end` as a <media-query-list>; each query that does not parse is `not all`.
+    pub fn parse(s: &Stream, start: usize, end: usize) -> MediaList {
+        let mut list = MediaList::empty();
+        if s.is_blank(start, end) {
+            return list;
+        }
+        for (a, b) in s.split_commas(start, end) {
+            let q = list.query(s, a, b);
+            list.queries.push(q);
+        }
+        list
+    }
+
+    pub fn parse_text(source: &[u32]) -> MediaList {
+        let s = Stream::new(source);
+        let n = s.len();
+        MediaList::parse(&s, 0, n)
+    }
+
+    fn invalid() -> Query {
+        Query { invalid: true, negated: false, only: false, media_type: None, condition: None }
+    }
+
+    fn query(&mut self, s: &Stream, start: usize, end: usize) -> Query {
+        let i = s.skip_ws(start, end);
+        let stop = s.trim_end(i, end);
+        if i >= stop {
+            return MediaList::invalid();
+        }
+        let t = match s.tok(i) {
+            Some(t) => t,
+            None => return MediaList::invalid(),
+        };
+        // A condition alone.
+        if t.kind == Kind::OpenParen || t.kind == Kind::Function || t.is_ident(b"not") && starts_paren(s, i + 1, stop) {
+            return match self.condition(s, i, stop, true, MAX_NESTING) {
+                Some(c) => Query { invalid: false, negated: false, only: false, media_type: None, condition: Some(c) },
+                None => MediaList::invalid(),
+            };
+        }
+        // [ not | only ]? <media-type> [ and <media-condition-without-or> ]?
+        let mut at = i;
+        let mut negated = false;
+        let mut only = false;
+        if t.is_ident(b"not") {
+            negated = true;
+            at = s.skip_ws(at + 1, stop);
+        } else if t.is_ident(b"only") {
+            only = true;
+            at = s.skip_ws(at + 1, stop);
+        }
+        let ty = match s.tok(at) {
+            Some(x) => x,
+            None => return MediaList::invalid(),
+        };
+        if at >= stop || ty.kind != Kind::Ident {
+            return MediaList::invalid();
+        }
+        let name = text::lowercase(&ty.value);
+        let reserved: [&[u8]; 5] = [b"not", b"and", b"or", b"only", b"layer"];
+        for r in reserved.iter() {
+            if text::is(&name, r) {
+                return MediaList::invalid();
+            }
+        }
+        at = s.skip_ws(at + 1, stop);
+        if at >= stop {
+            return Query { invalid: false, negated, only, media_type: Some(name), condition: None };
+        }
+        let and = match s.tok(at) {
+            Some(x) => x.is_ident(b"and"),
+            None => false,
+        };
+        // `and` must be followed by whitespace.
+        if !and || !s.is(at + 1, Kind::Whitespace) {
+            return MediaList::invalid();
+        }
+        let c_start = s.skip_ws(at + 1, stop);
+        match self.condition(s, c_start, stop, false, MAX_NESTING) {
+            Some(c) => Query { invalid: false, negated, only, media_type: Some(name), condition: Some(c) },
+            None => MediaList::invalid(),
+        }
+    }
+
+    fn push(&mut self, c: Cond) -> usize {
+        self.nodes.push(c);
+        self.nodes.len() - 1
+    }
+
+    /// <media-condition> (or <media-condition-without-or> when `allow_or` is false) in `start..end`.
+    fn condition(&mut self, s: &Stream, start: usize, end: usize, allow_or: bool, depth: usize) -> Option<usize> {
+        if depth == 0 {
+            return None;
+        }
+        let i = s.skip_ws(start, end);
+        let stop = s.trim_end(i, end);
+        let t = s.tok(i)?;
+        if i >= stop {
+            return None;
+        }
+        if t.is_ident(b"not") {
+            if !s.is(i + 1, Kind::Whitespace) {
+                return None;
+            }
+            let j = s.skip_ws(i + 1, stop);
+            let inner = self.in_parens(s, j, stop, depth - 1)?;
+            if s.skip_ws(s.next(j), stop) < stop {
+                return None;
+            }
+            return Some(self.push(Cond::Not(inner)));
+        }
+        // <media-in-parens> [ and <media-in-parens> ]* | [ or <media-in-parens> ]*
+        let mut items: Vec<usize> = Vec::new();
+        let mut joiner: Option<bool> = None; // Some(true) for and, Some(false) for or
+        let mut at = i;
+        let mut fuel = stop - i.min(stop) + 1;
+        while at < stop && fuel > 0 {
+            fuel -= 1;
+            let item = self.in_parens(s, at, stop, depth - 1)?;
+            items.push(item);
+            at = s.skip_ws(s.next(at), stop);
+            if at >= stop {
+                break;
+            }
+            let word = s.tok(at)?;
+            let is_and = word.is_ident(b"and");
+            let is_or = word.is_ident(b"or");
+            if !is_and && !is_or {
+                return None;
+            }
+            if is_or && !allow_or {
+                return None;
+            }
+            match joiner {
+                Some(j) => {
+                    if j != is_and {
+                        return None;
+                    }
+                }
+                None => joiner = Some(is_and),
+            }
+            if !s.is(at + 1, Kind::Whitespace) {
+                return None;
+            }
+            at = s.skip_ws(at + 1, stop);
+            if at >= stop {
+                return None;
+            }
+        }
+        if items.len() == 1 {
+            return Some(items[0]);
+        }
+        let node = match joiner {
+            Some(true) => Cond::And(items),
+            _ => Cond::Or(items),
+        };
+        Some(self.push(node))
+    }
+
+    /// <media-in-parens> at token `i`.
+    fn in_parens(&mut self, s: &Stream, i: usize, end: usize, depth: usize) -> Option<usize> {
+        if depth == 0 {
+            return None;
+        }
+        let t = s.tok(i)?;
+        if i >= end {
+            return None;
+        }
+        let after = s.next(i);
+        if after > end {
+            return None;
+        }
+        if t.kind == Kind::Function {
+            // <general-enclosed>: a function with any value.
+            if after == 0 || !s.is(after - 1, Kind::CloseParen) {
+                return None;
+            }
+            return Some(self.push(Cond::Unknown(s.text_of(i, after))));
+        }
+        if t.kind != Kind::OpenParen {
+            return None;
+        }
+        if after == 0 || !s.is(after - 1, Kind::CloseParen) {
+            return None;
+        }
+        let (a, b) = s.inside(i, end);
+        // A condition in parentheses, else a feature, else <general-enclosed>.
+        let mark = self.nodes.len();
+        match self.condition(s, a, b, true, depth - 1) {
+            Some(c) => {
+                let first = s.tok(s.skip_ws(a, b));
+                let is_condition = match first {
+                    Some(f) => f.kind == Kind::OpenParen || f.kind == Kind::Function || f.is_ident(b"not"),
+                    None => false,
+                };
+                if is_condition {
+                    return Some(self.push(Cond::Group(c)));
+                }
+                self.nodes.truncate(mark);
+            }
+            None => self.nodes.truncate(mark),
+        }
+        match self.feature(s, a, b) {
+            Some(c) => Some(self.push(c)),
+            None => {
+                // An unknown feature with a valid syntax, or any other content: unknown.
+                if s.is_blank(a, b) {
+                    return None;
+                }
+                Some(self.push(Cond::Unknown(s.text_of(i, after))))
+            }
+        }
+    }
+
+    /// A <media-feature> in `a..b` (inside parentheses) for one of this profile's features; None otherwise.
+    fn feature(&mut self, s: &Stream, a: usize, b: usize) -> Option<Cond> {
+        let i = s.skip_ws(a, b);
+        let stop = s.trim_end(i, b);
+        let t = s.tok(i)?;
+        if i >= stop {
+            return None;
+        }
+        if t.kind == Kind::Ident {
+            let (feature, prefix) = match feature_of(&t.value) {
+                Some(x) => x,
+                None => return None,
+            };
+            let name = text::lowercase(&t.value);
+            let j = s.skip_ws(i + 1, stop);
+            if j >= stop {
+                if prefix != 0 {
+                    return None;
+                }
+                return Some(Cond::Boolean { feature, name });
+            }
+            if s.is(j, Kind::Colon) {
+                let value = feature_value(feature, s, j + 1, stop)?;
+                return Some(Cond::Plain { feature, name, value });
+            }
+            if prefix != 0 {
+                return None;
+            }
+            let (op, k) = comparison(s, j, stop)?;
+            let value = feature_value(feature, s, k, stop)?;
+            if feature != Feature::Width && feature != Feature::Height {
+                return None;
+            }
+            return Some(Cond::Range { feature, name, first: None, last: Some((op, value)) });
+        }
+        // <mf-value> <op> <mf-name> [ <op> <mf-value> ]?
+        let value_end = {
+            let mut k = i;
+            let mut fuel = stop - i.min(stop) + 1;
+            while k < stop && fuel > 0 {
+                fuel -= 1;
+                let is_op = match s.tok(k) {
+                    Some(x) => x.is_delim(0x3C) || x.is_delim(0x3E) || x.is_delim(0x3D),
+                    None => false,
+                };
+                if is_op {
+                    break;
+                }
+                let n = s.next(k);
+                k = if n > k { n } else { k + 1 };
+            }
+            k
+        };
+        let (op1, j) = comparison(s, value_end, stop)?;
+        let name_tok = s.tok(j)?;
+        if name_tok.kind != Kind::Ident || j >= stop {
+            return None;
+        }
+        let (feature, prefix) = feature_of(&name_tok.value)?;
+        if prefix != 0 || (feature != Feature::Width && feature != Feature::Height) {
+            return None;
+        }
+        let v1 = feature_value(feature, s, i, value_end)?;
+        let name = text::lowercase(&name_tok.value);
+        let k = s.skip_ws(j + 1, stop);
+        if k >= stop {
+            return Some(Cond::Range { feature, name, first: Some((v1, op1)), last: None });
+        }
+        let (op2, m) = comparison(s, k, stop)?;
+        // Both comparisons point the same way, and neither is `=`.
+        let lessish = |o: Op| o == Op::Lt || o == Op::Le;
+        let greaterish = |o: Op| o == Op::Gt || o == Op::Ge;
+        if !((lessish(op1) && lessish(op2)) || (greaterish(op1) && greaterish(op2))) {
+            return None;
+        }
+        let v2 = feature_value(feature, s, m, stop)?;
+        Some(Cond::Range { feature, name, first: Some((v1, op1)), last: Some((op2, v2)) })
+    }
+
+    /// Whether `env` matches the list: some query matches (an empty list matches).
+    pub fn matches(&self, env: &Env) -> bool {
+        if self.queries.len() == 0 {
+            return true;
+        }
+        for q in self.queries.iter() {
+            if self.query_matches(q, env) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn query_matches(&self, q: &Query, env: &Env) -> bool {
+        if q.invalid {
+            return false;
+        }
+        let type_ok = match &q.media_type {
+            Some(t) => text::is(t, b"all") || text::is(t, b"screen"),
+            None => true,
+        };
+        let cond = match q.condition {
+            Some(c) => self.eval(c, env, MAX_NESTING * 2),
+            None => Some(true),
+        };
+        // Unknown counts as false; `not` of the whole query negates the known result.
+        let result = type_ok && cond == Some(true);
+        if q.negated {
+            match cond {
+                None => false,
+                Some(_) => !result,
+            }
+        } else {
+            result
+        }
+    }
+
+    /// Three-valued evaluation: Some(true), Some(false), or None for unknown.
+    fn eval(&self, i: usize, env: &Env, depth: usize) -> Option<bool> {
+        if depth == 0 || i >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[i] {
+            Cond::Not(c) => self.eval(*c, env, depth - 1).map(|b| !b),
+            Cond::Group(c) => self.eval(*c, env, depth - 1),
+            Cond::And(items) => {
+                let mut unknown = false;
+                for c in items.iter() {
+                    match self.eval(*c, env, depth - 1) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                if unknown { None } else { Some(true) }
+            }
+            Cond::Or(items) => {
+                let mut unknown = false;
+                for c in items.iter() {
+                    match self.eval(*c, env, depth - 1) {
+                        Some(true) => return Some(true),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                if unknown { None } else { Some(false) }
+            }
+            Cond::Unknown(_) => None,
+            Cond::Boolean { feature, .. } => Some(match feature {
+                Feature::Width => !env.width.is_zero(),
+                Feature::Height => !env.height.is_zero(),
+                Feature::Orientation | Feature::PrefersColorScheme => true,
+            }),
+            Cond::Plain { feature, name, value } => {
+                let prefix = if text::starts_ignoring_case(name, b"min-") {
+                    1
+                } else if text::starts_ignoring_case(name, b"max-") {
+                    2
+                } else {
+                    0
+                };
+                match feature {
+                    Feature::Width | Feature::Height => {
+                        let actual = if *feature == Feature::Width { env.width } else { env.height };
+                        let v = length_px(value, env)?;
+                        Some(match prefix {
+                            1 => !actual.less(v),
+                            2 => !v.less(actual),
+                            _ => actual == v,
+                        })
+                    }
+                    Feature::Orientation => {
+                        // Portrait when the height is at least the width.
+                        let portrait = !env.height.less(env.width);
+                        Some(value.is_keyword(b"portrait") == portrait)
+                    }
+                    Feature::PrefersColorScheme => Some(value.is_keyword(b"dark") == env.dark),
+                }
+            }
+            Cond::Range { feature, first, last, .. } => {
+                let actual = if *feature == Feature::Width { env.width } else { env.height };
+                let mut ok = true;
+                match first {
+                    Some((v, op)) => {
+                        let x = length_px(v, env)?;
+                        ok = ok && compare(x, *op, actual);
+                    }
+                    None => {}
+                }
+                match last {
+                    Some((op, v)) => {
+                        let x = length_px(v, env)?;
+                        ok = ok && compare(actual, *op, x);
+                    }
+                    None => {}
+                }
+                Some(ok)
+            }
+        }
+    }
+
+    /// "Serialize a media query list".
+    pub fn serialize(&self) -> Text {
+        let mut out: Text = Vec::new();
+        let mut first = true;
+        for q in self.queries.iter() {
+            if !first {
+                text::push_ascii(&mut out, b", ");
+            }
+            first = false;
+            text::push_all(&mut out, &self.serialize_query(q));
+        }
+        out
+    }
+
+    /// The media queries' serializations, one each (MediaList's `item()`).
+    pub fn items(&self) -> Vec<Text> {
+        let mut out: Vec<Text> = Vec::new();
+        for q in self.queries.iter() {
+            out.push(self.serialize_query(q));
+        }
+        out
+    }
+
+    pub fn serialize_query(&self, q: &Query) -> Text {
+        let mut out: Text = Vec::new();
+        if q.invalid {
+            text::push_ascii(&mut out, b"not all");
+            return out;
+        }
+        if q.negated {
+            text::push_ascii(&mut out, b"not ");
+        }
+        if q.only {
+            text::push_ascii(&mut out, b"only ");
+        }
+        match (&q.media_type, q.condition) {
+            (Some(t), None) => selector::write_ident(&mut out, t),
+            (Some(t), Some(c)) => {
+                if !text::is(t, b"all") || q.negated || q.only {
+                    selector::write_ident(&mut out, t);
+                    text::push_ascii(&mut out, b" and ");
+                }
+                self.write_cond(&mut out, c, MAX_NESTING * 2);
+            }
+            (None, Some(c)) => self.write_cond(&mut out, c, MAX_NESTING * 2),
+            (None, None) => text::push_ascii(&mut out, b"all"),
+        }
+        out
+    }
+
+    fn write_cond(&self, out: &mut Text, i: usize, depth: usize) {
+        if depth == 0 || i >= self.nodes.len() {
+            return;
+        }
+        match &self.nodes[i] {
+            Cond::Not(c) => {
+                text::push_ascii(out, b"not ");
+                self.write_cond(out, *c, depth - 1);
+            }
+            Cond::Group(c) => {
+                out.push(0x28);
+                self.write_cond(out, *c, depth - 1);
+                out.push(0x29);
+            }
+            Cond::And(items) | Cond::Or(items) => {
+                let word: &[u8] = match &self.nodes[i] {
+                    Cond::And(_) => b" and ",
+                    _ => b" or ",
+                };
+                let mut first = true;
+                for c in items.iter() {
+                    if !first {
+                        text::push_ascii(out, word);
+                    }
+                    first = false;
+                    self.write_cond(out, *c, depth - 1);
+                }
+            }
+            Cond::Unknown(t) => text::push_all(out, t),
+            Cond::Boolean { name, .. } => {
+                out.push(0x28);
+                text::push_all(out, name);
+                out.push(0x29);
+            }
+            Cond::Plain { name, value, .. } => {
+                out.push(0x28);
+                text::push_all(out, name);
+                text::push_ascii(out, b": ");
+                text::push_all(out, &value.serialize());
+                out.push(0x29);
+            }
+            Cond::Range { name, first, last, .. } => {
+                out.push(0x28);
+                match first {
+                    Some((v, op)) => {
+                        text::push_all(out, &v.serialize());
+                        out.push(0x20);
+                        text::push_ascii(out, op_name(*op));
+                        out.push(0x20);
+                    }
+                    None => {}
+                }
+                text::push_all(out, name);
+                match last {
+                    Some((op, v)) => {
+                        out.push(0x20);
+                        text::push_ascii(out, op_name(*op));
+                        out.push(0x20);
+                        text::push_all(out, &v.serialize());
+                    }
+                    None => {}
+                }
+                out.push(0x29);
+            }
+        }
+    }
+}
+
+fn starts_paren(s: &Stream, i: usize, end: usize) -> bool {
+    let j = s.skip_ws(i, end);
+    s.is(j, Kind::OpenParen) || s.is(j, Kind::Function)
+}
+
+fn op_name(op: Op) -> &'static [u8] {
+    match op {
+        Op::Lt => b"<",
+        Op::Le => b"<=",
+        Op::Gt => b">",
+        Op::Ge => b">=",
+        Op::Eq => b"=",
+    }
+}
+
+fn compare(a: Num, op: Op, b: Num) -> bool {
+    match op {
+        Op::Lt => a.less(b),
+        Op::Le => !b.less(a),
+        Op::Gt => b.less(a),
+        Op::Ge => !a.less(b),
+        Op::Eq => a == b,
+    }
+}
+
+/// A comparison at token `i` (whitespace before it skipped): the operator and the index after it.
+fn comparison(s: &Stream, i: usize, end: usize) -> Option<(Op, usize)> {
+    let j = s.skip_ws(i, end);
+    let t = s.tok(j)?;
+    if j >= end {
+        return None;
+    }
+    let eq_next = match s.tok(j + 1) {
+        Some(n) => n.is_delim(0x3D) && j + 1 < end,
+        None => false,
+    };
+    let (op, len) = if t.is_delim(0x3C) {
+        if eq_next { (Op::Le, 2) } else { (Op::Lt, 1) }
+    } else if t.is_delim(0x3E) {
+        if eq_next { (Op::Ge, 2) } else { (Op::Gt, 1) }
+    } else if t.is_delim(0x3D) {
+        (Op::Eq, 1)
+    } else {
+        return None;
+    };
+    Some((op, s.skip_ws(j + len, end)))
+}
+
+/// A feature's value in `start..end`: a <length> for width and height, its keywords for the others.
+fn feature_value(feature: Feature, s: &Stream, start: usize, end: usize) -> Option<Value> {
+    let mut p = P::new(s, start, end);
+    let mut v = Value::new();
+    let ok = match feature {
+        Feature::Width | Feature::Height => p.length(&mut v, Range::All),
+        Feature::Orientation => {
+            let kws: [&[u8]; 2] = [b"portrait", b"landscape"];
+            p.kw(&mut v, &kws)
+        }
+        Feature::PrefersColorScheme => {
+            let kws: [&[u8]; 2] = [b"light", b"dark"];
+            p.kw(&mut v, &kws)
+        }
+    };
+    if !ok || !p.done() {
+        return None;
+    }
+    Some(v)
+}
+
+/// A length value in px; relative units take the initial font size, 16px, and its derived sizes.
+fn length_px(v: &Value, env: &Env) -> Option<Num> {
+    if v.parts.len() != 1 {
+        return None;
+    }
+    let r = calc::Resolve {
+        em: Num::of_int(16),
+        rem: Num::of_int(16),
+        ex: Num::of_int(8),
+        ch: Num::of_int(8),
+        lh: Num::ratio(92, 5),
+        rlh: Num::ratio(92, 5),
+        vw: env.width,
+        vh: env.height,
+        percent_of: None,
+    };
+    match &v.parts[0] {
+        Cv::Dimension(n, u) => Some(calc::length_px(*n, *u, &r)),
+        Cv::Calc { root, .. } => calc::evaluate(&v.calc, *root, &r, calc::DEPTH).map(|a| a.value),
+        _ => None,
+    }
+}
+
+/// The media query list a `media` attribute or @import condition gives.
+pub fn of_dom(source: &[u16]) -> MediaList {
+    MediaList::parse_text(&text::from_dom(source))
+}

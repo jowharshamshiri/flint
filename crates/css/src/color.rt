@@ -1,0 +1,759 @@
+//! Colors (CSS Color 4): parsing every <color> form and serializing as "Serializing Color Values" says.
+//!
+//! sRGB colors (hex, named, system, `transparent`, `rgb()`, `hsl()`, `hwb()`) hold their sRGB components in
+//! [0, 255]; `hsl()` and `hwb()` convert to sRGB as they parse, unless a component is missing (`none`), in which
+//! case the color keeps its own space, as its serialization does. Lab, LCH, Oklab, OkLCh and the `color()` spaces
+//! keep their components. A named, system or `transparent` color remembers its keyword, which its declared value
+//! serializes as; its computed value is its sRGB value.
+
+use crate::calc::{self, Calc, CalcType};
+use crate::colors;
+use crate::parse::Stream;
+use crate::text::{self, Num, Text};
+use crate::token::Kind;
+use crate::values::{self, Dimension, Unit};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Space {
+    Srgb,
+    Hsl,
+    Hwb,
+    Lab,
+    Lch,
+    Oklab,
+    Oklch,
+    /// `color(srgb ...)` and the other predefined spaces, by index into `PREDEFINED`.
+    Predefined(u8),
+}
+
+const PREDEFINED: [&[u8]; 9] = [
+    b"srgb",
+    b"srgb-linear",
+    b"display-p3",
+    b"a98-rgb",
+    b"prophoto-rgb",
+    b"rec2020",
+    b"xyz",
+    b"xyz-d50",
+    b"xyz-d65",
+];
+
+#[derive(Clone, Drop)]
+pub struct Color {
+    pub space: Space,
+    pub c: [Num; 3],
+    pub alpha: Num,
+    /// Bits 0–2: components that are `none`; bit 3: alpha is `none`.
+    pub missing: u8,
+    /// The keyword a named, system or `transparent` color was written as, lowercased.
+    pub keyword: Option<Text>,
+    /// `currentcolor`.
+    pub current: bool,
+}
+
+impl Color {
+    pub fn rgba(r: i64, g: i64, b: i64, a: Num) -> Color {
+        Color {
+            space: Space::Srgb,
+            c: [Num::of_int(r), Num::of_int(g), Num::of_int(b)],
+            alpha: a,
+            missing: 0,
+            keyword: None,
+            current: false,
+        }
+    }
+
+    pub fn current_color() -> Color {
+        let mut c = Color::rgba(0, 0, 0, Num::of_int(1));
+        c.current = true;
+        c
+    }
+
+    fn of_hex(rgb: u32, keyword: Option<Text>) -> Color {
+        let mut c = Color::rgba(((rgb >> 16) & 0xFF) as i64, ((rgb >> 8) & 0xFF) as i64, (rgb & 0xFF) as i64, Num::of_int(1));
+        c.keyword = keyword;
+        c
+    }
+
+    /// The value with its keyword forgotten: what the computed value serializes as.
+    pub fn computed(&self) -> Color {
+        let mut c = self.clone();
+        c.keyword = None;
+        c
+    }
+
+    pub fn is_transparent_black(&self) -> bool {
+        self.space == Space::Srgb && !self.current && self.alpha.is_zero() && self.c[0].is_zero() && self.c[1].is_zero() && self.c[2].is_zero()
+    }
+
+    /// The serialization: the declared keyword if there is one, else the form CSS Color 4 gives the space.
+    pub fn write(&self, out: &mut Text) {
+        if self.current {
+            text::push_ascii(out, b"currentcolor");
+            return;
+        }
+        match &self.keyword {
+            Some(k) => {
+                text::push_all(out, k);
+                return;
+            }
+            None => {}
+        }
+        match self.space {
+            Space::Srgb => {
+                if self.missing != 0 {
+                    // color(srgb ...) keeps `none`.
+                    text::push_ascii(out, b"color(srgb");
+                    let mut i = 0;
+                    while i < 3 {
+                        out.push(0x20);
+                        if self.missing & (1 << i) != 0 {
+                            text::push_ascii(out, b"none");
+                        } else {
+                            self.c[i].div(Num::of_int(255)).unwrap_or(Num::ZERO).write(out);
+                        }
+                        i += 1;
+                    }
+                    self.write_modern_alpha(out);
+                    out.push(0x29);
+                    return;
+                }
+                let opaque = self.alpha.micros >= text::SCALE;
+                text::push_ascii(out, if opaque { b"rgb(" } else { b"rgba(" });
+                let mut i = 0;
+                while i < 3 {
+                    if i > 0 {
+                        text::push_ascii(out, b", ");
+                    }
+                    self.c[i].write(out);
+                    i += 1;
+                }
+                if !opaque {
+                    text::push_ascii(out, b", ");
+                    self.alpha.write(out);
+                }
+                out.push(0x29);
+            }
+            Space::Hsl | Space::Hwb => {
+                text::push_ascii(out, if self.space == Space::Hsl { b"hsl(" } else { b"hwb(" });
+                self.write_component(out, 0, false);
+                out.push(0x20);
+                self.write_component(out, 1, true);
+                out.push(0x20);
+                self.write_component(out, 2, true);
+                self.write_modern_alpha(out);
+                out.push(0x29);
+            }
+            Space::Lab | Space::Lch | Space::Oklab | Space::Oklch => {
+                let name: &[u8] = match self.space {
+                    Space::Lab => b"lab(",
+                    Space::Lch => b"lch(",
+                    Space::Oklab => b"oklab(",
+                    _ => b"oklch(",
+                };
+                text::push_ascii(out, name);
+                self.write_component(out, 0, false);
+                out.push(0x20);
+                self.write_component(out, 1, false);
+                out.push(0x20);
+                self.write_component(out, 2, false);
+                self.write_modern_alpha(out);
+                out.push(0x29);
+            }
+            Space::Predefined(index) => {
+                text::push_ascii(out, b"color(");
+                let i = index as usize;
+                if i < PREDEFINED.len() {
+                    // xyz is an alias of xyz-d65, which it serializes as.
+                    text::push_ascii(out, if i == 6 { b"xyz-d65" } else { PREDEFINED[i] });
+                }
+                let mut k = 0;
+                while k < 3 {
+                    out.push(0x20);
+                    self.write_component(out, k, false);
+                    k += 1;
+                }
+                self.write_modern_alpha(out);
+                out.push(0x29);
+            }
+        }
+    }
+
+    fn write_component(&self, out: &mut Text, i: usize, percent: bool) {
+        if i >= 3 {
+            return;
+        }
+        if self.missing & (1 << i) != 0 {
+            text::push_ascii(out, b"none");
+            return;
+        }
+        self.c[i].write(out);
+        if percent {
+            out.push(0x25);
+        }
+    }
+
+    fn write_modern_alpha(&self, out: &mut Text) {
+        if self.missing & 8 != 0 {
+            text::push_ascii(out, b" / none");
+            return;
+        }
+        if self.alpha.micros >= text::SCALE {
+            return;
+        }
+        text::push_ascii(out, b" / ");
+        self.alpha.write(out);
+    }
+
+    /// The sRGB components (0–255) and alpha (0–1) of a color in an sRGB-based space; None for the other spaces and
+    /// `currentcolor`, which paint resolves.
+    pub fn srgb(&self) -> Option<(Num, Num, Num, Num)> {
+        if self.current {
+            return None;
+        }
+        let alpha = if self.missing & 8 != 0 { Num::ZERO } else { self.alpha };
+        match self.space {
+            Space::Srgb => Some((self.c[0], self.c[1], self.c[2], alpha)),
+            Space::Hsl => {
+                let (r, g, b) = hsl_to_rgb(self.c[0], self.c[1], self.c[2]);
+                Some((r, g, b, alpha))
+            }
+            Space::Hwb => {
+                let (r, g, b) = hwb_to_rgb(self.c[0], self.c[1], self.c[2]);
+                Some((r, g, b, alpha))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The value of a named color or `transparent`; system colors are separate.
+fn named(name: &[u32]) -> Option<Color> {
+    let lower = text::lowercase(name);
+    if text::is(&lower, b"transparent") {
+        let mut c = Color::rgba(0, 0, 0, Num::ZERO);
+        c.keyword = Some(lower);
+        return Some(c);
+    }
+    let mut i = 0;
+    while i < colors::COUNT && i + 1 < colors::STARTS.len() && i < colors::RGB.len() {
+        let a = colors::STARTS[i] as usize;
+        let b = colors::STARTS[i + 1] as usize;
+        if a <= b && b <= colors::NAMES.len() && text::is(&lower, &colors::NAMES[a..b]) {
+            return Some(Color::of_hex(colors::RGB[i], Some(lower)));
+        }
+        i += 1;
+    }
+    system(&lower)
+}
+
+/// The system colors (CSS Color 4, "System Colors"), with the deprecated ones, in the light color scheme.
+fn system(lower: &[u32]) -> Option<Color> {
+    let table: [(&[u8], u32); 42] = [
+        (b"accentcolor", 0x0075ff),
+        (b"accentcolortext", 0xffffff),
+        (b"activetext", 0xee0000),
+        (b"buttonborder", 0x767676),
+        (b"buttonface", 0xefefef),
+        (b"buttontext", 0x000000),
+        (b"canvas", 0xffffff),
+        (b"canvastext", 0x000000),
+        (b"field", 0xffffff),
+        (b"fieldtext", 0x000000),
+        (b"graytext", 0x808080),
+        (b"highlight", 0xb5d5ff),
+        (b"highlighttext", 0x000000),
+        (b"linktext", 0x0000ee),
+        (b"mark", 0xffff00),
+        (b"marktext", 0x000000),
+        (b"selecteditem", 0x0075ff),
+        (b"selecteditemtext", 0xffffff),
+        (b"visitedtext", 0x551a8b),
+        (b"activeborder", 0x767676),
+        (b"activecaption", 0xffffff),
+        (b"appworkspace", 0xffffff),
+        (b"background", 0xffffff),
+        (b"buttonhighlight", 0xefefef),
+        (b"buttonshadow", 0xefefef),
+        (b"captiontext", 0x000000),
+        (b"inactiveborder", 0x767676),
+        (b"inactivecaption", 0xffffff),
+        (b"inactivecaptiontext", 0x808080),
+        (b"infobackground", 0xffffff),
+        (b"infotext", 0x000000),
+        (b"menu", 0xffffff),
+        (b"menutext", 0x000000),
+        (b"scrollbar", 0xffffff),
+        (b"threeddarkshadow", 0x767676),
+        (b"threedface", 0xefefef),
+        (b"threedhighlight", 0x767676),
+        (b"threedlightshadow", 0x767676),
+        (b"threedshadow", 0x767676),
+        (b"window", 0xffffff),
+        (b"windowframe", 0x767676),
+        (b"windowtext", 0x000000),
+    ];
+    for (name, rgb) in table.iter() {
+        if text::is(lower, name) {
+            return Some(Color::of_hex(*rgb, Some(text::copy(lower))));
+        }
+    }
+    None
+}
+
+fn hex_color(digits: &[u32]) -> Option<Color> {
+    for &d in digits.iter() {
+        if !text::is_hex_digit(d) {
+            return None;
+        }
+    }
+    let h = |i: usize| -> u32 { if i < digits.len() { text::hex_value(digits[i]) } else { 0 } };
+    let (r, g, b, a) = match digits.len() {
+        3 => (h(0) * 17, h(1) * 17, h(2) * 17, 255),
+        4 => (h(0) * 17, h(1) * 17, h(2) * 17, h(3) * 17),
+        6 => (h(0) * 16 + h(1), h(2) * 16 + h(3), h(4) * 16 + h(5), 255),
+        8 => (h(0) * 16 + h(1), h(2) * 16 + h(3), h(4) * 16 + h(5), h(6) * 16 + h(7)),
+        _ => return None,
+    };
+    Some(Color::rgba(r as i64, g as i64, b as i64, legacy_alpha(a)))
+}
+
+/// An 8-bit alpha as CSS Color 4's "serializing legacy alpha values" gives it: the hundredth whose 2.55 multiple
+/// rounds to it, else the thousandth.
+fn legacy_alpha(a: u32) -> Num {
+    if a >= 255 {
+        return Num::of_int(1);
+    }
+    let mut p: i64 = 0;
+    while p <= 100 {
+        // round(p * 2.55), halves up.
+        if (p * 255 + 50) / 100 == a as i64 {
+            return Num::ratio(p, 100);
+        }
+        p += 1;
+    }
+    // round(a / 0.255) / 1000
+    let thousandths = (a as i64 * 1000 * 1000 / 255 + 500) / 1000;
+    Num::ratio(thousandths, 1000)
+}
+
+/// A color in `start..end` (one component value), with the hashless hex color quirk when `quirks`.
+pub fn parse(s: &Stream, start: usize, end: usize, quirks: bool) -> Option<Color> {
+    let i = s.skip_ws(start, end);
+    let t = match s.tok(i) {
+        Some(t) => t,
+        None => return None,
+    };
+    if i >= end {
+        return None;
+    }
+    match t.kind {
+        Kind::Hash => {
+            if s.next(i) < end && !s.is_blank(s.next(i), end) {
+                return None;
+            }
+            hex_color(&t.value)
+        }
+        Kind::Ident => {
+            if !s.is_blank(i + 1, end) {
+                return None;
+            }
+            if t.is_ident(b"currentcolor") {
+                return Some(Color::current_color());
+            }
+            match named(&t.value) {
+                Some(c) => Some(c),
+                None => {
+                    if quirks { hashless(&t.value) } else { None }
+                }
+            }
+        }
+        Kind::Number | Kind::Dimension => {
+            if !quirks || !s.is_blank(i + 1, end) {
+                return None;
+            }
+            // The hashless hex color quirk: an integer, or an integer dimension, written as six or three digits.
+            if !t.integer || t.signed || t.num.is_negative() {
+                return None;
+            }
+            let written = s.text_of(i, i + 1);
+            hashless(&written)
+        }
+        Kind::Function => function(s, i, end),
+        _ => None,
+    }
+}
+
+fn hashless(digits: &[u32]) -> Option<Color> {
+    if digits.len() != 3 && digits.len() != 6 {
+        return None;
+    }
+    hex_color(digits)
+}
+
+/// A component of a color function: a number, a percentage, `none`, or a math function resolving to either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Number(Num),
+    Percent(Num),
+    Angle(Num),
+    None,
+}
+
+fn part(s: &Stream, i: usize, end: usize) -> Option<Part> {
+    let t = match s.tok(i) {
+        Some(t) => t,
+        None => return None,
+    };
+    if i >= end {
+        return None;
+    }
+    match t.kind {
+        Kind::Number => Some(Part::Number(t.num)),
+        Kind::Percentage => Some(Part::Percent(t.num)),
+        Kind::Dimension => {
+            let unit = values::unit_of(&t.value)?;
+            if values::dimension_of(unit) != Dimension::Angle {
+                return None;
+            }
+            let f = values::canonical_factor(unit)?;
+            Some(Part::Angle(t.num.mul(f)))
+        }
+        Kind::Ident => {
+            if t.is_ident(b"none") { Some(Part::None) } else { None }
+        }
+        Kind::Function => {
+            if !calc::is_math_function(&t.value) {
+                return None;
+            }
+            let mut arena: Vec<Calc> = Vec::new();
+            let (root, ty) = calc::parse(s, i, end, &mut arena)?;
+            if root >= arena.len() {
+                return None;
+            }
+            match &arena[root] {
+                Calc::Leaf { n, unit, percent } => match ty {
+                    CalcType::Number => Some(Part::Number(*n)),
+                    CalcType::Percentage => Some(Part::Percent(*n)),
+                    CalcType::Angle => {
+                        let f = values::canonical_factor(match unit {
+                            Some(u) => *u,
+                            None => Unit::Deg,
+                        })?;
+                        let _ = percent;
+                        Some(Part::Angle(n.mul(f)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn clamp(n: Num, lo: Num, hi: Num) -> Num {
+    n.max(lo).min(hi)
+}
+
+/// A hue in degrees from a number or an angle.
+fn hue(p: Part) -> Option<Num> {
+    match p {
+        Part::Number(n) | Part::Angle(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn alpha_of(p: Part) -> Option<Num> {
+    match p {
+        Part::Number(n) => Some(clamp(n, Num::ZERO, Num::of_int(1))),
+        Part::Percent(n) => Some(clamp(n.div(Num::of_int(100)).unwrap_or(Num::ZERO), Num::ZERO, Num::of_int(1))),
+        _ => None,
+    }
+}
+
+/// The parts of a function's arguments: (the three components, the alpha if written, whether commas separated
+/// them).
+fn arguments(s: &Stream, a: usize, b: usize) -> Option<(Vec<Part>, Option<Part>, bool)> {
+    let pieces = s.split_commas(a, b);
+    let mut parts: Vec<Part> = Vec::new();
+    if pieces.len() > 1 {
+        // Legacy syntax: comma-separated, three or four.
+        if pieces.len() != 3 && pieces.len() != 4 {
+            return None;
+        }
+        for (x, y) in pieces.iter() {
+            let i = s.skip_ws(*x, *y);
+            if s.next(i) < *y && !s.is_blank(s.next(i), *y) {
+                return None;
+            }
+            let p = part(s, i, *y)?;
+            if p == Part::None {
+                return None;
+            }
+            parts.push(p);
+        }
+        let alpha = if parts.len() == 4 { parts.pop() } else { None };
+        return Some((parts, alpha, true));
+    }
+    // Modern syntax: space-separated, an optional `/ alpha`.
+    let mut i = s.skip_ws(a, b);
+    let mut alpha: Option<Part> = None;
+    let mut fuel = b - a.min(b) + 1;
+    while i < b && fuel > 0 {
+        fuel -= 1;
+        let is_slash = match s.tok(i) {
+            Some(t) => t.is_delim(0x2F),
+            None => false,
+        };
+        if is_slash {
+            let j = s.skip_ws(i + 1, b);
+            alpha = Some(part(s, j, b)?);
+            let after = s.skip_ws(s.next(j), b);
+            if after < b {
+                return None;
+            }
+            break;
+        }
+        parts.push(part(s, i, b)?);
+        i = s.skip_ws(s.next(i), b);
+    }
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((parts, alpha, false))
+}
+
+fn function(s: &Stream, i: usize, end: usize) -> Option<Color> {
+    let t = s.tok(i)?;
+    let after = s.next(i);
+    if after > end || after == 0 || !s.is(after - 1, Kind::CloseParen) || after - 1 <= i || !s.is_blank(after, end) {
+        return None;
+    }
+    let (a, b) = s.inside(i, end);
+    let name = text::lowercase(&t.value);
+    if text::is(&name, b"color") {
+        return color_function(s, a, b);
+    }
+    let (parts, alpha_part, legacy) = arguments(s, a, b)?;
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut missing: u8 = 0;
+    let mut k = 0;
+    while k < 3 {
+        if parts[k] == Part::None {
+            missing |= 1 << k;
+        }
+        k += 1;
+    }
+    let alpha = match alpha_part {
+        Some(Part::None) => {
+            missing |= 8;
+            Num::of_int(1)
+        }
+        Some(p) => alpha_of(p)?,
+        None => Num::of_int(1),
+    };
+    let rgb_names = text::is(&name, b"rgb") || text::is(&name, b"rgba");
+    let hsl_names = text::is(&name, b"hsl") || text::is(&name, b"hsla");
+    if rgb_names {
+        // Legacy: all numbers or all percentages; modern: each either.
+        let mut c = [Num::ZERO; 3];
+        let mut kinds_percent = 0;
+        let mut k2 = 0;
+        while k2 < 3 {
+            match parts[k2] {
+                Part::Number(n) => c[k2] = clamp(n, Num::ZERO, Num::of_int(255)),
+                Part::Percent(n) => {
+                    kinds_percent += 1;
+                    c[k2] = clamp(n.mul(Num::ratio(255, 100)), Num::ZERO, Num::of_int(255));
+                }
+                Part::None => {}
+                Part::Angle(_) => return None,
+            }
+            k2 += 1;
+        }
+        if legacy && kinds_percent != 0 && kinds_percent != 3 {
+            return None;
+        }
+        return Some(Color { space: Space::Srgb, c, alpha, missing, keyword: None, current: false });
+    }
+    if hsl_names || text::is(&name, b"hwb") {
+        if legacy && !hsl_names {
+            return None;
+        }
+        let h = match parts[0] {
+            Part::None => Num::ZERO,
+            p => hue(p)?,
+        };
+        let mut sl = [Num::ZERO; 2];
+        let mut k3 = 0;
+        while k3 < 2 {
+            match parts[k3 + 1] {
+                Part::Percent(n) => sl[k3] = n,
+                Part::Number(n) => {
+                    if legacy {
+                        return None;
+                    }
+                    sl[k3] = n;
+                }
+                Part::None => {}
+                Part::Angle(_) => return None,
+            }
+            k3 += 1;
+        }
+        let space = if hsl_names { Space::Hsl } else { Space::Hwb };
+        let h = normalize_hue(h);
+        if missing & 7 != 0 {
+            return Some(Color { space, c: [h, sl[0], sl[1]], alpha, missing, keyword: None, current: false });
+        }
+        let (r, g, bb) = if hsl_names {
+            hsl_to_rgb(h, clamp(sl[0], Num::ZERO, Num::of_int(100)), clamp(sl[1], Num::ZERO, Num::of_int(100)))
+        } else {
+            hwb_to_rgb(h, clamp(sl[0], Num::ZERO, Num::of_int(100)), clamp(sl[1], Num::ZERO, Num::of_int(100)))
+        };
+        return Some(Color { space: Space::Srgb, c: [r, g, bb], alpha, missing: missing & 8, keyword: None, current: false });
+    }
+    if legacy {
+        return None;
+    }
+    // lab(), lch(), oklab(), oklch(): percentages scale to each component's reference range.
+    let (space, ranges, hue_last): (Space, [i64; 3], bool) = if text::is(&name, b"lab") {
+        (Space::Lab, [100000000, 125000000, 125000000], false)
+    } else if text::is(&name, b"lch") {
+        (Space::Lch, [100000000, 150000000, 0], true)
+    } else if text::is(&name, b"oklab") {
+        (Space::Oklab, [1000000, 400000, 400000], false)
+    } else if text::is(&name, b"oklch") {
+        (Space::Oklch, [1000000, 400000, 0], true)
+    } else {
+        return None;
+    };
+    let mut c = [Num::ZERO; 3];
+    let mut k4 = 0;
+    while k4 < 3 {
+        let p = parts[k4];
+        c[k4] = match p {
+            Part::None => Num::ZERO,
+            Part::Number(n) => n,
+            Part::Percent(n) => {
+                if hue_last && k4 == 2 {
+                    return None;
+                }
+                n.mul(Num::of_micros(ranges[k4])).div(Num::of_int(100)).unwrap_or(Num::ZERO)
+            }
+            Part::Angle(n) => {
+                if !(hue_last && k4 == 2) {
+                    return None;
+                }
+                n
+            }
+        };
+        k4 += 1;
+    }
+    // Lightness clamps to its range; chroma may not be negative; hues normalize.
+    let top = if space == Space::Lab || space == Space::Lch { Num::of_int(100) } else { Num::of_int(1) };
+    c[0] = clamp(c[0], Num::ZERO, top);
+    if hue_last {
+        if c[1].is_negative() {
+            c[1] = Num::ZERO;
+        }
+        c[2] = normalize_hue(c[2]);
+    }
+    Some(Color { space, c, alpha, missing, keyword: None, current: false })
+}
+
+/// `color(<colorspace> c1 c2 c3 [/ alpha])`.
+fn color_function(s: &Stream, a: usize, b: usize) -> Option<Color> {
+    let i = s.skip_ws(a, b);
+    let t = s.tok(i)?;
+    if t.kind != Kind::Ident || i >= b {
+        return None;
+    }
+    let mut index: Option<u8> = None;
+    let mut k = 0;
+    while k < PREDEFINED.len() {
+        if text::is_ignoring_case(&t.value, PREDEFINED[k]) {
+            index = Some(k as u8);
+        }
+        k += 1;
+    }
+    let index = index?;
+    let (parts, alpha_part, legacy) = arguments(s, i + 1, b)?;
+    if legacy || parts.len() != 3 {
+        return None;
+    }
+    let mut c = [Num::ZERO; 3];
+    let mut missing: u8 = 0;
+    let mut j = 0;
+    while j < 3 {
+        match parts[j] {
+            Part::Number(n) => c[j] = n,
+            Part::Percent(n) => c[j] = n.div(Num::of_int(100)).unwrap_or(Num::ZERO),
+            Part::None => missing |= 1 << j,
+            Part::Angle(_) => return None,
+        }
+        j += 1;
+    }
+    let alpha = match alpha_part {
+        Some(Part::None) => {
+            missing |= 8;
+            Num::of_int(1)
+        }
+        Some(p) => alpha_of(p)?,
+        None => Num::of_int(1),
+    };
+    Some(Color { space: Space::Predefined(index), c, alpha, missing, keyword: None, current: false })
+}
+
+/// A hue in [0, 360).
+fn normalize_hue(h: Num) -> Num {
+    let full = 360 * text::SCALE;
+    let mut m = h.micros % full;
+    if m < 0 {
+        m += full;
+    }
+    Num::of_micros(m)
+}
+
+/// CSS Color 4's hslToRgb: hue in degrees, saturation and lightness in percent; components in [0, 255].
+pub fn hsl_to_rgb(h: Num, s: Num, l: Num) -> (Num, Num, Num) {
+    let hue = normalize_hue(h);
+    let sat = s.div(Num::of_int(100)).unwrap_or(Num::ZERO);
+    let light = l.div(Num::of_int(100)).unwrap_or(Num::ZERO);
+    let one = Num::of_int(1);
+    let a = sat.mul(light.min(one.sub(light)));
+    let f = |n: i64| -> Num {
+        // k = (n + hue / 30) mod 12
+        let k_raw = Num::of_int(n).add(hue.div(Num::of_int(30)).unwrap_or(Num::ZERO));
+        let twelve = 12 * text::SCALE;
+        let mut km = k_raw.micros % twelve;
+        if km < 0 {
+            km += twelve;
+        }
+        let k = Num::of_micros(km);
+        let m = k.sub(Num::of_int(3)).min(Num::of_int(9).sub(k)).min(one).max(Num::of_int(-1));
+        light.sub(a.mul(m))
+    };
+    let scale = |x: Num| -> Num { clamp(x.mul(Num::of_int(255)), Num::ZERO, Num::of_int(255)) };
+    (scale(f(0)), scale(f(8)), scale(f(4)))
+}
+
+/// CSS Color 4's hwbToRgb: hue in degrees, whiteness and blackness in percent.
+pub fn hwb_to_rgb(h: Num, w: Num, b: Num) -> (Num, Num, Num) {
+    let white = w.div(Num::of_int(100)).unwrap_or(Num::ZERO);
+    let black = b.div(Num::of_int(100)).unwrap_or(Num::ZERO);
+    let one = Num::of_int(1);
+    if !white.add(black).less(one) {
+        let gray = white.div(white.add(black)).unwrap_or(Num::ZERO);
+        let g = clamp(gray.mul(Num::of_int(255)), Num::ZERO, Num::of_int(255));
+        return (g, g, g);
+    }
+    let (r, g, bl) = hsl_to_rgb(h, Num::of_int(100), Num::of_int(50));
+    let factor = one.sub(white).sub(black);
+    let white255 = white.mul(Num::of_int(255));
+    let mix = |x: Num| -> Num { clamp(x.mul(factor).add(white255), Num::ZERO, Num::of_int(255)) };
+    (mix(r), mix(g), mix(bl))
+}

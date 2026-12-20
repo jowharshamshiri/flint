@@ -1,0 +1,497 @@
+//! Declaration blocks (CSSOM, "CSS Declaration Blocks"; "The CSSStyleDeclaration Interface").
+//!
+//! A block holds declarations of longhands and custom properties, in order; a shorthand set on it is stored as
+//! its longhands. Its serialization writes shorthands back where all their longhands are present with one
+//! importance ("serialize a CSS declaration block").
+
+use crate::parse::{self, Checker, Decl, Stream};
+use crate::props::{self, Specified};
+use crate::shorthand::{self, SHORTHANDS};
+use crate::text::{self, Text};
+use std::vec::Vec;
+
+/// What a declaration is of: a longhand by id, or a custom property by name.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Name {
+    Long(usize),
+    Custom(Text),
+}
+
+impl Name {
+    pub fn write(&self, out: &mut Text) {
+        match self {
+            Name::Long(id) => text::push_ascii(out, props::name(*id)),
+            Name::Custom(n) => text::push_all(out, n),
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Declaration {
+    pub name: Name,
+    pub value: Specified,
+    pub important: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct Block {
+    pub decls: Vec<Declaration>,
+}
+
+/// A checker that keeps the declarations that parse as a property's value (CSS Syntax: "valid in the current
+/// context" for a style rule's block).
+#[derive(Clone, Copy)]
+pub struct StyleChecker {
+    pub quirks: bool,
+}
+
+impl Checker for StyleChecker {
+    fn valid(&self, s: &Stream, d: &Decl) -> bool {
+        parse_declaration(s, d, self.quirks).is_some()
+    }
+}
+
+/// The declarations a parsed declaration stands for: one for a longhand or custom property, its longhands for a
+/// shorthand; None if invalid.
+pub fn parse_declaration(s: &Stream, d: &Decl, quirks: bool) -> Option<Vec<Declaration>> {
+    let mut out: Vec<Declaration> = Vec::new();
+    if props::is_custom(&d.name) {
+        // A custom property's value is its tokens as written; CSS-wide keywords keep their meaning.
+        let value = match props::wide_keyword(s, d.start, d.end) {
+            Some(w) => Specified::Wide(w),
+            None => Specified::Pending { text: s.text_of(d.start, d.end), shorthand: None },
+        };
+        out.push(Declaration { name: Name::Custom(text::copy(&d.name)), value, important: d.important });
+        return Some(out);
+    }
+    match props::lookup(&d.name) {
+        Some(id) => {
+            let v = props::parse_longhand(id, s, d.start, d.end, quirks)?;
+            out.push(Declaration { name: Name::Long(id), value: v, important: d.important });
+            return Some(out);
+        }
+        None => {}
+    }
+    let sid = shorthand::lookup(&d.name)?;
+    for (id, v) in shorthand::expand(sid, s, d.start, d.end, quirks)? {
+        out.push(Declaration { name: Name::Long(id), value: v, important: d.important });
+    }
+    Some(out)
+}
+
+impl Block {
+    pub fn new() -> Block {
+        Block { decls: Vec::new() }
+    }
+
+    /// The declarations of a block's contents in `start..end`, with later declarations of a property replacing
+    /// earlier ones (CSSOM, "parse a CSS declaration block").
+    pub fn parse(s: &Stream, start: usize, end: usize, quirks: bool) -> Block {
+        let mut block = Block::new();
+        let checker = StyleChecker { quirks };
+        for d in s.declarations(start, end, &checker) {
+            match parse_declaration(s, &d, quirks) {
+                Some(list) => {
+                    for decl in list {
+                        block.put(decl);
+                    }
+                }
+                None => {}
+            }
+        }
+        block
+    }
+
+    /// A block parsed from a whole text, as the style attribute and `cssText` are.
+    pub fn parse_text(source: &[u32], quirks: bool) -> Block {
+        let s = Stream::new(source);
+        let n = s.len();
+        Block::parse(&s, 0, n, quirks)
+    }
+
+    fn index_of(&self, name: &Name) -> Option<usize> {
+        let mut i = 0;
+        while i < self.decls.len() {
+            if self.decls[i].name == *name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Adds a declaration, replacing an earlier one of the same property: the earlier one is removed and the new
+    /// one appended, so the block keeps the last declaration's position (as parsing a block does).
+    pub fn put(&mut self, d: Declaration) {
+        match self.index_of(&d.name) {
+            Some(i) => {
+                self.decls.remove(i);
+            }
+            None => {}
+        }
+        self.decls.push(d);
+    }
+
+    /// "Set a CSS declaration": updates a declaration of the property in place, or appends one. Returns whether
+    /// anything changed.
+    fn set(&mut self, d: Declaration) -> bool {
+        match self.index_of(&d.name) {
+            Some(i) => {
+                let same = self.decls[i].important == d.important && specified_eq(&self.decls[i].value, &d.value);
+                self.decls[i] = d;
+                !same
+            }
+            None => {
+                self.decls.push(d);
+                true
+            }
+        }
+    }
+
+    /// `setProperty(property, value, priority)`: returns whether the block changed (CSSOM: the owner is notified).
+    pub fn set_property(&mut self, property: &[u32], value: &[u32], priority: &[u32], quirks: bool) -> bool {
+        let lower = if props::is_custom(property) { text::copy(property) } else { text::lowercase(property) };
+        if !shorthand::is_property(&lower) {
+            return false;
+        }
+        if text::trim(value).len() == 0 {
+            return self.remove_property(&lower).1;
+        }
+        let important = if priority.len() == 0 {
+            false
+        } else if text::is_ignoring_case(priority, b"important") {
+            true
+        } else {
+            return false;
+        };
+        let s = Stream::new(value);
+        let n = s.len();
+        let d = Decl { name: lower, start: 0, end: n, important };
+        // The value must be a whole value: no `!important` and no trailing `;` is part of it.
+        let stop = s.trim_end(s.skip_ws(0, n), n);
+        let d = Decl { name: d.name, start: s.skip_ws(0, n), end: stop, important };
+        if has_top_level_semicolon_or_important(&s, d.start, d.end) {
+            return false;
+        }
+        let list = match parse_declaration(&s, &d, quirks) {
+            Some(l) => l,
+            None => return false,
+        };
+        let mut changed = false;
+        for decl in list {
+            if self.set(decl) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// `removeProperty(property)`: the value it had, and whether the block changed.
+    pub fn remove_property(&mut self, property: &[u32]) -> (Text, bool) {
+        let lower = if props::is_custom(property) { text::copy(property) } else { text::lowercase(property) };
+        let old = self.get_property_value(&lower);
+        let mut removed = false;
+        match shorthand::lookup(&lower) {
+            Some(sid) => {
+                for id in shorthand::longhands(sid) {
+                    match self.index_of(&Name::Long(id)) {
+                        Some(i) => {
+                            self.decls.remove(i);
+                            removed = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {
+                let name = match props::lookup(&lower) {
+                    Some(id) => Name::Long(id),
+                    None => Name::Custom(lower),
+                };
+                match self.index_of(&name) {
+                    Some(i) => {
+                        self.decls.remove(i);
+                        removed = true;
+                    }
+                    None => {}
+                }
+            }
+        }
+        (old, removed)
+    }
+
+    /// `getPropertyValue(property)`.
+    pub fn get_property_value(&self, property: &[u32]) -> Text {
+        let lower = if props::is_custom(property) { text::copy(property) } else { text::lowercase(property) };
+        match shorthand::lookup(&lower) {
+            Some(sid) => {
+                let ids = shorthand::longhands(sid);
+                let mut vals: Vec<&Specified> = Vec::new();
+                let mut important: Option<bool> = None;
+                for id in ids.iter() {
+                    match self.index_of(&Name::Long(*id)) {
+                        Some(i) => {
+                            let d = &self.decls[i];
+                            match important {
+                                Some(imp) => {
+                                    if imp != d.important {
+                                        return Vec::new();
+                                    }
+                                }
+                                None => important = Some(d.important),
+                            }
+                            vals.push(&d.value);
+                        }
+                        None => return Vec::new(),
+                    }
+                }
+                shorthand::serialize(sid, &vals).unwrap_or(Vec::new())
+            }
+            None => {
+                let name = match props::lookup(&lower) {
+                    Some(id) => Name::Long(id),
+                    None => Name::Custom(lower),
+                };
+                match self.index_of(&name) {
+                    Some(i) => serialize_specified(&self.decls[i].value),
+                    None => Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// `getPropertyPriority(property)`: `important` or the empty string.
+    pub fn get_property_priority(&self, property: &[u32]) -> Text {
+        let lower = if props::is_custom(property) { text::copy(property) } else { text::lowercase(property) };
+        match shorthand::lookup(&lower) {
+            Some(sid) => {
+                let ids = shorthand::longhands(sid);
+                if ids.len() == 0 {
+                    return Vec::new();
+                }
+                for id in ids.iter() {
+                    match self.index_of(&Name::Long(*id)) {
+                        Some(i) => {
+                            if !self.decls[i].important {
+                                return Vec::new();
+                            }
+                        }
+                        None => return Vec::new(),
+                    }
+                }
+                text::ascii(b"important")
+            }
+            None => {
+                let name = match props::lookup(&lower) {
+                    Some(id) => Name::Long(id),
+                    None => Name::Custom(lower),
+                };
+                match self.index_of(&name) {
+                    Some(i) => {
+                        if self.decls[i].important { text::ascii(b"important") } else { Vec::new() }
+                    }
+                    None => Vec::new(),
+                }
+            }
+        }
+    }
+
+    pub fn length(&self) -> usize {
+        self.decls.len()
+    }
+
+    /// `item(index)`: the name of the declaration at `index`.
+    pub fn item(&self, index: usize) -> Option<Text> {
+        if index >= self.decls.len() {
+            return None;
+        }
+        let mut out: Text = Vec::new();
+        self.decls[index].name.write(&mut out);
+        Some(out)
+    }
+
+    /// "Serialize a CSS declaration block".
+    pub fn css_text(&self) -> Text {
+        let mut list: Vec<Text> = Vec::new();
+        let mut done: Vec<bool> = Vec::new();
+        for _ in self.decls.iter() {
+            done.push(false);
+        }
+        let mut i = 0;
+        while i < self.decls.len() && i < done.len() {
+            if done[i] {
+                i += 1;
+                continue;
+            }
+            let id = match &self.decls[i].name {
+                Name::Long(id) => Some(*id),
+                Name::Custom(_) => None,
+            };
+            let mut written = false;
+            match id {
+                Some(id) => {
+                    // The shorthands this longhand belongs to, those with the most longhands first.
+                    let mut candidates: Vec<(usize, usize)> = Vec::new();
+                    let mut sid = 0;
+                    while sid < SHORTHANDS.len() {
+                        if shorthand::contains(sid, id) {
+                            candidates.push((shorthand::longhands(sid).len(), sid));
+                        }
+                        sid += 1;
+                    }
+                    sort_desc(&mut candidates);
+                    for (_, sid) in candidates.iter() {
+                        let ids = shorthand::longhands(*sid);
+                        // Every longhand present and not yet written, with one importance.
+                        let mut idx: Vec<usize> = Vec::new();
+                        let mut ok = true;
+                        for l in ids.iter() {
+                            match self.index_of(&Name::Long(*l)) {
+                                Some(k) => {
+                                    if k < done.len() && done[k] {
+                                        ok = false;
+                                    }
+                                    idx.push(k);
+                                }
+                                None => ok = false,
+                            }
+                        }
+                        if !ok || idx.len() == 0 {
+                            continue;
+                        }
+                        let important = self.decls[idx[0]].important;
+                        let mut mixed = false;
+                        for &k in idx.iter() {
+                            if self.decls[k].important != important {
+                                mixed = true;
+                            }
+                        }
+                        if mixed {
+                            continue;
+                        }
+                        let mut vals: Vec<&Specified> = Vec::new();
+                        for &k in idx.iter() {
+                            vals.push(&self.decls[k].value);
+                        }
+                        let value = match shorthand::serialize(*sid, &vals) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        let mut d: Text = Vec::new();
+                        text::push_ascii(&mut d, SHORTHANDS[*sid].name);
+                        text::push_ascii(&mut d, b": ");
+                        text::push_all(&mut d, &value);
+                        if important {
+                            text::push_ascii(&mut d, b" !important");
+                        }
+                        d.push(0x3B);
+                        list.push(d);
+                        for &k in idx.iter() {
+                            if k < done.len() {
+                                done[k] = true;
+                            }
+                        }
+                        written = true;
+                        break;
+                    }
+                }
+                None => {}
+            }
+            if !written {
+                list.push(serialize_declaration(&self.decls[i]));
+                done[i] = true;
+            }
+            i += 1;
+        }
+        let mut out: Text = Vec::new();
+        let mut first = true;
+        for d in list.iter() {
+            if !first {
+                out.push(0x20);
+            }
+            first = false;
+            text::push_all(&mut out, d);
+        }
+        out
+    }
+
+    /// The `cssText` setter: the block becomes what the text parses to.
+    pub fn set_css_text(&mut self, source: &[u32], quirks: bool) {
+        *self = Block::parse_text(source, quirks);
+    }
+}
+
+fn sort_desc(v: &mut Vec<(usize, usize)>) {
+    // Insertion sort by the first field, largest first, stable.
+    let mut i = 1;
+    while i < v.len() {
+        let mut j = i;
+        while j > 0 && v[j - 1].0 < v[j].0 {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// "Serialize a CSS declaration": `name: value;`, with ` !important` before the semicolon.
+pub fn serialize_declaration(d: &Declaration) -> Text {
+    let mut out: Text = Vec::new();
+    d.name.write(&mut out);
+    out.push(0x3A);
+    let v = serialize_specified(&d.value);
+    // A custom property with an empty value is written with no space after the colon.
+    if v.len() > 0 {
+        out.push(0x20);
+    }
+    text::push_all(&mut out, &v);
+    if d.important {
+        text::push_ascii(&mut out, b" !important");
+    }
+    out.push(0x3B);
+    out
+}
+
+pub fn serialize_specified(v: &Specified) -> Text {
+    match v {
+        Specified::Wide(w) => text::ascii(props::wide_name(*w)),
+        Specified::Value(val) => val.serialize(),
+        Specified::Pending { text: t, shorthand: _ } => text::copy(t),
+    }
+}
+
+fn specified_eq(a: &Specified, b: &Specified) -> bool {
+    text::same(&serialize_specified(a), &serialize_specified(b))
+}
+
+/// Whether `start..end` has a top-level `;` or ends in `!important` (setProperty's value is a value alone).
+fn has_top_level_semicolon_or_important(s: &Stream, start: usize, end: usize) -> bool {
+    let mut i = start;
+    let mut fuel = end - start.min(end) + 1;
+    while i < end && fuel > 0 {
+        fuel -= 1;
+        match s.tok(i) {
+            Some(t) => {
+                if t.kind == crate::token::Kind::Semicolon {
+                    return true;
+                }
+                if t.is_delim(0x21) {
+                    let j = s.skip_ws(i + 1, end);
+                    match s.tok(j) {
+                        Some(n) => {
+                            if n.is_ident(b"important") && s.is_blank(j + 1, end) {
+                                return true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => return false,
+        }
+        let n = s.next(i);
+        i = if n > i { n } else { i + 1 };
+    }
+    let _ = parse::AnyDeclaration;
+    false
+}

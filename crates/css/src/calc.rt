@@ -1,0 +1,1042 @@
+//! Math functions (CSS Values 4, "Mathematical Expressions"): `calc()`, `min()`, `max()` and `clamp()`, F10's
+//! math functions.
+//!
+//! A math function parses into a calculation tree, which is type-checked, simplified as "simplify a calculation
+//! tree" says (absolute units become their canonical unit, sums combine terms of one unit, products fold their
+//! numbers), and serialized as "serialize a math function" says. Trees live in an arena, a `Vec<Calc>` owned by
+//! the value; a node names its children by index, and every child has a smaller index than its parent, which is
+//! what bounds every walk.
+
+use crate::parse::Stream;
+use crate::text::{self, Num, Text};
+use crate::token::Kind;
+use crate::values::{self, Dimension, Unit};
+use std::vec::Vec;
+
+/// How deeply math functions and parentheses may nest.
+const MAX_NESTING: usize = 32;
+
+#[derive(Clone, Drop)]
+pub enum Calc {
+    /// A number (no unit, not a percentage), a percentage, or a dimension.
+    Leaf { n: Num, unit: Option<Unit>, percent: bool },
+    Sum(Vec<usize>),
+    Product(Vec<usize>),
+    Negate(usize),
+    Invert(usize),
+    Min(Vec<usize>),
+    Max(Vec<usize>),
+    Clamp(usize, usize, usize),
+}
+
+impl Calc {
+    /// The node with every child index raised by `base` (when the arena is appended to another).
+    pub fn shifted(&self, base: usize) -> Calc {
+        match self {
+            Calc::Leaf { n, unit, percent } => Calc::Leaf { n: *n, unit: *unit, percent: *percent },
+            Calc::Sum(c) => Calc::Sum(shift_all(c, base)),
+            Calc::Product(c) => Calc::Product(shift_all(c, base)),
+            Calc::Negate(c) => Calc::Negate(c + base),
+            Calc::Invert(c) => Calc::Invert(c + base),
+            Calc::Min(c) => Calc::Min(shift_all(c, base)),
+            Calc::Max(c) => Calc::Max(shift_all(c, base)),
+            Calc::Clamp(a, b, c) => Calc::Clamp(a + base, b + base, c + base),
+        }
+    }
+}
+
+fn shift_all(c: &[usize], base: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for &x in c.iter() {
+        out.push(x + base);
+    }
+    out
+}
+
+/// The type a calculation resolves to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CalcType {
+    Number,
+    Percentage,
+    Length,
+    /// A length with a percentage term, resolved against a length.
+    LengthPercentage,
+    Angle,
+    Time,
+    Resolution,
+    Flex,
+}
+
+/// A CSS type: the powers of each base type, and whether percentages appear (CSS Values 4, "Type Checking").
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ty {
+    length: i32,
+    angle: i32,
+    time: i32,
+    resolution: i32,
+    flex: i32,
+    percent: i32,
+}
+
+const NUMBER: Ty = Ty { length: 0, angle: 0, time: 0, resolution: 0, flex: 0, percent: 0 };
+
+fn ty_of_leaf(unit: Option<Unit>, percent: bool) -> Ty {
+    let mut t = NUMBER;
+    if percent {
+        t.percent = 1;
+        return t;
+    }
+    match unit {
+        Some(u) => match values::dimension_of(u) {
+            Dimension::Length => t.length = 1,
+            Dimension::Angle => t.angle = 1,
+            Dimension::Time => t.time = 1,
+            Dimension::Resolution => t.resolution = 1,
+            Dimension::Flex => t.flex = 1,
+        },
+        None => {}
+    }
+    t
+}
+
+/// "Add two types": equal types, or a percentage joined with a length (the percent hint), or None.
+fn add_types(a: Ty, b: Ty) -> Option<Ty> {
+    if a == b {
+        return Some(a);
+    }
+    // A percentage added to a length gives a length-percentage, recorded as length 1 with percent 1.
+    let lp = Ty { length: 1, angle: 0, time: 0, resolution: 0, flex: 0, percent: 1 };
+    let pct = Ty { length: 0, angle: 0, time: 0, resolution: 0, flex: 0, percent: 1 };
+    let len = Ty { length: 1, angle: 0, time: 0, resolution: 0, flex: 0, percent: 0 };
+    let is = |x: Ty, y: Ty| x == y;
+    if (is(a, len) || is(a, pct) || is(a, lp)) && (is(b, len) || is(b, pct) || is(b, lp)) {
+        return Some(lp);
+    }
+    None
+}
+
+fn multiply_types(a: Ty, b: Ty) -> Option<Ty> {
+    // A percentage may only be multiplied by a number.
+    if (a.percent != 0 && b != NUMBER) || (b.percent != 0 && a != NUMBER) {
+        return None;
+    }
+    Some(Ty {
+        length: a.length + b.length,
+        angle: a.angle + b.angle,
+        time: a.time + b.time,
+        resolution: a.resolution + b.resolution,
+        flex: a.flex + b.flex,
+        percent: a.percent + b.percent,
+    })
+}
+
+fn invert_type(a: Ty) -> Option<Ty> {
+    if a.percent != 0 {
+        return None;
+    }
+    Some(Ty { length: -a.length, angle: -a.angle, time: -a.time, resolution: -a.resolution, flex: -a.flex, percent: 0 })
+}
+
+fn calc_type(t: Ty) -> Option<CalcType> {
+    let z = |x: i32| x == 0;
+    if t == NUMBER {
+        return Some(CalcType::Number);
+    }
+    if t.percent == 1 && t.length == 0 && z(t.angle) && z(t.time) && z(t.resolution) && z(t.flex) {
+        return Some(CalcType::Percentage);
+    }
+    if t.percent == 1 && t.length == 1 && z(t.angle) && z(t.time) && z(t.resolution) && z(t.flex) {
+        return Some(CalcType::LengthPercentage);
+    }
+    if t.percent != 0 {
+        return None;
+    }
+    if t.length == 1 && z(t.angle) && z(t.time) && z(t.resolution) && z(t.flex) {
+        return Some(CalcType::Length);
+    }
+    if t.angle == 1 && z(t.length) && z(t.time) && z(t.resolution) && z(t.flex) {
+        return Some(CalcType::Angle);
+    }
+    if t.time == 1 && z(t.length) && z(t.angle) && z(t.resolution) && z(t.flex) {
+        return Some(CalcType::Time);
+    }
+    if t.resolution == 1 && z(t.length) && z(t.angle) && z(t.time) && z(t.flex) {
+        return Some(CalcType::Resolution);
+    }
+    None
+}
+
+/// Whether a function name is one of this profile's math functions.
+pub fn is_math_function(name: &[u32]) -> bool {
+    text::is_ignoring_case(name, b"calc")
+        || text::is_ignoring_case(name, b"min")
+        || text::is_ignoring_case(name, b"max")
+        || text::is_ignoring_case(name, b"clamp")
+}
+
+/// Parses the math function at token `i` into `arena`: the root of its simplified tree and its type.
+pub fn parse(s: &Stream, i: usize, end: usize, arena: &mut Vec<Calc>) -> Option<(usize, CalcType)> {
+    let mark = arena.len();
+    let (root, ty) = match function(s, i, end, arena, MAX_NESTING) {
+        Some(x) => x,
+        None => {
+            arena.truncate(mark);
+            return None;
+        }
+    };
+    let ct = match calc_type(ty) {
+        Some(c) => c,
+        None => {
+            arena.truncate(mark);
+            return None;
+        }
+    };
+    let simple = simplify(arena, root, MAX_NESTING * 4);
+    Some((simple, ct))
+}
+
+fn function(s: &Stream, i: usize, end: usize, arena: &mut Vec<Calc>, depth: usize) -> Option<(usize, Ty)> {
+    if depth == 0 {
+        return None;
+    }
+    let t = match s.tok(i) {
+        Some(t) => t,
+        None => return None,
+    };
+    let after = s.next(i);
+    if after > end || after == 0 || !s.is(after - 1, Kind::CloseParen) || after - 1 <= i {
+        return None;
+    }
+    let (a, b) = s.inside(i, end);
+    if t.is_function(b"calc") {
+        return sum(s, a, b, arena, depth - 1);
+    }
+    let args = s.split_commas(a, b);
+    let mut nodes: Vec<usize> = Vec::new();
+    let mut ty: Option<Ty> = None;
+    for (x, y) in args.iter() {
+        let (node, t2) = match sum(s, *x, *y, arena, depth - 1) {
+            Some(n) => n,
+            None => return None,
+        };
+        ty = match ty {
+            None => Some(t2),
+            Some(t1) => match add_types(t1, t2) {
+                Some(t3) => Some(t3),
+                None => return None,
+            },
+        };
+        nodes.push(node);
+    }
+    let ty = match ty {
+        Some(t) => t,
+        None => return None,
+    };
+    if t.is_function(b"min") || t.is_function(b"max") {
+        if nodes.len() == 0 {
+            return None;
+        }
+        let node = if t.is_function(b"min") { Calc::Min(nodes) } else { Calc::Max(nodes) };
+        arena.push(node);
+        return Some((arena.len() - 1, ty));
+    }
+    if t.is_function(b"clamp") {
+        if nodes.len() != 3 {
+            return None;
+        }
+        arena.push(Calc::Clamp(nodes[0], nodes[1], nodes[2]));
+        return Some((arena.len() - 1, ty));
+    }
+    None
+}
+
+/// <calc-sum> in `start..end`. `+` and `-` need whitespace on both sides.
+fn sum(s: &Stream, start: usize, end: usize, arena: &mut Vec<Calc>, depth: usize) -> Option<(usize, Ty)> {
+    if depth == 0 {
+        return None;
+    }
+    let mut i = s.skip_ws(start, end);
+    let stop = s.trim_end(i, end);
+    if i >= stop {
+        return None;
+    }
+    // Split at top-level `+` and `-` delims that have whitespace on both sides.
+    let mut terms: Vec<(usize, usize, bool)> = Vec::new();
+    let mut from = i;
+    let mut negative = false;
+    let mut fuel = stop - i.min(stop) + 1;
+    while i < stop && fuel > 0 {
+        fuel -= 1;
+        let is_op = match s.tok(i) {
+            Some(t) => (t.is_delim(0x2B) || t.is_delim(0x2D)) && i > from,
+            None => false,
+        };
+        if is_op {
+            let before_ws = i > 0 && s.is(i - 1, Kind::Whitespace);
+            let after_ws = s.is(i + 1, Kind::Whitespace);
+            if !before_ws || !after_ws {
+                return None;
+            }
+            terms.push((from, i, negative));
+            negative = match s.tok(i) {
+                Some(t) => t.is_delim(0x2D),
+                None => false,
+            };
+            from = i + 1;
+        }
+        let n = s.next(i);
+        i = if n > i { n } else { i + 1 };
+    }
+    terms.push((from, stop, negative));
+    let mut nodes: Vec<usize> = Vec::new();
+    let mut ty: Option<Ty> = None;
+    for (a, b, neg) in terms.iter() {
+        let (node, t2) = match product(s, *a, *b, arena, depth - 1) {
+            Some(x) => x,
+            None => return None,
+        };
+        ty = match ty {
+            None => Some(t2),
+            Some(t1) => match add_types(t1, t2) {
+                Some(t3) => Some(t3),
+                None => return None,
+            },
+        };
+        if *neg {
+            arena.push(Calc::Negate(node));
+            nodes.push(arena.len() - 1);
+        } else {
+            nodes.push(node);
+        }
+    }
+    let ty = match ty {
+        Some(t) => t,
+        None => return None,
+    };
+    if nodes.len() == 1 {
+        return Some((nodes[0], ty));
+    }
+    arena.push(Calc::Sum(nodes));
+    Some((arena.len() - 1, ty))
+}
+
+/// <calc-product> in `start..end`.
+fn product(s: &Stream, start: usize, end: usize, arena: &mut Vec<Calc>, depth: usize) -> Option<(usize, Ty)> {
+    if depth == 0 {
+        return None;
+    }
+    let mut i = s.skip_ws(start, end);
+    let stop = s.trim_end(i, end);
+    if i >= stop {
+        return None;
+    }
+    let mut nodes: Vec<usize> = Vec::new();
+    let mut ty = NUMBER;
+    let mut invert_next = false;
+    let mut expect_value = true;
+    let mut fuel = stop - i.min(stop) + 1;
+    while i < stop && fuel > 0 {
+        fuel -= 1;
+        if expect_value {
+            let (node, t2) = match value(s, i, stop, arena, depth - 1) {
+                Some(x) => x,
+                None => return None,
+            };
+            let t3 = if invert_next {
+                let inv = match invert_type(t2) {
+                    Some(t) => t,
+                    None => return None,
+                };
+                arena.push(Calc::Invert(node));
+                nodes.push(arena.len() - 1);
+                inv
+            } else {
+                nodes.push(node);
+                t2
+            };
+            ty = match multiply_types(ty, t3) {
+                Some(t) => t,
+                None => return None,
+            };
+            i = s.skip_ws(s.next(i), stop);
+            expect_value = false;
+        } else {
+            match s.tok(i) {
+                Some(t) => {
+                    if t.is_delim(0x2A) {
+                        invert_next = false;
+                    } else if t.is_delim(0x2F) {
+                        invert_next = true;
+                    } else {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            i = s.skip_ws(i + 1, stop);
+            expect_value = true;
+        }
+    }
+    if expect_value || nodes.len() == 0 {
+        return None;
+    }
+    if nodes.len() == 1 {
+        return Some((nodes[0], ty));
+    }
+    arena.push(Calc::Product(nodes));
+    Some((arena.len() - 1, ty))
+}
+
+/// <calc-value> at token `i`.
+fn value(s: &Stream, i: usize, end: usize, arena: &mut Vec<Calc>, depth: usize) -> Option<(usize, Ty)> {
+    if depth == 0 {
+        return None;
+    }
+    let t = match s.tok(i) {
+        Some(t) => t,
+        None => return None,
+    };
+    if i >= end {
+        return None;
+    }
+    match t.kind {
+        Kind::Number => {
+            arena.push(Calc::Leaf { n: t.num, unit: None, percent: false });
+            Some((arena.len() - 1, NUMBER))
+        }
+        Kind::Percentage => {
+            arena.push(Calc::Leaf { n: t.num, unit: None, percent: true });
+            Some((arena.len() - 1, ty_of_leaf(None, true)))
+        }
+        Kind::Dimension => {
+            let unit = match values::unit_of(&t.value) {
+                Some(u) => u,
+                None => return None,
+            };
+            arena.push(Calc::Leaf { n: t.num, unit: Some(unit), percent: false });
+            Some((arena.len() - 1, ty_of_leaf(Some(unit), false)))
+        }
+        Kind::Ident => {
+            let n = if t.is_ident(b"e") {
+                Num::of_micros(2718282)
+            } else if t.is_ident(b"pi") {
+                Num::of_micros(3141593)
+            } else {
+                return None;
+            };
+            arena.push(Calc::Leaf { n, unit: None, percent: false });
+            Some((arena.len() - 1, NUMBER))
+        }
+        Kind::OpenParen => {
+            let after = s.next(i);
+            if after > end || after == 0 || !s.is(after - 1, Kind::CloseParen) {
+                return None;
+            }
+            let (a, b) = s.inside(i, end);
+            sum(s, a, b, arena, depth - 1)
+        }
+        Kind::Function => {
+            if !is_math_function(&t.value) {
+                return None;
+            }
+            function(s, i, end, arena, depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// A leaf's value in its dimension's canonical unit, when the unit is absolute.
+fn canonical(n: Num, unit: Option<Unit>) -> Option<(Num, Option<Unit>)> {
+    match unit {
+        None => Some((n, None)),
+        Some(u) => match values::canonical_factor(u) {
+            Some(f) => {
+                let canon = match values::dimension_of(u) {
+                    Dimension::Length => Unit::Px,
+                    Dimension::Angle => Unit::Deg,
+                    Dimension::Time => Unit::S,
+                    Dimension::Resolution => Unit::Dppx,
+                    Dimension::Flex => Unit::Fr,
+                };
+                Some((n.mul(f), Some(canon)))
+            }
+            None => None,
+        },
+    }
+}
+
+fn leaf(arena: &[Calc], i: usize) -> Option<(Num, Option<Unit>, bool)> {
+    if i >= arena.len() {
+        return None;
+    }
+    match &arena[i] {
+        Calc::Leaf { n, unit, percent } => Some((*n, *unit, *percent)),
+        _ => None,
+    }
+}
+
+/// "Simplify a calculation tree" at specified-value time: the root of the simplified tree (new nodes are pushed).
+pub fn simplify(arena: &mut Vec<Calc>, root: usize, depth: usize) -> usize {
+    if depth == 0 || root >= arena.len() {
+        return root;
+    }
+    let node = arena[root].clone();
+    match node {
+        Calc::Leaf { n, unit, percent } => {
+            if percent {
+                return root;
+            }
+            match canonical(n, unit) {
+                Some((m, u)) => {
+                    arena.push(Calc::Leaf { n: m, unit: u, percent: false });
+                    arena.len() - 1
+                }
+                None => root,
+            }
+        }
+        Calc::Negate(c) => {
+            let x = simplify(arena, c, depth - 1);
+            match leaf(arena, x) {
+                Some((n, unit, percent)) => {
+                    arena.push(Calc::Leaf { n: n.neg(), unit, percent });
+                    arena.len() - 1
+                }
+                None => {
+                    arena.push(Calc::Negate(x));
+                    arena.len() - 1
+                }
+            }
+        }
+        Calc::Invert(c) => {
+            let x = simplify(arena, c, depth - 1);
+            match leaf(arena, x) {
+                Some((n, None, false)) => match Num::of_int(1).div(n) {
+                    Some(q) => {
+                        arena.push(Calc::Leaf { n: q, unit: None, percent: false });
+                        arena.len() - 1
+                    }
+                    None => {
+                        arena.push(Calc::Invert(x));
+                        arena.len() - 1
+                    }
+                },
+                _ => {
+                    arena.push(Calc::Invert(x));
+                    arena.len() - 1
+                }
+            }
+        }
+        Calc::Sum(children) => {
+            // Flatten nested sums, then combine terms of the same unit.
+            let mut flat: Vec<usize> = Vec::new();
+            for c in children.iter() {
+                let x = simplify(arena, *c, depth - 1);
+                let inner = match x < arena.len() {
+                    true => match &arena[x] {
+                        Calc::Sum(cs) => Some(cs.clone()),
+                        _ => None,
+                    },
+                    false => None,
+                };
+                match inner {
+                    Some(cs) => {
+                        for y in cs.iter() {
+                            flat.push(*y);
+                        }
+                    }
+                    None => flat.push(x),
+                }
+            }
+            let mut terms: Vec<usize> = Vec::new();
+            for x in flat.iter() {
+                match leaf(arena, *x) {
+                    Some((n, unit, percent)) => {
+                        // Find a term of the same kind to add to.
+                        let mut merged = false;
+                        let mut k = 0;
+                        while k < terms.len() {
+                            match leaf(arena, terms[k]) {
+                                Some((m, u2, p2)) => {
+                                    if u2 == unit && p2 == percent {
+                                        arena.push(Calc::Leaf { n: m.add(n), unit, percent });
+                                        terms[k] = arena.len() - 1;
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                                None => {}
+                            }
+                            k += 1;
+                        }
+                        if !merged {
+                            terms.push(*x);
+                        }
+                    }
+                    None => terms.push(*x),
+                }
+            }
+            if terms.len() == 1 {
+                return terms[0];
+            }
+            arena.push(Calc::Sum(terms));
+            arena.len() - 1
+        }
+        Calc::Product(children) => {
+            let mut flat: Vec<usize> = Vec::new();
+            for c in children.iter() {
+                let x = simplify(arena, *c, depth - 1);
+                let inner = match x < arena.len() {
+                    true => match &arena[x] {
+                        Calc::Product(cs) => Some(cs.clone()),
+                        _ => None,
+                    },
+                    false => None,
+                };
+                match inner {
+                    Some(cs) => {
+                        for y in cs.iter() {
+                            flat.push(*y);
+                        }
+                    }
+                    None => flat.push(x),
+                }
+            }
+            // Multiply the numbers together.
+            let mut factor = Num::of_int(1);
+            let mut has_number = false;
+            let mut rest: Vec<usize> = Vec::new();
+            for x in flat.iter() {
+                match leaf(arena, *x) {
+                    Some((n, None, false)) => {
+                        factor = factor.mul(n);
+                        has_number = true;
+                    }
+                    _ => rest.push(*x),
+                }
+            }
+            if rest.len() == 0 {
+                arena.push(Calc::Leaf { n: factor, unit: None, percent: false });
+                return arena.len() - 1;
+            }
+            if rest.len() == 1 {
+                match leaf(arena, rest[0]) {
+                    Some((n, unit, percent)) => {
+                        arena.push(Calc::Leaf { n: n.mul(factor), unit, percent });
+                        return arena.len() - 1;
+                    }
+                    None => {}
+                }
+                // A number times a sum distributes over its numeric terms.
+                if !has_number {
+                    return rest[0];
+                }
+            }
+            let mut out: Vec<usize> = Vec::new();
+            if has_number {
+                arena.push(Calc::Leaf { n: factor, unit: None, percent: false });
+                out.push(arena.len() - 1);
+            }
+            for x in rest.iter() {
+                out.push(*x);
+            }
+            arena.push(Calc::Product(out));
+            arena.len() - 1
+        }
+        Calc::Min(children) | Calc::Max(children) => {
+            let is_min = match &arena[root] {
+                Calc::Min(_) => true,
+                _ => false,
+            };
+            let mut simplified: Vec<usize> = Vec::new();
+            for c in children.iter() {
+                simplified.push(simplify(arena, *c, depth - 1));
+            }
+            // All numeric in one unit: evaluate.
+            let mut best: Option<(Num, Option<Unit>, bool)> = None;
+            let mut all = true;
+            for x in simplified.iter() {
+                match leaf(arena, *x) {
+                    Some((n, unit, percent)) => match best {
+                        None => best = Some((n, unit, percent)),
+                        Some((m, u2, p2)) => {
+                            if u2 != unit || p2 != percent {
+                                all = false;
+                            } else if (is_min && n.less(m)) || (!is_min && m.less(n)) {
+                                best = Some((n, unit, percent));
+                            }
+                        }
+                    },
+                    None => all = false,
+                }
+            }
+            if all {
+                match best {
+                    Some((n, unit, percent)) => {
+                        arena.push(Calc::Leaf { n, unit, percent });
+                        return arena.len() - 1;
+                    }
+                    None => {}
+                }
+            }
+            arena.push(if is_min { Calc::Min(simplified) } else { Calc::Max(simplified) });
+            arena.len() - 1
+        }
+        Calc::Clamp(a, b, c) => {
+            let x = simplify(arena, a, depth - 1);
+            let y = simplify(arena, b, depth - 1);
+            let z = simplify(arena, c, depth - 1);
+            match (leaf(arena, x), leaf(arena, y), leaf(arena, z)) {
+                (Some((lo, u1, p1)), Some((v, u2, p2)), Some((hi, u3, p3))) => {
+                    if u1 == u2 && u2 == u3 && p1 == p2 && p2 == p3 {
+                        // max(lo, min(v, hi))
+                        let m = v.min(hi).max(lo);
+                        arena.push(Calc::Leaf { n: m, unit: u1, percent: p1 });
+                        return arena.len() - 1;
+                    }
+                }
+                _ => {}
+            }
+            arena.push(Calc::Clamp(x, y, z));
+            arena.len() - 1
+        }
+    }
+}
+
+/// "Serialize a math function" whose tree is at `root`.
+pub fn write(out: &mut Text, arena: &[Calc], root: usize) {
+    if root >= arena.len() {
+        return;
+    }
+    match &arena[root] {
+        Calc::Min(children) | Calc::Max(children) => {
+            let name: &[u8] = match &arena[root] {
+                Calc::Min(_) => b"min(",
+                _ => b"max(",
+            };
+            text::push_ascii(out, name);
+            let mut first = true;
+            for c in children.iter() {
+                if !first {
+                    text::push_ascii(out, b", ");
+                }
+                first = false;
+                write_stripped(out, arena, *c, MAX_NESTING * 4);
+            }
+            out.push(0x29);
+        }
+        Calc::Clamp(a, b, c) => {
+            text::push_ascii(out, b"clamp(");
+            write_stripped(out, arena, *a, MAX_NESTING * 4);
+            text::push_ascii(out, b", ");
+            write_stripped(out, arena, *b, MAX_NESTING * 4);
+            text::push_ascii(out, b", ");
+            write_stripped(out, arena, *c, MAX_NESTING * 4);
+            out.push(0x29);
+        }
+        _ => {
+            text::push_ascii(out, b"calc(");
+            write_stripped(out, arena, root, MAX_NESTING * 4);
+            out.push(0x29);
+        }
+    }
+}
+
+/// A subtree's serialization without its outer parentheses.
+fn write_stripped(out: &mut Text, arena: &[Calc], i: usize, depth: usize) {
+    let mut inner: Text = Vec::new();
+    write_tree(&mut inner, arena, i, depth);
+    if inner.len() >= 2 && inner[0] == 0x28 && inner[inner.len() - 1] == 0x29 {
+        let mut k = 1;
+        while k + 1 < inner.len() {
+            out.push(inner[k]);
+            k += 1;
+        }
+    } else {
+        text::push_all(out, &inner);
+    }
+}
+
+fn write_leaf(out: &mut Text, n: Num, unit: Option<Unit>, percent: bool) {
+    n.write(out);
+    if percent {
+        out.push(0x25);
+    } else {
+        match unit {
+            Some(u) => text::push_ascii(out, values::unit_name(u)),
+            None => {}
+        }
+    }
+}
+
+/// The rank a node sorts by in sums and products: numbers, then percentages, then dimensions by unit name, then
+/// anything else in order.
+fn sort_key(arena: &[Calc], i: usize) -> (u32, Text) {
+    match leaf(arena, i) {
+        Some((_, None, false)) => (0, Vec::new()),
+        Some((_, _, true)) => (1, Vec::new()),
+        Some((_, Some(u), false)) => (2, text::ascii(values::unit_name(u))),
+        None => (3, Vec::new()),
+    }
+}
+
+fn less_key(a: &(u32, Text), b: &(u32, Text)) -> bool {
+    if a.0 != b.0 {
+        return a.0 < b.0;
+    }
+    if a.0 != 2 {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.1.len() && i < b.1.len() {
+        if a.1[i] != b.1[i] {
+            return a.1[i] < b.1[i];
+        }
+        i += 1;
+    }
+    a.1.len() < b.1.len()
+}
+
+/// The children sorted as "sort a calculation's children" says (a stable insertion sort).
+fn sorted(arena: &[Calc], children: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for &c in children.iter() {
+        let key = sort_key(arena, c);
+        let mut at = out.len();
+        while at > 0 && less_key(&key, &sort_key(arena, out[at - 1])) {
+            at -= 1;
+        }
+        out.insert(at, c);
+    }
+    out
+}
+
+/// "Serialize a calculation tree".
+fn write_tree(out: &mut Text, arena: &[Calc], i: usize, depth: usize) {
+    if depth == 0 || i >= arena.len() {
+        return;
+    }
+    match &arena[i] {
+        Calc::Leaf { n, unit, percent } => write_leaf(out, *n, *unit, *percent),
+        Calc::Min(_) | Calc::Max(_) | Calc::Clamp(_, _, _) => write(out, arena, i),
+        Calc::Negate(c) => {
+            text::push_ascii(out, b"(-1 * ");
+            write_tree(out, arena, *c, depth - 1);
+            out.push(0x29);
+        }
+        Calc::Invert(c) => {
+            text::push_ascii(out, b"(1 / ");
+            write_tree(out, arena, *c, depth - 1);
+            out.push(0x29);
+        }
+        Calc::Sum(children) => {
+            out.push(0x28);
+            let order = sorted(arena, children);
+            let mut first = true;
+            for &c in order.iter() {
+                if first {
+                    write_tree(out, arena, c, depth - 1);
+                    first = false;
+                    continue;
+                }
+                let negated = match &arena[c] {
+                    Calc::Negate(x) => Some(*x),
+                    _ => None,
+                };
+                match negated {
+                    Some(x) => {
+                        text::push_ascii(out, b" - ");
+                        write_tree(out, arena, x, depth - 1);
+                    }
+                    None => match leaf(arena, c) {
+                        Some((n, unit, percent)) => {
+                            if n.is_negative() {
+                                text::push_ascii(out, b" - ");
+                                write_leaf(out, n.neg(), unit, percent);
+                            } else {
+                                text::push_ascii(out, b" + ");
+                                write_leaf(out, n, unit, percent);
+                            }
+                        }
+                        None => {
+                            text::push_ascii(out, b" + ");
+                            write_tree(out, arena, c, depth - 1);
+                        }
+                    },
+                }
+            }
+            out.push(0x29);
+        }
+        Calc::Product(children) => {
+            out.push(0x28);
+            let order = sorted(arena, children);
+            let mut first = true;
+            for &c in order.iter() {
+                if first {
+                    write_tree(out, arena, c, depth - 1);
+                    first = false;
+                    continue;
+                }
+                let inverted = match &arena[c] {
+                    Calc::Invert(x) => Some(*x),
+                    _ => None,
+                };
+                match inverted {
+                    Some(x) => {
+                        text::push_ascii(out, b" / ");
+                        write_tree(out, arena, x, depth - 1);
+                    }
+                    None => {
+                        text::push_ascii(out, b" * ");
+                        write_tree(out, arena, c, depth - 1);
+                    }
+                }
+            }
+            out.push(0x29);
+        }
+    }
+}
+
+/// What resolving a calculation needs: the sizes relative units stand for, and what a percentage is of (None
+/// where percentages cannot resolve yet).
+#[derive(Clone, Copy)]
+pub struct Resolve {
+    pub em: Num,
+    pub rem: Num,
+    pub ex: Num,
+    pub ch: Num,
+    pub lh: Num,
+    pub rlh: Num,
+    pub vw: Num,
+    pub vh: Num,
+    pub percent_of: Option<Num>,
+}
+
+/// A length's value in px.
+pub fn length_px(n: Num, unit: Unit, r: &Resolve) -> Num {
+    match unit {
+        Unit::Em => n.mul(r.em),
+        Unit::Rem => n.mul(r.rem),
+        Unit::Ex => n.mul(r.ex),
+        Unit::Ch => n.mul(r.ch),
+        Unit::Lh => n.mul(r.lh),
+        Unit::Rlh => n.mul(r.rlh),
+        Unit::Vw => n.mul(r.vw).div(Num::of_int(100)).unwrap_or(Num::ZERO),
+        Unit::Vh => n.mul(r.vh).div(Num::of_int(100)).unwrap_or(Num::ZERO),
+        Unit::Vmin => n.mul(r.vw.min(r.vh)).div(Num::of_int(100)).unwrap_or(Num::ZERO),
+        Unit::Vmax => n.mul(r.vw.max(r.vh)).div(Num::of_int(100)).unwrap_or(Num::ZERO),
+        _ => match values::canonical_factor(unit) {
+            Some(f) => n.mul(f),
+            None => n,
+        },
+    }
+}
+
+/// A resolved calculation: a canonical-unit amount, and a percentage amount that is left when percentages
+/// cannot resolve (`Resolve::percent_of` is None).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Amount {
+    pub value: Num,
+    pub percent: Num,
+}
+
+/// Evaluates the tree at `i`. Min, max and clamp of terms that mix unresolved percentages with other units give
+/// None (the computed value then keeps the expression).
+pub fn evaluate(arena: &[Calc], i: usize, r: &Resolve, depth: usize) -> Option<Amount> {
+    if depth == 0 || i >= arena.len() {
+        return None;
+    }
+    match &arena[i] {
+        Calc::Leaf { n, unit, percent } => {
+            if *percent {
+                return match r.percent_of {
+                    Some(base) => Some(Amount { value: n.mul(base).div(Num::of_int(100)).unwrap_or(Num::ZERO), percent: Num::ZERO }),
+                    None => Some(Amount { value: Num::ZERO, percent: *n }),
+                };
+            }
+            match unit {
+                Some(u) => Some(Amount { value: length_px(*n, *u, r), percent: Num::ZERO }),
+                None => Some(Amount { value: *n, percent: Num::ZERO }),
+            }
+        }
+        Calc::Negate(c) => {
+            let a = evaluate(arena, *c, r, depth - 1)?;
+            Some(Amount { value: a.value.neg(), percent: a.percent.neg() })
+        }
+        Calc::Invert(c) => {
+            let a = evaluate(arena, *c, r, depth - 1)?;
+            if !a.percent.is_zero() {
+                return None;
+            }
+            Some(Amount { value: Num::of_int(1).div(a.value)?, percent: Num::ZERO })
+        }
+        Calc::Sum(children) => {
+            let mut total = Amount { value: Num::ZERO, percent: Num::ZERO };
+            for c in children.iter() {
+                let a = evaluate(arena, *c, r, depth - 1)?;
+                total = Amount { value: total.value.add(a.value), percent: total.percent.add(a.percent) };
+            }
+            Some(total)
+        }
+        Calc::Product(children) => {
+            // At most one factor carries a unit or a percentage; the rest are numbers.
+            let mut factor = Num::of_int(1);
+            let mut dim: Option<Amount> = None;
+            for c in children.iter() {
+                let a = evaluate(arena, *c, r, depth - 1)?;
+                let unitless = match leaf(arena, *c) {
+                    Some((_, None, false)) => true,
+                    _ => false,
+                };
+                if unitless || (dim.is_some() && a.percent.is_zero()) {
+                    factor = factor.mul(a.value);
+                } else {
+                    match dim {
+                        None => dim = Some(a),
+                        Some(d) => {
+                            if !a.percent.is_zero() {
+                                return None;
+                            }
+                            dim = Some(Amount { value: d.value.mul(a.value), percent: d.percent.mul(a.value) });
+                        }
+                    }
+                }
+            }
+            match dim {
+                Some(d) => Some(Amount { value: d.value.mul(factor), percent: d.percent.mul(factor) }),
+                None => Some(Amount { value: factor, percent: Num::ZERO }),
+            }
+        }
+        Calc::Min(children) | Calc::Max(children) => {
+            let is_min = match &arena[i] {
+                Calc::Min(_) => true,
+                _ => false,
+            };
+            let mut best: Option<Amount> = None;
+            for c in children.iter() {
+                let a = evaluate(arena, *c, r, depth - 1)?;
+                if !a.percent.is_zero() {
+                    return None;
+                }
+                best = match best {
+                    None => Some(a),
+                    Some(b) => {
+                        if (is_min && a.value.less(b.value)) || (!is_min && b.value.less(a.value)) { Some(a) } else { Some(b) }
+                    }
+                };
+            }
+            best
+        }
+        Calc::Clamp(a, b, c) => {
+            let lo = evaluate(arena, *a, r, depth - 1)?;
+            let v = evaluate(arena, *b, r, depth - 1)?;
+            let hi = evaluate(arena, *c, r, depth - 1)?;
+            if !lo.percent.is_zero() || !v.percent.is_zero() || !hi.percent.is_zero() {
+                return None;
+            }
+            Some(Amount { value: v.value.min(hi.value).max(lo.value), percent: Num::ZERO })
+        }
+    }
+}
+
+/// The tree's depth bound for callers outside this module.
+pub const DEPTH: usize = MAX_NESTING * 4;

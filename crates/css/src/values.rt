@@ -1,0 +1,732 @@
+//! Specified values: their components, the parsers of the value types that properties are built from (CSS Values
+//! 4), and their serialization (CSSOM, "Serializing CSS Values").
+//!
+//! A parsed value is a `Value`: a flat list of components, in which a function is followed by its arguments
+//! (`Function { len }` counts them, nested functions included), and math functions are kept as calculation trees
+//! in the value's own arena (`calc`). A value that holds `var()` is not parsed: it stays as its text until it is
+//! computed (`Specified::Pending` in `props`).
+
+use crate::calc::{self, Calc, CalcType};
+use crate::color::{self, Color};
+use crate::parse::Stream;
+use crate::selector;
+use crate::text::{self, Num, Text};
+use crate::token::{Kind, Token};
+use std::vec::Vec;
+
+/// The units this profile supports: absolute and font-relative and viewport lengths, angles, times, `fr`, and
+/// resolutions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unit {
+    Px,
+    Cm,
+    Mm,
+    Q,
+    In,
+    Pt,
+    Pc,
+    Em,
+    Rem,
+    Ex,
+    Ch,
+    Lh,
+    Rlh,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+    Deg,
+    Grad,
+    Rad,
+    Turn,
+    S,
+    Ms,
+    Fr,
+    Dppx,
+    Dpi,
+    Dpcm,
+    X,
+}
+
+/// What a unit measures.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dimension {
+    Length,
+    Angle,
+    Time,
+    Flex,
+    Resolution,
+}
+
+const UNITS: [(&[u8], Unit); 28] = [
+    (b"px", Unit::Px),
+    (b"cm", Unit::Cm),
+    (b"mm", Unit::Mm),
+    (b"q", Unit::Q),
+    (b"in", Unit::In),
+    (b"pt", Unit::Pt),
+    (b"pc", Unit::Pc),
+    (b"em", Unit::Em),
+    (b"rem", Unit::Rem),
+    (b"ex", Unit::Ex),
+    (b"ch", Unit::Ch),
+    (b"lh", Unit::Lh),
+    (b"rlh", Unit::Rlh),
+    (b"vw", Unit::Vw),
+    (b"vh", Unit::Vh),
+    (b"vmin", Unit::Vmin),
+    (b"vmax", Unit::Vmax),
+    (b"deg", Unit::Deg),
+    (b"grad", Unit::Grad),
+    (b"rad", Unit::Rad),
+    (b"turn", Unit::Turn),
+    (b"s", Unit::S),
+    (b"ms", Unit::Ms),
+    (b"fr", Unit::Fr),
+    (b"dppx", Unit::Dppx),
+    (b"dpi", Unit::Dpi),
+    (b"dpcm", Unit::Dpcm),
+    (b"x", Unit::X),
+];
+
+pub fn unit_of(name: &[u32]) -> Option<Unit> {
+    for (literal, unit) in UNITS.iter() {
+        if text::is_ignoring_case(name, literal) {
+            return Some(*unit);
+        }
+    }
+    None
+}
+
+pub fn unit_name(unit: Unit) -> &'static [u8] {
+    for (literal, u) in UNITS.iter() {
+        if *u == unit {
+            return literal;
+        }
+    }
+    b""
+}
+
+pub fn dimension_of(unit: Unit) -> Dimension {
+    match unit {
+        Unit::Deg | Unit::Grad | Unit::Rad | Unit::Turn => Dimension::Angle,
+        Unit::S | Unit::Ms => Dimension::Time,
+        Unit::Fr => Dimension::Flex,
+        Unit::Dppx | Unit::Dpi | Unit::Dpcm | Unit::X => Dimension::Resolution,
+        _ => Dimension::Length,
+    }
+}
+
+/// The unit's size in its dimension's canonical unit (px, deg, s, dppx), or None for a relative length.
+pub fn canonical_factor(unit: Unit) -> Option<Num> {
+    match unit {
+        Unit::Px | Unit::Deg | Unit::S | Unit::Dppx | Unit::X => Some(Num::of_int(1)),
+        Unit::In => Some(Num::of_int(96)),
+        Unit::Cm => Some(Num::ratio(9600, 254)),
+        Unit::Mm => Some(Num::ratio(960, 254)),
+        Unit::Q => Some(Num::ratio(240, 254)),
+        Unit::Pt => Some(Num::ratio(4, 3)),
+        Unit::Pc => Some(Num::of_int(16)),
+        Unit::Grad => Some(Num::ratio(9, 10)),
+        // π/180 rad per degree: one radian is 57.295780 degrees.
+        Unit::Rad => Some(Num::of_micros(57295780)),
+        Unit::Turn => Some(Num::of_int(360)),
+        Unit::Ms => Some(Num::ratio(1, 1000)),
+        Unit::Dpi => Some(Num::ratio(1, 96)),
+        Unit::Dpcm => Some(Num::ratio(254, 9600)),
+        _ => None,
+    }
+}
+
+/// A component of a specified value.
+#[derive(Clone, Drop)]
+pub enum Cv {
+    /// A keyword, ASCII-lowercased.
+    Keyword(Text),
+    /// A <custom-ident> or <dashed-ident>, as written.
+    Ident(Text),
+    Number { n: Num, integer: bool },
+    Percentage(Num),
+    Dimension(Num, Unit),
+    Color(Color),
+    String(Text),
+    Url(Text),
+    /// A function, lowercased, followed by its `len` argument components.
+    Function { name: Text, len: usize },
+    /// A math function: the root of a calculation tree in the value's arena, and the type it resolves to.
+    Calc { root: usize, ty: CalcType },
+    Comma,
+    Slash,
+}
+
+/// A parsed specified value.
+#[derive(Clone, Drop)]
+pub struct Value {
+    pub parts: Vec<Cv>,
+    pub calc: Vec<Calc>,
+}
+
+impl Value {
+    pub fn new() -> Value {
+        Value { parts: Vec::new(), calc: Vec::new() }
+    }
+
+    pub fn keyword(k: &[u8]) -> Value {
+        let mut v = Value::new();
+        v.parts.push(Cv::Keyword(text::ascii(k)));
+        v
+    }
+
+    pub fn one(c: Cv) -> Value {
+        let mut v = Value::new();
+        v.parts.push(c);
+        v
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the value is the single keyword `k`.
+    pub fn is_keyword(&self, k: &[u8]) -> bool {
+        self.parts.len() == 1 && match &self.parts[0] {
+            Cv::Keyword(w) => text::is(w, k),
+            _ => false,
+        }
+    }
+
+    /// Appends `other`'s components, moving its calculation trees into this value's arena.
+    pub fn append(&mut self, other: &Value) {
+        let base = self.calc.len();
+        for node in other.calc.iter() {
+            self.calc.push(node.shifted(base));
+        }
+        for c in other.parts.iter() {
+            match c {
+                Cv::Calc { root, ty } => self.parts.push(Cv::Calc { root: root + base, ty: *ty }),
+                _ => self.parts.push(c.clone()),
+            }
+        }
+    }
+
+    /// The serialization of the components `start..end` (CSSOM: components joined by spaces, a comma followed by a
+    /// space, a slash with a space on each side).
+    pub fn write_range(&self, out: &mut Text, start: usize, end: usize) {
+        let mut i = start;
+        let mut first = true;
+        let mut fuel = self.parts.len() + 1;
+        while i < end && i < self.parts.len() && fuel > 0 {
+            fuel -= 1;
+            match &self.parts[i] {
+                Cv::Comma => {
+                    out.push(0x2C);
+                    i += 1;
+                    first = true;
+                    continue;
+                }
+                Cv::Slash => {
+                    if !first {
+                        out.push(0x20);
+                    }
+                    out.push(0x2F);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if !first || (out.len() > 0 && out[out.len() - 1] == 0x2C) || (out.len() > 0 && out[out.len() - 1] == 0x2F) {
+                if out.len() > 0 && out[out.len() - 1] != 0x28 {
+                    out.push(0x20);
+                }
+            }
+            first = false;
+            i = self.write_one(out, i);
+        }
+    }
+
+    /// Writes the component at `i` (with its arguments, for a function) and returns the index after it.
+    fn write_one(&self, out: &mut Text, i: usize) -> usize {
+        if i >= self.parts.len() {
+            return i + 1;
+        }
+        match &self.parts[i] {
+            Cv::Keyword(k) => {
+                text::push_all(out, k);
+                i + 1
+            }
+            Cv::Ident(k) => {
+                selector::write_ident(out, k);
+                i + 1
+            }
+            Cv::Number { n, integer: _ } => {
+                n.write(out);
+                i + 1
+            }
+            Cv::Percentage(n) => {
+                n.write(out);
+                out.push(0x25);
+                i + 1
+            }
+            Cv::Dimension(n, u) => {
+                n.write(out);
+                text::push_ascii(out, unit_name(*u));
+                i + 1
+            }
+            Cv::Color(c) => {
+                c.write(out);
+                i + 1
+            }
+            Cv::String(s) => {
+                selector::write_string(out, s);
+                i + 1
+            }
+            Cv::Url(u) => {
+                text::push_ascii(out, b"url(");
+                selector::write_string(out, u);
+                out.push(0x29);
+                i + 1
+            }
+            Cv::Function { name, len } => {
+                text::push_all(out, name);
+                out.push(0x28);
+                let end = (i + 1).saturating_add(*len);
+                let mut inner: Text = Vec::new();
+                self.write_range(&mut inner, i + 1, end);
+                text::push_all(out, &inner);
+                out.push(0x29);
+                end
+            }
+            Cv::Calc { root, ty: _ } => {
+                calc::write(out, &self.calc, *root);
+                i + 1
+            }
+            Cv::Comma => {
+                out.push(0x2C);
+                i + 1
+            }
+            Cv::Slash => {
+                out.push(0x2F);
+                i + 1
+            }
+        }
+    }
+
+    pub fn serialize(&self) -> Text {
+        let mut out: Text = Vec::new();
+        self.write_range(&mut out, 0, self.parts.len());
+        out
+    }
+}
+
+/// Numeric ranges a value may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    All,
+    NonNegative,
+    /// At least 1 (integers such as column counts).
+    Positive,
+}
+
+fn in_range(n: Num, range: Range) -> bool {
+    match range {
+        Range::All => true,
+        Range::NonNegative => !n.is_negative(),
+        Range::Positive => n.micros >= text::SCALE,
+    }
+}
+
+/// A cursor over the top-level component values of a token range, skipping whitespace.
+#[derive(Clone, Copy)]
+pub struct P<'a> {
+    pub s: &'a Stream,
+    pub i: usize,
+    pub end: usize,
+    /// Whether the value is parsed in quirks mode, where some properties take unitless lengths.
+    pub quirks: bool,
+}
+
+impl<'a> P<'a> {
+    pub fn new(s: &'a Stream, start: usize, end: usize) -> P<'a> {
+        let i = s.skip_ws(start, end);
+        P { s, i, end, quirks: false }
+    }
+
+    pub fn done(&self) -> bool {
+        self.s.skip_ws(self.i, self.end) >= self.end
+    }
+
+    pub fn peek(&self) -> Option<&'a Token> {
+        let j = self.s.skip_ws(self.i, self.end);
+        if j < self.end { self.s.tok(j) } else { None }
+    }
+
+    /// Moves past the component value at the cursor.
+    pub fn bump(&mut self) {
+        let j = self.s.skip_ws(self.i, self.end);
+        let n = self.s.next(j);
+        self.i = if n > self.end { self.end } else { n };
+        self.i = self.s.skip_ws(self.i, self.end);
+    }
+
+    pub fn save(&self) -> usize {
+        self.i
+    }
+
+    pub fn restore(&mut self, at: usize) {
+        self.i = at;
+    }
+
+    /// The range inside the function or block at the cursor.
+    pub fn inside(&self) -> (usize, usize) {
+        let j = self.s.skip_ws(self.i, self.end);
+        self.s.inside(j, self.end)
+    }
+
+    /// Whether the function at the cursor is closed by `)` within the range.
+    pub fn function_closed(&self) -> bool {
+        let j = self.s.skip_ws(self.i, self.end);
+        let n = self.s.next(j);
+        n <= self.end && n > j + 0 && n >= 1 && self.s.is(n - 1, Kind::CloseParen) && n - 1 > j
+            || (n <= self.end && n == j + 2 && self.s.is(j + 1, Kind::CloseParen))
+    }
+
+    /// One of `keywords` (ASCII case-insensitive): it, lowercased.
+    pub fn keyword(&mut self, keywords: &[&[u8]]) -> Option<Text> {
+        let t = match self.peek() {
+            Some(t) => t,
+            None => return None,
+        };
+        if t.kind != Kind::Ident {
+            return None;
+        }
+        for k in keywords.iter() {
+            if text::is_ignoring_case(&t.value, k) {
+                self.bump();
+                return Some(text::ascii(k));
+            }
+        }
+        None
+    }
+
+    /// The keyword `k`, consumed if present.
+    pub fn eat_keyword(&mut self, k: &[u8]) -> bool {
+        let one: [&[u8]; 1] = [k];
+        self.keyword(&one).is_some()
+    }
+
+    pub fn eat_comma(&mut self) -> bool {
+        match self.peek() {
+            Some(t) => {
+                if t.kind == Kind::Comma {
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn eat_delim(&mut self, c: u32) -> bool {
+        match self.peek() {
+            Some(t) => {
+                if t.is_delim(c) {
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn at_comma(&self) -> bool {
+        match self.peek() {
+            Some(t) => t.kind == Kind::Comma,
+            None => false,
+        }
+    }
+
+    /// A math function at the cursor, if one is there and resolves to a type `accept` allows: it is pushed into
+    /// `v` and its type returned.
+    fn math(&mut self, v: &mut Value, accept: &[CalcType]) -> Option<CalcType> {
+        let t = match self.peek() {
+            Some(t) => t,
+            None => return None,
+        };
+        if t.kind != Kind::Function || !calc::is_math_function(&t.value) {
+            return None;
+        }
+        let j = self.s.skip_ws(self.i, self.end);
+        let (root, ty) = match calc::parse(self.s, j, self.end, &mut v.calc) {
+            Some(x) => x,
+            None => return None,
+        };
+        let mut ok = false;
+        for a in accept.iter() {
+            if *a == ty {
+                ok = true;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        v.parts.push(Cv::Calc { root, ty });
+        self.bump();
+        Some(ty)
+    }
+
+    /// A <number> (or <integer> when `integer`), within `range`.
+    pub fn number(&mut self, v: &mut Value, range: Range, integer: bool) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Number];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        match self.peek() {
+            Some(t) => {
+                if t.kind == Kind::Number && (!integer || t.integer) && in_range(t.num, range) {
+                    v.parts.push(Cv::Number { n: t.num, integer: t.integer });
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A <percentage> within `range`.
+    pub fn percentage(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Percentage];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        match self.peek() {
+            Some(t) => {
+                if t.kind == Kind::Percentage && in_range(t.num, range) {
+                    v.parts.push(Cv::Percentage(t.num));
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A dimension of `dim` within `range`; a unitless zero counts as a length (and as an angle when
+    /// `zero_angle`), and in quirks mode with `unitless` any number counts as px.
+    fn dimension(&mut self, v: &mut Value, dim: Dimension, range: Range, unitless: bool) -> bool {
+        match self.peek() {
+            Some(t) => {
+                if t.kind == Kind::Dimension {
+                    let unit = match unit_of(&t.value) {
+                        Some(u) => u,
+                        None => return false,
+                    };
+                    if dimension_of(unit) != dim || !in_range(t.num, range) {
+                        return false;
+                    }
+                    v.parts.push(Cv::Dimension(t.num, unit));
+                    self.bump();
+                    return true;
+                }
+                if t.kind == Kind::Number && (dim == Dimension::Length || dim == Dimension::Angle) && (t.num.is_zero() || (unitless && self.quirks && dim == Dimension::Length)) && in_range(t.num, range) {
+                    v.parts.push(Cv::Dimension(t.num, if dim == Dimension::Length { Unit::Px } else { Unit::Deg }));
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A <length> within `range`.
+    pub fn length(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Length];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        self.dimension(v, Dimension::Length, range, false)
+    }
+
+    /// A <length>, taking a unitless number as px in quirks mode (the unitless length quirk).
+    pub fn length_quirky(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Length];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        self.dimension(v, Dimension::Length, range, true)
+    }
+
+    /// A <length-percentage> within `range`.
+    pub fn length_percentage(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 3] = [CalcType::Length, CalcType::Percentage, CalcType::LengthPercentage];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        if self.dimension(v, Dimension::Length, range, false) {
+            return true;
+        }
+        self.percentage(v, range)
+    }
+
+    /// A <length-percentage>, taking unitless numbers in quirks mode.
+    pub fn length_percentage_quirky(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 3] = [CalcType::Length, CalcType::Percentage, CalcType::LengthPercentage];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        if self.dimension(v, Dimension::Length, range, true) {
+            return true;
+        }
+        self.percentage(v, range)
+    }
+
+    pub fn angle(&mut self, v: &mut Value) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Angle];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        self.dimension(v, Dimension::Angle, Range::All, false)
+    }
+
+    /// An <angle> or a unitless zero.
+    pub fn angle_or_zero(&mut self, v: &mut Value) -> bool {
+        self.angle(v)
+    }
+
+    pub fn time(&mut self, v: &mut Value, range: Range) -> bool {
+        let accept: [CalcType; 1] = [CalcType::Time];
+        if self.math(v, &accept).is_some() {
+            return true;
+        }
+        self.dimension(v, Dimension::Time, range, false)
+    }
+
+    pub fn flex(&mut self, v: &mut Value) -> bool {
+        self.dimension(v, Dimension::Flex, Range::NonNegative, false)
+    }
+
+    /// A <color>.
+    pub fn color(&mut self, v: &mut Value) -> bool {
+        let j = self.s.skip_ws(self.i, self.end);
+        let next = self.s.next(j);
+        let stop = if next > self.end { self.end } else { next };
+        match color::parse(self.s, j, stop, self.quirks) {
+            Some(c) => {
+                v.parts.push(Cv::Color(c));
+                self.bump();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn string(&mut self, v: &mut Value) -> bool {
+        match self.peek() {
+            Some(t) => {
+                if t.kind == Kind::String {
+                    v.parts.push(Cv::String(text::copy(&t.value)));
+                    self.bump();
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A <url>: a url token, or `url()` or `src()` with a string.
+    pub fn url(&mut self, v: &mut Value) -> bool {
+        let t = match self.peek() {
+            Some(t) => t,
+            None => return false,
+        };
+        if t.kind == Kind::Url {
+            v.parts.push(Cv::Url(text::copy(&t.value)));
+            self.bump();
+            return true;
+        }
+        if t.kind == Kind::Function && (t.is_function(b"url") || t.is_function(b"src")) {
+            let (a, b) = self.inside();
+            let mut inner = P::new(self.s, a, b);
+            let value = match inner.peek() {
+                Some(x) => {
+                    if x.kind != Kind::String {
+                        return false;
+                    }
+                    text::copy(&x.value)
+                }
+                None => return false,
+            };
+            inner.bump();
+            if !inner.done() {
+                return false;
+            }
+            v.parts.push(Cv::Url(value));
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    /// A <custom-ident> that is none of `excluded` and not a CSS-wide keyword or `default`.
+    pub fn custom_ident(&mut self, v: &mut Value, excluded: &[&[u8]]) -> bool {
+        let t = match self.peek() {
+            Some(t) => t,
+            None => return false,
+        };
+        if t.kind != Kind::Ident || is_wide_keyword(&t.value) || text::is_ignoring_case(&t.value, b"default") {
+            return false;
+        }
+        for e in excluded.iter() {
+            if text::is_ignoring_case(&t.value, e) {
+                return false;
+            }
+        }
+        v.parts.push(Cv::Ident(text::copy(&t.value)));
+        self.bump();
+        true
+    }
+
+    /// One of `keywords`, pushed as a keyword component.
+    pub fn kw(&mut self, v: &mut Value, keywords: &[&[u8]]) -> bool {
+        match self.keyword(keywords) {
+            Some(k) => {
+                v.parts.push(Cv::Keyword(k));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The CSS-wide keywords.
+pub fn is_wide_keyword(name: &[u32]) -> bool {
+    text::is_ignoring_case(name, b"initial")
+        || text::is_ignoring_case(name, b"inherit")
+        || text::is_ignoring_case(name, b"unset")
+        || text::is_ignoring_case(name, b"revert")
+        || text::is_ignoring_case(name, b"revert-layer")
+        || text::is_ignoring_case(name, b"revert-rule")
+}
+
+/// Whether the tokens `start..end` hold a `var()` function at any depth (CSS Variables: such a value is parsed
+/// when it is computed).
+pub fn has_var(s: &Stream, start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end && i < s.len() {
+        match s.tok(i) {
+            Some(t) => {
+                if t.kind == Kind::Function && (t.is_function(b"var") || t.is_function(b"env") || t.is_function(b"attr")) {
+                    return true;
+                }
+            }
+            None => return false,
+        }
+        i += 1;
+    }
+    false
+}
