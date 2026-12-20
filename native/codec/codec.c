@@ -18,7 +18,7 @@
 //   unloadFont {fontId}                           → font, forgetting a loaded font
 //   fontMetrics {fontId, size}                    → metrics, the font's metrics at a size
 //   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
-//   shapeText {fontId, size, codePoints, direction, language}
+//   shapeText {fontId, size, codePoints, direction, language, features}
 //                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
 //   rasterGlyph {fontId, glyphId, size, x}        → mask, one glyph's 8-bit coverage at a subpixel offset x/64
 //   bidiLevels {codePoints, direction}            → bidi, one paragraph's embedding levels (UAX #9, FriBidi)
@@ -69,6 +69,7 @@ const char program_name[] = "flint-codec";
 #define MASK_BYTES (4u * 1024 * 1024)
 #define MAX_CODE_POINTS 65536
 #define MAX_LANGUAGE 64
+#define MAX_FEATURES 64
 
 // ---------------------------------------------------------------------------------------------------------------
 // Replies.
@@ -660,8 +661,30 @@ static hb_direction_t direction_of(const struct json *job, bool *ok) {
 }
 
 static void serve_shape_text(uint64_t id, const struct json *job) {
-  static const char *const names[] = {"fontId", "size", "codePoints", "direction", "language", NULL};
+  static const char *const names[] = {"fontId", "size", "codePoints", "direction", "language", "features", NULL};
   only(job, names, "shapeText");
+  // The OpenType features set over the whole run: each a four-character tag of U+20 to U+7E and a value.
+  const struct json *feature_list = json_member(job, "features");
+  if (feature_list == NULL || feature_list->kind != JSON_ARRAY) malformed("shapeText's features are not an array");
+  hb_feature_t features[MAX_FEATURES];
+  unsigned feature_count = 0;
+  for (const struct json *item = feature_list->first; item != NULL; item = item->next) {
+    static const char *const feature_names[] = {"tag", "value", NULL};
+    only(item, feature_names, "shapeText feature");
+    size_t tag_length;
+    const char *tag = json_string(item, "tag", &tag_length);
+    if (tag == NULL || tag_length != 4) malformed("a feature's tag is not four characters");
+    for (size_t k = 0; k < 4; k++) {
+      if ((unsigned char)tag[k] < 0x20 || (unsigned char)tag[k] > 0x7e) malformed("a feature's tag is not ASCII");
+    }
+    if (feature_count == MAX_FEATURES) malformed("more than 64 features");
+    features[feature_count++] = (hb_feature_t){
+        .tag = HB_TAG(tag[0], tag[1], tag[2], tag[3]),
+        .value = (uint32_t)natural(item, "value", 0, 65535),
+        .start = HB_FEATURE_GLOBAL_START,
+        .end = HB_FEATURE_GLOBAL_END,
+    };
+  }
   bool ok;
   hb_direction_t direction = direction_of(job, &ok);
   if (!ok) malformed("shapeText's direction is neither ltr nor rtl");
@@ -686,7 +709,7 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
   hb_buffer_set_direction(buffer, direction);
   if (language_length > 0) hb_buffer_set_language(buffer, hb_language_from_string(language, (int)language_length));
   hb_buffer_guess_segment_properties(buffer);
-  hb_shape(f->shaper, buffer, NULL, 0);
+  hb_shape(f->shaper, buffer, features, feature_count);
   unsigned n;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buffer, &n);
   hb_glyph_position_t *position = hb_buffer_get_glyph_positions(buffer, &n);

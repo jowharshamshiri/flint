@@ -71,6 +71,9 @@ def main():
         check(all(abs(v - 204) <= 1 for v in rows[0]) and all(v == 255 for r in rows[1:16] for v in r) and
               all(abs(v - 51) <= 1 for v in rows[16]), "X's coverage: 0.8, then full, then 0.2")
     check("space-none" in got, "the space has no mask")
+    k = got.get("kerning", [])
+    check(len(k) == 5 and k[0] < k[4] and k[2] == k[4],
+          "Noto Sans kerns AV, and A keeps its own advance with the kern feature off")
     check(got.get("levels") == [0, 0, 1, 1], "Latin is level 0 and Hebrew 1 in an LTR paragraph")
     check(got.get("breaks") == [0, 0, 1, 0, 2], "a break after a space, none before LF, a mandatory one after it")
     check("no-failure" in got, "the helper did not fail")

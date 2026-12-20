@@ -269,12 +269,12 @@ def main():
     check(m.get("zeroAdvance") == size and m.get("spaceAdvance") == size, "fontMetrics Ahem 16px: '0' and ' ' are 1 em")
     text = [ord(c) for c in "AbX"]
     result, _ = helper.job({"shapeText": {"fontId": ahem, "size": size, "codePoints": text, "direction": "ltr",
-                                          "language": "en"}})
+                                          "language": "en", "features": []}})
     glyphs = result.get("glyphs", [])
     check([g["cluster"] for g in glyphs] == ["0", "1", "2"] and all(g["advance"] == size for g in glyphs) and
           all(g["x"] == 0 and g["y"] == 0 for g in glyphs), "shapeText Ahem ltr: one 1 em glyph a code point, in order")
     result, _ = helper.job({"shapeText": {"fontId": ahem, "size": size, "codePoints": text, "direction": "rtl",
-                                          "language": "en"}})
+                                          "language": "en", "features": []}})
     check([g["cluster"] for g in result.get("glyphs", [])] == ["2", "1", "0"], "shapeText rtl: visual order")
     x_glyph = glyphs[2]["glyphId"]
 
@@ -315,7 +315,7 @@ def main():
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
           "covers: the WOFF font has U+4E2D and no Thai")
     result, _ = helper.job({"shapeText": {"fontId": mplus, "size": size, "codePoints": [0x4e2d, 0x6587],
-                                          "direction": "ltr", "language": "ja"}})
+                                          "direction": "ltr", "language": "ja", "features": []}})
     glyphs = result.get("glyphs", [])
     check(len(glyphs) == 2 and all(g["advance"] == size and g["glyphId"] != "0" for g in glyphs),
           "shapeText of the WOFF font: two ideographs of 1 em, neither .notdef")
@@ -335,9 +335,23 @@ def main():
         check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
               f"bundled font {font_id}: has A, not U+05D0")
     result, _ = helper.job({"shapeText": {"fontId": "8", "size": size, "codePoints": [ord(c) for c in "iWm."],
-                                          "direction": "ltr", "language": "en"}})
+                                          "direction": "ltr", "language": "en", "features": []}})
     advances = {g["advance"] for g in result.get("glyphs", [])}
     check(len(advances) == 1 and len(result["glyphs"]) == 4, "monospace: four glyphs of one advance")
+    # Kerning: Noto Sans kerns "AV" closer than A's own advance; with the kern feature off, each glyph has the
+    # advance it has alone.
+    def advances(points, features):
+        result, _ = helper.job({"shapeText": {"fontId": "0", "size": size, "codePoints": points, "direction": "ltr",
+                                              "language": "en", "features": features}})
+        return [g["advance"] for g in result.get("glyphs", [])]
+    alone = advances([ord("A")], []) + advances([ord("V")], [])
+    kerned = advances([ord("A"), ord("V")], [])
+    unkerned = advances([ord("A"), ord("V")], [{"tag": "kern", "value": 0}])
+    check(len(kerned) == 2 and kerned[0] < alone[0], f"shapeText kerns AV by default ({kerned} against {alone})")
+    check(unkerned == alone, f"shapeText with kern off: the advances of A and V alone ({unkerned})")
+    helper_ok = helper.job({"shapeText": {"fontId": "0", "size": size, "codePoints": [65], "direction": "ltr",
+                                          "language": "en", "features": [{"tag": "liga", "value": 1}] * 64}})
+    check("glyphs" in helper_ok[0], "shapeText takes 64 features")
     result, _ = helper.job({"fontMetrics": {"fontId": "0", "size": size}})
     m = result.get("metrics", {})
     check(0 < m.get("xHeight", 0) < m.get("capHeight", 0) < m.get("ascent", 0) and m.get("descent", 0) > 0 and
