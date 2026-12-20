@@ -232,7 +232,10 @@ and a crashtest passes when its page loads and renders without failing.
 Ahead of `flow`, three gates with `with` patterns route a case of a flow folder whose pages use a feature
 another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/` other than Ahem's) to
 `text`; a flex or grid container to `layout`; images, canvas, SVG, rounded corners, shadows, gradients,
-CSS animations and transitions to `paint`. `flow` then holds only the cases its own features decide.
+CSS animations and transitions to `paint`. One more, by its id, sends
+`/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` to `layout`: it matches its reference only with
+classic scrollbars, a root scrollbar covering what it draws at 100vw as a div's scrollbar does in the reference.
+`flow` then holds only the cases its own features decide.
 
 | Gate | Folders | What it needs |
 |---|---|---|
@@ -290,6 +293,7 @@ The cases a frozen standard's normative text contradicts:
 | Case | Frozen text | The case expects | The standard gives |
 |---|---|---|---|
 | `/css/css-tables/table-cell-width-0-excess-width-distribution.html` | CSS Tables 3 #gridmax: GRIDMAX "is the sum of the max-content width of all the columns plus cell spacing or borders"; #used-width-of-table: an auto table's used width "is the greater of min(GRIDMAX, the table's containing block width), the used min-width of the table" | the table filling its 656px container, enlarged by a `width: 1%` column holding 82px | 612.79px, GRIDMAX, which percentages do not enter |
+| `/css/css-values/calc-width-table-fixed-1.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Columns whose size is computed as a sum of a percentage and a pixel length must be sized as if they counted as two columns, one with the pixel value, the other with the percentage value" | the fixed-mode cells of width `calc(50% + 1px)` and `calc(2 * 10% + 0.5 * 500px)` sized as `width: auto`, 394px beside the 104px cell | 251.35px and 246.64px, and 380.93px and 117.06px: a percentage column and a length column each, the excess width going in proportion to the length columns' widths |
 
 The cases that assume a default font's metrics other than the bundled face's:
 
