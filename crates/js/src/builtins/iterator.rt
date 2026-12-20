@@ -1,0 +1,822 @@
+//! The Iterator constructor, Iterator.from and Iterator.concat, the methods of %Iterator.prototype%, and the
+//! Iterator Helper and wrapper objects they make (ECMA-262 §27.1.2 to §27.1.4).
+//!
+//! An Iterator Helper is a generator over a closure in the spec. Here it is a native object holding the
+//! closure's state between calls: its generator state, its underlying iterator, and what its kind keeps (the
+//! callback and counter, the limit, or the inner iterator of flatMap and concat). `next` runs the closure to its
+//! next Yield; `return` resumes it with a return completion, which closes what it has open.
+
+use crate::agent::{Abrupt, Agent, Completion};
+use crate::builtin::Builtin;
+use crate::builtins::{argument, symbol_key};
+use crate::convert;
+use crate::object::Kind;
+use crate::property::Property;
+use crate::realm::{ErrorKind, Intrinsic};
+use crate::value::{self, Ref, Value};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IteratorFn {
+    Constructor,
+    From,
+    Concat,
+    Drop,
+    Every,
+    Filter,
+    Find,
+    FlatMap,
+    ForEach,
+    Map,
+    Reduce,
+    /// Iterator.prototype.some.
+    Any,
+    Take,
+    ToArray,
+    GetConstructor,
+    SetConstructor,
+    GetToStringTag,
+    SetToStringTag,
+    HelperNext,
+    HelperReturn,
+    WrapNext,
+    WrapReturn,
+}
+
+pub fn is_constructor(f: IteratorFn) -> bool {
+    f == IteratorFn::Constructor
+}
+
+/// A generator's state (§27.5): an Iterator Helper's [[GeneratorState]].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// What an Iterator Helper's closure keeps between yields.
+#[derive(Drop)]
+pub enum Step {
+    /// map: the mapper and the counter.
+    Map(Value, u64),
+    /// filter: the predicate and the counter.
+    Filter(Value, u64),
+    /// take: what may still be taken, None for +∞.
+    Take(Option<u64>),
+    /// drop: what is still to be dropped, None for +∞.
+    Drop(Option<u64>),
+    /// flatMap: the mapper, the counter, and the inner iterator and its next method (undefined between inner
+    /// iterators).
+    FlatMap(Value, u64, Value, Value),
+    /// concat: each iterable's open method and the iterable, the next to open, and the open one's iterator and
+    /// next method (undefined between them).
+    Concat(Vec<(Value, Value)>, usize, Value, Value),
+}
+
+/// An Iterator Helper object (§27.1.2.1): its state, its underlying iterator and next method (undefined for
+/// concat, whose [[UnderlyingIterators]] is empty), and its closure's state.
+#[derive(Drop)]
+pub struct Helper {
+    pub state: State,
+    pub iterator: Value,
+    pub next: Value,
+    pub step: Step,
+}
+
+impl Helper {
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.push(self.iterator);
+        out.push(self.next);
+        match &self.step {
+            Step::Map(f, _) | Step::Filter(f, _) => out.push(*f),
+            Step::Take(_) | Step::Drop(_) => {}
+            Step::FlatMap(f, _, inner, inner_next) => {
+                out.push(*f);
+                out.push(*inner);
+                out.push(*inner_next);
+            }
+            Step::Concat(iterables, _, inner, inner_next) => {
+                for &(method, item) in iterables {
+                    out.push(method);
+                    out.push(item);
+                }
+                out.push(*inner);
+                out.push(*inner_next);
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match &self.step {
+            Step::Concat(iterables, _, _, _) => iterables.len().saturating_mul(32).saturating_add(80),
+            _ => 80,
+        }
+    }
+}
+
+/// How GetIteratorFlattenable treats a primitive (§7.4.13).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Primitives {
+    IterateStrings,
+    Reject,
+}
+
+/// Where a step of an Iterator Helper ended: at a Yield, or at the closure's return.
+#[derive(Clone, Copy)]
+enum Stop {
+    Yield(Value),
+    Return,
+}
+
+impl Agent {
+    /// Makes %Iterator%, the methods of %Iterator.prototype%, %IteratorHelperPrototype% and
+    /// %WrapForValidIteratorPrototype%.
+    pub fn install_iterator(&mut self) -> Completion<()> {
+        let prototype = self.intrinsic(Intrinsic::IteratorPrototype);
+        let iterator = self.install_constructor(Builtin::Iterator(IteratorFn::Constructor), 0, b"Iterator", prototype)?;
+        self.set_intrinsic(Intrinsic::Iterator, iterator);
+        self.method(iterator, b"from", Builtin::Iterator(IteratorFn::From), 1)?;
+        self.method(iterator, b"concat", Builtin::Iterator(IteratorFn::Concat), 0)?;
+        let methods: [(&[u8], IteratorFn, u32); 11] = [
+            (b"drop", IteratorFn::Drop, 1),
+            (b"every", IteratorFn::Every, 1),
+            (b"filter", IteratorFn::Filter, 1),
+            (b"find", IteratorFn::Find, 1),
+            (b"flatMap", IteratorFn::FlatMap, 1),
+            (b"forEach", IteratorFn::ForEach, 1),
+            (b"map", IteratorFn::Map, 1),
+            (b"reduce", IteratorFn::Reduce, 1),
+            (b"some", IteratorFn::Any, 1),
+            (b"take", IteratorFn::Take, 1),
+            (b"toArray", IteratorFn::ToArray, 0),
+        ];
+        for &(name, f, length) in &methods {
+            self.method(prototype, name, Builtin::Iterator(f), length)?;
+        }
+        // §27.1.4.1 and §27.1.4.14: accessors, for web compatibility.
+        let constructor_key = self.key(b"constructor")?;
+        self.install_accessor(prototype, constructor_key, b"constructor", Builtin::Iterator(IteratorFn::GetConstructor),
+            Some(Builtin::Iterator(IteratorFn::SetConstructor)))?;
+        let tag_key = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+        self.install_accessor(prototype, tag_key, b"[Symbol.toStringTag]", Builtin::Iterator(IteratorFn::GetToStringTag),
+            Some(Builtin::Iterator(IteratorFn::SetToStringTag)))?;
+        let helper_prototype = Value::Object(self.object(Kind::Ordinary, prototype)?);
+        self.set_intrinsic(Intrinsic::IteratorHelperPrototype, helper_prototype);
+        self.method(helper_prototype, b"next", Builtin::Iterator(IteratorFn::HelperNext), 0)?;
+        self.method(helper_prototype, b"return", Builtin::Iterator(IteratorFn::HelperReturn), 0)?;
+        let Value::Object(hp) = helper_prototype else { return Err(Abrupt::Defect) };
+        let tag = self.ascii(b"Iterator Helper")?;
+        self.put_own(hp, tag_key, Property { slot: crate::property::Slot::Data(tag, false), enumerable: false, configurable: true })?;
+        let wrap_prototype = Value::Object(self.object(Kind::Ordinary, prototype)?);
+        self.set_intrinsic(Intrinsic::WrapForValidIteratorPrototype, wrap_prototype);
+        self.method(wrap_prototype, b"next", Builtin::Iterator(IteratorFn::WrapNext), 0)?;
+        self.method(wrap_prototype, b"return", Builtin::Iterator(IteratorFn::WrapReturn), 0)?;
+        Ok(())
+    }
+
+    pub fn call_iterator(&mut self, f: IteratorFn, this: Value, arguments: &[Value], new_target: Value, budget: u32)
+        -> Completion<Value>
+    {
+        match f {
+            IteratorFn::Constructor => {
+                if new_target == Value::Undefined || new_target == self.intrinsic(Intrinsic::Iterator) {
+                    return Err(self.error(ErrorKind::Type, b"Iterator cannot be constructed directly"));
+                }
+                let o = self.create_from_constructor(new_target, Intrinsic::IteratorPrototype, Kind::Ordinary, budget)?;
+                Ok(Value::Object(o))
+            }
+            IteratorFn::From => self.iterator_from_value(argument(arguments, 0), budget),
+            IteratorFn::Concat => self.iterator_concat(arguments, budget),
+            IteratorFn::GetConstructor => Ok(self.intrinsic(Intrinsic::Iterator)),
+            IteratorFn::GetToStringTag => self.ascii(b"Iterator"),
+            IteratorFn::SetConstructor => {
+                let key = self.key(b"constructor")?;
+                self.set_ignoring_prototype(this, key, argument(arguments, 0), budget)?;
+                Ok(Value::Undefined)
+            }
+            IteratorFn::SetToStringTag => {
+                let key = symbol_key(self.intrinsic(Intrinsic::SymbolToStringTag))?;
+                self.set_ignoring_prototype(this, key, argument(arguments, 0), budget)?;
+                Ok(Value::Undefined)
+            }
+            IteratorFn::HelperNext => self.helper_next(this, budget),
+            IteratorFn::HelperReturn => self.helper_return(this, budget),
+            IteratorFn::WrapNext => {
+                let (iterator, next) = self.wrapped(this)?;
+                self.call(next, iterator, &[], budget)
+            }
+            IteratorFn::WrapReturn => {
+                let (iterator, _) = self.wrapped(this)?;
+                let return_key = self.key(b"return")?;
+                let method = self.get_method(iterator, return_key, budget)?;
+                if method == Value::Undefined {
+                    return self.iter_result(Value::Undefined, true);
+                }
+                self.call(method, iterator, &[], budget)
+            }
+            IteratorFn::ToArray => {
+                let o = self.require_object(this, b"Iterator.prototype.toArray called on non-object")?;
+                let next = self.direct_next(o, budget)?;
+                let base = self.roots.len();
+                self.roots.push(next);
+                let result = self.iterator_to_array(this, next, budget);
+                self.roots.truncate(base);
+                result
+            }
+            IteratorFn::Map | IteratorFn::Filter | IteratorFn::FlatMap => {
+                let o = self.require_object(this, b"Iterator helper called on non-object")?;
+                let callback = argument(arguments, 0);
+                if !convert::is_callable(&self.heap, callback) {
+                    let error = self.error(ErrorKind::Type, b"Iterator helper's argument is not a function");
+                    return Err(self.close_with(this, error, budget));
+                }
+                let next = self.direct_next(o, budget)?;
+                let step = match f {
+                    IteratorFn::Map => Step::Map(callback, 0),
+                    IteratorFn::Filter => Step::Filter(callback, 0),
+                    _ => Step::FlatMap(callback, 0, Value::Undefined, Value::Undefined),
+                };
+                self.make_helper(this, next, step)
+            }
+            IteratorFn::Take | IteratorFn::Drop => {
+                let o = self.require_object(this, b"Iterator helper called on non-object")?;
+                let limit = match self.to_number(argument(arguments, 0), budget) {
+                    Ok(bits) => bits,
+                    Err(abrupt) => return Err(self.close_with(this, abrupt, budget)),
+                };
+                if value::is_nan(limit) {
+                    let error = self.error(ErrorKind::Range, b"Iterator limit must be a number");
+                    return Err(self.close_with(this, error, budget));
+                }
+                let integer = crate::number::integer_or_infinity(limit);
+                if integer & value::SIGN_BIT != 0 {
+                    let error = self.error(ErrorKind::Range, b"Iterator limit must not be negative");
+                    return Err(self.close_with(this, error, budget));
+                }
+                let count = if value::is_finite(integer) {
+                    match value::to_i64_exact(integer) {
+                        Some(n) => Some(if n < 0 { 0 } else { n as u64 }),
+                        None => Some(u64::MAX),
+                    }
+                } else {
+                    None
+                };
+                let next = self.direct_next(o, budget)?;
+                let step = if f == IteratorFn::Take { Step::Take(count) } else { Step::Drop(count) };
+                self.make_helper(this, next, step)
+            }
+            IteratorFn::Every | IteratorFn::Find | IteratorFn::ForEach | IteratorFn::Any | IteratorFn::Reduce => {
+                let o = self.require_object(this, b"Iterator method called on non-object")?;
+                let callback = argument(arguments, 0);
+                if !convert::is_callable(&self.heap, callback) {
+                    let error = self.error(ErrorKind::Type, b"Iterator method's argument is not a function");
+                    return Err(self.close_with(this, error, budget));
+                }
+                let next = self.direct_next(o, budget)?;
+                let base = self.roots.len();
+                self.roots.push(next);
+                let result = if f == IteratorFn::Reduce {
+                    let initial = if arguments.len() >= 2 { Some(argument(arguments, 1)) } else { None };
+                    self.iterator_reduce(this, next, callback, initial, budget)
+                } else {
+                    self.iterator_test(f, this, next, callback, budget)
+                };
+                self.roots.truncate(base);
+                result
+            }
+        }
+    }
+
+    /// GetIteratorDirect (§7.4.2): the iterator's next method.
+    fn direct_next(&mut self, o: Ref, budget: u32) -> Completion<Value> {
+        let next_key = self.key(b"next")?;
+        self.get(o, next_key, Value::Object(o), budget)
+    }
+
+    /// GetIteratorFlattenable (§7.4.13): [iterator, next].
+    fn iterator_flattenable(&mut self, value: Value, primitives: Primitives, budget: u32) -> Completion<(Value, Value)> {
+        if !value.is_object() {
+            if primitives == Primitives::Reject {
+                return Err(self.error(ErrorKind::Type, b"Iterator.prototype.flatMap's mapper returned a non-object"));
+            }
+            let Value::String(_) = value else {
+                return Err(self.error(ErrorKind::Type, b"Iterator.from's argument is not an object or a string"));
+            };
+        }
+        let key = symbol_key(self.intrinsic(Intrinsic::SymbolIterator))?;
+        let method = self.get_method(value, key, budget)?;
+        let iterator = if method == Value::Undefined { value } else { self.call(method, value, &[], budget)? };
+        let Value::Object(i) = iterator else {
+            return Err(self.error(ErrorKind::Type, b"Result of the Symbol.iterator method is not an object"));
+        };
+        let base = self.roots.len();
+        self.roots.push(iterator);
+        let next = self.direct_next(i, budget);
+        self.roots.truncate(base);
+        Ok((iterator, next?))
+    }
+
+    /// Iterator.from (§27.1.3.2.2).
+    fn iterator_from_value(&mut self, value: Value, budget: u32) -> Completion<Value> {
+        let (iterator, next) = self.iterator_flattenable(value, Primitives::IterateStrings, budget)?;
+        let base = self.roots.len();
+        self.roots.push(iterator);
+        self.roots.push(next);
+        let constructor = self.intrinsic(Intrinsic::Iterator);
+        let has_instance = self.ordinary_has_instance(constructor, iterator, budget);
+        self.roots.truncate(base);
+        if has_instance? {
+            return Ok(iterator);
+        }
+        let prototype = self.intrinsic(Intrinsic::WrapForValidIteratorPrototype);
+        let wrapper = self.object(Kind::WrapForValid(iterator, next), prototype)?;
+        Ok(Value::Object(wrapper))
+    }
+
+    /// Iterator.concat (§27.1.3.2.1): checks each item and reads its open method now.
+    fn iterator_concat(&mut self, items: &[Value], budget: u32) -> Completion<Value> {
+        let key = symbol_key(self.intrinsic(Intrinsic::SymbolIterator))?;
+        let base = self.roots.len();
+        let mut iterables: Vec<(Value, Value)> = Vec::new();
+        for &item in items {
+            if !item.is_object() {
+                self.roots.truncate(base);
+                return Err(self.error(ErrorKind::Type, b"Iterator.concat's argument is not an object"));
+            }
+            let method = match self.get_method(item, key, budget) {
+                Ok(method) => method,
+                Err(abrupt) => {
+                    self.roots.truncate(base);
+                    return Err(abrupt);
+                }
+            };
+            if method == Value::Undefined {
+                self.roots.truncate(base);
+                return Err(self.error(ErrorKind::Type, b"Iterator.concat's argument is not iterable"));
+            }
+            self.roots.push(method);
+            iterables.push((method, item));
+        }
+        let result = self.make_helper(Value::Undefined, Value::Undefined, Step::Concat(iterables, 0, Value::Undefined, Value::Undefined));
+        self.roots.truncate(base);
+        result
+    }
+
+    /// CreateIteratorFromClosure for an Iterator Helper, in its suspended-start state.
+    fn make_helper(&mut self, iterator: Value, next: Value, step: Step) -> Completion<Value> {
+        let prototype = self.intrinsic(Intrinsic::IteratorHelperPrototype);
+        let helper = Helper { state: State::SuspendedStart, iterator, next, step };
+        let o = self.object(Kind::IteratorHelper(helper), prototype)?;
+        Ok(Value::Object(o))
+    }
+
+    /// A wrapper's [[Iterated]] (§27.1.3.2.2.1), or a TypeError.
+    fn wrapped(&mut self, this: Value) -> Completion<(Value, Value)> {
+        if let Value::Object(o) = this {
+            if let Some(object) = self.heap.object(o) {
+                if let Kind::WrapForValid(iterator, next) = object.kind {
+                    return Ok((iterator, next));
+                }
+            }
+        }
+        Err(self.error(ErrorKind::Type, b"this is not a wrapped iterator"))
+    }
+
+    /// An Iterator Helper's object and state (GeneratorValidate with the brand "Iterator Helper", §27.5.3.2).
+    fn helper_state(&mut self, this: Value) -> Completion<(Ref, State)> {
+        if let Value::Object(o) = this {
+            if let Some(object) = self.heap.object(o) {
+                if let Kind::IteratorHelper(helper) = &object.kind {
+                    return Ok((o, helper.state));
+                }
+            }
+        }
+        Err(self.error(ErrorKind::Type, b"this is not an Iterator Helper"))
+    }
+
+    fn set_helper_state(&mut self, o: Ref, state: State) -> Completion<()> {
+        match self.heap.object_mut(o) {
+            Some(object) => match &mut object.kind {
+                Kind::IteratorHelper(helper) => {
+                    helper.state = state;
+                    Ok(())
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// %IteratorHelperPrototype%.next (§27.1.2.1.1): GeneratorResume.
+    fn helper_next(&mut self, this: Value, budget: u32) -> Completion<Value> {
+        let (o, state) = self.helper_state(this)?;
+        if state == State::Executing {
+            return Err(self.error(ErrorKind::Type, b"Iterator Helper is already running"));
+        }
+        if state == State::Completed {
+            return self.iter_result(Value::Undefined, true);
+        }
+        self.set_helper_state(o, State::Executing)?;
+        match self.helper_step(o, budget) {
+            Ok(Stop::Yield(value)) => {
+                self.set_helper_state(o, State::SuspendedYield)?;
+                self.iter_result(value, false)
+            }
+            Ok(Stop::Return) => {
+                self.set_helper_state(o, State::Completed)?;
+                self.iter_result(Value::Undefined, true)
+            }
+            Err(abrupt) => {
+                self.set_helper_state(o, State::Completed)?;
+                Err(abrupt)
+            }
+        }
+    }
+
+    /// %IteratorHelperPrototype%.return (§27.1.2.1.2): closes the underlying iterators unstarted, or resumes the
+    /// closure at its Yield with a return completion, which closes what it has open.
+    fn helper_return(&mut self, this: Value, budget: u32) -> Completion<Value> {
+        let (o, state) = self.helper_state(this)?;
+        if state == State::SuspendedStart {
+            self.set_helper_state(o, State::Completed)?;
+            let (iterator, _, _, _) = self.helper_iterators(o)?;
+            if iterator != Value::Undefined {
+                self.iterator_close(iterator, budget)?;
+            }
+            return self.iter_result(Value::Undefined, true);
+        }
+        if state == State::Executing {
+            return Err(self.error(ErrorKind::Type, b"Iterator Helper is already running"));
+        }
+        if state == State::Completed {
+            return self.iter_result(Value::Undefined, true);
+        }
+        self.set_helper_state(o, State::Executing)?;
+        let (iterator, inner, flat, _) = self.helper_iterators(o)?;
+        let closed = if flat {
+            // flatMap: close the inner iterator, then the underlying one; a throw from the first closes the
+            // underlying iterator with it.
+            match self.iterator_close(inner, budget) {
+                Ok(()) => self.iterator_close(iterator, budget),
+                Err(abrupt) => Err(self.close_with(iterator, abrupt, budget)),
+            }
+        } else if iterator != Value::Undefined {
+            self.iterator_close(iterator, budget)
+        } else {
+            self.iterator_close(inner, budget)
+        };
+        self.set_helper_state(o, State::Completed)?;
+        closed?;
+        self.iter_result(Value::Undefined, true)
+    }
+
+    /// A helper's underlying iterator, its inner iterator (flatMap's or concat's, else undefined), whether it is
+    /// a flatMap, and the inner next method.
+    fn helper_iterators(&mut self, o: Ref) -> Completion<(Value, Value, bool, Value)> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::IteratorHelper(helper) => Ok(match &helper.step {
+                    Step::FlatMap(_, _, inner, inner_next) => (helper.iterator, *inner, true, *inner_next),
+                    Step::Concat(_, _, inner, inner_next) => (helper.iterator, *inner, false, *inner_next),
+                    _ => (helper.iterator, Value::Undefined, false, Value::Undefined),
+                }),
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// A copy of a helper's step, for reading.
+    fn helper_step_kind(&mut self, o: Ref) -> Completion<(Value, Value, StepKind)> {
+        match self.heap.object(o) {
+            Some(object) => match &object.kind {
+                Kind::IteratorHelper(helper) => {
+                    let kind = match &helper.step {
+                        Step::Map(f, counter) => StepKind::Map(*f, *counter),
+                        Step::Filter(f, counter) => StepKind::Filter(*f, *counter),
+                        Step::Take(remaining) => StepKind::Take(*remaining),
+                        Step::Drop(remaining) => StepKind::Drop(*remaining),
+                        Step::FlatMap(f, counter, inner, inner_next) => StepKind::FlatMap(*f, *counter, *inner, *inner_next),
+                        Step::Concat(iterables, index, inner, inner_next) => {
+                            let open = match iterables.get(*index) {
+                                Some(&(method, item)) => Some((method, item)),
+                                None => None,
+                            };
+                            StepKind::Concat(open, *inner, *inner_next)
+                        }
+                    };
+                    Ok((helper.iterator, helper.next, kind))
+                }
+                _ => Err(Abrupt::Defect),
+            },
+            None => Err(Abrupt::Defect),
+        }
+    }
+
+    /// Changes a helper's step as `change` says.
+    fn update_step(&mut self, o: Ref, change: Change) -> Completion<()> {
+        let Some(object) = self.heap.object_mut(o) else { return Err(Abrupt::Defect) };
+        let Kind::IteratorHelper(helper) = &mut object.kind else { return Err(Abrupt::Defect) };
+        match (&mut helper.step, change) {
+            (Step::Map(_, counter), Change::Count) | (Step::Filter(_, counter), Change::Count)
+            | (Step::FlatMap(_, counter, _, _), Change::Count) => {
+                *counter = counter.saturating_add(1);
+            }
+            (Step::Take(remaining), Change::Remaining(left)) | (Step::Drop(remaining), Change::Remaining(left)) => {
+                *remaining = left;
+            }
+            (Step::FlatMap(_, _, inner, inner_next), Change::Inner(i, n)) => {
+                *inner = i;
+                *inner_next = n;
+            }
+            (Step::Concat(_, index, inner, inner_next), Change::Opened(i, n)) => {
+                *index = index.saturating_add(1);
+                *inner = i;
+                *inner_next = n;
+            }
+            (Step::Concat(_, _, inner, inner_next), Change::Inner(i, n)) => {
+                *inner = i;
+                *inner_next = n;
+            }
+            _ => return Err(Abrupt::Defect),
+        }
+        Ok(())
+    }
+
+    /// Runs a helper's closure from where it stopped to its next Yield or its return.
+    fn helper_step(&mut self, o: Ref, budget: u32) -> Completion<Stop> {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            self.charge(1)?;
+            let (iterator, next, kind) = self.helper_step_kind(o)?;
+            match kind {
+                StepKind::Map(mapper, counter) => {
+                    let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(Stop::Return) };
+                    let mapped = match self.call(mapper, Value::Undefined, &[value, Value::Number(value::from_u64(counter))], budget) {
+                        Ok(mapped) => mapped,
+                        Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                    };
+                    self.update_step(o, Change::Count)?;
+                    return Ok(Stop::Yield(mapped));
+                }
+                StepKind::Filter(predicate, counter) => {
+                    let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(Stop::Return) };
+                    let base = self.roots.len();
+                    self.roots.push(value);
+                    let selected = self.call(predicate, Value::Undefined, &[value, Value::Number(value::from_u64(counter))], budget);
+                    self.roots.truncate(base);
+                    let selected = match selected {
+                        Ok(selected) => selected,
+                        Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                    };
+                    self.update_step(o, Change::Count)?;
+                    if convert::to_boolean(&self.heap, selected) {
+                        return Ok(Stop::Yield(value));
+                    }
+                }
+                StepKind::Take(remaining) => {
+                    if remaining == Some(0) {
+                        self.iterator_close(iterator, budget)?;
+                        return Ok(Stop::Return);
+                    }
+                    if let Some(left) = remaining {
+                        self.update_step(o, Change::Remaining(Some(left.saturating_sub(1))))?;
+                    }
+                    let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(Stop::Return) };
+                    return Ok(Stop::Yield(value));
+                }
+                StepKind::Drop(remaining) => {
+                    if remaining == Some(0) {
+                        let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(Stop::Return) };
+                        return Ok(Stop::Yield(value));
+                    }
+                    if let Some(left) = remaining {
+                        self.update_step(o, Change::Remaining(Some(left.saturating_sub(1))))?;
+                    }
+                    if !self.iterator_step_more(iterator, next, budget)? {
+                        return Ok(Stop::Return);
+                    }
+                }
+                StepKind::FlatMap(mapper, counter, inner, inner_next) => {
+                    if inner != Value::Undefined {
+                        match self.iterator_step(inner, inner_next, budget) {
+                            Ok(Some(value)) => return Ok(Stop::Yield(value)),
+                            Ok(None) => self.update_step(o, Change::Inner(Value::Undefined, Value::Undefined))?,
+                            Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                        }
+                    } else {
+                        let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(Stop::Return) };
+                        let mapped = match self.call(mapper, Value::Undefined, &[value, Value::Number(value::from_u64(counter))], budget) {
+                            Ok(mapped) => mapped,
+                            Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                        };
+                        self.update_step(o, Change::Count)?;
+                        let base = self.roots.len();
+                        self.roots.push(mapped);
+                        let opened = self.iterator_flattenable(mapped, Primitives::Reject, budget);
+                        self.roots.truncate(base);
+                        match opened {
+                            Ok((i, n)) => self.update_step(o, Change::Inner(i, n))?,
+                            Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+                        }
+                    }
+                }
+                StepKind::Concat(open, inner, inner_next) => {
+                    if inner != Value::Undefined {
+                        match self.iterator_step(inner, inner_next, budget)? {
+                            Some(value) => return Ok(Stop::Yield(value)),
+                            None => self.update_step(o, Change::Inner(Value::Undefined, Value::Undefined))?,
+                        }
+                    } else {
+                        let Some((method, item)) = open else { return Ok(Stop::Return) };
+                        let opened = self.call(method, item, &[], budget)?;
+                        let Value::Object(i) = opened else {
+                            return Err(self.error(ErrorKind::Type, b"Result of the Symbol.iterator method is not an object"));
+                        };
+                        self.update_step(o, Change::Opened(opened, Value::Undefined))?;
+                        let n = self.direct_next(i, budget)?;
+                        self.update_step(o, Change::Inner(opened, n))?;
+                    }
+                }
+            }
+            steps += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// IteratorStep (§7.4.6) without reading the value: whether the iterator gave a result before it was done.
+    fn iterator_step_more(&mut self, iterator: Value, next: Value, budget: u32) -> Completion<bool> {
+        let result = self.call(next, iterator, &[], budget)?;
+        let Value::Object(r) = result else {
+            return Err(self.error(ErrorKind::Type, b"Iterator result is not an object"));
+        };
+        let done_key = self.key(b"done")?;
+        let done = self.get(r, done_key, result, budget)?;
+        Ok(!convert::to_boolean(&self.heap, done))
+    }
+
+    /// Iterator.prototype.toArray (§27.1.4.12).
+    fn iterator_to_array(&mut self, iterator: Value, next: Value, budget: u32) -> Completion<Value> {
+        let array = self.create_array_from_list(&[], budget)?;
+        let Value::Object(a) = array else { return Err(Abrupt::Defect) };
+        let base = self.roots.len();
+        self.roots.push(array);
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            if let Err(abrupt) = self.charge(1) {
+                self.roots.truncate(base);
+                return Err(abrupt);
+            }
+            match self.iterator_step(iterator, next, budget) {
+                Ok(Some(value)) => {
+                    if let Err(abrupt) = self.append(a, value, budget) {
+                        self.roots.truncate(base);
+                        return Err(abrupt);
+                    }
+                }
+                Ok(None) => {
+                    self.roots.truncate(base);
+                    return Ok(array);
+                }
+                Err(abrupt) => {
+                    self.roots.truncate(base);
+                    return Err(abrupt);
+                }
+            }
+            steps += 1;
+        }
+        self.roots.truncate(base);
+        Err(Abrupt::Fuel)
+    }
+
+    /// Iterator.prototype.every, find, forEach and some (§27.1.4.3, .5, .7, .10).
+    fn iterator_test(&mut self, f: IteratorFn, iterator: Value, next: Value, callback: Value, budget: u32) -> Completion<Value> {
+        let mut counter: u64 = 0;
+        while counter < crate::run::MAX_TICKS {
+            self.charge(1)?;
+            let Some(value) = self.iterator_step(iterator, next, budget)? else {
+                return Ok(match f {
+                    IteratorFn::Every => Value::Boolean(true),
+                    IteratorFn::Any => Value::Boolean(false),
+                    _ => Value::Undefined,
+                });
+            };
+            let base = self.roots.len();
+            self.roots.push(value);
+            let result = self.call(callback, Value::Undefined, &[value, Value::Number(value::from_u64(counter))], budget);
+            self.roots.truncate(base);
+            let result = match result {
+                Ok(result) => result,
+                Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+            };
+            let truthy = convert::to_boolean(&self.heap, result);
+            match f {
+                IteratorFn::Every => {
+                    if !truthy {
+                        self.iterator_close(iterator, budget)?;
+                        return Ok(Value::Boolean(false));
+                    }
+                }
+                IteratorFn::Any => {
+                    if truthy {
+                        self.iterator_close(iterator, budget)?;
+                        return Ok(Value::Boolean(true));
+                    }
+                }
+                IteratorFn::Find => {
+                    if truthy {
+                        self.roots.push(value);
+                        let closed = self.iterator_close(iterator, budget);
+                        self.roots.truncate(base);
+                        closed?;
+                        return Ok(value);
+                    }
+                }
+                _ => {}
+            }
+            counter += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// Iterator.prototype.reduce (§27.1.4.9).
+    fn iterator_reduce(&mut self, iterator: Value, next: Value, reducer: Value, initial: Option<Value>, budget: u32)
+        -> Completion<Value>
+    {
+        let (mut accumulator, mut counter) = match initial {
+            Some(value) => (value, 0),
+            None => match self.iterator_step(iterator, next, budget)? {
+                Some(value) => (value, 1),
+                None => return Err(self.error(ErrorKind::Type, b"Reduce of an empty iterator with no initial value")),
+            },
+        };
+        let slot = self.roots.len();
+        self.roots.push(accumulator);
+        let result = self.reduce_from(iterator, next, reducer, &mut accumulator, &mut counter, slot, budget);
+        self.roots.truncate(slot);
+        result?;
+        Ok(accumulator)
+    }
+
+    fn reduce_from(&mut self, iterator: Value, next: Value, reducer: Value, accumulator: &mut Value, counter: &mut u64,
+        slot: usize, budget: u32) -> Completion<()>
+    {
+        let mut steps: u64 = 0;
+        while steps < crate::run::MAX_TICKS {
+            self.charge(1)?;
+            let Some(value) = self.iterator_step(iterator, next, budget)? else { return Ok(()) };
+            let base = self.roots.len();
+            self.roots.push(value);
+            let result = self.call(reducer, Value::Undefined, &[*accumulator, value, Value::Number(value::from_u64(*counter))], budget);
+            self.roots.truncate(base);
+            match result {
+                Ok(result) => {
+                    *accumulator = result;
+                    if let Some(root) = self.roots.get_mut(slot) {
+                        *root = result;
+                    }
+                }
+                Err(abrupt) => return Err(self.close_with(iterator, abrupt, budget)),
+            }
+            *counter = counter.saturating_add(1);
+            steps += 1;
+        }
+        Err(Abrupt::Fuel)
+    }
+
+    /// SetterThatIgnoresPrototypeProperties (§7.3.37) with %Iterator.prototype% as its home.
+    fn set_ignoring_prototype(&mut self, this: Value, key: crate::atom::Key, value: Value, budget: u32) -> Completion<()> {
+        let Value::Object(o) = this else {
+            return Err(self.error(ErrorKind::Type, b"Cannot set a property of a non-object"));
+        };
+        if this == self.intrinsic(Intrinsic::IteratorPrototype) {
+            return Err(self.error(ErrorKind::Type, b"Cannot assign to a read only property of Iterator.prototype"));
+        }
+        match self.get_own_property(o, key, budget)? {
+            None => self.create_data_property_or_throw(o, key, value, budget),
+            Some(_) => self.set_or_throw(o, key, value, budget),
+        }
+    }
+}
+
+/// A helper's step as read for one round of `helper_step`; concat's is the iterable it would open next.
+#[derive(Clone, Copy)]
+enum StepKind {
+    Map(Value, u64),
+    Filter(Value, u64),
+    Take(Option<u64>),
+    Drop(Option<u64>),
+    FlatMap(Value, u64, Value, Value),
+    Concat(Option<(Value, Value)>, Value, Value),
+}
+
+/// A change to a helper's step.
+#[derive(Clone, Copy)]
+enum Change {
+    Count,
+    Remaining(Option<u64>),
+    Inner(Value, Value),
+    Opened(Value, Value),
+}
