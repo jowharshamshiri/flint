@@ -220,13 +220,10 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
     };
     let mut last_space = true;
     collect(ctx, id, &mut ifc, &mut last_space, 0);
-    shape(ctx, &mut ifc);
     let container = ctx.style(id).clone();
     let rtl = container.rtl;
-    ifc.levels = if any_rtl(&ifc.text) || rtl { ctx.fonts.levels(&ifc.text, rtl) } else { zeros(ifc.text.len()) };
-    while ifc.levels.len() < ifc.text.len() {
-        ifc.levels.push(0);
-    }
+    resolve_levels(ctx, &mut ifc, rtl);
+    shape(ctx, &mut ifc);
     let strut_metrics = style_metrics(ctx.fonts, &container);
     let (strut_a, strut_d) = leading_box(&strut_metrics, &container);
     let left = cb.x;
@@ -317,6 +314,14 @@ fn zeros(n: usize) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     v.resize(n, 0);
     v
+}
+
+/// The bidi embedding level of each code point of the paragraph (UAX #9), whose base direction is rtl or not.
+fn resolve_levels<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, rtl: bool) {
+    ifc.levels = if any_rtl(&ifc.text) || rtl { ctx.fonts.levels(&ifc.text, rtl) } else { zeros(ifc.text.len()) };
+    while ifc.levels.len() < ifc.text.len() {
+        ifc.levels.push(0);
+    }
 }
 
 /// Whether the text has a code point of a right-to-left script or a bidi control.
@@ -500,8 +505,10 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
                 let mut i = start.saturating_add(1);
                 while i <= end {
                     let face = if i < end { ctx.fonts.select(&req, ifc.ch(i)) } else { run_face };
-                    if i == end || face.0 != run_face.0 {
-                        let glyphs = ctx.fonts.shape(run_face, s.font_size, ifc.span(run_start, i), s.rtl, &s.font_features, &s.lang);
+                    // A run is one face at one bidi level, shaped in its level's direction (UAX #9: odd is rtl).
+                    if i == end || face.0 != run_face.0 || ifc.level(i) != ifc.level(run_start) {
+                        let rtl_run = ifc.level(run_start) % 2 == 1;
+                        let glyphs = ctx.fonts.shape(run_face, s.font_size, ifc.span(run_start, i), rtl_run, &s.font_features, &s.lang);
                         for g in glyphs.iter() {
                             let index = run_start.saturating_add(g.cluster);
                             // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its
@@ -618,8 +625,8 @@ fn wraps_between<F: Fonts + Drop>(ctx: &Ctx<F>, a: BoxId, b: BoxId) -> bool {
 enum Piece {
     /// Paragraph indices `a..b` of a text item, starting `x` from the line's start.
     Text { owner: BoxId, a: usize, b: usize, x: i32, w: i32 },
-    /// An atomic inline, its margin box `w` wide.
-    Atomic { id: BoxId, x: i32, w: i32 },
+    /// An atomic inline at paragraph index `at` (its U+FFFC), its margin box `w` wide.
+    Atomic { id: BoxId, at: usize, x: i32, w: i32 },
     /// The start and end edges of an inline box.
     Open { id: BoxId, x: i32, w: i32 },
     Close { id: BoxId, x: i32, w: i32 },
@@ -801,7 +808,7 @@ fn build_line<F: Fonts + Drop>(
                     }
                     return wrap_at(out, last_break, x, item, index);
                 }
-                out.pieces.push(Piece::Atomic { id, x, w });
+                out.pieces.push(Piece::Atomic { id, at: index, x, w });
                 x = geom::add(x, w);
                 out.has_content = true;
                 if x > room && last_break.is_none() {
@@ -1301,7 +1308,10 @@ fn finish_line<F: Fonts + Drop>(
                 let m = style_metrics(ctx.fonts, &s);
                 let base_y = geom::add(baseline, sh);
                 let mut glyphs: Vec<PlacedGlyph> = Vec::new();
-                // Pen positions: each code point's advance in logical order; glyphs at their cluster's pen.
+                // Pen positions: each code point's advance in logical order; glyphs at their cluster's pen. In a
+                // piece of odd bidi level the code points run from right to left: the first ends at the piece's
+                // right edge.
+                let odd = ifc.level(a) % 2 == 1;
                 let mut pen: Vec<i32> = Vec::new();
                 let mut acc: i64 = px as i64;
                 let mut j = a;
@@ -1317,6 +1327,19 @@ fn finish_line<F: Fonts + Drop>(
                         extra_x = extra_x.saturating_add(add);
                     }
                     j += 1;
+                }
+                if odd {
+                    // Mirror each code point's extent within the piece: [p, q) becomes [start + end - q, ...).
+                    let start = px as i64;
+                    let total = acc;
+                    let mut mirrored: Vec<i32> = Vec::new();
+                    let mut mi = 0;
+                    while mi < pen.len() {
+                        let next = if mi + 1 < pen.len() { geom::at(&pen, mi + 1) as i64 } else { total };
+                        mirrored.push(geom::clamp(start.saturating_add(total).saturating_sub(next)));
+                        mi += 1;
+                    }
+                    pen = mirrored;
                 }
                 // Within a cluster, glyphs follow one another from the cluster's pen.
                 let mut last_index = usize::MAX;
@@ -1496,14 +1519,10 @@ fn shift_for(v: &VerticalAlign, parent: i32, pm: &Metrics, parent_size: i32, _m:
 
 /// Reorders the line's pieces visually by their bidi levels (UAX #9 L2), recomputing their positions.
 fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>) {
-    let mut max_level: u8 = 0;
+    let levels0 = piece_levels(ifc, pieces);
     let mut levels: Vec<u8> = Vec::new();
-    for p in pieces.iter() {
-        let lv = match *p {
-            Piece::Text { a, .. } => ifc.level(a),
-            Piece::Atomic { .. } => 0,
-            _ => 0,
-        };
+    let mut max_level: u8 = 0;
+    for &lv in levels0.iter() {
         levels.push(lv);
         if lv > max_level {
             max_level = lv;
@@ -1550,13 +1569,76 @@ fn reorder(ifc: &Ifc, pieces: &mut Vec<Piece>) {
     for p in pieces.iter_mut() {
         let (moved, w) = match *p {
             Piece::Text { owner, a, b, w, .. } => (Piece::Text { owner, a, b, x, w }, w),
-            Piece::Atomic { id, w, .. } => (Piece::Atomic { id, x, w }, w),
+            Piece::Atomic { id, at, w, .. } => (Piece::Atomic { id, at, x, w }, w),
             Piece::Open { id, w, .. } => (Piece::Open { id, x, w }, w),
             Piece::Close { id, w, .. } => (Piece::Close { id, x, w }, w),
         };
         *p = moved;
         x = geom::add(x, w);
     }
+}
+
+/// The bidi level of each of a line's pieces: text its first code point's, an atomic inline its U+FFFC's, and an
+/// inline box's edges, which are no characters, that of the content they border: a start edge the next piece's,
+/// an end edge the previous one's, so that a box's edges never split a run of one level.
+fn piece_levels(ifc: &Ifc, pieces: &[Piece]) -> Vec<u8> {
+    let mut content: Vec<Option<u8>> = Vec::new();
+    for p in pieces.iter() {
+        content.push(match *p {
+            Piece::Text { a, .. } => Some(ifc.level(a)),
+            Piece::Atomic { at, .. } => Some(ifc.level(at)),
+            _ => None,
+        });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let own = match content.get(i) {
+            Some(Some(l)) => Some(*l),
+            _ => None,
+        };
+        let opens = match pieces.get(i) {
+            Some(Piece::Open { .. }) => true,
+            _ => false,
+        };
+        let next = first_level(&content, i, true);
+        let previous = first_level(&content, i, false);
+        let level = match own {
+            Some(l) => l,
+            None => {
+                let (near, far) = if opens { (next, previous) } else { (previous, next) };
+                match near {
+                    Some(l) => l,
+                    None => far.unwrap_or(0),
+                }
+            }
+        };
+        out.push(level);
+        i += 1;
+    }
+    out
+}
+
+/// The level of the nearest piece with content after (or before) index `i`.
+fn first_level(content: &[Option<u8>], i: usize, after: bool) -> Option<u8> {
+    if after {
+        let mut j = i.saturating_add(1);
+        'ahead: while j < content.len() {
+            if let Some(Some(l)) = content.get(j) {
+                return Some(*l);
+            }
+            j += 1;
+        }
+    } else {
+        let mut j = if i < content.len() { i } else { content.len() };
+        'behind: while j > 0 {
+            j -= 1;
+            if let Some(Some(l)) = content.get(j) {
+                return Some(*l);
+            }
+        }
+    }
+    None
 }
 
 fn level_at(levels: &[u8], i: usize) -> u8 {
@@ -1585,6 +1667,8 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     };
     let mut last_space = true;
     collect(ctx, id, &mut ifc, &mut last_space, 0);
+    let rtl = ctx.style(id).rtl;
+    resolve_levels(ctx, &mut ifc, rtl);
     shape(ctx, &mut ifc);
     let mut min: i64 = 0;
     let mut max: i64 = 0;
