@@ -6,13 +6,15 @@ Runs native/codec's helper directly, outside the launcher's sandbox (the sandbox
 --self-test), with the folder of FONT, one of the bundled fonts, as its fonts folder, and speaks its frames. WPT_FILE is any file of the WPT
 snapshot, which locates its root: its images and fonts are the inputs, and each expectation comes from somewhere
 other than the libraries under test: PNG pixels from this file's own PNG decoder, JPEG sizes from the file's frame
-header, Ahem's glyphs from its design (every glyph a square of 1 em, 0.8 em above the baseline and 0.2 em below),
+header, tagged images' sRGB values from CSS Color 4's conversions and from what the tag does (a profile that swaps red
+and green), Ahem's glyphs from its design (every glyph a square of 1 em, 0.8 em above the baseline and 0.2 em below),
 and bidi levels from UAX #9's rules.
 """
 
 import base64
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -170,13 +172,48 @@ def premultiplied(rgba):
     return bytes(out)
 
 
-def png_of(width, height, rgba):
-    """A straight RGBA8 image as a PNG, filter 0, for the encoder's round trip and the limit cases."""
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+def png_of(width, height, rgba, tags=b""):
+    """A straight RGBA8 image as a PNG, filter 0, for the encoder's round trip, the limit cases and the color tags:
+    `tags`, chunks that go before its pixels."""
     raw = b"".join(b"\x00" + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + tags +
             chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+# --- CSS Color 4's conversions (§10.8's sample code), independent of Little CMS. ------------------------------------
+
+def srgb_encode(c):
+    c = min(max(c, 0.0), 1.0)
+    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
+
+def srgb_decode(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def multiply(m, v):
+    return [sum(m[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+P3_TO_XYZ = [[608311 / 1250200, 189793 / 714400, 198249 / 1000160],
+             [35783 / 156275, 247089 / 357200, 198249 / 2500400],
+             [0 / 1, 32229 / 714400, 5220557 / 5000800]]
+XYZ_TO_SRGB = [[12831 / 3959, -329 / 214, -1974 / 3959],
+               [-851781 / 878810, 1648619 / 878810, 36519 / 878810],
+               [705 / 12673, -2585 / 12673, 705 / 667]]
+
+
+def p3_linear_to_srgb8(linear):
+    """Linear-light Display P3 RGB as sRGB8, out-of-gamut values clipped."""
+    return [round(255 * srgb_encode(c)) for c in multiply(XYZ_TO_SRGB, multiply(P3_TO_XYZ, linear))]
+
+
+def near(a, b, tolerance):
+    return len(a) == len(b) and all(abs(x - y) <= tolerance for x, y in zip(a, b))
 
 
 def jpeg_size(data):
@@ -193,6 +230,91 @@ def jpeg_size(data):
 
 def b64(data):
     return base64.b64encode(data).decode()
+
+
+def color_management(helper, wpt):
+    """Tagged images are converted to sRGB, untagged and invalidly tagged ones left as they are (CSS Color 4 §4.2,
+    §4.3; PNG 3 §4.3's precedence: cICP, iCCP, sRGB, then gAMA and cHRM). Little CMS computes in 8 bits, so a
+    converted channel may differ from the exact value by 1."""
+    def decode(mime, data):
+        result, pixels = helper.job({"decodeImage": {"mime": mime, "bytes": b64(data)}})
+        return result, pixels
+
+    # Opaque pixels of every hue and level, and translucent ones.
+    width, height = 16, 16
+    rgba = bytearray()
+    for y in range(height):
+        for x in range(width):
+            rgba += bytes([x * 17, y * 17, (x * 7 + y * 11) % 256, 255 if y < 12 else 128])
+    rgba = bytes(rgba)
+    swapped = bytearray(rgba)
+    for i in range(0, len(swapped), 4):
+        swapped[i], swapped[i + 1] = rgba[i + 1], rgba[i]
+    profile = wpt("css/css-color/support/swapped.icc")
+
+    def iccp(body):
+        return chunk(b"iCCP", b"swapped\0\0" + zlib.compress(body))
+
+    # iCCP: a profile whose red and green colorants are sRGB's green and red swaps the channels; alpha stays.
+    result, pixels = decode("image/png", png_of(width, height, rgba, iccp(profile)))
+    check(near(pixels, premultiplied(bytes(swapped)), 1), "decodeImage: a PNG's iCCP profile converts it to sRGB")
+    _, pixels = decode("image/png", wpt("css/css-color/support/swap-990000-iCCP.png"))
+    check(near(pixels[:4], [0, 0x99, 0, 255], 1), "decodeImage: WPT's #990000 in the swapped profile is #009900")
+    # iCCP wins over sRGB.
+    _, pixels = decode("image/png", png_of(width, height, rgba, iccp(profile) + chunk(b"sRGB", b"\0")))
+    check(near(pixels, premultiplied(bytes(swapped)), 1), "decodeImage: iCCP takes precedence over sRGB")
+    # An invalid profile, or one of another color space (gray, for RGB pixels), leaves the image sRGB.
+    for body, what in [(b"not a profile" * 20, "an invalid"), (profile[:200], "a truncated")]:
+        result, pixels = decode("image/png", png_of(width, height, rgba, iccp(body)))
+        check(pixels == premultiplied(rgba), f"decodeImage: {what} iCCP profile leaves the PNG untagged")
+
+    # cICP: Display P3 (12) with sRGB's transfer (13), full range.
+    p3 = png_of(width, height, rgba, chunk(b"cICP", bytes([12, 13, 0, 1])))
+    _, pixels = decode("image/png", p3)
+    expected = bytearray()
+    for i in range(0, len(rgba), 4):
+        expected += bytes(p3_linear_to_srgb8([srgb_decode(c / 255) for c in rgba[i:i + 3]]) + [rgba[i + 3]])
+    check(near(pixels, premultiplied(bytes(expected)), 1), "decodeImage: cICP Display P3 converts to sRGB")
+    # cICP: BT.709 primaries in linear light (8).
+    _, pixels = decode("image/png", png_of(1, 1, bytes([128, 64, 0, 255]), chunk(b"cICP", bytes([1, 8, 0, 1]))))
+    check(near(pixels, [round(255 * srgb_encode(c / 255)) for c in (128, 64, 0)] + [255], 1),
+          "decodeImage: cICP linear light encodes as sRGB")
+    # cICP: sRGB in the narrow range 16–235 widens to the full range.
+    _, pixels = decode("image/png", png_of(1, 1, bytes([16, 235, 126, 255]), chunk(b"cICP", bytes([1, 13, 0, 0]))))
+    check(near(pixels, [0, 255, round((126 - 16) / 219 * 255), 255], 1), "decodeImage: cICP's narrow range widens")
+    # cICP wins over iCCP; cICP with a matrix (not RGB) is invalid, and the iCCP after it applies.
+    _, pixels = decode("image/png", png_of(width, height, rgba, chunk(b"cICP", bytes([1, 13, 0, 1])) + iccp(profile)))
+    check(pixels == premultiplied(rgba), "decodeImage: cICP takes precedence over iCCP")
+    _, pixels = decode("image/png", png_of(width, height, rgba, chunk(b"cICP", bytes([1, 13, 1, 1])) + iccp(profile)))
+    check(near(pixels, premultiplied(bytes(swapped)), 1), "decodeImage: a cICP of YCbCr is ignored")
+
+    # gAMA and cHRM: an exponent of 1 (linear light) and Display P3's chromaticities.
+    chrm = chunk(b"cHRM", struct.pack(">8I", 31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000))
+    _, pixels = decode("image/png", png_of(width, height, rgba, chunk(b"gAMA", struct.pack(">I", 100000)) + chrm))
+    expected = bytearray()
+    for i in range(0, len(rgba), 4):
+        expected += bytes(p3_linear_to_srgb8([c / 255 for c in rgba[i:i + 3]]) + [rgba[i + 3]])
+    check(near(pixels, premultiplied(bytes(expected)), 1), "decodeImage: gAMA and cHRM convert to sRGB")
+    # sRGB wins over gAMA; a gAMA of 45455 alone is PNG 3's mark of sRGB.
+    _, pixels = decode("image/png", png_of(width, height, rgba, chunk(b"sRGB", b"\0") +
+                                          chunk(b"gAMA", struct.pack(">I", 100000))))
+    check(pixels == premultiplied(rgba), "decodeImage: sRGB takes precedence over gAMA")
+    _, pixels = decode("image/png", png_of(width, height, rgba, chunk(b"gAMA", struct.pack(">I", 45455))))
+    check(pixels == premultiplied(rgba), "decodeImage: a gAMA of 45455 is sRGB")
+
+    # JPEG: an APP2 ICC_PROFILE marker after SOI.
+    jpeg = wpt("images/computer.jpg")
+    app2 = b"ICC_PROFILE\0\x01\x01" + profile
+    tagged = jpeg[:2] + b"\xff\xe2" + struct.pack(">H", len(app2) + 2) + app2 + jpeg[2:]
+    _, plain = decode("image/jpeg", jpeg)
+    result, pixels = decode("image/jpeg", tagged)
+    swapped_jpeg = bytearray(plain)
+    for i in range(0, len(plain), 4):
+        swapped_jpeg[i], swapped_jpeg[i + 1] = plain[i + 1], plain[i]
+    check("image" in result and near(pixels, swapped_jpeg, 1), "decodeImage: a JPEG's ICC profile converts it to sRGB")
+    bad = b"ICC_PROFILE\0\x01\x01" + b"not a profile" * 20
+    result, pixels = decode("image/jpeg", jpeg[:2] + b"\xff\xe2" + struct.pack(">H", len(bad) + 2) + bad + jpeg[2:])
+    check("image" in result and pixels == plain, "decodeImage: an invalid JPEG profile leaves the image untagged")
 
 
 def main():
@@ -248,6 +370,8 @@ def main():
     result, _ = helper.job({"decodeImage": {"mime": "image/jpeg", "bytes": b64(wpt("images/green.png"))}})
     check(result.get("error", {}).get("code") == "UNSUPPORTED", "decodeImage of a PNG as image/jpeg: UNSUPPORTED")
 
+    color_management(helper, wpt)
+
     # PNG encoding: premultiplied pixels in, a PNG whose straight pixels this file's decoder reads back.
     straight = bytes([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 255, 200, 100, 50, 64,
                       1, 2, 3, 255])
@@ -256,6 +380,14 @@ def main():
     check("png" in result and encoded[:8] == b"\x89PNG\r\n\x1a\n", "encodePng: a PNG")
     width, height, back = png_rgba(encoded)
     check((width, height) == (3, 2) and premultiplied(back) == pre, "encodePng: its pixels, premultiplied, are the input")
+    # A full 1280x720 screenshot that compresses as badly as a page can, every byte noise: the PNG still holds every
+    # pixel and stays within a stream's 32 MiB.
+    noise = premultiplied(random.Random(7).randbytes(1280 * 720 * 4))
+    result, encoded = helper.job({"encodePng": {"width": 1280, "height": 720, "bytes": b64(noise)}})
+    check("png" in result and len(encoded) <= 32 * 1024 * 1024, f"encodePng 1280x720 noise: a PNG within 32 MiB ({len(encoded)} bytes)")
+    width, height, back = png_rgba(encoded)
+    check((width, height) == (1280, 720) and premultiplied(back) == noise,
+          "encodePng 1280x720 noise: its pixels, premultiplied, are the input")
 
     # Fonts. Ahem, loaded from TrueType: every glyph is a square of 1 em, ascent 0.8 em, descent 0.2 em.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/Ahem.ttf"))}})
@@ -446,6 +578,29 @@ def main():
           "a shapeText script that is not four letters ends the helper")
     helper = Helper(helper_path, fonts)
     check(helper.close() == 0, "the end of input between frames ends the helper with 0")
+
+    # A frame's strings are read as JSON says: escapes stand for their characters, a backslash right before the
+    # closing quote among them. The feature tag below is four characters, a quote, a backslash, "a" and a backslash.
+    helper = Helper(helper_path, fonts)
+    helper.send_raw(b'{"v":1,"kind":"renderJob","id":"\\u0031","generation":"0","payload":{"shapeText":'
+                    b'{"fontId":"0","size":1024,"codePoints":[65],"direction":"ltr","language":"e\\u006e",'
+                    b'"features":[{"tag":"\\"\\\\a\\\\","value":1}]}}}')
+    reply = helper.frame()
+    check(reply is not None and reply["id"] == "1" and reply["payload"].get("ok") is True and
+          len(reply["payload"]["result"].get("glyphs", [])) == 1, "escaped strings in a frame read as their characters")
+    check(helper.close() == 0, "the helper goes on after a frame of escaped strings")
+
+    # Job bytes are canonical padded base64 alone: anything else, in any group, ends the helper.
+    for text, what in [("AAAA*AAAAAAA", "a byte outside the alphabet in a middle group"),
+                       ("AA==AAAAAAAA", "padding in a group before the last"),
+                       ("AAAAAAAAAAB=", "padding over bits that are not zero")]:
+        helper = Helper(helper_path, fonts)
+        helper.send("renderJob", {"encodePng": {"width": 2, "height": 1, "bytes": text}})
+        check(helper.frame() is None and helper.process.wait(timeout=10) == 2, f"job bytes with {what} end the helper")
+    helper = Helper(helper_path, fonts)
+    _, encoded = helper.job({"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}})
+    check(png_rgba(encoded)[2] == bytes(8), "canonical job bytes ending in padding decode")
+    helper.close()
 
     if FAILURES:
         print(f"{len(FAILURES)} failed")

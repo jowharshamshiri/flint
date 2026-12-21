@@ -105,30 +105,51 @@ void put_base64(struct text *t, const unsigned char *bytes, size_t n) {
   put(t, "\"", 1);
 }
 
-static int base64_value(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+') return 62;
-  if (c == '/') return 63;
-  return -1;
-}
+// Each byte's base64 value, or -1 for a byte outside the alphabet (and for '=', which only padding may be).
+static const signed char base64_values[256] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, -1, -1, -1, -1, -1, -1, -1, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1, -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1};
 
 bool base64_decode(const char *text, size_t n, unsigned char **out, size_t *length) {
   if (n % 4 != 0) return false;
   unsigned char *bytes = malloc(n / 4 * 3 + 1);
   if (bytes == NULL) return false;
+  const unsigned char *in = (const unsigned char *)text;
   size_t k = 0;
-  for (size_t i = 0; i < n; i += 4) {
+  // Every group but the last has no padding: four values, any of them -1 making the group's OR negative.
+  size_t whole = n >= 4 ? n - 4 : 0;
+  for (size_t i = 0; i < whole; i += 4) {
+    int a = base64_values[in[i]], b = base64_values[in[i + 1]], c = base64_values[in[i + 2]],
+        d = base64_values[in[i + 3]];
+    if ((a | b | c | d) < 0) {
+      free(bytes);
+      return false;
+    }
+    unsigned w = (unsigned)a << 18 | (unsigned)b << 12 | (unsigned)c << 6 | (unsigned)d;
+    bytes[k] = (unsigned char)(w >> 16);
+    bytes[k + 1] = (unsigned char)(w >> 8);
+    bytes[k + 2] = (unsigned char)w;
+    k += 3;
+  }
+  if (n >= 4) {
+    // The last group, which may end in one or two '='.
     int v[4];
     int pad = 0;
     for (int j = 0; j < 4; j++) {
-      unsigned char c = (unsigned char)text[i + (size_t)j];
-      if (c == '=' && i + 4 == n && j >= 2) {
+      unsigned char c = in[whole + (size_t)j];
+      if (c == '=' && j >= 2) {
         v[j] = 0;
         pad++;
       } else {
-        v[j] = pad > 0 ? -1 : base64_value(c);
+        v[j] = pad > 0 ? -1 : base64_values[c];
       }
       if (v[j] < 0) {
         free(bytes);

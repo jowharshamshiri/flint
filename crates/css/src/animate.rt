@@ -1,0 +1,751 @@
+//! CSS animations and transitions (CSS Animations 1, CSS Transitions 1, CSS Easing 1; docs/specification.md F11's
+//! note): easing functions, interpolation of computed values (numbers, lengths, percentages, colors and the 2D
+//! transform functions, component by component), a style's running animations sampled at a document time, a
+//! transition's value at a time, and the events each fires between two times.
+//!
+//! Times are in seconds and progress values in fixed point (`space::ONE` is 1).
+
+use crate::cascade::{Collected, Styles};
+use crate::color::{Color, Space};
+use crate::computed::{self, Style, Viewport};
+use crate::decl::Name;
+use crate::mix;
+use crate::props::{self, Specified};
+use crate::sheet::Rule;
+use crate::space::{self, ONE};
+use crate::text::{self, Num, Text};
+use crate::calc::{Calc, CalcType};
+use crate::values::{self, Cv, Unit, Value};
+use std::vec::Vec;
+
+/// The most animations a style runs, and keyframes an animation has.
+pub const MAX_ANIMATIONS: usize = 64;
+pub const MAX_KEYFRAMES: usize = 1024;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Easing (CSS Easing 1).
+
+/// A cubic Bézier's coordinate at parameter `u` with control values `a` and `b` (the end values are 0 and 1).
+fn bezier(a: i64, b: i64, u: i64) -> i64 {
+    // 3(1−u)²u·a + 3(1−u)u²·b + u³.
+    let v = ONE.saturating_sub(u);
+    let first = space::mul(space::mul(space::mul(v, v), u), a).saturating_mul(3);
+    let second = space::mul(space::mul(space::mul(v, u), u), b).saturating_mul(3);
+    let third = space::mul(space::mul(u, u), u);
+    first.saturating_add(second).saturating_add(third)
+}
+
+/// `cubic-bezier(x1, y1, x2, y2)` at input progress `t`: the curve's y where its x is `t`, found by halving (its x
+/// is monotonic, x1 and x2 being in [0, 1]); outside [0, 1] the tangent at the end continues it.
+pub fn cubic_bezier(x1: i64, y1: i64, x2: i64, y2: i64, t: i64) -> i64 {
+    if t <= 0 {
+        // The start tangent: y1 / x1 if x1 > 0, else y2 / x2, else none.
+        let slope = if x1 > 0 { space::div(y1, x1) } else if x2 > 0 { space::div(y2, x2) } else { 0 };
+        return space::mul(slope, t);
+    }
+    if t >= ONE {
+        let slope = if x2 < ONE { space::div(ONE.saturating_sub(y2), ONE.saturating_sub(x2)) } else if x1 < ONE { space::div(ONE.saturating_sub(y1), ONE.saturating_sub(x1)) } else { 0 };
+        return ONE.saturating_add(space::mul(slope, t.saturating_sub(ONE)));
+    }
+    let (mut lo, mut hi) = (0i64, ONE);
+    let mut step: usize = 0;
+    while step < 40 {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        if bezier(x1, x2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        step += 1;
+    }
+    bezier(y1, y2, lo.saturating_add(hi.saturating_sub(lo) / 2))
+}
+
+/// `steps(n, position)` at input progress `t` (CSS Easing 1 §3.2), `before` being the before flag; `position` is 0
+/// jump-start, 1 jump-end, 2 jump-none, 3 jump-both.
+pub fn steps(n: i64, position: u8, t: i64, before: bool) -> i64 {
+    if n <= 0 {
+        return t;
+    }
+    let scaled = t.saturating_mul(n);
+    let mut current = scaled.div_euclid(ONE);
+    if position == 0 || position == 3 {
+        current = current.saturating_add(1);
+    }
+    if before && scaled.rem_euclid(ONE) == 0 {
+        current = current.saturating_sub(1);
+    }
+    if t >= 0 && current < 0 {
+        current = 0;
+    }
+    let jumps = match position {
+        2 => n.saturating_sub(1),
+        3 => n.saturating_add(1),
+        _ => n,
+    };
+    if jumps <= 0 {
+        return 0;
+    }
+    if t <= ONE && current > jumps {
+        current = jumps;
+    }
+    space::ratio(current, jumps)
+}
+
+/// The easing function at `parts[at]` of `v` (a keyword, or `cubic-bezier()` or `steps()` and its arguments)
+/// applied to `t`; linear if it is none of those.
+pub fn ease(v: &Value, at: usize, t: i64, before: bool) -> i64 {
+    match v.parts.get(at) {
+        Some(Cv::Keyword(k)) => {
+            let bezier_of: [(&[u8], [i64; 4]); 4] = [
+                (b"ease", [25, 10, 25, 100]),
+                (b"ease-in", [42, 0, 100, 100]),
+                (b"ease-out", [0, 0, 58, 100]),
+                (b"ease-in-out", [42, 0, 58, 100]),
+            ];
+            for entry in bezier_of.iter() {
+                if text::is(k, entry.0) {
+                    let c = entry.1;
+                    return cubic_bezier(space::ratio(c[0], 100), space::ratio(c[1], 100), space::ratio(c[2], 100), space::ratio(c[3], 100), t);
+                }
+            }
+            if text::is(k, b"step-start") {
+                return steps(1, 0, t, before);
+            }
+            if text::is(k, b"step-end") {
+                return steps(1, 1, t, before);
+            }
+            t
+        }
+        Some(Cv::Function { name, .. }) => {
+            if text::is(name, b"cubic-bezier") {
+                // Arguments at at+1, +3, +5, +7, commas between.
+                let c = [num_at(v, at + 1), num_at(v, at + 3), num_at(v, at + 5), num_at(v, at + 7)];
+                return cubic_bezier(c[0], c[1], c[2], c[3], t);
+            }
+            if text::is(name, b"steps") {
+                let n = num_at(v, at + 1) / ONE;
+                let position = match v.parts.get(at + 3) {
+                    Some(Cv::Keyword(p)) => {
+                        if text::is(p, b"jump-start") || text::is(p, b"start") {
+                            0
+                        } else if text::is(p, b"jump-none") {
+                            2
+                        } else if text::is(p, b"jump-both") {
+                            3
+                        } else {
+                            1
+                        }
+                    }
+                    _ => 1,
+                };
+                return steps(n, position, t, before);
+            }
+            t
+        }
+        _ => t,
+    }
+}
+
+/// The number at `parts[i]`, fixed point; 0 if it is not one.
+fn num_at(v: &Value, i: usize) -> i64 {
+    match v.parts.get(i) {
+        Some(Cv::Number { n, .. }) => space::of_num(*n),
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Interpolation (CSS Values 4 §3, CSS Color 4 §12, CSS Transforms 2 §9).
+
+fn lerp_num(a: Num, b: Num, p: i64) -> Num {
+    let d = space::of_num(b.sub(a));
+    a.add(space::to_num(space::mul(d, p)))
+}
+
+/// Whether a color is written in a legacy sRGB form, which interpolates in sRGB.
+fn legacy(c: &Color) -> bool {
+    match c.space {
+        Space::Srgb | Space::Hsl | Space::Hwb => c.missing == 0,
+        _ => false,
+    }
+}
+
+/// Two colors mixed a fraction `p` of the way: in sRGB if both are legacy colors, else in Oklab.
+pub fn mix_colors(a: &Color, b: &Color, p: i64) -> Color {
+    let s = if legacy(a) && legacy(b) { Space::Srgb } else { Space::Oklab };
+    let (x, y) = mix::pair(mix::mixable(a, s), mix::mixable(b, s), s, mix::Hue::Shorter);
+    mix::to_color(&mix::between(&x, &y, p, s), s)
+}
+
+/// Component `x` and `y` interpolated a fraction `p`, if they interpolate: numbers, dimensions of one unit,
+/// percentages, colors with no `currentcolor`; equal keywords, functions and separators stay.
+fn component(x: &Cv, y: &Cv, p: i64) -> Option<Cv> {
+    match (x, y) {
+        (Cv::Number { n: a, integer }, Cv::Number { n: b, .. }) => {
+            let n = lerp_num(*a, *b, p);
+            Some(Cv::Number { n: if *integer { Num::of_int(n.round()) } else { n }, integer: *integer })
+        }
+        (Cv::Dimension(a, u), Cv::Dimension(b, w)) => {
+            if *u as u8 != *w as u8 {
+                return None;
+            }
+            Some(Cv::Dimension(lerp_num(*a, *b, p), *u))
+        }
+        (Cv::Percentage(a), Cv::Percentage(b)) => Some(Cv::Percentage(lerp_num(*a, *b, p))),
+        (Cv::Color(a), Cv::Color(b)) => {
+            if a.current || b.current {
+                return None;
+            }
+            Some(Cv::Color(mix_colors(a, b, p)))
+        }
+        (Cv::Keyword(a), Cv::Keyword(b)) => if text::same(a, b) { Some(x.clone()) } else { None },
+        (Cv::Function { name: a, len: la }, Cv::Function { name: b, len: lb }) => {
+            if text::same(a, b) && la == lb { Some(x.clone()) } else { None }
+        }
+        (Cv::Comma, Cv::Comma) => Some(Cv::Comma),
+        (Cv::Slash, Cv::Slash) => Some(Cv::Slash),
+        _ => None,
+    }
+}
+
+/// The value a fraction `p` of the way from `a` to `b` (CSS Values 4 §3): component by component where the two
+/// line up, else discretely (`a` before halfway, `b` from it).
+pub fn interpolate(a: &Value, b: &Value, p: i64) -> Value {
+    let discrete = if p < ONE / 2 { a.clone() } else { b.clone() };
+    if a.calc.len() > 0 || b.calc.len() > 0 {
+        // A math function left for its basis interpolates as one: (1 − p) · a + p · b.
+        if let Some(v) = calc_mix(a, b, p) {
+            return v;
+        }
+    }
+    if a.parts.len() != b.parts.len() || a.calc.len() > 0 || b.calc.len() > 0 {
+        // `none` against a transform list: the list against the identity of its functions.
+        return identity_pair(a, b, p).unwrap_or(discrete);
+    }
+    componentwise(a, b, p).unwrap_or(discrete)
+}
+
+/// Two <length-percentage> values, at least one a math function its basis has yet to resolve, a fraction `p`
+/// (fixed point) of the way from `a` to `b`: calc((1 − p) · a + p · b) (CSS Values 4 §10.11, interpolating math
+/// functions). None when either is not one length-percentage.
+fn calc_mix(a: &Value, b: &Value, p: i64) -> Option<Value> {
+    let mut arena: Vec<Calc> = Vec::new();
+    let (ra, pa) = calc_of(a, &mut arena)?;
+    let (rb, pb) = calc_of(b, &mut arena)?;
+    let p = if p < 0 { 0 } else if p > ONE { ONE } else { p };
+    let fa = arena.len();
+    arena.push(Calc::Leaf { n: space::to_num(ONE.saturating_sub(p)), unit: None, percent: false });
+    let fb = arena.len();
+    arena.push(Calc::Leaf { n: space::to_num(p), unit: None, percent: false });
+    let ma = arena.len();
+    arena.push(Calc::Product([fa, ra].to_vec()));
+    let mb = arena.len();
+    arena.push(Calc::Product([fb, rb].to_vec()));
+    let root = arena.len();
+    arena.push(Calc::Sum([ma, mb].to_vec()));
+    let ty = if pa || pb { CalcType::LengthPercentage } else { CalcType::Length };
+    let mut out = Value::new();
+    out.parts.push(Cv::Calc { root, ty });
+    out.calc = arena;
+    Some(out)
+}
+
+/// A value of one <length-percentage> component as a node of `arena`, appended to it: its root, and whether it
+/// holds a percentage. None for anything else.
+fn calc_of(v: &Value, arena: &mut Vec<Calc>) -> Option<(usize, bool)> {
+    if v.parts.len() != 1 {
+        return None;
+    }
+    let base = arena.len();
+    match v.parts.first() {
+        Some(Cv::Calc { root, ty }) => {
+            let percent = match ty {
+                CalcType::Length => false,
+                CalcType::LengthPercentage | CalcType::Percentage => true,
+                _ => return None,
+            };
+            for n in v.calc.iter() {
+                arena.push(n.shifted(base));
+            }
+            Some((root.saturating_add(base), percent))
+        }
+        Some(Cv::Dimension(n, u)) => match values::dimension_of(*u) {
+            values::Dimension::Length => {
+                arena.push(Calc::Leaf { n: *n, unit: Some(*u), percent: false });
+                Some((base, false))
+            }
+            _ => None,
+        },
+        Some(Cv::Percentage(n)) => {
+            arena.push(Calc::Leaf { n: *n, unit: None, percent: true });
+            Some((base, true))
+        }
+        _ => None,
+    }
+}
+
+/// `a` and `b` interpolated component by component, if every pair of their components interpolates.
+fn componentwise(a: &Value, b: &Value, p: i64) -> Option<Value> {
+    if a.parts.len() != b.parts.len() || a.calc.len() > 0 || b.calc.len() > 0 {
+        return None;
+    }
+    let mut out = Value::new();
+    let mut i: usize = 0;
+    while i < a.parts.len() && i < b.parts.len() {
+        out.parts.push(component(&a.parts[i], &b.parts[i], p)?);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// A transform list `none` stands for the identity transform functions of the other list (CSS Transforms 1 §9).
+fn identity_pair(a: &Value, b: &Value, p: i64) -> Option<Value> {
+    if a.is_keyword(b"none") && !b.is_keyword(b"none") {
+        return componentwise(&identity_of(b)?, b, p);
+    }
+    if b.is_keyword(b"none") && !a.is_keyword(b"none") {
+        return componentwise(a, &identity_of(a)?, p);
+    }
+    None
+}
+
+/// The identity of each transform function of a list: its arguments as the function's identity values.
+fn identity_of(v: &Value) -> Option<Value> {
+    let mut out = Value::new();
+    let mut current: Text = Vec::new();
+    for c in v.parts.iter() {
+        match c {
+            Cv::Function { name, .. } => {
+                current = name.clone();
+                out.parts.push(c.clone());
+            }
+            Cv::Number { integer, .. } => {
+                let one = text::starts_ignoring_case(&current, b"scale");
+                out.parts.push(Cv::Number { n: if one { Num::of_int(1) } else { Num::ZERO }, integer: *integer });
+            }
+            Cv::Dimension(_, u) => out.parts.push(Cv::Dimension(Num::ZERO, *u)),
+            Cv::Percentage(_) => out.parts.push(Cv::Percentage(Num::ZERO)),
+            Cv::Comma => out.parts.push(Cv::Comma),
+            _ => return None,
+        }
+    }
+    if text::is(&current, b"matrix") {
+        return None;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Animations (CSS Animations 1 §3, §4; Web Animations' timing model).
+
+/// The `i`th item of a list property of `style`, the list repeated as needed.
+fn item(style: &Style, name: &[u8], i: usize) -> Value {
+    let id = props::id_of(name);
+    let v = match style.values.get(id) {
+        Some(v) => v,
+        None => return Value::new(),
+    };
+    // The items, split at top-level commas.
+    let mut items: Vec<Value> = Vec::new();
+    let mut current = Value::new();
+    current.calc = v.calc.clone();
+    let mut inside: usize = 0;
+    for c in v.parts.iter() {
+        if inside > 0 {
+            inside -= 1;
+            current.parts.push(c.clone());
+            continue;
+        }
+        match c {
+            Cv::Comma => {
+                items.push(current.clone());
+                current.parts = Vec::new();
+            }
+            Cv::Function { len, .. } => {
+                inside = *len;
+                current.parts.push(c.clone());
+            }
+            _ => current.parts.push(c.clone()),
+        }
+    }
+    items.push(current);
+    let n = items.len();
+    if n == 0 {
+        return Value::new();
+    }
+    items[i % n].clone()
+}
+
+/// A time component in seconds (fixed point); `default` if it is not one.
+fn seconds(v: &Value, default: i64) -> i64 {
+    match v.parts.first() {
+        Some(Cv::Dimension(n, Unit::S)) => space::of_num(*n),
+        Some(Cv::Dimension(n, Unit::Ms)) => space::of_num(*n) / 1000,
+        _ => default,
+    }
+}
+
+fn keyword_of(v: &Value) -> Text {
+    match v.parts.first() {
+        Some(Cv::Keyword(k)) => k.clone(),
+        Some(Cv::Ident(k)) => k.clone(),
+        Some(Cv::String(k)) => k.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where an animation is at a time (Web Animations §4.8): its phase (0 before, 1 active, 2 after) and, if it has
+/// an effect then, its iteration index and its directed progress through that iteration.
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub phase: u8,
+    pub iteration: i64,
+    pub progress: Option<i64>,
+    /// Whether the directed progress runs backwards, which makes the before flag of step easings.
+    pub backwards: bool,
+}
+
+/// An animation's timing: its duration and delay in seconds, its iteration count (None: infinite), direction (0
+/// normal, 1 reverse, 2 alternate, 3 alternate-reverse) and fill (bit 0 backwards, bit 1 forwards).
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub duration: i64,
+    pub delay: i64,
+    pub iterations: Option<i64>,
+    pub direction: u8,
+    pub fill: u8,
+}
+
+/// An animation's state at `time` seconds after it started.
+pub fn sample(t: &Timing, time: i64) -> Sample {
+    let local = time.saturating_sub(t.delay);
+    let active = match t.iterations {
+        Some(n) => space::mul(t.duration, n),
+        None => i64::MAX,
+    };
+    let (phase, overall) = if local < 0 {
+        (0u8, if t.fill & 1 != 0 { Some(0) } else { None })
+    } else if local < active {
+        (1u8, Some(if t.duration > 0 { space::div(local, t.duration) } else { 0 }))
+    } else {
+        // After: the end of the last iteration, if the animation fills forwards.
+        (2u8, if t.fill & 2 != 0 { Some(t.iterations.unwrap_or(ONE)) } else { None })
+    };
+    let Some(o) = overall else { return Sample { phase, iteration: 0, progress: None, backwards: false } };
+    let mut iteration = o.div_euclid(ONE);
+    let mut simple = o.rem_euclid(ONE);
+    // At the very end of a whole number of iterations, the last one is complete.
+    if phase == 2 && simple == 0 && iteration > 0 {
+        iteration -= 1;
+        simple = ONE;
+    }
+    let reverse = match t.direction {
+        1 => true,
+        2 => iteration % 2 == 1,
+        3 => iteration % 2 == 0,
+        _ => false,
+    };
+    let directed = if reverse { ONE.saturating_sub(simple) } else { simple };
+    Sample { phase, iteration, progress: Some(directed), backwards: reverse }
+}
+
+/// One keyframe for a property: its offset (fixed point), its computed value, and the easing that applies from it.
+#[derive(Clone, Drop)]
+struct Frame {
+    offset: i64,
+    value: Value,
+    easing: Option<Value>,
+}
+
+/// The keyframes rule named `name` that is in effect: the last one of that name.
+fn keyframes_rule<'a>(styles: &'a Styles, collected: &Collected, name: &[u32]) -> Option<(&'a crate::sheet::Sheet, &'a Vec<usize>)> {
+    let mut found: Option<(&'a crate::sheet::Sheet, &'a Vec<usize>)> = None;
+    for (source, index) in collected.keyframes.iter() {
+        let Some(sheet) = styles.sheet_of(*source) else { continue };
+        if let Some(Rule::Keyframes { name: n, frames }) = sheet.rules.get(*index) {
+            if text::same(n, name) {
+                found = Some((sheet, frames));
+            }
+        }
+    }
+    found
+}
+
+/// Applies `style`'s running animations at `time` seconds after they started (CSS Animations 1): each animated
+/// property takes the value its keyframes give at that time, keyframe values computed for the element as its own
+/// declared values would be. `parent` and `viewport` are what the element's values were computed with.
+pub fn apply(style: Style, styles: &Styles, collected: &Collected, important: &[bool], parent: &Style, viewport: &Viewport, time: i64) -> Style {
+    let names_id = props::id_of(b"animation-name");
+    let count = match style.values.get(names_id) {
+        Some(v) => {
+            if v.is_keyword(b"none") || v.parts.len() == 0 {
+                return style;
+            }
+            let mut commas: usize = 1;
+            for c in v.parts.iter() {
+                if let Cv::Comma = c {
+                    commas = commas.saturating_add(1);
+                }
+            }
+            commas
+        }
+        None => return style,
+    };
+    let mut out = style.clone();
+    let mut i: usize = 0;
+    while i < count && i < MAX_ANIMATIONS {
+        let name = keyword_of(&item(&style, b"animation-name", i));
+        if name.len() == 0 || text::is(&name, b"none") {
+            i += 1;
+            continue;
+        }
+        let Some((sheet, frames)) = keyframes_rule(styles, collected, &name) else {
+            i += 1;
+            continue;
+        };
+        let iterations_item = item(&style, b"animation-iteration-count", i);
+        let iterations = if iterations_item.is_keyword(b"infinite") { None } else { Some(match iterations_item.parts.first() {
+            Some(Cv::Number { n, .. }) => space::of_num(*n),
+            _ => ONE,
+        }) };
+        let direction = keyword_of(&item(&style, b"animation-direction", i));
+        let fill = keyword_of(&item(&style, b"animation-fill-mode", i));
+        let timing = Timing {
+            duration: seconds(&item(&style, b"animation-duration", i), 0).max(0),
+            delay: seconds(&item(&style, b"animation-delay", i), 0),
+            iterations,
+            direction: if text::is(&direction, b"reverse") { 1 } else if text::is(&direction, b"alternate") { 2 } else if text::is(&direction, b"alternate-reverse") { 3 } else { 0 },
+            fill: if text::is(&fill, b"both") { 3 } else if text::is(&fill, b"backwards") { 1 } else if text::is(&fill, b"forwards") { 2 } else { 0 },
+        };
+        let s = sample(&timing, time);
+        let Some(progress) = s.progress else {
+            i += 1;
+            continue;
+        };
+        let easing = item(&style, b"animation-timing-function", i);
+        // Each property the keyframes set.
+        let mut ids: Vec<usize> = Vec::new();
+        for &f in frames.iter() {
+            if let Some(Rule::Keyframe { block, .. }) = sheet.rules.get(f) {
+                for d in block.decls.iter() {
+                    // A keyframe's !important declarations are ignored (CSS Animations 1 §3), and a property an
+                    // !important declaration won is not animated (CSS Cascade 5 §6.2).
+                    if d.important {
+                        continue;
+                    }
+                    if let Name::Long(id) = d.name {
+                        let timing_id = props::id_of(b"animation-timing-function");
+                        let won = match important.get(id) {
+                            Some(&w) => w,
+                            None => false,
+                        };
+                        let mut seen = id == timing_id || won;
+                        for &x in ids.iter() {
+                            if x == id {
+                                seen = true;
+                            }
+                        }
+                        if !seen && ids.len() < MAX_KEYFRAMES {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        for &id in ids.iter() {
+            let underlying = match style.values.get(id) {
+                Some(v) => v.clone(),
+                None => continue,
+            };
+            let mut list: Vec<Frame> = Vec::new();
+            for &f in frames.iter() {
+                let Some(Rule::Keyframe { keys, block }) = sheet.rules.get(f) else { continue };
+                let mut value: Option<Value> = None;
+                let mut own_easing: Option<Value> = None;
+                for d in block.decls.iter() {
+                    if d.important {
+                        continue;
+                    }
+                    if let Name::Long(x) = d.name {
+                        if let Specified::Value(v) = &d.value {
+                            if x == id {
+                                value = Some(computed::compute_declared(id, v.clone(), &style, parent, viewport));
+                            }
+                            if x == props::id_of(b"animation-timing-function") {
+                                own_easing = Some(v.clone());
+                            }
+                        }
+                    }
+                }
+                let Some(v) = value else { continue };
+                for k in keys.iter() {
+                    let offset = space::of_num(*k) / 100;
+                    if list.len() < MAX_KEYFRAMES {
+                        insert_frame(&mut list, Frame { offset, value: v.clone(), easing: own_easing.clone() });
+                    }
+                }
+            }
+            // Missing 0% and 100% keyframes take the underlying value.
+            let has_start = match list.first() {
+                Some(f) => f.offset == 0,
+                None => false,
+            };
+            if !has_start {
+                insert_frame(&mut list, Frame { offset: 0, value: underlying.clone(), easing: None });
+            }
+            let has_end = match list.last() {
+                Some(f) => f.offset == ONE,
+                None => false,
+            };
+            if !has_end {
+                insert_frame(&mut list, Frame { offset: ONE, value: underlying.clone(), easing: None });
+            }
+            let v = at_progress(&list, progress, &easing, s.backwards);
+            if id < out.values.len() {
+                out.values[id] = v;
+            }
+        }
+        i += 1;
+    }
+    // The color that currentcolor stands for follows an animated color.
+    let color_id = props::id_of(b"color");
+    let animated_color = match out.values.get(color_id) {
+        Some(v) => match v.parts.first() {
+            Some(Cv::Color(c)) => Some(c.clone()),
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some(c) = animated_color {
+        out.color = c;
+    }
+    out
+}
+
+/// Inserts a keyframe in offset order, after those of the same offset.
+fn insert_frame(list: &mut Vec<Frame>, f: Frame) {
+    let mut at = list.len();
+    while at > 0 {
+        let after = match list.get(at - 1) {
+            Some(prev) => prev.offset > f.offset,
+            None => false,
+        };
+        if !after {
+            break;
+        }
+        at -= 1;
+    }
+    let mut tail: Vec<Frame> = Vec::new();
+    while list.len() > at {
+        match list.pop() {
+            Some(x) => tail.push(x),
+            None => break,
+        }
+    }
+    list.push(f);
+    while let Some(x) = tail.pop() {
+        list.push(x);
+    }
+}
+
+/// The value keyframes give at progress `p`: the interval around it, eased by its start keyframe's easing (or the
+/// animation's), interpolated.
+fn at_progress(list: &[Frame], p: i64, easing: &Value, backwards: bool) -> Value {
+    let n = list.len();
+    if n == 0 {
+        return Value::new();
+    }
+    // The last keyframe at or before p, and the one after it.
+    let mut start: usize = 0;
+    let mut k: usize = 0;
+    while k < n {
+        if list[k].offset <= p && (k + 1 < n || list[k].offset < p || n == 1) {
+            start = k;
+        }
+        k += 1;
+    }
+    let (Some(a), Some(b)) = (list.get(start), list.get(start.saturating_add(1))) else {
+        return list[n - 1].value.clone();
+    };
+    let span = b.offset.saturating_sub(a.offset);
+    let local = if span > 0 { space::div(p.saturating_sub(a.offset), span) } else { ONE };
+    let e = match &a.easing {
+        Some(v) => v,
+        None => easing,
+    };
+    let eased = ease(e, 0, local, backwards);
+    interpolate(&a.value, &b.value, eased)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Events.
+
+/// The events of an animation between two times, as CSS Animations 1 §4.2 sends them: 0 animationstart, 1
+/// animationiteration, 2 animationend, each with its elapsed time (seconds, fixed point).
+pub fn animation_events(t: &Timing, from: i64, to: i64) -> Vec<(u8, i64)> {
+    let mut out: Vec<(u8, i64)> = Vec::new();
+    let filled = Timing { duration: t.duration, delay: t.delay, iterations: t.iterations, direction: t.direction, fill: 3 };
+    let (a, b) = (sample(&filled, from), sample(&filled, to));
+    let active = match t.iterations {
+        Some(n) => space::mul(t.duration, n),
+        None => i64::MAX,
+    };
+    if a.phase == 0 && b.phase >= 1 {
+        out.push((0, 0));
+    }
+    if b.phase == 1 && a.phase == 1 && b.iteration > a.iteration {
+        out.push((1, space::mul(t.duration, b.iteration.saturating_mul(ONE))));
+    }
+    // Skipping the whole active interval at once sends the start, then the end.
+    if a.phase <= 1 && b.phase == 2 {
+        out.push((2, active));
+    }
+    out
+}
+
+/// A transition (CSS Transitions 1 §3): a property's value changing from `from` to `to` at `start` seconds, over
+/// `duration` after `delay`, eased by `easing`.
+#[derive(Clone, Drop)]
+pub struct Transition {
+    pub property: usize,
+    pub from: Value,
+    pub to: Value,
+    pub start: i64,
+    pub duration: i64,
+    pub delay: i64,
+    pub easing: Value,
+}
+
+impl Transition {
+    /// The property's value at `time`: `from` before the transition begins, `to` once it has ended.
+    pub fn value_at(&self, time: i64) -> Value {
+        let local = time.saturating_sub(self.start).saturating_sub(self.delay);
+        if local < 0 {
+            return self.from.clone();
+        }
+        if self.duration <= 0 || local >= self.duration {
+            return self.to.clone();
+        }
+        let p = ease(&self.easing, 0, space::div(local, self.duration), false);
+        interpolate(&self.from, &self.to, p)
+    }
+
+    /// The events between two times (CSS Transitions 1 §6): 0 transitionrun, 1 transitionstart, 2 transitionend,
+    /// each with its elapsed time.
+    pub fn events(&self, from: i64, to: i64) -> Vec<(u8, i64)> {
+        let mut out: Vec<(u8, i64)> = Vec::new();
+        let begin = self.start.saturating_add(self.delay);
+        let end = begin.saturating_add(self.duration.max(0));
+        if from < self.start && to >= self.start {
+            out.push((0, 0));
+        }
+        if from < begin && to >= begin {
+            out.push((1, 0));
+        }
+        if from < end && to >= end {
+            out.push((2, self.duration.max(0)));
+        }
+        out
+    }
+}

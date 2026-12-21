@@ -13,7 +13,7 @@ each message; this page says where each is produced and checked.
 | `libexec/flint-supervisor` | proved Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
 | `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
 | `libexec/flint-worker` | proved Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
-| `libexec/flint-codec` | C over libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
+| `libexec/flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
 `flint` finds the others beside it, and its data in `resources/`: the CA bundle and the bundled fonts in
 `resources/fonts` (`runtime/package.bzl` assembles that layout). It
@@ -167,7 +167,7 @@ and bold), and loaded fonts take the next ids.
 |---|---|
 | `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","openPasswd","openWrite","socket","exec","fonts"}` |
 | `{"decodeImage":{"mime","bytes"}}` (PNG or JPEG) | `image`: `{"width","height","stride"}`, streamed: premultiplied RGBA8 |
-| `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `png`: `{}`, streamed: the PNG |
+| `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `png`: `{}`, streamed: the PNG, lossless, written in one pass at zlib's fastest level with the Sub filter; `RESOURCE_LIMIT` past 32 MiB |
 | `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
 | `{"unloadFont":{"fontId"}}` | `font`: `{"fontId"}` |
 | `{"fontMetrics":{"fontId","size","variations"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |
@@ -323,22 +323,25 @@ floating point in the crate.
 | `selector` | `parse`, `parse_text` (querySelector's parse), `parse_supported` (`@supports selector()`), `Selectors {serialize, specificities, complex_specificity}`, `Namespaces`, `anb`, `write_ident`, `write_string`: Selectors 4 and CSSOM's selector serialization |
 | `matching` | `matches`, `matches_complex`, `ElementState` (hover, active, focus and checkedness, which the host keeps), `Attributes` (state from attributes alone), `DomMatcher` (the DOM's `Matcher` for querySelector, closest and matches) |
 | `attr` | `attr()` (CSS Values 5, "Attribute References"): `has_attr` and `all_valid` at parse time (a declaration holding a valid `attr()`, its namespace prefix declared, is parsed once substituted, as one with `var()` is); `Attributes`, an element's attributes as it reads them; `replacement`, what an `attr()` becomes: the attribute as a string (untyped or `raw-string`), a number, a dimension (`<attr-unit>`) or a value of a `type()` syntax, else its fallback or the guaranteed-invalid value |
-| `values`, `calc`, `color`, `grammar` | specified values (`Value`, `Cv`, `Unit`) and their serialization; math functions (`calc`, `min`, `max`, `clamp`) with CSS Values 4's simplification; CSS Color 4 colors; the shared grammars (positions, images and linear gradients, shadows, 2D transforms, easing, grid tracks and lines, font families, box alignment) |
+| `values`, `calc`, `color`, `grammar` | specified values (`Value`, `Cv`, `Unit`) and their serialization; math functions (`calc`, `min`, `max`, `clamp`, `sign`, `abs`) with CSS Values 4's simplification, `infinity`, `-infinity` and `NaN` (an infinite value clamped to 2^25 px, NaN censored to zero) and CSS Values 5's `sibling-index()` and `sibling-count()`; CSS Color 4 and 5 colors (`Color {srgb, resolve}`: every form, `color-mix()` and relative colors among them, a color function whose math functions need the element's units kept as written until `with_units` is given them, a color function that depends on `currentcolor` kept as written until `resolve` is given it; a relative `rgb()`, `hsl()` or `hwb()`, and a mix in `srgb`, `hsl` or `hwb`, resolved to `color(srgb …)`); the shared grammars (positions, images: URLs, `image-set()`, `image()`, `cross-fade()`, `light-dark()`'s image form (its light image, `none` as `image(transparent)`), and linear, radial and conic gradients, repeating or not, with a color interpolation method before or after their geometry; shadows, 2D transforms, easing, grid tracks and lines, font families, box alignment) |
+| `space`, `mix` | color spaces: each space's components to and from CIE XYZ in fixed point with 32 fraction bits (`convert`, `to_srgb`, and the `cbrt`, `pow`, `sin_cos` and `atan2` they use); gamut mapping into sRGB (`gamut_map`) by CSS Color 4's Binary Search Gamut Mapping with Local MINDE, the one of its three algorithms Flint uses wherever a color is gamut mapped; color interpolation (`mixable`, `pair`, `between`: missing and powerless components, hue methods, premultiplied mixing), which `color-mix()` and gradients share |
+| `animate` | CSS animations and transitions: `ease` (CSS Easing 1's keywords, `cubic-bezier()`, `steps()`), `interpolate` (computed values component by component, discretely otherwise), `sample` (the timing model's phases, iterations and directed progress), `apply` (a style's animations sampled at `Computer::time`, which `Computer::style` does; a keyframe's `!important` declarations ignored and a property an `!important` declaration won left), `animation_events`, `Transition {value_at, events}` |
 | `colors`, `ua` | the named colors of CSS Color 4 and the style sheets of the HTML Standard's Rendering section (`SHEET`, `QUIRKS`, `DROP_DOWN`, `HINTS`, `BORDERED`), generated by `tables/generate.py` and `tables/ua.py` from deps.lock's snapshots |
-| `props`, `shorthand` | the 181 longhands (`PROPS`, `lookup`, `prop`, `initial`, `parse_longhand`, given the style sheet's namespace prefixes, which an `attr()` name may use, `physical` for the logical properties), the legacy aliases CSS requires (`ALIASES`, `unalias`: `word-wrap`, `grid-row-gap`, `grid-column-gap`, `grid-gap`) and the shorthands (`SHORTHANDS`, `expand`, `serialize`); `Specified` (a CSS-wide keyword, a value, or the text of a value with `var()` and the namespace prefixes it was declared with) |
+| `ua_svg` | `SHEET`: the rendering rules of SVG 2's user agent style sheet (Appendix A), written by hand: inner `svg` and the other viewport elements clip, never-rendered elements do not display |
+| `props`, `shorthand` | the 195 longhands (`PROPS`, `lookup`, `prop`, `initial`, `parse_longhand`, given the style sheet's namespace prefixes, which an `attr()` name may use, `physical` for the logical properties), the legacy aliases CSS requires (`ALIASES`, `unalias`: `word-wrap`, `grid-row-gap`, `grid-column-gap`, `grid-gap`) and the shorthands (`SHORTHANDS`, `expand`, `serialize`); `Specified` (a CSS-wide keyword, a value, or the text of a value with `var()` and the namespace prefixes it was declared with) |
 | `decl` | `Block {parse, parse_text, set_property, get_property_value, get_property_priority, remove_property, length, item, css_text, set_css_text}`: CSSOM's declaration blocks; `parse` takes the namespace prefixes of the style sheet the block is in, and a style attribute's or CSSOM's block has none |
 | `sheet` | `Sheet {parse, parse_dom, insert_rule, delete_rule, css_text, selector_text, set_selector_text, list}`, `Rule` (style, @import, @media, @supports, @layer, @namespace, @font-face, @keyframes), `List`, `Origin` |
 | `media`, `supports`, `fontface` | `MediaList {parse, matches, serialize, items}` with `Env` (viewport, color scheme); `condition`, `supports_property`, `supports_condition` (`@supports` and `CSS.supports`); @font-face descriptors |
-| `cascade` | `Styles {new, add_sheet, collect, cascade}`, `Collected`, `Element`, `Cascaded`; `compute_customs` and `substitute` (custom properties and `var()`) |
+| `cascade` | `Styles {new, add_sheet, collect, cascade}`, `Collected`, `Element`, `Cascaded` (with which longhands an `!important` declaration won, which animations leave); `compute_customs` and `substitute` (custom properties and `var()`) |
 | `computed` | `compute`, `Style`, `initial_style`; `resolved` and `resolved_by_name` (getComputedStyle's values) with `Used`, the used values layout supplies; `FontMetrics` (the x-height and "0" advance of an element's first available font, `FontQuery`, which `ex` and `ch` resolve against; layout's `text::CssMetrics` gives them from the fonts) and `NoFontMetrics` (half an em, as CSS Values 4 allows when there are no fonts) |
 | `hints` | `hints`: the presentational hints the HTML Standard states in prose; `integer`, `non_negative_integer`, `dimension`, `legacy_color`, `legacy_font_size` |
-| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate}`, `style_element_sheets`: a document's sheets and its elements' computed styles, each method given the `FontMetrics` to measure `ex` and `ch` with |
+| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate, time}`, `style_element_sheets`: a document's sheets and its elements' computed styles at its time (seconds, its animations sampled then), each method given the `FontMetrics` to measure `ex` and `ch` with |
 
 The longhands are those F10's layout and F11's rendering use, with the counter properties (`counter-reset`,
 `counter-increment`, `counter-set`, read with `counter()` and `counters()` in `content`) and the individual 2D
 transform properties (`translate`, `rotate`, `scale`); a declaration of any other property is unsupported, so
 invalid and ignored (§9 F11). The selectors are F09's, with `:scope`, `:enabled`, `:active`, `:link`, `:any-link`,
-`:visited` (which matches nothing) and `::before` and `::after`; any other pseudo-class or pseudo-element makes a
+`:visited` (which never matches: every link is unvisited, the privacy Selectors 4 #link requires) and `::before` and `::after`; any other pseudo-class or pseudo-element makes a
 selector invalid. Media queries evaluate `width`, `height`, `orientation` and `prefers-color-scheme` against the
 configured viewport and the light color scheme; any other feature is unknown, so false.
 
@@ -431,12 +434,14 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 
 | Module | Public interface |
 |---|---|
-| `tree` | `build` (the DOM and a `css::document::Computer`, with the fonts' metrics through `text::CssMetrics`, become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow, inline_ancestors}` (`inline_ancestors`: the inline boxes a block was split out of, CSS 2 §9.2.1.1); `Images`, the natural sizes of the images the host loaded |
-| `style` | `BoxStyle::of`: the computed values layout and paint read, typed (lengths, percentages and calc() as `Len`, display, position, floats, borders, fonts, white space, vertical-align, counters, aspect-ratio, outline, opacity, z-index) |
-| `block` | `layout(tree, fonts, width, height)`: the whole page in a viewport; block widths and heights (CSS 2 §10), margin collapsing (§8.3.1), floats and clearance (§9.5), relative and absolute positioning (§9.4.3, §10.3.7, §10.6.4), aspect-ratio and `stretch` (CSS Sizing 4), and the quirks-mode line height and percentage height quirks |
+| `tree` | `build` (the DOM and a `css::document::Computer`, with the fonts' metrics through `text::CssMetrics`, become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow, inline_ancestors}` (`inline_ancestors`: the inline boxes a block was split out of, CSS 2 §9.2.1.1); `Images`, the natural sizes of the images the host loaded (an `img`'s and each background layer's `url()`); `Tree::svgs`, the scenes of the outer `svg` elements, which `Replaced::svg` names |
+| `style` | `BoxStyle::of`: the computed values layout and paint read, typed (lengths, percentages and calc() as `Len`, display, position, floats, borders, fonts, white space, vertical-align, counters, aspect-ratio, outline, opacity, z-index, and `decor`) |
+| `decor` | `Decor {of, none, load, square}`: what paint alone reads of a style: the background layers (image, position, size, repeat, origin, clip, attachment, and the image the host loaded for a `url()`, an `image-set()` standing for the option a 1 dppx display shows, an `image()` for its URL or its color, mirrored by its `ltr`/`rtl` tag), the corner radii, the box shadows, `object-fit` and `object-position`, and the border image (`BorderImage`: its image, slices, widths, outsets and repeat); `content_image`, the image a `content` of one image replaces an element's content with; `marker_image`, what a list item's `list-style-image` makes its marker (`MarkerImage`: none, an image of natural size, an image without one drawn as a 1em square's layer, or one that failed, which leaves the marker to `list-style-type`) |
+| `svg` | an outer `svg` element's natural size (`natural`: its `width` and `height` attributes where they are absolute lengths, none where absent or a percentage, and its ratio from its `viewBox`, else from both natural sizes) and its `Scene`: its shapes and paths with their computed fill and stroke (SVG text, outside F11, is not drawn), inside the viewports, transforms and opacity groups of the elements around them, lengths that depend on a viewport left for paint to resolve |
+| `block` | `layout(tree, fonts, width, height)`: the whole page in a viewport; block widths and heights (CSS 2 §10), margin collapsing (§8.3.1), floats and clearance (§9.5), relative and absolute positioning (§9.4.3, §10.3.7, §10.6.4), replaced elements' sizes (§10.3.2, §10.6.2, with §10.4's table of min and max sizes for a ratio), aspect-ratio and `stretch` (CSS Sizing 4), percentage heights definite against the containing block a box's sizing began with (an absolutely positioned box's padding box, or what its insets leave), and the quirks-mode line height and percentage height quirks |
 | `inline` | white space processing (CSS Text 3 §4), shaping in runs of one face, line breaking at UAX #14's opportunities, text-align and justification, UAX #9's reordering of each line (L2), half-leading and vertical-align (CSS 2 §10.8) |
 | `table` | table layout (CSS 2 §17): `visual_order`, a table's parts in the order they are laid out and painted, the first header group first and the first footer group last; the grid with row and column spans, automatic and fixed column widths (CSS Tables 3's distribution: the four sizing-guesses with intrinsic percentage widths and constrained columns, and fixed mode's percentages of the assignable width), row heights, captions in the wrapper box, and the separated and collapsing border models |
-| `intrinsic` | min-content and max-content widths (CSS Sizing 3 §5) |
+| `intrinsic` | min-content and max-content widths (CSS Sizing 3 §5), a replaced element's by §5.1: its natural width, or what its min and max heights give through its ratio, or with a ratio and no natural size zero and a length min size's width or the initial containing block's |
 | `lists` | list marker and counter text: `counter_text` for CSS Counter Styles 3's `decimal`, `decimal-leading-zero`, `lower-alpha`, `upper-alpha`, `lower-latin`, `upper-latin`, `lower-roman` and `upper-roman`, and the `disc`, `circle`, `square` and `disclosure-open`/`-closed` bullets |
 | `frag` | `Layout`: by box, its `Geometry` (border box, margins, borders, paddings, inline fragments, baselines, overflow rectangle, whether it clips its content to its border box), its line boxes, and the page's text runs and collapsed borders |
 | `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which `font::helper::Helper` implements over the codec and font helper; sizes and positions in 1/64 px. `CssMetrics` gives css the x-height and "0" advance of an element's font for `ex` and `ch` |
@@ -492,35 +497,47 @@ premultiplied source-over, exact to the byte.
 
 | Module | Public interface |
 |---|---|
-| `build` | `display_list(tree, layout, fonts)`: the display list in CSS 2 Appendix E's painting order (stacking contexts by z-index, block backgrounds and borders, floats, inline content, positioned descendants, outlines), with overflow clips and opacity layers, and the canvas color (CSS Backgrounds 3 §2.11.2) |
-| `display` | `DisplayList {new, rect, path, mask, push_clip, pop_clip, push_layer, pop_layer}`, `Item`; `render(list, target, scroll_x, scroll_y)`, which fails with `RenderError` on a malformed list (an unmatched pop, a missing path or mask), nesting over 256, or layers over a surface's pixel limit |
+| `build` | `display_list(tree, layout, fonts, images)`: the display list in CSS 2 Appendix E's painting order (stacking contexts by z-index, block backgrounds and borders, floats, inline content line by line and element by element in tree order, positioned descendants, outlines), with overflow clips and opacity layers, replaced elements' images and SVG scenes, and the canvas color (CSS Backgrounds 3 §2.11.2); `images` are the decoded images the tree's image numbers name |
+| `display` | `DisplayList {new, rect, path, fill, masked_fill, image, mask, push_clip, pop_clip, push_layer, pop_layer, mark, split_from}`, `Item`; `render(list, target, scroll_x, scroll_y)`, which fails with `RenderError` on a malformed list (an unmatched pop, a missing path, mask or shader), nesting over 256, or layers over a surface's pixel limit |
+| `background` | a box's background color and image layers (CSS Backgrounds 3 §3: positioned, sized, repeated, clipped to their box areas, or through `Masks`, coverage masks that `build` gives: the text, what the border paints (`border-area`, its widths and styles drawn offscreen), and their union), the canvas's layers taken from the root or the body (`canvas`), its corner radii (`radii`, scaled where they overlap, `inner` and `outer` edges), its outer and inset box shadows (blurred by three box blurs, their radii outset-adjusted, and for a fragment of a box broken across lines sliced at its break edges, `sliced`), rounded borders (`ring_side`), and a replaced element's image by `object-fit` and `object-position` |
+| `gradient` | `gradient(image, w, h, current)`: a linear, radial or conic gradient value in a tile, its stops placed (CSS Images 4 §3.5.3) and interpolated in its color space, with its hue method and its hints, by stops added in premultiplied sRGB |
+| `border_image` | `paint`: a box's border image in place of its border styles (CSS Backgrounds 3 §6): sliced in nine, the edges and middle stretched, repeated, rounded or spaced, drawn over the border image area |
+| `shade` | `Shader` (a `Gradient` or an `Image` in a `Tile` that repeats or not, by each axis, showing the whole source or a `Crop` of it) and `Paint` (a solid color, a shader, or an image through an affine map), which a fill takes pixel by pixel, working out a shader that `varies` along one axis alone (a linear gradient along x or along y) once a column or once a row where it `shows_row` or `shows_column`; a gradient's segment interpolated in a space other than sRGB, or bent by a hint, is a `Curve` evaluated in that space at each pixel's own position |
+| `stroke` | polylines: curves flattened within 1/1024 px by their bend and arcs by their sagitta, `dashes`, and `stroke`: each subpath the union of pieces wound alike, filled by the nonzero rule: a rectangle along each segment through its ends on the centerline, a miter, round or bevel join on the outside of each turn, and a round or square cap at each open end; pieces that meet share their edges point for point; points through a transform round to the nearest layout unit |
+| `svg` | `paint(list, scene, content)`: an SVG scene in its `svg` element's content box: viewports by `viewBox` and `preserveAspectRatio`, transforms, opacity groups, each shape filled by its rule and stroked |
+| `canvas` | `Canvas`: Canvas 2D drawing onto a bitmap: `fill_rect`, `stroke_rect`, `clear_rect`, paths (`move_to`, `line_to`, curves, `arc`, `ellipse`, `rect`), `fill`, `stroke`, `clip`, `draw_image`, `get_image_data`, `put_image_data`, `save` and `restore`, transforms, global alpha and line styles |
 | `surface` | `Surface {new, width, height, data, bounds, get, set, blend, fill, clear, composite}`: a width × height premultiplied RGBA8 buffer, each side 1 to 16,384 pixels and at most 16,777,216 pixels |
-| `path` | `Path {new, move_to, line_to, quad_to, cubic_to, close, rect, rounded_rect, translated, bounds, fill}`: polygons in layout units, curves flattened to at most 64 lines, filled by the nonzero or even-odd rule with 16 sub-scanlines of exact horizontal coverage per pixel row |
-| `color` | `Rgba` (`straight`, `scale`, `unpremultiplied`), `over`, `mul255`, `of_css` |
+| `path` | `Path {new, move_to, line_to, move_to_fine, line_to_fine, quad_to, cubic_to, cubic_to_fine, close, rect, rounded_rect, append, translated, bounds, fill, fill_paint}`: polygons in fine units (`Fine`, 1/16384 px, 256 to a layout unit; `fine` takes a layout point there), curves flattened within 1/1024 px of the curve, a rounded rectangle's corners as four cubics each; filled by the nonzero or even-odd rule with each pixel's exact covered area (each row cut into slabs at edge ends and crossings, the inside stretches integrated as trapezoids), rounded to 8 bits, a half up; `coverage`, a path's 8-bit coverage of an area |
+| `color` | `Rgba` (`straight`, `scale`, `unpremultiplied`), `over`, `mul255`, `of_css`: 8-bit premultiplied colors; every product of two 8-bit values is divided by 255 rounded to nearest, a half up, and an alpha, opacity or coverage becomes 8-bit (`round(255·v)`, a half up) before it multiplies, so a group at opacity 0.5 (alpha 128) of green over yellow composites to red 127 |
 
 Borders draw as trapezoids meeting on the corner diagonals, with the solid, double, groove, ridge, inset, outset,
-dashed and dotted styles; text draws as the glyph masks `Fonts` gives, each on its baseline rounded to a whole
+dashed and dotted styles, and around rounded corners as the ring between the border and padding edges, cut into
+each side's wedge; text draws as the glyph masks `Fonts` gives, each on its baseline rounded to a whole
 pixel, which its mask is grid-fitted to vertically, and across at its pen's position, its mask made for the pen's
 fraction of a pixel; with its underline, overline and line-through. Every pixel a surface holds is read and written through one checked index,
 whose contract is that the four bytes it names lie inside the buffer, so no raster operation writes outside the
 surface it is given (T08).
 
 Tests: `//crates/paint:paint_test` (surfaces and their limits, compositing, snapping, path coverage and fill rules,
-clips, layers, masks, malformed lists, and whole pages painted end to end), `//tests/wpt_render:wpt_flow_test`, and
-the goldens.
+clips, layers, masks, malformed lists, and whole pages painted end to end), `//tests/wpt_render:wpt_flow_test` and
+`wpt_paint_test`, and the goldens.
 
 ## The goldens
 
-`tests/goldens` holds T04's independent expected rectangles and golden PNGs. Each page of a folder of pages
-(`flow/` for tables and stacking, `text/` for letter-spacing, alignment, justification, text-transform,
-word-spacing and bidi reordering, set in Ahem, whose glyphs are boxes) holds, in a comment, the working from the frozen standards that places each of its
+`tests/goldens` holds T04's independent expected rectangles and golden PNGs, each folder a kind of case:
+`flow/` pages for tables and stacking, `text/` pages for letter-spacing, alignment, justification, text-transform,
+word-spacing and bidi reordering, set in Ahem, whose glyphs are boxes, `svg/` pages of SVG, and `canvas/` Canvas 2D
+scripts. Each flow and text page holds, in a comment, the working from the frozen standards that places each of its
 boxes, and `NAME.rects` the rectangles that working gives, in painting order, each a flat opaque color.
-`generate.py`, a reference writer that shares no code with crates/paint, draws `NAME.png` from them; a developer
+`generate.py`, a reference writer that shares no code with crates/paint, draws `NAME.png`: a flow or text page's from
+its rectangles, an SVG page or canvas script with its reference rasterizer (exact area coverage, 8-bit compositing
+rounded to nearest, docs/conformance.md); a developer
 runs it when a case is added or changed. `//tests/goldens:golden_test` renders each page through the WPT runner at
-its golden's size and holds it to §14's tolerances: an interior pixel (a flat 3×3 neighbourhood in the golden)
-exact, an edge pixel within 16 in each channel, and at most 2% of the pixels different. Since every box has a
-color of its own, a box out of place by a pixel fails, which holds §14's ±1 CSS px geometry.
-`//tests/goldens:goldens_current` fails unless every PNG is what `generate.py` draws.
+its golden's size, and draws each canvas script with `//tests/goldens:canvas_golden`, and holds them to §14's
+tolerances: an interior pixel (a flat 3×3 neighbourhood in the golden) exact, an edge pixel within 16 in each
+channel, and at most 2% of the pixels different. Since every flow box has a color of its own, a box out of place
+by a pixel fails, which holds §14's ±1 CSS px geometry. `//tests/goldens:goldens_current` fails unless every PNG is
+what `generate.py` draws.
 
 ## The `font` crate
 

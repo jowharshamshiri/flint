@@ -1,0 +1,1110 @@
+//! What paint reads of a box's style besides what layout reads (CSS Backgrounds 3): its background layers, its
+//! corner radii and its box shadows, typed from the computed values.
+
+use crate::geom;
+use crate::style::{self, Len};
+use crate::tree::Images;
+use dom::node::NodeId;
+use css::color::Color;
+use css::computed::Style;
+use css::props;
+use css::text::{self, Text};
+use css::values::{Cv, Value};
+use std::vec::Vec;
+
+/// The most background layers or shadows a box keeps.
+pub const MAX_LAYERS: usize = 64;
+
+/// A box's background layers, corner radii and shadows.
+#[derive(Clone, Drop)]
+pub struct Decor {
+    /// The background layers in the order `background-image` lists them: the first is painted last, on top.
+    pub layers: Vec<Layer>,
+    /// The corner radii, top-left, top-right, bottom-right and bottom-left: each horizontal, then vertical.
+    pub radii: [[Len; 2]; 4],
+    /// The box shadows in the order `box-shadow` lists them: the first is painted last, on top.
+    pub shadows: Vec<Shadow>,
+    /// How a replaced element's content fits its content box, and where it lies in it (CSS Images 3 §5.5, §5.6).
+    pub fit: Fit,
+    pub object_position: [Offset; 2],
+    /// The border image (CSS Backgrounds 3 §6).
+    pub border_image: BorderImage,
+}
+
+/// A box's `border-image-*`: its image (empty for `none`), and how it is sliced, sized, placed and repeated. Each
+/// array is top, right, bottom, left.
+#[derive(Clone, Drop)]
+pub struct BorderImage {
+    pub image: Value,
+    /// The image the host loaded for a `url()`; None for a gradient, or an image that did not load.
+    pub loaded: Option<Loaded>,
+    pub slice: [Amount; 4],
+    /// Whether the middle part is drawn (`fill`).
+    pub fill: bool,
+    pub width: [Extent; 4],
+    pub outset: [Extent; 4],
+    /// Horizontally, then vertically.
+    pub repeat: [ImageRepeat; 2],
+}
+
+/// A `border-image-slice` offset: a number of image pixels, or a percentage of the image's size, each in
+/// millionths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Amount {
+    Number(i64),
+    Percent(i64),
+}
+
+/// A `border-image-width` or `-outset` side: a length-percentage, a multiple of the border's width (millionths),
+/// or `auto`.
+#[derive(Clone, Drop)]
+pub enum Extent {
+    Length(Len),
+    Number(i64),
+    Auto,
+}
+
+/// `border-image-repeat` along one axis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageRepeat {
+    Stretch,
+    Repeat,
+    Round,
+    Space,
+}
+
+/// The four sides of a one- to four-valued property, as CSS's box shorthands expand them (top, right, bottom,
+/// left).
+fn four<T: Clone + Drop>(given: &Vec<T>, fallback: T) -> [T; 4] {
+    // Which given value each side takes: the right side repeats the top's when absent, the bottom the top's, the
+    // left the right's.
+    let (r, b, l): (usize, usize, usize) = match given.len() {
+        0 | 1 => (0, 0, 0),
+        2 => (1, 0, 1),
+        3 => (1, 2, 1),
+        _ => (1, 2, 3),
+    };
+    [pick(given, 0, &fallback), pick(given, r, &fallback), pick(given, b, &fallback), pick(given, l, &fallback)]
+}
+
+fn pick<T: Clone + Drop>(given: &Vec<T>, i: usize, fallback: &T) -> T {
+    match given.get(i) {
+        Some(x) => x.clone(),
+        None => fallback.clone(),
+    }
+}
+
+impl BorderImage {
+    /// No border image: the borders are drawn from their styles.
+    pub fn none() -> BorderImage {
+        BorderImage {
+            image: Value::new(),
+            loaded: None,
+            slice: [Amount::Percent(100000000); 4],
+            fill: false,
+            width: [Extent::Number(1000000), Extent::Number(1000000), Extent::Number(1000000), Extent::Number(1000000)],
+            outset: [Extent::Number(0), Extent::Number(0), Extent::Number(0), Extent::Number(0)],
+            repeat: [ImageRepeat::Stretch, ImageRepeat::Stretch],
+        }
+    }
+}
+
+/// The typed `border-image-*` of a computed style.
+fn border_image(s: &Style) -> BorderImage {
+    let mut image = match value(s, b"border-image-source") {
+        Some(v) => v.clone(),
+        None => Value::new(),
+    };
+    if image.is_keyword(b"none") {
+        image.parts = Vec::new();
+    }
+    let mut slices: Vec<Amount> = Vec::new();
+    let mut fill = false;
+    if let Some(v) = value(s, b"border-image-slice") {
+        let mut i: usize = 0;
+        while i < v.parts.len() {
+            match v.parts.get(i) {
+                Some(Cv::Number { n, .. }) => slices.push(Amount::Number(n.micros)),
+                Some(Cv::Percentage(p)) => slices.push(Amount::Percent(p.micros)),
+                Some(Cv::Keyword(k)) => fill = fill || text::is(k, b"fill"),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    BorderImage {
+        image,
+        loaded: None,
+        slice: four(&slices, Amount::Percent(100000000)),
+        fill,
+        width: four(&extents(value(s, b"border-image-width")), Extent::Number(1000000)),
+        outset: four(&extents(value(s, b"border-image-outset")), Extent::Number(0)),
+        repeat: image_repeat(value(s, b"border-image-repeat")),
+    }
+}
+
+/// The sides of a computed `border-image-width` or `-outset`.
+fn extents(v: Option<&Value>) -> Vec<Extent> {
+    let mut out: Vec<Extent> = Vec::new();
+    let Some(v) = v else { return out };
+    let mut i: usize = 0;
+    while i < v.parts.len() {
+        match v.parts.get(i) {
+            Some(Cv::Number { n, .. }) => out.push(Extent::Number(n.micros)),
+            Some(Cv::Keyword(k)) => {
+                if text::is(k, b"auto") {
+                    out.push(Extent::Auto);
+                }
+            }
+            Some(c) => {
+                let mut one = Value::one(c.clone());
+                one.calc = v.calc.clone();
+                out.push(Extent::Length(style::of_value(&one)));
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn image_repeat(v: Option<&Value>) -> [ImageRepeat; 2] {
+    let Some(v) = v else { return [ImageRepeat::Stretch, ImageRepeat::Stretch] };
+    let first = keyword_at(v, 0);
+    let second = if v.parts.len() > 1 { keyword_at(v, 1) } else { text::copy(&first) };
+    [repeat_kind(&first), repeat_kind(&second)]
+}
+
+fn repeat_kind(k: &Text) -> ImageRepeat {
+    if text::is(k, b"repeat") {
+        ImageRepeat::Repeat
+    } else if text::is(k, b"round") {
+        ImageRepeat::Round
+    } else if text::is(k, b"space") {
+        ImageRepeat::Space
+    } else {
+        ImageRepeat::Stretch
+    }
+}
+
+/// `object-fit`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+/// One background layer (CSS Backgrounds 3 §3).
+#[derive(Clone, Drop)]
+pub struct Layer {
+    /// The image's components: a `url()`, or a gradient function followed by its arguments. Empty for `none`.
+    pub image: Value,
+    /// Where the image's edges lie in its positioning area, horizontally and vertically.
+    pub position: [Offset; 2],
+    pub size: Size,
+    /// How the image repeats horizontally and vertically.
+    pub repeat: [Repeat; 2],
+    pub origin: Area,
+    pub clip: Area,
+    pub attachment: Attachment,
+    /// The image the host loaded for a `url()` layer; None for a gradient, or an image that did not load.
+    pub loaded: Option<Loaded>,
+    /// Whether the loaded image is drawn mirrored in the inline direction: an `image()` tagged with the direction
+    /// opposite to the element's (CSS Images 5 §2.5).
+    pub flip: bool,
+    /// For a `cross-fade()`, its arguments (CSS Images 4 §4); empty for any other image.
+    pub fade: Vec<FadePart>,
+}
+
+/// One argument of a `cross-fade()`: an image (a gradient, or a URL and the image the host loaded for it) or a
+/// color, and its percentage in millionths if it has one.
+#[derive(Clone, Drop)]
+pub struct FadePart {
+    pub image: Value,
+    pub loaded: Option<Loaded>,
+    pub color: Option<Color>,
+    pub percent: Option<i64>,
+}
+
+/// An image the host loaded: its number, and its natural size in layout units.
+#[derive(Clone, Copy)]
+pub struct Loaded {
+    pub image: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// One axis of `background-position`: an offset of the image's start edge from the area's start edge, or with
+/// `from_end` of its end edge from the area's end edge. A percentage places that point of the image at that point
+/// of the area.
+#[derive(Clone, Drop)]
+pub struct Offset {
+    pub from_end: bool,
+    pub offset: Len,
+}
+
+/// `background-size`.
+#[derive(Clone, Drop)]
+pub enum Size {
+    Cover,
+    Contain,
+    /// A width and a height, either of them `Len::Auto`.
+    Lengths(Len, Len),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    Repeat,
+    Space,
+    Round,
+    NoRepeat,
+}
+
+/// A box area of `background-origin` and `background-clip`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Border,
+    Padding,
+    Content,
+    /// `background-clip: text`.
+    Text,
+    /// `background-clip: border-area`: what the border paints, its widths and styles (CSS Backgrounds 4 §2.12).
+    BorderArea,
+    /// `background-clip: border-area text`: the union of the two.
+    BorderAreaText,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Attachment {
+    Scroll,
+    Fixed,
+    Local,
+}
+
+/// One `box-shadow` (CSS Backgrounds 3 §6.1), its lengths in layout units.
+#[derive(Clone, Drop)]
+pub struct Shadow {
+    pub x: i32,
+    pub y: i32,
+    pub blur: i32,
+    pub spread: i32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+fn value<'a>(s: &'a Style, name: &[u8]) -> Option<&'a Value> {
+    let i = props::id_of(name);
+    if i < s.values.len() { Some(&s.values[i]) } else { None }
+}
+
+/// The comma-separated items of a value: a function's arguments, commas among them, stay in its item.
+pub fn items(v: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut current = Value::new();
+    current.calc = v.calc.clone();
+    // Components still inside the function being copied.
+    let mut inside: usize = 0;
+    for c in v.parts.iter() {
+        if inside > 0 {
+            inside -= 1;
+            current.parts.push(c.clone());
+            continue;
+        }
+        match c {
+            Cv::Comma => {
+                if out.len() < MAX_LAYERS {
+                    out.push(current.clone());
+                }
+                current.parts = Vec::new();
+            }
+            Cv::Function { len, .. } => {
+                inside = *len;
+                current.parts.push(c.clone());
+            }
+            _ => current.parts.push(c.clone()),
+        }
+    }
+    if out.len() < MAX_LAYERS {
+        out.push(current);
+    }
+    out
+}
+
+/// The `i`th item of a list property's value, the list repeated as often as needed; None for an empty list.
+fn cycled(list: &[Value], i: usize) -> Option<&Value> {
+    if list.len() == 0 {
+        return None;
+    }
+    list.get(i % list.len())
+}
+
+fn keyword_at(v: &Value, i: usize) -> Text {
+    match v.parts.get(i) {
+        Some(Cv::Keyword(k)) => k.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The value of one component of `v`, with `v`'s calculations.
+fn component(v: &Value, i: usize) -> Value {
+    let mut out = Value::new();
+    out.calc = v.calc.clone();
+    if let Some(c) = v.parts.get(i) {
+        out.parts.push(c.clone());
+    }
+    out
+}
+
+/// One axis of `background-position`: `center`, a side keyword and an optional offset, or an offset.
+fn offset(v: Option<&Value>, end_side: &[u8]) -> Offset {
+    let Some(v) = v else { return Offset { from_end: false, offset: Len::Percent(0) } };
+    let first = keyword_at(v, 0);
+    if text::is(&first, b"center") {
+        return Offset { from_end: false, offset: Len::Percent(50000000) };
+    }
+    if first.len() > 0 {
+        let from_end = text::is(&first, end_side);
+        let offset = if v.parts.len() > 1 { style::of_value(&component(v, 1)) } else { Len::Fixed(0) };
+        return Offset { from_end, offset };
+    }
+    Offset { from_end: false, offset: style::of_value(v) }
+}
+
+fn size(v: Option<&Value>) -> Size {
+    let Some(v) = v else { return Size::Lengths(Len::Auto, Len::Auto) };
+    let first = keyword_at(v, 0);
+    if text::is(&first, b"cover") {
+        return Size::Cover;
+    }
+    if text::is(&first, b"contain") {
+        return Size::Contain;
+    }
+    let width = style::of_value(&component(v, 0));
+    // One value sets the width; the height is auto.
+    let height = if v.parts.len() > 1 { style::of_value(&component(v, 1)) } else { Len::Auto };
+    Size::Lengths(width, height)
+}
+
+fn repeat_of(k: &[u32]) -> Repeat {
+    if text::is(k, b"space") {
+        Repeat::Space
+    } else if text::is(k, b"round") {
+        Repeat::Round
+    } else if text::is(k, b"no-repeat") {
+        Repeat::NoRepeat
+    } else {
+        Repeat::Repeat
+    }
+}
+
+fn repeat(v: Option<&Value>) -> [Repeat; 2] {
+    let Some(v) = v else { return [Repeat::Repeat, Repeat::Repeat] };
+    let first = keyword_at(v, 0);
+    if text::is(&first, b"repeat-x") {
+        return [Repeat::Repeat, Repeat::NoRepeat];
+    }
+    if text::is(&first, b"repeat-y") {
+        return [Repeat::NoRepeat, Repeat::Repeat];
+    }
+    let x = repeat_of(&first);
+    // One keyword stands for both axes.
+    let y = if v.parts.len() > 1 { repeat_of(&keyword_at(v, 1)) } else { x };
+    [x, y]
+}
+
+fn area(v: Option<&Value>, default: Area) -> Area {
+    let Some(v) = v else { return default };
+    let k = keyword_at(v, 0);
+    if text::is(&k, b"border-box") {
+        Area::Border
+    } else if text::is(&k, b"padding-box") {
+        Area::Padding
+    } else if text::is(&k, b"content-box") {
+        Area::Content
+    } else if text::is(&k, b"text") {
+        Area::Text
+    } else if text::is(&k, b"border-area") {
+        if text::is(&keyword_at(v, 1), b"text") { Area::BorderAreaText } else { Area::BorderArea }
+    } else {
+        default
+    }
+}
+
+fn attachment(v: Option<&Value>) -> Attachment {
+    let Some(v) = v else { return Attachment::Scroll };
+    let k = keyword_at(v, 0);
+    if text::is(&k, b"fixed") {
+        Attachment::Fixed
+    } else if text::is(&k, b"local") {
+        Attachment::Local
+    } else {
+        Attachment::Scroll
+    }
+}
+
+fn list(s: &Style, name: &[u8]) -> Vec<Value> {
+    match value(s, name) {
+        Some(v) => items(v),
+        None => Vec::new(),
+    }
+}
+
+fn layers(s: &Style) -> Vec<Layer> {
+    let images = list(s, b"background-image");
+    let positions_x = list(s, b"background-position-x");
+    let positions_y = list(s, b"background-position-y");
+    let sizes = list(s, b"background-size");
+    let repeats = list(s, b"background-repeat");
+    let origins = list(s, b"background-origin");
+    let clips = list(s, b"background-clip");
+    let attachments = list(s, b"background-attachment");
+    let mut out: Vec<Layer> = Vec::new();
+    let mut i: usize = 0;
+    while i < images.len() {
+        let mut image = images[i].clone();
+        if image.is_keyword(b"none") {
+            image.parts = Vec::new();
+        }
+        out.push(Layer {
+            image,
+            position: [offset(cycled(&positions_x, i), b"right"), offset(cycled(&positions_y, i), b"bottom")],
+            size: size(cycled(&sizes, i)),
+            repeat: repeat(cycled(&repeats, i)),
+            origin: area(cycled(&origins, i), Area::Padding),
+            clip: area(cycled(&clips, i), Area::Border),
+            attachment: attachment(cycled(&attachments, i)),
+            loaded: None,
+            flip: false,
+            fade: Vec::new(),
+        });
+        i += 1;
+    }
+    out
+}
+
+fn radius(s: &Style, name: &[u8]) -> [Len; 2] {
+    let Some(v) = value(s, name) else { return [Len::Fixed(0), Len::Fixed(0)] };
+    let x = style::of_value(&component(v, 0));
+    // One value is both radii.
+    let y = if v.parts.len() > 1 { style::of_value(&component(v, 1)) } else { x.clone() };
+    [x, y]
+}
+
+/// A length component in layout units; 0 for anything else.
+fn units(c: &Cv) -> i32 {
+    match c {
+        Cv::Dimension(n, _) => style::px_units(*n),
+        Cv::Number { n, .. } => style::px_units(*n),
+        _ => 0,
+    }
+}
+
+fn shadow(v: &Value) -> Shadow {
+    let mut lengths: [i32; 4] = [0; 4];
+    let mut n: usize = 0;
+    let mut color = Color::current_color();
+    let mut inset = false;
+    for c in v.parts.iter() {
+        match c {
+            Cv::Keyword(k) => {
+                if text::is(k, b"inset") {
+                    inset = true;
+                }
+            }
+            Cv::Color(k) => color = k.clone(),
+            Cv::Dimension(..) | Cv::Number { .. } => {
+                if n < 4 {
+                    lengths[n] = units(c);
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Shadow { x: lengths[0], y: lengths[1], blur: lengths[2].max(0), spread: lengths[3], color, inset }
+}
+
+fn shadows(s: &Style) -> Vec<Shadow> {
+    let Some(v) = value(s, b"box-shadow") else { return Vec::new() };
+    if v.is_keyword(b"none") {
+        return Vec::new();
+    }
+    let mut out: Vec<Shadow> = Vec::new();
+    for item in items(v).iter() {
+        out.push(shadow(item));
+    }
+    out
+}
+
+fn fit(s: &Style) -> Fit {
+    let Some(v) = value(s, b"object-fit") else { return Fit::Fill };
+    let k = keyword_at(v, 0);
+    if text::is(&k, b"contain") {
+        Fit::Contain
+    } else if text::is(&k, b"cover") {
+        Fit::Cover
+    } else if text::is(&k, b"none") {
+        Fit::None
+    } else if text::is(&k, b"scale-down") {
+        Fit::ScaleDown
+    } else {
+        Fit::Fill
+    }
+}
+
+/// `object-position`, a <position> (CSS Values 4 §9.1), as an offset along each axis.
+fn object_position(s: &Style) -> [Offset; 2] {
+    let Some(v) = value(s, b"object-position") else { return [middle(), middle()] };
+    let n = v.parts.len();
+    if n <= 2 {
+        // One or two items: horizontal then vertical, unless a keyword says otherwise.
+        let (a, b) = (keyword_at(v, 0), keyword_at(v, 1));
+        let swap = is_vertical(&a) || text::is(&b, b"left") || text::is(&b, b"right");
+        let (h, vert) = if swap { (1, 0) } else { (0, 1) };
+        return [lone(v, h), lone(v, vert)];
+    }
+    // Three or four items: keywords, each with the offset after it, if any.
+    let mut x: Option<Offset> = None;
+    let mut y: Option<Offset> = None;
+    let mut i: usize = 0;
+    while i < n {
+        let k = keyword_at(v, i);
+        let has_offset = i + 1 < n && keyword_at(v, i + 1).len() == 0;
+        let offset = if has_offset { style::of_value(&component(v, i + 1)) } else { Len::Fixed(0) };
+        if text::is(&k, b"left") || text::is(&k, b"right") {
+            x = Some(Offset { from_end: text::is(&k, b"right"), offset });
+        } else if is_vertical(&k) {
+            y = Some(Offset { from_end: text::is(&k, b"bottom"), offset });
+        }
+        // `center` leaves its axis at the middle.
+        i += if has_offset { 2 } else { 1 };
+    }
+    [x.unwrap_or(middle()), y.unwrap_or(middle())]
+}
+
+/// 50%.
+fn middle() -> Offset {
+    Offset { from_end: false, offset: Len::Percent(50000000) }
+}
+
+/// One item of a one- or two-item position: a keyword's edge or center, or a length-percentage; the center
+/// when there is none.
+fn lone(v: &Value, i: usize) -> Offset {
+    if i >= v.parts.len() {
+        return middle();
+    }
+    let k = keyword_at(v, i);
+    if text::is(&k, b"left") || text::is(&k, b"top") {
+        return Offset { from_end: false, offset: Len::Percent(0) };
+    }
+    if text::is(&k, b"right") || text::is(&k, b"bottom") {
+        return Offset { from_end: false, offset: Len::Percent(100000000) };
+    }
+    if k.len() > 0 {
+        return middle();
+    }
+    Offset { from_end: false, offset: style::of_value(&component(v, i)) }
+}
+
+/// The image that a computed `content` made of one image replaces an element's content with (CSS Content 3 §2): a
+/// `url()`, an `image-set()`'s choice or an `image()`'s URL that `images` loads, at its natural size divided by its
+/// resolution, in layout units. None for any other `content`, or an image that does not load.
+pub fn content_image<I: Images + Drop>(v: &Value, element: NodeId, images: &mut I) -> Option<(usize, i32, i32)> {
+    let span = match v.parts.first() {
+        Some(Cv::Url(_)) => 1,
+        Some(Cv::Function { len, .. }) => len.saturating_add(1),
+        _ => return None,
+    };
+    if span != v.parts.len() {
+        return None;
+    }
+    let mut image = v.clone();
+    let mut resolution: i64 = 1000000;
+    if is_image_set(&image) {
+        let (chosen, r) = choose(&image)?;
+        image = chosen;
+        resolution = r;
+    }
+    if let Some(f) = ImageFunction::of(&image) {
+        image = Value::one(Cv::Url(f.url?));
+    }
+    let url = match image.parts.first() {
+        Some(Cv::Url(u)) => text::copy(u),
+        _ => return None,
+    };
+    if resolution <= 0 {
+        return None;
+    }
+    let (id, w, h) = images.image(element, &url)?;
+    let width = geom::clamp(geom::wide(w).saturating_mul(64).saturating_mul(1000000) / resolution);
+    let height = geom::clamp(geom::wide(h).saturating_mul(64).saturating_mul(1000000) / resolution);
+    Some((id, width, height))
+}
+
+/// What a list item's `list-style-image` makes its marker (CSS Lists 3 §3.1).
+#[derive(Clone, Drop)]
+pub enum MarkerImage {
+    /// `none`: the marker is `list-style-type`'s.
+    None,
+    /// An image with a natural size (its number and size in layout units, an `image-set()` resolution applied).
+    Natural(usize, i32, i32),
+    /// An image with none, a gradient or a solid `image()`: drawn as the one layer of a 1em square.
+    Sized(Layer),
+    /// An image that did not load, an invalid one: the marker falls back to `list-style-type`'s.
+    Failed,
+}
+
+/// The marker image of element `element` whose `list-style-image` is `v`, asking `images` for it as a background
+/// layer does; `rtl` is the element's direction.
+pub fn marker_image<I: Images + Drop>(v: &Value, element: NodeId, images: &mut I, rtl: bool) -> MarkerImage {
+    match v.parts.first() {
+        None => return MarkerImage::None,
+        Some(Cv::Keyword(k)) => {
+            if text::is(k, b"none") {
+                return MarkerImage::None;
+            }
+        }
+        _ => {}
+    }
+    if let Some((id, w, h)) = content_image(v, element, images) {
+        return MarkerImage::Natural(id, w, h);
+    }
+    let mut layer = Layer {
+        image: v.clone(),
+        position: [Offset { from_end: false, offset: Len::Fixed(0) }, Offset { from_end: false, offset: Len::Fixed(0) }],
+        size: Size::Lengths(Len::Percent(100000000), Len::Percent(100000000)),
+        repeat: [Repeat::NoRepeat, Repeat::NoRepeat],
+        origin: Area::Border,
+        clip: Area::Border,
+        attachment: Attachment::Scroll,
+        loaded: None,
+        flip: false,
+        fade: Vec::new(),
+    };
+    if is_cross_fade(v) {
+        layer.fade = fade_parts(v, element, images);
+        return MarkerImage::Sized(layer);
+    }
+    load_layer(&mut layer, element, images, rtl);
+    // What is left is a gradient (a solid image() became one), or a URL that did not load.
+    match layer.image.parts.first() {
+        Some(Cv::Function { .. }) => MarkerImage::Sized(layer),
+        _ => MarkerImage::Failed,
+    }
+}
+
+/// The parts of an `image()`: its tag (true for `rtl`), URL and color.
+#[derive(Clone, Drop)]
+struct ImageFunction {
+    rtl: Option<bool>,
+    url: Option<Text>,
+    color: Option<Color>,
+}
+
+impl ImageFunction {
+    fn of(v: &Value) -> Option<ImageFunction> {
+        match v.parts.first() {
+            Some(Cv::Function { name, .. }) => {
+                if !text::is(name, b"image") {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let mut f = ImageFunction { rtl: None, url: None, color: None };
+        let mut i: usize = 1;
+        while i < v.parts.len() {
+            match v.parts.get(i) {
+                Some(Cv::Keyword(k)) => f.rtl = Some(text::is(k, b"rtl")),
+                Some(Cv::Url(u)) => f.url = Some(text::copy(u)),
+                Some(Cv::Color(col)) => f.color = Some(col.clone()),
+                _ => {}
+            }
+            i += 1;
+        }
+        Some(f)
+    }
+}
+
+/// Asks `images` for the image of one layer (CSS Images 4, 5): a `url()`, an `image-set()` standing for the option
+/// a 1 dppx display shows, or an `image()` for its URL if that loads, mirrored by a tag opposite to the element's
+/// direction `rtl`, and else for its color, a solid image with no natural size that is the gradient of that one color.
+fn load_layer<I: Images + Drop>(layer: &mut Layer, element: NodeId, images: &mut I, rtl: bool) {
+    if let Some(f) = ImageFunction::of(&layer.image) {
+        let loaded = match &f.url {
+            Some(u) => images.image(element, u),
+            None => None,
+        };
+        match (loaded, f.color) {
+            (Some((image, w, h)), _) => {
+                layer.image = Value::one(Cv::Url(f.url.unwrap_or(Vec::new())));
+                layer.loaded = Some(Loaded {
+                    image,
+                    width: geom::clamp(geom::wide(w).saturating_mul(64)),
+                    height: geom::clamp(geom::wide(h).saturating_mul(64)),
+                });
+                layer.flip = match f.rtl {
+                    Some(tag) => tag != rtl,
+                    None => false,
+                };
+            }
+            (None, Some(c)) => {
+                let mut g = Value::new();
+                g.parts.push(Cv::Function { name: text::ascii(b"linear-gradient"), len: 1 });
+                g.parts.push(Cv::Color(c));
+                layer.image = g;
+            }
+            // An image() whose URL does not load and that has no color is an invalid image: nothing.
+            (None, None) => layer.image = Value::one(Cv::Url(f.url.unwrap_or(Vec::new()))),
+        }
+        return;
+    }
+    // The resolution in millionths of a dppx: 1x unless an image-set() says otherwise.
+    let mut resolution: i64 = 1000000;
+    if is_image_set(&layer.image) {
+        match choose(&layer.image) {
+            Some((chosen, r)) => {
+                layer.image = chosen;
+                resolution = r;
+            }
+            None => {
+                layer.image = Value::new();
+                return;
+            }
+        }
+    }
+    let url = match layer.image.parts.first() {
+        Some(Cv::Url(u)) => text::copy(u),
+        _ => return,
+    };
+    if resolution <= 0 {
+        return;
+    }
+    if let Some((image, w, h)) = images.image(element, &url) {
+        // The natural size is the image's size at its resolution.
+        let width = geom::clamp(geom::wide(w).saturating_mul(64).saturating_mul(1000000) / resolution);
+        let height = geom::clamp(geom::wide(h).saturating_mul(64).saturating_mul(1000000) / resolution);
+        layer.loaded = Some(Loaded { image, width, height });
+    }
+}
+
+fn is_cross_fade(v: &Value) -> bool {
+    match v.parts.first() {
+        Some(Cv::Function { name, .. }) => text::is(name, b"cross-fade"),
+        _ => false,
+    }
+}
+
+/// The arguments of a `cross-fade()`, each image among them loaded as a layer's is.
+fn fade_parts<I: Images + Drop>(v: &Value, element: NodeId, images: &mut I) -> Vec<FadePart> {
+    let mut out: Vec<FadePart> = Vec::new();
+    let end = match v.parts.first() {
+        Some(Cv::Function { len, .. }) => len.saturating_add(1).min(v.parts.len()),
+        _ => return out,
+    };
+    let mut i: usize = 1;
+    let mut fuel = end;
+    while i < end && fuel > 0 {
+        fuel -= 1;
+        let mut part = FadePart { image: Value::new(), loaded: None, color: None, percent: None };
+        // The argument's parts, up to the comma after it.
+        while i < end {
+            match v.parts.get(i) {
+                Some(Cv::Comma) => {
+                    i += 1;
+                    break;
+                }
+                Some(Cv::Percentage(p)) => {
+                    part.percent = Some(p.micros);
+                    i += 1;
+                }
+                Some(Cv::Color(c)) => {
+                    part.color = Some(c.clone());
+                    i += 1;
+                }
+                Some(Cv::Url(u)) => {
+                    part.image = Value::one(Cv::Url(text::copy(u)));
+                    i += 1;
+                }
+                Some(Cv::Function { len, .. }) => {
+                    let stop = i.saturating_add(*len).saturating_add(1).min(end);
+                    let mut one = Value::new();
+                    one.calc = v.calc.clone();
+                    let mut k = i;
+                    while k < stop {
+                        if let Some(c) = v.parts.get(k) {
+                            one.parts.push(c.clone());
+                        }
+                        k += 1;
+                    }
+                    part.image = one;
+                    i = stop;
+                }
+                _ => i += 1,
+            }
+        }
+        // An image(), image-set() or URL stands for what it loads, as a layer's does.
+        let mut layer = Layer {
+            image: part.image.clone(),
+            position: [Offset { from_end: false, offset: Len::Fixed(0) }, Offset { from_end: false, offset: Len::Fixed(0) }],
+            size: Size::Lengths(Len::Auto, Len::Auto),
+            repeat: [Repeat::NoRepeat, Repeat::NoRepeat],
+            origin: Area::Padding,
+            clip: Area::Border,
+            attachment: Attachment::Scroll,
+            loaded: None,
+            flip: false,
+            fade: Vec::new(),
+        };
+        load_layer(&mut layer, element, images, false);
+        part.image = layer.image;
+        part.loaded = layer.loaded;
+        out.push(part);
+    }
+    out
+}
+
+fn is_image_set(v: &Value) -> bool {
+    match v.parts.first() {
+        Some(Cv::Function { name, .. }) => text::is(name, b"image-set") || text::is(name, b"-webkit-image-set"),
+        _ => false,
+    }
+}
+
+/// The types of image the host decodes.
+fn supported_type(t: &[u32]) -> bool {
+    text::is_ignoring_case(t, b"image/png") || text::is_ignoring_case(t, b"image/jpeg")
+}
+
+/// A resolution component in millionths of a dppx.
+fn resolution_of(v: &Value, c: &Cv) -> Option<i64> {
+    match c {
+        Cv::Dimension(n, u) => {
+            let f = css::values::canonical_factor(*u)?;
+            Some(n.mul(f).micros)
+        }
+        Cv::Calc { root, .. } => {
+            let r = css::calc::Resolve {
+                em: css::text::Num::ZERO,
+                rem: css::text::Num::ZERO,
+                ex: css::text::Num::ZERO,
+                ch: css::text::Num::ZERO,
+                lh: css::text::Num::ZERO,
+                rlh: css::text::Num::ZERO,
+                vw: css::text::Num::ZERO,
+                vh: css::text::Num::ZERO,
+                percent_of: None,
+                link_colors: [None, None, None],
+                sibling_index: css::text::Num::ZERO,
+                sibling_count: css::text::Num::ZERO,
+            };
+            let a = css::calc::evaluate(&v.calc, *root, &r, css::calc::DEPTH)?;
+            Some(a.value.micros)
+        }
+        _ => None,
+    }
+}
+
+/// The option of an `image-set()` that a display of 1 dppx shows (CSS Images 4 §2.2): of those whose type it can
+/// show, the one of the lowest resolution at least 1x, else the one of the highest, the first of equals; with its
+/// resolution in millionths of a dppx.
+fn choose(v: &Value) -> Option<(Value, i64)> {
+    let len = match v.parts.first() {
+        Some(Cv::Function { len, .. }) => *len,
+        _ => return None,
+    };
+    let mut inner = Value::new();
+    inner.calc = v.calc.clone();
+    let mut k: usize = 1;
+    while k <= len && k < v.parts.len() {
+        inner.parts.push(v.parts[k].clone());
+        k += 1;
+    }
+    let mut best: Option<(Value, i64)> = None;
+    for option in items(&inner).iter() {
+        // The image's own components, then a resolution and a type.
+        let image_len = match option.parts.first() {
+            Some(Cv::Function { len, .. }) => len.saturating_add(1),
+            Some(_) => 1,
+            None => continue,
+        };
+        let mut resolution: i64 = 1000000;
+        let mut shown = true;
+        let mut i = image_len;
+        while i < option.parts.len() {
+            match &option.parts[i] {
+                Cv::Function { name, .. } => {
+                    if text::is(name, b"type") {
+                        if let Some(Cv::String(t)) = option.parts.get(i + 1) {
+                            shown = supported_type(t);
+                        }
+                        i += 1;
+                    }
+                }
+                c => {
+                    if let Some(r) = resolution_of(option, c) {
+                        resolution = r;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !shown {
+            continue;
+        }
+        let mut image = Value::new();
+        image.calc = option.calc.clone();
+        let mut j: usize = 0;
+        while j < image_len && j < option.parts.len() {
+            image.parts.push(option.parts[j].clone());
+            j += 1;
+        }
+        let better = match &best {
+            None => true,
+            Some((_, r)) => {
+                if *r >= 1000000 {
+                    resolution >= 1000000 && resolution < *r
+                } else {
+                    resolution > *r
+                }
+            }
+        };
+        if better {
+            best = Some((image, resolution));
+        }
+    }
+    best
+}
+
+fn is_vertical(k: &[u32]) -> bool {
+    text::is(k, b"top") || text::is(k, b"bottom")
+}
+
+impl Decor {
+    /// No layers, square corners and no shadows: what a box without a style of its own paints.
+    pub fn none() -> Decor {
+        Decor {
+            layers: Vec::new(),
+            radii: [
+                [Len::Fixed(0), Len::Fixed(0)],
+                [Len::Fixed(0), Len::Fixed(0)],
+                [Len::Fixed(0), Len::Fixed(0)],
+                [Len::Fixed(0), Len::Fixed(0)],
+            ],
+            shadows: Vec::new(),
+            fit: Fit::Fill,
+            object_position: [
+                Offset { from_end: false, offset: Len::Percent(50000000) },
+                Offset { from_end: false, offset: Len::Percent(50000000) },
+            ],
+            border_image: BorderImage::none(),
+        }
+    }
+
+    /// The typed background layers, radii and shadows of a computed style.
+    pub fn of(s: &Style) -> Decor {
+        Decor {
+            layers: layers(s),
+            radii: [
+                radius(s, b"border-top-left-radius"),
+                radius(s, b"border-top-right-radius"),
+                radius(s, b"border-bottom-right-radius"),
+                radius(s, b"border-bottom-left-radius"),
+            ],
+            shadows: shadows(s),
+            fit: fit(s),
+            object_position: object_position(s),
+            border_image: border_image(s),
+        }
+    }
+
+    /// Asks `images` for the image of each `url()` layer of element `element`'s background, an `image-set()`
+    /// standing for the option it chooses, an `image()` for its URL if that loads and else for its color, a solid
+    /// image with no natural size that is the gradient of that one color (CSS Images 5 §2.2, §2.4). `rtl` is the
+    /// element's direction.
+    pub fn load<I: Images + Drop>(&mut self, element: NodeId, images: &mut I, rtl: bool) {
+        self.load_border_image(element, images);
+        for layer in self.layers.iter_mut() {
+            if is_cross_fade(&layer.image) {
+                layer.fade = fade_parts(&layer.image, element, images);
+                continue;
+            }
+            load_layer(layer, element, images, rtl);
+        }
+    }
+
+    /// Asks `images` for the border image, as `load` does a layer's: an `image-set()` stands for its choice and an
+    /// `image()` for its URL or its color. One that does not load is no image: the borders are drawn instead.
+    fn load_border_image<I: Images + Drop>(&mut self, element: NodeId, images: &mut I) {
+        let bi = &mut self.border_image;
+        let mut resolution: i64 = 1000000;
+        if is_image_set(&bi.image) {
+            match choose(&bi.image) {
+                Some((chosen, r)) => {
+                    bi.image = chosen;
+                    resolution = r;
+                }
+                None => {
+                    bi.image = Value::new();
+                    return;
+                }
+            }
+        }
+        if let Some(f) = ImageFunction::of(&bi.image) {
+            let loaded = match &f.url {
+                Some(u) => images.image(element, u),
+                None => None,
+            };
+            match (loaded, f.color) {
+                (Some((image, w, h)), _) => {
+                    bi.image = Value::one(Cv::Url(f.url.unwrap_or(Vec::new())));
+                    bi.loaded = Some(Loaded { image, width: geom::clamp(geom::wide(w).saturating_mul(64)), height: geom::clamp(geom::wide(h).saturating_mul(64)) });
+                }
+                (None, Some(c)) => {
+                    let mut g = Value::new();
+                    g.parts.push(Cv::Function { name: text::ascii(b"linear-gradient"), len: 1 });
+                    g.parts.push(Cv::Color(c));
+                    bi.image = g;
+                }
+                (None, None) => bi.image = Value::new(),
+            }
+            return;
+        }
+        let url = match bi.image.parts.first() {
+            Some(Cv::Url(u)) => text::copy(u),
+            _ => return,
+        };
+        if resolution <= 0 {
+            bi.image = Value::new();
+            return;
+        }
+        match images.image(element, &url) {
+            Some((image, w, h)) => {
+                let width = geom::clamp(geom::wide(w).saturating_mul(64).saturating_mul(1000000) / resolution);
+                let height = geom::clamp(geom::wide(h).saturating_mul(64).saturating_mul(1000000) / resolution);
+                bi.loaded = Some(Loaded { image, width, height });
+            }
+            None => bi.image = Value::new(),
+        }
+    }
+
+    /// Whether every corner is square.
+    pub fn square(&self) -> bool {
+        for r in self.radii.iter() {
+            for l in r.iter() {
+                let zero = match l {
+                    Len::Fixed(v) => *v == 0,
+                    Len::Percent(p) => *p == 0,
+                    _ => false,
+                };
+                if !zero {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}

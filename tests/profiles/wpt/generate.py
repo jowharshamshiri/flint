@@ -23,11 +23,12 @@ An included case runs at the first of the rules file's `gates` that takes it:
   or computed-testcommon.js, and literal calls of their test functions; the css crate's data runner checks each
   call as the helper does. Such a page lists its subtests, one per call, named as the helper names its test; a
   subtest whose arguments match a `subtests` pattern names that exclusion, and is out of profile.
-- `types` (with `without`, `with` and `id`): a case of one of those types, none of whose pages contains any of the
-  `without` texts, one of whose pages matches one of the `with` patterns if the gate gives them, and whose id
-  matches the `id` pattern. A case's pages are its own and, for a reftest, every reference it is compared with,
-  followed through references' own references as WPT's runner follows them. A gate with `with` patterns routes
-  the cases that use a feature to the area that owns it, ahead of a gate that takes them by folder.
+- `types` (with `without`, `without_pattern`, `with` and `id`): a case of one of those types, none of whose pages
+  contains any of the `without` texts or matches any of the `without_pattern` patterns, one of whose pages matches
+  one of the `with` patterns if the gate gives them, and whose id matches the `id` pattern. A case's pages are its
+  own and, for a reftest, every reference it is compared with, followed through references' own references as
+  WPT's runner follows them. A gate with `with` patterns routes the cases that use a feature to the area that owns
+  it, ahead of a gate that takes them by folder.
 - a gate with no condition takes every case left.
 
 A reftest or crashtest, which has no subtests, is excluded by its first `content` exclusion, unless that exclusion
@@ -721,9 +722,12 @@ def generate(wpt, rules, rules_name, rules_dir):
     for g in gates:
         if "without" in g and not isinstance(g["without"], list):
             fail("gate %s: without must be a list of texts" % g["gate"])
+        if "without_pattern" in g and (not isinstance(g["without_pattern"], list) or "types" not in g):
+            fail("gate %s: without_pattern must be a list of patterns, beside types" % g["gate"])
         if "with" in g and (not isinstance(g["with"], list) or "types" not in g):
             fail("gate %s: with must be a list of patterns, beside types" % g["gate"])
     gate_with = [[re.compile(p) for p in g.get("with", [])] for g in gates]
+    gate_without = [[re.compile(p) for p in g.get("without_pattern", [])] for g in gates]
 
     def excluded(case_id, item_type, pages):
         declared_props = None
@@ -769,7 +773,7 @@ def generate(wpt, rules, rules_name, rules_dir):
         return None
 
     def gate_of(case_id, item_type, text, pages):
-        for g, with_patterns in zip(gates, gate_with):
+        for g, with_patterns, without_patterns in zip(gates, gate_with, gate_without):
             runner = g.get("runner")
             if runner == "html5lib":
                 wrapper = WRAPPER.match(case_id)
@@ -783,6 +787,7 @@ def generate(wpt, rules, rules_name, rules_dir):
             elif "types" in g:
                 if item_type in g["types"] \
                         and not any(w in page for w in g.get("without", []) for _, page in pages) \
+                        and not any(p.search(page) for p in without_patterns for _, page in pages) \
                         and (not with_patterns or any(p.search(page) for p in with_patterns for _, page in pages)) \
                         and ("id" not in g or re.search(g["id"], case_id)):
                     return g["gate"], None

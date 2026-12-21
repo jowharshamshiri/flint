@@ -1,0 +1,602 @@
+//! A Canvas 2D context's drawing (HTML §4.12.5.1; docs/specification.md F11's basic Canvas 2D): rectangles and paths
+//! filled and stroked, images drawn, the state saved and restored, transforms, clipping, global alpha, and image
+//! data read and written, onto the canvas's bitmap (a surface of premultiplied pixels).
+//!
+//! Coordinates are fixed point with 32 fraction bits (`css::space::ONE`); angles are in degrees. A path's points
+//! are kept in the bitmap's pixels, transformed as they are added (HTML's "current default path").
+
+use crate::color::{self, Rgba};
+use crate::path::{Path, Rule};
+use crate::shade::{Image, Paint};
+use crate::stroke::{self, Poly, Stroke};
+use crate::surface::{side, SizeError, Surface};
+use css::space::{self, ONE};
+use layout::svg::{self, Affine, IDENTITY};
+use std::vec::Vec;
+
+/// The most states that `save` keeps.
+pub const MAX_SAVED: usize = 1024;
+
+/// The drawing state (HTML's "drawing state").
+#[derive(Clone, Drop)]
+struct State {
+    transform: Affine,
+    fill: Rgba,
+    stroke: Rgba,
+    line_width: i64,
+    cap: u8,
+    join: u8,
+    miter_limit: i64,
+    /// `globalAlpha`, fixed point 0–1.
+    alpha: i64,
+    dashes: Vec<i64>,
+    dash_offset: i64,
+    /// The clipping region's coverage of each pixel, if one was set.
+    clip: Option<Vec<u8>>,
+}
+
+/// A canvas: its bitmap and its context's state.
+#[derive(Drop)]
+pub struct Canvas {
+    pub surface: Surface,
+    state: State,
+    saved: Vec<State>,
+    /// The current path's subpaths, in pixels, and whether the last one is open.
+    path: Vec<Poly>,
+}
+
+/// The inverse of an affine transform; None if it is singular.
+fn inverse(m: &Affine) -> Option<Affine> {
+    let det = space::mul(m[0], m[3]).saturating_sub(space::mul(m[1], m[2]));
+    if det == 0 {
+        return None;
+    }
+    let a = space::div(m[3], det);
+    let b = space::div(m[1].saturating_neg(), det);
+    let c = space::div(m[2].saturating_neg(), det);
+    let d = space::div(m[0], det);
+    let e = space::mul(a, m[4]).saturating_add(space::mul(c, m[5])).saturating_neg();
+    let f = space::mul(b, m[4]).saturating_add(space::mul(d, m[5])).saturating_neg();
+    Some([a, b, c, d, e, f])
+}
+
+/// A point through `m`, staying fixed point.
+fn map(m: &Affine, p: (i64, i64)) -> (i64, i64) {
+    (
+        space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]),
+        space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]),
+    )
+}
+
+/// Pixels (fixed point) to layout units: ×64.
+const TO_UNITS: Affine = [64 * ONE, 0, 0, 64 * ONE, 0, 0];
+
+/// Radians (fixed point) to degrees.
+fn degrees(radians: i64) -> i64 {
+    space::mul(radians, space::ratio(18000000000, 314159265))
+}
+
+impl Canvas {
+    /// A transparent canvas of `width × height` pixels (each 1 to 16,384, at most 16,777,216 in all).
+    pub fn new(width: usize, height: usize) -> Result<Canvas, SizeError> {
+        let surface = Surface::new(width, height)?;
+        Ok(Canvas {
+            surface,
+            state: State {
+                transform: IDENTITY,
+                fill: Rgba::BLACK,
+                stroke: Rgba::BLACK,
+                line_width: ONE,
+                cap: 0,
+                join: 0,
+                miter_limit: 10 * ONE,
+                alpha: ONE,
+                dashes: Vec::new(),
+                dash_offset: 0,
+                clip: None,
+            },
+            saved: Vec::new(),
+            path: Vec::new(),
+        })
+    }
+
+    // ---- State
+
+    pub fn save(&mut self) {
+        if self.saved.len() < MAX_SAVED {
+            self.saved.push(self.state.clone());
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(s) = self.saved.pop() {
+            self.state = s;
+        }
+    }
+
+    pub fn set_fill(&mut self, c: Rgba) {
+        self.state.fill = c;
+    }
+
+    pub fn set_stroke(&mut self, c: Rgba) {
+        self.state.stroke = c;
+    }
+
+    /// `lineWidth`: positive and finite, or ignored.
+    pub fn set_line_width(&mut self, w: i64) {
+        if w > 0 {
+            self.state.line_width = w;
+        }
+    }
+
+    /// `lineCap`: 0 butt, 1 round, 2 square.
+    pub fn set_line_cap(&mut self, cap: u8) {
+        if cap <= 2 {
+            self.state.cap = cap;
+        }
+    }
+
+    /// `lineJoin`: 0 miter, 1 round, 2 bevel.
+    pub fn set_line_join(&mut self, join: u8) {
+        if join <= 2 {
+            self.state.join = join;
+        }
+    }
+
+    pub fn set_miter_limit(&mut self, limit: i64) {
+        if limit > 0 {
+            self.state.miter_limit = limit;
+        }
+    }
+
+    /// `globalAlpha`: 0–1, or ignored.
+    pub fn set_global_alpha(&mut self, a: i64) {
+        if a >= 0 && a <= ONE {
+            self.state.alpha = a;
+        }
+    }
+
+    /// `setLineDash`: ignored if a length is negative.
+    pub fn set_line_dash(&mut self, lengths: &[i64]) {
+        for &l in lengths.iter() {
+            if l < 0 {
+                return;
+            }
+        }
+        let mut d: Vec<i64> = Vec::new();
+        d.extend_from_slice(lengths);
+        self.state.dashes = d;
+    }
+
+    pub fn set_line_dash_offset(&mut self, offset: i64) {
+        self.state.dash_offset = offset;
+    }
+
+    // ---- Transforms
+
+    /// `transform(a, b, c, d, e, f)`: multiplies the current transform by the matrix.
+    pub fn transform(&mut self, m: Affine) {
+        self.state.transform = svg::multiply(&self.state.transform, &m);
+    }
+
+    pub fn set_transform(&mut self, m: Affine) {
+        self.state.transform = m;
+    }
+
+    pub fn reset_transform(&mut self) {
+        self.state.transform = IDENTITY;
+    }
+
+    pub fn translate(&mut self, x: i64, y: i64) {
+        self.transform([ONE, 0, 0, ONE, x, y]);
+    }
+
+    pub fn scale(&mut self, x: i64, y: i64) {
+        self.transform([x, 0, 0, y, 0, 0]);
+    }
+
+    /// `rotate(angle)`, the angle in radians clockwise.
+    pub fn rotate(&mut self, radians: i64) {
+        let (s, c) = space::sin_cos(degrees(radians));
+        self.transform([c, s, s.saturating_neg(), c, 0, 0]);
+    }
+
+    // ---- Paths
+
+    pub fn begin_path(&mut self) {
+        self.path = Vec::new();
+    }
+
+    fn here(&self) -> Option<(i64, i64)> {
+        match self.path.last() {
+            Some(p) => p.points.last().copied(),
+            None => None,
+        }
+    }
+
+    pub fn move_to(&mut self, x: i64, y: i64) {
+        let p = map(&self.state.transform, (x, y));
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        points.push(p);
+        self.path.push(Poly { points, closed: false });
+    }
+
+    /// `lineTo`: with no subpath, as `moveTo`.
+    pub fn line_to(&mut self, x: i64, y: i64) {
+        let p = map(&self.state.transform, (x, y));
+        self.extend(p);
+    }
+
+    fn extend(&mut self, p: (i64, i64)) {
+        let open = match self.path.last() {
+            Some(last) => !last.closed,
+            None => false,
+        };
+        if !open {
+            let start = match self.path.last() {
+                Some(last) => last.points.first().copied(),
+                None => None,
+            };
+            let mut points: Vec<(i64, i64)> = Vec::new();
+            if let Some(s) = start {
+                points.push(s);
+            }
+            self.path.push(Poly { points, closed: false });
+        }
+        if let Some(last) = self.path.last_mut() {
+            stroke::push_point(&mut last.points, p);
+        }
+    }
+
+    pub fn close_path(&mut self) {
+        if let Some(last) = self.path.last_mut() {
+            last.closed = true;
+        }
+    }
+
+    pub fn quadratic_curve_to(&mut self, cx: i64, cy: i64, x: i64, y: i64) {
+        let Some(at) = self.here() else {
+            self.move_to(cx, cy);
+            return;
+        };
+        let q = map(&self.state.transform, (cx, cy));
+        let end = map(&self.state.transform, (x, y));
+        let two_thirds = space::ratio(2, 3);
+        let c1 = (at.0.saturating_add(space::mul(q.0.saturating_sub(at.0), two_thirds)), at.1.saturating_add(space::mul(q.1.saturating_sub(at.1), two_thirds)));
+        let c2 = (end.0.saturating_add(space::mul(q.0.saturating_sub(end.0), two_thirds)), end.1.saturating_add(space::mul(q.1.saturating_sub(end.1), two_thirds)));
+        self.cubic_device(at, c1, c2, end);
+    }
+
+    pub fn bezier_curve_to(&mut self, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) {
+        let Some(at) = self.here() else {
+            self.move_to(c1x, c1y);
+            return;
+        };
+        let t = self.state.transform;
+        self.cubic_device(at, map(&t, (c1x, c1y)), map(&t, (c2x, c2y)), map(&t, (x, y)));
+    }
+
+    fn cubic_device(&mut self, at: (i64, i64), c1: (i64, i64), c2: (i64, i64), end: (i64, i64)) {
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        stroke::cubic(&mut points, at, c1, c2, end, 64 * ONE);
+        for p in points.iter() {
+            self.extend(*p);
+        }
+    }
+
+    /// `rect(x, y, w, h)`: a closed subpath, then a new one at its start.
+    pub fn rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        self.move_to(x, y);
+        self.line_to(x.saturating_add(w), y);
+        self.line_to(x.saturating_add(w), y.saturating_add(h));
+        self.line_to(x, y.saturating_add(h));
+        self.close_path();
+        self.move_to(x, y);
+    }
+
+    /// `arc(x, y, r, start, end, counterclockwise)`, angles in radians; a negative radius is ignored.
+    pub fn arc(&mut self, x: i64, y: i64, r: i64, start: i64, end: i64, counterclockwise: bool) {
+        self.ellipse(x, y, r, r, 0, start, end, counterclockwise);
+    }
+
+    /// `ellipse(x, y, rx, ry, rotation, start, end, counterclockwise)`, angles in radians.
+    pub fn ellipse(&mut self, x: i64, y: i64, rx: i64, ry: i64, rotation: i64, start: i64, end: i64, counterclockwise: bool) {
+        if rx < 0 || ry < 0 {
+            return;
+        }
+        let (a, b) = (degrees(start), degrees(end));
+        let full = 360 * ONE;
+        // The sweep: a full turn at most, the direction's way round.
+        let mut sweep = b.saturating_sub(a);
+        if !counterclockwise {
+            if sweep >= full {
+                sweep = full;
+            } else if sweep < 0 {
+                sweep = space::normalize_hue(sweep);
+            }
+        } else if sweep <= 0i64.saturating_sub(full) {
+            sweep = 0i64.saturating_sub(full);
+        } else if sweep > 0 {
+            sweep = space::normalize_hue(sweep).saturating_sub(full);
+        }
+        let phi = degrees(rotation);
+        let (sp, cp) = space::sin_cos(phi);
+        let (sa, ca) = space::sin_cos(a);
+        let (ex, ey) = (space::mul(rx, ca), space::mul(ry, sa));
+        let first = (x.saturating_add(space::mul(cp, ex)).saturating_sub(space::mul(sp, ey)), y.saturating_add(space::mul(sp, ex)).saturating_add(space::mul(cp, ey)));
+        // A line to the arc's start, then the arc, in user units, transformed.
+        self.line_to(first.0, first.1);
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        let t = self.state.transform;
+        // Flattened finely enough for the transform's largest scale.
+        let detail = stroke::scale_of(&svg::multiply(&TO_UNITS, &t));
+        stroke::arc(&mut points, x, y, rx, ry, phi, a, sweep, detail);
+        for p in points.iter() {
+            self.extend(map(&t, *p));
+        }
+    }
+
+    // ---- Drawing
+
+    /// Draws a path's coverage onto the bitmap with `paint`, through the clip and at the global alpha.
+    fn draw(&mut self, path: &Path, rule: Rule, paint: &Paint) {
+        let bounds = self.surface.bounds();
+        match &self.state.clip {
+            None => path.fill_paint(&mut self.surface, &bounds, rule, paint),
+            Some(mask) => {
+                let mut layer = match Surface::new(self.surface.width(), self.surface.height()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                path.fill_paint(&mut layer, &bounds, rule, paint);
+                let (w, h) = (self.surface.width(), self.surface.height());
+                let mut y: usize = 0;
+                while y < h {
+                    let mut x: usize = 0;
+                    while x < w {
+                        let k = y.saturating_mul(w).saturating_add(x);
+                        let cover = match mask.get(k) {
+                            Some(&c) => c,
+                            None => 0,
+                        };
+                        let (px, py) = (side(x), side(y));
+                        let c = layer.get(px, py);
+                        if c.a != 0 && cover != 0 {
+                            self.surface.blend(px, py, c.scale(cover));
+                        }
+                        x += 1;
+                    }
+                    y += 1;
+                }
+            }
+        }
+    }
+
+    /// A color at the global alpha.
+    fn faded(&self, c: Rgba) -> Rgba {
+        let a = space::mul(self.state.alpha, 255 * ONE).saturating_add(ONE / 2) / ONE;
+        c.scale(if a < 0 { 0 } else if a > 255 { 255 } else { a as u8 })
+    }
+
+    /// The current path as a path in layout units, every subpath closed.
+    fn filled(&self) -> Path {
+        let mut p = Path::new();
+        for poly in self.path.iter() {
+            if poly.points.len() > 1 {
+                stroke::add(&mut p, &TO_UNITS, &poly.points);
+            }
+        }
+        p
+    }
+
+    /// `fill(rule)`: the current path, by the nonzero or even-odd rule.
+    pub fn fill(&mut self, even_odd: bool) {
+        let p = self.filled();
+        let c = Paint::Solid(self.faded(self.state.fill));
+        self.draw(&p, if even_odd { Rule::EvenOdd } else { Rule::NonZero }, &c);
+    }
+
+    /// The stroke of `polys` (pixels), built in the current transform's space so that its width and shape transform
+    /// with it.
+    fn stroke_of(&self, polys: &[Poly]) -> Path {
+        let mut p = Path::new();
+        let t = self.state.transform;
+        let Some(inv) = inverse(&t) else { return p };
+        // Back into user units.
+        let mut user: Vec<Poly> = Vec::new();
+        for poly in polys.iter() {
+            let mut points: Vec<(i64, i64)> = Vec::new();
+            for q in poly.points.iter() {
+                points.push(map(&inv, *q));
+            }
+            user.push(Poly { points, closed: poly.closed });
+        }
+        let dashed = stroke::dashes(&user, &self.state.dashes, self.state.dash_offset);
+        let pieces = match &dashed {
+            Some(d) => d,
+            None => &user,
+        };
+        let style = Stroke { width: self.state.line_width, cap: self.state.cap, join: self.state.join, miter_limit: self.state.miter_limit };
+        let to_units = svg::multiply(&TO_UNITS, &t);
+        let detail = stroke::scale_of(&to_units);
+        for poly in pieces.iter() {
+            stroke::stroke(&mut p, poly, &style, &to_units, detail);
+        }
+        p
+    }
+
+    /// `stroke()`: the current path's stroke.
+    pub fn stroke(&mut self) {
+        let polys = self.path.clone();
+        let p = self.stroke_of(&polys);
+        let c = Paint::Solid(self.faded(self.state.stroke));
+        self.draw(&p, Rule::NonZero, &c);
+    }
+
+    /// The rectangle `(x, y, w, h)` as a closed polyline in pixels.
+    fn rect_poly(&self, x: i64, y: i64, w: i64, h: i64) -> Poly {
+        let t = self.state.transform;
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        points.push(map(&t, (x, y)));
+        points.push(map(&t, (x.saturating_add(w), y)));
+        points.push(map(&t, (x.saturating_add(w), y.saturating_add(h))));
+        points.push(map(&t, (x, y.saturating_add(h))));
+        Poly { points, closed: true }
+    }
+
+    pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let poly = self.rect_poly(x, y, w, h);
+        let mut p = Path::new();
+        stroke::add(&mut p, &TO_UNITS, &poly.points);
+        let c = Paint::Solid(self.faded(self.state.fill));
+        self.draw(&p, Rule::NonZero, &c);
+    }
+
+    pub fn stroke_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let mut polys: Vec<Poly> = Vec::new();
+        polys.push(self.rect_poly(x, y, w, h));
+        let p = self.stroke_of(&polys);
+        let c = Paint::Solid(self.faded(self.state.stroke));
+        self.draw(&p, Rule::NonZero, &c);
+    }
+
+    /// `clearRect`: the rectangle's pixels made transparent, as much as it covers them (through the clip).
+    pub fn clear_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let poly = self.rect_poly(x, y, w, h);
+        let mut p = Path::new();
+        stroke::add(&mut p, &TO_UNITS, &poly.points);
+        let (sw, sh) = (self.surface.width(), self.surface.height());
+        let mut cover = match Surface::new(sw, sh) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let bounds = cover.bounds();
+        p.fill(&mut cover, &bounds, Rule::NonZero, Rgba::WHITE);
+        let mut yy: usize = 0;
+        while yy < sh {
+            let mut xx: usize = 0;
+            while xx < sw {
+                let (px, py) = (side(xx), side(yy));
+                let mut k = cover.get(px, py).a;
+                if let Some(mask) = &self.state.clip {
+                    let m = match mask.get(yy.saturating_mul(sw).saturating_add(xx)) {
+                        Some(&c) => c,
+                        None => 0,
+                    };
+                    k = color::mul255(k, m);
+                }
+                if k != 0 {
+                    let d = self.surface.get(px, py);
+                    self.surface.set(px, py, d.scale(255 - k));
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+    }
+
+    /// `clip(rule)`: the clipping region becomes its intersection with the current path.
+    pub fn clip(&mut self, even_odd: bool) {
+        let p = self.filled();
+        let (w, h) = (self.surface.width(), self.surface.height());
+        let mut cover = match Surface::new(w, h) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let bounds = cover.bounds();
+        p.fill(&mut cover, &bounds, if even_odd { Rule::EvenOdd } else { Rule::NonZero }, Rgba::WHITE);
+        let mut mask: Vec<u8> = Vec::new();
+        let mut y: usize = 0;
+        while y < h {
+            let mut x: usize = 0;
+            while x < w {
+                let mut c = cover.get(side(x), side(y)).a;
+                if let Some(old) = &self.state.clip {
+                    let o = match old.get(y.saturating_mul(w).saturating_add(x)) {
+                        Some(&v) => v,
+                        None => 0,
+                    };
+                    c = color::mul255(c, o);
+                }
+                mask.push(c);
+                x += 1;
+            }
+            y += 1;
+        }
+        self.state.clip = Some(mask);
+    }
+
+    /// `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)`: the source rectangle of `image` (its pixels) drawn into
+    /// the destination rectangle (user units), through the transform, sampled bilinearly.
+    pub fn draw_image(&mut self, image: &Image, source: (i64, i64, i64, i64), dest: (i64, i64, i64, i64)) {
+        let (sx, sy, sw, sh) = source;
+        let (dx, dy, dw, dh) = dest;
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+            return;
+        }
+        // From pixels to the destination's user units, then to the source's pixels.
+        let Some(inv) = inverse(&self.state.transform) else { return };
+        let to_source: Affine = [space::div(sw, dw), 0, 0, space::div(sh, dh), 0, 0];
+        let shift = svg::multiply(&to_source, &[ONE, 0, 0, ONE, dx.saturating_neg(), dy.saturating_neg()]);
+        let to_image = svg::multiply(&[ONE, 0, 0, ONE, sx, sy], &svg::multiply(&shift, &inv));
+        let poly = self.rect_poly(dx, dy, dw, dh);
+        let mut p = Path::new();
+        stroke::add(&mut p, &TO_UNITS, &poly.points);
+        let alpha = space::mul(self.state.alpha, 255 * ONE).saturating_add(ONE / 2) / ONE;
+        let paint = Paint::Mapped {
+            image,
+            inverse: to_image,
+            source: (sx, sy, sx.saturating_add(sw), sy.saturating_add(sh)),
+            alpha: if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha as u8 },
+        };
+        self.draw(&p, Rule::NonZero, &paint);
+    }
+
+    /// `getImageData(x, y, w, h)`: straight RGBA bytes, row by row; transparent black outside the bitmap.
+    pub fn get_image_data(&self, x: i32, y: i32, w: usize, h: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut row: usize = 0;
+        while row < h {
+            let mut col: usize = 0;
+            while col < w {
+                let c = self.surface.get(x.saturating_add(side(col)), y.saturating_add(side(row)));
+                let (r, g, b, a) = c.unpremultiplied();
+                out.push(r);
+                out.push(g);
+                out.push(b);
+                out.push(a);
+                col += 1;
+            }
+            row += 1;
+        }
+        out
+    }
+
+    /// `putImageData(data, x, y)`: straight RGBA bytes, `w` pixels a row, written over the bitmap's pixels as they
+    /// are (no compositing, no transform, no clip).
+    pub fn put_image_data(&mut self, data: &[u8], w: usize, x: i32, y: i32) {
+        if w == 0 {
+            return;
+        }
+        let rows = data.len() / 4 / w;
+        let mut row: usize = 0;
+        while row < rows {
+            let mut col: usize = 0;
+            while col < w {
+                let i = row.saturating_mul(w).saturating_add(col).saturating_mul(4);
+                if let (Some(&r), Some(&g), Some(&b), Some(&a)) = (data.get(i), data.get(i.saturating_add(1)), data.get(i.saturating_add(2)), data.get(i.saturating_add(3))) {
+                    self.surface.set(x.saturating_add(side(col)), y.saturating_add(side(row)), Rgba::straight(r, g, b, a));
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+
+    /// The pixels the canvas's area covers on the page, for its replaced box: its bitmap.
+    pub fn bitmap(&self) -> Image {
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(self.surface.data());
+        Image { width: self.surface.width(), height: self.surface.height(), data }
+    }
+}

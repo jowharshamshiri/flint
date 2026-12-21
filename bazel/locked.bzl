@@ -283,6 +283,7 @@ def _locked_impl(mctx):
         "curl",
         "libpng",
         "libjpeg-turbo",
+        "lcms2",
         "freetype",
         "harfbuzz",
         "fribidi",

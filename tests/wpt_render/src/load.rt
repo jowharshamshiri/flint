@@ -11,11 +11,13 @@ use dom::node::{Dom, NodeId};
 use html::elements::Elements;
 use html::parser::{Parser, Yield};
 use layout::block;
-use layout::tree::{self, NoImages};
+use layout::tree;
 use paint::build;
 use paint::display;
+use paint::shade::Image;
 use paint::surface::Surface;
 use policy::url::{self, Url};
+use std::time::Instant;
 use std::vec::Vec;
 
 /// The origin the pages are served from, as WPT's server serves them.
@@ -534,6 +536,234 @@ fn utf8(t: &[u32]) -> Vec<u8> {
     out
 }
 
+/// An image a page asked for: its URL, and its bytes, type, natural size (CSS px, after its orientation) and EXIF
+/// orientation (1 to 8) if it is a PNG or JPEG that the page's origin serves.
+#[derive(Drop)]
+struct Requested {
+    url: Vec<u8>,
+    found: Option<(&'static [u8], Vec<u8>, i32, i32, u8)>,
+}
+
+/// The images a page's elements show, read as the box tree asks for them: their natural sizes come from their PNG or
+/// JPEG headers, and their pixels from the codec helper once the tree is built (the helper is the tree's font
+/// metrics while it is being built).
+#[derive(Drop)]
+struct PageImages<'a> {
+    root: &'a [u8],
+    base: Url,
+    requested: Vec<Requested>,
+}
+
+/// A big-endian number of `n` bytes at `at`.
+fn big_endian(b: &[u8], at: usize, n: usize) -> Option<u32> {
+    let mut v: u32 = 0;
+    let mut k = 0;
+    while k < n {
+        v = (v << 8) | (*b.get(at + k)? as u32);
+        k += 1;
+    }
+    Some(v)
+}
+
+/// The orientation (1 to 8) an EXIF block (a TIFF header and its first IFD) gives, 1 if it gives none.
+fn exif_orientation(t: &[u8]) -> u8 {
+    if t.len() < 8 {
+        return 1;
+    }
+    let little = &t[..2] == b"II";
+    let read = |at: usize, n: usize| -> Option<u32> {
+        let mut v: u32 = 0;
+        let mut k = 0;
+        while k < n {
+            let byte = *t.get(at + if little { n - 1 - k } else { k })? as u32;
+            v = (v << 8) | byte;
+            k += 1;
+        }
+        Some(v)
+    };
+    let Some(ifd) = read(4, 4) else { return 1 };
+    let Some(count) = read(ifd as usize, 2) else { return 1 };
+    let mut e = 0;
+    while e < count as usize {
+        let at = ifd as usize + 2 + e * 12;
+        if read(at, 2) == Some(0x0112) {
+            return match read(at + 8, 2) {
+                Some(o) if o >= 1 && o <= 8 => o as u8,
+                _ => 1,
+            };
+        }
+        e += 1;
+    }
+    1
+}
+
+/// A PNG's orientation: its eXIf chunk's, if it comes before the image data (CSS Images 3 §5.1: later metadata is
+/// ignored).
+fn png_orientation(b: &[u8]) -> u8 {
+    let mut at = 8;
+    while at + 12 <= b.len() {
+        let Some(length) = big_endian(b, at, 4) else { return 1 };
+        let kind = &b[at + 4..at + 8];
+        if kind == b"IDAT" {
+            return 1;
+        }
+        let end = at + 12 + length as usize;
+        if kind == b"eXIf" && end <= b.len() {
+            return exif_orientation(&b[at + 8..at + 8 + length as usize]);
+        }
+        at = end;
+    }
+    1
+}
+
+/// A JPEG's orientation: its APP1 Exif segment's.
+fn jpeg_orientation(b: &[u8]) -> u8 {
+    let mut at = 2;
+    while at + 4 <= b.len() && b[at] == 0xFF {
+        let marker = b[at + 1];
+        let Some(length) = big_endian(b, at + 2, 2) else { return 1 };
+        let end = at + 2 + length as usize;
+        if marker == 0xE1 && end <= b.len() && at + 10 <= b.len() && &b[at + 4..at + 10] == b"Exif\0\0" {
+            return exif_orientation(&b[at + 10..end]);
+        }
+        if marker == 0xDA {
+            return 1;
+        }
+        at = end;
+    }
+    1
+}
+
+/// A PNG's or JPEG's type, natural size (after its orientation) and orientation, from its header.
+fn sniff(b: &[u8]) -> Option<(&'static [u8], i32, i32, u8)> {
+    let (mime, w, h, o) = sniff_stored(b)?;
+    // Orientations 5 to 8 turn the image a quarter.
+    if o >= 5 { Some((mime, h, w, o)) } else { Some((mime, w, h, o)) }
+}
+
+/// As `sniff`, the size as stored.
+fn sniff_stored(b: &[u8]) -> Option<(&'static [u8], i32, i32, u8)> {
+    if b.len() >= 24 && &b[..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+        let (w, h) = (big_endian(b, 16, 4)?, big_endian(b, 20, 4)?);
+        if w == 0 || h == 0 || w > 65535 || h > 65535 {
+            return None;
+        }
+        return Some((b"image/png", w as i32, h as i32, png_orientation(b)));
+    }
+    if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        // The first start-of-frame marker (SOF0 to SOF15, but DHT, JPG and DAC) holds the height and width.
+        let mut at = 2;
+        while at + 9 < b.len() {
+            if b[at] != 0xFF {
+                return None;
+            }
+            let marker = b[at + 1];
+            if marker == 0xFF {
+                at += 1;
+                continue;
+            }
+            let length = big_endian(b, at + 2, 2)? as usize;
+            if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+                let (h, w) = (big_endian(b, at + 5, 2)?, big_endian(b, at + 7, 2)?);
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                return Some((b"image/jpeg", w as i32, h as i32, jpeg_orientation(b)));
+            }
+            at += 2 + length;
+        }
+    }
+    None
+}
+
+impl<'a> tree::Images for PageImages<'a> {
+    fn image(&mut self, _element: NodeId, url: &[u32]) -> Option<(usize, i32, i32)> {
+        let u = url::parse(&utf8(url), Some(&self.base)).ok()?;
+        let key = u.serialize(false);
+        let mut index = 0;
+        while index < self.requested.len() {
+            if self.requested[index].url == key {
+                return match &self.requested[index].found {
+                    Some((_, _, w, h, _)) => Some((index, *w, *h)),
+                    None => None,
+                };
+            }
+            index += 1;
+        }
+        let found = match read(self.root, &u) {
+            Some(bytes) => match sniff(&bytes) {
+                Some((mime, w, h, o)) => Some((mime, bytes, w, h, o)),
+                None => None,
+            },
+            None => None,
+        };
+        let answer = match &found {
+            Some((_, _, w, h, _)) => Some((self.requested.len(), *w, *h)),
+            None => None,
+        };
+        self.requested.push(Requested { url: key, found });
+        answer
+    }
+}
+
+/// An image turned and flipped as EXIF orientation `o` says (TIFF 6.0's Orientation: 2 mirrored, 3 turned half,
+/// 4 flipped, 5 transposed, 6 turned a quarter clockwise, 7 transversed, 8 turned a quarter counterclockwise).
+fn oriented(img: &Image, o: u8) -> Image {
+    if o <= 1 || o > 8 {
+        return img.clone();
+    }
+    let (w, h) = (img.width, img.height);
+    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut data: Vec<u8> = Vec::new();
+    data.resize(ow * oh * 4, 0);
+    let mut y = 0;
+    while y < oh {
+        let mut x = 0;
+        while x < ow {
+            // The stored pixel that shows at (x, y).
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            };
+            let from = (sy * w + sx) * 4;
+            let to = (y * ow + x) * 4;
+            data[to..to + 4].copy_from_slice(&img.data[from..from + 4]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Image { width: ow, height: oh, data }
+}
+
+impl<'a> PageImages<'a> {
+    /// The requested images' pixels, by the numbers `image` gave: one that the helper cannot decode is transparent,
+    /// as a broken image draws nothing.
+    fn decode(&self, fonts: &mut Helper) -> Vec<Image> {
+        let mut out: Vec<Image> = Vec::new();
+        for r in self.requested.iter() {
+            let image = match &r.found {
+                Some((mime, bytes, w, h, o)) => match fonts.decode_image(mime, bytes) {
+                    Ok((width, height, data)) => oriented(&Image { width, height, data }, *o),
+                    Err(_) => {
+                        let (width, height) = (*w as usize, *h as usize);
+                        let mut data: Vec<u8> = Vec::new();
+                        data.resize(width.saturating_mul(height).saturating_mul(4), 0);
+                        Image { width, height, data }
+                    }
+                },
+                None => Image { width: 0, height: 0, data: Vec::new() },
+            };
+            out.push(image);
+        }
+        out
+    }
+}
+
 fn message(m: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(m);
@@ -543,16 +773,43 @@ fn message(m: &[u8]) -> Vec<u8> {
 /// The page at URL path `path`, rendered in a `width × height` viewport.
 #[unconfined]
 pub fn render(fonts: &mut Helper, root: &[u8], path: &[u8], width: u32, height: u32) -> Result<Surface, Vec<u8>> {
-    match lay_out(fonts, root, path, width, height, false) {
+    let mut marks: Vec<Instant> = Vec::new();
+    match lay_out(fonts, root, path, width, height, false, &mut marks) {
         Ok((surface, _)) => Ok(surface),
         Err(m) => Err(m),
     }
 }
 
+/// A screenshot of the page, as N03 and N05 time one (docs/specification.md §11): the page loaded, styled, laid
+/// out and painted, and its pixels encoded as a PNG by the codec helper; with the microseconds each stage took: the
+/// load (HTML, style sheets, images and the box tree with its styles), layout, paint (the display list and its
+/// raster) and the PNG encoding.
+#[unconfined]
+pub fn screenshot(fonts: &mut Helper, root: &[u8], path: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, [u64; 4]), Vec<u8>> {
+    let mut marks: Vec<Instant> = Vec::new();
+    let (surface, _) = lay_out(fonts, root, path, width, height, false, &mut marks)?;
+    let png = match fonts.encode_png(surface.width(), surface.height(), surface.data()) {
+        Ok(p) => p,
+        Err(code) => return Err(code),
+    };
+    marks.push(Instant::now());
+    if marks.len() != 5 {
+        return Err(message(b"the page's stages were not all timed"));
+    }
+    let mut stages: [u64; 4] = [0; 4];
+    let mut k: usize = 0;
+    while k < 4 {
+        stages[k] = marks[k + 1].saturating_duration_since(marks[k]).as_micros() as u64;
+        k += 1;
+    }
+    Ok((png, stages))
+}
+
 /// The page's boxes, one line each: its index, parent, what it is, its display and its border box in CSS px.
 #[unconfined]
 pub fn boxes(fonts: &mut Helper, root: &[u8], path: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Vec<u8>> {
-    match lay_out(fonts, root, path, width, height, true) {
+    let mut marks: Vec<Instant> = Vec::new();
+    match lay_out(fonts, root, path, width, height, true, &mut marks) {
         Ok((_, listing)) => Ok(listing),
         Err(m) => Err(m),
     }
@@ -591,7 +848,9 @@ fn lay_out(
     width: u32,
     height: u32,
     list: bool,
+    marks: &mut Vec<Instant>,
 ) -> Result<(Surface, Vec<u8>), Vec<u8>> {
+    marks.push(Instant::now());
     // The previous page's @font-face fonts are not this page's.
     fonts.end_page();
     let mut full: Vec<u8> = Vec::new();
@@ -729,12 +988,14 @@ fn lay_out(
         }
         font_face(root, fonts, descriptors, base);
     }
-    let mut images = NoImages;
+    let mut images = PageImages { root, base: page_url.clone(), requested: Vec::new() };
     let tree = match tree::build(&dom, document, &mut computer, &mut images, &mut layout::text::CssMetrics { fonts: &mut *fonts }) {
         Ok(t) => t,
         Err(_) => return Err(message(b"the box tree could not be built")),
     };
+    marks.push(Instant::now());
     let laid = block::layout(&tree, fonts, width as i32, height as i32);
+    marks.push(Instant::now());
     let mut listing: Vec<u8> = Vec::new();
     if list {
         let mut i = 0;
@@ -793,7 +1054,8 @@ fn lay_out(
             i += 1;
         }
     }
-    let (list, canvas) = build::display_list(&tree, &laid, fonts);
+    let decoded = images.decode(fonts);
+    let (list, canvas) = build::display_list(&tree, &laid, fonts, decoded);
     // A page whose fonts the helper could not give is not rendered.
     if let Some(failure) = fonts.failure() {
         return Err(message(failure));
@@ -804,7 +1066,10 @@ fn lay_out(
     };
     surface.clear(canvas);
     match display::render(&list, &mut surface, 0, 0) {
-        Ok(()) => Ok((surface, listing)),
+        Ok(()) => {
+            marks.push(Instant::now());
+            Ok((surface, listing))
+        }
         Err(_) => Err(message(b"the display list could not be rendered")),
     }
 }

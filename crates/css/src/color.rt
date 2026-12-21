@@ -9,6 +9,8 @@
 use crate::calc::{self, Calc, CalcType};
 use crate::colors;
 use crate::parse::Stream;
+use crate::mix;
+use crate::space;
 use crate::text::{self, Num, Text};
 use crate::token::Kind;
 use crate::values::{self, Dimension, Unit};
@@ -27,7 +29,7 @@ pub enum Space {
     Predefined(u8),
 }
 
-const PREDEFINED: [&[u8]; 9] = [
+const PREDEFINED: [&[u8]; 10] = [
     b"srgb",
     b"srgb-linear",
     b"display-p3",
@@ -37,6 +39,7 @@ const PREDEFINED: [&[u8]; 9] = [
     b"xyz",
     b"xyz-d50",
     b"xyz-d65",
+    b"display-p3-linear",
 ];
 
 #[derive(Clone, Drop)]
@@ -48,8 +51,14 @@ pub struct Color {
     pub missing: u8,
     /// The keyword a named, system or `transparent` color was written as, lowercased.
     pub keyword: Option<Text>,
-    /// `currentcolor`.
+    /// `currentcolor`, or a color function that depends on it.
     pub current: bool,
+    /// For a color function that depends on `currentcolor` (`color-mix()` or a relative color whose colors
+    /// include it): the function as written, which `resolve` evaluates once `currentcolor` is known.
+    pub source: Option<Text>,
+    /// Whether `source` holds a math function that only the element's units resolve (`calc(255 * sign(1em))`):
+    /// `with_units` evaluates it at computed-value time (CSS Values 4 §10.12).
+    pub units: bool,
 }
 
 impl Color {
@@ -61,6 +70,8 @@ impl Color {
             missing: 0,
             keyword: None,
             current: false,
+            source: None,
+            units: false,
         }
     }
 
@@ -73,6 +84,56 @@ impl Color {
     fn of_hex(rgb: u32, keyword: Option<Text>) -> Color {
         let mut c = Color::rgba(((rgb >> 16) & 0xFF) as i64, ((rgb >> 8) & 0xFF) as i64, (rgb & 0xFF) as i64, Num::of_int(1));
         c.keyword = keyword;
+        c
+    }
+
+    /// The color with `currentcolor` as `current`: a function that depends on it evaluated with it.
+    pub fn resolve(&self, current: &Color) -> Color {
+        match &self.source {
+            Some(text) => {
+                let st = Stream::new(text);
+                match parse_with(&st, 0, st.len(), false, Some(current), NESTING) {
+                    Some(c) => c,
+                    None => Color::rgba(0, 0, 0, Num::ZERO),
+                }
+            }
+            None => {
+                if self.current { current.clone() } else { self.clone() }
+            }
+        }
+    }
+
+    /// The color with each math function of its function evaluated with the element's units `r`, then read: itself
+    /// unless it was kept for them. What does not then read as a color is transparent black.
+    pub fn with_units(&self, r: &calc::Resolve) -> Color {
+        if !self.units {
+            return self.clone();
+        }
+        let source = match &self.source {
+            Some(t) => t,
+            None => return self.clone(),
+        };
+        let st = Stream::new(source);
+        let evaluated = evaluated(&st, 0, st.len(), r);
+        let es = Stream::new(&evaluated);
+        match parse_with(&es, 0, es.len(), false, None, NESTING) {
+            Some(c) => c,
+            None => Color::rgba(0, 0, 0, Num::ZERO),
+        }
+    }
+
+    /// A color function whose math functions need the element's units: kept as written.
+    fn unit_deferred(source: Text) -> Color {
+        let mut c = Color::rgba(0, 0, 0, Num::of_int(1));
+        c.source = Some(source);
+        c.units = true;
+        c
+    }
+
+    /// A color that depends on `currentcolor`: the function `source`, evaluated where it is used.
+    fn deferred(source: Text) -> Color {
+        let mut c = Color::current_color();
+        c.source = Some(source);
         c
     }
 
@@ -107,6 +168,10 @@ impl Color {
 
     /// The serialization: the declared keyword if there is one, else the form CSS Color 4 gives the space.
     pub fn write(&self, out: &mut Text) {
+        if let Some(src) = &self.source {
+            text::push_all(out, src);
+            return;
+        }
         if self.current {
             text::push_ascii(out, b"currentcolor");
             return;
@@ -144,7 +209,8 @@ impl Color {
                     if i > 0 {
                         text::push_ascii(out, b", ");
                     }
-                    self.c[i].write(out);
+                    // Serialized in the range 0 to 255, however the value is stored (CSS Color 4 §15.2.1).
+                    clamp(self.c[i], Num::ZERO, Num::of_int(255)).write(out);
                     i += 1;
                 }
                 if !opaque {
@@ -224,7 +290,7 @@ impl Color {
         self.alpha.write(out);
     }
 
-    /// The sRGB components (0–255) and alpha (0–1) of a color in an sRGB-based space; None for the other spaces and
+    /// The sRGB components (0–255) and alpha (0–1) of the color, a color outside sRGB's gamut mapped into it; None for
     /// `currentcolor`, which paint resolves.
     pub fn srgb(&self) -> Option<(Num, Num, Num, Num)> {
         if self.current {
@@ -232,18 +298,47 @@ impl Color {
         }
         let alpha = if self.missing & 8 != 0 { Num::ZERO } else { self.alpha };
         match self.space {
-            Space::Srgb => Some((self.c[0], self.c[1], self.c[2], alpha)),
+            Space::Srgb => {
+                let (r, g, b) = shown(self.c[0], self.c[1], self.c[2]);
+                Some((r, g, b, alpha))
+            }
             Space::Hsl => {
-                let (r, g, b) = hsl_to_rgb(self.c[0], self.c[1], self.c[2]);
+                let (h0, h1, h2) = hsl_to_rgb(self.c[0], self.c[1], self.c[2]);
+                let (r, g, b) = shown(h0, h1, h2);
                 Some((r, g, b, alpha))
             }
             Space::Hwb => {
                 let (r, g, b) = hwb_to_rgb(self.c[0], self.c[1], self.c[2]);
                 Some((r, g, b, alpha))
             }
-            _ => None,
+            _ => {
+                let v = space::to_srgb(self);
+                let (r, g, b) = (v[0].saturating_mul(255), v[1].saturating_mul(255), v[2].saturating_mul(255));
+                Some((space::to_num(r), space::to_num(g), space::to_num(b), alpha))
+            }
         }
     }
+}
+
+/// sRGB components on the 0–255 scale as shown: within it unchanged, else gamut mapped into it as `color(srgb)`'s
+/// values outside 0 to 1 are (CSS Color 4 §13.2), an `hsl()` of saturation over 100% being one.
+fn shown(r: Num, g: Num, b: Num) -> (Num, Num, Num) {
+    let top = Num::of_int(255);
+    if !r.less(Num::ZERO) && !top.less(r) && !g.less(Num::ZERO) && !top.less(g) && !b.less(Num::ZERO) && !top.less(b) {
+        return (r, g, b);
+    }
+    let c = Color {
+        space: Space::Predefined(space::SRGB),
+        c: [r.div(top).unwrap_or(Num::ZERO), g.div(top).unwrap_or(Num::ZERO), b.div(top).unwrap_or(Num::ZERO)],
+        alpha: Num::of_int(1),
+        missing: 0,
+        keyword: None,
+        current: false,
+        source: None,
+        units: false,
+    };
+    let v = space::to_srgb(&c);
+    (space::to_num(v[0].saturating_mul(255)), space::to_num(v[1].saturating_mul(255)), space::to_num(v[2].saturating_mul(255)))
 }
 
 /// The value of a named color or `transparent`; system colors are separate.
@@ -371,6 +466,18 @@ fn legacy_alpha(a: u32) -> Num {
 
 /// A color in `start..end` (one component value), with the hashless hex color quirk when `quirks`.
 pub fn parse(s: &Stream, start: usize, end: usize, quirks: bool) -> Option<Color> {
+    parse_with(s, start, end, quirks, None, NESTING)
+}
+
+/// How deeply color functions may hold other colors.
+const NESTING: usize = 16;
+
+/// A color as `parse` reads it, with `currentcolor` as `current` if it is given; without it, a function that
+/// depends on `currentcolor` is kept as written (`Color::source`). Colors may nest `depth` deep.
+fn parse_with(s: &Stream, start: usize, end: usize, quirks: bool, current: Option<&Color>, depth: usize) -> Option<Color> {
+    if depth == 0 {
+        return None;
+    }
     let i = s.skip_ws(start, end);
     let t = match s.tok(i) {
         Some(t) => t,
@@ -391,7 +498,10 @@ pub fn parse(s: &Stream, start: usize, end: usize, quirks: bool) -> Option<Color
                 return None;
             }
             if t.is_ident(b"currentcolor") {
-                return Some(Color::current_color());
+                return Some(match current {
+                    Some(c) => c.clone(),
+                    None => Color::current_color(),
+                });
             }
             match named(&t.value) {
                 Some(c) => Some(c),
@@ -411,7 +521,7 @@ pub fn parse(s: &Stream, start: usize, end: usize, quirks: bool) -> Option<Color
             let written = s.text_of(i, i + 1);
             hashless(&written)
         }
-        Kind::Function => function(s, i, end),
+        Kind::Function => function(s, i, end, current, depth),
         _ => None,
     }
 }
@@ -556,7 +666,39 @@ fn arguments(s: &Stream, a: usize, b: usize) -> Option<(Vec<Part>, Option<Part>,
     Some((parts, alpha, false))
 }
 
-fn function(s: &Stream, i: usize, end: usize) -> Option<Color> {
+fn function(s: &Stream, i: usize, end: usize, current: Option<&Color>, depth: usize) -> Option<Color> {
+    let t = s.tok(i)?;
+    let after = s.next(i);
+    if after > end || after == 0 || !s.is(after - 1, Kind::CloseParen) || after - 1 <= i || !s.is_blank(after, end) {
+        return None;
+    }
+    let (a, b) = s.inside(i, end);
+    if needs_units(s, a, b) {
+        return Some(Color::unit_deferred(s.text_of(i, after)));
+    }
+    let name = text::lowercase(&t.value);
+    if text::is(&name, b"color-mix") {
+        return color_mix(s, i, after, a, b, current, depth);
+    }
+    if text::is(&name, b"light-dark") {
+        return light_dark(s, a, b, current, depth);
+    }
+    if text::is(&name, b"contrast-color") {
+        return contrast_color(s, i, after, a, b, current, depth);
+    }
+    let first = s.skip_ws(a, b);
+    let relative = match s.tok(first) {
+        Some(f) => first < b && f.is_ident(b"from"),
+        None => false,
+    };
+    if relative {
+        return relative_color(s, i, after, &name, first, b, current, depth);
+    }
+    plain_function(s, i, end)
+}
+
+/// A color function other than `color-mix()` and the relative forms, which holds no other color.
+fn plain_function(s: &Stream, i: usize, end: usize) -> Option<Color> {
     let t = s.tok(i)?;
     let after = s.next(i);
     if after > end || after == 0 || !s.is(after - 1, Kind::CloseParen) || after - 1 <= i || !s.is_blank(after, end) {
@@ -609,7 +751,7 @@ fn function(s: &Stream, i: usize, end: usize) -> Option<Color> {
         if legacy && kinds_percent != 0 && kinds_percent != 3 {
             return None;
         }
-        return Some(Color { space: Space::Srgb, c, alpha, missing, keyword: None, current: false });
+        return Some(Color { space: Space::Srgb, c, alpha, missing, keyword: None, current: false, source: None, units: false });
     }
     if hsl_names || text::is(&name, b"hwb") {
         if legacy && !hsl_names {
@@ -638,14 +780,16 @@ fn function(s: &Stream, i: usize, end: usize) -> Option<Color> {
         let space = if hsl_names { Space::Hsl } else { Space::Hwb };
         let h = normalize_hue(h);
         if missing & 7 != 0 {
-            return Some(Color { space, c: [h, sl[0], sl[1]], alpha, missing, keyword: None, current: false });
+            return Some(Color { space, c: [h, sl[0], sl[1]], alpha, missing, keyword: None, current: false, source: None, units: false });
         }
         let (r, g, bb) = if hsl_names {
-            hsl_to_rgb(h, clamp(sl[0], Num::ZERO, Num::of_int(100)), clamp(sl[1], Num::ZERO, Num::of_int(100)))
+            // A saturation below 0% is 0% (CSS Color 4 §7.1); one above 100%, and a lightness outside 0% to 100%,
+            // stay, giving channels that clip when the color is shown.
+            hsl_to_rgb(h, sl[0].max(Num::ZERO), sl[1])
         } else {
             hwb_to_rgb(h, clamp(sl[0], Num::ZERO, Num::of_int(100)), clamp(sl[1], Num::ZERO, Num::of_int(100)))
         };
-        return Some(Color { space: Space::Srgb, c: [r, g, bb], alpha, missing: missing & 8, keyword: None, current: false });
+        return Some(Color { space: Space::Srgb, c: [r, g, bb], alpha, missing: missing & 8, keyword: None, current: false, source: None, units: false });
     }
     if legacy {
         return None;
@@ -693,7 +837,7 @@ fn function(s: &Stream, i: usize, end: usize) -> Option<Color> {
         }
         c[2] = normalize_hue(c[2]);
     }
-    Some(Color { space, c, alpha, missing, keyword: None, current: false })
+    Some(Color { space, c, alpha, missing, keyword: None, current: false, source: None, units: false })
 }
 
 /// `color(<colorspace> c1 c2 c3 [/ alpha])`.
@@ -736,7 +880,7 @@ fn color_function(s: &Stream, a: usize, b: usize) -> Option<Color> {
         Some(p) => alpha_of(p)?,
         None => Num::of_int(1),
     };
-    Some(Color { space: Space::Predefined(index), c, alpha, missing, keyword: None, current: false })
+    Some(Color { space: Space::Predefined(index), c, alpha, missing, keyword: None, current: false, source: None, units: false })
 }
 
 /// A hue in [0, 360).
@@ -749,14 +893,16 @@ fn normalize_hue(h: Num) -> Num {
     Num::of_micros(m)
 }
 
-/// CSS Color 4's hslToRgb: hue in degrees, saturation and lightness in percent; components in [0, 255].
+/// CSS Color 4's hslToRgb: hue in degrees, saturation and lightness in percent; components on the 0–255 scale,
+/// outside it for a saturation over 100% or a lightness outside 0% to 100%, which CSS Color 4 §7.1 does not clamp.
 pub fn hsl_to_rgb(h: Num, s: Num, l: Num) -> (Num, Num, Num) {
     let hue = normalize_hue(h);
     let sat = s.div(Num::of_int(100)).unwrap_or(Num::ZERO);
     let light = l.div(Num::of_int(100)).unwrap_or(Num::ZERO);
     let one = Num::of_int(1);
     let a = sat.mul(light.min(one.sub(light)));
-    (to_255(hsl_channel(0, hue, light, a)), to_255(hsl_channel(8, hue, light, a)), to_255(hsl_channel(4, hue, light, a)))
+    let scale = Num::of_int(255);
+    (hsl_channel(0, hue, light, a).mul(scale), hsl_channel(8, hue, light, a).mul(scale), hsl_channel(4, hue, light, a).mul(scale))
 }
 
 /// hslToRgb's f(n): light − a · max(−1, min(k − 3, 9 − k, 1)), with k = (n + hue / 30) mod 12.
@@ -770,11 +916,6 @@ fn hsl_channel(n: i64, hue: Num, light: Num, a: Num) -> Num {
     let k = Num::of_micros(km);
     let m = k.sub(Num::of_int(3)).min(Num::of_int(9).sub(k)).min(Num::of_int(1)).max(Num::of_int(-1));
     light.sub(a.mul(m))
-}
-
-/// A channel in [0, 1] as a component in [0, 255].
-fn to_255(x: Num) -> Num {
-    clamp(x.mul(Num::of_int(255)), Num::ZERO, Num::of_int(255))
 }
 
 /// CSS Color 4's hwbToRgb: hue in degrees, whiteness and blackness in percent.
@@ -796,4 +937,432 @@ pub fn hwb_to_rgb(h: Num, w: Num, b: Num) -> (Num, Num, Num) {
 /// One channel of hwbToRgb: the hue's channel scaled by 1 − white − black, plus white.
 fn hwb_mix(x: Num, factor: Num, white255: Num) -> Num {
     clamp(x.mul(factor).add(white255), Num::ZERO, Num::of_int(255))
+}
+
+/// The tokens of `start..end` as text, each ident token that names a channel of `channels` replaced by its value.
+/// Whether tokens `a..b` hold a math function that does not reduce to a value without the element's units.
+fn needs_units(s: &Stream, a: usize, b: usize) -> bool {
+    let mut i = a;
+    let mut fuel = b.saturating_sub(a).saturating_add(1);
+    while i < b && fuel > 0 {
+        fuel -= 1;
+        if let Some(t) = s.tok(i) {
+            if t.kind == Kind::Function && calc::is_math_function(&t.value) {
+                let mut arena: Vec<Calc> = Vec::new();
+                if let Some((root, _)) = calc::parse(s, i, b, &mut arena) {
+                    match arena.get(root) {
+                        Some(Calc::Leaf { .. }) => {}
+                        Some(_) => return true,
+                        None => {}
+                    }
+                }
+            }
+        }
+        // Into a function's own tokens, so that math functions nested in other colors are found too.
+        i += 1;
+    }
+    false
+}
+
+/// Tokens `start..end` as text, each math function replaced by its value with units `r`: a number, a percentage
+/// or an angle in degrees, as its type is.
+fn evaluated(s: &Stream, start: usize, end: usize, r: &calc::Resolve) -> Text {
+    let mut out: Text = Vec::new();
+    let mut i = start;
+    let mut fuel = end.saturating_sub(start).saturating_add(1);
+    while i < end && fuel > 0 {
+        fuel -= 1;
+        let next = s.next(i);
+        let step = if next > i { next } else { i + 1 };
+        let mut value: Option<Text> = None;
+        let mut inside = false;
+        if let Some(t) = s.tok(i) {
+            if t.kind == Kind::Function {
+                inside = true;
+                if calc::is_math_function(&t.value) {
+                    let mut arena: Vec<Calc> = Vec::new();
+                    if let Some((root, ty)) = calc::parse(s, i, end, &mut arena) {
+                        if let Some(amount) = calc::evaluate(&arena, root, r, calc::DEPTH) {
+                            let mut v: Text = Vec::new();
+                            match ty {
+                                CalcType::Percentage => {
+                                    amount.percent.write(&mut v);
+                                    v.push(0x25);
+                                }
+                                CalcType::Angle => {
+                                    amount.value.write(&mut v);
+                                    text::push_all(&mut v, &text::ascii(b"deg"));
+                                }
+                                _ => amount.value.write(&mut v),
+                            }
+                            value = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        match value {
+            Some(v) => {
+                text::push_all(&mut out, &v);
+                i = step;
+            }
+            None => {
+                // A function other than a math one is walked token by token, so that its math functions are found.
+                let one = if inside { i + 1 } else { step };
+                text::push_all(&mut out, &s.text_of(i, one));
+                i = one;
+            }
+        }
+    }
+    out
+}
+
+fn substituted(s: &Stream, start: usize, end: usize, channels: &[(&[u8], Num)]) -> Text {
+    let mut out: Text = Vec::new();
+    let mut i = start;
+    let mut fuel = end.saturating_sub(start).saturating_add(1);
+    while i < end && fuel > 0 {
+        fuel -= 1;
+        let next = s.next(i);
+        let step = if next > i { next } else { i + 1 };
+        // A function's own tokens are walked one by one, so that channels inside calc() are replaced too.
+        let one = match s.tok(i) {
+            Some(t) => {
+                if t.kind == Kind::Function {
+                    i + 1
+                } else {
+                    step
+                }
+            }
+            None => step,
+        };
+        let mut replaced = false;
+        if let Some(t) = s.tok(i) {
+            if t.kind == Kind::Ident {
+                for entry in channels.iter() {
+                    if !replaced && t.is_ident(entry.0) {
+                        entry.1.write(&mut out);
+                        replaced = true;
+                    }
+                }
+            }
+        }
+        if !replaced {
+            text::push_all(&mut out, &s.text_of(i, one));
+        }
+        i = one;
+    }
+    out
+}
+
+/// A relative color (CSS Color 5 §4): `NAME(from <color> ...)`, its channel keywords standing for the origin
+/// color's components in the function's space. `first` is the `from` token, `b` the end of the arguments.
+fn relative_color(s: &Stream, i: usize, after: usize, name: &[u32], first: usize, b: usize, current: Option<&Color>, depth: usize) -> Option<Color> {
+    if depth == 0 {
+        return None;
+    }
+    let o = s.skip_ws(s.next(first), b);
+    if o >= b {
+        return None;
+    }
+    let origin_end = s.next(o);
+    let origin = parse_with(s, o, origin_end, false, current, depth - 1)?;
+    if origin.current {
+        return Some(Color::deferred(s.text_of(i, after)));
+    }
+    let mut rest = s.skip_ws(origin_end, b);
+    // The function's space, and for color() the space's name, which stays in the text.
+    let mut prefix: Text = Vec::new();
+    let target = if text::is(name, b"color") {
+        let t = s.tok(rest)?;
+        if t.kind != Kind::Ident || rest >= b {
+            return None;
+        }
+        let mut index: Option<u8> = None;
+        let mut k: usize = 0;
+        while k < PREDEFINED.len() {
+            if text::is_ignoring_case(&t.value, PREDEFINED[k]) {
+                index = Some(k as u8);
+            }
+            k += 1;
+        }
+        text::push_all(&mut prefix, &t.value);
+        prefix.push(0x20);
+        rest = s.next(rest);
+        Space::Predefined(index?)
+    } else if text::is(name, b"rgb") || text::is(name, b"rgba") {
+        Space::Srgb
+    } else if text::is(name, b"hsl") || text::is(name, b"hsla") {
+        Space::Hsl
+    } else if text::is(name, b"hwb") {
+        Space::Hwb
+    } else if text::is(name, b"lab") {
+        Space::Lab
+    } else if text::is(name, b"lch") {
+        Space::Lch
+    } else if text::is(name, b"oklab") {
+        Space::Oklab
+    } else if text::is(name, b"oklch") {
+        Space::Oklch
+    } else {
+        return None;
+    };
+    let m = mix::mixable(&origin, target);
+    let mut converted = mix::to_color(&m, target);
+    let mut k2: usize = 0;
+    while k2 < 3 {
+        // A missing component of the origin is zero here.
+        if origin.missing & (1u8 << (k2 as u32)) != 0 || m.missing & (1u8 << (k2 as u32)) != 0 {
+            if mix::hue_index(target) != Some(k2) {
+                converted.c[k2] = Num::ZERO;
+            }
+        }
+        k2 += 1;
+    }
+    let alpha = if origin.missing & 8 != 0 { Num::ZERO } else { origin.alpha };
+    let names: [&[u8]; 3] = match target {
+        Space::Srgb => [b"r", b"g", b"b"],
+        Space::Hsl => [b"h", b"s", b"l"],
+        Space::Hwb => [b"h", b"w", b"b"],
+        Space::Lab | Space::Oklab => [b"l", b"a", b"b"],
+        Space::Lch | Space::Oklch => [b"l", b"c", b"h"],
+        Space::Predefined(p) => {
+            if p == space::XYZ || p == space::XYZ_D50 || p == space::XYZ_D65 {
+                [b"x", b"y", b"z"]
+            } else {
+                [b"r", b"g", b"b"]
+            }
+        }
+    };
+    let channels: [(&[u8], Num); 4] = [(names[0], converted.c[0]), (names[1], converted.c[1]), (names[2], converted.c[2]), (b"alpha", alpha)];
+    let mut written: Text = Vec::new();
+    // rgb() and hsl() take the modern syntax here, whatever they are named.
+    let base: &[u8] = match target {
+        Space::Srgb => b"rgb(",
+        Space::Hsl => b"hsl(",
+        Space::Hwb => b"hwb(",
+        Space::Lab => b"lab(",
+        Space::Lch => b"lch(",
+        Space::Oklab => b"oklab(",
+        Space::Oklch => b"oklch(",
+        Space::Predefined(_) => b"color(",
+    };
+    text::push_ascii(&mut written, base);
+    text::push_all(&mut written, &prefix);
+    text::push_all(&mut written, &substituted(s, rest, b, &channels));
+    written.push(0x29);
+    let st = Stream::new(&written);
+    let mut c = plain_function(&st, st.skip_ws(0, st.len()), st.len())?;
+    // rgb() and hsl() clamp what they parse; a relative color's components keep their range (CSS Color 5 §4.1).
+    c.keyword = None;
+    // A relative rgb(), hsl() or hwb() is processed in sRGB and resolves to color(srgb r g b) (CSS Color 5 §4's
+    // serialization table): not an sRGB-interpolating color (CSS Color 4 §12.1).
+    match c.space {
+        Space::Srgb | Space::Hsl | Space::Hwb => {
+            let srgb = Space::Predefined(space::SRGB);
+            let mut out = mix::to_color(&mix::mixable(&c, srgb), srgb);
+            out.units = c.units;
+            out.source = c.source;
+            Some(out)
+        }
+        _ => Some(c),
+    }
+}
+
+/// `color-mix()` (CSS Color 5 §2): `[<color-interpolation-method> ,]? [<color> && <percentage [0,100]>?]#`,
+/// the colors mixed in order, each weighted by its normalized percentage.
+fn color_mix(s: &Stream, i: usize, after: usize, a: usize, b: usize, current: Option<&Color>, depth: usize) -> Option<Color> {
+    if depth == 0 {
+        return None;
+    }
+    let pieces = s.split_commas(a, b);
+    if pieces.len() == 0 {
+        return None;
+    }
+    let mut space = Space::Oklab;
+    let mut hue = mix::Hue::Shorter;
+    let mut first: usize = 0;
+    let (x0, y0) = pieces[0];
+    let j0 = s.skip_ws(x0, y0);
+    let starts_in = match s.tok(j0) {
+        Some(t) => j0 < y0 && t.is_ident(b"in"),
+        None => false,
+    };
+    if starts_in {
+        let j1 = s.skip_ws(s.next(j0), y0);
+        let t1 = s.tok(j1)?;
+        if t1.kind != Kind::Ident || j1 >= y0 {
+            return None;
+        }
+        space = mix::space_named(&text::lowercase(&t1.value))?;
+        let mut j2 = s.skip_ws(s.next(j1), y0);
+        if j2 < y0 {
+            // A hue method and `hue`, for a polar space only.
+            mix::hue_index(space)?;
+            let t2 = s.tok(j2)?;
+            hue = mix::hue_named(&text::lowercase(&t2.value))?;
+            let j3 = s.skip_ws(s.next(j2), y0);
+            let t3 = s.tok(j3)?;
+            if j3 >= y0 || !t3.is_ident(b"hue") {
+                return None;
+            }
+            j2 = s.skip_ws(s.next(j3), y0);
+            if j2 < y0 {
+                return None;
+            }
+        }
+        first = 1;
+    }
+    if pieces.len() <= first {
+        return None;
+    }
+    let mut colors: Vec<Color> = Vec::new();
+    let mut percents: Vec<Option<Num>> = Vec::new();
+    let mut deferred = false;
+    let mut k = first;
+    while k < pieces.len() {
+        let (x, y) = pieces[k];
+        let j = s.skip_ws(x, y);
+        // A percentage before or after the color.
+        let (color_start, color_end, percent_at) = match s.tok(j) {
+            Some(t) => {
+                if t.kind == Kind::Percentage || (t.kind == Kind::Function && calc::is_math_function(&t.value)) && percent_part(s, j, y).is_some() {
+                    let c = s.skip_ws(s.next(j), y);
+                    (c, s.next(c), Some(j))
+                } else {
+                    let after_color = s.next(j);
+                    let p = s.skip_ws(after_color, y);
+                    (j, after_color, if p < y { Some(p) } else { None })
+                }
+            }
+            None => return None,
+        };
+        let col = parse_with(s, color_start, color_end, false, current, depth - 1)?;
+        let pct = match percent_at {
+            Some(p) => {
+                let n = percent_part(s, p, y)?;
+                if n.is_negative() || Num::of_int(100).less(n) {
+                    return None;
+                }
+                // Nothing may follow the percentage or the color.
+                let last = if p > color_start { s.next(p) } else { color_end };
+                if s.skip_ws(last, y) < y {
+                    return None;
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        if col.current {
+            deferred = true;
+        }
+        colors.push(col);
+        percents.push(pct);
+        k += 1;
+    }
+    if deferred {
+        return Some(Color::deferred(s.text_of(i, after)));
+    }
+    // Omitted percentages share what the given ones leave of 100%.
+    let mut given = Num::ZERO;
+    let mut omitted: i64 = 0;
+    for p in percents.iter() {
+        match p {
+            Some(n) => given = given.add(*n),
+            None => omitted = omitted.saturating_add(1),
+        }
+    }
+    let share = if omitted > 0 {
+        let left = Num::of_int(100).sub(given);
+        if left.is_negative() { Num::ZERO } else { left.div(Num::of_int(omitted)).unwrap_or(Num::ZERO) }
+    } else {
+        Num::ZERO
+    };
+    let mut weights: Vec<Num> = Vec::new();
+    let mut total = Num::ZERO;
+    for p in percents.iter() {
+        let w = match p {
+            Some(n) => *n,
+            None => share,
+        };
+        total = total.add(w);
+        weights.push(w);
+    }
+    if !Num::ZERO.less(total) {
+        return None;
+    }
+    // A total under 100% leaves the result that much transparent.
+    let alpha_scale = if total.less(Num::of_int(100)) { total.div(Num::of_int(100)).unwrap_or(Num::of_int(1)) } else { Num::of_int(1) };
+    let (Some(first_color), Some(first_weight)) = (colors.first(), weights.first()) else { return None };
+    let mut acc = mix::mixable(first_color, space);
+    let mut acc_weight = *first_weight;
+    let mut m = 1;
+    while m < colors.len() && m < weights.len() {
+        let next = mix::mixable(&colors[m], space);
+        let w = weights[m];
+        let sum = acc_weight.add(w);
+        let t = if Num::ZERO.less(sum) { w.div(sum).unwrap_or(Num::ZERO) } else { Num::ZERO };
+        let (x, y) = mix::pair(acc, next, space, hue);
+        acc = mix::between(&x, &y, mix::fraction(t), space);
+        acc_weight = sum;
+        m += 1;
+    }
+    acc.alpha = space::mul(acc.alpha, mix::fraction(alpha_scale));
+    // A mix in hsl or hwb resolves to color(srgb r g b), as one in srgb does (CSS Color 5 §2's serialization table).
+    let out_space = match space {
+        Space::Hsl | Space::Hwb => Space::Predefined(space::SRGB),
+        _ => space,
+    };
+    let result = if space::same(out_space, space) { acc } else { mix::mixable(&mix::to_color(&acc, space), out_space) };
+    Some(mix::to_color(&result, out_space))
+}
+
+/// A percentage at `i`, or a math function resolving to one.
+fn percent_part(s: &Stream, i: usize, end: usize) -> Option<Num> {
+    match part(s, i, end)? {
+        Part::Percent(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// `light-dark(<color>, <color>)` (CSS Color 5 §7): the first color in the light color scheme, which is the one
+/// Flint renders in (its media environment prefers light, and it supports no other scheme), whatever an element's
+/// `color-scheme` asks.
+fn light_dark(s: &Stream, a: usize, b: usize, current: Option<&Color>, depth: usize) -> Option<Color> {
+    if depth == 0 {
+        return None;
+    }
+    let pieces = s.split_commas(a, b);
+    if pieces.len() != 2 {
+        return None;
+    }
+    let (x0, y0) = pieces[0];
+    let (x1, y1) = pieces[1];
+    let light = parse_with(s, x0, y0, false, current, depth - 1)?;
+    // The dark color must be valid too.
+    let _ = parse_with(s, x1, y1, false, current, depth - 1)?;
+    Some(light)
+}
+
+/// `contrast-color(<color>)` (CSS Color 5 §6): white or black, whichever has the greater WCAG 2.1 contrast with the
+/// color, white if they tie.
+fn contrast_color(s: &Stream, i: usize, after: usize, a: usize, b: usize, current: Option<&Color>, depth: usize) -> Option<Color> {
+    if depth == 0 {
+        return None;
+    }
+    let c = parse_with(s, a, b, false, current, depth - 1)?;
+    if c.current {
+        return Some(Color::deferred(s.text_of(i, after)));
+    }
+    // The relative luminance of the color in linear sRGB.
+    let linear = space::convert(c.space, space::components(&c), Space::Predefined(space::SRGB_LINEAR));
+    let luminance = space::mul(linear[0], space::ratio(2126, 10000))
+        .saturating_add(space::mul(linear[1], space::ratio(7152, 10000)))
+        .saturating_add(space::mul(linear[2], space::ratio(722, 10000)))
+        .max(0)
+        .min(space::ONE);
+    // White's contrast (1.05 / (L + 0.05)) against black's ((L + 0.05) / 0.05): white if 1.05 · 0.05 ≥ (L + 0.05)².
+    let l = luminance.saturating_add(space::ratio(5, 100));
+    let white = space::mul(l, l) <= space::ratio(525, 10000);
+    Some(if white { Color::rgba(255, 255, 255, Num::of_int(1)) } else { Color::rgba(0, 0, 0, Num::of_int(1)) })
 }

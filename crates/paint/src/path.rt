@@ -1,8 +1,14 @@
-//! Paths and their antialiased fill. A path is a list of closed polygons in layout units (1/64 of a device pixel);
-//! curves are flattened to lines as they are added. A fill samples each pixel row at 16 sub-scanlines and covers
-//! each sub-scanline's spans exactly across the row, so a pixel's coverage is its covered share to 1/1024.
+//! Paths and their antialiased fill. A path is a list of closed polygons in fine units, 1/16384 of a device pixel
+//! (`FINE`; a layout unit is 256 of them); curves are flattened to lines as they are added, within 1/1024 px of the
+//! curve. A fill gives each pixel the exact area of it inside the path under the fill rule: each pixel row is cut
+//! into slabs at the ends of the edges in it and wherever two of them cross, so that inside a slab the edges keep
+//! their order and the winding between two neighbours is constant; every stretch the rule says is inside is a
+//! trapezoid, integrated over each pixel column in closed form. A pixel's coverage then becomes 8 bits, rounded to
+//! nearest.
 
 use crate::color::Rgba;
+use crate::shade::{Paint, Varies};
+use css::space::{self, ONE};
 use layout::geom::{self, Pixels, Point, Rect};
 use crate::surface::Surface;
 use std::vec::Vec;
@@ -10,8 +16,36 @@ use std::vec::Vec;
 /// The most edges a path may hold; adding more fails the path.
 pub const MAX_EDGES: usize = 1048576;
 
-/// Sub-scanlines per pixel row.
-const SUBLINES: i32 = 16;
+/// Fine units in a device pixel.
+pub const FINE: i64 = 16384;
+
+/// Fine units in a layout unit.
+pub const PER_UNIT: i64 = 256;
+
+/// The largest fine coordinate: `geom::LIMIT` layout units.
+pub const FINE_LIMIT: i64 = 68719476736;
+
+/// How far a flattened curve may stray from the curve, in fine units: 1/1024 px.
+const TOLERANCE: i64 = 16;
+
+/// The most lines one curve is flattened to.
+pub const MAX_SEGMENTS: i64 = 4096;
+
+/// Twice a whole pixel's area in square fine units: coverage is summed doubled, so that a trapezoid's area,
+/// (a + b) · h / 2, stays whole.
+const FULL: i64 = 536870912;
+
+/// A point in fine units.
+#[derive(Clone, Copy)]
+pub struct Fine {
+    pub x: i64,
+    pub y: i64,
+}
+
+/// A point in layout units, in fine units.
+pub fn fine(p: Point) -> Fine {
+    Fine { x: (p.x as i64).saturating_mul(PER_UNIT), y: (p.y as i64).saturating_mul(PER_UNIT) }
+}
 
 /// How the inside of a path is decided.
 #[derive(Clone, Copy)]
@@ -20,51 +54,70 @@ pub enum Rule {
     EvenOdd,
 }
 
-/// A line from `(x0, y0)` to `(x1, y1)`, in layout units; never horizontal.
+/// A line from `(x0, y0)` to `(x1, y1)`, in fine units; never horizontal.
 #[derive(Clone, Copy)]
 struct Edge {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+/// A path's bounding box in fine units.
+#[derive(Clone, Copy)]
+struct Bounds {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
 }
 
 /// A path being built, or ready to fill.
 #[derive(Clone, Drop)]
 pub struct Path {
     edges: Vec<Edge>,
-    start: Point,
-    at: Point,
+    start: Fine,
+    at: Fine,
     open: bool,
     /// The path was given more edges than `MAX_EDGES`; it fills nothing.
     pub overflowed: bool,
-    bounds: Rect,
+    bounds: Bounds,
 }
 
 impl Path {
     pub fn new() -> Path {
         Path {
             edges: Vec::new(),
-            start: Point { x: 0, y: 0 },
-            at: Point { x: 0, y: 0 },
+            start: Fine { x: 0, y: 0 },
+            at: Fine { x: 0, y: 0 },
             open: false,
             overflowed: false,
-            bounds: Rect { x0: geom::LIMIT, y0: geom::LIMIT, x1: -geom::LIMIT, y1: -geom::LIMIT },
+            bounds: Bounds { x0: FINE_LIMIT, y0: FINE_LIMIT, x1: 0 - FINE_LIMIT, y1: 0 - FINE_LIMIT },
         }
     }
 
     /// Starts a new polygon at `p`, closing the one before.
     pub fn move_to(&mut self, p: Point) {
+        self.move_to_fine(fine(p));
+    }
+
+    /// A line from the current point to `p`.
+    pub fn line_to(&mut self, p: Point) {
+        self.line_to_fine(fine(p));
+    }
+
+    /// Starts a new polygon at `p`, in fine units, closing the one before.
+    pub fn move_to_fine(&mut self, p: Fine) {
         self.close();
         self.start = clamped(p);
         self.at = self.start;
         self.open = true;
     }
 
-    /// A line from the current point to `p`.
-    pub fn line_to(&mut self, p: Point) {
+    /// A line from the current point to `p`, in fine units.
+    pub fn line_to_fine(&mut self, p: Fine) {
         if !self.open {
-            self.move_to(self.at);
+            self.move_to_fine(self.at);
         }
         let q = clamped(p);
         self.edge(self.at, q);
@@ -73,14 +126,16 @@ impl Path {
 
     /// A quadratic Bézier curve from the current point through control `c` to `p`.
     pub fn quad_to(&mut self, c: Point, p: Point) {
-        let a = clamped(self.at);
-        let (c, p) = (clamped(c), clamped(p));
-        let n = segments(manhattan(a, c).saturating_add(manhattan(c, p)));
+        let a = self.at;
+        let (c, p) = (clamped(fine(c)), clamped(fine(p)));
+        // The curve's second derivative is 2 (a − 2c + p).
+        let bend = second_difference(a, c, p).saturating_mul(2);
+        let n = segments(bend);
         let mut i: i64 = 1;
         while i <= n {
-            let x = bezier(&[geom::wide(a.x), geom::wide(c.x), geom::wide(p.x)], i, n);
-            let y = bezier(&[geom::wide(a.y), geom::wide(c.y), geom::wide(p.y)], i, n);
-            self.line_to(Point { x, y });
+            let x = bezier(&[a.x, c.x, p.x], i, n);
+            let y = bezier(&[a.y, c.y, p.y], i, n);
+            self.line_to_fine(Fine { x, y });
             i += 1;
         }
         self.at = p;
@@ -88,14 +143,23 @@ impl Path {
 
     /// A cubic Bézier curve from the current point through controls `c1` and `c2` to `p`.
     pub fn cubic_to(&mut self, c1: Point, c2: Point, p: Point) {
-        let a = clamped(self.at);
+        self.cubic_to_fine(fine(c1), fine(c2), fine(p));
+    }
+
+    /// A cubic Bézier curve in fine units.
+    pub fn cubic_to_fine(&mut self, c1: Fine, c2: Fine, p: Fine) {
+        let a = self.at;
         let (c1, c2, p) = (clamped(c1), clamped(c2), clamped(p));
-        let n = segments(manhattan(a, c1).saturating_add(manhattan(c1, c2)).saturating_add(manhattan(c2, p)));
+        // The curve's second derivative is at most 6 max(|a − 2c1 + c2|, |c1 − 2c2 + p|).
+        let d1 = second_difference(a, c1, c2);
+        let d2 = second_difference(c1, c2, p);
+        let bend = (if d1 > d2 { d1 } else { d2 }).saturating_mul(6);
+        let n = segments(bend);
         let mut i: i64 = 1;
         while i <= n {
-            let x = bezier(&[geom::wide(a.x), geom::wide(c1.x), geom::wide(c2.x), geom::wide(p.x)], i, n);
-            let y = bezier(&[geom::wide(a.y), geom::wide(c1.y), geom::wide(c2.y), geom::wide(p.y)], i, n);
-            self.line_to(Point { x, y });
+            let x = bezier(&[a.x, c1.x, c2.x, p.x], i, n);
+            let y = bezier(&[a.y, c1.y, c2.y, p.y], i, n);
+            self.line_to_fine(Fine { x, y });
             i += 1;
         }
         self.at = p;
@@ -130,6 +194,17 @@ impl Path {
             return;
         }
         let (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
+        // Radii larger than the box (an inner edge's, CSS Backgrounds 3 §5.2) bound a shape that is the box cut by
+        // each corner's curve.
+        let (w, h) = (geom::wide(r.x1).saturating_sub(geom::wide(r.x0)), geom::wide(r.y1).saturating_sub(geom::wide(r.y0)));
+        if geom::wide(tl.0).saturating_add(geom::wide(tr.0)) > w
+            || geom::wide(bl.0).saturating_add(geom::wide(br.0)) > w
+            || geom::wide(tl.1).saturating_add(geom::wide(bl.1)) > h
+            || geom::wide(tr.1).saturating_add(geom::wide(br.1)) > h
+        {
+            self.cut_rect(r, radii);
+            return;
+        }
         self.move_to(Point { x: geom::add(r.x0, tl.0), y: r.y0 });
         self.line_to(Point { x: geom::sub(r.x1, tr.0), y: r.y0 });
         self.corner(Point { x: geom::sub(r.x1, tr.0), y: r.y0 }, Point { x: r.x1, y: geom::add(r.y0, tr.1) }, Point { x: r.x1, y: r.y0 });
@@ -142,14 +217,58 @@ impl Path {
         self.close();
     }
 
-    /// A quarter ellipse from `a` to `b` whose bounding corner is `k`, as one cubic (κ = 0.5523).
+    /// A quarter ellipse from `a` to `b` whose bounding corner is `k`, flattened.
     fn corner(&mut self, a: Point, b: Point, k: Point) {
-        let c1 = Point { x: lerp_kappa(a.x, k.x), y: lerp_kappa(a.y, k.y) };
-        let c2 = Point { x: lerp_kappa(b.x, k.x), y: lerp_kappa(b.y, k.y) };
-        self.cubic_to(c1, c2, b);
+        let points = corner_points(fine(a), fine(b), fine(k));
+        for p in points.iter() {
+            self.line_to_fine(*p);
+        }
     }
 
-    fn edge(&mut self, a: Point, b: Point) {
+    /// The rectangle `r` cut by the curves of its corners' `radii`, which need not fit it: the rectangle clipped
+    /// to the inner side of each chord of each flattened curve. Every corner's piece of the shape is convex, so
+    /// the chords' lines cut nothing else of it.
+    fn cut_rect(&mut self, r: &Rect, radii: &[(i32, i32); 4]) {
+        let mut poly: Vec<Fine> = Vec::new();
+        poly.push(fine(Point { x: r.x0, y: r.y0 }));
+        poly.push(fine(Point { x: r.x1, y: r.y0 }));
+        poly.push(fine(Point { x: r.x1, y: r.y1 }));
+        poly.push(fine(Point { x: r.x0, y: r.y1 }));
+        let (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
+        // Each corner's curve from its start to its end, going clockwise as the rectangle does.
+        let corners: [(Point, Point, Point, (i32, i32)); 4] = [
+            (Point { x: geom::sub(r.x1, tr.0), y: r.y0 }, Point { x: r.x1, y: geom::add(r.y0, tr.1) }, Point { x: r.x1, y: r.y0 }, tr),
+            (Point { x: r.x1, y: geom::sub(r.y1, br.1) }, Point { x: geom::sub(r.x1, br.0), y: r.y1 }, Point { x: r.x1, y: r.y1 }, br),
+            (Point { x: geom::add(r.x0, bl.0), y: r.y1 }, Point { x: r.x0, y: geom::sub(r.y1, bl.1) }, Point { x: r.x0, y: r.y1 }, bl),
+            (Point { x: r.x0, y: geom::add(r.y0, tl.1) }, Point { x: geom::add(r.x0, tl.0), y: r.y0 }, Point { x: r.x0, y: r.y0 }, tl),
+        ];
+        for &(start, end, bound, radius) in corners.iter() {
+            if radius.0 <= 0 || radius.1 <= 0 {
+                continue;
+            }
+            let mut points = corner_points(fine(start), fine(end), fine(bound));
+            points.insert(0, fine(start));
+            let mut i: usize = 1;
+            while i < points.len() {
+                if let (Some(p), Some(q)) = (points.get(i - 1), points.get(i)) {
+                    poly = clip_to(&poly, *p, *q);
+                }
+                i += 1;
+            }
+        }
+        let mut first = true;
+        for p in poly.iter() {
+            if first {
+                self.move_to_fine(*p);
+                first = false;
+            } else {
+                self.line_to_fine(*p);
+            }
+        }
+        self.close();
+    }
+
+    fn edge(&mut self, a: Fine, b: Fine) {
         if a.y == b.y {
             return;
         }
@@ -158,42 +277,116 @@ impl Path {
             return;
         }
         self.edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y });
-        self.bounds.x0 = geom::min(self.bounds.x0, geom::min(a.x, b.x));
-        self.bounds.x1 = geom::max(self.bounds.x1, geom::max(a.x, b.x));
-        self.bounds.y0 = geom::min(self.bounds.y0, geom::min(a.y, b.y));
-        self.bounds.y1 = geom::max(self.bounds.y1, geom::max(a.y, b.y));
+        self.bounds.x0 = least(self.bounds.x0, least(a.x, b.x));
+        self.bounds.x1 = most(self.bounds.x1, most(a.x, b.x));
+        self.bounds.y0 = least(self.bounds.y0, least(a.y, b.y));
+        self.bounds.y1 = most(self.bounds.y1, most(a.y, b.y));
     }
 
-    /// The path moved by `(dx, dy)` layout units, each coordinate clamped to ±`LIMIT`.
+    /// Adds the polygons of `other`, closing this path's open one first.
+    pub fn append(&mut self, other: &Path) {
+        self.close();
+        let mut o = other.clone();
+        o.close();
+        if o.overflowed {
+            self.overflowed = true;
+        }
+        for e in o.edges.iter() {
+            if self.edges.len() >= MAX_EDGES {
+                self.overflowed = true;
+                return;
+            }
+            self.edges.push(*e);
+        }
+        if o.edges.len() > 0 {
+            self.bounds.x0 = least(self.bounds.x0, o.bounds.x0);
+            self.bounds.y0 = least(self.bounds.y0, o.bounds.y0);
+            self.bounds.x1 = most(self.bounds.x1, o.bounds.x1);
+            self.bounds.y1 = most(self.bounds.y1, o.bounds.y1);
+        }
+    }
+
+    /// The path moved by `(dx, dy)` layout units, each coordinate clamped to ±`FINE_LIMIT`.
     pub fn translated(&self, dx: i32, dy: i32) -> Path {
+        let (fx, fy) = ((dx as i64).saturating_mul(PER_UNIT), (dy as i64).saturating_mul(PER_UNIT));
         let mut out = self.clone();
         for e in out.edges.iter_mut() {
             *e = Edge {
-                x0: geom::add(e.x0, dx),
-                y0: geom::add(e.y0, dy),
-                x1: geom::add(e.x1, dx),
-                y1: geom::add(e.y1, dy),
+                x0: limit(e.x0.saturating_add(fx)),
+                y0: limit(e.y0.saturating_add(fy)),
+                x1: limit(e.x1.saturating_add(fx)),
+                y1: limit(e.y1.saturating_add(fy)),
             };
         }
-        out.bounds = self.bounds.translate(dx, dy);
-        out.start = Point { x: geom::add(self.start.x, dx), y: geom::add(self.start.y, dy) };
-        out.at = Point { x: geom::add(self.at.x, dx), y: geom::add(self.at.y, dy) };
+        let b = self.bounds;
+        out.bounds = Bounds {
+            x0: limit(b.x0.saturating_add(fx)),
+            y0: limit(b.y0.saturating_add(fy)),
+            x1: limit(b.x1.saturating_add(fx)),
+            y1: limit(b.y1.saturating_add(fy)),
+        };
+        out.start = clamped(Fine { x: self.start.x.saturating_add(fx), y: self.start.y.saturating_add(fy) });
+        out.at = clamped(Fine { x: self.at.x.saturating_add(fx), y: self.at.y.saturating_add(fy) });
         out
     }
 
-    /// The path's bounding box, in layout units; empty for a path with no edges.
+    /// The layout units the path's bounding box lies within; empty for a path with no edges.
     pub fn bounds(&self) -> Rect {
-        self.bounds
+        if self.edges.len() == 0 {
+            return Rect { x0: geom::LIMIT, y0: geom::LIMIT, x1: 0 - geom::LIMIT, y1: 0 - geom::LIMIT };
+        }
+        let b = self.bounds;
+        Rect {
+            x0: geom::clamp(b.x0.div_euclid(PER_UNIT)),
+            y0: geom::clamp(b.y0.div_euclid(PER_UNIT)),
+            x1: geom::clamp(b.x1.saturating_add(PER_UNIT - 1).div_euclid(PER_UNIT)),
+            y1: geom::clamp(b.y1.saturating_add(PER_UNIT - 1).div_euclid(PER_UNIT)),
+        }
     }
 
     /// Fills the path with `color` onto `surface`, within `clip`, by `rule`.
     pub fn fill(&self, surface: &mut Surface, clip: &Pixels, rule: Rule, color: Rgba) {
+        self.fill_paint(surface, clip, rule, &Paint::Solid(color));
+    }
+
+    /// The path's coverage of the pixels of `area` under `rule`: one byte a pixel, row by row; None for an area
+    /// with no pixels.
+    pub fn coverage(&self, area: &Pixels, rule: Rule) -> Option<Vec<u8>> {
+        let w = geom::sub(area.x1, area.x0);
+        let h = geom::sub(area.y1, area.y0);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (width, height) = (w as usize, h as usize);
+        let mut out: Vec<u8> = Vec::with_capacity(width.saturating_mul(height));
         let mut path = self.clone();
         path.close();
-        if path.overflowed || path.edges.len() == 0 || color.a == 0 {
+        if path.overflowed || path.edges.len() == 0 {
+            out.resize(width.saturating_mul(height), 0);
+            return Some(out);
+        }
+        let mut row = Row::new(width);
+        let left = (area.x0 as i64).saturating_mul(FINE);
+        let mut y = area.y0;
+        while y < area.y1 {
+            cover_row(&path, y, rule, left, &mut row);
+            for c in row.cover.iter_mut() {
+                out.push(alpha(*c));
+                *c = 0;
+            }
+            y += 1;
+        }
+        Some(out)
+    }
+
+    /// Fills the path as `fill` does, each covered pixel with `paint`'s color there.
+    pub fn fill_paint(&self, surface: &mut Surface, clip: &Pixels, rule: Rule, paint: &Paint) {
+        let mut path = self.clone();
+        path.close();
+        if path.overflowed || path.edges.len() == 0 || paint.is_clear() {
             return;
         }
-        let b = path.bounds;
+        let b = path.bounds();
         let area = Pixels { x0: geom::floor_px(b.x0), y0: geom::floor_px(b.y0), x1: geom::ceil_px(b.x1), y1: geom::ceil_px(b.y1) }
             .intersect(clip)
             .intersect(&surface.bounds());
@@ -204,66 +397,355 @@ impl Path {
         if w <= 0 {
             return;
         }
-        let width = w as usize;
-        let mut cover: Vec<u32> = Vec::new();
-        cover.resize(width, 0);
-        let mut crossings: Vec<(i32, i32)> = Vec::new();
-        let left = area.x0.saturating_mul(64);
-        let right = area.x1.saturating_mul(64);
+        let mut row = Row::new(w as usize);
+        let left = (area.x0 as i64).saturating_mul(FINE);
+        // A shader whose color changes along one axis alone is worked out once a column (along x) or once a row
+        // (along y), wherever it shows, and the color reused: the same color `at` gives at each pixel.
+        let varies = match paint {
+            Paint::Shaded { shader, .. } => shader.varies(),
+            _ => Varies::Both,
+        };
+        let mut columns: Vec<Option<Rgba>> = Vec::new();
+        if varies == Varies::XOnly {
+            columns.resize(w as usize, None);
+        }
         let mut y = area.y0;
         while y < area.y1 {
-            let mut k = 0;
-            while k < SUBLINES {
-                let ys = y.saturating_mul(64).saturating_add(k * 4 + 2);
-                crossings.truncate(0);
-                for e in path.edges.iter() {
-                    let (lo, hi, dir) = if e.y0 < e.y1 { (e.y0, e.y1, 1) } else { (e.y1, e.y0, -1) };
-                    if lo <= ys && ys < hi {
-                        let dy = geom::wide(ys).saturating_sub(geom::wide(e.y0));
-                        let dx = geom::wide(e.x1).saturating_sub(geom::wide(e.x0));
-                        let x = geom::wide(e.x0).saturating_add(geom::muldiv(dy, dx, geom::wide(e.y1).saturating_sub(geom::wide(e.y0))));
-                        insert_sorted(&mut crossings, (geom::clamp(x), dir));
-                    }
-                }
-                let mut winding: i32 = 0;
-                let mut i = 0;
-                while i < crossings.len() {
-                    let (x, dir) = crossings[i];
-                    let was = inside(winding, rule);
-                    winding = winding.saturating_add(dir);
-                    if !was && inside(winding, rule) {
-                        // A span starts here; it ends at the crossing where the rule says outside again.
-                        let mut j = i + 1;
-                        let mut w = winding;
-                        let mut end = x;
-                        while j < crossings.len() {
-                            w = w.saturating_add(crossings[j].1);
-                            if !inside(w, rule) {
-                                end = crossings[j].0;
-                                break;
-                            }
-                            j += 1;
-                        }
-                        span(&mut cover, geom::max(x, left).saturating_sub(left), geom::min(end, right).saturating_sub(left));
-                        winding = w;
-                        i = j;
-                    }
-                    i += 1;
-                }
-                k += 1;
-            }
+            cover_row(&path, y, rule, left, &mut row);
+            let row_shown = match paint {
+                Paint::Shaded { shader, dy, .. } => shader.shows_row(y, *dy),
+                _ => false,
+            };
+            let mut row_color: Option<Rgba> = None;
             let mut x = area.x0;
-            for c in cover.iter_mut() {
+            let mut i: usize = 0;
+            for c in row.cover.iter_mut() {
                 if *c > 0 {
-                    let alpha = if *c >= 1024 { 255 } else { ((*c * 255 + 512) / 1024) as u8 };
-                    surface.blend(x, y, if alpha == 255 { color } else { color.scale(alpha) });
+                    let a = alpha(*c);
+                    if a > 0 {
+                        let color = match (varies, paint) {
+                            (Varies::XOnly, Paint::Shaded { .. }) if row_shown => match columns.get(i) {
+                                Some(&Some(k)) => k,
+                                _ => {
+                                    let k = paint.at(x, y);
+                                    if let Some(slot) = columns.get_mut(i) {
+                                        *slot = Some(k);
+                                    }
+                                    k
+                                }
+                            },
+                            (Varies::YOnly, Paint::Shaded { shader, dx, .. }) if shader.shows_column(x, *dx) => match row_color {
+                                Some(k) => k,
+                                None => {
+                                    let k = paint.at(x, y);
+                                    row_color = Some(k);
+                                    k
+                                }
+                            },
+                            _ => paint.at(x, y),
+                        };
+                        surface.blend(x, y, if a == 255 { color } else { color.scale(a) });
+                    }
                     *c = 0;
                 }
                 x = x.saturating_add(1);
+                i = i.saturating_add(1);
             }
             y += 1;
         }
     }
+}
+
+/// A pixel's doubled area in square fine units as 8 bits, rounded to nearest, a half up.
+fn alpha(area: i64) -> u8 {
+    if area <= 0 {
+        return 0;
+    }
+    if area >= FULL {
+        return 255;
+    }
+    let v = (area as i128).saturating_mul(255).saturating_add((FULL / 2) as i128) / (FULL as i128);
+    if v >= 255 { 255 } else if v <= 0 { 0 } else { v as u8 }
+}
+
+/// An edge's part inside a pixel row: from `(xa, ya)` down to `(xb, yb)`, `ya < yb`, x from the row's left, and
+/// +1 if the edge runs down, −1 if up.
+#[derive(Clone, Copy)]
+struct Piece {
+    ya: i64,
+    xa: i64,
+    yb: i64,
+    xb: i64,
+    dir: i32,
+}
+
+/// A piece across a slab: its x at the slab's top and bottom.
+#[derive(Clone, Copy)]
+struct Live {
+    top: i64,
+    bottom: i64,
+    dir: i32,
+}
+
+/// What one pixel row's coverage is worked in: each pixel's doubled covered area (`cover`), whole-pixel runs as
+/// differences (`runs`, left zero), and scratch lists.
+#[derive(Clone, Drop)]
+struct Row {
+    cover: Vec<i64>,
+    runs: Vec<i64>,
+    pieces: Vec<Piece>,
+    ends: Vec<i64>,
+    cuts: Vec<i64>,
+    live: Vec<Live>,
+    order: Vec<Live>,
+}
+
+impl Row {
+    fn new(width: usize) -> Row {
+        let mut cover: Vec<i64> = Vec::new();
+        cover.resize(width, 0);
+        let mut runs: Vec<i64> = Vec::new();
+        runs.resize(width.saturating_add(1), 0);
+        Row { cover, runs, pieces: Vec::new(), ends: Vec::new(), cuts: Vec::new(), live: Vec::new(), order: Vec::new() }
+    }
+}
+
+/// The exact coverage of pixel row `y` by the closed path `path` under `rule`, as doubled areas into `row.cover`,
+/// x counted from the fine x `left`.
+fn cover_row(path: &Path, y: i32, rule: Rule, left: i64, row: &mut Row) {
+    let top = (y as i64).saturating_mul(FINE);
+    let bottom = top.saturating_add(FINE);
+    row.pieces.truncate(0);
+    row.ends.truncate(0);
+    insert_cut(&mut row.ends, top);
+    insert_cut(&mut row.ends, bottom);
+    for e in path.edges.iter() {
+        // The edge from its upper end, so that an edge and its reverse are the same piece.
+        let (a, b, dir) = if e.y0 < e.y1 { ((e.x0, e.y0), (e.x1, e.y1), 1) } else { ((e.x1, e.y1), (e.x0, e.y0), -1) };
+        if a.1 < bottom && b.1 > top {
+            let ya = most(a.1, top);
+            let yb = least(b.1, bottom);
+            let xa = x_at(a, b, ya).saturating_sub(left);
+            let xb = x_at(a, b, yb).saturating_sub(left);
+            row.pieces.push(Piece { ya, xa, yb, xb, dir });
+            insert_cut(&mut row.ends, ya);
+            insert_cut(&mut row.ends, yb);
+        }
+    }
+    if row.pieces.len() == 0 {
+        return;
+    }
+    // Where pieces cross: between two neighbouring ends no piece starts or stops, so ordering the pieces by their x
+    // at the top and inserting each by its x at the bottom passes over exactly the pieces it crosses.
+    row.cuts.truncate(0);
+    let ends = row.ends.len();
+    let mut k: usize = 0;
+    while k < ends {
+        let a = match row.ends.get(k) {
+            Some(v) => *v,
+            None => bottom,
+        };
+        insert_cut(&mut row.cuts, a);
+        if let Some(b) = row.ends.get(k + 1) {
+            let b = *b;
+            gather(&row.pieces, a, b, false, &mut row.live);
+            row.order.truncate(0);
+            for l in row.live.iter() {
+                place(&mut row.order, &mut row.cuts, *l, a, b);
+            }
+        }
+        k += 1;
+    }
+    // Each slab's inside stretches, as trapezoids.
+    let width = row.cover.len();
+    let slabs = row.cuts.len();
+    let mut s: usize = 0;
+    while s < slabs {
+        // The slab from cut s down to the next; the last cut starts none.
+        let (a, b) = match (row.cuts.get(s), row.cuts.get(s + 1)) {
+            (Some(a), Some(b)) => (*a, *b),
+            _ => (0, 0),
+        };
+        let h = b.saturating_sub(a);
+        if h > 0 {
+            gather(&row.pieces, a, b, true, &mut row.live);
+            let mut winding: i32 = 0;
+            let count = row.live.len();
+            let mut i: usize = 0;
+            while i < count {
+                if let (Some(l), Some(r)) = (row.live.get(i), row.live.get(i + 1)) {
+                    winding = winding.saturating_add(l.dir);
+                    if inside(winding, rule) {
+                        trapezoid(&mut row.cover, &mut row.runs, width, h, *l, *r);
+                    }
+                }
+                i += 1;
+            }
+        }
+        s += 1;
+    }
+    // The whole-pixel runs into the coverage.
+    let mut run: i64 = 0;
+    let mut p: usize = 0;
+    while p < width {
+        if let Some(d) = row.runs.get_mut(p) {
+            run = run.saturating_add(*d);
+            *d = 0;
+        }
+        if run > 0 {
+            if let Some(c) = row.cover.get_mut(p) {
+                *c = c.saturating_add(run);
+            }
+        }
+        p += 1;
+    }
+    if let Some(d) = row.runs.get_mut(row.cover.len()) {
+        *d = 0;
+    }
+}
+
+/// Inserts `l` into `order`, the pieces before it across the slab from `a` down to `b` in order of their x at its
+/// bottom, cutting `cuts` where `l` crosses each piece it passes over: a piece left of `l` at the top and right of
+/// it at the bottom.
+fn place(order: &mut Vec<Live>, cuts: &mut Vec<i64>, l: Live, a: i64, b: i64) {
+    let height = (b.saturating_sub(a)) as i128;
+    let mut pos = order.len();
+    while pos > 0 {
+        let o = match order.get(pos - 1) {
+            Some(o) => *o,
+            None => l,
+        };
+        if o.bottom <= l.bottom {
+            break;
+        }
+        // They cross where their gap, d0 at the top and d1 (below zero) at the bottom, is zero.
+        let d0 = (l.top as i128).saturating_sub(o.top as i128);
+        let d1 = (l.bottom as i128).saturating_sub(o.bottom as i128);
+        match height.saturating_mul(d0).checked_div(d0.saturating_sub(d1)) {
+            Some(t) => {
+                if t > 0 && t < height {
+                    insert_cut(cuts, a.saturating_add(t as i64));
+                }
+            }
+            None => {}
+        }
+        pos -= 1;
+    }
+    order.insert(pos, l);
+}
+
+/// The pieces across the slab from `a` down to `b`, with their x at its top and bottom, into `live`: in order of
+/// x at the middle (`middle`), else of x at the top, then at the bottom.
+fn gather(pieces: &[Piece], a: i64, b: i64, middle: bool, live: &mut Vec<Live>) {
+    live.truncate(0);
+    for p in pieces.iter() {
+        if p.ya <= a && p.yb >= b {
+            let l = Live { top: piece_x(p, a), bottom: piece_x(p, b), dir: p.dir };
+            let key = if middle { l.top.saturating_add(l.bottom) } else { l.top };
+            let mut pos = live.len();
+            while pos > 0 {
+                let after = match live.get(pos - 1) {
+                    Some(o) => {
+                        let k = if middle { o.top.saturating_add(o.bottom) } else { o.top };
+                        k > key || (k == key && o.bottom > l.bottom)
+                    }
+                    None => false,
+                };
+                if !after {
+                    break;
+                }
+                pos -= 1;
+            }
+            live.insert(pos, l);
+        }
+    }
+}
+
+/// Where piece `p` is at height `y`, between its ends.
+fn piece_x(p: &Piece, y: i64) -> i64 {
+    x_at((p.xa, p.ya), (p.xb, p.yb), y)
+}
+
+/// The x of the line from `a` to `b` (`a.1 < b.1`) at height `y`, rounded to nearest.
+fn x_at(a: (i64, i64), b: (i64, i64), y: i64) -> i64 {
+    let dy = (b.1 as i128).saturating_sub(a.1 as i128);
+    let num = (y as i128).saturating_sub(a.1 as i128).saturating_mul((b.0 as i128).saturating_sub(a.0 as i128));
+    let half = dy / 2;
+    let q = match (if num >= 0 { num.saturating_add(half) } else { num.saturating_sub(half) }).checked_div(dy) {
+        Some(q) => q,
+        None => 0,
+    };
+    narrow((a.0 as i128).saturating_add(q))
+}
+
+/// Adds the trapezoid between `l` and `r` over a slab `h` high to the pixels of the row, doubled.
+fn trapezoid(cover: &mut Vec<i64>, runs: &mut Vec<i64>, width: usize, h: i64, l: Live, r: Live) {
+    let limit = geom::count(width);
+    // The columns the left side crosses, and the right.
+    let c0 = clip_column(least(l.top, l.bottom).div_euclid(FINE), limit);
+    let c1 = clip_column(most(l.top, l.bottom).saturating_add(FINE - 1).div_euclid(FINE), limit);
+    let d0 = clip_column(least(r.top, r.bottom).div_euclid(FINE), limit);
+    let d1 = clip_column(most(r.top, r.bottom).saturating_add(FINE - 1).div_euclid(FINE), limit);
+    if c1 >= d0 {
+        columns(cover, h, l, r, c0, d1);
+        return;
+    }
+    columns(cover, h, l, r, c0, c1);
+    // Whole pixels between: one run, a full column each.
+    if let Some(d) = runs.get_mut(c1 as usize) {
+        *d = d.saturating_add(h.saturating_mul(FINE).saturating_mul(2));
+    }
+    if let Some(d) = runs.get_mut(d0 as usize) {
+        *d = d.saturating_sub(h.saturating_mul(FINE).saturating_mul(2));
+    }
+    columns(cover, h, l, r, d0, d1);
+}
+
+/// A column number within `[0, limit]`.
+fn clip_column(c: i64, limit: i64) -> i64
+    ensures { pos 0 ≤ℤ result }
+{
+    if c < 0 || limit < 0 { 0 } else if c > limit { limit } else { c }
+}
+
+/// Adds the trapezoid's doubled area over each of columns `from` up to `to` to `cover`.
+fn columns(cover: &mut Vec<i64>, h: i64, l: Live, r: Live, from: i64, to: i64) {
+    let mut before = between(h, l, r, from.saturating_mul(FINE));
+    let mut c = from;
+    while c < to {
+        let after = between(h, l, r, (c.saturating_add(1)).saturating_mul(FINE));
+        if c >= 0 {
+            if let Some(v) = cover.get_mut(c as usize) {
+                *v = v.saturating_add(after.saturating_sub(before));
+            }
+        }
+        before = after;
+        c += 1;
+    }
+}
+
+/// The doubled area of the trapezoid between `l` and `r`, over a slab `h` high, left of `x`.
+fn between(h: i64, l: Live, r: Live, x: i64) -> i64 {
+    narrow(ramp(h, r.top, r.bottom, x).saturating_sub(ramp(h, l.top, l.bottom, x)))
+}
+
+/// Twice the integral, over a slab `h` high, of min(x, a line running from `a` at its top to `b` at its bottom).
+fn ramp(h: i64, a: i64, b: i64, x: i64) -> i128 {
+    let (lo, hi) = if a < b { (a as i128, b as i128) } else { (b as i128, a as i128) };
+    let (h, x) = (h as i128, x as i128);
+    if x >= hi {
+        return h.saturating_mul(lo.saturating_add(hi));
+    }
+    if x <= lo {
+        return h.saturating_mul(x).saturating_mul(2);
+    }
+    // The line is left of x for the share (x − lo) / (hi − lo) of the slab.
+    let gap = x.saturating_sub(lo);
+    let cut = match h.saturating_mul(gap).saturating_mul(gap).checked_div(hi.saturating_sub(lo)) {
+        Some(v) => v,
+        None => 0,
+    };
+    h.saturating_mul(x).saturating_mul(2).saturating_sub(cut)
 }
 
 fn inside(winding: i32, rule: Rule) -> bool {
@@ -273,69 +755,64 @@ fn inside(winding: i32, rule: Rule) -> bool {
     }
 }
 
-/// Adds the horizontal coverage of `[a, b)` (layout units from the row's left) to `cover`, a pixel at a time.
-fn span(cover: &mut Vec<u32>, a: i32, b: i32) {
-    let limit = geom::clamp(geom::count(cover.len()).saturating_mul(64));
-    let (a, b) = (geom::max(a, 0), geom::min(b, limit));
-    if b <= a {
-        return;
-    }
-    let (pa, pb) = ((a / 64) as usize, (b / 64) as usize);
-    if pa == pb {
-        add_cover(cover, pa, (b - a) as u32);
-        return;
-    }
-    add_cover(cover, pa, (64 - a % 64) as u32);
-    let mut p = pa + 1;
-    while p < pb && p < cover.len() {
-        add_cover(cover, p, 64);
-        p += 1;
-    }
-    add_cover(cover, pb, (b % 64) as u32);
-}
-
-/// Adds `v` to the coverage of pixel `p`, if the row has it.
-fn add_cover(cover: &mut [u32], p: usize, v: u32) {
-    if let Some(c) = cover.get_mut(p) {
-        *c = c.saturating_add(v);
-    }
-}
-
-/// Inserts `c` into `list`, kept in order of x.
-fn insert_sorted(list: &mut Vec<(i32, i32)>, c: (i32, i32)) {
-    // After the crossings at or left of c, so equal ones keep their order.
-    let mut pos = list.len();
+/// Inserts `y` into the ascending list `cuts`, unless it is there.
+fn insert_cut(cuts: &mut Vec<i64>, y: i64) {
+    let mut pos = cuts.len();
     while pos > 0 {
-        let after = match list.get(pos - 1) {
-            Some(e) => e.0 > c.0,
-            None => false,
+        let v = match cuts.get(pos - 1) {
+            Some(v) => *v,
+            None => y,
         };
-        if !after {
+        if v == y {
+            return;
+        }
+        if v < y {
             break;
         }
         pos -= 1;
     }
-    list.insert(pos, c);
+    cuts.insert(pos, y);
 }
 
-fn clamped(p: Point) -> Point {
-    Point { x: geom::clamp32(p.x), y: geom::clamp32(p.y) }
+fn least(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
 }
 
-fn manhattan(a: Point, b: Point) -> i64 {
-    geom::wide(a.x).saturating_sub(geom::wide(b.x)).saturating_abs().saturating_add(geom::wide(a.y).saturating_sub(geom::wide(b.y)).saturating_abs())
+fn most(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+/// `v` clamped to ±`FINE_LIMIT`.
+fn limit(v: i64) -> i64 {
+    if v > FINE_LIMIT { FINE_LIMIT } else if v < 0 - FINE_LIMIT { 0 - FINE_LIMIT } else { v }
+}
+
+fn clamped(p: Fine) -> Fine {
+    Fine { x: limit(p.x), y: limit(p.y) }
+}
+
+fn narrow(v: i128) -> i64 {
+    if v > i64::MAX as i128 { i64::MAX } else if v < i64::MIN as i128 { i64::MIN } else { v as i64 }
+}
+
+/// |a − 2b + c|, as the larger of its two coordinates' magnitudes summed: at least its length.
+fn second_difference(a: Fine, b: Fine, c: Fine) -> i64 {
+    let x = a.x.saturating_sub(b.x.saturating_mul(2)).saturating_add(c.x).saturating_abs();
+    let y = a.y.saturating_sub(b.y.saturating_mul(2)).saturating_add(c.y).saturating_abs();
+    x.saturating_add(y)
 }
 
 /// Point `i` of `n` along the Bézier curve of control values `c` (two to four of them), by Bernstein's form:
-/// Σ C(d, k) (n − i)^(d − k) i^k c[k] / n^d, rounded toward zero and clamped to ±`LIMIT`.
-fn bezier(c: &[i64], i: i64, n: i64) -> i32 {
+/// Σ C(d, k) (n − i)^(d − k) i^k c[k] / n^d, rounded to nearest and clamped to ±`FINE_LIMIT`.
+fn bezier(c: &[i64], i: i64, n: i64) -> i64 {
     let d = c.len().saturating_sub(1);
-    let j = n.saturating_sub(i);
-    let mut num: i64 = 0;
-    let mut den: i64 = 1;
+    let j = (n.saturating_sub(i)) as i128;
+    let i = i as i128;
+    let mut num: i128 = 0;
+    let mut den: i128 = 1;
     let mut k = 0;
     while k <= d && k < 4 {
-        let binomial: i64 = if d == 3 && (k == 1 || k == 2) { 3 } else if d == 2 && k == 1 { 2 } else { 1 };
+        let binomial: i128 = if d == 3 && (k == 1 || k == 2) { 3 } else if d == 2 && k == 1 { 2 } else { 1 };
         let mut term = binomial;
         let mut e = 0;
         while e < d {
@@ -343,7 +820,7 @@ fn bezier(c: &[i64], i: i64, n: i64) -> i32 {
             e += 1;
         }
         let value = match c.get(k) {
-            Some(v) => *v,
+            Some(v) => *v as i128,
             None => 0,
         };
         num = num.saturating_add(term.saturating_mul(value));
@@ -351,22 +828,143 @@ fn bezier(c: &[i64], i: i64, n: i64) -> i32 {
     }
     let mut e = 0;
     while e < d {
-        den = den.saturating_mul(n);
+        den = den.saturating_mul(n as i128);
         e += 1;
     }
-    geom::clamp(geom::muldiv(num, 1, den))
+    let half = den / 2;
+    let q = match (if num >= 0 { num.saturating_add(half) } else { num.saturating_sub(half) }).checked_div(den) {
+        Some(q) => q,
+        None => 0,
+    };
+    limit(narrow(q))
 }
 
-/// The number of lines a curve whose control polygon is `length` layout units long is flattened to: one per two
-/// device pixels of length, between 1 and 64, so the flattened curve stays within a small fraction of a pixel.
-fn segments(length: i64) -> i64
-    ensures { pos 1 ≤ℤ result × result ≤ℤ pos 64 }
+/// The number of lines a curve whose second derivative is at most `bend` fine units is flattened to, so that it
+/// strays at most `TOLERANCE` from the curve: a line over 1/n of the curve strays at most bend / (8 n²).
+fn segments(bend: i64) -> i64
+    ensures { pos 1 ≤ℤ result × result ≤ℤ pos 4096 }
 {
-    let n = length / 128 + 1;
-    if n > 64 { 64 } else if n < 1 { 1 } else { n }
+    let squared = bend / (8 * TOLERANCE);
+    if squared >= MAX_SEGMENTS * MAX_SEGMENTS {
+        return MAX_SEGMENTS;
+    }
+    let root = space::sqrt(squared.saturating_mul(ONE)) / ONE;
+    let n = root.saturating_add(1);
+    if n > MAX_SEGMENTS { MAX_SEGMENTS } else if n < 1 { 1 } else { n }
 }
 
-/// The point κ of the way from `a` to `k`, κ = 0.5523 (36195 / 65536).
-fn lerp_kappa(a: i32, k: i32) -> i32 {
-    geom::clamp(geom::wide(a).saturating_add(geom::muldiv(geom::wide(k).saturating_sub(geom::wide(a)), 36195, 65536)))
+/// The points of a quarter ellipse from `a` to `b` whose bounding corner is `k`, after `a` and ending exactly on
+/// `b`: four cubics of an eighth of a right angle each, which stay within 7·10⁻⁸ of the radius of the ellipse,
+/// flattened within `TOLERANCE`.
+fn corner_points(a: Fine, b: Fine, k: Fine) -> Vec<Fine> {
+    let mut out: Vec<Fine> = Vec::new();
+    // The center c, and the radii u = a − c and v = b − c: the corner is c + u cos t + v sin t for t in [0, π/2].
+    let c = Fine { x: a.x.saturating_add(b.x).saturating_sub(k.x), y: a.y.saturating_add(b.y).saturating_sub(k.y) };
+    let u = Fine { x: a.x.saturating_sub(c.x), y: a.y.saturating_sub(c.y) };
+    let v = Fine { x: b.x.saturating_sub(c.x), y: b.y.saturating_sub(c.y) };
+    let mut j: usize = 0;
+    while j < 4 {
+        let (c0, s0) = eighth(j);
+        let (c1, s1) = eighth(j + 1);
+        let p0 = if j == 0 { a } else { on_ellipse(c, u, v, c0, s0) };
+        let p1 = if j == 3 { b } else { on_ellipse(c, u, v, c1, s1) };
+        // The tangent at t is −u sin t + v cos t; the controls lie ALPHA of it from each end.
+        let d0 = on_ellipse(Fine { x: 0, y: 0 }, u, v, s0.saturating_neg(), c0);
+        let d1 = on_ellipse(Fine { x: 0, y: 0 }, u, v, s1.saturating_neg(), c1);
+        let q0 = Fine { x: p0.x.saturating_add(scaled(d0.x, ALPHA)), y: p0.y.saturating_add(scaled(d0.y, ALPHA)) };
+        let q1 = Fine { x: p1.x.saturating_sub(scaled(d1.x, ALPHA)), y: p1.y.saturating_sub(scaled(d1.y, ALPHA)) };
+        let d1b = second_difference(p0, q0, q1);
+        let d2b = second_difference(q0, q1, p1);
+        let n = segments((if d1b > d2b { d1b } else { d2b }).saturating_mul(6));
+        let mut i: i64 = 1;
+        while i <= n {
+            out.push(Fine {
+                x: bezier(&[p0.x, q0.x, q1.x, p1.x], i, n),
+                y: bezier(&[p0.y, q0.y, q1.y, p1.y], i, n),
+            });
+            i += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
+/// The convex polygon `poly` clipped to the side of the line through `p` and `q` that the clockwise rectangle's
+/// inside is on (Sutherland and Hodgman).
+fn clip_to(poly: &[Fine], p: Fine, q: Fine) -> Vec<Fine> {
+    let mut out: Vec<Fine> = Vec::new();
+    let n = poly.len();
+    let mut i: usize = 0;
+    while i < n {
+        let s = match poly.get(if i == 0 { n - 1 } else { i - 1 }) {
+            Some(s) => *s,
+            None => p,
+        };
+        let e = match poly.get(i) {
+            Some(e) => *e,
+            None => p,
+        };
+        let (ds, de) = (side(p, q, s), side(p, q, e));
+        if de >= 0 {
+            if ds < 0 {
+                out.push(crossing(s, e, ds, de));
+            }
+            out.push(e);
+        } else if ds >= 0 {
+            out.push(crossing(s, e, ds, de));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Which side of the line from `p` to `q` the point `x` is on: positive on the inside of a clockwise turn (y down),
+/// zero on the line.
+fn side(p: Fine, q: Fine, x: Fine) -> i128 {
+    let (dx, dy) = ((q.x as i128).saturating_sub(p.x as i128), (q.y as i128).saturating_sub(p.y as i128));
+    let (vx, vy) = ((x.x as i128).saturating_sub(p.x as i128), (x.y as i128).saturating_sub(p.y as i128));
+    dx.saturating_mul(vy).saturating_sub(dy.saturating_mul(vx))
+}
+
+/// Where the edge from `s` to `e`, on the sides `ds` and `de` of a line, crosses it, to the nearest fine unit.
+fn crossing(s: Fine, e: Fine, ds: i128, de: i128) -> Fine {
+    let den = ds.saturating_sub(de);
+    Fine { x: toward(s.x, e.x, ds, den), y: toward(s.y, e.y, ds, den) }
+}
+
+/// a + (b − a) · num / den, to the nearest, halves up; a when den is zero.
+fn toward(a: i64, b: i64, num: i128, den: i128) -> i64 {
+    let (num, den) = if den < 0 { (num.saturating_neg(), den.saturating_neg()) } else { (num, den) };
+    let n = (b as i128).saturating_sub(a as i128).saturating_mul(num);
+    if den <= 0 {
+        return a;
+    }
+    narrow((a as i128).saturating_add(n.saturating_add(den / 2).div_euclid(den)))
+}
+
+/// cos and sin of j eighths of a right angle (j from 0 to 4), fixed point.
+fn eighth(j: usize) -> (i64, i64) {
+    match j {
+        0 => (ONE, 0),
+        1 => (3968032378, 1643612827),
+        2 => (3037000500, 3037000500),
+        3 => (1643612827, 3968032378),
+        _ => (0, ONE),
+    }
+}
+
+/// 4/3 tan(π/32): how far a cubic's control lies along the tangent for an arc of an eighth of a right angle.
+const ALPHA: i64 = 564023142;
+
+/// c + u cos + v sin, with cos and sin fixed point.
+fn on_ellipse(c: Fine, u: Fine, v: Fine, cos: i64, sin: i64) -> Fine {
+    Fine {
+        x: c.x.saturating_add(scaled(u.x, cos)).saturating_add(scaled(v.x, sin)),
+        y: c.y.saturating_add(scaled(u.y, cos)).saturating_add(scaled(v.y, sin)),
+    }
+}
+
+/// `v` times the fixed-point `f`, rounded to nearest.
+fn scaled(v: i64, f: i64) -> i64 {
+    narrow((v as i128).saturating_mul(f as i128).saturating_add(2147483648).div_euclid(4294967296))
 }

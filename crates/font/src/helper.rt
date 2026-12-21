@@ -200,6 +200,25 @@ fn integer_of(frame: &Frame, node: usize) -> Option<i64> {
 }
 
 /// The counter (a decimal string) of a JSON node, if it is one.
+/// `bytes` as an owned vector.
+fn ascii_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// The text of a string node, as bytes; empty for another node.
+fn bytes_text(document: &Document, node: usize) -> Vec<u8> {
+    match document.node(node) {
+        Some(n) => {
+            let mut out: Vec<u8> = Vec::new();
+            out.extend_from_slice(document.text_of(n.span));
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
 fn counter_of(document: &Document, node: usize) -> Option<u64> {
     let n = document.node(node)?;
     if n.kind != Kind::String {
@@ -603,6 +622,153 @@ impl Helper {
             self.fail(&message);
         }
         answer
+    }
+
+    /// Sends a job whose reply streams its result's bytes (ipc-v1.json's streamed renderReply): the reply's frame,
+    /// the node of its result's member `name`, and the bytes, at most `limit` of them. Err with the helper's error
+    /// code if the job fails, or a message if the helper broke, which `failure` then says too.
+    #[unconfined]
+    fn stream_job(&mut self, payload: &[u8], name: &[u8], limit: usize) -> Result<(Frame, usize, Vec<u8>), Vec<u8>> {
+        if self.failure.is_some() {
+            return Err(ascii_bytes(b"the codec helper broke"));
+        }
+        let Some((id, framed)) = self.channel.request(payload) else {
+            self.fail(b"the codec helper's channel took no more jobs");
+            return Err(ascii_bytes(b"the codec helper broke"));
+        };
+        if !self.write_all(&framed) {
+            self.fail(b"the codec helper's input closed");
+            return Err(ascii_bytes(b"the codec helper broke"));
+        }
+        let Some(frame) = self.next_frame() else {
+            self.fail(b"the codec helper ended or sent a frame that is not the protocol's");
+            return Err(ascii_bytes(b"the codec helper broke"));
+        };
+        let member = match self.channel.receive(&frame) {
+            Ok(Event::Reply { id: replied, ok, streamed }) => {
+                if replied != id {
+                    self.fail(b"the codec helper answered another job");
+                    return Err(ascii_bytes(b"the codec helper broke"));
+                }
+                let document = &frame.document;
+                if !ok {
+                    let code = match document.member(frame.payload, b"error") {
+                        Some(e) => match document.member(e, b"code") {
+                            Some(c) => bytes_text(document, c),
+                            None => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    };
+                    return Err(code);
+                }
+                let member = match document.member(frame.payload, b"result") {
+                    Some(r) => document.member(r, name),
+                    None => None,
+                };
+                match (streamed, member) {
+                    (true, Some(m)) => m,
+                    _ => {
+                        self.fail(b"the codec helper's streamed result is not the protocol's");
+                        return Err(ascii_bytes(b"the codec helper broke"));
+                    }
+                }
+            }
+            _ => {
+                self.fail(b"the codec helper broke the internal protocol");
+                return Err(ascii_bytes(b"the codec helper broke"));
+            }
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let Some(chunk) = self.next_frame() else {
+                self.fail(b"the codec helper ended in the middle of a stream");
+                return Err(ascii_bytes(b"the codec helper broke"));
+            };
+            match self.channel.receive(&chunk) {
+                Ok(Event::Chunk { id: of, eof, failed, .. }) => {
+                    if of != id {
+                        self.fail(b"the codec helper streamed another job");
+                        return Err(ascii_bytes(b"the codec helper broke"));
+                    }
+                    if failed {
+                        let code = match chunk.document.member(chunk.payload, b"error") {
+                            Some(e) => match chunk.document.member(e, b"code") {
+                                Some(c) => bytes_text(&chunk.document, c),
+                                None => Vec::new(),
+                            },
+                            None => Vec::new(),
+                        };
+                        return Err(code);
+                    }
+                    let part = match chunk.document.member(chunk.payload, b"bytes") {
+                        Some(node) => bytes_of(&chunk.document, node),
+                        None => None,
+                    };
+                    let Some(part) = part else {
+                        self.fail(b"the codec helper's chunk is not base64");
+                        return Err(ascii_bytes(b"the codec helper broke"));
+                    };
+                    if bytes.len().saturating_add(part.len()) > limit {
+                        self.fail(b"the codec helper streamed more than its result holds");
+                        return Err(ascii_bytes(b"the codec helper broke"));
+                    }
+                    bytes.extend_from_slice(&part);
+                    if eof {
+                        break;
+                    }
+                }
+                _ => {
+                    self.fail(b"the codec helper broke the internal protocol");
+                    return Err(ascii_bytes(b"the codec helper broke"));
+                }
+            }
+        }
+        Ok((frame, member, bytes))
+    }
+
+    /// Decodes a PNG (`image/png`) or JPEG (`image/jpeg`) image: its width, height and premultiplied RGBA8 pixels,
+    /// row by row. Err with the helper's error code if the bytes do not decode or are over its limits, or a message
+    /// if the helper broke, which `failure` then says too.
+    pub fn decode_image(&mut self, mime: &[u8], bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Vec<u8>> {
+        let mut payload = Json::new();
+        payload.raw(b"{\"decodeImage\":{\"mime\":");
+        payload.string(mime);
+        payload.raw(b",\"bytes\":");
+        let mut encoded: Vec<u8> = Vec::new();
+        transport::base64::push(&mut encoded, bytes);
+        payload.string(&encoded);
+        payload.raw(b"}}");
+        // A decoded image is at most 16 MiB (§11).
+        let (frame, image, pixels) = self.stream_job(&payload.bytes, b"image", 16 * 1024 * 1024)?;
+        let width = integer_member(&frame, image, b"width");
+        let height = integer_member(&frame, image, b"height");
+        let (Some(w), Some(h)) = (width, height) else {
+            self.fail(b"the codec helper's image has no size");
+            return Err(ascii_bytes(b"the codec helper broke"));
+        };
+        if w <= 0 || h <= 0 || (w as usize).saturating_mul(h as usize).saturating_mul(4) != pixels.len() {
+            self.fail(b"the codec helper's image has another size than its pixels");
+            return Err(ascii_bytes(b"the codec helper broke"));
+        }
+        Ok((w as usize, h as usize, pixels))
+    }
+
+    /// Encodes premultiplied RGBA8 pixels, `width × height` row by row, as a PNG (at most 1920 × 4096, the helper's
+    /// limit). Err as `decode_image`.
+    pub fn encode_png(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+        let mut payload = Json::new();
+        payload.raw(b"{\"encodePng\":{\"width\":");
+        payload.number(width as u64);
+        payload.raw(b",\"height\":");
+        payload.number(height as u64);
+        payload.raw(b",\"bytes\":");
+        let mut encoded: Vec<u8> = Vec::new();
+        transport::base64::push(&mut encoded, pixels);
+        payload.string(&encoded);
+        payload.raw(b"}}");
+        // A PNG stream is at most 32 MiB (§8.3).
+        let (_, _, png) = self.stream_job(&payload.bytes, b"png", 32 * 1024 * 1024)?;
+        Ok(png)
     }
 
     /// Adds a face from a TrueType, OpenType, WOFF or WOFF2 font's bytes, for `family` as `descriptors` say, as

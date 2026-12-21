@@ -89,11 +89,23 @@ static size_t utf8_length(const unsigned char *at, const unsigned char *end) {
   return n;
 }
 
+// Whether byte `c` stands for itself in a JSON string: ASCII from the space up, but the quote and the backslash.
+static bool plain(unsigned char c) { return c >= 0x20 && c < 0x80 && c != '"' && c != '\\'; }
+
 // A string after its opening quote: decoded into a new buffer.
 static bool read_string(struct reader *r, char **text, size_t *length) {
   // The decoded string is never longer than its source, which ends at the first quote that no backslash escapes.
   const unsigned char *close = r->at;
-  while (close < r->end && *close != '"') close += *close == '\\' ? 2 : 1;
+  while (close < r->end) {
+    const unsigned char *quote = memchr(close, '"', (size_t)(r->end - close));
+    if (quote == NULL) return false;
+    // The quote closes the string unless an odd run of backslashes escapes it.
+    const unsigned char *b = quote;
+    while (b > close && b[-1] == '\\') b--;
+    close = quote;
+    if ((quote - b) % 2 == 0) break;
+    close = quote + 1;
+  }
   if (close >= r->end) return false;
   char *out = malloc((size_t)(close - r->at) + 1);
   if (out == NULL) return false;
@@ -138,6 +150,15 @@ static bool read_string(struct reader *r, char **text, size_t *length) {
         default:
           goto fail;
       }
+    }
+    if (plain(c)) {
+      // A run of plain ASCII, which stands for itself: copied whole, up to the next quote, backslash or other byte.
+      const unsigned char *run = r->at + 1;
+      while (run < r->end && plain(*run)) run++;
+      memcpy(out + n, r->at, (size_t)(run - r->at));
+      n += (size_t)(run - r->at);
+      r->at = run;
+      continue;
     }
     size_t sequence = utf8_length(r->at, r->end);
     if (sequence == 0) break;

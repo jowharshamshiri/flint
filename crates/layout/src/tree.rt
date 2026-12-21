@@ -10,6 +10,7 @@
 
 use crate::geom;
 use crate::style::{BoxStyle, Display, Float, Len, Position, Visibility};
+use crate::svg;
 use css::color::Color;
 use css::computed::FontMetrics;
 use css::document::Computer;
@@ -52,6 +53,11 @@ pub struct Replaced {
     pub height: Option<i32>,
     /// The image the host loaded for it, by its number.
     pub image: Option<usize>,
+    /// For an outer `svg` element, its scene, by its number in `Tree::svgs`.
+    pub svg: Option<usize>,
+    /// Its natural aspect ratio (width, height) where it has one apart from a natural width and height: an `svg`'s
+    /// `viewBox` (SVG 2 §8.2).
+    pub ratio: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Drop)]
@@ -95,6 +101,8 @@ pub struct Tree {
     pub root: Option<BoxId>,
     /// Whether the document is in quirks mode, whose line height quirk layout follows (Quirks Mode §3.3).
     pub quirks: bool,
+    /// The scenes of the outer `svg` elements, which their boxes' `Replaced::svg` name.
+    pub svgs: Vec<svg::Scene>,
 }
 
 /// The images an element may show, by URL, as the host loaded them.
@@ -311,13 +319,13 @@ pub fn anonymous_style(parent: &BoxStyle, display: Display) -> BoxStyle {
     s.outline_color = Color::current_color();
     s.outline_offset = 0;
     s.border_color = [Color::current_color(), Color::current_color(), Color::current_color(), Color::current_color()];
-    s.background_clip = 0;
     s.vertical_align = crate::style::VerticalAlign::Baseline;
     s.text_decoration_color = Color::current_color();
     s.table_layout_fixed = false;
     s.aspect_ratio = None;
     s.aspect_auto = true;
     s.was_inline = false;
+    s.decor = crate::decor::Decor::none();
     s
 }
 
@@ -354,7 +362,7 @@ pub fn build<I: Images + Drop, M: FontMetrics + Drop>(dom: &Dom, document: NodeI
         Ok(q) => q,
         Err(e) => return Err(TreeError::Dom(e)),
     };
-    let mut tree = Tree { boxes: Vec::new(), root: None, quirks };
+    let mut tree = Tree { boxes: Vec::new(), root: None, quirks, svgs: Vec::new() };
     let root = match dom.document_element(document) {
         Ok(Some(e)) => e,
         Ok(None) => return Ok(tree),
@@ -640,6 +648,8 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
             b.col_span = col_span;
             b.row_span = row_span;
             b.replaced = replaced;
+            let rtl = b.style.rtl;
+            b.style.decor.load(e, &mut *self.images, rtl);
         }
         if replaced.is_some() {
             return Ok(id);
@@ -1016,13 +1026,36 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
         out
     }
 
-    /// A list item's marker: its text from `list-style-type`, inside or outside.
+    /// A list item's marker: the image of `list-style-image` where it has a valid one, else its text from
+    /// `list-style-type` (CSS Lists 3 §3.1), inside or outside.
     fn marker(&mut self, item: BoxId, e: NodeId, style: &BoxStyle, ordinal: i64) -> Result<(), TreeError> {
+        let mut s = anonymous_style(style, Display::Inline);
+        match crate::decor::marker_image(&style.list_style_image, e, &mut *self.images, style.rtl) {
+            crate::decor::MarkerImage::Natural(image, w, h) => {
+                // An inline replaced box of the image's natural size.
+                let id = self.new_box(Content::Marker { element: e }, s, Some(e))?;
+                if let Some(b) = self.tree.boxes.get_mut(id) {
+                    b.replaced = Some(Replaced { width: Some(w), height: Some(h), image: Some(image), svg: None, ratio: None });
+                }
+                self.tree.attach(item, id);
+                return Ok(());
+            }
+            crate::decor::MarkerImage::Sized(layer) => {
+                // An image with no natural size takes the default object size, 1em square, which it fills.
+                s.display = Display::InlineBlock;
+                s.width = Len::Fixed(style.font_size);
+                s.height = Len::Fixed(style.font_size);
+                s.decor.layers.push(layer);
+                let id = self.new_box(Content::Marker { element: e }, s, Some(e))?;
+                self.tree.attach(item, id);
+                return Ok(());
+            }
+            crate::decor::MarkerImage::None | crate::decor::MarkerImage::Failed => {}
+        }
         let text = crate::lists::marker_text(&style.list_style_type, ordinal);
         if text.len() == 0 {
             return Ok(());
         }
-        let mut s = anonymous_style(style, Display::Inline);
         // Markers are not decorated by their item (CSS Lists 3) and keep their spaces.
         s.white_space = crate::style::WhiteSpace { collapse: false, keep_breaks: false, wrap: false, hang: false };
         let id = self.new_box(Content::Marker { element: e }, s.clone(), Some(e))?;
@@ -1035,36 +1068,60 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
     /// Whether `e` is a replaced element, and its natural size.
     fn replaced(&mut self, e: NodeId, style: &BoxStyle) -> Option<Replaced> {
         let node = self.dom.node(e).ok()?;
+        // `content` of one image makes any element a replaced element showing it (CSS Content 3 §2).
+        if let Some((id, w, h)) = crate::decor::content_image(&style.content, e, &mut *self.images) {
+            return Some(Replaced { width: Some(w), height: Some(h), image: Some(id), svg: None, ratio: None });
+        }
         if node.is_html_element(b"img") {
             let src = match self.dom.attribute_value(e, b"src") {
                 Ok(Some(v)) => Some(text::from_dom(&v)),
                 _ => None,
             };
-            let loaded = match src {
-                Some(url) => self.images.image(e, &url),
+            let srcset = match self.dom.attribute_value(e, b"srcset") {
+                Ok(Some(v)) => text::from_dom(&v),
+                _ => Vec::new(),
+            };
+            // The source a 1 dppx display shows (HTML §4.8.4.3): a srcset density candidate, else src at 1x.
+            let (url, density) = match srcset_choice(&srcset, src) {
+                Some(c) => (Some(c.0), c.1),
+                None => (None, 1000000),
+            };
+            let loaded = match url {
+                Some(u) => self.images.image(e, &u),
                 None => None,
             };
             let _ = style;
             return Some(match loaded {
                 Some((id, w, h)) => Replaced {
-                    width: Some(geom::clamp(w as i64 * 64)),
-                    height: Some(geom::clamp(h as i64 * 64)),
+                    width: Some(geom::clamp(geom::wide(w).saturating_mul(64).saturating_mul(1000000) / density.max(1))),
+                    height: Some(geom::clamp(geom::wide(h).saturating_mul(64).saturating_mul(1000000) / density.max(1))),
                     image: Some(id),
+                    svg: None,
+                    ratio: None,
                 },
-                None => Replaced { width: None, height: None, image: None },
+                None => Replaced { width: None, height: None, image: None, svg: None, ratio: None },
             });
+        }
+        if svg::is_svg(self.dom, e, b"svg") {
+            // An outer svg element: its size from its width and height attributes (SVG 2 §8.2), its content a scene.
+            let (w, h, ratio) = svg::natural(self.dom, e);
+            let mut b = svg::Builder { dom: self.dom, styles: &mut *self.styles, state: &self.state, metrics: &mut *self.metrics, items: Vec::new() };
+            let scene = b.scene(e);
+            self.tree.svgs.push(scene);
+            let index = self.tree.svgs.len() - 1;
+            return Some(Replaced { width: svg_units(w), height: svg_units(h), image: None, svg: Some(index), ratio });
         }
         if node.is_html_element(b"canvas") {
             // A canvas's natural size is its width and height attributes, 300 × 150 by default (HTML §4.12.5).
             let w = self.attr_int(e, b"width").unwrap_or(300);
             let h = self.attr_int(e, b"height").unwrap_or(150);
-            return Some(Replaced { width: Some(geom::clamp(w.saturating_mul(64))), height: Some(geom::clamp(h.saturating_mul(64))), image: None });
+            return Some(Replaced { width: Some(geom::clamp(w.saturating_mul(64))), height: Some(geom::clamp(h.saturating_mul(64))), image: None, svg: None, ratio: None });
         }
         if node.is_html_element(b"iframe") || node.is_html_element(b"embed") || node.is_html_element(b"object")
             || node.is_html_element(b"video")
         {
             // Out of profile content (§2); its box keeps the default object size, 300 × 150.
-            return Some(Replaced { width: Some(300 * 64), height: Some(150 * 64), image: None });
+            return Some(Replaced { width: Some(300 * 64), height: Some(150 * 64), image: None, svg: None, ratio: None });
         }
         None
     }
@@ -1075,6 +1132,93 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
             _ => None,
         }
     }
+}
+
+/// The candidate of an `img`'s `srcset` (and its `src`, a 1x candidate) that a display of 1 dppx shows: of the
+/// density candidates (HTML §4.8.4.3.10; width descriptors need `sizes`, which Flint does not take), the one of the
+/// lowest density at least 1x, else of the highest; with its density in millionths.
+fn srcset_choice(srcset: &[u32], src: Option<Text>) -> Option<(Text, i64)> {
+    let mut best: Option<(Text, i64)> = None;
+    let n = srcset.len();
+    let mut i: usize = 0;
+    let mut fuel = n.saturating_add(1);
+    while i < n && fuel > 0 {
+        fuel -= 1;
+        // Separators, then the URL up to white space.
+        while i < n && (is_html_space(srcset[i]) || srcset[i] == 0x2C) {
+            i += 1;
+        }
+        let mut url: Text = Vec::new();
+        while i < n && !is_html_space(srcset[i]) {
+            url.push(srcset[i]);
+            i += 1;
+        }
+        let mut descriptor: Text = Vec::new();
+        if url.last() == Some(&0x2C) {
+            while url.last() == Some(&0x2C) {
+                url.pop();
+            }
+        } else {
+            while i < n && srcset[i] != 0x2C {
+                descriptor.push(srcset[i]);
+                i += 1;
+            }
+        }
+        if url.len() == 0 {
+            continue;
+        }
+        let d = text::trim(&descriptor);
+        if d.len() == 0 {
+            consider(&mut best, url, 1000000);
+        } else if d.last() == Some(&0x78) {
+            let mut number: Vec<u8> = Vec::new();
+            let mut k: usize = 0;
+            while k.saturating_add(1) < d.len() {
+                number.push(if d[k] < 128 { d[k] as u8 } else { b'?' });
+                k += 1;
+            }
+            if let Some((v, end)) = svg::number(&number, 0) {
+                if end == number.len() {
+                    consider(&mut best, url, space_micros(v));
+                }
+            }
+        }
+    }
+    if let Some(s) = src {
+        if s.len() > 0 {
+            consider(&mut best, s, 1000000);
+        }
+    }
+    best
+}
+
+/// Takes candidate `url` of density `d` (millionths) if it is better than `best` for a display of 1 dppx.
+fn consider(best: &mut Option<(Text, i64)>, url: Text, d: i64) {
+    if d <= 0 {
+        return;
+    }
+    let better = match best {
+        None => true,
+        Some((_, b)) => if *b >= 1000000 { d >= 1000000 && d < *b } else { d > *b },
+    };
+    if better {
+        *best = Some((url, d));
+    }
+}
+
+fn is_html_space(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D
+}
+
+/// A fixed-point number as millionths.
+fn space_micros(v: i64) -> i64 {
+    css::space::to_num(v).micros
+}
+
+/// A length in fixed-point px as layout units.
+fn svg_units(v: Option<i64>) -> Option<i32> {
+    let px = v?;
+    Some(geom::clamp(px.saturating_mul(64) / 4294967296))
 }
 
 /// Whether a box is a block container whose inline content lays out in lines: its children are inline-level.

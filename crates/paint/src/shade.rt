@@ -1,0 +1,612 @@
+//! Shaders: what fills a path where a flat color does not (CSS Images 3 and 4, CSS Backgrounds 3). A gradient is a
+//! line, ellipse or angle that gives each point a position, and a list of color stops between which the color is
+//! interpolated: linearly in sRGB, or, for a segment interpolated in another space or bent by a hint, in that space
+//! at the point's own position; an image is a decoded bitmap. Either is drawn in a tile that
+//! repeats, or not, along each axis, as a background layer's image is.
+//!
+//! Geometry is in layout units (1/64 px) of the surface being drawn; a shader is evaluated at each pixel's center.
+
+use crate::color::Rgba;
+use css::color::Space;
+use css::mix::Mixable;
+use css::space::{self, ONE};
+use layout::geom;
+use layout::svg::Affine;
+use std::vec::Vec;
+
+/// The most color stops a gradient keeps, interpolation's added stops included.
+pub const MAX_STOPS: usize = 65536;
+
+/// A decoded image: `width × height` premultiplied RGBA8 pixels, row by row.
+#[derive(Clone, Drop)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl Image {
+    /// The pixel at `(x, y)`, transparent outside the image.
+    pub fn get(&self, x: i64, y: i64) -> Rgba {
+        if x < 0 || y < 0 {
+            return Rgba::TRANSPARENT;
+        }
+        let (ux, uy) = (x as u64, y as u64);
+        if ux >= self.width as u64 || uy >= self.height as u64 {
+            return Rgba::TRANSPARENT;
+        }
+        let i = (uy as usize).saturating_mul(self.width).saturating_add(ux as usize).saturating_mul(4);
+        match (self.data.get(i), self.data.get(i.saturating_add(1)), self.data.get(i.saturating_add(2)), self.data.get(i.saturating_add(3))) {
+            (Some(&r), Some(&g), Some(&b), Some(&a)) => Rgba { r: r.min(a), g: g.min(a), b: b.min(a), a },
+            _ => Rgba::TRANSPARENT,
+        }
+    }
+}
+
+/// A color stop: a position along the gradient, in fixed point (`space::ONE` is the gradient's end), and a color.
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub at: i64,
+    pub color: Rgba,
+    /// How the segment that ends at this stop runs, if not straight from the previous stop's color to this one's.
+    pub curve: Option<Curve>,
+}
+
+/// A segment interpolated in a space other than sRGB, or bent by a hint (CSS Images 4 §3.5.3, CSS Color 4 §12): its
+/// ends in that space, paired for interpolation, and the hint as a fraction of the segment.
+#[derive(Clone, Copy)]
+pub struct Curve {
+    pub from: Mixable,
+    pub to: Mixable,
+    pub space: Space,
+    pub hint: Option<i64>,
+}
+
+impl Curve {
+    /// The color a fraction `t` of the way along the segment.
+    pub fn at(&self, t: i64) -> Rgba {
+        between(&self.from, &self.to, weight(t, self.hint), self.space)
+    }
+}
+
+/// The color a fraction `w` of the way from `a` to `b`, interpolated in `s`, as paint draws it.
+pub fn between(a: &Mixable, b: &Mixable, w: i64, s: Space) -> Rgba {
+    let m = css::mix::between(a, b, w, s);
+    let srgb = space::gamut_map(s, m.c);
+    Rgba::straight(unit_byte(srgb[0]), unit_byte(srgb[1]), unit_byte(srgb[2]), unit_byte(m.alpha))
+}
+
+/// A component 0–1 as a byte, clipped.
+fn unit_byte(v: i64) -> u8 {
+    let scaled = v.max(0).min(ONE).saturating_mul(255).saturating_add(ONE / 2) / ONE;
+    if scaled > 255 { 255 } else if scaled < 0 { 0 } else { scaled as u8 }
+}
+
+/// How far the color is toward the next stop a fraction `t` of the way there, given a hint `h` (a fraction of the
+/// segment): t^(log 0.5 / log h) (CSS Images 4 §3.5.3); `t` itself without a hint.
+pub fn weight(t: i64, h: Option<i64>) -> i64 {
+    let Some(hint) = h else { return t };
+    if hint <= 0 {
+        return ONE;
+    }
+    if hint >= ONE {
+        return 0;
+    }
+    if t <= 0 {
+        return 0;
+    }
+    // log 0.5 / log h = −1 / log₂ h.
+    let lh = space::log2(hint);
+    if lh == 0 {
+        return t;
+    }
+    let exponent = space::div(0i64.saturating_sub(ONE), lh);
+    space::exp2(space::mul(exponent, space::log2(t)))
+}
+
+/// Where a point lies along a gradient.
+#[derive(Clone, Copy)]
+pub enum Shape {
+    /// From `(x0, y0)` at 0 to `(x1, y1)` at 1, constant across that line.
+    Linear { x0: i64, y0: i64, x1: i64, y1: i64 },
+    /// 0 at the center `(cx, cy)`, 1 on the ellipse of radii `rx` and `ry`.
+    Radial { cx: i64, cy: i64, rx: i64, ry: i64 },
+    /// An SVG linear gradient (SVG 2 §14.2): `inverse` maps the tile's layout units to the gradient's own space
+    /// (fixed point), where it runs from `(x1, y1)` at 0 to `(x2, y2)` at 1, constant across that line.
+    SvgLinear { inverse: [i64; 6], x1: i64, y1: i64, x2: i64, y2: i64 },
+    /// An SVG radial gradient (SVG 2 §14.3), in its own space as `SvgLinear`'s: 0 at the focal point `(fx, fy)`,
+    /// which lies inside the circle about `(cx, cy)` of radius `r`, and 1 on that circle.
+    SvgRadial { inverse: [i64; 6], cx: i64, cy: i64, r: i64, fx: i64, fy: i64 },
+    /// The angle around `(cx, cy)` from `start` degrees (fixed point) clockwise from up, as a fraction of a turn.
+    Conic { cx: i64, cy: i64, start: i64 },
+}
+
+#[derive(Clone, Drop)]
+pub struct Gradient {
+    pub shape: Shape,
+    /// The stops, in increasing position; at least one.
+    pub stops: Vec<Stop>,
+    /// Whether the stops repeat beyond the first and last, as `repeating-*-gradient()`s do.
+    pub repeating: bool,
+    /// Whether, repeating, every other period runs backwards (SVG's `spreadMethod="reflect"`).
+    pub reflect: bool,
+}
+
+/// A tile: where the image or gradient is drawn, and how it repeats. Lengths in layout units.
+#[derive(Clone, Copy)]
+pub struct Tile {
+    /// The top left of one tile.
+    pub x: i64,
+    pub y: i64,
+    /// The tile's size.
+    pub width: i64,
+    pub height: i64,
+    /// The step from one tile to the next along each axis when it repeats (its size, plus the gap that
+    /// `background-repeat: space` puts between tiles).
+    pub step_x: i64,
+    pub step_y: i64,
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+}
+
+/// What a shader draws in its tile.
+#[derive(Clone, Drop)]
+pub enum Source {
+    /// A gradient whose geometry is relative to the tile's top left.
+    Gradient(Gradient),
+    /// The list's image `image`, scaled to fill the tile, mirrored left to right if `flip`.
+    Image { image: usize, flip: bool },
+    /// A `cross-fade()` (CSS Images 4 §4): each part scaled to fill the tile, averaged in premultiplied sRGB by its
+    /// weight (millionths); weights summing to less than one leave the rest transparent.
+    Fade(Vec<FadeItem>),
+}
+
+/// One part of a `Source::Fade`, and its weight in millionths.
+#[derive(Clone, Drop)]
+pub struct FadeItem {
+    pub part: FadePart,
+    pub weight: i64,
+}
+
+#[derive(Clone, Drop)]
+pub enum FadePart {
+    Gradient(Gradient),
+    Image { image: usize },
+    Color(Rgba),
+}
+
+#[derive(Clone, Drop)]
+pub struct Shader {
+    pub source: Source,
+    pub tile: Tile,
+    /// The part of the source each tile shows; the whole source if None.
+    pub crop: Option<Crop>,
+}
+
+/// A part of a source: the rectangle `x, y, w, h` of the whole source, which is `full_w × full_h`, in layout units.
+/// A tile shows that rectangle scaled to fill it (a border image's slice, CSS Backgrounds 3 §6.5).
+#[derive(Clone, Copy)]
+pub struct Crop {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub full_w: i64,
+    pub full_h: i64,
+}
+
+/// What a fill puts on each pixel it covers.
+#[derive(Clone, Copy)]
+pub enum Paint<'a> {
+    Solid(Rgba),
+    Shaded { shader: &'a Shader, images: &'a [Image], dx: i64, dy: i64 },
+    /// An image seen through an affine map from the surface's pixels to the image's (fixed point), shown within
+    /// the image's rectangle `source` (x0, y0, x1, y1, fixed point) only, at `alpha` / 255: Canvas's `drawImage`.
+    Mapped { image: &'a Image, inverse: Affine, source: (i64, i64, i64, i64), alpha: u8 },
+}
+
+/// The channels of `a` and `b` mixed by `f` / 2³² (0 is `a`, 2³² is `b`).
+fn mix(a: Rgba, b: Rgba, f: i64) -> Rgba {
+    let w = if f < 0 { 0 } else if f > space::ONE { space::ONE } else { f };
+    Rgba { r: mix_channel(a.r, b.r, w), g: mix_channel(a.g, b.g, w), b: mix_channel(a.b, b.b, w), a: mix_channel(a.a, b.a, w) }
+}
+
+fn mix_channel(x: u8, y: u8, w: i64) -> u8 {
+    // x + (y − x) · w, rounded to nearest.
+    let d = (y as i64) - (x as i64);
+    let v = (x as i64).saturating_mul(space::ONE).saturating_add(d.saturating_mul(w)).saturating_add(space::ONE / 2) / space::ONE;
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+impl Gradient {
+    /// The color at position `t` (fixed point).
+    pub fn color_at(&self, t: i64) -> Rgba {
+        let n = self.stops.len();
+        let (first, last) = match (self.stops.first(), self.stops.last()) {
+            (Some(f), Some(l)) => (*f, *l),
+            _ => return Rgba::TRANSPARENT,
+        };
+        let mut at = t;
+        // A repeating gradient spans a distance: gradient() makes one whose stops lie at one position a solid one.
+        let period = last.at.saturating_sub(first.at);
+        if self.repeating && period > 0 {
+            let off = at.saturating_sub(first.at);
+            let into = if self.reflect {
+                let m = off.rem_euclid(period.saturating_mul(2));
+                if m > period { period.saturating_mul(2).saturating_sub(m) } else { m }
+            } else {
+                off.rem_euclid(period)
+            };
+            at = first.at.saturating_add(into);
+        }
+        if at <= first.at {
+            return first.color;
+        }
+        if at >= last.at {
+            return last.color;
+        }
+        // The last stop at or before `at`, by halving.
+        let mut lo: usize = 0;
+        let mut hi: usize = n.saturating_sub(1);
+        let mut fuel: usize = 64;
+        while lo.saturating_add(1) < hi && fuel > 0 {
+            fuel -= 1;
+            let mid = lo + (hi - lo) / 2;
+            match self.stops.get(mid) {
+                Some(s) => {
+                    if s.at <= at {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                None => break,
+            }
+        }
+        match (self.stops.get(lo), self.stops.get(hi)) {
+            (Some(a), Some(b)) => {
+                let span = b.at.saturating_sub(a.at);
+                if span <= 0 {
+                    b.color
+                } else {
+                    let t = space::div(at.saturating_sub(a.at), span);
+                    match &b.curve {
+                        Some(c) => c.at(t),
+                        None => mix(a.color, b.color, t),
+                    }
+                }
+            }
+            _ => last.color,
+        }
+    }
+
+    /// The position of the point `(x, y)` along the gradient.
+    pub fn position(&self, x: i64, y: i64) -> i64 {
+        match self.shape {
+            Shape::Linear { x0, y0, x1, y1 } => {
+                let (dx, dy) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+                let length2 = (dx as i128).saturating_mul(dx as i128).saturating_add((dy as i128).saturating_mul(dy as i128));
+                if length2 <= 0 {
+                    return 0;
+                }
+                let along = (x.saturating_sub(x0) as i128).saturating_mul(dx as i128);
+                let across = (y.saturating_sub(y0) as i128).saturating_mul(dy as i128);
+                narrow(along.saturating_add(across).saturating_mul(space::ONE as i128) / length2)
+            }
+            Shape::Radial { cx, cy, rx, ry } => {
+                if rx <= 0 || ry <= 0 {
+                    return space::ONE;
+                }
+                let u = space::div(x.saturating_sub(cx), rx);
+                let v = space::div(y.saturating_sub(cy), ry);
+                space::sqrt(space::mul(u, u).saturating_add(space::mul(v, v)))
+            }
+            Shape::SvgLinear { inverse, x1, y1, x2, y2 } => {
+                let (gx, gy) = mapped(&inverse, x, y);
+                let (dx, dy) = (x2.saturating_sub(x1), y2.saturating_sub(y1));
+                let length2 = space::mul(dx, dx).saturating_add(space::mul(dy, dy));
+                // A gradient vector of no length paints its last stop's color (SVG 2 §14.2.2).
+                if length2 <= 0 {
+                    return space::ONE;
+                }
+                let along = space::mul(gx.saturating_sub(x1), dx).saturating_add(space::mul(gy.saturating_sub(y1), dy));
+                space::div(along, length2)
+            }
+            Shape::SvgRadial { inverse, cx, cy, r, fx, fy } => {
+                let (gx, gy) = mapped(&inverse, x, y);
+                focal_position(gx.saturating_sub(fx), gy.saturating_sub(fy), cx.saturating_sub(fx), cy.saturating_sub(fy), r)
+            }
+            Shape::Conic { cx, cy, start } => {
+                // Clockwise from up: atan2 of (x, −y) measured from the x axis is the angle from up.
+                let angle = space::atan2(x.saturating_sub(cx), cy.saturating_sub(y));
+                let turned = space::normalize_hue(angle.saturating_sub(start));
+                turned / 360
+            }
+        }
+    }
+}
+
+/// The point `(x, y)` of a tile, in layout units, in a gradient's own space through `inverse`.
+fn mapped(inverse: &[i64; 6], x: i64, y: i64) -> (i64, i64) {
+    let (fx, fy) = (x.saturating_mul(space::ONE), y.saturating_mul(space::ONE));
+    (
+        space::mul(inverse[0], fx).saturating_add(space::mul(inverse[2], fy)).saturating_add(inverse[4]),
+        space::mul(inverse[1], fx).saturating_add(space::mul(inverse[3], fy)).saturating_add(inverse[5]),
+    )
+}
+
+/// Where a point lies along a focal radial gradient: the t for which it is on the circle about f + t·d of radius
+/// t·r, with q its offset from the focal point f and d the center's (fixed point). The focal point lies inside the
+/// circle, so |d| < r and the larger root of (|d|² − r²)t² − 2(q·d)t + |q|² = 0 is the one at or beyond 0.
+fn focal_position(qx: i64, qy: i64, dx: i64, dy: i64, r: i64) -> i64 {
+    if r <= 0 {
+        return space::ONE;
+    }
+    // In i128 at 32 fraction bits, products at 64.
+    let (qx, qy, dx, dy, r) = (qx as i128, qy as i128, dx as i128, dy as i128, r as i128);
+    let a = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).saturating_sub(r.saturating_mul(r));
+    let b = qx.saturating_mul(dx).saturating_add(qy.saturating_mul(dy));
+    let c = qx.saturating_mul(qx).saturating_add(qy.saturating_mul(qy));
+    if a >= 0 {
+        return space::ONE;
+    }
+    // t = (b − √(b² − a·c)) / a, with a < 0 and c ≥ 0, so b² − a·c ≥ 0; at 64 fraction bits, √ gives 32.
+    let disc = (b >> 32).saturating_mul(b >> 32).saturating_sub((a >> 32).saturating_mul(c >> 32));
+    let root = isqrt(if disc > 0 { disc } else { 0 });
+    let num = (b >> 32).saturating_sub(root);
+    let den = a >> 32;
+    if den == 0 {
+        return space::ONE;
+    }
+    match num.saturating_mul(space::ONE as i128).checked_div(den) {
+        Some(t) => narrow(t),
+        None => space::ONE,
+    }
+}
+
+/// The integer square root of `v`, rounded down.
+fn isqrt(v: i128) -> i128 {
+    if v <= 0 {
+        return 0;
+    }
+    // Newton's method from above.
+    let mut x: i128 = v;
+    let mut y: i128 = (x.saturating_add(1)) / 2;
+    let mut fuel: usize = 128;
+    while y < x && fuel > 0 {
+        fuel -= 1;
+        x = y;
+        let Some(q) = v.checked_div(x) else { break };
+        y = (x.saturating_add(q)) / 2;
+    }
+    x
+}
+
+/// The mean of the stops' colors, each weighted equally.
+/// `d × to / from`, in i128; `d` if `from` is not positive.
+fn scaled(d: i64, to: i64, from: i64) -> i64 {
+    if from <= 0 {
+        return d;
+    }
+    narrow((d as i128).saturating_mul(to as i128) / (from as i128))
+}
+
+fn narrow(v: i128) -> i64 {
+    if v > 9223372036854775807 {
+        i64::MAX
+    } else if v < -9223372036854775808 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+impl Tile {
+    /// The point `(x, y)` in the coordinates of the tile it falls in, or None in a gap or outside a tile that does
+    /// not repeat.
+    pub fn locate(&self, x: i64, y: i64) -> Option<(i64, i64)> {
+        let u = axis(x.saturating_sub(self.x), self.width, self.step_x, self.repeat_x)?;
+        let v = axis(y.saturating_sub(self.y), self.height, self.step_y, self.repeat_y)?;
+        Some((u, v))
+    }
+}
+
+/// One axis of `Tile::locate`.
+fn axis(d: i64, size: i64, step: i64, repeat: bool) -> Option<i64> {
+    if size <= 0 {
+        return None;
+    }
+    let local = if repeat && step > 0 { d.rem_euclid(step) } else { d };
+    if local < 0 || local >= size { None } else { Some(local) }
+}
+
+/// Along which axes a shader's color changes where it shows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Varies {
+    /// Along both, or not known to stay along either.
+    Both,
+    /// Along x alone: within its tiles, every row has the same colors (a linear gradient across x).
+    XOnly,
+    /// Along y alone: within its tiles, a row is one color (a linear gradient down y).
+    YOnly,
+}
+
+impl Shader {
+    /// Along which axes the shader's color changes where it shows: a linear gradient whose line runs along one
+    /// axis changes along that axis alone; any other shader may change along both.
+    pub fn varies(&self) -> Varies {
+        match &self.source {
+            Source::Gradient(g) => match g.shape {
+                Shape::Linear { y0, y1, .. } if y0 == y1 => Varies::XOnly,
+                Shape::Linear { x0, x1, .. } if x0 == x1 => Varies::YOnly,
+                _ => Varies::Both,
+            },
+            _ => Varies::Both,
+        }
+    }
+
+    /// Whether the surface's pixel row `py`, offset by `dy` as `at`'s, lies within a tile along y.
+    pub fn shows_row(&self, py: i32, dy: i64) -> bool {
+        let y = geom::wide(py).saturating_mul(64).saturating_add(32).saturating_sub(dy);
+        axis(y.saturating_sub(self.tile.y), self.tile.height, self.tile.step_y, self.tile.repeat_y).is_some()
+    }
+
+    /// Whether the surface's pixel column `px`, offset by `dx` as `at`'s, lies within a tile along x.
+    pub fn shows_column(&self, px: i32, dx: i64) -> bool {
+        let x = geom::wide(px).saturating_mul(64).saturating_add(32).saturating_sub(dx);
+        axis(x.saturating_sub(self.tile.x), self.tile.width, self.tile.step_x, self.tile.repeat_x).is_some()
+    }
+}
+
+impl Shader {
+    /// The color at the center of the surface's pixel `(px, py)`, whose layout-unit coordinates are offset by
+    /// `(dx, dy)` from the shader's.
+    pub fn at(&self, images: &[Image], px: i32, py: i32, dx: i64, dy: i64) -> Rgba {
+        let x = geom::wide(px).saturating_mul(64).saturating_add(32).saturating_sub(dx);
+        let y = geom::wide(py).saturating_mul(64).saturating_add(32).saturating_sub(dy);
+        let Some((u, v)) = self.tile.locate(x, y) else { return Rgba::TRANSPARENT };
+        let u = match &self.source {
+            Source::Image { flip: true, .. } => self.tile.width.saturating_sub(u).saturating_sub(1),
+            _ => u,
+        };
+        // Within a crop, the point of the whole source that the tile's point shows.
+        let (u, v, w, h) = match self.crop {
+            Some(c) => (
+                c.x.saturating_add(scaled(u, c.w, self.tile.width)),
+                c.y.saturating_add(scaled(v, c.h, self.tile.height)),
+                c.full_w,
+                c.full_h,
+            ),
+            None => (u, v, self.tile.width, self.tile.height),
+        };
+        match &self.source {
+            Source::Gradient(g) => g.color_at(g.position(u, v)),
+            Source::Image { image, .. } => match images.get(*image) {
+                Some(img) => sample(img, u, v, w, h),
+                None => Rgba::TRANSPARENT,
+            },
+            Source::Fade(items) => fade(items, images, u, v, w, h),
+        }
+    }
+}
+
+/// A cross-fade's color at `(u, v)` of a tile `w × h`: its parts' premultiplied colors averaged by weight.
+fn fade(items: &[FadeItem], images: &[Image], u: i64, v: i64, w: i64, h: i64) -> Rgba {
+    let mut sum: [i64; 4] = [0; 4];
+    for item in items.iter() {
+        let c = match &item.part {
+            FadePart::Gradient(g) => g.color_at(g.position(u, v)),
+            FadePart::Image { image } => match images.get(*image) {
+                Some(img) => sample(img, u, v, w, h),
+                None => Rgba::TRANSPARENT,
+            },
+            FadePart::Color(c) => *c,
+        };
+        let wt = item.weight.max(0).min(1000000);
+        sum[0] = sum[0].saturating_add((c.r as i64).saturating_mul(wt));
+        sum[1] = sum[1].saturating_add((c.g as i64).saturating_mul(wt));
+        sum[2] = sum[2].saturating_add((c.b as i64).saturating_mul(wt));
+        sum[3] = sum[3].saturating_add((c.a as i64).saturating_mul(wt));
+    }
+    let a = channel(sum[3]);
+    Rgba { r: channel(sum[0]).min(a), g: channel(sum[1]).min(a), b: channel(sum[2]).min(a), a }
+}
+
+/// A weighted sum (in millionths) as a channel, rounded.
+fn channel(sum: i64) -> u8 {
+    let v = sum.saturating_add(500000) / 1000000;
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+/// The image's color at `(u, v)` of a tile `w × h` it is scaled to fill, interpolated bilinearly between the four
+/// nearest pixel centers; edges extend the nearest pixel.
+fn sample(img: &Image, u: i64, v: i64, w: i64, h: i64) -> Rgba {
+    if w <= 0 || h <= 0 || img.width == 0 || img.height == 0 {
+        return Rgba::TRANSPARENT;
+    }
+    let (iw, ih) = (dimension(img.width), dimension(img.height));
+    // The point in image pixels, in 1/256ths, less half a pixel, so that pixel centers fall on whole numbers.
+    let sx = scale_to(u, iw, w);
+    let sy = scale_to(v, ih, h);
+    let (fx, fy) = (sx.saturating_sub(128), sy.saturating_sub(128));
+    let (x0, y0) = (fx.div_euclid(256), fy.div_euclid(256));
+    let (ax, ay) = (fx.rem_euclid(256), fy.rem_euclid(256));
+    let (xa, xb) = (clamp_index(x0, iw), clamp_index(x0.saturating_add(1), iw));
+    let (ya, yb) = (clamp_index(y0, ih), clamp_index(y0.saturating_add(1), ih));
+    // On a pixel center a weight is zero, and mixing by zero gives the first color exactly: an image drawn at its
+    // natural size on whole pixels is its pixels, unmixed.
+    if ay == 0 {
+        if ax == 0 {
+            return img.get(xa, ya);
+        }
+        return mix(img.get(xa, ya), img.get(xb, ya), ax.saturating_mul(space::ONE / 256));
+    }
+    if ax == 0 {
+        return mix(img.get(xa, ya), img.get(xa, yb), ay.saturating_mul(space::ONE / 256));
+    }
+    let top = mix(img.get(xa, ya), img.get(xb, ya), ax.saturating_mul(space::ONE / 256));
+    let bottom = mix(img.get(xa, yb), img.get(xb, yb), ax.saturating_mul(space::ONE / 256));
+    mix(top, bottom, ay.saturating_mul(space::ONE / 256))
+}
+
+/// `t · n · 256 / d` (d > 0), toward zero: a tile coordinate as a point in image pixels, in 1/256ths. In 64 bits
+/// when the product fits, as it does for any tile and image a page holds, else in 128; the quotient is the same.
+fn scale_to(t: i64, n: i64, d: i64) -> i64 {
+    match t.checked_mul(n.saturating_mul(256)) {
+        Some(p) => match p.checked_div(d) {
+            Some(q) => q,
+            None => 0,
+        },
+        None => match (t as i128).saturating_mul((n as i128).saturating_mul(256)).checked_div(d as i128) {
+            Some(q) => narrow(q),
+            None => 0,
+        },
+    }
+}
+
+/// An image side as a 64-bit number, at most 2³⁰.
+fn dimension(n: usize) -> i64 {
+    if n > 1073741824 { 1073741824 } else { n as i64 }
+}
+
+fn clamp_index(i: i64, n: i64) -> i64 {
+    if i < 0 { 0 } else if i >= n { n.saturating_sub(1) } else { i }
+}
+
+impl<'a> Paint<'a> {
+    /// The color at the surface's pixel `(px, py)`.
+    pub fn at(&self, px: i32, py: i32) -> Rgba {
+        match self {
+            Paint::Solid(c) => *c,
+            Paint::Shaded { shader, images, dx, dy } => shader.at(images, px, py, *dx, *dy),
+            Paint::Mapped { image, inverse, source, alpha } => {
+                // The pixel's center.
+                let (cx, cy) = (geom::wide(px).saturating_mul(space::ONE).saturating_add(space::ONE / 2), geom::wide(py).saturating_mul(space::ONE).saturating_add(space::ONE / 2));
+                let u = space::mul(inverse[0], cx).saturating_add(space::mul(inverse[2], cy)).saturating_add(inverse[4]);
+                let v = space::mul(inverse[1], cx).saturating_add(space::mul(inverse[3], cy)).saturating_add(inverse[5]);
+                let (x0, y0, x1, y1) = *source;
+                if u < x0 || v < y0 || u >= x1 || v >= y1 {
+                    return Rgba::TRANSPARENT;
+                }
+                let (w, h) = (dimension(image.width).saturating_mul(space::ONE), dimension(image.height).saturating_mul(space::ONE));
+                let c = sample(image, u, v, w, h);
+                if *alpha == 255 { c } else { c.scale(*alpha) }
+            }
+        }
+    }
+
+    /// Whether the paint draws nothing.
+    pub fn is_clear(&self) -> bool {
+        match self {
+            Paint::Solid(c) => c.a == 0,
+            Paint::Shaded { .. } | Paint::Mapped { .. } => false,
+        }
+    }
+}
+
+/// Stops for a gradient: `Vec` with a capacity bound.
+pub fn push_stop(stops: &mut Vec<Stop>, s: Stop) {
+    if stops.len() < MAX_STOPS {
+        stops.push(s);
+    }
+}

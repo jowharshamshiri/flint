@@ -3,12 +3,13 @@
 //! Items are in layout units and in the coordinates of the page; rendering moves them by the scroll offset it is
 //! given. Clips nest, each inside the one before; a layer is an isolated group, drawn apart and composited with
 //! its opacity when it is popped. Box edges snap to device pixels as browsers snap them; paths and masks are
-//! antialiased.
+//! antialiased; a shader gives a fill its color pixel by pixel.
 
 use crate::color::Rgba;
 use layout::geom::{self, Pixels, Rect};
 use layout::text::GlyphMask;
 use crate::path::{Path, Rule};
+use crate::shade::{Image, Paint, Shader};
 use crate::surface::{side, SizeError, Surface};
 use std::vec::Vec;
 
@@ -22,6 +23,11 @@ pub enum Item {
     Rect { rect: Rect, color: Rgba },
     /// The list's path `path`, filled with a color by `rule`.
     Path { path: usize, rule: Rule, color: Rgba },
+    /// The list's path `path`, filled by `rule` with the list's shader `shader` (a gradient or an image).
+    Fill { path: usize, rule: Rule, shader: usize },
+    /// The list's shader `shader` drawn through the list's mask `mask` (its top left at the page's device pixel
+    /// `(left, top)` of the mask): `background-clip: text`.
+    MaskedFill { mask: usize, shader: usize },
     /// The list's mask `mask`, drawn in a color with its pen position at device pixel `(x, y)` of the page: its top
     /// left is at `(x + left, y + top)`.
     Mask { x: i32, y: i32, mask: usize, color: Rgba },
@@ -34,12 +40,14 @@ pub enum Item {
     PopLayer,
 }
 
-/// A display list: its items and the paths and masks they name.
+/// A display list: its items and the paths, masks and shaders they name, and the images the shaders draw.
 #[derive(Clone, Drop)]
 pub struct DisplayList {
     pub items: Vec<Item>,
     pub paths: Vec<Path>,
     pub masks: Vec<GlyphMask>,
+    pub shaders: Vec<Shader>,
+    pub images: Vec<Image>,
 }
 
 /// Why a list could not be rendered.
@@ -57,7 +65,7 @@ pub enum RenderError {
 
 impl DisplayList {
     pub fn new() -> DisplayList {
-        DisplayList { items: Vec::new(), paths: Vec::new(), masks: Vec::new() }
+        DisplayList { items: Vec::new(), paths: Vec::new(), masks: Vec::new(), shaders: Vec::new(), images: Vec::new() }
     }
 
     pub fn rect(&mut self, rect: Rect, color: Rgba) {
@@ -73,10 +81,71 @@ impl DisplayList {
         }
     }
 
+    pub fn fill(&mut self, path: Path, rule: Rule, shader: Shader) {
+        self.items.push(Item::Fill { path: self.paths.len(), rule, shader: self.shaders.len() });
+        self.paths.push(path);
+        self.shaders.push(shader);
+    }
+
+    /// Draws `shader` through `mask`, whose `left` and `top` are page device pixels.
+    pub fn masked_fill(&mut self, mask: GlyphMask, shader: Shader) {
+        self.items.push(Item::MaskedFill { mask: self.masks.len(), shader: self.shaders.len() });
+        self.masks.push(mask);
+        self.shaders.push(shader);
+    }
+
+    /// Where the list ends now, for `split_from`: its items and paths.
+    pub fn mark(&self) -> (usize, usize) {
+        (self.items.len(), self.paths.len())
+    }
+
+    /// The solid fills (rectangles and paths) added since `mark`, moved into a list of their own; anything else added
+    /// since is dropped.
+    pub fn split_from(&mut self, mark: (usize, usize)) -> DisplayList {
+        let mut out = DisplayList::new();
+        let mut i = mark.0;
+        while i < self.items.len() {
+            match self.items.get(i) {
+                Some(Item::Rect { rect, color }) => out.rect(*rect, *color),
+                Some(Item::Path { path, rule, color }) => {
+                    if *path >= mark.1 {
+                        if let Some(p) = self.paths.get(*path) {
+                            out.path(p.clone(), *rule, *color);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.items.truncate(mark.0);
+        self.paths.truncate(mark.1);
+        out
+    }
+
+    /// Adds a decoded image for shaders to name, and gives its number.
+    pub fn image(&mut self, image: Image) -> usize {
+        self.images.push(image);
+        self.images.len() - 1
+    }
+
     pub fn mask(&mut self, x: i32, y: i32, mask: GlyphMask, color: Rgba) {
         if color.a != 0 {
             self.items.push(Item::Mask { x, y, mask: self.masks.len(), color });
             self.masks.push(mask);
+        }
+    }
+
+    /// Keeps a mask for `mask_at` to draw as often as it is named, and gives its number.
+    pub fn add_mask(&mut self, mask: GlyphMask) -> usize {
+        self.masks.push(mask);
+        self.masks.len() - 1
+    }
+
+    /// Draws the kept mask numbered `mask` at `(x, y)` in `color`.
+    pub fn mask_at(&mut self, x: i32, y: i32, mask: usize, color: Rgba) {
+        if color.a != 0 && mask < self.masks.len() {
+            self.items.push(Item::Mask { x, y, mask, color });
         }
     }
 
@@ -148,6 +217,18 @@ pub fn render(list: &DisplayList, target: &mut Surface, scroll_x: i32, scroll_y:
                 match list.paths.get(path) {
                     Some(p) => draw_path(target, &mut layers, scroll_x, scroll_y, p, &clip, rule, color),
                     None => return Err(RenderError::Malformed { item: index }),
+                }
+            }
+            Item::Fill { path, rule, shader } => {
+                match (list.paths.get(path), list.shaders.get(shader)) {
+                    (Some(p), Some(sh)) => draw_shaded(target, &mut layers, scroll_x, scroll_y, p, &clip, rule, sh, &list.images),
+                    _ => return Err(RenderError::Malformed { item: index }),
+                }
+            }
+            Item::MaskedFill { mask, shader } => {
+                match (list.masks.get(mask), list.shaders.get(shader)) {
+                    (Some(m), Some(sh)) => draw_masked(target, &mut layers, scroll_x, scroll_y, m, &clip, sh, &list.images),
+                    _ => return Err(RenderError::Malformed { item: index }),
                 }
             }
             Item::Mask { x, y, mask, color } => {
@@ -266,6 +347,40 @@ fn draw_path(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, pa
     let local = shifted(clip, ox, oy);
     let moved = path.translated(0i32.saturating_sub(ox.saturating_mul(64)), 0i32.saturating_sub(oy.saturating_mul(64)));
     moved.fill(s, &local, rule, color);
+}
+
+fn draw_shaded(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, path: &Path, clip: &Pixels, rule: Rule, shader: &Shader, images: &[Image]) {
+    let (s, ox, oy) = top(target, layers, sx, sy);
+    let local = shifted(clip, ox, oy);
+    let (dx, dy) = (0i64.saturating_sub(geom::wide(ox).saturating_mul(64)), 0i64.saturating_sub(geom::wide(oy).saturating_mul(64)));
+    let moved = path.translated(0i32.saturating_sub(ox.saturating_mul(64)), 0i32.saturating_sub(oy.saturating_mul(64)));
+    moved.fill_paint(s, &local, rule, &Paint::Shaded { shader, images, dx, dy });
+}
+
+fn draw_masked(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, mask: &GlyphMask, clip: &Pixels, shader: &Shader, images: &[Image]) {
+    let (s, ox, oy) = top(target, layers, sx, sy);
+    let (dx, dy) = (0i64.saturating_sub(geom::wide(ox).saturating_mul(64)), 0i64.saturating_sub(geom::wide(oy).saturating_mul(64)));
+    let (x, y) = (mask.left, mask.top);
+    let area = Pixels { x0: x, y0: y, x1: x.saturating_add(side(mask.width)), y1: y.saturating_add(side(mask.height)) }.intersect(clip);
+    let mut py = area.y0;
+    while py < area.y1 {
+        let mut px = area.x0;
+        while px < area.x1 {
+            let (row, col) = (py.saturating_sub(y), px.saturating_sub(x));
+            if row >= 0 && col >= 0 {
+                let i = (row as usize).saturating_mul(mask.width).saturating_add(col as usize);
+                if let Some(&a) = mask.alpha.get(i) {
+                    if a != 0 {
+                        let (lx, ly) = (px.saturating_sub(ox), py.saturating_sub(oy));
+                        let c = shader.at(images, lx, ly, dx, dy);
+                        s.blend(lx, ly, if a == 255 { c } else { c.scale(a) });
+                    }
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
 }
 
 fn draw_mask(target: &mut Surface, layers: &mut Vec<Layer>, sx: i32, sy: i32, mask: &GlyphMask, pen_x: i32, pen_y: i32, clip: &Pixels, color: Rgba) {

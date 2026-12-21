@@ -1,0 +1,798 @@
+//! Gradients (CSS Images 4 §3, CSS Color 4 §12): a gradient value drawn in a tile of a given size becomes a
+//! shader's gradient. Its geometry is resolved against the tile; its stops are placed as §3.5.3 fixes them up; and
+//! its colors are interpolated, premultiplied, in its color space, with its hue method and its hints, by stops
+//! added between the written ones wherever that interpolation is not linear in sRGB.
+
+use crate::color::Rgba;
+use crate::shade::{self, between, Curve, Gradient, Shape, Stop};
+use css::calc::{self, Resolve};
+use css::color::{Color, Space};
+use css::mix::{self, Hue, Mixable};
+use css::space::{self, Triple, ONE};
+use css::text::{self, Num, Text};
+use css::values::{self, Cv, Value};
+use std::vec::Vec;
+
+/// The most written stops and hints a gradient keeps.
+const MAX_WRITTEN: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Linear,
+    Radial,
+    Conic,
+}
+
+/// A color stop or hint as written: a stop's color (a hint has none), and its position in px (degrees for a
+/// conic gradient), in millionths, if it has one.
+#[derive(Clone, Drop)]
+struct Written {
+    color: Option<Color>,
+    at: Option<i64>,
+}
+
+/// One item of the gradient's arguments: the components between two commas.
+#[derive(Clone, Drop)]
+struct Group {
+    start: usize,
+    end: usize,
+}
+
+/// Length and percentage resolution: lengths are px already (computed values); a percentage is of `basis` px.
+fn resolve(v: &Value, c: &Cv, basis: Num) -> Option<Num> {
+    match c {
+        Cv::Dimension(n, u) => {
+            let f = values::canonical_factor(*u)?;
+            Some(n.mul(f))
+        }
+        Cv::Percentage(p) => Some(p.mul(basis).div(Num::of_int(100)).unwrap_or(Num::ZERO)),
+        Cv::Number { n, .. } => Some(*n),
+        Cv::Calc { root, .. } => {
+            let r = Resolve {
+                em: Num::ZERO,
+                rem: Num::ZERO,
+                ex: Num::ZERO,
+                ch: Num::ZERO,
+                lh: Num::ZERO,
+                rlh: Num::ZERO,
+                vw: Num::ZERO,
+                vh: Num::ZERO,
+                percent_of: Some(basis),
+                link_colors: [None, None, None],
+                sibling_index: Num::ZERO,
+                sibling_count: Num::ZERO,
+            };
+            let a = calc::evaluate(&v.calc, *root, &r, calc::DEPTH)?;
+            Some(a.value)
+        }
+        _ => None,
+    }
+}
+
+/// Component `i` of `v` resolved as `resolve` does; zero if it is not a length, percentage or number.
+fn resolve_at(v: &Value, i: usize, basis: Num) -> Num {
+    match v.parts.get(i) {
+        Some(c) => resolve(v, c, basis).unwrap_or(Num::ZERO),
+        None => Num::ZERO,
+    }
+}
+
+fn keyword(c: &Cv) -> Option<&Text> {
+    match c {
+        Cv::Keyword(k) => Some(k),
+        _ => None,
+    }
+}
+
+fn is_kw(c: Option<&Cv>, k: &[u8]) -> bool {
+    match c {
+        Some(Cv::Keyword(w)) => text::is(w, k),
+        _ => false,
+    }
+}
+
+/// A stop's color, with `currentcolor` as `current`, in the interpolation space.
+fn mixable(col: &Color, current: &Color, to: Space) -> Mixable {
+    let resolved = col.resolve(current);
+    mix::mixable(&resolved, to)
+}
+
+/// The arguments of the gradient function at the start of `image`, split at their commas.
+fn groups(image: &Value) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    let len = match image.parts.first() {
+        Some(Cv::Function { len, .. }) => *len,
+        _ => return out,
+    };
+    let end = len.saturating_add(1).min(image.parts.len());
+    let mut start: usize = 1;
+    let mut i: usize = 1;
+    // Components still inside a nested function.
+    let mut inside: usize = 0;
+    while i < end {
+        if inside > 0 {
+            inside -= 1;
+        } else {
+            match &image.parts[i] {
+                Cv::Comma => {
+                    if out.len() < MAX_WRITTEN {
+                        out.push(Group { start, end: i });
+                    }
+                    start = i + 1;
+                }
+                Cv::Function { len, .. } => inside = *len,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if out.len() < MAX_WRITTEN {
+        out.push(Group { start, end });
+    }
+    out
+}
+
+/// A position's two coordinates in a `w × h` box (px millionths), from its components (CSS Values 4 <position>).
+fn position(v: &Value, from: usize, to: usize, w: Num, h: Num) -> (Num, Num) {
+    // Up to four items, each a keyword or a length-percentage.
+    let mut x: Option<Num> = None;
+    let mut y: Option<Num> = None;
+    let count = to.saturating_sub(from);
+    if count <= 2 {
+        let a = v.parts.get(from);
+        let b = if count == 2 { v.parts.get(from + 1) } else { None };
+        // The vertical one first, when a keyword says so.
+        let swap = is_kw(a, b"top") || is_kw(a, b"bottom") || is_kw(b, b"left") || is_kw(b, b"right");
+        let (hx, vy) = if swap { (b, a) } else { (a, b) };
+        x = Some(axis_of(v, hx, w));
+        y = Some(axis_of(v, vy, h));
+    } else {
+        // Keywords, each with the offset that follows it.
+        let mut i = from;
+        let mut fuel: usize = 4;
+        while i < to && fuel > 0 {
+            fuel -= 1;
+            let k = v.parts.get(i);
+            let offset = match v.parts.get(i + 1) {
+                Some(c) => {
+                    if i + 1 < to && keyword(c).is_none() {
+                        Some(c)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let step = if offset.is_some() { 2 } else { 1 };
+            let horizontal = is_kw(k, b"left") || is_kw(k, b"right");
+            let vertical = is_kw(k, b"top") || is_kw(k, b"bottom");
+            let size = if horizontal || (!vertical && x.is_none()) { w } else { h };
+            let mut at = match offset {
+                Some(c) => resolve(v, c, size).unwrap_or(Num::ZERO),
+                None => Num::ZERO,
+            };
+            if is_kw(k, b"center") {
+                at = size.div(Num::of_int(2)).unwrap_or(Num::ZERO);
+            } else if is_kw(k, b"right") || is_kw(k, b"bottom") {
+                at = size.sub(at);
+            }
+            if horizontal || (!vertical && x.is_none()) {
+                x = Some(at);
+            } else {
+                y = Some(at);
+            }
+            i += step;
+        }
+    }
+    (x.unwrap_or(w.div(Num::of_int(2)).unwrap_or(Num::ZERO)), y.unwrap_or(h.div(Num::of_int(2)).unwrap_or(Num::ZERO)))
+}
+
+/// One axis of a one- or two-item position: a keyword or a length-percentage; the center when absent.
+fn axis_of(v: &Value, c: Option<&Cv>, size: Num) -> Num {
+    let middle = size.div(Num::of_int(2)).unwrap_or(Num::ZERO);
+    match c {
+        None => middle,
+        Some(Cv::Keyword(k)) => {
+            if text::is(k, b"left") || text::is(k, b"top") {
+                Num::ZERO
+            } else if text::is(k, b"right") || text::is(k, b"bottom") {
+                size
+            } else {
+                middle
+            }
+        }
+        Some(other) => resolve(v, other, size).unwrap_or(middle),
+    }
+}
+
+/// Px millionths as layout units (1/64 px), rounded toward zero.
+fn units(n: Num) -> i64 {
+    n.micros.saturating_mul(64) / 1000000
+}
+
+/// The gradient `image` (a gradient function and its arguments) in a tile of `w × h` layout units, with
+/// `currentcolor` as `current`; None if `image` is no gradient.
+pub fn gradient(image: &Value, w: i32, h: i32, current: &Color) -> Option<Gradient> {
+    let name = match image.parts.first() {
+        Some(Cv::Function { name, .. }) => text::copy(name),
+        _ => return None,
+    };
+    let kind = if text::contains(&name, &text::ascii(b"conic")) {
+        Kind::Conic
+    } else if text::contains(&name, &text::ascii(b"radial")) {
+        Kind::Radial
+    } else if text::contains(&name, &text::ascii(b"linear")) {
+        Kind::Linear
+    } else {
+        return None;
+    };
+    let repeating = text::contains(&name, &text::ascii(b"repeating"));
+    let wpx = Num::of_micros((w as i64).saturating_mul(1000000) / 64);
+    let hpx = Num::of_micros((h as i64).saturating_mul(1000000) / 64);
+    let all = groups(image);
+    if all.len() == 0 {
+        return None;
+    }
+    // The head: the first group, if it holds no color.
+    let first = &all[0];
+    let mut has_head = true;
+    let mut k = first.start;
+    while k < first.end {
+        if let Some(Cv::Color(_)) = image.parts.get(k) {
+            has_head = false;
+        }
+        k += 1;
+    }
+    if first.start >= first.end {
+        has_head = false;
+    }
+    let (head_start, head_end) = if has_head { (first.start, first.end) } else { (0, 0) };
+    // The interpolation method: `in`, a space, and a hue method (`longer hue`), before or after the geometry (CSS
+    // Images 4 §3: the two are joined by `||`); the geometry is the rest of the head.
+    let mut method: Option<Space> = None;
+    let mut hue = Hue::Shorter;
+    let (mut shape_start, mut shape_end) = (head_start, head_end);
+    let mut i = head_start;
+    while i < head_end {
+        if is_kw(image.parts.get(i), b"in") {
+            let mut end = i.saturating_add(1);
+            if let Some(Cv::Keyword(s)) = image.parts.get(end) {
+                method = mix::space_named(s);
+                end = end.saturating_add(1);
+            }
+            if let Some(Cv::Keyword(m)) = image.parts.get(end) {
+                if let Some(h) = mix::hue_named(m) {
+                    hue = h;
+                    end = end.saturating_add(2);
+                }
+            }
+            if i == head_start {
+                shape_start = end.min(head_end);
+            } else {
+                shape_end = i;
+            }
+            break;
+        }
+        i += 1;
+    }
+    // The geometry, and the length (px) or angle (degrees) that 100% of a stop position is.
+    let (shape, basis) = match kind {
+        Kind::Linear => linear_shape(image, shape_start, shape_end, wpx, hpx),
+        Kind::Radial => radial_shape(image, shape_start, shape_end, wpx, hpx),
+        Kind::Conic => conic_shape(image, shape_start, shape_end, wpx, hpx),
+    };
+    // The written stops and hints.
+    let mut written: Vec<Written> = Vec::new();
+    let mut g: usize = if has_head { 1 } else { 0 };
+    while g < all.len() {
+        let grp = &all[g];
+        let mut color: Option<Color> = None;
+        let mut positions: Vec<i64> = Vec::new();
+        let mut j = grp.start;
+        while j < grp.end {
+            match image.parts.get(j) {
+                Some(Cv::Color(c)) => color = Some(c.clone()),
+                Some(c) => {
+                    if let Some(n) = resolve(image, c, basis) {
+                        positions.push(n.micros);
+                    }
+                }
+                None => {}
+            }
+            j += 1;
+        }
+        if written.len() < MAX_WRITTEN {
+            match color {
+                Some(c) => {
+                    if positions.len() == 0 {
+                        written.push(Written { color: Some(c), at: None });
+                    } else {
+                        for p in positions.iter() {
+                            written.push(Written { color: Some(c.clone()), at: Some(*p) });
+                        }
+                    }
+                }
+                None => {
+                    if let Some(p) = positions.first() {
+                        written.push(Written { color: None, at: Some(*p) });
+                    }
+                }
+            }
+        }
+        g += 1;
+    }
+    let stops = place(&written, basis);
+    if repeating {
+        if let Some(c) = degenerate_average(&written, &stops, current) {
+            let mut one: Vec<Stop> = Vec::new();
+            one.push(Stop { at: 0, color: c, curve: None });
+            return Some(Gradient { shape, stops: one, repeating: false, reflect: false });
+        }
+    }
+    let interpolation = match method {
+        Some(s) => s,
+        None => {
+            if legacy(&written) {
+                Space::Srgb
+            } else {
+                Space::Oklab
+            }
+        }
+    };
+    let total = if basis.micros > 0 { basis.micros } else { 1 };
+    let resolved = colors(&written, &stops, current, interpolation, hue, total);
+    if resolved.len() == 0 {
+        return None;
+    }
+    Some(Gradient { shape, stops: resolved, repeating, reflect: false })
+}
+
+/// The color of a repeating gradient whose first and last color stops lie at one position (`at`, the stops' used
+/// positions): the average of a gradient of the same stops spaced evenly, a solid image (CSS Images 3 §3.4.2, which
+/// CSS Images 4 §3.5 keeps). Each adjacent pair of stops weighs half the distance between them, in premultiplied
+/// sRGBA: the end stops count once and the others twice, over 2(n − 1). None if the stops span a distance.
+fn degenerate_average(written: &[Written], at: &[i64], current: &Color) -> Option<Rgba> {
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    let mut colors: Vec<Rgba> = Vec::new();
+    let mut i: usize = 0;
+    while i < written.len() && i < at.len() {
+        if let Some(c) = &written[i].color {
+            if first.is_none() {
+                first = Some(at[i]);
+            }
+            last = Some(at[i]);
+            colors.push(crate::color::of_css(c, current).unwrap_or(Rgba::TRANSPARENT));
+        }
+        i += 1;
+    }
+    let (a, b) = (first?, last?);
+    if b > a {
+        return None;
+    }
+    let n = colors.len();
+    if n == 1 {
+        return colors.first().copied();
+    }
+    let mut sum: [u64; 4] = [0; 4];
+    let mut k: usize = 0;
+    while k < n {
+        let w: u64 = if k == 0 || k + 1 == n { 1 } else { 2 };
+        if let Some(c) = colors.get(k) {
+            sum[0] = sum[0].saturating_add((c.r as u64).saturating_mul(w));
+            sum[1] = sum[1].saturating_add((c.g as u64).saturating_mul(w));
+            sum[2] = sum[2].saturating_add((c.b as u64).saturating_mul(w));
+            sum[3] = sum[3].saturating_add((c.a as u64).saturating_mul(w));
+        }
+        k += 1;
+    }
+    let d = (n as u64).saturating_sub(1).saturating_mul(2);
+    let alpha = weighted(sum[3], d);
+    Some(Rgba { r: weighted(sum[0], d).min(alpha), g: weighted(sum[1], d).min(alpha), b: weighted(sum[2], d).min(alpha), a: alpha })
+}
+
+/// `sum / d`, rounded, as a channel.
+fn weighted(sum: u64, d: u64) -> u8 {
+    if d == 0 {
+        return 0;
+    }
+    let v = sum.saturating_add(d / 2) / d;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+/// Whether every stop's color is written in a legacy sRGB form, so that the gradient interpolates in sRGB.
+fn legacy(written: &[Written]) -> bool {
+    for s in written.iter() {
+        if let Some(c) = &s.color {
+            let srgb_like = match c.space {
+                Space::Srgb | Space::Hsl | Space::Hwb => c.missing == 0,
+                _ => false,
+            };
+            // currentcolor is sRGB-interpolating; a color-mix() or relative color that depends on it, which keeps its
+            // source to resolve once currentcolor is known, is not, whatever space stands in for it meanwhile (CSS
+            // Color 4 §12.1).
+            if c.current && c.source.is_some() {
+                return false;
+            }
+            if !srgb_like && !c.current {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Positions for the stops and hints (CSS Images 4 §3.5.3): the first stop at 0% and the last at 100% when they
+/// have none, none before an earlier one, and stops without one spread evenly between those around them.
+fn place(written: &[Written], basis: Num) -> Vec<i64> {
+    let n = written.len();
+    let mut at: Vec<i64> = Vec::new();
+    let mut has: Vec<bool> = Vec::new();
+    for w in written.iter() {
+        at.push(w.at.unwrap_or(0));
+        has.push(w.at.is_some());
+    }
+    if n == 0 {
+        return at;
+    }
+    if !has_at(&has, 0) {
+        put(&mut at, 0, 0);
+        mark(&mut has, 0);
+    }
+    let last = n - 1;
+    if !has_at(&has, last) {
+        put(&mut at, last, basis.micros);
+        mark(&mut has, last);
+    }
+    // None before the largest one before it.
+    let mut most = get_at(&at, 0);
+    let mut i: usize = 0;
+    while i < n {
+        if has_at(&has, i) {
+            let v = get_at(&at, i);
+            if v < most {
+                put(&mut at, i, most);
+            } else {
+                most = v;
+            }
+        }
+        i += 1;
+    }
+    // Runs without positions, spread between the positioned stops around them.
+    i = 1;
+    while i < n {
+        if has_at(&has, i) {
+            i += 1;
+            continue;
+        }
+        let begin = i - 1;
+        let mut end = i;
+        while end < n && !has_at(&has, end) {
+            end += 1;
+        }
+        if end < n {
+            let (a, b) = (get_at(&at, begin), get_at(&at, end));
+            let steps = small(end.saturating_sub(begin));
+            let mut k = i;
+            while k < end {
+                let f = small(k.saturating_sub(begin));
+                let v = if steps > 0 { a.saturating_add(b.saturating_sub(a).saturating_mul(f) / steps) } else { a };
+                put(&mut at, k, v);
+                mark(&mut has, k);
+                k += 1;
+            }
+        }
+        i = if end > i { end } else { i + 1 };
+    }
+    at
+}
+
+fn get_at(v: &[i64], i: usize) -> i64 {
+    match v.get(i) {
+        Some(&x) => x,
+        None => 0,
+    }
+}
+
+fn has_at(v: &[bool], i: usize) -> bool {
+    match v.get(i) {
+        Some(&x) => x,
+        None => true,
+    }
+}
+
+fn put(v: &mut Vec<i64>, i: usize, x: i64) {
+    if let Some(r) = v.get_mut(i) {
+        *r = x;
+    }
+}
+
+fn mark(v: &mut Vec<bool>, i: usize) {
+    if let Some(r) = v.get_mut(i) {
+        *r = true;
+    }
+}
+
+/// A count as a 64-bit number, at most 2⁴⁰.
+fn small(n: usize) -> i64 {
+    if n > 1099511627776 { 1099511627776 } else { n as i64 }
+}
+
+/// The shader's stops: the written stops' colors at their positions (as fractions of `total`), with stops added
+/// between them for a hint or an interpolation that is not linear in sRGB.
+fn colors(written: &[Written], at: &[i64], current: &Color, s: Space, hue: Hue, total: i64) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    let linear = space::same(s, Space::Srgb);
+    // The previous stop: its index among the written ones; and a hint since it.
+    let mut previous: Option<usize> = None;
+    let mut hint: Option<i64> = None;
+    let mut i: usize = 0;
+    while i < written.len() && i < at.len() {
+        let pos = at[i];
+        match &written[i].color {
+            None => hint = Some(pos),
+            Some(c) => {
+                let here = mixable(c, current, s);
+                match previous {
+                    None => {
+                        let only = mix::pair(here, here, s, hue).0;
+                        shade::push_stop(&mut out, Stop { at: frac(pos, total), color: between(&only, &only, 0, s), curve: None });
+                    }
+                    Some(p) => {
+                        let (a, b) = match written.get(p) {
+                            Some(Written { color: Some(pc), .. }) => mix::pair(mixable(pc, current, s), here, s, hue),
+                            _ => (here, here),
+                        };
+                        let start = match at.get(p) {
+                            Some(&v) => v,
+                            None => pos,
+                        };
+                        let span = pos.saturating_sub(start);
+                        // The segment starts at its first stop's color as this segment sees it: a component that stop
+                        // has as `none` comes from this segment's other end (CSS Color 4 §12.2), so the color may
+                        // change at the stop, as the previous segment ended it.
+                        let first = between(&a, &b, 0, s);
+                        let changed = match out.last() {
+                            Some(l) => !l.color.same(&first),
+                            None => true,
+                        };
+                        if changed {
+                            shade::push_stop(&mut out, Stop { at: frac(start, total), color: first, curve: None });
+                        }
+                        // A segment that is not a straight line in sRGB is evaluated in its own space at each point.
+                        let simple = linear && hint.is_none() && hue == Hue::Shorter;
+                        let curve = if span > 0 && !simple {
+                            // The hint, as a fraction of the segment.
+                            let h = match hint {
+                                Some(hp) => Some(space::ratio(hp.saturating_sub(start), span)),
+                                None => None,
+                            };
+                            Some(Curve { from: a, to: b, space: s, hint: h })
+                        } else {
+                            None
+                        };
+                        let end_w = match hint {
+                            Some(hp) => {
+                                if span <= 0 && hp >= pos { 0 } else { ONE }
+                            }
+                            None => ONE,
+                        };
+                        shade::push_stop(&mut out, Stop { at: frac(pos, total), color: between(&a, &b, end_w, s), curve });
+                    }
+                }
+                previous = Some(i);
+                hint = None;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `p` as a fraction of `total`, in fixed point.
+fn frac(p: i64, total: i64) -> i64 {
+    space::ratio(p, total)
+}
+
+/// A linear gradient's line (CSS Images 4 §3.1): from the angle or side, through the box's center, as long as the
+/// box's extent along it; and that length, which 100% is.
+fn linear_shape(v: &Value, from: usize, to: usize, w: Num, h: Num) -> (Shape, Num) {
+    // The angle, clockwise from up, in fixed-point degrees; to bottom by default.
+    let mut angle = 180 * ONE;
+    let mut i = from;
+    while i < to {
+        match v.parts.get(i) {
+            Some(Cv::Keyword(k)) => {
+                if text::is(k, b"to") {
+                    let a = side(v.parts.get(i + 1));
+                    let b = side(v.parts.get(i + 2));
+                    angle = corner_angle(a, b, w, h);
+                    i += 3;
+                    continue;
+                }
+            }
+            Some(c) => {
+                if let Some(deg) = resolve(v, c, Num::ZERO) {
+                    angle = space::of_num(deg);
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    let (s, c) = space::sin_cos(angle);
+    let (wf, hf) = (space::of_num(w), space::of_num(h));
+    // |w sin a| + |h cos a|.
+    let length = space::mul(wf, s).saturating_abs().saturating_add(space::mul(hf, c).saturating_abs());
+    let (cx, cy) = (wf / 2, hf / 2);
+    let (dx, dy) = (space::mul(s, length / 2), 0i64.saturating_sub(space::mul(c, length / 2)));
+    let shape = Shape::Linear {
+        x0: fixed_units(cx.saturating_sub(dx)),
+        y0: fixed_units(cy.saturating_sub(dy)),
+        x1: fixed_units(cx.saturating_add(dx)),
+        y1: fixed_units(cy.saturating_add(dy)),
+    };
+    (shape, space::to_num(length))
+}
+
+/// Fixed-point px as layout units, rounded to nearest.
+fn fixed_units(v: i64) -> i64 {
+    let scaled = (v as i128).saturating_mul(64);
+    let half: i128 = 2147483648;
+    let q = if scaled >= 0 { scaled.saturating_add(half) / 4294967296 } else { scaled.saturating_sub(half) / 4294967296 };
+    if q > 9223372036854775807 { i64::MAX } else if q < -9223372036854775808 { i64::MIN } else { q as i64 }
+}
+
+/// A side keyword: 1 top, 2 right, 3 bottom, 4 left, 0 none.
+fn side(c: Option<&Cv>) -> u8 {
+    if is_kw(c, b"top") {
+        1
+    } else if is_kw(c, b"right") {
+        2
+    } else if is_kw(c, b"bottom") {
+        3
+    } else if is_kw(c, b"left") {
+        4
+    } else {
+        0
+    }
+}
+
+/// The angle of `to <side>` or `to <corner>`: toward a corner, the line is perpendicular to the diagonal between
+/// the two corners beside it.
+fn corner_angle(a: u8, b: u8, w: Num, h: Num) -> i64 {
+    let vertical = if a == 1 || a == 3 { a } else if b == 1 || b == 3 { b } else { 0 };
+    let horizontal = if a == 2 || a == 4 { a } else if b == 2 || b == 4 { b } else { 0 };
+    if horizontal == 0 {
+        return if vertical == 1 { 0 } else { 180 * ONE };
+    }
+    if vertical == 0 {
+        return if horizontal == 2 { 90 * ONE } else { 270 * ONE };
+    }
+    // atan2(h, w): the angle of `to top right`.
+    let base = space::atan2(space::of_num(h), space::of_num(w));
+    match (vertical, horizontal) {
+        (1, 2) => base,
+        (1, _) => space::normalize_hue(0i64.saturating_sub(base)),
+        (_, 2) => (180 * ONE).saturating_sub(base),
+        _ => (180 * ONE).saturating_add(base),
+    }
+}
+
+/// A radial gradient's center and radii (CSS Images 4 §3.2); and its horizontal radius, which 100% is.
+fn radial_shape(v: &Value, from: usize, to: usize, w: Num, h: Num) -> (Shape, Num) {
+    let mut circle = false;
+    let mut explicit = false;
+    let mut extent: u8 = 3;
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut center = (w.div(Num::of_int(2)).unwrap_or(Num::ZERO), h.div(Num::of_int(2)).unwrap_or(Num::ZERO));
+    let mut i = from;
+    while i < to {
+        match v.parts.get(i) {
+            Some(Cv::Keyword(k)) => {
+                if text::is(k, b"circle") {
+                    circle = true;
+                    explicit = true;
+                } else if text::is(k, b"ellipse") {
+                    explicit = true;
+                } else if text::is(k, b"closest-side") {
+                    extent = 0;
+                } else if text::is(k, b"farthest-side") {
+                    extent = 1;
+                } else if text::is(k, b"closest-corner") {
+                    extent = 2;
+                } else if text::is(k, b"farthest-corner") {
+                    extent = 3;
+                } else if text::is(k, b"at") {
+                    // The position runs to the geometry's end.
+                    center = position(v, i + 1, to, w, h);
+                    break;
+                }
+            }
+            Some(_) => sizes.push(i),
+            None => {}
+        }
+        i += 1;
+    }
+    let (cx, cy) = center;
+    let (left, right) = (cx.abs(), w.sub(cx).abs());
+    let (top, bottom) = (cy.abs(), h.sub(cy).abs());
+    // One explicit length is a circle (unless said otherwise, which the grammar forbids).
+    if sizes.len() == 1 && !explicit {
+        circle = true;
+    }
+    let (rx, ry) = if sizes.len() >= 2 {
+        let rx = resolve_at(v, sizes[0], w);
+        let ry = resolve_at(v, sizes[1], h);
+        (rx, ry)
+    } else if sizes.len() == 1 {
+        let r = resolve_at(v, sizes[0], w);
+        (r, r)
+    } else {
+        let (near_x, far_x) = (left.min(right), left.max(right));
+        let (near_y, far_y) = (top.min(bottom), top.max(bottom));
+        if circle {
+            match extent {
+                0 => (near_x.min(near_y), near_x.min(near_y)),
+                1 => (far_x.max(far_y), far_x.max(far_y)),
+                2 => {
+                    let d = hypot(near_x, near_y);
+                    (d, d)
+                }
+                _ => {
+                    let d = hypot(far_x, far_y);
+                    (d, d)
+                }
+            }
+        } else {
+            match extent {
+                0 => (near_x, near_y),
+                1 => (far_x, far_y),
+                // A corner's ellipse keeps the side's aspect ratio: √2 times its radii.
+                2 => (sqrt2(near_x), sqrt2(near_y)),
+                _ => (sqrt2(far_x), sqrt2(far_y)),
+            }
+        }
+    };
+    let shape = Shape::Radial {
+        cx: units(cx),
+        cy: units(cy),
+        rx: units(rx),
+        ry: units(ry),
+    };
+    (shape, rx)
+}
+
+fn hypot(a: Num, b: Num) -> Num {
+    let (x, y) = (space::of_num(a), space::of_num(b));
+    space::to_num(space::sqrt(space::mul(x, x).saturating_add(space::mul(y, y))))
+}
+
+fn sqrt2(a: Num) -> Num {
+    space::to_num(space::mul(space::of_num(a), space::sqrt(2 * ONE)))
+}
+
+/// A conic gradient's center and starting angle (CSS Images 4 §3.3); a full turn, 360 degrees, is 100%.
+fn conic_shape(v: &Value, from: usize, to: usize, w: Num, h: Num) -> (Shape, Num) {
+    let mut start: i64 = 0;
+    let mut center = (w.div(Num::of_int(2)).unwrap_or(Num::ZERO), h.div(Num::of_int(2)).unwrap_or(Num::ZERO));
+    let mut i = from;
+    while i < to {
+        if is_kw(v.parts.get(i), b"from") {
+            if let Some(c) = v.parts.get(i + 1) {
+                if let Some(deg) = resolve(v, c, Num::ZERO) {
+                    start = space::of_num(deg);
+                }
+            }
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_kw(v.parts.get(i), b"at") {
+            // The position runs to the geometry's end.
+            center = position(v, i + 1, to, w, h);
+            break;
+        }
+        i += 1;
+    }
+    (Shape::Conic { cx: units(center.0), cy: units(center.1), start }, Num::of_int(360))
+}

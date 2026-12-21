@@ -75,7 +75,7 @@ same (under "The codec helper").
 
 ## Foreign libraries
 
-libcurl, OpenSSL, nghttp2, zlib, libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi, woff2 and brotli (`deps.lock`)
+libcurl, OpenSSL, nghttp2, zlib, libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi, woff2 and brotli (`deps.lock`)
 run only inside the network and codec helpers, outside the proofs and isolated from the supervisor (§3 D08). Their
 outputs are untrusted input to the supervisor and worker (§4, §12).
 
@@ -117,7 +117,7 @@ both calls itself and checks EPERM (`network.readlinkRefused`, `network.readlink
 
 ### The codec helper
 
-`native/codec` (`libexec/flint-codec`) is C over libpng, libjpeg-turbo, FreeType, HarfBuzz, FriBidi, woff2's decoder,
+`native/codec` (`libexec/flint-codec`) is C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi, woff2's decoder,
 brotli's decoder and zlib, built static from `deps.lock`'s archives with its flags (`native/codec/build_libraries.sh`;
 woff2's decoder through `native/codec/woff2_decode.cc`, its C interface). It decodes and encodes images, loads fonts,
 reports their metrics and coverage, shapes runs, rasterizes glyphs and resolves bidi embedding levels, each when a
@@ -134,12 +134,16 @@ the network helper's: `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`,
 `main`'s `FT_Init_FreeType` makes none, and serving jobs makes only `read`, `write`, `openat` (a bundled font, for
 reading), `fstat`, `close`, `brk`, `mmap`, `mremap` and `munmap` (measured outside the sandbox with gdb's `catch
 syscall` for the start-up and strace for `tests/codec:helper_test`'s jobs). Each is one of the common calls of the
-filter, which allows it nothing else.
+filter, which allows it nothing else. Little CMS stamps a creation time on each profile it builds for a conversion,
+through glibc's `gmtime_r`, whose first call looks for the time zone: `openat` of `/etc/localtime`, which the
+helper's root does not hold, so it fails with ENOENT and the time zone is UTC (measured with strace and that file
+absent). Little CMS is built without pthreads, and makes no other call.
 
 | Trusted | Checked by |
 |---|---|
 | libpng and libjpeg-turbo decode PNG and JPEG images to exact pixels, and refuse what they cannot decode | Tested: `tests/codec:helper_test` compares every pixel of WPT's PNG images with its own PNG decoder's, checks JPEG sizes against the files' frame headers, and sees undecodable, truncated and mislabelled images refused with UNSUPPORTED |
 | The helper refuses an image whose header promises more than 16 MiB of pixels before it decodes any | Tested: `helper_test` decodes a 2048×2048 PNG header and refuses 2049×2048 with RESOURCE_LIMIT |
+| Little CMS converts a tagged image to sRGB with the relative colorimetric intent (CSS Color 4 §4.2): from its ICC profile (PNG iCCP, JPEG APP2), its PNG cICP code points, or its gAMA and cHRM, in PNG 3's order of precedence; an image with no tag, an sRGB tag, or an invalid or unsupported one is sRGB unchanged | Tested: `helper_test` sees a red-green swapping ICC profile swap a PNG's and a JPEG's channels, cICP's Display P3 and linear-light code points and a gAMA of 1 with P3's chromaticities give the sRGB values CSS Color 4's conversions compute, an sRGB chunk win over a gAMA, and an invalid profile leave pixels unchanged |
 | libpng encodes premultiplied pixels to a PNG of the same pixels | Tested: `helper_test` reads the PNG back with its own decoder |
 | FreeType, HarfBuzz and woff2 load TrueType, OpenType and WOFF2 fonts and refuse what is not one; HarfBuzz's metrics, advances and glyph order, and FreeType's coverage, are those the font's design gives | Tested: `helper_test` checks Ahem's metrics, advances and coverage against its design (each glyph a square of 1 em, 0.8 em above the baseline), a WOFF2 font's coverage, refused WOFF2 headers, and the bundled fonts' coverage and monospace advances |
 | FriBidi resolves a paragraph's embedding levels as UAX #9 says | Tested: `helper_test` checks the levels of mixed Latin, Hebrew and digit paragraphs of each base direction |

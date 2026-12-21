@@ -1,0 +1,991 @@
+//! SVG in HTML (SVG 2 §5, §9, §13; docs/specification.md F11's basic shapes, paths, fill and stroke): an outer
+//! `svg` element is a replaced element, and its content is a scene that paint draws in its content box: its
+//! shapes and paths in document order, each with its computed fill and stroke, inside the viewports and
+//! transforms of the elements around it.
+//!
+//! Numbers are fixed point with 32 fraction bits (`css::space::ONE` is 1) in user units. Lengths that depend on a
+//! viewport's size stay unresolved until paint knows it.
+
+use css::color::Color;
+use css::computed::{FontMetrics, Style};
+use css::document::Computer;
+use css::matching::Attributes;
+use css::props;
+use css::space::{self, ONE};
+use css::text::{self, Text};
+use css::values::{Cv, Unit, Value};
+use dom::name::Namespace;
+use dom::node::{Dom, NodeId};
+use std::vec::Vec;
+
+/// The most items a scene keeps, and how deeply its elements may nest.
+pub const MAX_ITEMS: usize = 65536;
+pub const MAX_DEPTH: usize = 64;
+
+/// A length in user units plus a percentage of the nearest viewport's width (`axis` 0), height (1) or normalized
+/// diagonal (2) (SVG 2 §8.9).
+#[derive(Clone, Copy)]
+pub struct Length {
+    pub units: i64,
+    /// Millionths of a percent.
+    pub percent: i64,
+    pub axis: u8,
+}
+
+impl Length {
+    pub fn zero() -> Length {
+        Length { units: 0, percent: 0, axis: 0 }
+    }
+}
+
+/// An affine transform `[a b c d e f]`, in fixed point: x' = a·x + c·y + e, y' = b·x + d·y + f.
+pub type Affine = [i64; 6];
+
+pub const IDENTITY: Affine = [ONE, 0, 0, ONE, 0, 0];
+
+/// `fill` or `stroke`.
+#[derive(Clone, Drop)]
+pub enum Paint {
+    None,
+    Color(Color),
+    /// A paint server by URL, with its fallback.
+    Url { url: Text, fallback: Option<Color> },
+    /// The gradient a fragment-only URL names in the document (SVG 2 §13.2, §14).
+    Server(Server),
+}
+
+/// A gradient paint server (SVG 2 §14.2, §14.3): a `linearGradient` or `radialGradient`, with what it takes from the
+/// gradients its `href` names.
+#[derive(Clone, Drop)]
+pub struct Server {
+    pub radial: bool,
+    /// `gradientUnits="userSpaceOnUse"`; else its lengths are fractions of the shape's bounding box.
+    pub user_space: bool,
+    /// x1, y1, x2, y2 (and an unused fifth) of a linear gradient; cx, cy, r, fx, fy of a radial one.
+    pub coords: [Length; 5],
+    pub stops: Vec<ServerStop>,
+    /// `spreadMethod`: 0 pad, 1 reflect, 2 repeat.
+    pub spread: u8,
+    /// `gradientTransform`.
+    pub transform: Affine,
+}
+
+/// A gradient stop: its offset (fixed point, 0 to 1, not below the stop before), color and opacity (fixed point).
+#[derive(Clone, Drop)]
+pub struct ServerStop {
+    pub offset: i64,
+    pub color: Color,
+    pub opacity: i64,
+}
+
+/// The most gradients an `href` chain follows.
+const MAX_HREFS: usize = 16;
+
+/// A shape's computed painting properties (SVG 2 §13).
+#[derive(Clone, Drop)]
+pub struct Painting {
+    pub fill: Paint,
+    pub fill_opacity: i64,
+    pub even_odd: bool,
+    pub stroke: Paint,
+    pub stroke_opacity: i64,
+    pub stroke_width: Length,
+    pub dashes: Vec<Length>,
+    pub dash_offset: Length,
+    /// 0 butt, 1 round, 2 square.
+    pub cap: u8,
+    /// 0 miter, 1 round, 2 bevel (miter-clip and arcs as miter).
+    pub join: u8,
+    /// The miter limit, fixed point.
+    pub miter_limit: i64,
+    /// `currentcolor`.
+    pub color: Color,
+    /// `vector-effect: non-scaling-stroke` (SVG 2 §13.4.7): the stroke is drawn in the host coordinate space.
+    pub non_scaling: bool,
+}
+
+/// What a shape is, in user units.
+#[derive(Clone, Drop)]
+pub enum Geometry {
+    Rect { x: Length, y: Length, width: Length, height: Length, rx: Option<Length>, ry: Option<Length> },
+    Circle { cx: Length, cy: Length, r: Length },
+    Ellipse { cx: Length, cy: Length, rx: Option<Length>, ry: Option<Length> },
+    Line { x1: Length, y1: Length, x2: Length, y2: Length },
+    /// `polyline` (open) or `polygon` (closed): fixed-point coordinates.
+    Points { points: Vec<(i64, i64)>, closed: bool },
+    /// A `path`'s data, as written.
+    Path { d: Vec<u8> },
+}
+
+/// `preserveAspectRatio`: the alignment along each axis (0 min, 1 mid, 2 max), or none; and whether the view box
+/// is sliced (covers the viewport) rather than met.
+#[derive(Clone, Copy)]
+pub struct Align {
+    pub none: bool,
+    pub x: u8,
+    pub y: u8,
+    pub slice: bool,
+}
+
+/// One item of a scene, in document order.
+#[derive(Clone, Drop)]
+pub enum Item {
+    /// A nested viewport (an inner `svg`): its position and size in the current user space, its view box, and
+    /// whether it clips to itself. Ends at the matching `PopViewport`.
+    PushViewport { x: Length, y: Length, width: Length, height: Length, view_box: Option<[i64; 4]>, align: Align, clip: bool },
+    PopViewport,
+    /// A transform that applies up to the matching `PopTransform`.
+    PushTransform(Affine),
+    PopTransform,
+    /// A group drawn apart and composited at `opacity` (fixed point) at the matching `PopGroup`.
+    PushGroup { opacity: i64 },
+    PopGroup,
+    Shape { geometry: Geometry, painting: Painting },
+}
+
+/// The content of an outer `svg` element.
+#[derive(Clone, Drop)]
+pub struct Scene {
+    pub view_box: Option<[i64; 4]>,
+    pub align: Align,
+    pub items: Vec<Item>,
+}
+
+/// The natural size of an outer `svg` element (CSS px, fixed point) from its `width` and `height` attributes, where
+/// they are absolute lengths; and its natural aspect ratio (width, height), from its view box when it has one.
+pub fn natural(dom: &Dom, e: NodeId) -> (Option<i64>, Option<i64>, Option<(i64, i64)>) {
+    let w = attribute(dom, e, b"width");
+    let h = attribute(dom, e, b"height");
+    let vb = match view_box(&attribute(dom, e, b"viewBox")) {
+        Some(vb) => if vb[2] > 0 && vb[3] > 0 { Some((vb[2], vb[3])) } else { None },
+        None => None,
+    };
+    // An absent width or height is `auto`, which for an outer svg element is 100%: like a percentage, it gives no
+    // natural size, and layout sizes a box with neither natural size nor ratio by the default object size,
+    // 300 × 150, which implies no ratio (CSS Images 3 §4.3, CSS Sizing 3 §5.1).
+    let width = match length(&w, 0) {
+        Some(l) => if l.percent == 0 { Some(l.units) } else { None },
+        None => None,
+    };
+    let height = match length(&h, 1) {
+        Some(l) => if l.percent == 0 { Some(l.units) } else { None },
+        None => None,
+    };
+    // The ratio: the viewBox's, else the natural width's to the natural height's (SVG 2 §8.2).
+    let ratio = match vb {
+        Some(r) => Some(r),
+        None => match (width, height) {
+            (Some(a), Some(b)) => if a > 0 && b > 0 { Some((a, b)) } else { None },
+            _ => None,
+        },
+    };
+    (width, height, ratio)
+}
+
+/// Whether node `e` is an element of the SVG namespace named `local`.
+pub fn is_svg(dom: &Dom, e: NodeId, local: &[u8]) -> bool {
+    match dom.node(e) {
+        Ok(n) => match n.element() {
+            Some(el) => el.namespace == Namespace::Svg && name_is(&el.local, local),
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+fn name_is(name: &[u16], local: &[u8]) -> bool {
+    if name.len() != local.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < name.len() {
+        if name[i] != local[i] as u16 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// An attribute's value as bytes (UTF-16 code units below 256 as they are, others as `?`); empty if absent.
+fn attribute(dom: &Dom, e: NodeId, name: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if let Ok(Some(v)) = dom.attribute_value(e, name) {
+        for &c in v.iter() {
+            out.push(if c < 256 { c as u8 } else { b'?' });
+        }
+    }
+    out
+}
+
+/// The first gradient along `chain` that has attribute `name` (of the kind `kind` only, for its geometry), else
+/// `first`, the chain's first.
+fn from_chain(dom: &Dom, chain: &[NodeId], first: NodeId, name: &[u8], kind: Option<&[u8]>) -> NodeId {
+    for &g in chain.iter() {
+        let right_kind = match kind {
+            Some(k) => is_svg(dom, g, k),
+            None => true,
+        };
+        if right_kind && has_attribute(dom, g, name) {
+            return g;
+        }
+    }
+    first
+}
+
+/// `p` percent along `axis`.
+fn percent_length(p: i64, axis: u8) -> Length {
+    Length { units: 0, percent: p.saturating_mul(1000000), axis }
+}
+
+fn holds(chain: &[NodeId], g: NodeId) -> bool {
+    for &c in chain.iter() {
+        if c == g {
+            return true;
+        }
+    }
+    false
+}
+
+/// An element's `href`, or its XLink `href` without one (SVG 2 §5.3.1).
+fn href(dom: &Dom, e: NodeId) -> Vec<u8> {
+    if has_attribute(dom, e, b"href") {
+        return attribute(dom, e, b"href");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let ns = dom::name::ascii(dom::name::XLINK_NS);
+    if let Ok(Some(v)) = dom.get_attribute_ns(e, Some(&ns), &dom::name::ascii(b"href")) {
+        for &c in v.iter() {
+            out.push(if c < 256 { c as u8 } else { b'?' });
+        }
+    }
+    out
+}
+
+fn utf16(t: &[u32]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &c in t.iter() {
+        out.push(if c < 0x10000 { c as u16 } else { 0xFFFD });
+    }
+    out
+}
+
+fn utf16_bytes(t: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &c in t.iter() {
+        out.push(c as u16);
+    }
+    out
+}
+
+fn has_attribute(dom: &Dom, e: NodeId, name: &[u8]) -> bool {
+    match dom.attribute_value(e, name) {
+        Ok(Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0C
+}
+
+/// A number at `at` of `b` (SVG's number grammar: sign, digits, a fraction and an exponent), as fixed point, and the
+/// index after it.
+pub fn number(b: &[u8], at: usize) -> Option<(i64, usize)> {
+    let mut i = at;
+    let mut negative = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        negative = b[i] == b'-';
+        i += 1;
+    }
+    // The digits as an integer and a power of ten, at most 18 significant digits.
+    let mut mantissa: i128 = 0;
+    let mut scale: i32 = 0;
+    let mut digits: usize = 0;
+    while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+        if mantissa < 100000000000000000 {
+            mantissa = mantissa.saturating_mul(10).saturating_add((b[i] - b'0') as i128);
+        } else {
+            scale = scale.saturating_add(1);
+        }
+        digits = digits.saturating_add(1);
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+            if mantissa < 100000000000000000 {
+                mantissa = mantissa.saturating_mul(10).saturating_add((b[i] - b'0') as i128);
+                scale = scale.saturating_sub(1);
+            }
+            digits = digits.saturating_add(1);
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        let mut eneg = false;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            eneg = b[j] == b'-';
+            j += 1;
+        }
+        let mut e: i32 = 0;
+        let mut ed: usize = 0;
+        while j < b.len() && b[j] >= b'0' && b[j] <= b'9' {
+            if e < 1000 {
+                e = e.saturating_mul(10).saturating_add((b[j] - b'0') as i32);
+            }
+            ed = ed.saturating_add(1);
+            j += 1;
+        }
+        if ed > 0 {
+            scale = if eneg { scale.saturating_sub(e) } else { scale.saturating_add(e) };
+            i = j;
+        }
+    }
+    // mantissa · 10^scale · 2³², to the nearest: a fraction's power of ten divides once, rounded, so that a short
+    // decimal such as 0.00004 is its nearest fixed-point value, not one below it.
+    let mut v: i128 = mantissa.saturating_mul(ONE as i128);
+    let mut k: i32 = 0;
+    while k < scale && k < 40 {
+        v = v.saturating_mul(10);
+        k += 1;
+    }
+    k = 0;
+    let mut divisor: i128 = 1;
+    while k > scale && k > -38 {
+        divisor = divisor.saturating_mul(10);
+        k -= 1;
+    }
+    v = if k > scale {
+        0
+    } else {
+        match v.saturating_add(divisor / 2).checked_div(divisor) {
+            Some(q) => q,
+            None => 0,
+        }
+    };
+    let clamped: i64 = if v > 4611686018427387904 { 4611686018427387904 } else if v < 0 { 0 } else { v as i64 };
+    Some((if negative { 0i64.saturating_sub(clamped) } else { clamped }, i))
+}
+
+/// Skips white space and at most one comma.
+pub fn separator(b: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < b.len() && is_space(b[i]) {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b',' {
+        i += 1;
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// A length attribute's value (a number with an optional absolute unit, or a percentage) along `axis`; None if it
+/// is absent or invalid.
+fn length(b: &[u8], axis: u8) -> Option<Length> {
+    let start = separator(b, 0);
+    let (n, mut i) = number(b, start)?;
+    let mut l = Length { units: n, percent: 0, axis };
+    let rest = &b[i.min(b.len())..];
+    // Absolute units in px per unit, as css's.
+    let units: [(&[u8], i64, i64); 7] = [(b"px", 1, 1), (b"in", 96, 1), (b"cm", 9600, 254), (b"mm", 960, 254), (b"pt", 4, 3), (b"pc", 16, 1), (b"q", 240, 254)];
+    if rest.len() > 0 && rest[0] == b'%' {
+        // Fixed point to millionths of a percent.
+        l = Length { units: 0, percent: space::to_num(n).micros, axis };
+        i += 1;
+    } else {
+        for u in units.iter() {
+            if rest.len() >= u.0.len() && &rest[..u.0.len()] == u.0 {
+                l.units = space::mul(n, space::ratio(u.1, u.2));
+                i += u.0.len();
+                break;
+            }
+        }
+    }
+    while i < b.len() && is_space(b[i]) {
+        i += 1;
+    }
+    if i != b.len() {
+        return None;
+    }
+    Some(l)
+}
+
+/// `viewBox`: four numbers, the width and height not negative.
+fn view_box(b: &[u8]) -> Option<[i64; 4]> {
+    let mut out: [i64; 4] = [0; 4];
+    let mut i = separator(b, 0);
+    let mut k: usize = 0;
+    while k < 4 {
+        let (n, next) = number(b, i)?;
+        out[k] = n;
+        i = separator(b, next);
+        k += 1;
+    }
+    if i != b.len() || out[2] < 0 || out[3] < 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// `preserveAspectRatio`: `none`, or `x(Min|Mid|Max)Y(Min|Mid|Max)` and `meet` or `slice`; xMidYMid meet by default.
+fn align(b: &[u8]) -> Align {
+    let mut out = Align { none: false, x: 1, y: 1, slice: false };
+    let s = trim(b);
+    if s == b"none" {
+        out.none = true;
+        return out;
+    }
+    if s.len() >= 8 && s[0] == b'x' && s[4] == b'Y' {
+        out.x = position_word(&s[1..4]).unwrap_or(1);
+        out.y = position_word(&s[5..8]).unwrap_or(1);
+        let tail = trim(&s[8..]);
+        out.slice = tail == b"slice";
+    }
+    out
+}
+
+fn position_word(w: &[u8]) -> Option<u8> {
+    if w == b"Min" {
+        Some(0)
+    } else if w == b"Mid" {
+        Some(1)
+    } else if w == b"Max" {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn trim(b: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut z = b.len();
+    while a < z && is_space(b[a]) {
+        a += 1;
+    }
+    while z > a && is_space(b[z - 1]) {
+        z -= 1;
+    }
+    &b[a..z]
+}
+
+/// The product `m · n`: n applied first.
+pub fn multiply(m: &Affine, n: &Affine) -> Affine {
+    [
+        space::mul(m[0], n[0]).saturating_add(space::mul(m[2], n[1])),
+        space::mul(m[1], n[0]).saturating_add(space::mul(m[3], n[1])),
+        space::mul(m[0], n[2]).saturating_add(space::mul(m[2], n[3])),
+        space::mul(m[1], n[2]).saturating_add(space::mul(m[3], n[3])),
+        space::mul(m[0], n[4]).saturating_add(space::mul(m[2], n[5])).saturating_add(m[4]),
+        space::mul(m[1], n[4]).saturating_add(space::mul(m[3], n[5])).saturating_add(m[5]),
+    ]
+}
+
+/// The `transform` attribute (SVG 2 §8.5's transform list): matrix, translate, scale, rotate, skewX and skewY,
+/// applied in the order written; None if it is invalid (which is no transform).
+pub fn transform_list(b: &[u8]) -> Option<Affine> {
+    let mut m = IDENTITY;
+    let mut i = separator(b, 0);
+    let mut fuel: usize = b.len().saturating_add(1);
+    while i < b.len() && fuel > 0 {
+        fuel -= 1;
+        let names: [&[u8]; 6] = [b"matrix", b"translate", b"scale", b"rotate", b"skewX", b"skewY"];
+        let mut which: Option<usize> = None;
+        let mut k: usize = 0;
+        while k < 6 {
+            let n = names[k];
+            if b.len() >= i + n.len() && &b[i..i + n.len()] == n {
+                which = Some(k);
+                i += n.len();
+                break;
+            }
+            k += 1;
+        }
+        let which = which?;
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'(' {
+            return None;
+        }
+        i = separator(b, i + 1);
+        let mut args: [i64; 6] = [0; 6];
+        let mut count: usize = 0;
+        while count < 6 {
+            match number(b, i) {
+                Some((n, next)) => {
+                    args[count] = n;
+                    count += 1;
+                    i = separator(b, next);
+                }
+                None => break,
+            }
+        }
+        if i >= b.len() || b[i] != b')' {
+            return None;
+        }
+        i = separator(b, i + 1);
+        let t: Affine = match (which, count) {
+            (0, 6) => args,
+            (1, 1) => [ONE, 0, 0, ONE, args[0], 0],
+            (1, 2) => [ONE, 0, 0, ONE, args[0], args[1]],
+            (2, 1) => [args[0], 0, 0, args[0], 0, 0],
+            (2, 2) => [args[0], 0, 0, args[1], 0, 0],
+            (3, 1) | (3, 3) => {
+                let (s, c) = space::sin_cos(args[0]);
+                let r: Affine = [c, s, s.saturating_neg(), c, 0, 0];
+                if count == 3 {
+                    // rotate(a, cx, cy): translate(cx, cy) rotate(a) translate(−cx, −cy).
+                    let to: Affine = [ONE, 0, 0, ONE, args[1], args[2]];
+                    let back: Affine = [ONE, 0, 0, ONE, args[1].saturating_neg(), args[2].saturating_neg()];
+                    multiply(&multiply(&to, &r), &back)
+                } else {
+                    r
+                }
+            }
+            (4, 1) => {
+                let (s, c) = space::sin_cos(args[0]);
+                [ONE, 0, space::div(s, c), ONE, 0, 0]
+            }
+            (5, 1) => {
+                let (s, c) = space::sin_cos(args[0]);
+                [ONE, space::div(s, c), 0, ONE, 0, 0]
+            }
+            _ => return None,
+        };
+        m = multiply(&m, &t);
+    }
+    Some(m)
+}
+
+fn value<'a>(s: &'a Style, name: &[u8]) -> Option<&'a Value> {
+    let i = props::id_of(name);
+    if i < s.values.len() { Some(&s.values[i]) } else { None }
+}
+
+fn keyword_of(s: &Style, name: &[u8]) -> Text {
+    match value(s, name) {
+        Some(v) => match v.parts.first() {
+            Some(Cv::Keyword(k)) => k.clone(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// A number or percentage property as fixed point, `default` if it is neither.
+fn fraction(s: &Style, name: &[u8], default: i64) -> i64 {
+    match value(s, name) {
+        Some(v) => match v.parts.first() {
+            Some(Cv::Number { n, .. }) => space::of_num(*n),
+            Some(Cv::Percentage(p)) => space::of_num(*p) / 100,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
+/// A computed length component in user units (px) or a percentage.
+fn length_of(c: Option<&Cv>, axis: u8) -> Length {
+    match c {
+        Some(Cv::Dimension(n, Unit::Px)) => Length { units: space::of_num(*n), percent: 0, axis },
+        Some(Cv::Number { n, .. }) => Length { units: space::of_num(*n), percent: 0, axis },
+        Some(Cv::Percentage(p)) => Length { units: 0, percent: p.micros, axis },
+        _ => Length::zero(),
+    }
+}
+
+fn paint_of(s: &Style, name: &[u8]) -> Paint {
+    let Some(v) = value(s, name) else { return Paint::None };
+    match v.parts.first() {
+        Some(Cv::Color(c)) => Paint::Color(c.clone()),
+        Some(Cv::Url(u)) => {
+            let fallback = match v.parts.get(1) {
+                Some(Cv::Color(c)) => Some(c.clone()),
+                _ => None,
+            };
+            Paint::Url { url: u.clone(), fallback }
+        }
+        _ => Paint::None,
+    }
+}
+
+fn painting(s: &Style) -> Painting {
+    let mut dashes: Vec<Length> = Vec::new();
+    if let Some(v) = value(s, b"stroke-dasharray") {
+        for c in v.parts.iter() {
+            match c {
+                Cv::Dimension(..) | Cv::Number { .. } | Cv::Percentage(_) => dashes.push(length_of(Some(c), 2)),
+                _ => {}
+            }
+        }
+    }
+    let cap = keyword_of(s, b"stroke-linecap");
+    let join = keyword_of(s, b"stroke-linejoin");
+    Painting {
+        fill: paint_of(s, b"fill"),
+        fill_opacity: fraction(s, b"fill-opacity", ONE),
+        even_odd: text::is(&keyword_of(s, b"fill-rule"), b"evenodd"),
+        stroke: paint_of(s, b"stroke"),
+        stroke_opacity: fraction(s, b"stroke-opacity", ONE),
+        stroke_width: match value(s, b"stroke-width") {
+            Some(v) => length_of(v.parts.first(), 2),
+            None => Length { units: ONE, percent: 0, axis: 2 },
+        },
+        dashes,
+        dash_offset: match value(s, b"stroke-dashoffset") {
+            Some(v) => length_of(v.parts.first(), 2),
+            None => Length::zero(),
+        },
+        cap: if text::is(&cap, b"round") { 1 } else if text::is(&cap, b"square") { 2 } else { 0 },
+        join: if text::is(&join, b"round") { 1 } else if text::is(&join, b"bevel") { 2 } else { 0 },
+        miter_limit: fraction(s, b"stroke-miterlimit", 4 * ONE),
+        color: s.color.clone(),
+        non_scaling: text::is(&keyword_of(s, b"vector-effect"), b"non-scaling-stroke"),
+    }
+}
+
+/// A geometry attribute: a length, `default` if absent or invalid.
+fn geometry_length(dom: &Dom, e: NodeId, name: &[u8], axis: u8, default: Length) -> Length {
+    length(&attribute(dom, e, name), axis).unwrap_or(default)
+}
+
+/// A geometry attribute that may be `auto` (rx, ry): None for auto, absent or invalid.
+fn optional_length(dom: &Dom, e: NodeId, name: &[u8], axis: u8) -> Option<Length> {
+    let a = attribute(dom, e, name);
+    if !has_attribute(dom, e, name) || trim(&a) == b"auto" {
+        return None;
+    }
+    length(&a, axis)
+}
+
+/// A `points` attribute: pairs of numbers; an odd one out is dropped.
+fn points(b: &[u8]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let mut i = separator(b, 0);
+    let mut fuel: usize = b.len().saturating_add(1);
+    while i < b.len() && fuel > 0 {
+        fuel -= 1;
+        let Some((x, next)) = number(b, i) else { break };
+        let j = separator(b, next);
+        let Some((y, after)) = number(b, j) else { break };
+        if out.len() < MAX_ITEMS {
+            out.push((x, y));
+        }
+        i = separator(b, after);
+    }
+    out
+}
+
+/// Builds scenes: the DOM and the styles that the elements' computed values come from.
+#[derive(Drop)]
+pub struct Builder<'a, M: FontMetrics + Drop> {
+    pub dom: &'a Dom,
+    pub styles: &'a mut Computer,
+    pub state: &'a Attributes,
+    pub metrics: &'a mut M,
+    pub items: Vec<Item>,
+}
+
+impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
+    /// The scene of the outer `svg` element `e`.
+    pub fn scene(&mut self, e: NodeId) -> Scene {
+        let vb = view_box(&attribute(self.dom, e, b"viewBox"));
+        let al = align(&attribute(self.dom, e, b"preserveAspectRatio"));
+        self.children(e, 0);
+        let items = self.items.clone();
+        self.items = Vec::new();
+        Scene { view_box: vb, align: al, items }
+    }
+
+    fn push(&mut self, item: Item) {
+        if self.items.len() < MAX_ITEMS {
+            self.items.push(item);
+        }
+    }
+
+    fn children(&mut self, e: NodeId, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let kids = match self.dom.children(e) {
+            Ok(k) => k.clone(),
+            Err(_) => return,
+        };
+        for &k in kids.iter() {
+            self.element(k, depth + 1);
+        }
+    }
+
+    /// A graphics or container element of the scene, with its transform, its opacity and its content.
+    fn element(&mut self, e: NodeId, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let is_element = match self.dom.node(e) {
+            Ok(n) => match n.element() {
+                Some(el) => el.namespace == Namespace::Svg,
+                None => false,
+            },
+            Err(_) => false,
+        };
+        if !is_element {
+            return;
+        }
+        let shapes: [&[u8]; 7] = [b"rect", b"circle", b"ellipse", b"line", b"polyline", b"polygon", b"path"];
+        let mut is_shape = false;
+        for s in shapes.iter() {
+            if is_svg(self.dom, e, s) {
+                is_shape = true;
+            }
+        }
+        let is_group = is_svg(self.dom, e, b"g") || is_svg(self.dom, e, b"a");
+        let is_viewport = is_svg(self.dom, e, b"svg");
+        if !is_shape && !is_group && !is_viewport {
+            // Other elements (defs, gradients, text and the rest) draw nothing here.
+            return;
+        }
+        let style = match self.styles.style(self.dom, e, self.state, self.metrics) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if text::is(&keyword_of(&style, b"display"), b"none") {
+            return;
+        }
+        let visible = text::is(&keyword_of(&style, b"visibility"), b"visible");
+        let opacity = fraction(&style, b"opacity", ONE).max(0).min(ONE);
+        if opacity == 0 {
+            return;
+        }
+        let transform = if has_attribute(self.dom, e, b"transform") && !is_viewport {
+            transform_list(&attribute(self.dom, e, b"transform"))
+        } else {
+            None
+        };
+        if let Some(t) = transform {
+            self.push(Item::PushTransform(t));
+        }
+        if opacity < ONE {
+            self.push(Item::PushGroup { opacity });
+        }
+        if is_viewport {
+            let w = Length { units: 0, percent: 100000000, axis: 0 };
+            let h = Length { units: 0, percent: 100000000, axis: 1 };
+            self.push(Item::PushViewport {
+                x: geometry_length(self.dom, e, b"x", 0, Length::zero()),
+                y: geometry_length(self.dom, e, b"y", 1, Length::zero()),
+                width: geometry_length(self.dom, e, b"width", 0, w),
+                height: geometry_length(self.dom, e, b"height", 1, h),
+                view_box: view_box(&attribute(self.dom, e, b"viewBox")),
+                align: align(&attribute(self.dom, e, b"preserveAspectRatio")),
+                clip: !text::is(&keyword_of(&style, b"overflow-x"), b"visible"),
+            });
+            self.children(e, depth);
+            self.push(Item::PopViewport);
+        } else if is_group {
+            self.children(e, depth);
+        } else if visible {
+            if let Some(geometry) = self.geometry(e) {
+                let mut p = painting(&style);
+                p.fill = self.resolved(p.fill, e);
+                p.stroke = self.resolved(p.stroke, e);
+                self.push(Item::Shape { geometry, painting: p });
+            }
+        }
+        if opacity < ONE {
+            self.push(Item::PopGroup);
+        }
+        if transform.is_some() {
+            self.push(Item::PopTransform);
+        }
+    }
+
+    /// A fill or stroke as the shape `e` paints it: a URL naming a gradient of this document is that gradient; any
+    /// other URL is its fallback, or nothing without one (SVG 2 §13.2). A URL that is only a fragment names an element
+    /// of this document whatever its base URL (CSS Values 4 §4.5.1).
+    fn resolved(&mut self, p: Paint, e: NodeId) -> Paint {
+        let (url, fallback) = match p {
+            Paint::Url { url, fallback } => (url, fallback),
+            other => return other,
+        };
+        let otherwise = match fallback {
+            Some(c) => Paint::Color(c),
+            None => Paint::None,
+        };
+        let fragment = match url.first() {
+            Some(&c) => c == 0x23,
+            None => false,
+        };
+        if !fragment {
+            return otherwise;
+        }
+        match self.server(e, &url[1..]) {
+            Some(server) => Paint::Server(server),
+            None => otherwise,
+        }
+    }
+
+    /// The gradient of id `id` in `e`'s document, with the attributes and stops it takes along its `href` chain; None
+    /// if no gradient has that id.
+    fn server(&mut self, e: NodeId, id: &[u32]) -> Option<Server> {
+        let d = self.dom;
+        let root = d.root(e).ok()?;
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut want: Vec<u16> = utf16(id);
+        let mut fuel: usize = MAX_HREFS;
+        while fuel > 0 {
+            fuel -= 1;
+            let g = match d.get_element_by_id(root, &want) {
+                Ok(Some(g)) => g,
+                _ => break,
+            };
+            let is_gradient = is_svg(d, g, b"linearGradient") || is_svg(d, g, b"radialGradient");
+            if !is_gradient || holds(&chain, g) {
+                break;
+            }
+            chain.push(g);
+            let href = href(d, g);
+            let fragment = match href.first() {
+                Some(&c) => c == b'#',
+                None => false,
+            };
+            if !fragment {
+                break;
+            }
+            want = utf16_bytes(&href[1..]);
+        }
+        let first = *chain.first()?;
+        let radial = is_svg(d, first, b"radialGradient");
+        let kind: &[u8] = if radial { b"radialGradient" } else { b"linearGradient" };
+        let units = attribute(d, from_chain(d, &chain, first, b"gradientUnits", None), b"gradientUnits");
+        let spread_written = attribute(d, from_chain(d, &chain, first, b"spreadMethod", None), b"spreadMethod");
+        let spread = if trim(&spread_written) == b"reflect" { 1 } else if trim(&spread_written) == b"repeat" { 2 } else { 0 };
+        let transform_at = from_chain(d, &chain, first, b"gradientTransform", None);
+        let transform = if has_attribute(d, transform_at, b"gradientTransform") {
+            transform_list(&attribute(d, transform_at, b"gradientTransform")).unwrap_or(IDENTITY)
+        } else {
+            IDENTITY
+        };
+        let coords = if radial {
+            let cx = geometry_length(d, from_chain(d, &chain, first, b"cx", Some(kind)), b"cx", 0, percent_length(50, 0));
+            let cy = geometry_length(d, from_chain(d, &chain, first, b"cy", Some(kind)), b"cy", 1, percent_length(50, 1));
+            let r = geometry_length(d, from_chain(d, &chain, first, b"r", Some(kind)), b"r", 2, percent_length(50, 2));
+            let fx = geometry_length(d, from_chain(d, &chain, first, b"fx", Some(kind)), b"fx", 0, cx);
+            let fy = geometry_length(d, from_chain(d, &chain, first, b"fy", Some(kind)), b"fy", 1, cy);
+            [cx, cy, r, fx, fy]
+        } else {
+            [
+                geometry_length(d, from_chain(d, &chain, first, b"x1", Some(kind)), b"x1", 0, percent_length(0, 0)),
+                geometry_length(d, from_chain(d, &chain, first, b"y1", Some(kind)), b"y1", 1, percent_length(0, 1)),
+                geometry_length(d, from_chain(d, &chain, first, b"x2", Some(kind)), b"x2", 0, percent_length(100, 0)),
+                geometry_length(d, from_chain(d, &chain, first, b"y2", Some(kind)), b"y2", 1, percent_length(0, 1)),
+                Length::zero(),
+            ]
+        };
+        // The stops of the first gradient along the chain that has any.
+        let mut stops: Vec<ServerStop> = Vec::new();
+        for &g in chain.iter() {
+            stops = self.stops(g);
+            if stops.len() > 0 {
+                break;
+            }
+        }
+        Some(Server { radial, user_space: trim(&units) == b"userSpaceOnUse", coords, stops, spread, transform })
+    }
+
+    /// The `stop` children of gradient `g` (SVG 2 §14.2.3), each offset at least the one before.
+    fn stops(&mut self, g: NodeId) -> Vec<ServerStop> {
+        let mut out: Vec<ServerStop> = Vec::new();
+        let kids = match self.dom.children(g) {
+            Ok(k) => k.clone(),
+            Err(_) => return out,
+        };
+        let mut last: i64 = 0;
+        for &k in kids.iter() {
+            if !is_svg(self.dom, k, b"stop") {
+                continue;
+            }
+            let written = match length(&attribute(self.dom, k, b"offset"), 0) {
+                Some(l) => if l.percent != 0 { space::ratio(l.percent, 100000000) } else { l.units },
+                None => 0,
+            };
+            let offset = written.max(last).min(ONE);
+            last = offset;
+            let style = match self.styles.style(self.dom, k, self.state, self.metrics) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let current = match value(&style, b"color") {
+                Some(v) => match v.parts.first() {
+                    Some(Cv::Color(c)) => c.clone(),
+                    _ => Color::rgba(0, 0, 0, css::text::Num::of_int(1)),
+                },
+                None => Color::rgba(0, 0, 0, css::text::Num::of_int(1)),
+            };
+            let color = match value(&style, b"stop-color") {
+                Some(v) => match v.parts.first() {
+                    Some(Cv::Color(c)) => c.resolve(&current),
+                    _ => Color::rgba(0, 0, 0, css::text::Num::of_int(1)),
+                },
+                None => Color::rgba(0, 0, 0, css::text::Num::of_int(1)),
+            };
+            let opacity = fraction(&style, b"stop-opacity", ONE).max(0).min(ONE);
+            if out.len() < MAX_ITEMS {
+                out.push(ServerStop { offset, color, opacity });
+            }
+        }
+        out
+    }
+
+    fn geometry(&self, e: NodeId) -> Option<Geometry> {
+        let d = self.dom;
+        let z = Length::zero();
+        if is_svg(d, e, b"rect") {
+            return Some(Geometry::Rect {
+                x: geometry_length(d, e, b"x", 0, z),
+                y: geometry_length(d, e, b"y", 1, z),
+                width: geometry_length(d, e, b"width", 0, z),
+                height: geometry_length(d, e, b"height", 1, z),
+                rx: optional_length(d, e, b"rx", 0),
+                ry: optional_length(d, e, b"ry", 1),
+            });
+        }
+        if is_svg(d, e, b"circle") {
+            return Some(Geometry::Circle {
+                cx: geometry_length(d, e, b"cx", 0, z),
+                cy: geometry_length(d, e, b"cy", 1, z),
+                r: geometry_length(d, e, b"r", 2, z),
+            });
+        }
+        if is_svg(d, e, b"ellipse") {
+            return Some(Geometry::Ellipse {
+                cx: geometry_length(d, e, b"cx", 0, z),
+                cy: geometry_length(d, e, b"cy", 1, z),
+                rx: optional_length(d, e, b"rx", 0),
+                ry: optional_length(d, e, b"ry", 1),
+            });
+        }
+        if is_svg(d, e, b"line") {
+            return Some(Geometry::Line {
+                x1: geometry_length(d, e, b"x1", 0, z),
+                y1: geometry_length(d, e, b"y1", 1, z),
+                x2: geometry_length(d, e, b"x2", 0, z),
+                y2: geometry_length(d, e, b"y2", 1, z),
+            });
+        }
+        if is_svg(d, e, b"polyline") || is_svg(d, e, b"polygon") {
+            return Some(Geometry::Points { points: points(&attribute(d, e, b"points")), closed: is_svg(d, e, b"polygon") });
+        }
+        if is_svg(d, e, b"path") {
+            return Some(Geometry::Path { d: attribute(d, e, b"d") });
+        }
+        None
+    }
+}

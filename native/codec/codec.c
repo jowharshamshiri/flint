@@ -1,5 +1,5 @@
 // flint's codec and font helper (docs/specification.md §4, §5, §8.3, F11): the adapter over libpng, libjpeg-turbo,
-// FreeType, HarfBuzz, FriBidi and woff2, with no browser semantics.
+// Little CMS, FreeType, HarfBuzz, FriBidi and woff2, with no browser semantics.
 //
 // The launcher starts it isolated (its own user, PID, network, mount, IPC and UTS namespaces, a read-only root that
 // holds only the bundled fonts in /fonts, a seccomp filter that refuses every socket) with the supervisor's frames
@@ -12,7 +12,7 @@
 // {"ok":false,"error":{"code","message"}}. The jobs and the results' names:
 //
 //   selfTest {}                                   → selfTest, what the helper sees of its isolation (--self-test)
-//   decodeImage {mime, bytes}                     → image, a PNG or JPEG as premultiplied RGBA8, streamed
+//   decodeImage {mime, bytes}                     → image, a PNG or JPEG as premultiplied sRGB RGBA8, streamed
 //   encodePng {width, height, bytes}              → png, premultiplied RGBA8 as a PNG, streamed
 //   loadFont {bytes}                              → font, a TrueType, OpenType or WOFF2 font's fontId
 //   unloadFont {fontId}                           → font, forgetting a loaded font
@@ -55,6 +55,8 @@
 #include <harfbuzz/hb-ot.h>
 #include <harfbuzz/hb.h>
 #include <jpeglib.h>
+#include <lcms2.h>
+#include <math.h>
 #include <png.h>
 
 #include "frames.h"
@@ -238,37 +240,282 @@ static bool fits(uint64_t width, uint64_t height) {
   return width > 0 && height > 0 && width <= DECODED_BYTES / 4 && height * width * 4 <= DECODED_BYTES;
 }
 
+// --- Color management (CSS Color 4 §4.2, §4.3). ------------------------------------------------------------------
+//
+// A tagged image is converted to sRGB, the color space Flint paints in, with the relative colorimetric intent: from
+// its ICC profile (PNG's iCCP, JPEG's APP2 ICC_PROFILE), its PNG cICP code points, or its PNG gAMA and cHRM. An
+// untagged image, an sRGB one (PNG's sRGB chunk, or a gAMA of 45455, PNG 3's sRGB value, with no cHRM or sRGB's),
+// and one whose tag is invalid or not supported, are taken as sRGB unchanged. A PNG's tags take precedence in the
+// order PNG 3 §4.3 gives: cICP, iCCP, sRGB, then gAMA and cHRM.
+
+static void cms_quiet(cmsContext context, cmsUInt32Number code, const char *text) {
+  (void)context, (void)code, (void)text;
+}
+
+// The transform from `profile` (taken) to sRGB of pixels laid out as `format`, or NULL if the profile does not
+// describe such pixels or Little CMS cannot transform from it.
+static cmsHTRANSFORM to_srgb(cmsHPROFILE profile, cmsUInt32Number format, cmsUInt32Number output) {
+  if (profile == NULL) return NULL;
+  cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+  cmsHTRANSFORM t = NULL;
+  if (srgb != NULL) t = cmsCreateTransform(profile, format, srgb, output, INTENT_RELATIVE_COLORIMETRIC, 0);
+  if (srgb != NULL) cmsCloseProfile(srgb);
+  cmsCloseProfile(profile);
+  return t;
+}
+
+// The transform for an ICC profile's bytes on RGBA8 pixels (whose R holds the gray of a gray image) of the kind
+// `kind` (cmsSigRgbData or cmsSigGrayData), or NULL if the profile is invalid or of another color space.
+static cmsHTRANSFORM icc_transform(const unsigned char *profile_bytes, size_t length, cmsColorSpaceSignature kind) {
+  if (length == 0 || length > DECODED_BYTES) return NULL;
+  cmsHPROFILE profile = cmsOpenProfileFromMem(profile_bytes, (cmsUInt32Number)length);
+  if (profile == NULL) return NULL;
+  if (cmsGetColorSpace(profile) != kind) {
+    cmsCloseProfile(profile);
+    return NULL;
+  }
+  cmsUInt32Number format = kind == cmsSigGrayData
+                               ? (COLORSPACE_SH(PT_GRAY) | CHANNELS_SH(1) | BYTES_SH(1) | EXTRA_SH(3))
+                               : TYPE_RGBA_8;
+  return to_srgb(profile, format, TYPE_RGB_8);
+}
+
+// Converts `count` RGBA8 pixels through `t` in place, keeping their alpha.
+static void apply_rgba(cmsHTRANSFORM t, unsigned char *pixels, size_t count) {
+  unsigned char row[3 * 1024];
+  for (size_t at = 0; at < count;) {
+    size_t n = count - at < 1024 ? count - at : 1024;
+    cmsDoTransform(t, pixels + at * 4, row, (cmsUInt32Number)n);
+    for (size_t i = 0; i < n; i++) memcpy(pixels + (at + i) * 4, row + i * 3, 3);
+    at += n;
+  }
+}
+
+// A transfer function of ITU-T H.273's table 3 (its code), from a nonlinear signal to linear light where 1 is the
+// SDR white, applied to an RGB triple: SDR curves per channel; PQ (16) and HLG (18) as ITU-R BT.2100 gives them,
+// with ITU-R BT.2408's reference white of 203 cd/m² as 1 and HLG's nominal peak of 1000 cd/m², what is brighter
+// clipped. BT.709's curve (1, 6, 14, 15) is taken as BT.1886's display gamma of 2.4.
+static void to_linear(int transfer, double rgb[3]) {
+  if (transfer == 18) {
+    const double a = 0.17883277, b = 1 - 4 * a, c = 0.5 - a * log(4 * a);
+    double scene[3];
+    for (int k = 0; k < 3; k++) {
+      double e = rgb[k] < 0 ? 0 : rgb[k];
+      scene[k] = e <= 0.5 ? e * e / 3 : (exp((e - c) / a) + b) / 12;
+    }
+    double ys = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+    double scale = ys > 0 ? 1000 * pow(ys, 0.2) / 203 : 0;
+    for (int k = 0; k < 3; k++) rgb[k] = scene[k] * scale;
+  } else {
+    for (int k = 0; k < 3; k++) {
+      double e = rgb[k] < 0 ? 0 : rgb[k] > 1 ? 1 : rgb[k];
+      switch (transfer) {
+        case 13: rgb[k] = e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4); break;
+        case 8: rgb[k] = e; break;
+        case 4: rgb[k] = pow(e, 2.2); break;
+        case 5: rgb[k] = pow(e, 2.8); break;
+        case 16: {
+          const double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096, c2 = 2413.0 / 4096 * 32,
+                       c3 = 2392.0 / 4096 * 32;
+          double p = pow(e, 1 / m2);
+          double n = p - c1 > 0 ? p - c1 : 0;
+          rgb[k] = pow(n / (c2 - c3 * p), 1 / m1) * 10000 / 203;
+          break;
+        }
+        default: rgb[k] = pow(e, 2.4); break;
+      }
+    }
+  }
+  for (int k = 0; k < 3; k++) rgb[k] = rgb[k] < 0 ? 0 : rgb[k] > 1 ? 1 : rgb[k];
+}
+
+static bool known_transfer(int transfer) {
+  switch (transfer) {
+    case 1: case 4: case 5: case 6: case 8: case 13: case 14: case 15: case 16: case 18: return true;
+    default: return false;
+  }
+}
+
+// The transform from linear light of the given white point and primaries to sRGB, on float RGB.
+static cmsHTRANSFORM linear_transform(const cmsCIExyY *white, const cmsCIExyYTRIPLE *primaries) {
+  cmsToneCurve *linear = cmsBuildGamma(NULL, 1.0);
+  if (linear == NULL) return NULL;
+  cmsToneCurve *curves[3] = {linear, linear, linear};
+  cmsHPROFILE profile = cmsCreateRGBProfile(white, primaries, curves);
+  cmsFreeToneCurve(linear);
+  return to_srgb(profile, TYPE_RGB_FLT, TYPE_RGB_8);
+}
+
+// Converts `count` RGBA8 pixels in place: each sample a signal of `transfer` (an H.273 code, or 0 for a pure power
+// of `gamma`), of the narrow range 16–235 unless `full`, to linear light, then through `t` to sRGB.
+static void apply_linear(cmsHTRANSFORM t, int transfer, double gamma, bool full, unsigned char *pixels,
+                         size_t count) {
+  float row[3 * 256];
+  unsigned char out[3 * 256];
+  for (size_t at = 0; at < count;) {
+    size_t n = count - at < 256 ? count - at : 256;
+    for (size_t i = 0; i < n; i++) {
+      double rgb[3];
+      for (int k = 0; k < 3; k++) {
+        double v = pixels[(at + i) * 4 + k];
+        rgb[k] = full ? v / 255 : (v - 16) / 219;
+      }
+      if (transfer == 0) {
+        for (int k = 0; k < 3; k++) rgb[k] = pow(rgb[k] < 0 ? 0 : rgb[k] > 1 ? 1 : rgb[k], gamma);
+      } else {
+        to_linear(transfer, rgb);
+      }
+      for (int k = 0; k < 3; k++) row[i * 3 + k] = (float)rgb[k];
+    }
+    cmsDoTransform(t, row, out, (cmsUInt32Number)n);
+    for (size_t i = 0; i < n; i++) memcpy(pixels + (at + i) * 4, out + i * 3, 3);
+    at += n;
+  }
+}
+
+static const cmsCIExyY D65 = {0.3127, 0.3290, 1.0};
+
+// The primaries of ITU-T H.273's table 2 that cICP may name, and their white point; false for any other.
+static bool cicp_primaries(int code, cmsCIExyY *white, cmsCIExyYTRIPLE *primaries) {
+  *white = D65;
+  switch (code) {
+    case 1: *primaries = (cmsCIExyYTRIPLE){{0.640, 0.330, 1}, {0.300, 0.600, 1}, {0.150, 0.060, 1}}; return true;
+    case 9: *primaries = (cmsCIExyYTRIPLE){{0.708, 0.292, 1}, {0.170, 0.797, 1}, {0.131, 0.046, 1}}; return true;
+    case 11:
+      *white = (cmsCIExyY){0.314, 0.351, 1.0};
+      *primaries = (cmsCIExyYTRIPLE){{0.680, 0.320, 1}, {0.265, 0.690, 1}, {0.150, 0.060, 1}};
+      return true;
+    case 12: *primaries = (cmsCIExyYTRIPLE){{0.680, 0.320, 1}, {0.265, 0.690, 1}, {0.150, 0.060, 1}}; return true;
+    default: return false;
+  }
+}
+
+// --- PNG. ----------------------------------------------------------------------------------------------------------
+
+struct png_source {
+  const unsigned char *bytes;
+  size_t length, at;
+};
+
+static void png_from_memory(png_structp png, png_bytep out, size_t count) {
+  struct png_source *source = png_get_io_ptr(png);
+  if (count > source->length - source->at) png_error(png, "truncated");
+  memcpy(out, source->bytes + source->at, count);
+  source->at += count;
+}
+
+static void png_failed(png_structp png, png_const_charp message) {
+  (void)message;
+  png_longjmp(png, 1);
+}
+
+static void png_quiet(png_structp png, png_const_charp message) { (void)png, (void)message; }
+
+// Converts a decoded PNG's straight RGBA8 pixels to sRGB as its tags say.
+static void png_to_srgb(png_structp png, png_infop info, bool gray, unsigned char *pixels, size_t count) {
+  png_byte primaries, transfer, matrix, full;
+  if (png_get_cICP(png, info, &primaries, &transfer, &matrix, &full)) {
+    cmsCIExyY white;
+    cmsCIExyYTRIPLE xy;
+    // PNG 3 §11.3.2.6: RGB only (matrix 0); full range or narrow.
+    if (matrix == 0 && full <= 1 && known_transfer(transfer) && cicp_primaries(primaries, &white, &xy)) {
+      if (primaries == 1 && transfer == 13 && full == 1) return;
+      cmsHTRANSFORM t = linear_transform(&white, &xy);
+      if (t != NULL) {
+        apply_linear(t, transfer, 1, full == 1, pixels, count);
+        cmsDeleteTransform(t);
+        return;
+      }
+    }
+  }
+  png_charp name;
+  int compression;
+  png_bytep profile;
+  png_uint_32 profile_length;
+  if (png_get_iCCP(png, info, &name, &compression, &profile, &profile_length)) {
+    cmsHTRANSFORM t = icc_transform(profile, profile_length, gray ? cmsSigGrayData : cmsSigRgbData);
+    if (t != NULL) {
+      apply_rgba(t, pixels, count);
+      cmsDeleteTransform(t);
+      return;
+    }
+  }
+  int intent;
+  if (png_get_sRGB(png, info, &intent)) return;
+  png_fixed_point gamma;
+  if (!png_get_gAMA_fixed(png, info, &gamma) || gamma <= 0) return;
+  png_fixed_point wx, wy, rx, ry, gx, gy, bx, by;
+  bool chromaticities = png_get_cHRM_fixed(png, info, &wx, &wy, &rx, &ry, &gx, &gy, &bx, &by) != 0;
+  bool srgb_chromaticities = !chromaticities || (wx == 31270 && wy == 32900 && rx == 64000 && ry == 33000 &&
+                                                 gx == 30000 && gy == 60000 && bx == 15000 && by == 6000);
+  if (gamma == 45455 && srgb_chromaticities) return;
+  cmsCIExyY white = D65;
+  cmsCIExyYTRIPLE xy = {{0.640, 0.330, 1}, {0.300, 0.600, 1}, {0.150, 0.060, 1}};
+  if (chromaticities && wy > 0 && ry > 0 && gy > 0 && by > 0) {
+    white = (cmsCIExyY){wx / 100000.0, wy / 100000.0, 1.0};
+    xy = (cmsCIExyYTRIPLE){{rx / 100000.0, ry / 100000.0, 1}, {gx / 100000.0, gy / 100000.0, 1},
+                           {bx / 100000.0, by / 100000.0, 1}};
+  }
+  cmsHTRANSFORM t = linear_transform(&white, &xy);
+  if (t == NULL) return;
+  // gAMA holds the encoding exponent ×100000: linear light is the sample to its reciprocal.
+  apply_linear(t, 0, 100000.0 / gamma, true, pixels, count);
+  cmsDeleteTransform(t);
+}
+
 static void decode_png(uint64_t id, const unsigned char *bytes, size_t length) {
-  png_image image;
-  memset(&image, 0, sizeof image);
-  image.version = PNG_IMAGE_VERSION;
-  if (!png_image_begin_read_from_memory(&image, bytes, length)) {
-    png_image_free(&image);
-    send_error(id, "UNSUPPORTED", "the bytes are not a PNG image");
+  struct png_source source = {bytes, length, 0};
+  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_quiet);
+  if (png == NULL) quit(4, "out of memory");
+  png_infop info = png_create_info_struct(png);
+  if (info == NULL) quit(4, "out of memory");
+  unsigned char *volatile pixels = NULL;
+  png_bytep *volatile rows = NULL;
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_read_struct(&png, &info, NULL);
+    free(pixels);
+    free(rows);
+    send_error(id, "UNSUPPORTED", "the bytes are not a PNG image, or it is corrupt");
     return;
   }
-  if (!fits(image.width, image.height)) {
-    png_image_free(&image);
+  png_set_read_fn(png, &source, png_from_memory);
+  // An invalid profile or other ancillary chunk is dropped, not an error; a chunk is at most the decoded limit.
+  png_set_benign_errors(png, 1);
+  png_set_chunk_malloc_max(png, DECODED_BYTES);
+  png_set_user_limits(png, DECODED_BYTES / 4, DECODED_BYTES / 4);
+  png_read_info(png, info);
+  png_uint_32 width = png_get_image_width(png, info), height = png_get_image_height(png, info);
+  if (!fits(width, height)) {
+    png_destroy_read_struct(&png, &info, NULL);
     send_error(id, "RESOURCE_LIMIT", "the image decodes to more than 16 MiB");
     return;
   }
-  image.format = PNG_FORMAT_RGBA;
-  size_t size = PNG_IMAGE_SIZE(image);
-  unsigned char *pixels = malloc(size);
-  if (pixels == NULL) quit(4, "out of memory");
-  if (!png_image_finish_read(&image, NULL, pixels, 0, NULL)) {
-    png_image_free(&image);
-    free(pixels);
-    send_error(id, "UNSUPPORTED", "the PNG image is corrupt");
-    return;
-  }
+  int color = png_get_color_type(png, info);
+  bool gray = (color & PNG_COLOR_MASK_COLOR) == 0;
+  // Straight RGBA8 of the stored samples, no gamma applied: 16-bit samples keep their high byte.
+  png_set_expand(png);
+  png_set_strip_16(png);
+  if (gray) png_set_gray_to_rgb(png);
+  png_set_add_alpha(png, 0xff, PNG_FILLER_AFTER);
+  png_set_interlace_handling(png);
+  png_read_update_info(png, info);
+  if (png_get_rowbytes(png, info) != (size_t)width * 4) png_error(png, "unexpected row layout");
+  size_t size = (size_t)width * height * 4;
+  pixels = malloc(size);
+  rows = malloc(height * sizeof *rows);
+  if (pixels == NULL || rows == NULL) quit(4, "out of memory");
+  for (png_uint_32 y = 0; y < height; y++) rows[y] = pixels + (size_t)y * width * 4;
+  png_read_image(png, rows);
+  png_to_srgb(png, info, gray, pixels, (size_t)width * height);
+  png_destroy_read_struct(&png, &info, NULL);
+  free(rows);
   for (size_t i = 0; i < size; i += 4) {
     uint8_t a = pixels[i + 3];
     pixels[i] = premultiply(pixels[i], a);
     pixels[i + 1] = premultiply(pixels[i + 1], a);
     pixels[i + 2] = premultiply(pixels[i + 2], a);
   }
-  send_image(id, image.width, image.height, pixels);
+  send_image(id, width, height, pixels);
   free(pixels);
 }
 
@@ -287,15 +534,18 @@ static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) 
   info.err = jpeg_std_error(&failure.manager);
   failure.manager.error_exit = jpeg_failed;
   failure.manager.emit_message = jpeg_quiet;
+  JOCTET *volatile profile = NULL;
   if (setjmp(failure.back)) {
     jpeg_destroy_decompress(&info);
     free(pixels);
+    free(profile);
     send_error(id, "UNSUPPORTED", "the bytes are not a JPEG image, or it is corrupt");
     return;
   }
   jpeg_create_decompress(&info);
   info.mem->max_memory_to_use = 2 * DECODED_BYTES;
   jpeg_mem_src(&info, bytes, (unsigned long)length);
+  jpeg_save_markers(&info, JPEG_APP0 + 2, 0xffff);
   jpeg_read_header(&info, TRUE);
   if (!fits(info.image_width, info.image_height)) {
     jpeg_destroy_decompress(&info);
@@ -303,7 +553,14 @@ static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) 
     return;
   }
   bool cmyk = info.jpeg_color_space == JCS_CMYK || info.jpeg_color_space == JCS_YCCK;
+  bool gray = info.jpeg_color_space == JCS_GRAYSCALE;
   info.out_color_space = cmyk ? JCS_CMYK : JCS_EXT_RGBA;
+  // Its ICC profile, if it has one: an invalid one, or one of another color space, leaves the image sRGB.
+  unsigned profile_length = 0;
+  {
+    JOCTET *read = NULL;
+    if (jpeg_read_icc_profile(&info, &read, &profile_length)) profile = read;
+  }
   jpeg_start_decompress(&info);
   size_t stride = (size_t)info.output_width * 4;
   pixels = malloc(stride * info.output_height);
@@ -313,7 +570,37 @@ static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) 
     jpeg_read_scanlines(&info, &row, 1);
   }
   // Adobe's CMYK JPEGs store the inks inverted, as nearly all CMYK JPEGs are Adobe's.
-  if (cmyk) {
+  bool converted = false;
+  if (profile != NULL) {
+    size_t count = (size_t)info.output_width * info.output_height;
+    if (cmyk) {
+      cmsHPROFILE p = cmsOpenProfileFromMem(profile, profile_length);
+      if (p != NULL && cmsGetColorSpace(p) != cmsSigCmykData) {
+        cmsCloseProfile(p);
+        p = NULL;
+      }
+      cmsHTRANSFORM t = to_srgb(p, info.saw_Adobe_marker ? TYPE_CMYK_8_REV : TYPE_CMYK_8, TYPE_RGBA_8);
+      if (t != NULL) {
+        unsigned char *rgba = malloc(stride * info.output_height);
+        if (rgba == NULL) quit(4, "out of memory");
+        cmsDoTransform(t, pixels, rgba, (cmsUInt32Number)count);
+        cmsDeleteTransform(t);
+        for (size_t i = 0; i < count; i++) rgba[i * 4 + 3] = 255;
+        free(pixels);
+        pixels = rgba;
+        converted = true;
+      }
+    } else {
+      cmsHTRANSFORM t = icc_transform(profile, profile_length, gray ? cmsSigGrayData : cmsSigRgbData);
+      if (t != NULL) {
+        apply_rgba(t, pixels, count);
+        cmsDeleteTransform(t);
+      }
+    }
+    free(profile);
+    profile = NULL;
+  }
+  if (cmyk && !converted) {
     bool inverted = info.saw_Adobe_marker;
     for (size_t i = 0; i < stride * info.output_height; i += 4) {
       unsigned c = pixels[i], m = pixels[i + 1], y = pixels[i + 2], k = pixels[i + 3];
@@ -339,6 +626,7 @@ static void serve_decode_image(uint64_t id, const struct json *job) {
   bool png = mime != NULL && strcmp(mime, "image/png") == 0;
   bool jpeg = mime != NULL && strcmp(mime, "image/jpeg") == 0;
   if (!png && !jpeg) malformed("decodeImage's mime is neither image/png nor image/jpeg");
+  cmsSetLogErrorHandler(cms_quiet);
   unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
   if (bytes == NULL) {
     send_error(id, "RESOURCE_LIMIT", "the image's bytes are more than 16 MiB");
@@ -349,6 +637,35 @@ static void serve_decode_image(uint64_t id, const struct json *job) {
   free(bytes);
 }
 
+// Where encodePng's PNG goes: a buffer that grows as libpng writes, and no further than a stream's limit.
+struct png_sink {
+  unsigned char *bytes;
+  size_t length, capacity;
+  bool over;
+};
+
+static void png_to_memory(png_structp png, png_bytep data, size_t count) {
+  struct png_sink *sink = png_get_io_ptr(png);
+  if (sink->over) return;
+  if (count > STREAM_BYTES - sink->length) {
+    sink->over = true;
+    return;
+  }
+  if (sink->length + count > sink->capacity) {
+    size_t capacity = sink->capacity * 2;
+    if (capacity < sink->length + count) capacity = sink->length + count;
+    if (capacity > STREAM_BYTES) capacity = STREAM_BYTES;
+    unsigned char *grown = realloc(sink->bytes, capacity);
+    if (grown == NULL) quit(4, "out of memory");
+    sink->bytes = grown;
+    sink->capacity = capacity;
+  }
+  memcpy(sink->bytes + sink->length, data, count);
+  sink->length += count;
+}
+
+static void png_flush_nothing(png_structp png) { (void)png; }
+
 static void serve_encode_png(uint64_t id, const struct json *job) {
   static const char *const names[] = {"width", "height", "bytes", NULL};
   only(job, names, "encodePng");
@@ -356,47 +673,55 @@ static void serve_encode_png(uint64_t id, const struct json *job) {
   size_t length;
   unsigned char *pixels = bytes_of(job, "bytes", (size_t)(width * height * 4), &length);
   if (pixels == NULL || length != width * height * 4) malformed("encodePng's bytes are not width × height × 4");
-  // libpng takes straight alpha.
+  // PNG takes straight alpha; an opaque pixel is the same either way.
   for (size_t i = 0; i < length; i += 4) {
     unsigned a = pixels[i + 3];
+    if (a == 255) continue;
     for (int c = 0; c < 3; c++) {
       unsigned v = pixels[i + (size_t)c];
       if (v > a) malformed("encodePng's pixels are not premultiplied");
       pixels[i + (size_t)c] = a == 0 ? 0 : (uint8_t)((v * 255 + a / 2) / a);
     }
   }
-  png_image image;
-  memset(&image, 0, sizeof image);
-  image.version = PNG_IMAGE_VERSION;
-  image.width = (png_uint_32)width;
-  image.height = (png_uint_32)height;
-  image.format = PNG_FORMAT_RGBA;
-  png_alloc_size_t size = 0;
-  if (!png_image_write_get_memory_size(image, size, 0, pixels, 0, NULL)) {
+  // One pass, at zlib's fastest level with the Sub filter: page content is flat, and the PNG stays lossless.
+  // The sink changes after setjmp, so it lives on the heap behind a pointer that does not.
+  struct png_sink *volatile sink = calloc(1, sizeof(struct png_sink));
+  if (sink == NULL) quit(4, "out of memory");
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_quiet);
+  if (png == NULL) quit(4, "out of memory");
+  png_infop info = png_create_info_struct(png);
+  if (info == NULL) quit(4, "out of memory");
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_write_struct(&png, &info);
     free(pixels);
+    free(sink->bytes);
+    free(sink);
     send_error(id, "INTERNAL", "libpng could not encode the image");
     return;
   }
-  if (size > STREAM_BYTES) {
-    free(pixels);
+  png_set_write_fn(png, sink, png_to_memory, png_flush_nothing);
+  png_set_compression_level(png, 1);
+  png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
+  png_set_IHDR(png, info, (png_uint_32)width, (png_uint_32)height, 8, PNG_COLOR_TYPE_RGB_ALPHA, PNG_INTERLACE_NONE,
+               PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+  png_write_info(png, info);
+  for (uint64_t y = 0; y < height; y++) png_write_row(png, pixels + (size_t)(y * width * 4));
+  png_write_end(png, info);
+  png_destroy_write_struct(&png, &info);
+  free(pixels);
+  if (sink->over) {
+    free(sink->bytes);
+    free(sink);
     send_error(id, "RESOURCE_LIMIT", "the PNG would be more than 32 MiB");
     return;
   }
-  unsigned char *encoded = malloc(size);
-  if (encoded == NULL) quit(4, "out of memory");
-  if (!png_image_write_to_memory(&image, encoded, &size, 0, pixels, 0, NULL)) {
-    free(pixels);
-    free(encoded);
-    send_error(id, "INTERNAL", "libpng could not encode the image");
-    return;
-  }
-  free(pixels);
   struct text r = {0};
   puts_text(&r, "\"png\":{}");
   send_result(id, true, &r);
   free(r.bytes);
-  send_chunks(id, encoded, size);
-  free(encoded);
+  send_chunks(id, sink->bytes, sink->length);
+  free(sink->bytes);
+  free(sink);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

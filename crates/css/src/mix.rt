@@ -1,0 +1,252 @@
+//! Color interpolation (CSS Color 4 §12, CSS Color 5 §2): colors made ready to interpolate in a color space (their
+//! missing components carried over or taken from the other color, powerless hues made missing, hues adjusted by
+//! the hue method) and interpolated premultiplied, for `color-mix()` and gradients.
+
+use crate::color::{Color, Space};
+use crate::space::{self, Triple, ONE};
+use crate::text::{self, Num};
+
+/// A <hue-interpolation-method>.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hue {
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+}
+
+/// The color space a <color-interpolation-method> names.
+pub fn space_named(k: &[u32]) -> Option<Space> {
+    let named: [(&[u8], Space); 16] = [
+        (b"srgb", Space::Predefined(space::SRGB)),
+        (b"srgb-linear", Space::Predefined(space::SRGB_LINEAR)),
+        (b"display-p3", Space::Predefined(space::DISPLAY_P3)),
+        (b"display-p3-linear", Space::Predefined(space::DISPLAY_P3_LINEAR)),
+        (b"a98-rgb", Space::Predefined(space::A98_RGB)),
+        (b"prophoto-rgb", Space::Predefined(space::PROPHOTO_RGB)),
+        (b"rec2020", Space::Predefined(space::REC2020)),
+        (b"lab", Space::Lab),
+        (b"oklab", Space::Oklab),
+        (b"xyz", Space::Predefined(space::XYZ_D65)),
+        (b"xyz-d50", Space::Predefined(space::XYZ_D50)),
+        (b"xyz-d65", Space::Predefined(space::XYZ_D65)),
+        (b"hsl", Space::Hsl),
+        (b"hwb", Space::Hwb),
+        (b"lch", Space::Lch),
+        (b"oklch", Space::Oklch),
+    ];
+    for entry in named.iter() {
+        if text::is(k, entry.0) {
+            return Some(entry.1);
+        }
+    }
+    None
+}
+
+/// The hue method a keyword names.
+pub fn hue_named(k: &[u32]) -> Option<Hue> {
+    if text::is(k, b"shorter") {
+        Some(Hue::Shorter)
+    } else if text::is(k, b"longer") {
+        Some(Hue::Longer)
+    } else if text::is(k, b"increasing") {
+        Some(Hue::Increasing)
+    } else if text::is(k, b"decreasing") {
+        Some(Hue::Decreasing)
+    } else {
+        None
+    }
+}
+
+/// The index of a polar space's hue component.
+pub fn hue_index(s: Space) -> Option<usize> {
+    match s {
+        Space::Hsl | Space::Hwb => Some(0),
+        Space::Lch | Space::Oklch => Some(2),
+        _ => None,
+    }
+}
+
+/// The missing-component bit of a polar space's hue; 0 for another space.
+fn hue_bit(s: Space) -> u8 {
+    match s {
+        Space::Hsl | Space::Hwb => 1,
+        Space::Lch | Space::Oklch => 4,
+        _ => 0,
+    }
+}
+
+/// What each component of a space stands for, for carrying missing components between spaces (CSS Color 4
+/// §12.2): 1 reds, 2 greens, 3 blues, 4 lightness, 5 colorfulness, 6 hue, 7 opponent a, 8 opponent b, 0 none.
+fn categories(s: Space) -> [u8; 3] {
+    match s {
+        Space::Hsl => [6, 5, 4],
+        Space::Hwb => [6, 0, 0],
+        Space::Lab | Space::Oklab => [4, 7, 8],
+        Space::Lch | Space::Oklch => [4, 5, 6],
+        _ => [1, 2, 3],
+    }
+}
+
+/// A color in an interpolation space: its components (`space`'s fixed-point units), its alpha (0–1) and which
+/// are missing (bits 0–2 the components, bit 3 alpha).
+#[derive(Clone, Copy)]
+pub struct Mixable {
+    pub c: Triple,
+    pub alpha: i64,
+    pub missing: u8,
+}
+
+/// `col` (with no `currentcolor` left in it) in the interpolation space `to`.
+pub fn mixable(col: &Color, to: Space) -> Mixable {
+    let alpha = if col.missing & 8 != 0 { 0 } else { space::of_num(col.alpha).max(0).min(ONE) };
+    let c = space::convert(col.space, space::components(col), to);
+    let mut missing: u8 = col.missing & 8;
+    // Missing components carry over to the analogous components of the interpolation space.
+    let from = categories(col.space);
+    let into = categories(to);
+    let mut i: usize = 0;
+    while i < 3 {
+        if col.missing & (1u8 << (i as u32)) != 0 && from[i] != 0 {
+            let mut j: usize = 0;
+            while j < 3 {
+                if into[j] == from[i] {
+                    missing |= 1u8 << (j as u32);
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    // A hue is powerless where the color has no chroma (or HSL's saturation, or HWB's whiteness and blackness
+    // make it gray), and is then missing.
+    let powerless = match to {
+        Space::Hsl => c[1] == 0 || c[2] <= 0 || c[2] >= ONE,
+        Space::Hwb => c[1].saturating_add(c[2]) >= ONE,
+        Space::Lch => c[1] <= space::ratio(15, 10000),
+        Space::Oklch => c[1] <= space::ratio(4, 1000000),
+        _ => false,
+    };
+    if powerless {
+        missing |= hue_bit(to);
+    }
+    Mixable { c, alpha, missing }
+}
+
+/// Two colors made ready to interpolate in `s`: each missing component takes the other color's value (zero if both
+/// miss it), and the hues are adjusted to `hue`.
+pub fn pair(a: Mixable, b: Mixable, s: Space, hue: Hue) -> (Mixable, Mixable) {
+    let (mut x, mut y) = (a, b);
+    let mut i: usize = 0;
+    while i < 3 {
+        let bit = 1u8 << (i as u32);
+        let (mx, my) = (x.missing & bit != 0, y.missing & bit != 0);
+        if mx && my {
+            x.c[i] = 0;
+            y.c[i] = 0;
+        } else if mx {
+            x.c[i] = y.c[i];
+        } else if my {
+            y.c[i] = x.c[i];
+        }
+        i += 1;
+    }
+    let (ax, ay) = (x.missing & 8 != 0, y.missing & 8 != 0);
+    if ax && !ay {
+        x.alpha = y.alpha;
+    } else if ay && !ax {
+        y.alpha = x.alpha;
+    } else if ax && ay {
+        x.alpha = ONE;
+        y.alpha = ONE;
+    }
+    x.missing = 0;
+    y.missing = 0;
+    let h = match s {
+        Space::Hsl | Space::Hwb => 0,
+        Space::Lch | Space::Oklch => 2,
+        _ => 3,
+    };
+    if h < 3 {
+        let (h1, mut h2) = (space::normalize_hue(x.c[h]), space::normalize_hue(y.c[h]));
+        let d = h2.saturating_sub(h1);
+        let half = 180 * ONE;
+        let full = 360 * ONE;
+        match hue {
+            Hue::Shorter => {
+                if d > half {
+                    h2 = h2.saturating_sub(full);
+                } else if d < 0i64.saturating_sub(half) {
+                    h2 = h2.saturating_add(full);
+                }
+            }
+            Hue::Longer => {
+                if d > 0 && d < half {
+                    h2 = h2.saturating_sub(full);
+                } else if d > 0i64.saturating_sub(half) && d <= 0 {
+                    h2 = h2.saturating_add(full);
+                }
+            }
+            Hue::Increasing => {
+                if d < 0 {
+                    h2 = h2.saturating_add(full);
+                }
+            }
+            Hue::Decreasing => {
+                if d > 0 {
+                    h2 = h2.saturating_sub(full);
+                }
+            }
+        }
+        x.c[h] = h1;
+        y.c[h] = h2;
+    }
+    (x, y)
+}
+
+/// The color a fraction `w` (fixed point, 0 is `a`) of the way from `a` to `b`, interpolated premultiplied in
+/// `s` (CSS Color 4 §12.3): its components and alpha.
+pub fn between(a: &Mixable, b: &Mixable, w: i64, s: Space) -> Mixable {
+    let alpha = a.alpha.saturating_add(space::mul(b.alpha.saturating_sub(a.alpha), w));
+    let hue = hue_index(s);
+    let mut c: Triple = [0; 3];
+    let mut i: usize = 0;
+    while i < 3 {
+        let is_hue = match hue {
+            Some(h) => h == i,
+            None => false,
+        };
+        if is_hue {
+            c[i] = space::normalize_hue(a.c[i].saturating_add(space::mul(b.c[i].saturating_sub(a.c[i]), w)));
+        } else {
+            let (pa, pb) = (space::mul(a.c[i], a.alpha), space::mul(b.c[i], b.alpha));
+            let p = pa.saturating_add(space::mul(pb.saturating_sub(pa), w));
+            c[i] = if alpha == 0 { p } else { space::div(p, alpha) };
+        }
+        i += 1;
+    }
+    Mixable { c, alpha, missing: 0 }
+}
+
+/// A mixed color as a css color in `s`: its components in the units `Color` keeps for that space.
+pub fn to_color(m: &Mixable, s: Space) -> Color {
+    let mut c = Color::rgba(0, 0, 0, space::to_num(m.alpha));
+    c.space = s;
+    let scale: [i64; 3] = match s {
+        Space::Srgb => [255, 255, 255],
+        Space::Hsl | Space::Hwb => [1, 100, 100],
+        _ => [1, 1, 1],
+    };
+    let mut i: usize = 0;
+    while i < 3 {
+        c.c[i] = space::to_num(m.c[i].saturating_mul(scale[i]));
+        i += 1;
+    }
+    c.missing = m.missing;
+    c
+}
+
+/// A number 0–1 as fixed point: what a mixing percentage over 100 is.
+pub fn fraction(n: Num) -> i64 {
+    space::of_num(n)
+}

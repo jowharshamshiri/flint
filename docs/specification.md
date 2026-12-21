@@ -107,7 +107,7 @@ All components run on one host. No cloud dependencies exist. One launcher starts
 | Core JS semantics | ECMA-262 2026 edition, bounded profile in §9; own lexer/parser/bytecode/VM |
 | Web semantics | WHATWG HTML, DOM, URL, Fetch, Encoding; CSSWG modules in §9; pinned snapshot identifiers |
 | Transport | libcurl with OpenSSL backend, HTTP/1.1 and HTTP/2 via nghttp2; packaged static helper |
-| Image codecs | libpng, libjpeg-turbo; zlib for codec support; packaged static helper |
+| Image codecs | libpng, libjpeg-turbo; Little CMS 2 for color management of tagged images; zlib for codec support; packaged static helper |
 | Fonts and bidi | FreeType, HarfBuzz, FriBidi, WOFF2 decoder, bundled Noto Sans/Serif/Mono fonts |
 | Browser graphics | Rattle display list and CPU rasterizer, premultiplied RGBA8 surfaces |
 | OS security | Linux namespaces, no_new_privs, seccomp-BPF, resource limits, process groups and cgroups v2 where available; narrow launcher adapter |

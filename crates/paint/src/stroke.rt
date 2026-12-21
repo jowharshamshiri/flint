@@ -1,0 +1,572 @@
+//! Polylines and their strokes (SVG 2 §13.5, HTML's Canvas 2D line styles): curves and arcs flattened to
+//! polylines, dashes cut from them, and their strokes built as polygons (a quadrilateral along each segment, a join
+//! at each vertex between two, a cap at each open end), all turned the same way so that their union fills by the
+//! nonzero rule.
+//!
+//! Coordinates are fixed point with 32 fraction bits (`css::space::ONE`), in a user space that an affine transform
+//! maps to layout units (1/64 px); a polygon added to a path keeps its points to 1/16384 px. Curves and arcs are
+//! flattened to within 1/1024 px of the curve.
+
+use crate::path::{self, Fine, Path};
+use css::space::{self, ONE};
+use layout::geom::{self, Point};
+use layout::svg::Affine;
+use std::vec::Vec;
+
+/// How a polyline is stroked: its width, its caps (0 butt, 1 round, 2 square), its joins (0 miter, 1 round, 2 bevel)
+/// and its miter limit, fixed point.
+#[derive(Clone, Copy)]
+pub struct Stroke {
+    pub width: i64,
+    pub cap: u8,
+    pub join: u8,
+    pub miter_limit: i64,
+}
+
+/// The shortest segment a stroke keeps, in user units (fixed point): 1/65536 of a unit.
+const MIN_STEP: i64 = ONE >> 16;
+
+/// The most points a shape's outline or stroke may have.
+pub const MAX_POINTS: usize = 1048576;
+
+/// A polyline in user units, closed or open.
+#[derive(Clone, Drop)]
+pub struct Poly {
+    pub points: Vec<(i64, i64)>,
+    pub closed: bool,
+}
+
+/// A point through `m`, as layout units, to the nearest: a scale that fixed point holds a little low (0.2) must not
+/// move a point a whole unit.
+pub fn apply(m: &Affine, p: (i64, i64)) -> Point {
+    let x = space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]);
+    let y = space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]);
+    Point { x: geom::clamp(nearest(x)), y: geom::clamp(nearest(y)) }
+}
+
+/// A fixed-point value to the nearest whole number, halves up.
+fn nearest(v: i64) -> i64 {
+    v.saturating_add(ONE / 2).div_euclid(ONE)
+}
+
+/// How many layout units one user unit spans through `m`, at most: for choosing how finely to flatten curves.
+pub fn scale_of(m: &Affine) -> i64 {
+    let a = m[0].saturating_abs().saturating_add(m[1].saturating_abs());
+    let b = m[2].saturating_abs().saturating_add(m[3].saturating_abs());
+    if a > b { a } else { b }
+}
+
+/// A point through `m`, in a path's fine units (1/16384 px), to the nearest.
+pub fn apply_fine(m: &Affine, p: (i64, i64)) -> Fine {
+    let x = space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]);
+    let y = space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]);
+    Fine { x: to_fine(x), y: to_fine(y) }
+}
+
+/// Fixed-point layout units as fine units (256 to a layout unit), to the nearest, halves up.
+fn to_fine(v: i64) -> i64 {
+    v.saturating_add(ONE / 512).div_euclid(ONE / path::PER_UNIT)
+}
+
+/// Adds a polygon, mapped through `m`, to `path`.
+pub fn add(path: &mut Path, m: &Affine, points: &[(i64, i64)]) {
+    let mut first = true;
+    for &pt in points.iter() {
+        let q = apply_fine(m, pt);
+        if first {
+            path.move_to_fine(q);
+            first = false;
+        } else {
+            path.line_to_fine(q);
+        }
+    }
+    path.close();
+}
+
+/// The most lines a curve or arc is flattened to.
+const MOST_STEPS: i64 = 4096;
+
+/// How many lines a cubic whose second derivative is at most `bend` user units (fixed point) is flattened to through
+/// a transform of scale `detail`, so that it strays at most 1/1024 px: a line over 1/n of the curve strays at most
+/// bend / (8 n²), so n² = bend · 128 px, from 1 to `MOST_STEPS`.
+pub fn cubic_steps(bend: i64, detail: i64) -> i64 {
+    // bend in layout units (fixed point), then n² = bend / 64 · 128.
+    let squared = space::mul(bend, detail).saturating_mul(2);
+    root_steps(squared, 1)
+}
+
+/// How many lines an arc of radius `r` and `sweep` degrees (fixed point) is flattened to through a transform of scale
+/// `detail`, so that each chord's sagitta is at most 1/1024 px: a chord over δ radians strays r δ² / 8, so the arc
+/// takes |sweep| · √(128 r) lines, r in px, from 4 to `MOST_STEPS`.
+pub fn arc_steps(r: i64, sweep: i64, detail: i64) -> i64 {
+    // r · 128 px = r in layout units (fixed point) · 2.
+    let per_radian = space::sqrt(space::mul(r, detail).saturating_mul(2));
+    let radians = space::mul(sweep.saturating_abs(), space::ratio(314159265, 18000000000));
+    let n = space::mul(per_radian, radians) / ONE + 1;
+    if n < 4 { 4 } else if n > MOST_STEPS { MOST_STEPS } else { n }
+}
+
+/// √(squared / ONE) rounded up, from `least` to `MOST_STEPS`, for `squared` fixed point.
+fn root_steps(squared: i64, least: i64) -> i64 {
+    if squared >= MOST_STEPS.saturating_mul(MOST_STEPS).saturating_mul(ONE) {
+        return MOST_STEPS;
+    }
+    let n = space::sqrt(squared) / ONE + 1;
+    if n < least { least } else if n > MOST_STEPS { MOST_STEPS } else { n }
+}
+
+/// The point a fraction `t` (fixed point) along a cubic.
+pub fn cubic_at(p0: (i64, i64), p1: (i64, i64), p2: (i64, i64), p3: (i64, i64), t: i64) -> (i64, i64) {
+    let u = ONE.saturating_sub(t);
+    let a = space::mul(space::mul(u, u), u);
+    let b = space::mul(space::mul(u, u), t).saturating_mul(3);
+    let c = space::mul(space::mul(u, t), t).saturating_mul(3);
+    let d = space::mul(space::mul(t, t), t);
+    (
+        space::mul(a, p0.0).saturating_add(space::mul(b, p1.0)).saturating_add(space::mul(c, p2.0)).saturating_add(space::mul(d, p3.0)),
+        space::mul(a, p0.1).saturating_add(space::mul(b, p1.1)).saturating_add(space::mul(c, p2.1)).saturating_add(space::mul(d, p3.1)),
+    )
+}
+
+/// |a − 2b + c|, its coordinates' magnitudes summed: at least its length.
+fn second_difference(a: (i64, i64), b: (i64, i64), c: (i64, i64)) -> i64 {
+    let x = a.0.saturating_sub(b.0.saturating_mul(2)).saturating_add(c.0).saturating_abs();
+    let y = a.1.saturating_sub(b.1.saturating_mul(2)).saturating_add(c.1).saturating_abs();
+    x.saturating_add(y)
+}
+
+pub fn distance(a: (i64, i64), b: (i64, i64)) -> i64 {
+    let (dx, dy) = (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
+    space::sqrt(space::mul(dx, dx).saturating_add(space::mul(dy, dy)))
+}
+
+pub fn push_point(points: &mut Vec<(i64, i64)>, p: (i64, i64)) {
+    if points.len() < MAX_POINTS {
+        points.push(p);
+    }
+}
+
+/// Appends a cubic from `p0` (already in `points`) to `p3`, flattened.
+pub fn cubic(points: &mut Vec<(i64, i64)>, p0: (i64, i64), p1: (i64, i64), p2: (i64, i64), p3: (i64, i64), detail: i64) {
+    let d1 = second_difference(p0, p1, p2);
+    let d2 = second_difference(p1, p2, p3);
+    let n = cubic_steps((if d1 > d2 { d1 } else { d2 }).saturating_mul(6), detail);
+    let mut k: i64 = 1;
+    while k <= n && k <= MOST_STEPS {
+        push_point(points, cubic_at(p0, p1, p2, p3, space::ratio(k, n)));
+        k += 1;
+    }
+}
+
+/// Appends an elliptical arc of center `(cx, cy)`, radii `rx`, `ry`, rotated by `phi` degrees, from angle `start`
+/// through `sweep` degrees (fixed point), flattened.
+pub fn arc(points: &mut Vec<(i64, i64)>, cx: i64, cy: i64, rx: i64, ry: i64, phi: i64, start: i64, sweep: i64, detail: i64) {
+    let (sp, cp) = space::sin_cos(phi);
+    let r = if rx > ry { rx } else { ry };
+    let n = arc_steps(r, sweep, detail);
+    let mut k: i64 = 1;
+    while k <= n && k <= MOST_STEPS {
+        let a = start.saturating_add(space::mul(sweep, space::ratio(k, n)));
+        let (s, c) = space::sin_cos(a);
+        let (x, y) = (space::mul(rx, c), space::mul(ry, s));
+        push_point(points, (cx.saturating_add(space::mul(cp, x)).saturating_sub(space::mul(sp, y)), cy.saturating_add(space::mul(sp, x)).saturating_add(space::mul(cp, y))));
+        k += 1;
+    }
+}
+
+/// A closed ellipse as a polyline.
+pub fn ellipse(cx: i64, cy: i64, rx: i64, ry: i64, detail: i64) -> Poly {
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    push_point(&mut points, (cx.saturating_add(rx), cy));
+    arc(&mut points, cx, cy, rx, ry, 0, 0, 360 * ONE, detail);
+    Poly { points, closed: true }
+}
+
+/// An arc command (SVG 2 §9.5 and the implementation notes' endpoint-to-center conversion): from `a` to `b` with
+/// radii `rx`, `ry` rotated by `phi` degrees.
+pub fn arc_to(points: &mut Vec<(i64, i64)>, a: (i64, i64), rx0: i64, ry0: i64, phi: i64, large: bool, sweep: bool, b: (i64, i64), detail: i64) {
+    let (mut rx, mut ry) = (rx0.saturating_abs(), ry0.saturating_abs());
+    if a.0 == b.0 && a.1 == b.1 {
+        return;
+    }
+    if rx == 0 || ry == 0 {
+        push_point(points, b);
+        return;
+    }
+    let (s, c) = space::sin_cos(phi);
+    // The midpoint, rotated into the ellipse's frame.
+    let (hx, hy) = (a.0.saturating_sub(b.0) / 2, a.1.saturating_sub(b.1) / 2);
+    let x1 = space::mul(c, hx).saturating_add(space::mul(s, hy));
+    let y1 = space::mul(c, hy).saturating_sub(space::mul(s, hx));
+    // Radii too small to reach are scaled up.
+    let lambda = space::div(space::mul(x1, x1), space::mul(rx, rx)).saturating_add(space::div(space::mul(y1, y1), space::mul(ry, ry)));
+    if lambda > ONE {
+        let f = space::sqrt(lambda);
+        rx = space::mul(rx, f);
+        ry = space::mul(ry, f);
+    }
+    let (rx2, ry2) = (space::mul(rx, rx), space::mul(ry, ry));
+    let (x12, y12) = (space::mul(x1, x1), space::mul(y1, y1));
+    let num = space::mul(rx2, ry2).saturating_sub(space::mul(rx2, y12)).saturating_sub(space::mul(ry2, x12));
+    let den = space::mul(rx2, y12).saturating_add(space::mul(ry2, x12));
+    let mut co = if den > 0 && num > 0 { space::sqrt(space::div(num, den)) } else { 0 };
+    if large == sweep {
+        co = co.saturating_neg();
+    }
+    let cx1 = space::mul(co, space::div(space::mul(rx, y1), ry));
+    let cy1 = space::mul(co, space::div(space::mul(ry, x1), rx)).saturating_neg();
+    let (mx, my) = (a.0.saturating_add(b.0) / 2, a.1.saturating_add(b.1) / 2);
+    let cx = space::mul(c, cx1).saturating_sub(space::mul(s, cy1)).saturating_add(mx);
+    let cy = space::mul(s, cx1).saturating_add(space::mul(c, cy1)).saturating_add(my);
+    // The start angle and the sweep, in degrees.
+    let ux = space::div(x1.saturating_sub(cx1), rx);
+    let uy = space::div(y1.saturating_sub(cy1), ry);
+    let vx = space::div(x1.saturating_neg().saturating_sub(cx1), rx);
+    let vy = space::div(y1.saturating_neg().saturating_sub(cy1), ry);
+    let theta = space::atan2(uy, ux);
+    let mut delta = space::atan2(vy, vx).saturating_sub(theta);
+    if sweep && delta < 0 {
+        delta = delta.saturating_add(360 * ONE);
+    } else if !sweep && delta > 0 {
+        delta = delta.saturating_sub(360 * ONE);
+    }
+    arc(points, cx, cy, rx, ry, phi, theta, delta, detail);
+    // End exactly on the endpoint.
+    if let Some(l) = points.last_mut() {
+        *l = b;
+    }
+}
+
+/// The dashed pieces of polylines (SVG 2 §13.5.7, Canvas's dash list): `lengths` alternately on and off, an odd
+/// count repeated once, starting `offset` into the pattern; None for no dashes (an empty list, a negative length or
+/// lengths summing to zero).
+pub fn dashes(polys: &[Poly], lengths: &[i64], dash_offset: i64) -> Option<Vec<Poly>> {
+    if lengths.len() == 0 {
+        return None;
+    }
+    let mut pattern: Vec<i64> = Vec::new();
+    let mut total: i64 = 0;
+    // An odd count repeats once to make it even.
+    let mut round: usize = 0;
+    while round < 2 {
+        for &d in lengths.iter() {
+            if d < 0 {
+                return None;
+            }
+            pattern.push(d);
+            total = total.saturating_add(d);
+        }
+        if lengths.len() % 2 == 0 {
+            break;
+        }
+        round += 1;
+    }
+    if total <= 0 {
+        return None;
+    }
+    let mut out: Vec<Poly> = Vec::new();
+    for poly in polys.iter() {
+        let mut pts = poly.points.clone();
+        if poly.closed {
+            if let Some(&f) = pts.first() {
+                push_point(&mut pts, f);
+            }
+        }
+        // Where the pattern stands at the start: the offset, into [0, total).
+        let offset = dash_offset.rem_euclid(total);
+        let mut index: usize = 0;
+        let mut left = 0i64;
+        // Skip the offset's length of the pattern.
+        let mut skip = offset;
+        let mut fuel = pattern.len().saturating_mul(2).saturating_add(2);
+        while fuel > 0 {
+            fuel -= 1;
+            let len = match pattern.get(index) {
+                Some(&l) => l,
+                None => break,
+            };
+            if skip < len {
+                left = len.saturating_sub(skip);
+                break;
+            }
+            skip = skip.saturating_sub(len);
+            index = next_index(index, pattern.len());
+        }
+        let mut on = index % 2 == 0;
+        let mut piece: Vec<(i64, i64)> = Vec::new();
+        if on {
+            if let Some(&f) = pts.first() {
+                push_point(&mut piece, f);
+            }
+        }
+        let mut k: usize = 1;
+        while k < pts.len() {
+            let (a, b) = (pts[k - 1], pts[k]);
+            let seg = distance(a, b);
+            let mut done: i64 = 0;
+            let mut guard: usize = 0;
+            while done < seg && guard < 1000000 {
+                guard += 1;
+                let step = left.min(seg.saturating_sub(done));
+                done = done.saturating_add(step);
+                left = left.saturating_sub(step);
+                let f = if seg > 0 { space::div(done, seg) } else { ONE };
+                let q = (a.0.saturating_add(space::mul(b.0.saturating_sub(a.0), f)), a.1.saturating_add(space::mul(b.1.saturating_sub(a.1), f)));
+                if left <= 0 {
+                    if on {
+                        push_point(&mut piece, q);
+                        if out.len() < MAX_POINTS {
+                            out.push(Poly { points: piece.clone(), closed: false });
+                        }
+                        piece = Vec::new();
+                    } else {
+                        push_point(&mut piece, q);
+                    }
+                    on = !on;
+                    index = next_index(index, pattern.len());
+                    left = match pattern.get(index) {
+                        Some(&l) => l,
+                        None => 0,
+                    };
+                } else if on {
+                    push_point(&mut piece, q);
+                }
+            }
+            k += 1;
+        }
+        if on && piece.len() > 1 {
+            out.push(Poly { points: piece, closed: false });
+        }
+    }
+    Some(out)
+}
+
+/// Point `i` of `pts`, the origin past the end.
+fn at(pts: &[(i64, i64)], i: usize) -> (i64, i64) {
+    match pts.get(i) {
+        Some(&p) => p,
+        None => (0, 0),
+    }
+}
+
+/// The index after `i` in a cycle of `len`.
+fn next_index(i: usize, len: usize) -> usize {
+    let j = i.saturating_add(1);
+    if j >= len { 0 } else { j }
+}
+
+/// The signed area of a polygon, twice: positive for one orientation.
+pub fn area(points: &[(i64, i64)]) -> i128 {
+    let mut sum: i128 = 0;
+    let n = points.len();
+    let mut k: usize = 0;
+    while k < n {
+        let a = points[k];
+        let b = points[(k + 1) % n];
+        sum = sum.saturating_add((a.0 as i128).saturating_mul(b.1 as i128)).saturating_sub((b.0 as i128).saturating_mul(a.1 as i128));
+        k += 1;
+    }
+    sum
+}
+
+/// Adds a polygon to a stroke's path, all of the stroke's polygons turned the same way so that their union fills
+/// by the nonzero rule.
+pub fn piece(path: &mut Path, m: &Affine, points: &mut Vec<(i64, i64)>) {
+    let a = area(points);
+    // A polygon with no area covers nothing, and has no orientation to turn.
+    if a == 0 {
+        return;
+    }
+    if a < 0 {
+        points.reverse();
+    }
+    add(path, m, points);
+}
+
+/// A circle (a round join or cap) of radius `r` at `c`.
+pub fn disc(path: &mut Path, m: &Affine, c: (i64, i64), r: i64, detail: i64) {
+    let mut e = ellipse(c.0, c.1, r, r, detail);
+    piece(path, m, &mut e.points);
+}
+
+/// The stroke of one polyline (SVG 2 §13.5), as pieces that the nonzero rule fills as their union: a rectangle along
+/// each segment, a join on the outside of each turn between two (a closed polyline's every vertex), and a cap at each
+/// end of an open one. Every piece is wound the same way, so where they overlap, as segments do on the inside of a
+/// turn, the stroke is covered once; and pieces that meet share their edges point for point (a segment's rectangle
+/// passes through its ends on the centerline), so no seam opens between them.
+pub fn stroke(path: &mut Path, poly: &Poly, p: &Stroke, m: &Affine, detail: i64) {
+    let half = p.width / 2;
+    // The points, without repeats: a point closer to the last than `MIN_STEP` would make a segment with no
+    // direction, whose normal is nothing.
+    let mut pts: Vec<(i64, i64)> = Vec::new();
+    for &q in poly.points.iter() {
+        let repeat = match pts.last() {
+            Some(&l) => distance(l, q) <= MIN_STEP,
+            None => false,
+        };
+        if !repeat {
+            push_point(&mut pts, q);
+        }
+    }
+    if poly.closed && pts.len() > 1 {
+        let same = match (pts.first(), pts.last()) {
+            (Some(&f), Some(&l)) => distance(f, l) <= MIN_STEP,
+            _ => false,
+        };
+        if same {
+            pts.pop();
+        }
+    }
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // A zero-length subpath: a round cap draws a dot, a square cap a square, aligned to the user axes.
+        let c = at(&pts, 0);
+        if p.cap == 1 {
+            disc(path, m, c, half, detail);
+        } else if p.cap == 2 {
+            let mut sq: Vec<(i64, i64)> = Vec::new();
+            sq.push((c.0.saturating_sub(half), c.1.saturating_sub(half)));
+            sq.push((c.0.saturating_add(half), c.1.saturating_sub(half)));
+            sq.push((c.0.saturating_add(half), c.1.saturating_add(half)));
+            sq.push((c.0.saturating_sub(half), c.1.saturating_add(half)));
+            piece(path, m, &mut sq);
+        }
+        return;
+    }
+    let segments = if poly.closed { n } else { n - 1 };
+    if segments == 0 || half <= 0 {
+        return;
+    }
+    // Each segment's left normal times half the width.
+    let mut normals: Vec<(i64, i64)> = Vec::new();
+    let mut k: usize = 0;
+    while k < segments {
+        let a = at(&pts, k);
+        let b = at(&pts, next_index(k, n));
+        let len = distance(a, b);
+        let (dx, dy) = (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
+        let nrm = if len > 0 { (space::mul(space::div(dy.saturating_neg(), len), half), space::mul(space::div(dx, len), half)) } else { (0, 0) };
+        normals.push(nrm);
+        k += 1;
+    }
+    // The segments' rectangles, through their ends on the centerline.
+    let mut s: usize = 0;
+    while s < segments {
+        let (a, b, nrm) = (at(&pts, s), at(&pts, next_index(s, n)), nth(&normals, s));
+        let mut quad: Vec<(i64, i64)> = Vec::new();
+        quad.push(offset(a, nrm, 1));
+        quad.push(offset(b, nrm, 1));
+        quad.push(b);
+        quad.push(offset(b, nrm, -1));
+        quad.push(offset(a, nrm, -1));
+        quad.push(a);
+        piece(path, m, &mut quad);
+        s += 1;
+    }
+    // The joins: at every vertex of a closed polyline, at the inner ones of an open one.
+    let mut j: usize = if poly.closed { 0 } else { 1 };
+    let last_join = if poly.closed { n } else { n - 1 };
+    while j < last_join {
+        let before = if j == 0 { segments - 1 } else { j - 1 };
+        let mut join: Vec<(i64, i64)> = Vec::new();
+        let v = at(&pts, j);
+        join.push(v);
+        extend(&mut join, &outer_points(v, nth(&normals, before), nth(&normals, j), p, half, detail));
+        piece(path, m, &mut join);
+        j += 1;
+    }
+    if !poly.closed {
+        let (first, last) = (nth(&normals, 0), nth(&normals, segments - 1));
+        // The end cap points along the last segment; the start cap back along the first.
+        cap(path, m, at(&pts, n - 1), last, (last.1, last.0.saturating_neg()), p.cap, half, detail);
+        cap(path, m, at(&pts, 0), first, (first.1.saturating_neg(), first.0), p.cap, half, detail);
+    }
+}
+
+fn nth(normals: &[(i64, i64)], i: usize) -> (i64, i64) {
+    match normals.get(i) {
+        Some(&x) => x,
+        None => (0, 0),
+    }
+}
+
+/// `v` moved `side` (1 or −1) times the offset `n`.
+fn offset(v: (i64, i64), n: (i64, i64), side: i64) -> (i64, i64) {
+    (v.0.saturating_add(n.0.saturating_mul(side)), v.1.saturating_add(n.1.saturating_mul(side)))
+}
+
+fn extend(out: &mut Vec<(i64, i64)>, more: &[(i64, i64)]) {
+    for &q in more.iter() {
+        push_point(out, q);
+    }
+}
+
+/// The outside of the turn at vertex `v` between a segment of offset normal `na` and the next, of `nb`: from the first
+/// segment's offset through the join (a miter's point within the limit, a round join's arc, nothing for a bevel) to
+/// the second's. Nothing where the polyline runs straight on.
+fn outer_points(v: (i64, i64), na: (i64, i64), nb: (i64, i64), p: &Stroke, half: i64, detail: i64) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let cross = (na.0 as i128).saturating_mul(nb.1 as i128).saturating_sub((na.1 as i128).saturating_mul(nb.0 as i128));
+    let dot = space::mul(na.0, nb.0).saturating_add(space::mul(na.1, nb.1));
+    if cross == 0 && dot >= 0 {
+        return out;
+    }
+    // The left side is outside a turn to the right (a negative cross product); a full reversal turns on the left.
+    let side: i64 = if cross > 0 { -1 } else { 1 };
+    let a = offset(v, na, side);
+    let b = offset(v, nb, side);
+    out.push(a);
+    if p.join == 1 {
+        // A round join: the arc about `v` from `a` to `b` the short way; a full reversal turns forward, through the
+        // first segment's direction.
+        let start = space::atan2(a.1.saturating_sub(v.1), a.0.saturating_sub(v.0));
+        let stop = space::atan2(b.1.saturating_sub(v.1), b.0.saturating_sub(v.0));
+        let turn = stop.saturating_sub(start).rem_euclid(360 * ONE);
+        let mut sweep = if turn > 180 * ONE { turn.saturating_sub(360 * ONE) } else { turn };
+        if cross == 0 {
+            sweep = -180 * ONE;
+        }
+        arc(&mut out, v.0, v.1, half, half, 0, start, sweep, detail);
+    } else if p.join == 0 {
+        let h2 = space::mul(half, half);
+        let denominator = h2.saturating_add(dot);
+        if denominator > 0 {
+            // The miter point: v + (na + nb)·h² / (h² + na·nb); its distance over h is the miter ratio.
+            let f = space::div(h2, denominator);
+            let mx = space::mul(na.0.saturating_add(nb.0).saturating_mul(side), f);
+            let my = space::mul(na.1.saturating_add(nb.1).saturating_mul(side), f);
+            let ratio = space::div(space::sqrt(space::mul(mx, mx).saturating_add(space::mul(my, my))), half);
+            if ratio <= p.miter_limit {
+                out.push((v.0.saturating_add(mx), v.1.saturating_add(my)));
+            }
+        }
+    }
+    out.push(b);
+    out
+}
+
+/// The cap at `end` of a segment whose offset normal there is `n`, reaching out along `d` (half the width long):
+/// nothing for a butt cap, the square beyond the end, or the half circle through `end + d`. It runs from the end on
+/// the centerline, as the segment's rectangle does.
+fn cap(path: &mut Path, m: &Affine, end: (i64, i64), n: (i64, i64), d: (i64, i64), kind: u8, half: i64, detail: i64) {
+    if kind == 0 {
+        return;
+    }
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    points.push(end);
+    points.push(offset(end, n, 1));
+    if kind == 2 {
+        push_point(&mut points, (end.0.saturating_add(n.0).saturating_add(d.0), end.1.saturating_add(n.1).saturating_add(d.1)));
+        push_point(&mut points, (end.0.saturating_sub(n.0).saturating_add(d.0), end.1.saturating_sub(n.1).saturating_add(d.1)));
+    } else {
+        // From n round through d: a half turn whose sense the cross product of n and d gives.
+        let cross = (n.0 as i128).saturating_mul(d.1 as i128).saturating_sub((n.1 as i128).saturating_mul(d.0 as i128));
+        let sweep = if cross > 0 { 180 * ONE } else { -180 * ONE };
+        arc(&mut points, end.0, end.1, half, half, 0, space::atan2(n.1, n.0), sweep, detail);
+    }
+    push_point(&mut points, offset(end, n, -1));
+    piece(path, m, &mut points);
+}

@@ -126,7 +126,7 @@ A rules file lists its gates in order; a case runs at the first that takes it, a
 |---|---|
 | runner `html5lib` | The html5lib tree-construction wrapper pages that need no script (`html5lib_url.html` with any `.dat` file but `scripted_*.dat`). Every html5lib wrapper page, whatever its status, lists its subtests as `resources/test.js` names them. |
 | runner `css-helpers` | A testharness page whose only scripts are WPT's harness, `css/support/parsing-testcommon.js` or `computed-testcommon.js`, and literal calls of their test functions (`test_valid_selector`, `test_invalid_selector`, `test_valid_forgiving_selector`, `test_valid_value`, `test_invalid_value`, `test_valid_rule`, `test_invalid_rule`, `test_computed_value`) with string or string-array arguments, and no event handler attributes. It lists one subtest per call, named as the helper names its test; a subtest whose arguments match a `subtests` pattern names that exclusion and is out of profile. |
-| `types`, `without`, `with`, `id` | A case of one of the types, none of whose pages contains any of the `without` texts, one of whose pages matches one of the `with` patterns (when the gate gives them), whose id matches the `id` pattern. A gate with `with` patterns routes the cases that use a feature to the area that owns it, ahead of the gate that takes them by folder. |
+| `types`, `without`, `without_pattern`, `with`, `id` | A case of one of the types, none of whose pages contains any of the `without` texts or matches any of the `without_pattern` patterns, one of whose pages matches one of the `with` patterns (when the gate gives them), whose id matches the `id` pattern. A gate with `with` patterns routes the cases that use a feature to the area that owns it, ahead of the gate that takes them by folder. |
 | none | Every case left |
 
 `counts` gives the totals: cases, included and excluded, the cases each gate runs (`run_GATE`), and for a data
@@ -213,6 +213,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `encodings` | F03: encoding UTF-8 only | Pages and style sheets in other encodings (`css-syntax/charset/`) |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
 | `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images |
+| `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
 | `custom-elements` | the same | Custom elements, `:defined`, `:state()` |
@@ -255,7 +256,7 @@ Scope: the folders of WPT's CSS tests for F10's layout and F11's rendering, and 
 
 Rendering has four areas, and a case runs at the area its folder belongs to, unless its
 pages use a feature another area owns. Each takes the reftests and crashtests none of whose pages has a script, an
-iframe, a plugin or a form control: a reftest's pixels are compared with its references', both rendered by Flint,
+event handler attribute (`on…=` in a tag), an iframe, a plugin or a form control: a reftest's pixels are compared with its references', both rendered by Flint,
 and a crashtest passes when its page loads and renders without failing.
 
 Ahead of `flow`, three gates with `with` patterns route a case of a flow folder whose pages use a feature
@@ -264,7 +265,7 @@ another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/`
 CSS animations and transitions to `paint`. One more, by its id, sends
 `/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` to `layout`: it matches its reference only with
 classic scrollbars, a root scrollbar covering what it draws at 100vw as a div's scrollbar does in the reference.
-Ten more, each by its id, go to the area whose feature decides them, since their flow or text layout is exact:
+Twenty-three more, each by its id, go to the area whose feature decides them, since their own layout or paint is exact:
 
 | Case | Gate | Feature it needs |
 |---|---|---|
@@ -284,12 +285,16 @@ Ten more, each by its id, go to the area whose feature decides them, since their
 | `/css/css-text/line-breaking/line-breaking-032.html` | `paint` | The same |
 | `/css/css-text/line-breaking/line-breaking-replaced-002.html` | `paint` | The same |
 | `/css/css-text/line-breaking/line-breaking-replaced-003.html` | `paint` | The same |
-| `/css/css-text-decor/text-decoration-propagation-01.html` | `paint` | SVG in HTML: an `<svg>` replaced element whose `<text>` the inline layout does not lay out |
 | `/css/CSS2/visudet/line-height-201.html` | `paint` | Images: a background image paints the green over its red |
+| `/css/css-sizing/stretch/positioned-replaced-1.html`, `-2.html`, `-3.html` | `layout` | Stretch sizing: an absolutely positioned canvas's `width` and `height: stretch` |
+| `/css/css-sizing/abspos-stretch-indefinite-cb.html` | `layout` | Stretch sizing: `height: stretch` against an absolutely positioned containing block of indefinite height falls back to the content size |
+| `/css/css-backgrounds/background-attachment-fixed-inside-transform-1.html` | `layout` | Transforms: a fixed background inside a rotated box is fixed to it and drawn through its transform |
+| `/css/css-backgrounds/background-rounded-image-clip-002.html` | `layout` | Transforms: a rounded image background drawn inside a scaled box |
 
-`flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
-too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
-container runs at `layout`, which lands on a tree that has both its layout and the text features.
+`flow` then holds only the cases its own features decide. The flex and grid gate, ahead of the `text` and
+`paint` gates, covers the text and paint folders too: a case of `css-text`, `css-text-decor`, `css-fonts`,
+`css-writing-modes`, `css-backgrounds`, `css-images`, `css-color` or `svg` whose pages lay out a flex or grid
+container runs at `layout`, which lands on a tree that has its layout and the text and paint features.
 
 | Gate | Folders | What it needs |
 |---|---|---|
@@ -313,11 +318,14 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents, and cases compared with one: most of `CSS2/`, which is XHTML, and the cases whose reference is `css/reference/ref-filled-green-100px-square.xht` or another XHTML page |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
 | `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images, and GIF, WebP, AVIF, BMP and ICO images |
+| `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
+| `recorded-choice` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect a behaviour a frozen standard leaves to the user agent, where Flint chose another (below) |
+| `non-standard-metadata` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect an image's layout metadata read from where no standard puts it (below) |
 | `platform-fonts` | §2, §5: bundled sans/serif/monospace fonts | Cases that name a platform's installed fonts by family in quotes (`'ui-serif'`, `'ui-monospace'`, Apple's `AppleSystemUI` names): with only the bundled Noto fonts and a page's own, such a name falls back to the default font, as CSS Fonts 4 says, so their results depend on a platform Flint is not (css-fonts' standard-font-family cases) |
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, units the css crate does not hold, and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
@@ -356,6 +364,17 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-tables/fixed-layout-calc-width-001.html` | The same text; the `<wpt>` block of #distributing-width-to-columns lists this case, while #width-distribution-in-fixed-mode's text gives the two-column rule | the `<col>` of width `calc(20% + 80px)` in the 200px fixed-mode table sized as `width: auto`, its cells 100px and 100px | 120px and 80px: a 20% column and an 80px column, the auto column taking the 80px left |
 | `/css/css-tables/fixed-table-layout-collapsed-border-rtl-001.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Cells ignore their border and padding size if their width is a percentage ('box-sizing' is ignored)" | the `width: 50%` cell of the 100px fixed-mode table 75px wide, its 50% with its two 12.5px collapsed half-borders, leaving the auto columns 12.5px each | 50px, 25px and 25px: the 50% column takes 50px whatever its borders, and the auto columns share the rest |
 | `/css/css-tables/collapsed-border-large-rowgroup-001.html` | CSS Tables 3 #dimensioning-the-row-column-grid--step1 applies the HTML table formatting algorithm, whose processing of rows raises yheight to ycurrent+rowspan and whose ending of a row group adds rows up to yheight; #dimensioning-the-row-column-grid--step2 merges a track only if "both the said track and the previous one are spanned by the exact same set of cells"; #missing-cells-fixup fills only "table-row" boxes | its tbody's one row, B's `rowspan=2` clamped to it, so the table's 8px cyan bottom border wins under A | a second row with no row box that only B spans, so A's 4px black bottom border lies between the rows, black at x 8–31, y 40–47 where the reference is cyan |
+| `/css/css-images/normalization-linear-degenerate.html` | CSS Images 3 §3.4.2 (CSS Images 4 §3.5 is silent on it): a repeating gradient whose first and last stops lie at one position "must render the gradient as a solid-color image equal to that average color", the stops spaced evenly | repeating-linear-gradient(orange 50%, blue 50%), solid blue, rgb(0, 0, 255), the last stop | the average of orange and blue, rgb(128, 83, 128) |
+| `/css/css-images/normalization-radial-degenerate.html` | CSS Images 3 §3.4.2 (CSS Images 4 §3.5 is silent on it): a repeating gradient whose first and last stops lie at one position "must render the gradient as a solid-color image equal to that average color", the stops spaced evenly | repeating-radial-gradient(orange 50%, blue 50%), solid blue, rgb(0, 0, 255), the last stop | the average of orange and blue, rgb(128, 83, 128) |
+| `/css/css-images/normalization-conic-degenerate.html` | CSS Images 3 §3.4.2 (CSS Images 4 §3.5 is silent on it): a repeating gradient whose first and last stops lie at one position "must render the gradient as a solid-color image equal to that average color", the stops spaced evenly | repeating-conic-gradient(orange 50%, blue 50%), solid blue, rgb(0, 0, 255), the last stop | the average of orange and blue, rgb(128, 83, 128) |
+| `/css/css-images/normalization-radial-4.html` | CSS Images 3 §3.4.2 (CSS Images 4 §3.5 is silent on it): a repeating gradient whose first and last stops lie at one position "must render the gradient as a solid-color image equal to that average color", the stops spaced evenly | repeating-radial-gradient(50px, red 1000%, blue 1000%), solid blue, rgb(0, 0, 255), the last stop | the average of red and blue, rgb(128, 0, 128) |
+| `/css/css-backgrounds/box-shadow-radius-001.html` | CSS Backgrounds 3 §6.1.1 (CSS Borders 4 the same): an inner shadow's radii are "decreased [...] by [...] subtracting the spread distance (and flooring at zero)", and only "for outer shadows" is the radius then adjusted; the 1 + (r − 1)³ rule for inner shadows survives only in the change log (Issue 1900), replaced by the outset-adjusted radius (Issue 7103) | a 2px corner with a −16px inset spread rounding at 5.28px, by the old rule | an 18px corner, 2px + 16px |
+| `/css/css-images/css-image-fallbacks-and-annotations005.html` | CSS Images 4 #image-notation: "The image() function represents a solid-color image of the specified color with no natural dimensions" | `image(rgba(0,0,255,0.5))` over a green image drawn plain green, as the reference's `background-color: green` | the green tinted by the half-transparent blue that covers it, rgb(0, 64, 128) |
+| `/css/css-backgrounds/background-origin/origin-padding-box_with_radius.html` | CSS Backgrounds 3 §5.3 #corner-clipping: effects that clip painting to the border, padding or content edge "must clip to their respective curves. For example, backgrounds clip to the curve specified by 'background-clip'" | the background image's corner drawn outside the 60px curved border edge, as the reference's unclipped `img` draws it | the image clipped to the curved border edge |
+| `/css/css-tables/percent-height-replaced-in-percent-cell-002.html` | CSS Tables 3 #row-layout: in the first pass "cell heights are considered auto" and replaced descendants whose height depends on percentages of the cell's "are considered to have an auto height"; #table-cell-content-relayout then resolves percentages "against their parent cell used height" | a 200×200 canvas of `max-height: 100%` in a `height: 100px` cell drawn 100×100 | the row 200px tall, the canvas 200×200 |
+| `/css/css-tables/percent-height-replaced-in-percent-cell-003.html` | CSS Tables 3 #table-cell-content-relayout: percentages resolve "against their parent cell used height" (anonymous blocks ignored, CSS 2 §9.2.1.1) | a canvas of `height: 200%` in a `height: 50px` cell of a 100px row drawn 100×100 | 200×200, 200% of 100px |
+| `/css/css-tables/percent-height-replaced-in-percent-cell-004.html` | The same | The same, the canvas a block in a span | 200×200 |
+| `/css/css-sizing/svg-intrinsic-size-006.html` | CSS Sizing 3 #intrinsic-sizes: a replaced element with a ratio and no natural size, with indefinite available space and no length min size, takes "an inline size matching the corresponding dimension of the initial containing block" as its max-content size | `width: max-content` containers of such svgs 0px wide, or 300px for 10% widths | 800px wide containers |
 | `/css/css-text/text-transform/text-transform-upperlower-016.html` | CSS Text 3 #text-transform-mapping: "The UA must use the full case mappings for Unicode characters, including any conditional casing rules" | uppercase's simple mappings of the Greek letters with ypogegrammeni: U+1F80 to U+1F88, U+1F88 kept | SpecialCasing.txt's full mappings: U+1F80 and U+1F88 to U+1F08 U+0399, a capital and a capital iota |
 | `/css/css-text/text-transform/text-transform-capitalize-007.html` | CSS Text 3 #valdef-text-transform-capitalize: "Puts the first typographic letter unit of each word, if lowercase, in titlecase" | the uppercase digraphs that start words titlecased: DŽ (U+01C4) to Dž, and likewise LJ, NJ and DZ | those words unchanged: U+01C4, U+01C7, U+01CA and U+01F1 are uppercase (Lu), not lowercase |
 | `/css/css-text/text-transform/text-transform-multiple-001.html` | CSS Text 3 #text-transform-order: "full-width only transforms spaces (U+0020) to U+3000 IDEOGRAPHIC SPACE within preserved white space" | under `white-space: normal`, its full-width lines' collapsible spaces as U+3000 | those spaces U+0020: `normal` collapses them, so they are not preserved white space |
@@ -410,6 +429,22 @@ Otherwise, the user agent should detect phrase boundaries and suppress soft wrap
 | `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-wbr-nobr-001.html` | Japanese phrase boundaries |
 | `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-wbr-nobr-002.html` | Japanese phrase boundaries |
 
+The cases that expect a behaviour Flint chose otherwise, where a frozen standard leaves the choice to the user agent:
+
+| Case | The standard | The choice | The case expects | Flint gives |
+|---|---|---|---|---|
+| `/css/css-color/currentcolor-004.html` | Selectors 4 #link: user agents "must preserve user privacy in their implementation of :visited", one suggested way being to "have :visited never match" | `:visited` never matches (2026-12-20) | a visited link colored by `a:visited` | the link unvisited |
+| `/css/css-color/color-mix-currentcolor-visited.html` | The same | The same | a visited link's `color-mix()` taking `currentcolor` from `a:visited` | the link unvisited |
+| `/css/css-color/oklch-l-almost-1.html` | CSS Color 4 #css-gamut-mapping: of the three algorithms, implementations "must use their chosen algorithm wherever CSS mandates that gamut mapping be performed" | Binary Search Gamut Mapping with Local MINDE (2026-12-21) | `oklch(99.9999% 0.2 45)` drawn white, as `oklch(1 0.2 45)` is | rgb(255, 251, 242): only a lightness of 100% or more maps to white |
+| `/css/css-color/xyz-d50-004.html` | The same | The same | `color(xyz-d50 0 1 0)` drawn as its sRGB coordinates rounded to six digits are | rgb(116, 255, 188) against rgb(115, 255, 188) |
+| `/css/css-images/image-light-dark.html` | CSS Color Adjustment 1: a box's used color scheme is the UA default when none of its listed schemes is supported | The light scheme only (2026-12-21) | `light-dark()`'s second image in the boxes of `color-scheme: dark` | its first image in every box |
+
+The case that expects metadata no standard places:
+
+| Case | The standards | The case expects | The standards give |
+|---|---|---|---|
+| `/css/css-images/image-orientation/image-orientation-exif-png.html` | CSS Images 3 #url-metadata: orientation is metadata the image format carries, before the image data; PNG's standard carrier is the eXIf chunk. `support/F-exif-early.png` has none: its EXIF is hex in a zTXt "Raw profile type exif" chunk, ImageMagick's convention | the image turned by that chunk's orientation | the image upright |
+
 The cases that assume a default font's metrics other than the bundled face's:
 
 | Case | Bundled face | Metric layout uses | Metric the case assumes |
@@ -422,6 +457,7 @@ The cases that assume a default font's metrics other than the bundled face's:
 | `/css/css-text/white-space/trailing-other-space-separators-003.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
 | `/css/css-text/white-space/trailing-other-space-separators-004.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
 | `/css/css-text/tab-size/tab-size-spacing-001.html` | Noto Serif Regular, the initial serif | A '0' of 0.559 em: at 16px the red guard's `8ch` is 71.55px, which puts it 177.6px to 193.6px, past the green square the tab places at 166.4px to 186.4px | A serif '0' of 0.47 em to 0.5 em (Times New Roman's 0.5 em), which hides the guard under the green square |
+| `/css/css-backgrounds/background-clip/clip-text-multiline-linebreak.html` | Noto Serif Regular, the initial serif | A 'Y' of advance 0.625 em whose ink runs from −0.005 em to 0.628 em: at 100px the second line's top serifs cross the inline box's edges by 0.5px and 0.3px, where `background-clip: text` clips to the border box | Glyph ink within the inline box, so that the background clipped to the text covers what the reference's glyphs draw |
 
 The cases that need a script the bundled fonts do not cover:
 
@@ -483,6 +519,7 @@ written against them hold:
 | Choice | The standard that leaves it open | Flint's value |
 |---|---|---|
 | The absolute-size keywords for the generic family monospace alone | CSS Fonts 4 §2.5, "Absolute Size Keyword Mapping Table": the user agent may fine-tune the keywords' sizes for different fonts | medium is 13px, and xx-small to xxx-large 9, 10, 12, 13, 16, 20, 26 and 39px, as Firefox and Chrome size them; a size in em or a percentage of a size that comes from a keyword follows it, and a family list naming any other family keeps the 16px sizes |
+| The color schemes Flint supports | CSS Color Adjustment 1 §2.1: a user agent supports the schemes it chooses; an element's used scheme is the first of its `color-scheme` that is supported, else light | light only, the scheme its media environment prefers: `light-dark()` is its first color whatever `color-scheme` asks |
 
 ## Test262: the F05 JavaScript profile
 
@@ -588,3 +625,35 @@ python3 -I tests/profiles/test262/manifest.py --write TEST262/features.txt deps.
 ```
 
 where `python3` is deps.lock's Python (`@python`) and `TEST262` the root of the snapshot.
+
+## Golden images
+
+T04 compares Flint's rendering with golden PNGs that do not come from Flint. `tests/goldens` holds the cases, a
+folder for each kind: `flow/NAME.html`, a page of tables or stacking with `NAME.rects`, its boxes' rectangles worked
+out by hand from the frozen standards; `canvas/NAME.canvas`, a Canvas 2D script of one call a line; and
+`svg/NAME.html`, a page of one or more `svg` elements whose `<meta name=size>` gives the viewport. `NAME.png` beside
+each is its golden.
+
+`tests/goldens/generate.py` draws the goldens. It shares no code with `crates/paint` and runs on deps.lock's Python
+with only its standard library. A flow golden is its rectangles filled in order over white. Canvas and SVG goldens
+come from its reference rasterizer, which draws as follows:
+
+- Geometry: shapes, paths and Canvas 2D calls as SVG 2 and HTML define them. Curves and arcs are flattened to chords
+  within 1/1000 px. A stroke is the union of its segments' rectangles, its joins (miter within the miter limit,
+  else bevel; round) and its caps. Dashes restart on each subpath.
+- Coverage: a pixel's coverage is the exact area of the pixel inside the shape, under the nonzero or even-odd rule.
+  Each pixel row is cut into slabs at every edge's ends and every crossing of two edges, and each covered stretch
+  of a slab is a trapezoid integrated over each pixel column in closed form. A clip intersects the shape's region
+  before coverage is taken.
+- Compositing: 8-bit premultiplied source-over. Every product of two 8-bit values is divided by 255 and rounded to
+  nearest, a half up. A color's alpha, an opacity and a coverage each become 8-bit (`round(255·v)`, a half up)
+  before they multiply. A group's opacity scales its layer as it is composited.
+- Images: `drawImage` samples bilinearly between source pixel centers.
+- Output: a canvas is shown over white, as a page shows it.
+
+`//tests/goldens:goldens_current` fails unless every PNG is what `generate.py` draws. After adding or changing a
+case, run `generate.py` with deps.lock's Python to rewrite the PNGs, and commit them with the case.
+`//tests/goldens:golden_test` holds Flint to §14's tolerances against them:
+- an interior pixel matches exactly;
+- an edge pixel differs by at most 16 in a channel;
+- at most 2% of the pixels differ at all.

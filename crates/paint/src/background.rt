@@ -1,0 +1,1155 @@
+//! A box's backgrounds, rounded corners and box shadows (CSS Backgrounds 3 §3, §5, §6): its background color and
+//! image layers, each positioned, sized, repeated and clipped to its box area with the corners rounded; its outer
+//! and inset shadows, blurred.
+
+use crate::color::{self, Rgba};
+use crate::display::DisplayList;
+use crate::gradient;
+use crate::path::{Path, Rule};
+use crate::shade::{FadeItem, FadePart, Shader, Source, Tile};
+use css::color::Color;
+use layout::decor::{Area, Decor, Fit, Layer, Repeat, Shadow, Size};
+use layout::geom::{self, Pixels, Rect};
+use layout::style::Len;
+use layout::text::GlyphMask;
+use std::vec::Vec;
+
+/// Corner radii, horizontal and vertical, of the top-left, top-right, bottom-right and bottom-left corners.
+pub type Radii = [(i32, i32); 4];
+
+/// The most pixels a shadow's mask may hold.
+const MAX_MASK: usize = 16777216;
+
+/// A box's three areas and its border and padding widths (top, right, bottom, left), in layout units.
+#[derive(Clone, Copy)]
+pub struct Areas {
+    pub border: Rect,
+    pub padding: Rect,
+    pub content: Rect,
+    /// How far in from each border edge (top, right, bottom, left) opaque borders hide what lies under them: a
+    /// background clipped to the border box is clipped there instead, wholly under the borders' paint, so that its
+    /// antialiased edge and the borders' do not meet and let it show through (zero where a border does not hide it).
+    pub hidden: [i32; 4],
+}
+
+/// No rounding.
+pub const SQUARE: Radii = [(0, 0), (0, 0), (0, 0), (0, 0)];
+
+pub fn is_square(r: &Radii) -> bool {
+    let mut k: usize = 0;
+    while k < 4 {
+        if r[k].0 > 0 && r[k].1 > 0 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The border box's corner radii (CSS Backgrounds 3 §5.1, §5.5): each resolved against the box's width or height,
+/// a corner with either radius zero square, and all scaled down together where two on a side would overlap.
+pub fn radii(decor: &Decor, border: &Rect) -> Radii {
+    let w = geom::max(geom::sub(border.x1, border.x0), 0);
+    let h = geom::max(geom::sub(border.y1, border.y0), 0);
+    let mut r: Radii = SQUARE;
+    let mut k: usize = 0;
+    while k < 4 {
+        let rx = geom::max(decor.radii[k][0].or_zero(Some(w)), 0);
+        let ry = geom::max(decor.radii[k][1].or_zero(Some(h)), 0);
+        r[k] = if rx == 0 || ry == 0 { (0, 0) } else { (rx, ry) };
+        k += 1;
+    }
+    // f = min(Lᵢ / Sᵢ) over the sides, where S is the sum of the two radii along a side of length L.
+    let sums: [(i64, i64); 4] = [
+        (geom::wide(r[0].0).saturating_add(geom::wide(r[1].0)), geom::wide(w)),
+        (geom::wide(r[1].1).saturating_add(geom::wide(r[2].1)), geom::wide(h)),
+        (geom::wide(r[2].0).saturating_add(geom::wide(r[3].0)), geom::wide(w)),
+        (geom::wide(r[3].1).saturating_add(geom::wide(r[0].1)), geom::wide(h)),
+    ];
+    // The smallest ratio, as a fraction num / den ≤ 1.
+    let (mut num, mut den): (i64, i64) = (1, 1);
+    for (sum, side) in sums.iter() {
+        if *sum > *side && *sum > 0 {
+            // side / sum < num / den ⇔ side · den < num · sum.
+            if (*side as i128).saturating_mul(den as i128) < (num as i128).saturating_mul(*sum as i128) {
+                num = *side;
+                den = *sum;
+            }
+        }
+    }
+    if num < den {
+        k = 0;
+        while k < 4 {
+            r[k] = (geom::scale(r[k].0, num, den), geom::scale(r[k].1, num, den));
+            k += 1;
+        }
+    }
+    r
+}
+
+/// The radii of an edge inside the border box by the given distances (top, right, bottom, left) from it: each
+/// radius less the distance along its axis, none below zero (CSS Backgrounds 3 §5.3).
+pub fn inner(r: &Radii, d: [i32; 4]) -> Radii {
+    let (top, right, bottom, left) = (d[0], d[1], d[2], d[3]);
+    [
+        (less(r[0].0, left), less(r[0].1, top)),
+        (less(r[1].0, right), less(r[1].1, top)),
+        (less(r[2].0, right), less(r[2].1, bottom)),
+        (less(r[3].0, left), less(r[3].1, bottom)),
+    ]
+}
+
+/// The radii of an edge outside the box `edge` by `d` (a shadow's spread; inside it for a negative one): each
+/// radius is the outset-adjusted border radius (CSS Backgrounds 3 §4.4), grown by the spread but by less for a small
+/// radius on a box it covers little of, and a square corner stays square; inside, each shrinks by the spread. Only an
+/// outer shadow (`adjust`) is adjusted: an inset shadow's radii change by the spread alone.
+pub fn outer(r: &Radii, d: i32, edge: &Rect, adjust: bool) -> Radii {
+    let mut out = *r;
+    let (ew, eh) = (geom::wide(edge.x1).saturating_sub(geom::wide(edge.x0)), geom::wide(edge.y1).saturating_sub(geom::wide(edge.y0)));
+    let mut k: usize = 0;
+    while k < 4 {
+        if r[k].0 > 0 && r[k].1 > 0 {
+            if d <= 0 || !adjust {
+                out[k] = (geom::max(geom::add(r[k].0, d), 0), geom::max(geom::add(r[k].1, d), 0));
+            } else {
+                // coverage = 2 · min(rw / w, rh / h), in fixed point.
+                let cw = if ew > 0 { css::space::ratio(geom::wide(r[k].0), ew) } else { css::space::ONE };
+                let ch = if eh > 0 { css::space::ratio(geom::wide(r[k].1), eh) } else { css::space::ONE };
+                let coverage = cw.min(ch).saturating_mul(2);
+                out[k] = (adjusted(coverage, r[k].0, d), adjusted(coverage, r[k].1, d));
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// The adjusted radius dimension (CSS Backgrounds 3 §4.4) of radius `r` and outset `d`, given the corner's
+/// coverage (fixed point): r + d unless r ≤ d and coverage ≤ 1, then r + d·(1 − (1 − r/d)³ · (1 − coverage³)).
+fn adjusted(coverage: i64, r: i32, d: i32) -> i32 {
+    let one = css::space::ONE;
+    if r > d || coverage > one {
+        return geom::add(r, d);
+    }
+    let gap = one.saturating_sub(css::space::ratio(geom::wide(r), geom::wide(d)));
+    let gap3 = css::space::mul(css::space::mul(gap, gap), gap);
+    let cov3 = css::space::mul(css::space::mul(coverage, coverage), coverage);
+    let factor = one.saturating_sub(css::space::mul(gap3, one.saturating_sub(cov3)));
+    let extra = geom::clamp(css::space::mul(geom::wide(d).saturating_mul(one), factor) / one);
+    geom::max(geom::add(r, extra), 0)
+}
+
+/// A rounded border of one color: the ring between the border box's rounded edge and the padding box's.
+pub fn ring(list: &mut DisplayList, outer_rect: &Rect, r: &Radii, w: [i32; 4], c: Rgba) {
+    let i = inset_by(outer_rect, w, 1, 1);
+    let ri = inner(r, w);
+    let mut path = shape(outer_rect, r);
+    if i.x1 > i.x0 && i.y1 > i.y0 {
+        path.append(&shape(&i, &ri));
+    }
+    list.path(path, Rule::EvenOdd, c);
+}
+
+/// `a / b`, toward zero; 0 for a zero divisor.
+fn quotient(a: i64, b: i64) -> i64 {
+    match a.checked_div(b) {
+        Some(q) => q,
+        None => 0,
+    }
+}
+
+fn less(a: i32, b: i32) -> i32 {
+    geom::max(geom::sub(a, b), 0)
+}
+
+/// A rectangle with its edges snapped to device pixels, in layout units.
+fn snapped(r: &Rect) -> Rect {
+    let p = r.snapped();
+    Rect {
+        x0: geom::clamp(geom::wide(p.x0).saturating_mul(64)),
+        y0: geom::clamp(geom::wide(p.y0).saturating_mul(64)),
+        x1: geom::clamp(geom::wide(p.x1).saturating_mul(64)),
+        y1: geom::clamp(geom::wide(p.y1).saturating_mul(64)),
+    }
+}
+
+/// The shape of a rectangle with rounded corners, its edges snapped to device pixels.
+pub fn shape(r: &Rect, radii: &Radii) -> Path {
+    let s = snapped(r);
+    let mut p = Path::new();
+    if is_square(radii) {
+        p.rect(&s);
+    } else {
+        p.rounded_rect(&s, radii);
+    }
+    p
+}
+
+/// The box area `a` of `areas`, and its corner radii.
+fn area_of(a: Area, areas: &Areas, border_radii: &Radii) -> (Rect, Radii) {
+    let b = areas.border;
+    let p = areas.padding;
+    let c = areas.content;
+    match a {
+        Area::Border | Area::BorderArea | Area::BorderAreaText => (b, *border_radii),
+        Area::Padding | Area::Text => (
+            p,
+            inner(border_radii, [geom::sub(p.y0, b.y0), geom::sub(b.x1, p.x1), geom::sub(b.y1, p.y1), geom::sub(p.x0, b.x0)]),
+        ),
+        Area::Content => (
+            c,
+            inner(border_radii, [geom::sub(c.y0, b.y0), geom::sub(b.x1, c.x1), geom::sub(b.y1, c.y1), geom::sub(c.x0, b.x0)]),
+        ),
+    }
+}
+
+/// The coverage masks that clips other than a box's areas paint through, in page device pixels: the text
+/// (`background-clip: text`), what the border paints (`border-area`), and their union (`border-area text`). Each is
+/// None where no layer clips to it.
+#[derive(Clone, Drop)]
+pub struct Masks {
+    pub text: Option<GlyphMask>,
+    pub border: Option<GlyphMask>,
+    pub both: Option<GlyphMask>,
+}
+
+impl Masks {
+    pub fn none() -> Masks {
+        Masks { text: None, border: None, both: None }
+    }
+
+    /// The mask a clip paints through; None for a box's area.
+    fn of(&self, clip: Area) -> Option<&GlyphMask> {
+        match clip {
+            Area::Text => self.text.as_ref(),
+            Area::BorderArea => self.border.as_ref(),
+            Area::BorderAreaText => self.both.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a clip paints through a mask rather than a box's area.
+pub fn masked(clip: Area) -> bool {
+    match clip {
+        Area::Text | Area::BorderArea | Area::BorderAreaText => true,
+        _ => false,
+    }
+}
+
+/// The pixelwise union of two masks of the same pixels: each pixel as the more covering one covers it.
+pub fn union(a: &GlyphMask, b: &GlyphMask) -> GlyphMask {
+    let mut out = a.clone();
+    let mut i: usize = 0;
+    while i < out.alpha.len() {
+        if let (Some(t), Some(&x)) = (out.alpha.get_mut(i), b.alpha.get(i)) {
+            if x > *t {
+                *t = x;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The layers of a box that clips its overflow as they paint: one whose `background-attachment` is `local` is fixed
+/// to the box's contents, its painting and positioning areas relative to the scrollable area, not to the border
+/// (CSS Backgrounds 3 §3.5), so its border box becomes the padding box, which the scrollable area starts from.
+/// None when no layer is `local`.
+pub fn local_layers(decor: &Decor) -> Option<Decor> {
+    let mut any = false;
+    for l in decor.layers.iter() {
+        if let layout::decor::Attachment::Local = l.attachment {
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut out = decor.clone();
+    for l in out.layers.iter_mut() {
+        if let layout::decor::Attachment::Local = l.attachment {
+            if let Area::Border = l.clip {
+                l.clip = Area::Padding;
+            }
+            if let Area::Border = l.origin {
+                l.origin = Area::Padding;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Paints a box's background (CSS Backgrounds 3 §3): its color, clipped to the bottom layer's clip area, then its
+/// image layers from the bottom up. `color` is the background color, None where the canvas took it; `current` is
+/// `currentcolor`; `viewport` is the positioning area of a fixed layer.
+pub fn background(list: &mut DisplayList, decor: &Decor, color: Option<Rgba>, clip: Area, areas: &Areas, current: &Color, viewport: &Rect, masks: &Masks) {
+    let border_radii = radii(decor, &areas.border);
+    if let Some(c) = color {
+        let (rect, r) = clip_area(clip, areas, &border_radii);
+        if masked(clip) {
+            if let Some(m) = masks.of(clip) {
+                list.mask(0, 0, m.clone(), c);
+            }
+        } else if is_square(&r) {
+            list.rect(rect, c);
+        } else {
+            list.path(shape(&rect, &r), Rule::NonZero, c);
+        }
+    }
+    let n = decor.layers.len();
+    let mut i: usize = 0;
+    while i < n {
+        // From the bottom (the last listed) up.
+        let index = n - 1 - i;
+        if let Some(layer) = decor.layers.get(index) {
+            draw_layer(list, layer, areas, &border_radii, current, viewport, masks);
+        }
+        i += 1;
+    }
+}
+
+/// One layer's size along one axis, its tile's position and step, and whether it repeats.
+#[derive(Clone, Copy)]
+struct Axis {
+    at: i64,
+    size: i64,
+    step: i64,
+    repeat: bool,
+}
+
+/// Places a tile of `size` along an axis of the positioning area from `start`, of `extent`, as `repeat` and the
+/// position's offset say (CSS Backgrounds 3 §3.6, §3.7).
+fn place(start: i32, extent: i32, size: i32, repeat: Repeat, from_end: bool, offset: &Len) -> Axis {
+    let free = geom::sub(extent, size);
+    let mut at = offset.or_zero(Some(free));
+    if from_end {
+        at = geom::sub(free, at);
+    }
+    let base = geom::wide(start);
+    match repeat {
+        Repeat::NoRepeat => Axis { at: base.saturating_add(geom::wide(at)), size: geom::wide(size), step: geom::wide(size), repeat: false },
+        Repeat::Space => {
+            // As many whole tiles as fit, spread so the first and last touch the area's edges; one is placed by the
+            // position, as no-repeat.
+            let fit = quotient(geom::wide(extent), geom::wide(size));
+            if fit >= 2 {
+                let gap = (geom::wide(extent).saturating_sub(fit.saturating_mul(geom::wide(size)))) / fit.saturating_sub(1);
+                Axis { at: base, size: geom::wide(size), step: geom::wide(size).saturating_add(gap), repeat: true }
+            } else {
+                Axis { at: base.saturating_add(geom::wide(at)), size: geom::wide(size), step: geom::wide(size), repeat: false }
+            }
+        }
+        Repeat::Repeat | Repeat::Round => Axis { at: base.saturating_add(geom::wide(at)), size: geom::wide(size), step: geom::wide(size), repeat: true },
+    }
+}
+
+/// The tile size of a layer whose image has the given natural size, if any, in a positioning area of
+/// `w × h` (CSS Backgrounds 3 §3.9 and CSS Images 3 §5.3's default sizing).
+fn tile_size(size: &Size, natural: Option<(i32, i32)>, w: i32, h: i32) -> (i32, i32) {
+    match size {
+        Size::Cover | Size::Contain => match natural {
+            Some((nw, nh)) => {
+                if nw <= 0 || nh <= 0 {
+                    return (w, h);
+                }
+                // Scale to cover (the larger ratio) or to fit (the smaller).
+                let by_width = geom::wide(w).saturating_mul(geom::wide(nh)) >= geom::wide(h).saturating_mul(geom::wide(nw));
+                let wide = match size {
+                    Size::Cover => by_width,
+                    _ => !by_width,
+                };
+                if wide {
+                    (w, geom::scale(nh, geom::wide(w), geom::wide(nw)))
+                } else {
+                    (geom::scale(nw, geom::wide(h), geom::wide(nh)), h)
+                }
+            }
+            None => (w, h),
+        },
+        Size::Lengths(lw, lh) => {
+            let rw = lw.resolve(Some(w));
+            let rh = lh.resolve(Some(h));
+            match (rw, rh, natural) {
+                (Some(a), Some(b), _) => (a, b),
+                (Some(a), None, Some((nw, nh))) => (a, if nw > 0 { geom::scale(nh, geom::wide(a), geom::wide(nw)) } else { nh }),
+                (None, Some(b), Some((nw, nh))) => (if nh > 0 { geom::scale(nw, geom::wide(b), geom::wide(nh)) } else { nw }, b),
+                (None, None, Some((nw, nh))) => (nw, nh),
+                (Some(a), None, None) => (a, h),
+                (None, Some(b), None) => (w, b),
+                (None, None, None) => (w, h),
+            }
+        }
+    }
+}
+
+/// A tile placed with its start on the nearest device pixel.
+fn on_pixel(a: Axis) -> Axis {
+    Axis { at: a.at.saturating_add(32).div_euclid(64).saturating_mul(64), size: a.size, step: a.step, repeat: a.repeat }
+}
+
+/// A tile size in layout units to the nearest whole device pixel, at least one; nothing stays nothing.
+fn whole_px(v: i32) -> i32 {
+    if v <= 0 {
+        return v;
+    }
+    geom::max(geom::add(v, 32) / 64, 1).saturating_mul(64)
+}
+
+/// `round`: the tile size adjusted so a whole number of tiles fills the extent (CSS Backgrounds 3 §3.5).
+fn rounded(size: i32, extent: i32) -> i32 {
+    if size <= 0 || extent <= 0 {
+        return size;
+    }
+    let n = geom::max(geom::clamp(quotient(geom::wide(extent).saturating_add(geom::wide(size) / 2), geom::wide(size))), 1);
+    geom::clamp(quotient(geom::wide(extent), geom::wide(n)))
+}
+
+/// Paints the canvas's image layers, which it took from the root's or the body's background (CSS Backgrounds 3
+/// §2.11.2): over the whole canvas `page`, positioned against the root element's `areas`.
+pub fn canvas(list: &mut DisplayList, decor: &Decor, areas: &Areas, page: &Rect, current: &Color, viewport: &Rect) {
+    let border_radii = radii(decor, &areas.border);
+    let n = decor.layers.len();
+    let mut i: usize = 0;
+    while i < n {
+        let index = n - 1 - i;
+        if let Some(layer) = decor.layers.get(index) {
+            paint_layer(list, layer, areas, &border_radii, current, viewport, Some(page), &Masks::none());
+        }
+        i += 1;
+    }
+}
+
+fn draw_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radii: &Radii, current: &Color, viewport: &Rect, masks: &Masks) {
+    paint_layer(list, layer, areas, border_radii, current, viewport, None, masks);
+}
+
+/// One layer, clipped to its clip area or, for the canvas's, to `painting`.
+fn paint_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radii: &Radii, current: &Color, viewport: &Rect, painting: Option<&Rect>, masks: &Masks) {
+    if layer.image.parts.len() == 0 {
+        return;
+    }
+    // The positioning area and the tiles are snapped to device pixels, a tile to at least one, so that a tile's
+    // edges fall between pixels as the box's do (a `round` tile keeps the size that divides the area).
+    let origin = match layer.attachment {
+        layout::decor::Attachment::Fixed => snapped(viewport),
+        _ => snapped(&area_of(layer.origin, areas, border_radii).0),
+    };
+    let (clip_path, clip_rule) = match painting {
+        Some(p) => (shape(p, &SQUARE), Rule::NonZero),
+        None => clip_shape(layer.clip, areas, border_radii),
+    };
+    let (w, h) = (geom::max(geom::sub(origin.x1, origin.x0), 0), geom::max(geom::sub(origin.y1, origin.y0), 0));
+    // An image's natural size; a gradient has none. A `url()` that did not load draws nothing.
+    let is_url = match layer.image.parts.first() {
+        Some(css::values::Cv::Url(_)) => true,
+        _ => false,
+    };
+    // A cross-fade() takes its parts' percentages, normalized (CSS Values 5 §5.1), and the weighted average of the
+    // natural sizes of those parts that have one; a part that is a URL that did not load makes it invalid.
+    let fading = layer.fade.len() > 0;
+    let weights = fade_weights(&layer.fade);
+    let mut natural: Option<(i32, i32)> = match layer.loaded {
+        Some(l) => Some((l.width, l.height)),
+        None => None,
+    };
+    if fading {
+        let mut sums: (i128, i128, i128) = (0, 0, 0);
+        let mut k: usize = 0;
+        while k < layer.fade.len() {
+            if let (Some(part), Some(&wt)) = (layer.fade.get(k), weights.get(k)) {
+                let url = match part.image.parts.first() {
+                    Some(css::values::Cv::Url(_)) => true,
+                    _ => false,
+                };
+                if url && part.loaded.is_none() {
+                    return;
+                }
+                if let Some(l) = part.loaded {
+                    sums.0 = sums.0.saturating_add((l.width as i128).saturating_mul(wt as i128));
+                    sums.1 = sums.1.saturating_add((l.height as i128).saturating_mul(wt as i128));
+                    sums.2 = sums.2.saturating_add(wt as i128);
+                }
+            }
+            k += 1;
+        }
+        if sums.2 > 0 {
+            natural = Some((geom::clamp(narrow_wide(sums.0 / sums.2)), geom::clamp(narrow_wide(sums.1 / sums.2))));
+        }
+    }
+    if is_url && natural.is_none() {
+        return;
+    }
+    let (mut tw, mut th) = tile_size(&layer.size, natural, w, h);
+    if layer.repeat[0] == Repeat::Round {
+        let nw = rounded(tw, w);
+        if layer.repeat[1] != Repeat::Round && tw > 0 {
+            // The other axis keeps the image's ratio when it is auto.
+            if let Size::Lengths(_, Len::Auto) = layer.size {
+                th = geom::scale(th, geom::wide(nw), geom::wide(tw));
+            }
+        }
+        tw = nw;
+    }
+    if layer.repeat[1] == Repeat::Round {
+        th = rounded(th, h);
+    } else {
+        th = whole_px(th);
+    }
+    if layer.repeat[0] != Repeat::Round {
+        tw = whole_px(tw);
+    }
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let x = on_pixel(place(origin.x0, w, tw, layer.repeat[0], layer.position[0].from_end, &layer.position[0].offset));
+    let y = on_pixel(place(origin.y0, h, th, layer.repeat[1], layer.position[1].from_end, &layer.position[1].offset));
+    let tile = Tile {
+        x: x.at,
+        y: y.at,
+        width: x.size,
+        height: y.size,
+        step_x: x.step,
+        step_y: y.step,
+        repeat_x: x.repeat,
+        repeat_y: y.repeat,
+    };
+    let source = if fading {
+        let mut items: Vec<FadeItem> = Vec::new();
+        let mut k: usize = 0;
+        while k < layer.fade.len() {
+            if let (Some(part), Some(&weight)) = (layer.fade.get(k), weights.get(k)) {
+                let made = match (part.loaded, &part.color) {
+                    (Some(l), _) => Some(FadePart::Image { image: l.image }),
+                    (None, Some(c)) => match color::of_css(c, current) {
+                        Some(rgba) => Some(FadePart::Color(rgba)),
+                        None => None,
+                    },
+                    (None, None) => match gradient::gradient(&part.image, tw, th, current) {
+                        Some(g) => Some(FadePart::Gradient(g)),
+                        None => None,
+                    },
+                };
+                match made {
+                    Some(p) => items.push(FadeItem { part: p, weight }),
+                    None => return,
+                }
+            }
+            k += 1;
+        }
+        Source::Fade(items)
+    } else {
+        match layer.loaded {
+            Some(l) => Source::Image { image: l.image, flip: layer.flip },
+            None => match gradient::gradient(&layer.image, tw, th, current) {
+                Some(g) => Source::Gradient(g),
+                None => return,
+            },
+        }
+    };
+    if masked(layer.clip) && painting.is_none() {
+        if let Some(m) = masks.of(layer.clip) {
+            list.masked_fill(m.clone(), Shader { source, tile, crop: None });
+        }
+        return;
+    }
+    list.fill(clip_path, clip_rule, Shader { source, tile, crop: None });
+}
+
+/// An i128 within i64's range, at its nearest end if beyond.
+fn narrow_wide(v: i128) -> i64 {
+    if v > i64::MAX as i128 {
+        i64::MAX
+    } else if v < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+/// A cross-fade()'s parts' weights in millionths, its percentages normalized (CSS Values 5 §5.1): omitted ones share
+/// what the specified ones (at most 100%) leave, and a total over 100% is scaled down to it; what a total under 100%
+/// leaves is transparent.
+fn fade_weights(parts: &[layout::decor::FadePart]) -> Vec<i64> {
+    const FULL: i64 = 100000000;
+    let mut specified: i64 = 0;
+    let mut omitted: i64 = 0;
+    for p in parts.iter() {
+        match p.percent {
+            Some(x) => specified = specified.saturating_add(x),
+            None => omitted = omitted.saturating_add(1),
+        }
+    }
+    let share = if omitted > 0 { (FULL.saturating_sub(specified.min(FULL))) / omitted } else { 0 };
+    let mut percents: Vec<i64> = Vec::new();
+    let mut total: i64 = 0;
+    for p in parts.iter() {
+        let x = match p.percent {
+            Some(x) => x,
+            None => share,
+        };
+        percents.push(x);
+        total = total.saturating_add(x);
+    }
+    let mut out: Vec<i64> = Vec::new();
+    for &x in percents.iter() {
+        // A percentage in millionths of a percent, as a weight in millionths.
+        let scaled = if total > FULL { ((x as i128).saturating_mul(FULL as i128) / (total as i128)) as i64 } else { x };
+        out.push(scaled / 100);
+    }
+    out
+}
+
+/// The shape a background is clipped to: a box area with its corners. (The clips that are masks are not shapes.)
+fn clip_shape(clip: Area, areas: &Areas, border_radii: &Radii) -> (Path, Rule) {
+    let (rect, r) = clip_area(clip, areas, border_radii);
+    (shape(&rect, &r), Rule::NonZero)
+}
+
+/// The area a background clips to: as `area_of` says, but a border box drawn in by what its borders hide.
+fn clip_area(a: Area, areas: &Areas, border_radii: &Radii) -> (Rect, Radii) {
+    match a {
+        Area::Border => {
+            let h = areas.hidden;
+            let b = areas.border;
+            let rect = Rect { x0: geom::add(b.x0, h[3]), y0: geom::add(b.y0, h[0]), x1: geom::sub(b.x1, h[1]), y1: geom::sub(b.y1, h[2]) };
+            (rect, inner(border_radii, h))
+        }
+        _ => area_of(a, areas, border_radii),
+    }
+}
+
+/// Paints a replaced element's image (CSS Images 3 §5.5, §5.6): sized to its content box by `object-fit`, placed by
+/// `object-position`, and clipped to the content box, along its content-edge curve where the box has rounded
+/// corners (CSS Backgrounds 3 §5.3). `natural` is the image's natural size in layout units.
+pub fn replaced(list: &mut DisplayList, decor: &Decor, image: usize, natural: (i32, i32), areas: &Areas) {
+    // The content box on device pixels, and the image on whole ones within it, as a background's tiles are: an
+    // image at its natural size then shows its pixels as they are, wherever the line puts its box.
+    let c = snapped(&areas.content);
+    let (w, h) = (geom::max(geom::sub(c.x1, c.x0), 0), geom::max(geom::sub(c.y1, c.y0), 0));
+    let (nw, nh) = natural;
+    if w == 0 || h == 0 || nw <= 0 || nh <= 0 {
+        return;
+    }
+    let contained = tile_size(&Size::Contain, Some(natural), w, h);
+    let (ow, oh) = match decor.fit {
+        Fit::Fill => (w, h),
+        Fit::Contain => contained,
+        Fit::Cover => tile_size(&Size::Cover, Some(natural), w, h),
+        Fit::None => natural,
+        Fit::ScaleDown => {
+            if nw <= contained.0 && nh <= contained.1 { natural } else { contained }
+        }
+    };
+    if ow <= 0 || oh <= 0 {
+        return;
+    }
+    let x = on_pixel(place(c.x0, w, ow, Repeat::NoRepeat, decor.object_position[0].from_end, &decor.object_position[0].offset));
+    let y = on_pixel(place(c.y0, h, oh, Repeat::NoRepeat, decor.object_position[1].from_end, &decor.object_position[1].offset));
+    let tile = Tile { x: x.at, y: y.at, width: x.size, height: y.size, step_x: x.size, step_y: y.size, repeat_x: false, repeat_y: false };
+    let (_, content_radii) = area_of(Area::Content, areas, &radii(decor, &areas.border));
+    list.fill(shape(&c, &content_radii), Rule::NonZero, Shader { source: Source::Image { image, flip: false }, tile, crop: None });
+}
+
+/// Paints a box's outer shadows (`inset` false) or its inset ones (CSS Backgrounds 3 §6.1), bottom first: each a
+/// copy of the border box (inside the padding box for inset ones) moved by its offset, grown by its spread and
+/// blurred, shown only outside the border box (inside the padding box).
+/// The areas of a fragment of a sliced box, run on past its left or right break edge (`left`, `right`) as far as
+/// its shadows reach, and the rectangle that keeps what lies within the break edges; the areas themselves and no
+/// rectangle when neither edge is a break.
+pub fn sliced(areas: &Areas, decor: &Decor, left: bool, right: bool) -> (Areas, Option<Rect>) {
+    if !left && !right {
+        return (*areas, None);
+    }
+    // How far beyond a box its shadows can fall: an offset, the blur's reach and a spread, and a pixel more.
+    let mut reach: i32 = 64;
+    for s in decor.shadows.iter() {
+        let r = geom::add(geom::add(s.x.saturating_abs(), geom::max(s.blur, 0).saturating_mul(2)), s.spread.saturating_abs());
+        reach = geom::max(reach, geom::add(r, 64));
+    }
+    let mut out = *areas;
+    if left {
+        out.border.x0 = geom::sub(out.border.x0, reach);
+        out.padding.x0 = geom::sub(out.padding.x0, reach);
+        out.content.x0 = geom::sub(out.content.x0, reach);
+    }
+    if right {
+        out.border.x1 = geom::add(out.border.x1, reach);
+        out.padding.x1 = geom::add(out.padding.x1, reach);
+        out.content.x1 = geom::add(out.content.x1, reach);
+    }
+    let far = geom::add(reach, reach);
+    let cut = Rect {
+        x0: if left { areas.border.x0 } else { geom::sub(areas.border.x0, far) },
+        y0: geom::sub(areas.border.y0, far),
+        x1: if right { areas.border.x1 } else { geom::add(areas.border.x1, far) },
+        y1: geom::add(areas.border.y1, far),
+    };
+    (out, Some(cut))
+}
+
+pub fn shadows(list: &mut DisplayList, decor: &Decor, areas: &Areas, current: &Color, inset: bool) {
+    let border_radii = radii(decor, &areas.border);
+    let n = decor.shadows.len();
+    let mut i: usize = 0;
+    while i < n {
+        let index = n - 1 - i;
+        if let Some(s) = decor.shadows.get(index) {
+            if s.inset == inset {
+                if let Some(c) = color::of_css(&s.color, current) {
+                    if c.a != 0 {
+                        shadow(list, s, c, areas, &border_radii);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn shadow(list: &mut DisplayList, s: &Shadow, c: Rgba, areas: &Areas, border_radii: &Radii) {
+    // A blur radius b is a Gaussian of standard deviation b / 2, which reaches about b beyond the shape.
+    let blur = geom::max(s.blur, 0);
+    let reach = geom::ceil_px(blur).saturating_add(1);
+    let spread = s.spread;
+    let (base, base_radii) = if s.inset {
+        area_of(Area::Padding, areas, border_radii)
+    } else {
+        (areas.border, *border_radii)
+    };
+    // The shadow's shape: moved by the offset, grown (outer) or shrunk (inset) by the spread.
+    let grow = if s.inset { geom::sub(0, spread) } else { spread };
+    let moved = Rect {
+        x0: geom::sub(geom::add(base.x0, s.x), grow),
+        y0: geom::sub(geom::add(base.y0, s.y), grow),
+        x1: geom::add(geom::add(base.x1, s.x), grow),
+        y1: geom::add(geom::add(base.y1, s.y), grow),
+    };
+    let shadow_radii = outer(&base_radii, grow, &base, !s.inset);
+    // The pixels the mask covers: the shadow's shape and its blur, or for an inset shadow the padding box.
+    let snapped_base = base.snapped();
+    let area = if s.inset {
+        snapped_base
+    } else {
+        let m = moved.snapped();
+        Pixels { x0: m.x0.saturating_sub(reach), y0: m.y0.saturating_sub(reach), x1: m.x1.saturating_add(reach), y1: m.y1.saturating_add(reach) }
+    };
+    let w = geom::max(geom::sub(area.x1, area.x0), 0) as usize;
+    let h = geom::max(geom::sub(area.y1, area.y0), 0) as usize;
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_MASK {
+        return;
+    }
+    if is_square(&shadow_radii) && is_square(&base_radii) {
+        separable_shadow(list, s, c, &moved, &base, &area, w, h, blur);
+        return;
+    }
+    let shape_path = if moved.x1 > moved.x0 && moved.y1 > moved.y0 { shape(&moved, &shadow_radii) } else { Path::new() };
+    let Some(mut alpha) = coverage_by(&shape_path, &area, Rule::NonZero) else { return };
+    if s.inset {
+        // The shadow is what the shape leaves uncovered.
+        for a in alpha.iter_mut() {
+            *a = 255 - *a;
+        }
+    }
+    if blur > 0 {
+        // Three box blurs of about the Gaussian's width (σ = blur / 2) along each axis.
+        let sigma64 = blur / 2;
+        let size = box_size(sigma64);
+        let mut pass: usize = 0;
+        while pass < 3 {
+            blur_rows(&mut alpha, w, h, size, s.inset);
+            blur_columns(&mut alpha, w, h, size, s.inset);
+            pass += 1;
+        }
+    }
+    // Shown only outside the border box (outer) or inside the padding box (inset).
+    let base_path = shape(&base, &base_radii);
+    let Some(cut) = coverage_by(&base_path, &area, Rule::NonZero) else { return };
+    let mut k: usize = 0;
+    while k < alpha.len() && k < cut.len() {
+        let keep = if s.inset { cut[k] } else { 255 - cut[k] };
+        alpha[k] = color::mul255(alpha[k], keep);
+        k += 1;
+    }
+    list.mask(0, 0, GlyphMask { width: w, height: h, alpha, left: area.x0, top: area.y0 }, c);
+}
+
+/// A shadow of a rectangle with square corners: its coverage is a column profile times a row profile, and the box
+/// blurs, being separable and linear, blur each profile alone; the border box it is cut by factors the same way. So
+/// the mask is two blurred profiles multiplied, which costs one product a pixel however wide the blur.
+fn separable_shadow(list: &mut DisplayList, s: &Shadow, c: Rgba, moved: &Rect, base: &Rect, area: &Pixels, w: usize, h: usize, blur: i32) {
+    // The shape and the box that cuts it have their edges on device pixels, as every box's painted edges do.
+    let (moved, base) = (&snapped(moved), &snapped(base));
+    let empty = moved.x1 <= moved.x0 || moved.y1 <= moved.y0;
+    let mut bx = if empty { zeros(w) } else { profile(area.x0, w, moved.x0, moved.x1) };
+    let mut by = if empty { zeros(h) } else { profile(area.y0, h, moved.y0, moved.y1) };
+    if blur > 0 {
+        let size = box_size(blur / 2);
+        let mut pass: usize = 0;
+        while pass < 3 {
+            bx = blur_line(&bx, size, false);
+            by = blur_line(&by, size, false);
+            pass += 1;
+        }
+    }
+    let cx = profile(area.x0, w, base.x0, base.x1);
+    let cy = profile(area.y0, h, base.y0, base.y1);
+    let p = Profiles { bx, by, cx, cy, inset: s.inset };
+    // Where the mask is surely nothing: an outer shadow inside the box that wholly covers there, an inset one inside
+    // the shadow shape that wholly covers there. Only the rest is drawn, in up to four strips around it.
+    let (ix, iy) = if s.inset { (full_run(&p.bx), full_run(&p.by)) } else { (full_run(&p.cx), full_run(&p.cy)) };
+    if ix.0 >= ix.1 || iy.0 >= iy.1 {
+        shadow_strip(list, &p, c, area, (0, w), (0, h));
+        return;
+    }
+    shadow_strip(list, &p, c, area, (0, w), (0, iy.0));
+    shadow_strip(list, &p, c, area, (0, w), (iy.1, h));
+    shadow_strip(list, &p, c, area, (0, ix.0), (iy.0, iy.1));
+    shadow_strip(list, &p, c, area, (ix.1, w), (iy.0, iy.1));
+}
+
+/// A square shadow's profiles: the blurred shape's along each axis (`bx`, `by`) and the box's that cuts it (`cx`,
+/// `cy`), each pixel's coverage 0 to 255.
+#[derive(Drop)]
+struct Profiles {
+    bx: Vec<u8>,
+    by: Vec<u8>,
+    cx: Vec<u8>,
+    cy: Vec<u8>,
+    inset: bool,
+}
+
+/// The pixels `xs` by `ys` (ranges of the `area`) of a square shadow, drawn in `c`: the shape outside the border box
+/// for an outer shadow, inside the padding box what the shape leaves for an inset one. Where both profiles along
+/// one axis wholly cover, the mask is one value across that axis: those runs are drawn as fills of that coverage,
+/// a row (or column) at a time, and only the rest as masks.
+fn shadow_strip(list: &mut DisplayList, p: &Profiles, c: Rgba, area: &Pixels, xs: (usize, usize), ys: (usize, usize)) {
+    let (x0, x1, y0, y1) = (xs.0, xs.1, ys.0, ys.1);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (hx0, hx1) = both_full(&p.bx, &p.cx, x0, x1);
+    if hx1 > hx0 {
+        // Columns hx0 to hx1: each row one coverage.
+        shadow_mask(list, p, c, area, (x0, hx0), (y0, y1));
+        shadow_mask(list, p, c, area, (hx1, x1), (y0, y1));
+        let mut y = y0;
+        while y < y1 {
+            let (sy, ky) = profile_at(&p.by, &p.cy, y);
+            let a = shadow_alpha(p.inset, 255, 255, sy, ky);
+            list.rect(pixel_rect(area, (hx0, hx1), (y, y.saturating_add(1))), c.scale(a));
+            y += 1;
+        }
+        return;
+    }
+    let (vy0, vy1) = both_full(&p.by, &p.cy, y0, y1);
+    if vy1 > vy0 {
+        // Rows vy0 to vy1: each column one coverage.
+        shadow_mask(list, p, c, area, (x0, x1), (y0, vy0));
+        shadow_mask(list, p, c, area, (x0, x1), (vy1, y1));
+        let mut x = x0;
+        while x < x1 {
+            let (sx, kx) = profile_at(&p.bx, &p.cx, x);
+            let a = shadow_alpha(p.inset, sx, kx, 255, 255);
+            list.rect(pixel_rect(area, (x, x.saturating_add(1)), (vy0, vy1)), c.scale(a));
+            x += 1;
+        }
+        return;
+    }
+    shadow_mask(list, p, c, area, xs, ys);
+}
+
+/// The run of `from` to `to` over which both profiles wholly cover; empty if there is none.
+fn both_full(a: &[u8], b: &[u8], from: usize, to: usize) -> (usize, usize) {
+    let (a0, a1) = full_run(a);
+    let (b0, b1) = full_run(b);
+    let lo = from.max(a0).max(b0);
+    let hi = to.min(a1).min(b1);
+    if hi > lo { (lo, hi) } else { (lo, lo) }
+}
+
+/// A profile pair's values at `i`; nothing past their ends.
+fn profile_at(shape: &[u8], cut: &[u8], i: usize) -> (u8, u8) {
+    match (shape.get(i), cut.get(i)) {
+        (Some(&a), Some(&b)) => (a, b),
+        _ => (0, 0),
+    }
+}
+
+/// A square shadow's coverage at a pixel from its profiles there: the shape `sx · sy` outside the cut `kx · ky` for an
+/// outer shadow, the cut less the shape for an inset one.
+fn shadow_alpha(inset: bool, sx: u8, kx: u8, sy: u8, ky: u8) -> u8 {
+    let shape = color::mul255(sx, sy);
+    let cut = color::mul255(kx, ky);
+    if inset { color::mul255(255 - shape, cut) } else { color::mul255(shape, 255 - cut) }
+}
+
+/// The pixels `xs` by `ys` of the `area`, in layout units.
+fn pixel_rect(area: &Pixels, xs: (usize, usize), ys: (usize, usize)) -> Rect {
+    Rect {
+        x0: geom::clamp(geom::wide(geom::add(area.x0, geom::clamp(geom::count(xs.0)))).saturating_mul(64)),
+        y0: geom::clamp(geom::wide(geom::add(area.y0, geom::clamp(geom::count(ys.0)))).saturating_mul(64)),
+        x1: geom::clamp(geom::wide(geom::add(area.x0, geom::clamp(geom::count(xs.1)))).saturating_mul(64)),
+        y1: geom::clamp(geom::wide(geom::add(area.y0, geom::clamp(geom::count(ys.1)))).saturating_mul(64)),
+    }
+}
+
+/// The pixels `xs` by `ys` of a square shadow as a mask in `c`.
+fn shadow_mask(list: &mut DisplayList, p: &Profiles, c: Rgba, area: &Pixels, xs: (usize, usize), ys: (usize, usize)) {
+    let (x0, x1, y0, y1) = (xs.0, xs.1, ys.0, ys.1);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mut alpha: Vec<u8> = Vec::with_capacity((x1 - x0).saturating_mul(y1 - y0));
+    let mut any = false;
+    let mut y = y0;
+    while y < y1 {
+        let (sy, ky) = profile_at(&p.by, &p.cy, y);
+        let mut x = x0;
+        while x < x1 {
+            let (sx, kx) = profile_at(&p.bx, &p.cx, x);
+            let a = shadow_alpha(p.inset, sx, kx, sy, ky);
+            any = any || a > 0;
+            alpha.push(a);
+            x += 1;
+        }
+        y += 1;
+    }
+    if any {
+        let left = geom::add(area.x0, geom::clamp(geom::count(x0)));
+        let top = geom::add(area.y0, geom::clamp(geom::count(y0)));
+        list.mask(0, 0, GlyphMask { width: x1 - x0, height: y1 - y0, alpha, left, top }, c);
+    }
+}
+
+/// The run of a profile's pixels that are wholly covered, as a range; empty if none is. A profile of one span is
+/// covered on one run.
+fn full_run(p: &[u8]) -> (usize, usize) {
+    let mut start: usize = 0;
+    while start < p.len() && p[start] < 255 {
+        start += 1;
+    }
+    let mut end = start;
+    while end < p.len() && p[end] == 255 {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// How much each of the `n` pixels from device pixel `start` is covered by the layout-unit span `a..b`, 0 to 255.
+fn profile(start: i32, n: usize, a: i32, b: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        let p0 = geom::wide(start).saturating_add(crate::surface::side(i) as i64).saturating_mul(64);
+        let p1 = p0.saturating_add(64);
+        let lo = if geom::wide(a) > p0 { geom::wide(a) } else { p0 };
+        let hi = if geom::wide(b) < p1 { geom::wide(b) } else { p1 };
+        // Within one pixel, at most 64 units.
+        let covered = if hi > lo { hi.saturating_sub(lo).min(64) } else { 0 };
+        out.push((covered.saturating_mul(255).saturating_add(32) / 64).min(255) as u8);
+        i += 1;
+    }
+    out
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.resize(n, 0);
+    out
+}
+
+/// The width in pixels of each of three box blurs that together approximate a Gaussian of standard deviation σ
+/// (layout units): √(12σ²/3 + 1), the usual choice, at least 1.
+fn box_size(sigma64: i32) -> usize {
+    let sigma2 = geom::wide(sigma64).saturating_mul(geom::wide(sigma64));
+    // 4σ² + 1 in px², σ in layout units: (4σ² / 4096) + 1.
+    let target = sigma2.saturating_mul(4) / 4096 + 1;
+    let mut d: i64 = 1;
+    while d.saturating_mul(d) < target && d < 4096 {
+        d += 1;
+    }
+    if d < 1 { 1 } else { d as usize }
+}
+
+/// One box blur of each row, `size` pixels wide; outside the mask counts as `outside` (255 for an inset
+/// shadow's mask, which is shadow beyond the box, 0 otherwise).
+fn blur_rows(alpha: &mut Vec<u8>, w: usize, h: usize, size: usize, inset: bool) {
+    let mut row: Vec<u8> = Vec::new();
+    row.resize(w, 0);
+    let mut y: usize = 0;
+    while y < h {
+        let start = y.saturating_mul(w);
+        let mut x: usize = 0;
+        while x < w {
+            let a = match alpha.get(start.saturating_add(x)) {
+                Some(&a) => a,
+                None => 0,
+            };
+            if let Some(r) = row.get_mut(x) {
+                *r = a;
+            }
+            x += 1;
+        }
+        let blurred = blur_line(&row, size, inset);
+        x = 0;
+        while x < w {
+            let v = match blurred.get(x) {
+                Some(&v) => v,
+                None => 0,
+            };
+            if let Some(a) = alpha.get_mut(start.saturating_add(x)) {
+                *a = v;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn blur_columns(alpha: &mut Vec<u8>, w: usize, h: usize, size: usize, inset: bool) {
+    let mut col: Vec<u8> = Vec::new();
+    col.resize(h, 0);
+    let mut x: usize = 0;
+    while x < w {
+        let mut y: usize = 0;
+        while y < h {
+            let a = match alpha.get(y.saturating_mul(w).saturating_add(x)) {
+                Some(&a) => a,
+                None => 0,
+            };
+            if let Some(c) = col.get_mut(y) {
+                *c = a;
+            }
+            y += 1;
+        }
+        let blurred = blur_line(&col, size, inset);
+        y = 0;
+        while y < h {
+            let v = match blurred.get(y) {
+                Some(&v) => v,
+                None => 0,
+            };
+            if let Some(a) = alpha.get_mut(y.saturating_mul(w).saturating_add(x)) {
+                *a = v;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+}
+
+/// Each value of `line` replaced by the mean of the `size` values centered on it; beyond the ends, 255 if `inset`,
+/// else 0. A running sum makes each mean one subtraction, whatever `size` is.
+fn blur_line(line: &[u8], size: usize, inset: bool) -> Vec<u8> {
+    let n = line.len();
+    let outside: u64 = if inset { 255 } else { 0 };
+    // prefix[i] is the sum of line[..i].
+    let mut prefix: Vec<u64> = Vec::new();
+    prefix.push(0);
+    let mut sum: u64 = 0;
+    for &v in line.iter() {
+        sum = sum.saturating_add(v as u64);
+        prefix.push(sum);
+    }
+    let half = size / 2;
+    let count = if size == 0 { 1 } else { size as u64 };
+    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < n {
+        // The window is [at − half, at − half + size), its part within the line [lo, hi).
+        let lo = at.saturating_sub(half);
+        let hi = at.saturating_add(size).saturating_sub(half).min(n);
+        let inside = if hi > lo { hi - lo } else { 0 };
+        let within = match (prefix.get(hi.max(lo)), prefix.get(lo)) {
+            (Some(&a), Some(&b)) => a.saturating_sub(b),
+            _ => 0,
+        };
+        let beyond = (size.saturating_sub(inside)) as u64;
+        let total = within.saturating_add(outside.saturating_mul(beyond));
+        let mean = total.saturating_add(count / 2) / count;
+        out.push(if mean > 255 { 255 } else { mean as u8 });
+        at += 1;
+    }
+    out
+}
+
+/// The rectangle `outer` (layout units) moved in by `num / den` of each border width (top, right, bottom, left).
+fn inset_by(outer: &Rect, w: [i32; 4], num: i64, den: i64) -> Rect {
+    Rect {
+        x0: geom::add(outer.x0, geom::scale(w[3], num, den)),
+        y0: geom::add(outer.y0, geom::scale(w[0], num, den)),
+        x1: geom::sub(outer.x1, geom::scale(w[1], num, den)),
+        y1: geom::sub(outer.y1, geom::scale(w[2], num, den)),
+    }
+}
+
+/// The wedge of border side `side` (0 top, 1 right, 2 bottom, 3 left) of a box `outer` with border widths `w`:
+/// bounded by the box's edge and the lines from its corners through the inner corners, carried on past the corner
+/// radii, so that the four wedges divide the ring of a rounded border between the sides.
+fn wedge(side: usize, outer: &Rect, w: [i32; 4], r: &Radii) -> Path {
+    let corners: [(i32, i32); 4] = [(outer.x0, outer.y0), (outer.x1, outer.y0), (outer.x1, outer.y1), (outer.x0, outer.y1)];
+    // Each corner's widths along x and y, and its direction inward.
+    let along: [(i32, i32, i64, i64); 4] = [(w[3], w[0], 1, 1), (w[1], w[0], -1, 1), (w[1], w[2], -1, -1), (w[3], w[2], 1, -1)];
+    let mut far: [(i32, i32); 4] = [(0, 0); 4];
+    let mut k: usize = 0;
+    while k < 4 {
+        let (wx, wy, sx, sy) = along[k];
+        // Far enough that the line passes both radii: max(rx / wx, ry / wy) + 1 times the widths.
+        let fx = quotient(geom::wide(r[k].0), geom::wide(wx));
+        let fy = quotient(geom::wide(r[k].1), geom::wide(wy));
+        let f = if fx > fy { fx } else { fy };
+        let n = f.saturating_add(2);
+        let (cx, cy) = corners[k];
+        far[k] = (
+            geom::clamp(geom::wide(cx).saturating_add(sx.saturating_mul(n).saturating_mul(geom::wide(wx)))),
+            geom::clamp(geom::wide(cy).saturating_add(sy.saturating_mul(n).saturating_mul(geom::wide(wy)))),
+        );
+        k += 1;
+    }
+    let (a, b) = (side % 4, (side % 4 + 1) % 4);
+    let mut p = Path::new();
+    p.move_to(layout::geom::Point { x: corners[a].0, y: corners[a].1 });
+    p.line_to(layout::geom::Point { x: corners[b].0, y: corners[b].1 });
+    p.line_to(layout::geom::Point { x: far[b].0, y: far[b].1 });
+    p.line_to(layout::geom::Point { x: far[a].0, y: far[a].1 });
+    p.close();
+    p
+}
+
+/// Draws the part of a rounded border's side `side` (0 top, 1 right, 2 bottom, 3 left) that lies between `from`
+/// and `to` (fractions `num / den` of each border width in from the outer edge) in color `c`. `outer` is the border
+/// box, `r` its radii and `w` the border widths, top, right, bottom, left.
+pub fn ring_side(list: &mut DisplayList, side: usize, outer: &Rect, r: &Radii, w: [i32; 4], from: (i64, i64), to: (i64, i64), c: Rgba) {
+    if c.a == 0 {
+        return;
+    }
+    let o = inset_by(outer, w, from.0, from.1);
+    let i = inset_by(outer, w, to.0, to.1);
+    let ro = inner(r, [geom::scale(w[0], from.0, from.1), geom::scale(w[1], from.0, from.1), geom::scale(w[2], from.0, from.1), geom::scale(w[3], from.0, from.1)]);
+    let ri = inner(r, [geom::scale(w[0], to.0, to.1), geom::scale(w[1], to.0, to.1), geom::scale(w[2], to.0, to.1), geom::scale(w[3], to.0, to.1)]);
+    let mut ring = shape(&o, &ro);
+    if i.x1 > i.x0 && i.y1 > i.y0 {
+        let hole = shape(&i, &ri);
+        ring.append(&hole);
+    }
+    let area = outer.snapped();
+    let width = geom::max(geom::sub(area.x1, area.x0), 0) as usize;
+    let height = geom::max(geom::sub(area.y1, area.y0), 0) as usize;
+    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_MASK {
+        return;
+    }
+    let Some(mut alpha) = coverage_by(&ring, &area, Rule::EvenOdd) else { return };
+    let Some(cut) = coverage_by(&wedge(side, outer, w, r), &area, Rule::NonZero) else { return };
+    let mut k: usize = 0;
+    while k < alpha.len() && k < cut.len() {
+        alpha[k] = color::mul255(alpha[k], cut[k]);
+        k += 1;
+    }
+    list.mask(0, 0, GlyphMask { width, height, alpha, left: area.x0, top: area.y0 }, c);
+}
+
+/// The coverage of `path` by `rule` over the device pixels of `area`, row by row.
+fn coverage_by(path: &Path, area: &Pixels, rule: Rule) -> Option<Vec<u8>> {
+    path.coverage(area, rule)
+}

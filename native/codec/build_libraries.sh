@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the codec helper's libraries from deps.lock's archives, with deps.lock's build flags, into one install
-# prefix: build_libraries.sh TARGET PREFIX ZLIB LIBPNG LIBJPEG FREETYPE HARFBUZZ FRIBIDI BROTLI WOFF2 SHIM SHIM_H,
+# prefix: build_libraries.sh TARGET PREFIX ZLIB LIBPNG LIBJPEG LCMS2 FREETYPE HARFBUZZ FRIBIDI BROTLI WOFF2 SHIM SHIM_H,
 # where SHIM and SHIM_H are native/codec/woff2_decode.cc and .h, the C interface of woff2's decoder, which goes into
 # libwoff2dec.a with it.
 # bazel/native.sh runs it with the pinned C toolchain (deps.lock: c-toolchain) first in PATH, and each build is told
@@ -14,9 +14,9 @@
 set -euo pipefail
 target=$1
 prefix=$(realpath -m "$2")
-zlib=$(realpath "$3") libpng=$(realpath "$4") libjpeg=$(realpath "$5") freetype=$(realpath "$6")
-harfbuzz=$(realpath "$7") fribidi=$(realpath "$8") brotli=$(realpath "$9") woff2=$(realpath "${10}")
-shim=$(realpath "${11}") shim_header=$(realpath "${12}")
+zlib=$(realpath "$3") libpng=$(realpath "$4") libjpeg=$(realpath "$5") lcms2=$(realpath "$6")
+freetype=$(realpath "$7") harfbuzz=$(realpath "$8") fribidi=$(realpath "$9") brotli=$(realpath "${10}")
+woff2=$(realpath "${11}") shim=$(realpath "${12}") shim_header=$(realpath "${13}")
 jobs=4
 configured=/flint-native
 work=$(mktemp -d "${TMPDIR:-/tmp}/flint-codec.XXXXXX")
@@ -92,6 +92,15 @@ run make -j"$jobs" jpeg-static
 # Only the static library and its headers: its install target holds more.
 cp jconfig.h ../src/jerror.h ../src/jmorecfg.h ../src/jpeglib.h "$installed/include/"
 cp libjpeg.a "$installed/lib/"
+
+# Little CMS's library alone, without its utilities, and without pthreads: the helper is one thread.
+unpack lcms2 "$lcms2"
+cd "$work/lcms2"
+run ./configure --host="$target" --disable-shared --enable-static --without-zlib --without-jpeg --without-tiff \
+  --without-pthreads --prefix="$configured" --libdir="$configured/lib" CFLAGS="$hardening"
+run make -j"$jobs" -C src liblcms2.la
+cp src/.libs/liblcms2.a "$installed/lib/"
+cp include/lcms2.h "$installed/include/"
 
 unpack freetype "$freetype"
 cd "$work/freetype"
