@@ -444,7 +444,7 @@ recursion a size that falls with depth.
 Tests: `//crates/layout:layout_test` (block widths and auto margins, margin collapsing, line breaking, floats,
 inline blocks, positioning, tables, counters, clearance, aspect-ratio, quirks, laid out with Ahem's metrics), and
 `//tests/wpt_render:wpt_flow_test`, which renders the frozen manifests' flow reftests and compares their
-pixels (docs/conformance.md).
+pixels (docs/conformance.md), and `//tests/goldens:golden_test` (below).
 
 ## The `paint` crate
 
@@ -467,7 +467,20 @@ whose contract is that the four bytes it names lie inside the buffer, so no rast
 surface it is given (T08).
 
 Tests: `//crates/paint:paint_test` (surfaces and their limits, compositing, snapping, path coverage and fill rules,
-clips, layers, masks, malformed lists, and whole pages painted end to end), and `//tests/wpt_render:wpt_flow_test`.
+clips, layers, masks, malformed lists, and whole pages painted end to end), `//tests/wpt_render:wpt_flow_test`, and
+the goldens.
+
+## The goldens
+
+`tests/goldens` holds T04's independent expected rectangles and golden PNGs. Each page of a folder of pages
+(`flow/` for tables and stacking) holds, in a comment, the working from the frozen standards that places each of its
+boxes, and `NAME.rects` the rectangles that working gives, in painting order, each a flat opaque color.
+`generate.py`, a reference writer that shares no code with crates/paint, draws `NAME.png` from them; a developer
+runs it when a case is added or changed. `//tests/goldens:golden_test` renders each page through the WPT runner at
+its golden's size and holds it to §14's tolerances: an interior pixel (a flat 3×3 neighbourhood in the golden)
+exact, an edge pixel within 16 in each channel, and at most 2% of the pixels different. Since every box has a
+color of its own, a box out of place by a pixel fails, which holds §14's ±1 CSS px geometry.
+`//tests/goldens:goldens_current` fails unless every PNG is what `generate.py` draws.
 
 ## The `font` crate
 
