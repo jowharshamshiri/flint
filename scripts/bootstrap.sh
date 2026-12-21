@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds flint's toolchain from a checkout (§13): validates deps.lock, acquires the pinned inputs, bootstraps Rattle
-# from toolchain/rattle, and runs the toolchain's checks and flint's compatibility probes.
+# Sets up flint's toolchain in a checkout (§13): validates deps.lock, acquires the pinned inputs, among them Rattle's
+# compiler as the fork's release built from the pinned commit, and runs the toolchain's checks and flint's
+# compatibility probes.
 #
 #   scripts/bootstrap.sh
 #
@@ -10,7 +11,7 @@
 #
 # The log, under FLINT_CACHE/logs, records the commits, the compiler's SHA-256, the checks' output, and the run's
 # wall time, peak memory and disk. FLINT_CPUS caps the processors that Bazel uses, and CARGO_BUILD_JOBS Cargo's;
-# the bootstrap's compilers use every processor that the run may (taskset limits them). Bootstrapping wants about 32 GiB of memory and takes hours (toolchain/rattle/rattle/README.md).
+# the compiler uses every processor that the run may (taskset limits them).
 
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -103,9 +104,8 @@ write_machine_bazelrc
 bazel_in "$FLINT_ROOT" version | sed -n 1p
 echo "$(lock '[.entries[] | select(.kind != "toolchain")] | length') files, in $REPOSITORY_CACHE"
 
-phase "the Rust toolchain of antt, through QuickRust"
+phase "the Rust toolchain of antt's kernel for the recheck, through QuickRust"
 export PATH=$FLINT_ROOT/toolchain/cargo:$PATH
-env -C "$RATTLE/antt" qrust toolchain target add x86_64-unknown-linux-musl
 # Each tool names the commit and date it was built from, as the channel's manifest does (whose version numbers
 # for Cargo differ from what Cargo prints).
 built_from() {
@@ -120,8 +120,6 @@ for tool in rustc cargo; do
   [ "$(built_from "$got")" = "$(built_from "$want")" ] || fail "QuickRust's $tool is $got, but deps.lock records $want"
   echo "$got"
 done
-sysroot=$(env -C "$RATTLE/antt" rustc --print sysroot)
-[ -d "$sysroot/lib/rustlib/x86_64-unknown-linux-musl" ] || fail "the toolchain has no x86_64-unknown-linux-musl standard library"
 # Cargo checks each crate against antt's Cargo.lock; each of those has to be recorded too.
 while read -r sum; do
   grep -qx "$sum" <<< "$recorded" || fail "antt's Cargo.lock has a crate with SHA-256 $sum, which deps.lock does not record"
@@ -129,20 +127,18 @@ done < <(sed -En 's/^checksum = "([0-9a-f]{64})"$/\1/p' "$RATTLE/antt/Cargo.lock
 env -C "$RATTLE/antt" cargo fetch --locked
 export CARGO_NET_OFFLINE=true
 
-phase "bootstrapping Rattle (toolchain/rattle/rattle/bootstrap.sh)"
-# What the bootstrap reads: every file of the toolchain but its tests, examples, documents and the recheck, by Git's
-# ids. A compiler that this checkout bootstrapped from the same inputs is kept.
+phase "the toolchain's compiler (deps.lock's rattle-compiler)"
+# The fork's release of the pinned commit: its compiler, which knows that commit's logic. acquire_all checked it
+# against deps.lock's SHA-256; it goes where the toolchain's rules take it, and is checked again there.
+entry='.entries[] | select(.name == "rattle-compiler" and .kind == "tool")'
+sum=$(lock "$entry | .sha256") || fail "deps.lock has no tool entry named rattle-compiler"
+release_commit=$(lock "$entry | .commit") || fail "deps.lock's rattle-compiler names no commit"
+[ "$release_commit" = "$commit" ] || fail "deps.lock's rattle-compiler was built from $release_commit, not the rattle commit $commit"
 compiler=$RATTLE/rattle/build/rattle
-inputs=$(git -C "$RATTLE" ls-tree -r HEAD | grep -vE $'\t(rattle/(tests|examples|docs|bootstrap/recheck)|skills)/' |
-  sha256sum | cut -d' ' -f1)
-if [ -x "$compiler" ] && [ "$(cat "$compiler.inputs" 2> /dev/null)" = "$inputs" ]; then
-  echo "build/rattle was bootstrapped in this checkout from the same inputs ($inputs); keeping it"
-else
-  rm -f "$compiler.inputs"
-  env -C "$RATTLE/rattle" ./bootstrap.sh
-  echo "$inputs" > "$compiler.inputs"
-fi
-echo "compiler: $(sha256sum "$compiler" | cut -d' ' -f1)  build/rattle"
+mkdir -p "$RATTLE/rattle/build"
+install -m 755 "$(stored "$sum")" "$compiler"
+echo "$sum  $compiler" | sha256sum --check --status || fail "$compiler's SHA-256 is not deps.lock's rattle-compiler $sum"
+echo "compiler: $sum  build/rattle, the release of rattle $commit"
 
 phase "the toolchain's checks (§13)"
 said=$(echo hello | bazel_in "$RATTLE/rattle" run //tests/programs/cat)

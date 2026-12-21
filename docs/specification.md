@@ -103,7 +103,7 @@ All components run on one host. No cloud dependencies exist. One launcher starts
 |---|---|
 | Engine and supervisor | Rattle, native x86-64 Linux executable; upstream repository initial commit (abbreviated 3237c149, resolve to full SHA and lock at setup) |
 | Specifications and proofs | AnTT at the identical upstream revision; crate-local specs/ and proofs/ |
-| Build | Upstream Bazel rules via Bazelisk; Rattle bootstrap; GCC/Rustup only for toolchain and C adapters |
+| Build | Upstream Bazel rules via Bazelisk; the Rattle compiler from the fork's release of the pinned commit; GCC/Rustup only for toolchain and C adapters |
 | Core JS semantics | ECMA-262 2026 edition, bounded profile in §9; own lexer/parser/bytecode/VM |
 | Web semantics | WHATWG HTML, DOM, URL, Fetch, Encoding; CSSWG modules in §9; pinned snapshot identifiers |
 | Transport | libcurl with OpenSSL backend, HTTP/1.1 and HTTP/2 via nghttp2; packaged static helper |
@@ -121,7 +121,7 @@ Dependencies are vendored by immutable version/hash, not floating branch/head. F
 
 Upstream is a research release with known trust and completeness limitations. The published toolchain compiles to x86-64 Linux, uses contracts in AnTT, and provides Bazel integration. Proofs concern modeled execution and do not automatically establish browser-level conformance, absence of resource exhaustion, correctness of the frontend, correctness of foreign code or security of the deployed kernel. [R1–R3]
 
-Use `.rt` files, `rattle_library` and `rattle_binary` rules; toolchain fork remains Rattle. Build the first compiler from upstream bootstrap. Confirm the actual upstream full SHA and import upstream agent skills into the engineering repository. Preserve `src/`, `specs/`, `proofs/` organization. Release crates use proved builds; no project-written unproved Rattle modules, unchecked proof holes or project-authored new axioms may enter a release. For pure validation and transformations prove bounded access, relevant functional invariants and termination where representable. Runtime inputs are validated before invoking functions with preconditions; contracts alone do not validate untrusted bytes. The external process/TLS/OS/codec boundary is explicitly trusted, reviewed and tested. Never assert a whole-browser proof based solely on a successful compile.
+Use `.rt` files, `rattle_library` and `rattle_binary` rules; toolchain fork remains Rattle. The compiler is the fork's release of the pinned commit: the fork's release workflow bootstraps it from source with that commit's own unmodified `bootstrap.sh`, which fails unless its stages 4 and 5 match byte for byte, and flint takes it only by the SHA-256 and the commit that `deps.lock` records. Confirm the actual upstream full SHA and import upstream agent skills into the engineering repository. Preserve `src/`, `specs/`, `proofs/` organization. Release crates use proved builds; no project-written unproved Rattle modules, unchecked proof holes or project-authored new axioms may enter a release. For pure validation and transformations prove bounded access, relevant functional invariants and termination where representable. Runtime inputs are validated before invoking functions with preconditions; contracts alone do not validate untrusted bytes. The external process/TLS/OS/codec boundary is explicitly trusted, reviewed and tested. Never assert a whole-browser proof based solely on a successful compile.
 
 ## 6. Repository and component boundaries
 
@@ -366,14 +366,19 @@ S06 — Release authorization: independent security review of pinned Rattle/AnTT
 
 ## 13. Build, deployment and operation
 
-Build prerequisites: x86-64 Linux AVX2, clean Ubuntu 24.04 build container, 12 CPU cores, 32 GiB RAM minimum, 100 GiB workspace (provision 200 GiB for project artifacts), Bash, GCC, Rustup, Bazelisk, Python 3, zstd tool. Network only in dependency acquisition; actual release builds use trusted locked inputs. Upstream Rattle documents a multi-hour bootstrap; plan CI caches isolated by trust domain. [R2]
+Build prerequisites: x86-64 Linux AVX2, clean Ubuntu 24.04 build container, 12 CPU cores, 32 GiB RAM minimum, 100 GiB workspace (provision 200 GiB for project artifacts), Bash, GCC, Rustup, Bazelisk, Python 3, zstd tool. Network only in dependency acquisition; actual release builds use trusted locked inputs. Upstream Rattle documents a multi-hour bootstrap, which runs in the fork's release workflow and not in a flint build; plan CI caches isolated by trust domain. [R2]
 
-Baseline procedure in the vendored upstream tree, using upstream documented commands:
+Baseline procedure, using upstream documented commands. The fork's release workflow bootstraps the compiler at the pinned commit:
+
+```sh
+cd rattle
+./bootstrap.sh
+```
+
+In flint, `scripts/bootstrap.sh` installs that release's compiler as `toolchain/rattle/rattle/build/rattle`, checked by SHA-256 and commit against `deps.lock`, and runs upstream's checks in the vendored tree:
 
 ```sh
 cd toolchain/rattle/rattle
-(cd ../antt && rustup target add x86_64-unknown-linux-musl)
-./bootstrap.sh
 echo hello | bazel run //tests/programs/cat
 bazel test //tests/runner/stack:stack_test
 cd ../../..
@@ -382,7 +387,7 @@ cd ../../..
 The repository must implement these project-owned scripts with exact interfaces (they are contract deliverables, not alleged existing commands):
 
 ```sh
-./scripts/bootstrap.sh          # validate deps.lock, acquire pinned inputs, bootstrap toolchain
+./scripts/bootstrap.sh          # validate deps.lock, acquire pinned inputs, install the released compiler
 ./scripts/build.sh --release    # complete proved Bazel builds, native auxiliaries
 ./scripts/test.sh --all         # unit, contracts, integration, e2e, profiles, security, perf
 ./scripts/package.sh           # create dist/flint-1.0.0-linux-x86_64.tar.zst and manifest

@@ -34,7 +34,7 @@ compile the MIR that was proved, and the probe's test then runs against that exe
 scripts/recheck.sh entropy file_io framed_io isolated_child memory_accounting monotonic_clock
 ```
 
-It needs the bootstrapped toolchain, builds `antt-core` with Cargo the first time, and writes under
-`FLINT_CACHE/recheck`: each probe's executable, its claims folder and the recheck's work. A probe's claim for the
-recheck is `tests/probes/recheck/PROBE.antt`, the same as its `Guarantee.antt`, and `PROBE.same` names the proof
-of it. `toolchain/rattle/rattle/bootstrap/recheck/README.md` says what a recheck shows and what it still trusts.
+It needs the installed toolchain, takes antt from the toolchain's own Bazel build, builds `antt-core` with Cargo the
+first time, and writes under `FLINT_CACHE/recheck`: each probe's executable, its claims folder and the recheck's
+work. A probe's claim for the recheck is `tests/probes/recheck/PROBE.antt`, the same as its `Guarantee.antt`, and
+`PROBE.same` names the proof of it. `toolchain/rattle/rattle/bootstrap/recheck/README.md` says what a recheck shows and what it still trusts.

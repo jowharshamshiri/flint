@@ -13,10 +13,16 @@ shopt -s inherit_errexit
 source "$(dirname "$0")/lib.sh"
 
 [ $# -gt 0 ] || fail "usage: scripts/recheck.sh PROBE..."
-[ -x "$RATTLE/rattle/build/rattle" ] || fail "the toolchain is not built: run scripts/bootstrap.sh"
-[ -x "$RATTLE/rattle/build/cargo/release/antt" ] || fail "antt is not built: run scripts/bootstrap.sh"
+[ -x "$RATTLE/rattle/build/rattle" ] || fail "the toolchain's compiler is not installed: run scripts/bootstrap.sh"
 need qrust
 export PATH=$FLINT_ROOT/toolchain/cargo:$PATH CARGO_NET_OFFLINE=true
+
+# antt as the toolchain's own Bazel builds it from the submodule's source; the recheck runs it on the proofs.
+bazel_in "$RATTLE/rattle" build @antt_src//:antt
+root=$(bazel_in "$RATTLE/rattle" info execution_root)
+built=$(bazel_in "$RATTLE/rattle" cquery --output=files @antt_src//:antt 2> /dev/null)
+[ "$(wc -l <<< "$built")" = 1 ] && [ -x "$root/$built" ] || fail "Bazel's @antt_src//:antt is not one executable: $built"
+export ANTT=$root/$built
 
 bin=$(bazel_in "$FLINT_ROOT" info bazel-bin)
 rattle_bin=$bin/external/rattle+

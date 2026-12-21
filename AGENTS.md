@@ -12,5 +12,6 @@ The skills are upstream Rattle's, copied unchanged from `toolchain/rattle/skills
 Rattle's repository, which is `toolchain/rattle/` here; flint's `MODULE.bazel` names `toolchain/rattle/rattle` in its
 `local_path_override`.
 
-Build with `scripts/bazel` from flint's root, after `scripts/bootstrap.sh` has built the toolchain
-(`toolchain/rattle/rattle/build/rattle`), which takes hours. Every dependency comes from `deps.lock`.
+Build with `scripts/bazel` from flint's root, after `scripts/bootstrap.sh` has set up the toolchain: it installs
+Rattle's compiler (`toolchain/rattle/rattle/build/rattle`) from the fork's release of the pinned commit. Every
+dependency comes from `deps.lock`.

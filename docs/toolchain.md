@@ -39,8 +39,13 @@ changes on top. A capability that Rattle lacks is added there, never worked arou
    `git -C toolchain/rattle archive --format=tar --mtime='1970-01-01 00:00:00 +0000' --prefix=rattle/ <tree>`.
    If the change alters what the toolchain fetches, run `scripts/lock-toolchain.sh`.
 
-4. Run `scripts/bootstrap.sh`. It rebuilds the compiler only if the change reaches what the bootstrap reads; a change
-   to the recheck, the tests, the examples or the documents keeps it.
+4. Have the fork's GitHub release workflow build the commit: it bootstraps the compiler, checks that its stages 4 and
+   5 match, and publishes it in a release named by the commit. Record that release's `rattle` asset as the
+   `rattle-compiler` entry of `deps.lock`: its URL, its SHA-256, and the commit it was built from.
+
+5. Run `scripts/bootstrap.sh`. It installs the compiler from the release, and fails if its SHA-256 or commit is not
+   the one `deps.lock` records. A change to the logic needs a new release, since the compiler refuses any logic but
+   the one it was built with.
 
 ## The fork's changes
 
