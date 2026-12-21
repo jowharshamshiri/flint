@@ -181,7 +181,7 @@ and bold), and loaded fonts take the next ids.
 A font job's `variations` are the variation axis values it draws at, `[{"tag","value"}]` with each value in
 thousandths of the axis's unit: an axis not named takes its default, HarfBuzz clamps a value to the font's range,
 and FreeType draws the outline at the same coordinates. The supervisor's font client derives them from
-`font-weight` and `font-stretch` (CSS Fonts 4 §7.2, step 2).
+`font-weight`, `font-stretch` and `font-style` (CSS Fonts 4 §7.2, step 2): wght, wdth, and ital or slnt.
 
 Bytes that do not decode fail with `UNSUPPORTED`, inputs over a limit with `RESOURCE_LIMIT`, a fontId or glyphId
 that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trust-register.md, "The codec helper").

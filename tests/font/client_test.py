@@ -22,7 +22,7 @@ def check(condition, what):
 
 
 def main():
-    client, codec, font, ahem, variable = sys.argv[1:6]
+    client, codec, font, ahem, variable, styled = sys.argv[1:7]
     jobs_read, jobs_write = os.pipe()
     replies_read, replies_write = os.pipe()
     helper = subprocess.Popen([codec, os.path.dirname(os.path.abspath(font))], stdin=jobs_read,
@@ -38,7 +38,7 @@ def main():
         os.close(100)
         os.close(101)
 
-    run = subprocess.run([client, ahem, variable], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
+    run = subprocess.run([client, ahem, variable, styled], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
     os.close(jobs_write)
     os.close(replies_read)
     check(run.returncode == 0, "the client ends with 0")
@@ -74,6 +74,16 @@ def main():
           f"alone clamps 900 and 125% to them; auto descriptors do not clamp ({va})")
     check(len(vf) == 6 and vf[0] != vf[1] and vf[0] != vf[2] and vf[3] == vf[0] and len(set(vf)) == 5,
           f"variations: each set of axis values is one instance, made once ({vf})")
+    ss = got.get("select-style", [])
+    check(len(ss) == 10 and ss[4:] == [ss[2], ss[1], ss[0], ss[0], ss[0], ss[3]],
+          f"style matching: italic takes the italic face, oblique 20deg the oblique one, oblique 5deg, -5deg and "
+          f"normal the normal one; with no italic face, italic takes the oblique one ({ss})")
+    sa = got.get("style-axes", [])
+    masks = [tuple(sa[k:k + 4]) for k in range(0, len(sa), 4)]
+    check(len(masks) == 6 and all(m[2] > 0 for m in masks) and masks[1] != masks[0] and masks[2] != masks[0] and
+          masks[2] != masks[1] and masks[3] == masks[0] and masks[4] == masks[5] and masks[5] != masks[1],
+          f"style axes: oblique 10deg sets slnt and italic ital on an auto face; a normal face stays upright; oblique "
+          f"30deg on a face for 0deg to 20deg draws at 20deg ({masks})")
     check(got.get("huge") == [419430, 104858, 1, 524288],
           "Ahem at 8192px, past the helper's 4096px: ascent 0.8em, descent 0.2em, advance 1em, and the helper lives")
     m = got.get("metrics", [])
