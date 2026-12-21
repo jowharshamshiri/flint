@@ -315,22 +315,6 @@ fn aligned(start: i32, room: i32, size: i32, how: u8) -> i32 {
     }
 }
 
-/// How `Ctx::root_box` decides a box's content height.
-#[derive(Clone, Copy)]
-pub enum HeightRule {
-    /// As the box's style says: its height, else its content's, within its min and max heights.
-    Style,
-    /// Its content's (or its aspect ratio's), whatever its style says: a flex item's content size.
-    Content,
-    /// This content height, which a flex or grid container has resolved, and against which percentages inside
-    /// resolve.
-    Exact(i32),
-    /// This content height, which a flex container has resolved but which is not definite, so a block's children
-    /// do not resolve percentages against it (CSS Flexbox 1 §9.8); a flex or grid container still lays its lines and
-    /// tracks out in it.
-    Fixed(i32),
-}
-
 /// What laying out a block-level box in flow gives its parent.
 #[derive(Clone, Copy)]
 pub struct Placed {
@@ -350,9 +334,17 @@ pub enum Imposed {
     /// Only its children's percentage heights resolve against it: a table cell laid out a second time once its
     /// rows are sized (CSS Tables 3, table-cell content layout).
     PercentBasis,
-    /// It is the box's used height: an absolutely positioned box's auto height between its top and bottom insets
-    /// (CSS 2 §10.6.4).
+    /// It is the box's used height, a definite one its children's percentages resolve against: an absolutely
+    /// positioned box's auto height between its top and bottom insets (CSS 2 §10.6.4), a flex item's flexed or
+    /// stretched size where that is definite (CSS Flexbox 1 §9.8), a stretched grid item's.
     Height,
+    /// It is the box's used height, but not a definite one: a flex item's flexed size in a container whose main size
+    /// and the item's flex basis are indefinite (CSS Flexbox 1 §9.8). A block's children resolve no percentage
+    /// against it; a flex or grid container still lays its lines and tracks out in it.
+    Flexed,
+    /// The box's height is its content's (or its aspect ratio's), whatever its height, min-height and max-height
+    /// say: a flex item's content size (CSS Flexbox 1 §9.2); the height imposed is unused.
+    Content,
 }
 
 /// The layout state.
@@ -1062,7 +1054,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     fn measure_height(&mut self, id: BoxId, cb: &Cb, width: i32, depth: usize) -> i32 {
         let runs = self.out.runs.len();
         let pending = self.pending.len();
-        let h = self.root_box(id, cb, 0, 0, width, HeightRule::Style, depth);
+        let h = self.root_box(id, cb, 0, 0, width, depth);
         self.out.runs.truncate(runs);
         self.pending.truncate(pending);
         let mut stack: Vec<BoxId> = Vec::new();
@@ -1563,10 +1555,23 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         (min, max)
     }
 
-    /// Lays out a box that establishes its own formatting context with its border box's top left at `(x, y)`,
-    /// content width `width` and the content height `rule` decides; returns its border-box height. Used for floats,
-    /// inline blocks, table cells, positioned boxes and flex and grid items, whose widths their own rules give.
-    pub fn root_box(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, rule: HeightRule, depth: usize) -> i32 {
+    /// Lays out box `id` as `root_box` does, with content height `h` imposed on it for `kind`.
+    pub fn root_box_imposed(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, h: i32, kind: Imposed, depth: usize) -> i32 {
+        if depth >= tree::MAX_DEPTH {
+            return 0;
+        }
+        let outer = self.imposed;
+        self.imposed = Some((id, h, kind));
+        let out = self.root_box(id, cb, x, y, width, depth);
+        self.imposed = outer;
+        out
+    }
+
+    /// Lays out a box that establishes its own formatting context with its border box's top left at `(x, y)` and
+    /// content width `width`; returns its border-box height. Its height is its style's, unless its container
+    /// imposes one (`root_box_imposed`). Used for floats, inline blocks, table cells, positioned boxes and flex and
+    /// grid items, whose widths their own rules give.
+    pub fn root_box(&mut self, id: BoxId, cb: &Cb, x: i32, y: i32, width: i32, depth: usize) -> i32 {
         if depth >= tree::MAX_DEPTH {
             return 0;
         }
@@ -1574,12 +1579,16 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let s = self.style(id).clone();
         let (margin, border, padding) = self.edges(id, cb.width);
         let quirk_cb = self.quirk_cb(id, &s, cb);
-        let height_spec = match (self.imposed, rule) {
-            (Some((c, h, Imposed::Height)), _) if c == id => Some(h),
-            (_, HeightRule::Style) => self.specified_height(id, &s, &quirk_cb, &border, &padding),
-            (_, HeightRule::Content) => None,
-            (_, HeightRule::Exact(h)) => Some(geom::max(h, 0)),
-            (_, HeightRule::Fixed(h)) => Some(geom::max(h, 0)),
+        // The height its container imposes on it, read now: laying out its content imposes others.
+        let imposed = match self.imposed {
+            Some((c, h, kind)) if c == id => Some((geom::max(h, 0), kind)),
+            _ => None,
+        };
+        let height_spec = match imposed {
+            Some((h, Imposed::Height)) => Some(h),
+            Some((h, Imposed::Flexed)) => Some(h),
+            Some((_, Imposed::Content)) => None,
+            _ => self.specified_height(id, &s, &quirk_cb, &border, &padding),
         };
         // A table's captions, in its wrapper box, above and below its border box (CSS 2 §17.4).
         let table_box = is_table_box(s.display);
@@ -1592,16 +1601,16 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let content_y = geom::add(geom::add(y, border[TOP]), padding[TOP]);
         // Percentages inside resolve against the used height, within min-height and max-height (CSS 2 §10.5), in a
         // cell's second pass against its used height, or against the height an aspect ratio gives an auto height.
-        let used_spec = match (self.imposed, height_spec, rule) {
-            (Some((c, h, _)), _, _) if c == id => Some(h),
-            (_, Some(h), HeightRule::Exact(_)) => Some(h),
+        let used_spec = match (imposed, height_spec) {
+            (Some((h, Imposed::Height)), _) => Some(h),
+            (Some((h, Imposed::PercentBasis)), _) => Some(h),
             // A flexed height that is not definite (CSS Flexbox 1 §9.8) still sizes a flex or grid container's own
             // lines and tracks; only a block's children would take percentages of it, and they do not.
-            (_, Some(h), HeightRule::Fixed(_)) => if crate::flex::is_flex(s.display) || crate::grid::is_grid(s.display) { Some(h) } else { None },
-            (_, Some(h), _) => Some(self.clamp_height(&s, h, h, cb, &border, &padding)),
+            (Some((h, Imposed::Flexed)), _) => if crate::flex::is_flex(s.display) || crate::grid::is_grid(s.display) { Some(h) } else { None },
+            (_, Some(h)) => Some(self.clamp_height(&s, h, h, cb, &border, &padding)),
             // A ratio height is definite at once only where the content cannot make the box taller; otherwise the
             // content lays out first and again against the final height, below.
-            (_, None, _) => if ratio_grows_to_content(&s) { None } else { self.ratio_height(id, &s, width, cb, &border, &padding) },
+            (_, None) => if ratio_grows_to_content(&s) { None } else { self.ratio_height(id, &s, width, cb, &border, &padding) },
         };
         let inner = Cb { x: content_x, y: content_y, width, height: used_spec };
         let mut floats = Floats::new();
@@ -1645,7 +1654,13 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 (None, None) => natural,
             },
         };
-        if let HeightRule::Style = rule {
+        // Its style's height keeps within min-height and max-height; an imposed one already is, or ignores them.
+        let style_height = match imposed {
+            None => true,
+            Some((_, Imposed::PercentBasis)) => true,
+            Some(_) => false,
+        };
+        if style_height {
             h = self.clamp_height(&s, h, natural, cb, &border, &padding);
         }
         if is_cell || is_table_box(s.display) {
@@ -1656,7 +1671,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         // Sizing 4 §5.2), now knows its height: its content lays out again against it, as a definite height.
         if height_spec.is_none() && h > natural && self.tree.replaced_of(id).is_none() && self.ratio(id).is_some() && ratio_grows_to_content(&s) {
             self.forget(id);
-            return self.root_box(id, cb, x, wrapper_y, width, HeightRule::Exact(h), depth + 1);
+            return self.root_box_imposed(id, cb, x, wrapper_y, width, h, Imposed::Height, depth + 1);
         }
         let mut g = Geometry::empty();
         g.placed = true;
@@ -2055,7 +2070,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             top = geom::max(top, c);
         }
         // Lay out at the origin first to learn the height, then move it into place.
-        let h = self.root_box(id, cb, 0, 0, width, HeightRule::Style, depth);
+        let h = self.root_box(id, cb, 0, 0, width, depth);
         let outer_h = geom::add(geom::add(h, margin[TOP]), margin[BOTTOM]);
         let left = match s.float {
             Float::Right => false,
@@ -2285,16 +2300,14 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         // take what is left, in equal parts when both are.
         let cb_h = cb.height.unwrap_or(0);
         let stretches = top.is_some() && bottom.is_some() && s.height.is_auto() && self.tree.replaced_of(id).is_none();
-        if stretches {
+        let h = if stretches {
             let room = geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(cb_h, top.unwrap_or(0)), bottom.unwrap_or(0)), margin[TOP]), margin[BOTTOM]), frame_h);
             let room = geom::max(room, 0);
             let target = self.clamp_height(&s, room, room, &cb, &border, &padding);
-            self.imposed = Some((id, target, Imposed::Height));
-        }
-        let h = self.root_box(id, &cb, x, 0, width, HeightRule::Style, depth);
-        if stretches {
-            self.imposed = None;
-        }
+            self.root_box_imposed(id, &cb, x, 0, width, target, Imposed::Height, depth)
+        } else {
+            self.root_box(id, &cb, x, 0, width, depth)
+        };
         let auto_t = s.margin[TOP].is_auto();
         let auto_b = s.margin[BOTTOM].is_auto();
         if let (Some(t), Some(b), false) = (top, bottom, stretches) {
