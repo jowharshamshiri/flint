@@ -238,7 +238,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
 | `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
 | `intl` | §9 F05, out of profile: Intl beyond locale-neutral defaults | 3447: ECMA-402 and its locale-sensitive behaviour |
-| `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8358: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition |
+| `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8359: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition; and `test/staging/sm/statements/regress-642975.js`, which reads `RegExp.lastMatch` of the legacy-regexp proposal without its feature |
 | `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
 | `post-es2026-normative-dataview-out-of-bounds` | the same | 6, below |
@@ -247,6 +247,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
 | `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
 | `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 1, below |
+| `implementation-approximated-math` | §5: ECMA-262 2026 edition | 1, below |
 | `exceeds-resource-budget` | §11: fuel 10 million steps per task, JS heap 128 MiB | 10, below |
 
 ### Cases of a later edition
@@ -284,6 +285,7 @@ add, is excluded by the Test262 feature that marks it.
 | Exclusion | ES2026 text | The cases |
 |---|---|---|
 | `implementation-defined-date-parse` | §21.4.3.2: a string outside the Date Time String Format and the toString and toUTCString forms may be read by implementation heuristics; Flint has none and returns NaN (docs/interfaces.md) | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
+| `implementation-approximated-math` | §21.3.2.14: Math.exp is implementation-approximated; Flint's is fdlibm's `e_exp.c` (FreeBSD msun), bit-identical to that file compiled with deps.lock's GCC 15.3 and `-ffp-contract=off`, which gives exp(1) one unit in the last place above Math.E | `test/staging/sm/Math/exp-exact.js`, which asserts Math.exp(1) === Math.E, by its own note not guaranteed by the specification |
 
 ### Resource budgets
 

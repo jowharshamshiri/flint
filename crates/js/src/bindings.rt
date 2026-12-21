@@ -99,7 +99,7 @@ impl Agent {
         for kind in &kinds {
             slots.push(match kind {
                 Binding::Var => Value::Undefined,
-                Binding::Let | Binding::Const | Binding::FunctionName => Value::Empty,
+                Binding::Let | Binding::Const | Binding::FunctionName | Binding::Catch => Value::Empty,
             });
         }
         self.environment(Environment::Declarative { unit, scope, slots, added: Vec::new(), outer })
@@ -152,6 +152,27 @@ impl Agent {
                     frame.variable = environment;
                 }
                 Ok(())
+            }
+            Op::DeclareArguments => {
+                let value = self.pop()?;
+                let strict = self.strict();
+                let environment = match self.frames.last() {
+                    Some(frame) => frame.environments.last().copied().unwrap_or(Value::Undefined),
+                    None => return Err(Abrupt::Defect),
+                };
+                let Value::Environment(r) = environment else { return Err(Abrupt::Defect) };
+                let name = match self.key(b"arguments")? {
+                    crate::atom::Key::String(atom) => atom,
+                    _ => return Err(Abrupt::Defect),
+                };
+                self.grew(32)?;
+                match self.heap.environment_mut(r) {
+                    Some(Environment::Declarative { added, .. }) => {
+                        added.push(Added { name, value, deletable: false, mutable: !strict });
+                        Ok(())
+                    }
+                    _ => Err(Abrupt::Defect),
+                }
             }
             Op::PushEvalVariables => {
                 let (unit, outer) = match self.frames.last() {
@@ -517,6 +538,20 @@ impl Agent {
         };
         match write {
             Write::Added(i) => {
+                let (current, mutable) = match self.heap.environment(r) {
+                    Some(Environment::Declarative { added, .. }) => match added.get(i) {
+                        Some(binding) => (binding.value, binding.mutable),
+                        None => return Err(Abrupt::Defect),
+                    },
+                    _ => return Err(Abrupt::Defect),
+                };
+                // SetMutableBinding (§9.1.1.1.5): an uninitialized binding is a ReferenceError, a const a TypeError.
+                if current == Value::Empty {
+                    return Err(self.error(ErrorKind::Reference, b"Cannot access a binding before its initialization"));
+                }
+                if !mutable {
+                    return Err(self.error(ErrorKind::Type, b"Assignment to constant variable"));
+                }
                 if let Some(Environment::Declarative { added, .. }) = self.heap.environment_mut(r) {
                     if let Some(binding) = added.get_mut(i) {
                         binding.value = value;
@@ -534,7 +569,14 @@ impl Agent {
                     }
                     i += 1;
                 }
-                let Some(i) = position else { return Err(Abrupt::Defect) };
+                let Some(i) = position else {
+                    // The reference was resolved to a binding an eval added, deleted since (§9.1.1.1.5 step 1):
+                    // strict code may not create it again; other code does, deletable.
+                    if strict {
+                        return Err(self.reference_error_for(name));
+                    }
+                    return self.add_binding(r, name, value);
+                };
                 let Some(slot) = crate::heap::reference(i) else { return Err(Abrupt::Defect) };
                 let kind = match self.units.get(unit as usize) {
                     Some(loaded) => match loaded.unit.scopes.get(scope as usize) {
@@ -574,8 +616,10 @@ impl Agent {
             }
             Write::Object(Value::Object(o)) => {
                 let key = Key::String(name);
-                // A binding deleted since its resolution is a ReferenceError in strict code (§9.1.1.2.5 step 2).
-                if strict && !self.has_property(o, key, budget)? {
+                // SetMutableBinding asks whether the binding still exists in all code (§9.1.1.2.5 step 1); one deleted
+                // since its resolution is a ReferenceError in strict code (step 2).
+                let still_exists = self.has_property(o, key, budget)?;
+                if strict && !still_exists {
                     return Err(self.reference_error_for(name));
                 }
                 if !self.set(o, key, value, Value::Object(o), budget)? && strict {
@@ -763,17 +807,9 @@ impl Agent {
                 };
             }
             Some(Environment::Object { object, .. }) => *object,
-            Some(Environment::Global { object, lexical, var_names, .. }) => {
+            Some(Environment::Global { object, lexical, .. }) => {
                 if lexical.contains_key(&name) {
                     return Ok(false);
-                }
-                let mut i = 0;
-                while i < var_names.len() {
-                    if var_names.get(i) == Some(&name) {
-                        var_names.remove(i);
-                        break;
-                    }
-                    i += 1;
                 }
                 *object
             }
@@ -789,7 +825,7 @@ impl Agent {
         self.grew(32)?;
         match self.heap.environment_mut(environment) {
             Some(Environment::Declarative { added, .. }) => {
-                added.push(Added { name, value, deletable: true });
+                added.push(Added { name, value, deletable: true, mutable: true });
                 Ok(())
             }
             _ => Err(Abrupt::Defect),
@@ -814,6 +850,12 @@ impl Agent {
                 None => return Err(Abrupt::Defect),
             },
             _ => return Err(Abrupt::Defect),
+        };
+        // The variable environment that PushEvalVariables makes for an eval in parameters has the parameters'
+        // environment just inside it, every binding of which (the parameters, `arguments`) a var may not cross.
+        let parameters_inside = match self.heap.environment(variable) {
+            Some(Environment::Declarative { scope, .. }) => *scope == u32::MAX,
+            _ => false,
         };
         let mut steps: u32 = 0;
         while steps < MAX_ENVIRONMENTS {
@@ -840,8 +882,14 @@ impl Agent {
                     if lexical_added {
                         return Ok(true);
                     }
-                    // A catch parameter of a simple name may be redeclared by var (Annex B.3.4); its scope's
-                    // other lexical bindings may not.
+                    if parameters_inside && outer == Value::Environment(variable) && scope != u32::MAX {
+                        let names = self.scope_names(unit, scope)?;
+                        if names.contains(&name) {
+                            return Ok(true);
+                        }
+                    }
+                    // A var may not cross a lexical binding; a catch parameter is none (Annex B.3.4's step 3.d.i.2.a.i:
+                    // a Catch clause's environment does not stop an eval's var).
                     let kinds = match self.units.get(unit as usize) {
                         Some(loaded) => match loaded.unit.scopes.get(scope as usize) {
                             Some(template) => Some(template.kinds.clone()),

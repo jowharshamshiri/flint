@@ -65,14 +65,16 @@ pub struct Finally {
     pub pending: Vec<Action>,
 }
 
-/// What a jump out of a region must do first: run a `finally` block, or close a for-of loop's iterator, held on
-/// the stack as [iterator, next] up to that depth (async for `for await`). An iterator's exit also records the
-/// ranges of ops that close it on the way out, which its loop's throw handler leaves out: a throw from that close
-/// is the loop's completion, and the iterator is not closed again (§14.7.5.7).
+/// What a jump out of a region must do first: run a `finally` block, or close the iterator of a for-of loop or an
+/// array pattern, held on the stack as [iterator, next] up to that depth (async for `for await`). An iterator's
+/// exit also records the ranges of ops that close it on the way out, which its region's throw handler leaves out:
+/// a throw from that close is the region's completion, and the iterator is not closed again (§14.7.5.7). A
+/// pattern's iterator is closed only while the local that its last field names says it is not done (§8.6.2
+/// IteratorBindingInitialization, §13.15.5.5).
 #[derive(Drop)]
 pub enum Exit {
     Finally(Finally),
-    Iterator(u32, bool, Vec<(usize, usize)>),
+    Iterator(u32, bool, Vec<(usize, usize)>, Option<u32>),
 }
 
 /// How a value is stored into a binding: an assignment (with the TDZ and const checks), a `var` declaration's
@@ -471,6 +473,30 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// The handler of an iterator's region from `start` to `end`, left out of the ranges that its exit's closes
+    /// took (Exit::Iterator), which close the iterator themselves.
+    pub fn add_handler_around(&mut self, start: usize, end: usize, target: usize, stack: u32, scopes: u32)
+        -> Result<(), CompileError>
+    {
+        let closes = match self.current()?.exits.last() {
+            Some(Exit::Iterator(_, _, closes, _)) => closes.clone(),
+            _ => return internal(),
+        };
+        let mut from = start;
+        for &(close_start, close_end) in &closes {
+            if close_start > from {
+                self.add_handler(from, close_start, target, stack, scopes)?;
+            }
+            if close_end > from {
+                from = close_end;
+            }
+        }
+        if end > from {
+            self.add_handler(from, end, target, stack, scopes)?;
+        }
+        Ok(())
+    }
+
     pub fn add_handler(&mut self, start: usize, end: usize, target: usize, stack: u32, scopes: u32)
         -> Result<(), CompileError>
     {
@@ -594,7 +620,8 @@ impl<'a> Emitter<'a> {
                 names.push(self.string_of_span(decl.name)?);
             }
             kinds.push(match decl.kind {
-                DeclKind::Let | DeclKind::Class | DeclKind::BlockFunction | DeclKind::CatchParameter => Binding::Let,
+                DeclKind::Let | DeclKind::Class | DeclKind::BlockFunction => Binding::Let,
+                DeclKind::CatchParameter => Binding::Catch,
                 DeclKind::Const | DeclKind::Private | DeclKind::Import => Binding::Const,
                 DeclKind::SelfName => Binding::FunctionName,
                 DeclKind::Parameter => if tdz_parameters { Binding::Let } else { Binding::Var },
@@ -1013,10 +1040,10 @@ impl<'a> Emitter<'a> {
         let mut e = count;
         while e > keep {
             e -= 1;
-            let (finally, depth, is_async) = match self.functions.last() {
+            let (finally, depth, is_async, done) = match self.functions.last() {
                 Some(state) => match state.exits.get(e) {
-                    Some(Exit::Finally(f)) => (Some((f.kind, f.scopes, f.stack, f.pending.len())), 0, false),
-                    Some(Exit::Iterator(depth, is_async, _)) => (None, *depth, *is_async),
+                    Some(Exit::Finally(f)) => (Some((f.kind, f.scopes, f.stack, f.pending.len())), 0, false, None),
+                    Some(Exit::Iterator(depth, is_async, _, done)) => (None, *depth, *is_async, *done),
                     None => return internal(),
                 },
                 None => return internal(),
@@ -1046,15 +1073,31 @@ impl<'a> Emitter<'a> {
                 None => {
                     self.pop_to(depth)?;
                     let from = self.position();
+                    let skip = match done {
+                        Some(local) => {
+                            self.emit(Op::GetLocal(local), 1)?;
+                            Some(self.jump(Op::JumpIfTrue(0), -1)?)
+                        }
+                        None => None,
+                    };
                     if is_async {
                         self.async_iterator_close()?;
                     } else {
                         self.emit(Op::IteratorClose, -2)?;
                     }
+                    if let Some(skip) = skip {
+                        // A done iterator is not closed: its record is dropped.
+                        let over = self.jump(Op::Jump(0), 0)?;
+                        self.patch_here(skip)?;
+                        self.set_stack(depth)?;
+                        self.emit(Op::Pop, -1)?;
+                        self.emit(Op::Pop, -1)?;
+                        self.patch_here(over)?;
+                    }
                     let to = self.position();
                     let state = self.current()?;
                     match state.exits.get_mut(e) {
-                        Some(Exit::Iterator(_, _, closes)) => closes.push((from, to)),
+                        Some(Exit::Iterator(_, _, closes, _)) => closes.push((from, to)),
                         _ => return internal(),
                     }
                 }
@@ -1159,17 +1202,17 @@ impl<'a> Emitter<'a> {
         self.emit(Op::Pop, -1)?;
         let Some(depth) = self.stack().checked_sub(1) else { return internal() };
         let scopes = self.scopes();
+        let start = self.position();
         self.emit(Op::Dup, 1)?;
         self.emit(Op::GetProperty(name), 0)?;
         let none = self.jump(Op::JumpIfNullish(0), 0)?;
         self.emit(Op::Swap, 0)?;
-        let start = self.position();
         self.emit(Op::Call(0), -1)?;
         self.emit_await()?;
         let end = self.position();
         self.emit(Op::Pop, -1)?;
         let done = self.jump(Op::Jump(0), 0)?;
-        // What return() or its promise throws is ignored.
+        // What getting return, calling it or its promise throws is ignored (§7.4.13 step 6).
         let ignored = self.position();
         self.add_handler(start, end, ignored, depth, scopes)?;
         self.set_stack(crate::plus(depth, 1)?)?;

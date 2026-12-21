@@ -463,6 +463,8 @@ impl<'a> Walker<'a> {
                 Ok(())
             }
             Tag::ExportDeclaration | Tag::ExportDefault => self.declare_statement(node.a, scope, top_kind, d),
+            // A labelled function declares as the function does (LexicallyScopedDeclarations of a LabelledItem).
+            Tag::Labeled => self.declare_statement(node.b, scope, top_kind, d),
             Tag::Import => {
                 let count = count_of(self.ast, node.b)?;
                 let mut i = 0;
@@ -735,18 +737,25 @@ impl<'a> Walker<'a> {
                 self.check_lexical_vs_var(head)
             }
             Tag::ForIn | Tag::ForOf => {
-                let head = self.new_scope(ScopeKind::For, scope, index, self.strict(scope));
                 let left = node_of(self.ast, node.a)?;
-                if left.tag == Tag::VariableDeclaration {
+                if left.tag == Tag::VariableDeclaration && left.flags != ast::DECLARE_VAR {
+                    // A lexical head has a scope of its own (ForIn/OfHeadEvaluation's TDZ environment, §14.7.5.6),
+                    // in which the iterated expression is evaluated with its bindings in their TDZ.
+                    let head = self.new_scope(ScopeKind::For, scope, index, self.strict(scope));
                     self.declare_head(node.a, head, d)?;
                     self.walk(node.a, head, d)?;
+                    self.walk(node.b, head, d)?;
+                    self.walk(node.c, head, d)?;
+                    return self.check_lexical_vs_var(head);
+                }
+                // A var or an assignment target makes no scope: the loop stands in the enclosing one, as it runs.
+                if left.tag == Tag::VariableDeclaration {
+                    self.walk(node.a, scope, d)?;
                 } else {
                     self.walk_assignment_target(node.a, scope, d)?;
                 }
-                // The iterated expression is evaluated with the head's bindings in their TDZ.
-                self.walk(node.b, head, d)?;
-                self.walk(node.c, head, d)?;
-                self.check_lexical_vs_var(head)
+                self.walk(node.b, scope, d)?;
+                self.walk(node.c, scope, d)
             }
             Tag::While | Tag::DoWhile => {
                 self.walk(node.a, scope, d)?;
@@ -950,7 +959,45 @@ impl<'a> Walker<'a> {
         self.declare_top_level(node.c, lexical, var_scope, d)?;
         self.walk_list(node.c, lexical, d)?;
         self.check_lexical_vs_var(lexical)?;
-        self.check_parameters_vs_lexical(function, lexical)
+        self.check_parameters_vs_lexical(function, lexical)?;
+        if kind == ScopeKind::Function && node.flags & ast::FUNCTION_ARROW == 0 {
+            self.arguments_for_body_var(function, var_scope)?;
+        }
+        Ok(())
+    }
+
+    /// A function with `var arguments` in its body and no parameter or (with simple parameters) function
+    /// declaration of that name: the var starts with the arguments object (§10.2.11 steps 15 to 18, 27 and 28.f).
+    /// The function uses its arguments object; with parameter expressions, the parameters' scope declares it, for
+    /// the var to copy.
+    fn arguments_for_body_var(&mut self, function: usize, var_scope: usize) -> Result<(), CompileError> {
+        let (Some(parameters), Some(body)) = (self.analysis.scopes.get(function), self.analysis.scopes.get(var_scope)) else {
+            return fail(0, Problem::Internal);
+        };
+        let mut wanted: Option<Span> = None;
+        let mut i = 0;
+        while i < body.decls.len() {
+            let decl = body.decls[i];
+            if decl.kind == DeclKind::Var && span_is(self.units, decl.name, b"arguments") {
+                wanted = Some(decl.name);
+            }
+            i += 1;
+        }
+        let Some(name) = wanted else { return Ok(()) };
+        let mut k = 0;
+        while k < parameters.decls.len() {
+            let decl = parameters.decls[k];
+            if decl.kind != DeclKind::Var && span_is(self.units, decl.name, b"arguments") {
+                return Ok(());
+            }
+            k += 1;
+        }
+        let Some(info) = self.analysis.scopes.get_mut(function) else { return fail(0, Problem::Internal) };
+        info.uses_arguments = true;
+        if var_scope != function {
+            info.decls.push(Decl { name, kind: DeclKind::Arguments, at: 0, node: NONE, slot: 0, captured: false });
+        }
+        Ok(())
     }
 
     /// Declares a function body's, script's or module's statements: top-level function declarations in
@@ -966,6 +1013,14 @@ impl<'a> Walker<'a> {
             if node.tag == Tag::ExportDeclaration || node.tag == Tag::ExportDefault {
                 target = node.a;
                 node = node_of(self.ast, target)?;
+            }
+            if node.tag == Tag::Labeled {
+                // A labelled function at the top level is var-scoped as a function (TopLevelVarScopedDeclarations).
+                let inner = unlabelled(self.ast, target)?;
+                if node_of(self.ast, inner)?.tag == Tag::Function {
+                    target = inner;
+                    node = node_of(self.ast, target)?;
+                }
             }
             if node.tag == Tag::Function && node.flags & ast::FUNCTION_DECLARATION != 0 {
                 if node.a != ast::NOTHING {
@@ -1226,7 +1281,25 @@ fn declare_annex_b_var(walker: &mut Walker, var_scope: usize, decl: Decl) -> Res
         k += 1;
     }
     info.decls.push(Decl { name: decl.name, kind: DeclKind::Var, at: decl.at, node: decl.node, slot: 0, captured: false });
-    Ok(info.decls.len() - 1)
+    let index = info.decls.len() - 1;
+    let function = if info.kind == ScopeKind::FunctionBody { info.parent } else { var_scope };
+    if span_is(units, decl.name, b"arguments") && is_ordinary_function(walker, function) {
+        // A var `arguments` that Annex B makes starts with the arguments object, as a written one does.
+        walker.arguments_for_body_var(function, var_scope)?;
+    }
+    Ok(index)
+}
+
+/// Whether `scope` is the scope of a function that has its own `arguments`: not an arrow, not an initializer.
+fn is_ordinary_function(walker: &Walker, scope: usize) -> bool {
+    let Some(info) = walker.analysis.scopes.get(scope) else { return false };
+    if info.kind != ScopeKind::Function {
+        return false;
+    }
+    match walker.ast.get(info.node) {
+        Some(node) => node.tag == Tag::Function && node.flags & ast::FUNCTION_ARROW == 0,
+        None => false,
+    }
 }
 
 /// Whether the function-like scope `scope` lets a non-strict direct eval add vars to it.
@@ -1255,6 +1328,21 @@ fn resolve(walker: &mut Walker) -> Result<(), CompileError> {
         index += 1;
     }
     Ok(())
+}
+
+/// The statement that a chain of labels stands before.
+fn unlabelled(ast: &Ast, index: usize) -> Result<usize, CompileError> {
+    let mut at = index;
+    let mut steps: u32 = 0;
+    while steps < 1_000_000 {
+        let node = node_of(ast, at)?;
+        if node.tag != Tag::Labeled {
+            return Ok(at);
+        }
+        at = node.b;
+        steps += 1;
+    }
+    fail(0, Problem::Internal)
 }
 
 fn resolve_name(walker: &mut Walker, scope: usize, name: Span) -> Result<Resolution, CompileError> {

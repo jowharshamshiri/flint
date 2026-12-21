@@ -168,7 +168,9 @@ pub fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, cover
         }
         p.first_yield_or_await = outer_yield;
         p.first_cover_initializer = outer_cover;
-        p.first_await_word = outer_await_word;
+        // A plain arrow's parameters stand in whatever cover is around it: an async arrow's parameters, read with
+        // [+Await], may not name `await` in them either (§15.9.1). Its body takes no [Await] and keeps its own.
+        p.first_await_word = if is_async { outer_await_word } else { minimum(outer_await_word, inner_await_word) };
         return function::arrow_from_cover(p, source, ctx, d, left, start);
     }
     if let Some(op) = assignment_operator(&p.token) {
@@ -213,6 +215,8 @@ fn minimum(a: usize, b: usize) -> usize {
 pub const ARROW_COVER: u32 = 0x10;
 /// A Parenthesized node that only an arrow's parameters allow: `()`, a trailing comma, or a rest element.
 pub const ARROW_ONLY: u32 = 0x20;
+/// An ARROW_COVER Call whose last argument is a spread with a comma after it: a call, never an arrow's parameters.
+pub const ARROW_COVER_REST_COMMA: u32 = 0x40;
 
 /// YieldExpression (§15.5): in a generator, outside its parameters.
 fn yield_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
@@ -594,7 +598,8 @@ pub fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bool, dep
                 let Some(prop) = p.ast.get(property) else { return fail(node.start, Message::InvalidTarget) };
                 let kind = prop.flags & 0xff;
                 if kind == ast::PROPERTY_SPREAD {
-                    if i + 1 != count {
+                    // AssignmentRestProperty ends the pattern: no property and no comma after it (§13.15.5).
+                    if i + 1 != count || node.flags & ast::TRAILING_COMMA != 0 {
                         return fail(prop.start, Message::Rest);
                     }
                     // `...rest` in an object pattern takes a name, or for assignment a simple target.
@@ -750,6 +755,14 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     } else {
         primary(p, source, ctx, d)?
     };
+    // An object literal with a `{a = 1}` initializer that a member, call or template follows is no pattern, nor can
+    // it become one: its initializer is an error now (§13.2.5.1).
+    let suffix = is_punct(&p.token, Punct::Dot) || is_punct(&p.token, Punct::QuestionDot)
+        || is_punct(&p.token, Punct::LeftBracket) || is_punct(&p.token, Punct::LeftParen)
+        || p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead;
+    if suffix && p.first_cover_initializer != NONE && p.first_cover_initializer >= start {
+        return fail(p.first_cover_initializer, Message::Initializer);
+    }
     let mut chained = false;
     let is_async_word = tag_of(p, object) == Tag::Identifier
         && span_is(&p.lexer.units, node_span(p, object), b"async")
@@ -788,13 +801,13 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
             object = p.ast.add(ast::node(Tag::ComputedMember, start, p.previous_end, object, property, 0, 0, 0));
         } else if is_punct(&p.token, Punct::LeftParen) {
             let newline = p.token.newline_before;
-            let list = if is_async_word && first_call && !chained && !newline {
+            let (list, flags) = if is_async_word && first_call && !chained && !newline {
                 // `async (…)` may yet be an async arrow's parameters: read them as a cover.
-                function::arrow_cover_arguments(p, source, ctx, d)?
+                let (list, rest_comma) = function::arrow_cover_arguments(p, source, ctx, d)?;
+                (list, if rest_comma { ARROW_COVER | ARROW_COVER_REST_COMMA } else { ARROW_COVER })
             } else {
-                arguments(p, source, ctx, d)?
+                (arguments(p, source, ctx, d)?, 0)
             };
-            let flags = if is_async_word && first_call && !chained && !newline { ARROW_COVER } else { 0 };
             object = p.ast.add(ast::node(Tag::Call, start, p.previous_end, object, list, 0, 0, flags));
             first_call = false;
             progressed(p, source, before)?;
@@ -1171,6 +1184,10 @@ pub fn binding_target_expression(p: &mut Parser, source: &[u8], ctx: Context, de
         return fail(token.start, Message::Unexpected);
     }
     check_identifier(p, &token, ctx, false)?;
+    // A rest parameter named `await` counts as the cover's other `await` names do (§15.9.1).
+    if span_is(&p.lexer.units, token.value, b"await") && p.first_await_word == NONE {
+        p.first_await_word = token.start;
+    }
     advance(p, source)?;
     Ok(identifier_node(p, &token))
 }
@@ -1272,9 +1289,11 @@ fn object_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     with_in.in_operator = true;
     let mut items: Vec<usize> = Vec::new();
     let mut proto_seen = false;
+    let mut trailing = false;
     while !is_punct(&p.token, Punct::RightBrace) {
         let before = p.token.start;
         let property_start = p.token.start;
+        trailing = false;
         if eat(p, source, Punct::Ellipsis)? {
             let argument = assignment(p, source, with_in, d, true)?;
             items.push(p.ast.add(ast::node(Tag::Property, property_start, p.previous_end, argument, 0, 0, 0,
@@ -1285,12 +1304,14 @@ fn object_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
         }
         if !is_punct(&p.token, Punct::RightBrace) {
             expect(p, source, Punct::Comma)?;
+            trailing = true;
         }
         progressed(p, source, before)?;
     }
     advance(p, source)?;
     let list = p.ast.add_list(&items);
-    Ok(p.ast.add(ast::node(Tag::Object, start, p.previous_end, list, 0, 0, 0, 0)))
+    let flags = if trailing { ast::TRAILING_COMMA } else { 0 };
+    Ok(p.ast.add(ast::node(Tag::Object, start, p.previous_end, list, 0, 0, 0, flags)))
 }
 
 /// One property of an object literal, other than a spread.
