@@ -357,6 +357,7 @@ The reftests whose linked reference cannot match them, with what each renders (y
 
 | Case | Linked reference | The case renders | The reference renders |
 |---|---|---|---|
+| `/css/css-grid/alignment/grid-baseline-align-001.html` | `references/grid-baseline-align-001-ref.html` | its own absolutely positioned copy of the result, whose fourth box (`top: 24px; bottom: 0`, no height) is 72px tall | copies whose fourth boxes are 30px tall: only the reference gives `.ref4` `height: 10px`, so its `bottom` is ignored |
 | `/css/CSS2/css21-errata/s-11-1-1b-002.html` | `s-11-1-1b-002-ref.html` | the black square at y 53.79–73.79, clipped by the table box | the black square at y 97.79–117.79: only the reference gives its table `margin-top:60px` |
 | `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
 | `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
