@@ -62,9 +62,9 @@ declarations often only switch something off, and are ignored harmlessly.
 
 A rule with `values` matches a case one of whose pages' declarations uses a value outside the css crate: a
 function its `functions` list names (`calc-size()`),
-or a dimension whose unit is in its `units` list (CSS Values' units) but not among the units
-`css-properties.json` lists, which `css_properties_test` checks against `crates/css/src/values.rt`. Strings and
-`url()` arguments do not count.
+a dimension whose unit is in its `units` list (CSS Values' units) but not among the units
+`css-properties.json` lists, which `css_properties_test` checks against `crates/css/src/values.rt`, or a keyword
+that its `keywords` lists for the declaration's property. Strings and `url()` arguments do not count.
 
 A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
 `deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
@@ -270,7 +270,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
 | `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted |
-| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()` and units the css crate does not hold (a `values` rule) |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, units the css crate does not hold, and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
