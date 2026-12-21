@@ -277,6 +277,7 @@ Ten more, each by its id, go to the area whose feature decides them, since their
 | `/css/css-sizing/stretch/positioned-non-replaced-1.html` | `layout` | Stretch sizing: an absolutely positioned box's `width` and `height: stretch` |
 | `/css/css-text/white-space/white-space-intrinsic-size-024.html` | `layout` | Replaced elements: an `img` with no `src`, which represents nothing, has a natural size of 0×0 |
 | `/css/css-text/white-space/white-space-intrinsic-size-025.html` | `layout` | The same |
+| `/css/css-text/white-space/eol-spaces-bidi-004.html` | `paint` | Backgrounds: linear-gradient layers with sizes and positions draw its green cover and its reference |
 
 `flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
 too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
@@ -359,6 +360,7 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-fonts/separators.html` | CSS Text 3 #unicode-forced-breaks | V U+2028 O and V U+2029 O on one line, each separator drawn as a space | U+2028 and U+2029 are BK, forced line breaks: V and O on two lines |
 | `/css/css-text/line-breaking/line-breaking-022.html` | HTML #numeric-character-reference-end-state | a forced break after &#x0085;, as NEL | HTML's table turns &#x0085; into U+2026, so no NL reaches CSS: 5, the ellipsis and 6 on one line |
 | `/css/css-text/word-break/word-break-break-all-023.html` | LineBreakTest-18.0.0 (PR ÷ PR, ID ÷ PR); CSS Text 3 #word-break-property | no break between the backslashes (PR) of XX XX\\\\\\ with break-all | Unicode 18 breaks between two PR and after ID before PR: the last backslash on the second line |
+| `/css/css-text/white-space/pre-float-001.html` | CSS Text 3 §4.1.3 Phase II; CSS 2 §9.5 | white-space: pre lines wider than the room beside a float stay beside it | pre's trailing spaces take width and a pre line cannot wrap: a line that does not fit beside the float moves below it |
 | `/css/css-text/letter-spacing/letter-spacing-bidi-001.html` | The same | no spacing for the span's two letters, which reordering separates: the last letter under 4 | half of 1ch on each side of each after reordering, that at the line's end aside: 1.5ch |
 | `/css/css-text/letter-spacing/letter-spacing-203.html` | The same | spacing between two characters from their closest mutual ancestor: 1em between two spans of letter-spacing 0 in a p of 1em | each letter's own halves: none between the spans' letters |
 | `/css/css-text/letter-spacing/letter-spacing-206.html` | The same | 203's model again, also under nowrap and in min- and max-content sizes | each letter's own halves, in the line and the intrinsic sizes |
