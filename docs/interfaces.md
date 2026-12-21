@@ -171,6 +171,7 @@ and bold), and loaded fonts take the next ids.
 | `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
 | `{"unloadFont":{"fontId"}}` | `font`: `{"fontId"}` |
 | `{"fontMetrics":{"fontId","size"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |
+| `{"fontFeatures":{"fontId"}}` | `features`: the OpenType feature tags the font's GSUB table lists, each four characters (whether a feature is available, CSS Fonts 4 §6.6) |
 | `{"covers":{"fontId","codePoints"}}` | `covers`: `{"covered"}`, a byte a code point, 1 if the font has its glyph |
 | `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
 | `{"rasterGlyph":{"fontId","glyphId","size","x"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge, the outline grid-fitted vertically by FreeType's light hinting (`FT_LOAD_TARGET_LIGHT`: horizontal edges on whole pixels, horizontal spacing kept) |

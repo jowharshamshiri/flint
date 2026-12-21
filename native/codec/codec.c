@@ -17,6 +17,7 @@
 //   loadFont {bytes}                              → font, a TrueType, OpenType or WOFF2 font's fontId
 //   unloadFont {fontId}                           → font, forgetting a loaded font
 //   fontMetrics {fontId, size}                    → metrics, the font's metrics at a size
+//   fontFeatures {fontId}                         → features, the GSUB feature tags the font lists
 //   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
 //   shapeText {fontId, size, codePoints, before, after, direction, script, language, features}
 //                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
@@ -624,6 +625,45 @@ static void serve_font_metrics(uint64_t id, const struct json *job) {
   free(r.bytes);
 }
 
+// The OpenType features the font's GSUB table lists, each a four-character tag (CSS Fonts 4 §6.6: whether a
+// feature is "available" is whether the font's feature list defines it).
+static void serve_font_features(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", NULL};
+  only(job, names, "fontFeatures");
+  struct font *f = font_of(counter(job, "fontId"));
+  if (f == NULL) {
+    send_error(id, "INVALID_REQUEST", "no font of this fontId");
+    return;
+  }
+  hb_face_t *face = hb_font_get_face(f->shaper);
+  struct text r = {0};
+  puts_text(&r, "\"features\":[");
+  hb_tag_t tags[64];
+  unsigned start = 0;
+  bool first = true;
+  for (;;) {
+    unsigned count = 64;
+    unsigned total = hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GSUB, start, &count, tags);
+    for (unsigned k = 0; k < count; k++) {
+      char tag[5];
+      hb_tag_to_string(tags[k], tag);
+      tag[4] = 0;
+      puts_text(&r, first ? "\"" : ",\"");
+      for (int c = 0; c < 4; c++) {
+        char one[2] = {(tag[c] >= 0x20 && tag[c] <= 0x7e && tag[c] != '"' && tag[c] != '\\') ? tag[c] : '?', 0};
+        puts_text(&r, one);
+      }
+      puts_text(&r, "\"");
+      first = false;
+    }
+    start += count;
+    if (count == 0 || start >= total) break;
+  }
+  puts_text(&r, "]");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
 // Which of the code points the font maps to a glyph: one byte each, 1 or 0.
 static void serve_covers(uint64_t id, const struct json *job) {
   static const char *const names[] = {"fontId", "codePoints", NULL};
@@ -959,6 +999,7 @@ static void serve(const char *body, size_t length) {
     } jobs[] = {
         {"selfTest", serve_self_test},       {"decodeImage", serve_decode_image}, {"encodePng", serve_encode_png},
         {"loadFont", serve_load_font},       {"unloadFont", serve_unload_font},   {"fontMetrics", serve_font_metrics},
+        {"fontFeatures", serve_font_features},
         {"covers", serve_covers},            {"shapeText", serve_shape_text},     {"rasterGlyph", serve_raster_glyph},
         {"bidiLevels", serve_bidi_levels},
     };

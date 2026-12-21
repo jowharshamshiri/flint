@@ -8,9 +8,9 @@ use crate::casing;
 use crate::block::{Cb, Contents, Ctx, Floats, Strut};
 use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
 use crate::geom::{self, Rect};
-use crate::style::{BoxStyle, Clear, Display, Float, LineHeight, OverflowWrap, TabSize, TextAlign, UnicodeBidi, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::style::{BoxStyle, Clear, Display, Float, LineHeight, OverflowWrap, TabSize, TextAlign, UnicodeBidi, VerticalAlign, ALL_SMALL_CAPS, BOTTOM, LEFT, RIGHT, SMALL_CAPS, TOP};
 use crate::text::{Break, FaceId, Family, FontStyle, Fonts, Glyph, Metrics, Request, WordBreak};
-use crate::transform::{self, Language, TextTransform};
+use crate::transform::{self, Case, Language, TextTransform};
 use crate::tree::{self, BoxId, Content};
 use css::text::{self, Text};
 use css::values::Cv;
@@ -74,6 +74,8 @@ struct Ifc {
     glyphs: Vec<Shaped>,
     /// By paragraph index: the face its first glyph comes from, NO_FACE for none.
     glyph_face: Vec<u32>,
+    /// By paragraph index: whether it is a synthesized small capital, drawn at SMALL_CAP_SCALE of its font size.
+    scaled: Vec<bool>,
     /// By paragraph index: the bidi level.
     levels: Vec<u8>,
     /// By paragraph index: whether it is white space that pre-wrap preserves or an other space separator where white
@@ -108,6 +110,13 @@ impl Ifc {
 
     /// Whether code point `i` hangs past a line's end (CSS Text 3 §4.1.3): a collapsible space, white space that
     /// pre-wrap preserves, or an other space separator where white space collapses or pre-wrap preserves it.
+    fn is_scaled(&self, i: usize) -> bool {
+        match self.scaled.get(i) {
+            Some(b) => *b,
+            None => false,
+        }
+    }
+
     fn hangs_at(&self, i: usize) -> bool {
         self.is_collapsible(i)
             || match self.hangs.get(i) {
@@ -338,6 +347,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         breaks: Vec::new(),
         glyphs: Vec::new(),
         glyph_face: Vec::new(),
+        scaled: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
         paragraphs: Vec::new(),
@@ -358,6 +368,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
     }
     transform_segment_breaks(ctx, &mut ifc);
     transform_text(ctx, &mut ifc);
+    synthesize_small_caps(ctx, &mut ifc);
     resolve_levels(ctx, &mut ifc, &container);
     let mut previous_rtl = container.rtl;
     shape(ctx, &mut ifc, &container);
@@ -883,6 +894,87 @@ fn transform_text<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &mut Ifc) {
     rebuild(ifc, out.text, &out.source);
 }
 
+/// The share of the font size synthesized small capitals are drawn at, in thousandths.
+const SMALL_CAP_SCALE: i32 = 700;
+
+/// Synthesizes small capitals (CSS Fonts 4 §6.6) for text whose font-variant-caps asks for them where its first
+/// available font lists no small-caps feature (smcp, and c2sc too for all-small-caps): each lowercase letter
+/// becomes its uppercase mapping (ß two capitals), and those, with every cased letter for all-small-caps, are drawn
+/// at SMALL_CAP_SCALE of the font size.
+fn synthesize_small_caps<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc) {
+    let n = ifc.text.len();
+    let mut how: Vec<TextTransform> = Vec::new();
+    let mut languages: Vec<Language> = Vec::new();
+    let mut modes: Vec<u8> = Vec::new();
+    let mut any = false;
+    let mut last: Option<BoxId> = None;
+    let mut mode: u8 = 0;
+    let mut l = Language::Other;
+    let mut i: usize = 0;
+    while i < n && i < ifc.owner.len() {
+        let owner = ifc.owner[i];
+        let same = match last {
+            Some(o) => o == owner,
+            None => false,
+        };
+        if !same {
+            let s = ctx.style(owner).clone();
+            l = transform::language(&s.lang);
+            mode = 0;
+            if s.small_caps != 0 {
+                let face = ctx.fonts.first_available(&request(&s));
+                let smcp = ctx.fonts.has_feature(face, *b"smcp");
+                let c2sc = s.small_caps != ALL_SMALL_CAPS || ctx.fonts.has_feature(face, *b"c2sc");
+                if !(smcp && c2sc) {
+                    mode = s.small_caps;
+                }
+            }
+            last = Some(owner);
+        }
+        if mode != 0 {
+            any = true;
+        }
+        let mut t = TextTransform::none();
+        if mode != 0 {
+            t.case = Case::Uppercase;
+        }
+        how.push(t);
+        languages.push(l);
+        modes.push(mode);
+        i += 1;
+    }
+    if !any {
+        return;
+    }
+    let mut alone: Vec<bool> = Vec::new();
+    alone.resize(n, false);
+    let before = ifc.text.clone();
+    let out = transform::apply(&ifc.text, &how, &languages, &ifc.collapsible, &alone);
+    // A code point is scaled where its source was lowercase (its uppercase mapping changed it) or, for
+    // all-small-caps, a cased letter.
+    let mut scaled: Vec<bool> = Vec::new();
+    let produced = out.text.len();
+    let mut j: usize = 0;
+    while j < produced && j < out.source.len() {
+        let src = out.source[j];
+        let m = match modes.get(src) {
+            Some(v) => *v,
+            None => 0,
+        };
+        let orig = match before.get(src) {
+            Some(c) => *c,
+            None => 0,
+        };
+        let changed = orig != out.text[j] || (j > 0 && out.source[j - 1] == src) ||
+            (j + 1 < out.source.len() && out.source[j + 1] == src);
+        let cased = transform::class_of(orig) & casing::CASED != 0;
+        scaled.push(m == SMALL_CAPS && changed || m == ALL_SMALL_CAPS && cased);
+        j += 1;
+    }
+    rebuild(ifc, out.text, &out.source);
+    ifc.scaled = scaled;
+}
+
 /// Replaces the paragraph's text with `text`, whose code point `j` comes from code point `source[j]` of the text
 /// before (in order): each keeps what is known of its source, and the items' indices move with it.
 fn rebuild(ifc: &mut Ifc, text: Vec<u32>, source: &[usize]) {
@@ -1165,18 +1257,19 @@ fn shape_group<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, s: &BoxStyle, s
     while i <= end {
         let face = if i < end { face_at(&faces, i.saturating_sub(start)) } else { run_face };
         if i == end || face.0 != run_face.0 || ifc.level(i) != ifc.level(run_start) ||
-            script_at(scripts, i) != script_at(scripts, run_start)
+            script_at(scripts, i) != script_at(scripts, run_start) || ifc.is_scaled(i) != ifc.is_scaled(run_start)
         {
             let rtl_run = ifc.level(run_start) % 2 == 1;
             let script = transform::script_tag(script_at(scripts, run_start));
-            let glyphs = ctx.fonts.shape(run_face, s.font_size, ifc.span(run_start, i), ifc.span(from, run_start), ifc.span(i, to), rtl_run, script, &s.font_features, &s.lang);
+            let size = if ifc.is_scaled(run_start) { geom::clamp(geom::muldiv(s.font_size as i64, SMALL_CAP_SCALE as i64, 1000)) } else { s.font_size };
+            let glyphs = ctx.fonts.shape(run_face, size, ifc.span(run_start, i), ifc.span(from, run_start), ifc.span(i, to), rtl_run, script, &s.font_features, &s.lang);
             for g in glyphs.iter() {
                 let index = run_start.saturating_add(g.cluster);
                 // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its line and is
                 // not drawn.
                 if index < end && ifc.ch(index) != 0x0A && ifc.ch(index) != 0x09 {
                     geom::grow(&mut ifc.advance, index, g.advance as i64);
-                    ifc.glyphs.push(Shaped { index, face: run_face, size: s.font_size, glyph: *g });
+                    ifc.glyphs.push(Shaped { index, face: run_face, size, glyph: *g });
                     if index < ifc.glyph_face.len() {
                         ifc.glyph_face[index] = run_face.0;
                     }
@@ -3494,6 +3587,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         breaks: Vec::new(),
         glyphs: Vec::new(),
         glyph_face: Vec::new(),
+        scaled: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
         paragraphs: Vec::new(),
@@ -3514,6 +3608,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     }
     transform_segment_breaks(ctx, &mut ifc);
     transform_text(ctx, &mut ifc);
+    synthesize_small_caps(ctx, &mut ifc);
     resolve_levels(ctx, &mut ifc, &cs);
     shape(ctx, &mut ifc, &cs);
     let mut min: i64 = 0;

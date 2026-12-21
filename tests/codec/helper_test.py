@@ -375,6 +375,10 @@ def main():
     m = result.get("metrics", {})
     check(0 < m.get("xHeight", 0) < m.get("capHeight", 0) < m.get("ascent", 0) and m.get("descent", 0) > 0 and
           m.get("underlineThickness", 0) > 0 and m.get("underlinePosition", 0) > 0, "sans metrics are plausible")
+    result, _ = helper.job({"fontFeatures": {"fontId": "0"}})
+    check("ccmp" in result.get("features", []), f"fontFeatures: Noto Sans's GSUB lists ccmp ({result})")
+    result, _ = helper.job({"fontFeatures": {"fontId": ahem}})
+    check(result.get("features") == [], f"fontFeatures: Ahem has no GSUB features ({result})")
     result, _ = helper.job({"fontMetrics": {"fontId": "99", "size": size}})
     check(result.get("error", {}).get("code") == "INVALID_REQUEST", "fontMetrics of no font")
 
