@@ -1,6 +1,6 @@
 # Changing the toolchain
 
-flint's Rattle toolchain is the fork github.com/jowharshamshiri/rattle, pinned as the submodule `rattle` at
+flint's Rattle toolchain is the fork github.com/rattlerack/rattle, pinned as the submodule `rattle` at
 `toolchain/rattle` (docs/specification.md §3 D10, §16). Its branch `flint` is upstream's commit 3237c149 with flint's
 changes on top. A capability that Rattle lacks is added there, never worked around in flint or by switching language.
 
@@ -18,7 +18,7 @@ changes on top. A capability that Rattle lacks is added there, never worked arou
 1. Clone the fork on its own, outside flint:
 
    ```sh
-   git clone --branch flint https://github.com/jowharshamshiri/rattle rattle-fork
+   git clone --branch flint https://github.com/rattlerack/rattle rattle-fork
    ```
 
 2. Commit the change there, test it against the toolchain it changes, and push the branch:
