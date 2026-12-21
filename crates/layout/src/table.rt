@@ -301,8 +301,9 @@ struct Slot {
 /// A table's grid.
 #[derive(Clone, Drop)]
 struct Grid {
-    /// The rows in visual order, and the row group (or the table) each belongs to.
-    rows: Vec<BoxId>,
+    /// The rows in visual order, each with its row box (none for a row HTML's table model adds to a row group that
+    /// a cell spans past its rows), and the row group (or the table) each belongs to.
+    rows: Vec<Option<BoxId>>,
     groups: Vec<BoxId>,
     slots: Vec<Slot>,
     columns: usize,
@@ -358,8 +359,11 @@ pub fn visual_order(t: &Tree, table: BoxId) -> Vec<BoxId> {
 fn grid(t: &Tree, table: BoxId) -> Grid {
     let mut g = Grid { rows: Vec::new(), groups: Vec::new(), slots: Vec::new(), columns: 0, column_boxes: Vec::new(), captions: Vec::new() };
     let order = visual_order(t, table);
-    // Occupancy of rows by cells spanning down: for each row, the columns taken.
+    // Occupancy of rows by cells spanning down: for each row, the columns taken; the cells growing down to the
+    // end of their row group (rowspan 0); and the grid's height so far (HTML's table processing model).
     let mut taken: Vec<Vec<bool>> = Vec::new();
+    let mut growing: Vec<usize> = Vec::new();
+    let mut height: usize = 0;
     for &k in order.iter() {
         match t.display(k) {
             Display::TableCaption => g.captions.push(k),
@@ -391,18 +395,19 @@ fn grid(t: &Tree, table: BoxId) -> Grid {
                     i += 1;
                 }
             }
-            Display::TableRow => add_row(t, &mut g, &mut taken, k, table, usize::MAX),
+            Display::TableRow => add_row(t, &mut g, &mut taken, &mut growing, &mut height, Some(k), table),
             Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
-                let group_start = g.rows.len();
-                let rows = t.children_of(k);
-                let group_rows = rows.len();
-                for &r in rows.iter() {
-                    add_row(t, &mut g, &mut taken, r, k, group_start.saturating_add(group_rows));
+                // The rows directly in the table before it end as a group of their own.
+                end_group(t, &mut g, &mut taken, &mut growing, &mut height, table);
+                for &r in t.children_of(k).iter() {
+                    add_row(t, &mut g, &mut taken, &mut growing, &mut height, Some(r), k);
                 }
+                end_group(t, &mut g, &mut taken, &mut growing, &mut height, k);
             }
             _ => {}
         }
     }
+    end_group(t, &mut g, &mut taken, &mut growing, &mut height, table);
     // Columns past the last a cell occupies exist only for a <col> of a fixed, positive width in the separated border
     // model; others, with no cell, are dropped with their spacing, as browsers lay them out.
     let separated = match t.get(table) {
@@ -428,20 +433,150 @@ fn grid(t: &Tree, table: BoxId) -> Grid {
     while g.column_boxes.len() < g.columns {
         g.column_boxes.push(None);
     }
+    let fixed = match t.get(table) {
+        Some(b) => b.style.table_layout_fixed && !b.style.width.is_auto(),
+        None => false,
+    };
+    merge_tracks(&mut g, !fixed);
     g
 }
 
-/// Adds row `r` of group `group` to the grid, placing its cells in the first free columns (HTML §4.9.12.1).
-/// `group_end` is the row index after the group's last, where rowspan 0 stops.
-fn add_row(t: &Tree, g: &mut Grid, taken: &mut Vec<Vec<bool>>, r: BoxId, group: BoxId, group_end: usize) {
+/// Merges each track that no row or column box defines into the one before it when the very same cells span
+/// both, narrowing those cells' spans (CSS Tables 3, track merging): rows always, columns only for a table in auto
+/// mode. A cell spans a contiguous run of tracks, so two neighbouring tracks have the same cells exactly when no cell
+/// starts at the second or ends at the first.
+fn merge_tracks(g: &mut Grid, columns: bool) {
+    let nrows = g.rows.len();
+    let mut row_edge: Vec<bool> = Vec::new();
+    row_edge.resize(nrows.saturating_add(1), false);
+    let mut col_edge: Vec<bool> = Vec::new();
+    col_edge.resize(g.columns.saturating_add(1), false);
+    for slot in g.slots.iter() {
+        set(&mut row_edge, slot.row);
+        set(&mut row_edge, slot.row.saturating_add(slot.rows));
+        set(&mut col_edge, slot.col);
+        set(&mut col_edge, slot.col.saturating_add(slot.cols));
+    }
+    // The track each old one becomes, and the new count.
+    let mut row_to: Vec<usize> = Vec::new();
+    let mut rows: Vec<Option<BoxId>> = Vec::new();
+    let mut groups: Vec<BoxId> = Vec::new();
+    let mut r = 0;
+    while r < nrows {
+        let implicit = match g.rows.get(r) {
+            Some(b) => b.is_none(),
+            None => false,
+        };
+        let merges = r > 0 && implicit && !is_set(&row_edge, r);
+        if !merges {
+            rows.push(match g.rows.get(r) {
+                Some(b) => *b,
+                None => None,
+            });
+            if let Some(&gr) = g.groups.get(r) {
+                groups.push(gr);
+            }
+        }
+        row_to.push(rows.len().saturating_sub(1));
+        r += 1;
+    }
+    let mut col_to: Vec<usize> = Vec::new();
+    let mut boxes: Vec<Option<BoxId>> = Vec::new();
+    let ncols = g.columns;
+    let mut c = 0;
+    while c < ncols {
+        let undefined = match g.column_boxes.get(c) {
+            Some(b) => b.is_none(),
+            None => true,
+        };
+        let merges = columns && c > 0 && undefined && !is_set(&col_edge, c);
+        if !merges {
+            boxes.push(match g.column_boxes.get(c) {
+                Some(b) => *b,
+                None => None,
+            });
+        }
+        col_to.push(boxes.len().saturating_sub(1));
+        c += 1;
+    }
+    let nslots = g.slots.len();
+    let mut i = 0;
+    while i < nslots {
+        if let Some(slot) = g.slots.get_mut(i) {
+            let row_end = slot.row.saturating_add(slot.rows).saturating_sub(1);
+            let col_end = slot.col.saturating_add(slot.cols).saturating_sub(1);
+            let r0 = geom::at_usize(&row_to, slot.row);
+            let r1 = geom::at_usize(&row_to, row_end);
+            let c0 = geom::at_usize(&col_to, slot.col);
+            let c1 = geom::at_usize(&col_to, col_end);
+            slot.row = r0;
+            slot.rows = r1.saturating_sub(r0).saturating_add(1);
+            slot.col = c0;
+            slot.cols = c1.saturating_sub(c0).saturating_add(1);
+        }
+        i += 1;
+    }
+    g.rows = rows;
+    g.groups = groups;
+    g.columns = boxes.len();
+    g.column_boxes = boxes;
+}
+
+/// Marks index `i` of `v`, if it holds one.
+fn set(v: &mut Vec<bool>, i: usize) {
+    if let Some(x) = v.get_mut(i) {
+        *x = true;
+    }
+}
+
+/// HTML's algorithm for ending a row group: rows with no row box, in group `group`, up to the grid's height that its
+/// cells span down to, which the cells growing down fill; then those stop growing.
+fn end_group(t: &Tree, g: &mut Grid, taken: &mut Vec<Vec<bool>>, growing: &mut Vec<usize>, height: &mut usize, group: BoxId) {
+    let mut fuel = MAX_ROWS;
+    while g.rows.len() < *height && fuel > 0 {
+        fuel -= 1;
+        let before = g.rows.len();
+        add_row(t, g, taken, growing, height, None, group);
+        if g.rows.len() == before {
+            break;
+        }
+    }
+    growing.clear();
+}
+
+/// Adds a row of group `group` to the grid, with row box `r` (none for a row HTML's table model adds when ending a
+/// row group), placing its cells in the first free columns, growing the cells that grow down into it, and raising
+/// the grid's `height` to what its cells span (HTML §4.9.12.1, the algorithm for processing rows).
+fn add_row(t: &Tree, g: &mut Grid, taken: &mut Vec<Vec<bool>>, growing: &mut Vec<usize>, height: &mut usize, r: Option<BoxId>, group: BoxId) {
     if g.rows.len() >= MAX_ROWS {
         return;
     }
     let row = g.rows.len();
+    if *height <= row {
+        *height = row.saturating_add(1);
+    }
     g.rows.push(r);
     g.groups.push(group);
+    for &i in growing.iter() {
+        let (first, n) = match g.slots.get_mut(i) {
+            Some(slot) => {
+                slot.rows = row.saturating_sub(slot.row).saturating_add(1);
+                (slot.col, slot.cols)
+            }
+            None => continue,
+        };
+        let mut dc = 0;
+        while dc < n {
+            take(taken, row, first.saturating_add(dc));
+            dc += 1;
+        }
+    }
+    let rb = match r {
+        Some(b) => b,
+        None => return,
+    };
     let mut col = 0;
-    let cells = t.children_of(r);
+    let cells = t.children_of(rb);
     for &c in cells.iter() {
         match t.display(c) {
             Display::TableCell => {}
@@ -455,11 +590,15 @@ fn add_row(t: &Tree, g: &mut Grid, taken: &mut Vec<Vec<bool>>, r: BoxId, group: 
         }
         let (col_span, row_span) = t.spans_of(c);
         let cols = geom::min_usize(col_span as usize, MAX_COLUMNS - col);
-        let rows = match row_span {
-            0 => geom::max_usize(group_end.saturating_sub(row), 1),
-            n => n as usize,
-        };
+        // A rowspan of 0 grows down to the end of the row group.
+        if row_span == 0 {
+            growing.push(g.slots.len());
+        }
+        let rows = geom::max_usize(row_span as usize, 1);
         let rows = geom::min_usize(rows, MAX_ROWS - row);
+        if *height < row.saturating_add(rows) {
+            *height = row.saturating_add(rows);
+        }
         let mut dr = 0;
         while dr < rows {
             let mut dc = 0;
@@ -1143,8 +1282,10 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
     let mut bottoms: Vec<i32> = Vec::new();
     bottoms.resize(nrows, i32::MIN);
     for (r, &row) in g.rows.iter().enumerate() {
-        if let Some(h) = ctx.style(row).height.resolve(None) {
-            geom::raise(&mut heights, r, h);
+        if let Some(rb) = row {
+            if let Some(h) = ctx.style(rb).height.resolve(None) {
+                geom::raise(&mut heights, r, h);
+            }
         }
     }
     let mut cell_heights: Vec<i32> = Vec::new();
@@ -1230,8 +1371,8 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
     let mut gr = 0;
     while gr < nrows {
         let mut gone = match g.rows.get(gr) {
-            Some(&row) => is_collapsed(ctx.style(row)),
-            None => false,
+            Some(&Some(row)) => is_collapsed(ctx.style(row)),
+            _ => false,
         };
         if let Some(&group) = g.groups.get(gr) {
             if group != table && is_collapsed(ctx.style(group)) {
@@ -1263,8 +1404,8 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
             let mut r = 0;
             while r < nrows {
                 let mut auto = match g.rows.get(r) {
-                    Some(&row) => ctx.style(row).height.is_auto(),
-                    None => true,
+                    Some(&Some(row)) => ctx.style(row).height.is_auto(),
+                    _ => true,
                 };
                 if let Some(&group) = g.groups.get(r) {
                     if group != table && !ctx.style(group).height.is_auto() {
@@ -1328,7 +1469,9 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
         if bl != i32::MIN {
             gm.baseline = Some(geom::add(top, bl));
         }
-        ctx.set_geometry(rid, gm.clone());
+        if let Some(rb) = rid {
+            ctx.set_geometry(rb, gm.clone());
+        }
         if let Some(&grp) = g.groups.get(r) {
             if grp != table {
                 if let Some(gg) = ctx.geometry_mut(grp) {
@@ -1497,12 +1640,13 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
             gc.overflow = crate::block::union(&gc.overflow, &gc.border_box);
         }
     }
+    // The first row's baseline: a row with no box follows one that has.
     let baseline = match g.rows.first() {
-        Some(&first) => match ctx.geometry(first) {
+        Some(&Some(first)) => match ctx.geometry(first) {
             Some(gf) => gf.baseline,
             None => None,
         },
-        None => None,
+        _ => None,
     };
     (grid_bottom, baseline)
 }
@@ -1790,10 +1934,17 @@ fn collapse_borders<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid) {
                     None => None,
                 };
                 let their_row_box = match their_row {
-                    Some(r) => g.rows.get(r).copied(),
+                    Some(r) => match g.rows.get(r) {
+                        Some(b) => *b,
+                        None => None,
+                    },
                     None => None,
                 };
-                if let Some(mine) = candidate_of(ctx, g.rows.get(mine_row).copied(), side) {
+                let mine_row_box = match g.rows.get(mine_row) {
+                    Some(b) => *b,
+                    None => None,
+                };
+                if let Some(mine) = candidate_of(ctx, mine_row_box, side) {
                     pair(&mut cands, first_is_neighbour, mine, candidate_of(ctx, their_row_box, opposite));
                 }
                 let mine_group = match g.groups.get(mine_row) {
@@ -1824,7 +1975,11 @@ fn collapse_borders<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid) {
                 // The row's and row group's own left and right edges, then columns.
                 let row = geom::min_usize(slot.row, last_row);
                 if table_edge {
-                    if let Some(rc) = candidate_of(ctx, g.rows.get(row).copied(), side) {
+                    let row_box = match g.rows.get(row) {
+                        Some(b) => *b,
+                        None => None,
+                    };
+                    if let Some(rc) = candidate_of(ctx, row_box, side) {
                         cands.push(rc);
                     }
                     if let Some(&gr) = g.groups.get(row) {
