@@ -22,7 +22,7 @@ def check(condition, what):
 
 
 def main():
-    client, codec, font, ahem = sys.argv[1:5]
+    client, codec, font, ahem, variable = sys.argv[1:6]
     jobs_read, jobs_write = os.pipe()
     replies_read, replies_write = os.pipe()
     helper = subprocess.Popen([codec, os.path.dirname(os.path.abspath(font))], stdin=jobs_read,
@@ -38,7 +38,7 @@ def main():
         os.close(100)
         os.close(101)
 
-    run = subprocess.run([client, ahem], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
+    run = subprocess.run([client, ahem, variable], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
     os.close(jobs_write)
     os.close(replies_read)
     check(run.returncode == 0, "the client ends with 0")
@@ -68,6 +68,12 @@ def main():
     sw = got.get("select-width", [])
     check(len(sw) == 4 and sw[2] == sw[0] and sw[3] == sw[1],
           f"semi-condensed text takes the condensed face, semi-expanded the normal one ({sw})")
+    va, vf = got.get("variable-advances", []), got.get("variable-faces", [])
+    check(len(va) == 6 and va[1] > va[0] > va[2] > 0 and va[3] == va[0] and va[4] == va[0] and va[5] == va[1],
+          f"variations: e is wider at wght 900 and narrower at wdth 75% than at 400 and 100%; a face for 400 and 100% "
+          f"alone clamps 900 and 125% to them; auto descriptors do not clamp ({va})")
+    check(len(vf) == 6 and vf[0] != vf[1] and vf[0] != vf[2] and vf[3] == vf[0] and len(set(vf)) == 5,
+          f"variations: each set of axis values is one instance, made once ({vf})")
     check(got.get("huge") == [419430, 104858, 1, 524288],
           "Ahem at 8192px, past the helper's 4096px: ascent 0.8em, descent 0.2em, advance 1em, and the helper lives")
     m = got.get("metrics", [])

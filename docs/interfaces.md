@@ -170,12 +170,18 @@ and bold), and loaded fonts take the next ids.
 | `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `png`: `{}`, streamed: the PNG |
 | `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
 | `{"unloadFont":{"fontId"}}` | `font`: `{"fontId"}` |
-| `{"fontMetrics":{"fontId","size"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |
+| `{"fontMetrics":{"fontId","size","variations"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |
 | `{"fontFeatures":{"fontId"}}` | `features`: the OpenType feature tags the font's GSUB table lists, each four characters (whether a feature is available, CSS Fonts 4 §6.6) |
+| `{"fontAxes":{"fontId"}}` | `axes`: the variation axis tags the font's fvar table lists, each four characters |
 | `{"covers":{"fontId","codePoints"}}` | `covers`: `{"covered"}`, a byte a code point, 1 if the font has its glyph |
-| `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
-| `{"rasterGlyph":{"fontId","glyphId","size","x"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge, the outline grid-fitted vertically by FreeType's light hinting (`FT_LOAD_TARGET_LIGHT`: horizontal edges on whole pixels, horizontal spacing kept) |
+| `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features","variations"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
+| `{"rasterGlyph":{"fontId","glyphId","size","x","variations"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge, the outline grid-fitted vertically by FreeType's light hinting (`FT_LOAD_TARGET_LIGHT`: horizontal edges on whole pixels, horizontal spacing kept) |
 | `{"bidiLevels":{"codePoints","direction"}}` (`ltr`, `rtl` or `auto`) | `bidi`: `{"paragraphLevel","levels"}`, a byte a code point, before a line's reordering |
+
+A font job's `variations` are the variation axis values it draws at, `[{"tag","value"}]` with each value in
+thousandths of the axis's unit: an axis not named takes its default, HarfBuzz clamps a value to the font's range,
+and FreeType draws the outline at the same coordinates. The supervisor's font client derives them from
+`font-weight` and `font-stretch` (CSS Fonts 4 §7.2, step 2).
 
 Bytes that do not decode fail with `UNSUPPORTED`, inputs over a limit with `RESOURCE_LIMIT`, a fontId or glyphId
 that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trust-register.md, "The codec helper").

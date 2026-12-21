@@ -77,6 +77,9 @@ const BUNDLED: [(u64, &[u8], i32, bool); 10] = [
 /// UA's, which is serif.
 const DEFAULT_GENERIC: &[u8] = b"serif";
 
+/// The face of DEFAULT_GENERIC at the normal weight and style: bundled face 4.
+const DEFAULT_FACE: usize = 4;
+
 /// Zyyy, the ISO 15924 code of the Common script, as Fonts::shape takes it.
 const COMMON: u32 = 0x5A797979;
 
@@ -99,6 +102,13 @@ struct Face {
     coverage: Vec<u8>,
     /// The OpenType feature tags the face's GSUB table lists, once asked.
     features: Option<Vec<[u8; 4]>>,
+    /// The variation axis tags the face's fvar table lists, once asked.
+    axes: Option<Vec<[u8; 4]>>,
+    /// For an instance, the face it draws at `variations`: matching never finds an instance, which select and
+    /// first_available give for a face whose axes the text's style sets (CSS Fonts 4 §7.2, step 2).
+    instance_of: Option<usize>,
+    /// The axis values the face is drawn at, each a tag and its value in thousandths of the axis's unit.
+    variations: Vec<([u8; 4], i32)>,
 }
 
 /// What an @font-face rule, or an installed font, says of a face: the weight it is used for (1 to 1000), its
@@ -107,10 +117,13 @@ struct Face {
 /// size-adjust. The overrides and size-adjust are in millionths of the font size, WHOLE for 100%.
 #[derive(Clone, Drop)]
 pub struct Descriptors {
-    pub weight: i32,
+    /// The weights the face is used for, both ends included; None for `auto`, which matching takes as normal and
+    /// which does not clamp the wght axis (CSS Fonts 4 §4.4).
+    pub weight: Option<(i32, i32)>,
     pub style: FontStyle,
-    /// The width the face is used for (`font-stretch`), in tenths of a percent: 1000 for normal.
-    pub width: i32,
+    /// The widths the face is used for (`font-stretch`), in tenths of a percent (1000 for normal), both ends
+    /// included; None for `auto`, as for weight.
+    pub width: Option<(i32, i32)>,
     pub ranges: Vec<(u32, u32)>,
     /// `ascent-override`, `descent-override` and `line-gap-override` (CSS Fonts 4 §4.11): the metric as a part of
     /// the font size; None for `normal`, the font's own.
@@ -135,9 +148,9 @@ impl Descriptors {
     /// metrics at their size.
     pub fn new(weight: i32, style: FontStyle, ranges: Vec<(u32, u32)>) -> Descriptors {
         Descriptors {
-            weight,
+            weight: Some((weight, weight)),
             style,
-            width: 1000,
+            width: Some((1000, 1000)),
             ranges,
             ascent_override: None,
             descent_override: None,
@@ -276,6 +289,48 @@ fn style_rank(desired: FontStyle, face: FontStyle) -> i64 {
     }
 }
 
+/// The value of a face's descriptor range nearest `desired`, which matching ranks the face by (CSS Fonts 4 §5.2: a
+/// range that holds the desired value matches it, and the search reaches any other at its nearer end); `normal`
+/// for `auto`.
+fn nearest(desired: i32, range: Option<(i32, i32)>, normal: i32) -> i32 {
+    match range {
+        Some((low, high)) => {
+            if desired < low {
+                low
+            } else if desired > high {
+                high
+            } else {
+                desired
+            }
+        }
+        None => normal,
+    }
+}
+
+/// The value a face draws an axis at for `desired` (CSS Fonts 4 §7.2, step 2): clamped to its descriptor's range,
+/// unclamped for `auto`.
+fn clamped(desired: i32, range: Option<(i32, i32)>) -> i32 {
+    match range {
+        Some(_) => nearest(desired, range, desired),
+        None => desired,
+    }
+}
+
+/// Whether two lists of axis values are the same, in the same order.
+fn same_variations(a: &[([u8; 4], i32)], b: &[([u8; 4], i32)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k].0 != b[k].0 || a[k].1 != b[k].1 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 /// How well a face's weight matches a desired weight, by CSS Fonts 4's font-weight matching: lower is better.
 fn weight_rank(desired: i32, weight: i32) -> i32 {
     if weight == desired {
@@ -320,6 +375,9 @@ impl Helper {
                 descriptors: Descriptors::new(weight, style, Vec::new()),
                 coverage: Vec::new(),
                 features: None,
+                axes: None,
+                instance_of: None,
+                variations: Vec::new(),
             });
             i += 1;
         }
@@ -501,6 +559,9 @@ impl Helper {
             descriptors: descriptors.clone(),
             coverage: Vec::new(),
                 features: None,
+                axes: None,
+                instance_of: None,
+                variations: Vec::new(),
         });
         Ok(FaceId((self.faces.len() - 1) as u32))
     }
@@ -531,6 +592,9 @@ impl Helper {
                     descriptors: descriptors.clone(),
                     coverage: Vec::new(),
                 features: None,
+                axes: None,
+                instance_of: None,
+                variations: Vec::new(),
                 });
                 return true;
             }
@@ -547,10 +611,11 @@ impl Helper {
         }
         while self.faces.len() > self.installed {
             let Some(face) = self.faces.pop() else { break };
-            // An alias shares an installed face's font, which stays loaded.
+            // An alias shares an installed face's font, and an instance its face's: a font stays loaded while a face
+            // left has it.
             let mut shared = false;
             let mut i = 0;
-            while i < self.installed {
+            while i < self.faces.len() {
                 if self.faces[i].font_id == face.font_id {
                     shared = true;
                 }
@@ -646,11 +711,12 @@ impl Helper {
         while i > 0 {
             i -= 1;
             let face = &self.faces[i];
-            let named = face.generic == generic && text::same_ignoring_case(&face.family, family);
+            let named = face.instance_of.is_none() && face.generic == generic &&
+                text::same_ignoring_case(&face.family, family);
             if named {
-                let rank = (width_rank(width, face.descriptors.width) as i64) * 1_000_000 +
+                let rank = (width_rank(width, nearest(width, face.descriptors.width, 1000)) as i64) * 1_000_000 +
                     style_rank(style, face.descriptors.style) * 10000 +
-                    weight_rank(weight, face.descriptors.weight) as i64;
+                    weight_rank(weight, nearest(weight, face.descriptors.weight, 400)) as i64;
                 if best.len() == 0 || rank < best_rank {
                     best.clear();
                     best_rank = rank;
@@ -774,6 +840,7 @@ impl Helper {
         payload.counter(self.faces[index].font_id);
         payload.raw(b",\"size\":");
         payload.number(size as u64);
+        self.push_variations(&mut payload, index);
         payload.raw(b"}}");
         let Some((frame, m)) = self.job_or_fail(&payload.bytes, b"metrics") else { return none };
         let values = (
@@ -860,7 +927,9 @@ impl Helper {
             payload.raw(b"}");
             k += 1;
         }
-        payload.raw(b"]}}");
+        payload.raw(b"]");
+        self.push_variations(&mut payload, index);
+        payload.raw(b"}}");
         let Some((frame, glyphs)) = self.job_or_fail(&payload.bytes, b"glyphs") else { return out };
         let document = &frame.document;
         let mut n = 0;
@@ -922,6 +991,7 @@ impl Helper {
         payload.number(size as u64);
         payload.raw(b",\"x\":");
         payload.number(x_fraction as u64);
+        self.push_variations(&mut payload, index);
         payload.raw(b"}}");
         let mut error: Option<Vec<u8>> = None;
         let mask = match self.job(&payload.bytes, b"mask", &mut error) {
@@ -983,8 +1053,133 @@ impl Helper {
     }
 }
 
-impl Fonts for Helper {
-    fn select(&mut self, request: &Request, cluster: &[u32]) -> (FaceId, usize) {
+impl Helper {
+    /// The face that `face` is, or is an instance of.
+    fn base(&self, face: usize) -> usize {
+        match self.faces.get(face) {
+            Some(f) => match f.instance_of {
+                Some(b) => b,
+                None => face,
+            },
+            None => face,
+        }
+    }
+
+    /// Whether face `face`'s font has variation axis `tag`, by its fvar table, which the helper is asked for once.
+    fn has_axis(&mut self, face: usize, tag: [u8; 4]) -> bool {
+        if face >= self.faces.len() {
+            return false;
+        }
+        if self.faces[face].axes.is_none() {
+            let mut payload = Json::new();
+            payload.raw(b"{\"fontAxes\":{\"fontId\":");
+            payload.counter(self.faces[face].font_id);
+            payload.raw(b"}}");
+            let mut tags: Vec<[u8; 4]> = Vec::new();
+            if let Some((frame, list)) = self.job_or_fail(&payload.bytes, b"axes") {
+                let document = &frame.document;
+                let mut n = 0;
+                while let Some(e) = document.element(list, n) {
+                    if let Some(node) = document.node(e) {
+                        let t = document.text_of(node.span);
+                        if t.len() == 4 {
+                            tags.push([t[0], t[1], t[2], t[3]]);
+                        }
+                    }
+                    n += 1;
+                }
+            }
+            self.faces[face].axes = Some(tags);
+        }
+        match &self.faces[face].axes {
+            Some(tags) => {
+                let mut k = 0;
+                while k < tags.len() {
+                    if tags[k] == tag {
+                        return true;
+                    }
+                    k += 1;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The face that draws `request`'s text in face `face` (CSS Fonts 4 §7.2, step 2): where its font has a wght or
+    /// wdth axis, an instance of it at the request's weight and width, each clamped to the face's descriptor range,
+    /// made once for those values; else `face` itself. The helper clamps them again to the font's own range.
+    fn instance(&mut self, face: usize, request: &Request) -> usize {
+        if face >= self.faces.len() {
+            return face;
+        }
+        let mut variations: Vec<([u8; 4], i32)> = Vec::new();
+        if self.has_axis(face, *b"wght") {
+            let weight = clamped(request.weight, self.faces[face].descriptors.weight);
+            variations.push((*b"wght", weight.saturating_mul(1000)));
+        }
+        if self.has_axis(face, *b"wdth") {
+            // A width in tenths of a percent is wdth's percent in thousandths at 100 times it.
+            let width = clamped(request.width, self.faces[face].descriptors.width);
+            variations.push((*b"wdth", width.saturating_mul(100)));
+        }
+        if variations.len() == 0 {
+            return face;
+        }
+        let mut i = 0;
+        while i < self.faces.len() {
+            let of_face = match self.faces[i].instance_of {
+                Some(b) => b == face,
+                None => false,
+            };
+            if of_face && same_variations(&self.faces[i].variations, &variations) {
+                return i;
+            }
+            i += 1;
+        }
+        let instance = Face {
+            font_id: self.faces[face].font_id,
+            family: text::copy(&self.faces[face].family),
+            generic: self.faces[face].generic,
+            descriptors: self.faces[face].descriptors.clone(),
+            coverage: Vec::new(),
+            features: None,
+            axes: None,
+            instance_of: Some(face),
+            variations,
+        };
+        self.faces.push(instance);
+        self.faces.len() - 1
+    }
+
+    /// Appends the variations member of a font job for face `face`.
+    fn push_variations(&self, payload: &mut Json, face: usize) {
+        payload.raw(b",\"variations\":[");
+        if let Some(f) = self.faces.get(face) {
+            let mut k = 0;
+            while k < f.variations.len() {
+                if k > 0 {
+                    payload.raw(b",");
+                }
+                let (tag, value) = f.variations[k];
+                payload.raw(b"{\"tag\":");
+                payload.string(&tag);
+                payload.raw(b",\"value\":");
+                let magnitude = if value < 0 { -(value as i64) } else { value as i64 };
+                if value < 0 {
+                    payload.raw(b"-");
+                }
+                payload.number(magnitude as u64);
+                payload.raw(b"}");
+                k += 1;
+            }
+        }
+        payload.raw(b"]");
+    }
+
+    /// The face, of those matching finds (not an instance), that select draws a cluster's start with, and that
+    /// start's length.
+    fn select_face(&mut self, request: &Request, cluster: &[u32]) -> (usize, usize) {
         // CSS Fonts 4 §5.4. Step 1: each family of the list, for a face that has the whole cluster or draws it as
         // its canonically equivalent character.
         let mut first: Option<usize> = None;
@@ -998,7 +1193,7 @@ impl Fonts for Helper {
                 self.matching(&request.families[i].name, false, request.width, request.weight, request.style)
             };
             if let Some(face) = self.covering(&candidates, cluster, true, &mut first, &mut best) {
-                return (FaceId(face as u32), cluster.len());
+                return (face, cluster.len());
             }
             i += 1;
         }
@@ -1012,7 +1207,7 @@ impl Fonts for Helper {
             let generic = ascii(fallbacks[k]);
             let candidates = self.matching(&generic, true, request.width, request.weight, request.style);
             if let Some(face) = self.covering(&candidates, cluster, false, &mut fallback_first, &mut fallback_best) {
-                return (FaceId(face as u32), cluster.len());
+                return (face, cluster.len());
             }
             k += 1;
         }
@@ -1020,19 +1215,20 @@ impl Fonts for Helper {
         // on its own. Where no face of the list has the cluster's first code point, the fallback with the longest
         // start; where none has it at all, the first family's face draws it with its .notdef glyph.
         if best.1 > 0 {
-            return (FaceId(best.0 as u32), best.1);
+            return best;
         }
         if fallback_best.1 > 0 {
-            return (FaceId(fallback_best.0 as u32), fallback_best.1);
+            return fallback_best;
         }
         let one = if cluster.len() > 0 { 1 } else { 0 };
         match first {
-            Some(face) => (FaceId(face as u32), one),
-            None => (FaceId(4), one),
+            Some(face) => (face, one),
+            None => (DEFAULT_FACE, one),
         }
     }
 
-    fn first_available(&mut self, request: &Request) -> FaceId {
+    /// The face, of those matching finds (not an instance), that is the first available font.
+    fn first_available_face(&mut self, request: &Request) -> usize {
         // CSS Fonts 4 §5.2: the first face of the families whose unicode-range does not exclude U+0020, whether or
         // not it has a glyph for it; else the UA's default font.
         let mut i = 0;
@@ -1046,7 +1242,7 @@ impl Fonts for Helper {
             let mut k = 0;
             while k < candidates.len() {
                 if self.in_range(candidates[k], 0x20) {
-                    return FaceId(candidates[k] as u32);
+                    return candidates[k];
                 }
                 k += 1;
             }
@@ -1054,13 +1250,25 @@ impl Fonts for Helper {
         }
         let defaults = self.matching(&ascii(DEFAULT_GENERIC), true, request.width, request.weight, request.style);
         match defaults.first() {
-            Some(face) => FaceId(*face as u32),
-            None => FaceId(4),
+            Some(face) => *face,
+            None => DEFAULT_FACE,
         }
+    }
+}
+
+impl Fonts for Helper {
+    fn select(&mut self, request: &Request, cluster: &[u32]) -> (FaceId, usize) {
+        let (face, length) = self.select_face(request, cluster);
+        (FaceId(self.instance(face, request) as u32), length)
+    }
+
+    fn first_available(&mut self, request: &Request) -> FaceId {
+        let face = self.first_available_face(request);
+        FaceId(self.instance(face, request) as u32)
     }
 
     fn has_feature(&mut self, face: FaceId, tag: [u8; 4]) -> bool {
-        let index = face.0 as usize;
+        let index = self.base(face.0 as usize);
         if index >= self.faces.len() {
             return false;
         }

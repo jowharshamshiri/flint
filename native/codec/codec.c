@@ -16,12 +16,14 @@
 //   encodePng {width, height, bytes}              → png, premultiplied RGBA8 as a PNG, streamed
 //   loadFont {bytes}                              → font, a TrueType, OpenType or WOFF2 font's fontId
 //   unloadFont {fontId}                           → font, forgetting a loaded font
-//   fontMetrics {fontId, size}                    → metrics, the font's metrics at a size
+//   fontMetrics {fontId, size, variations}        → metrics, the font's metrics at a size
 //   fontFeatures {fontId}                         → features, the GSUB feature tags the font lists
+//   fontAxes {fontId}                             → axes, the variation axis tags the font's fvar lists
 //   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
-//   shapeText {fontId, size, codePoints, before, after, direction, script, language, features}
+//   shapeText {fontId, size, codePoints, before, after, direction, script, language, features, variations}
 //                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
-//   rasterGlyph {fontId, glyphId, size, x}        → mask, one glyph's 8-bit coverage, its pen x/64 px right of a
+//   rasterGlyph {fontId, glyphId, size, x, variations}
+//                                                 → mask, one glyph's 8-bit coverage, its pen x/64 px right of a
 //                                                    pixel corner, its outline grid-fitted vertically
 //   bidiLevels {codePoints, direction}            → bidi, one paragraph's embedding levels (UAX #9, FriBidi)
 //
@@ -47,6 +49,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
+#include FT_MULTIPLE_MASTERS_H
 #include <fribidi.h>
 #include <harfbuzz/hb-ft.h>
 #include <harfbuzz/hb-ot.h>
@@ -73,6 +76,11 @@ const char program_name[] = "flint-codec";
 #define MAX_LANGUAGE 64
 #define MAX_FEATURES 64
 #define MAX_CONTEXT 16
+// A job sets at most 16 variation axes, each at most 32768 units (an axis value is a 16.16 number) either way; a
+// font has at most 64 axes that the helper reads.
+#define MAX_VARIATIONS 16
+#define MAX_AXIS_VALUE 32768000u
+#define MAX_AXES 64
 
 // ---------------------------------------------------------------------------------------------------------------
 // Replies.
@@ -504,6 +512,59 @@ static void set_size(struct font *f, uint64_t size) {
   hb_font_set_ptem(f->shaper, (float)size / 64.0f);
 }
 
+// A four-character tag member of U+20 to U+7E, as HarfBuzz's tag.
+static hb_tag_t tag_of(const struct json *object, const char *what) {
+  size_t length;
+  const char *tag = json_string(object, "tag", &length);
+  if (tag == NULL || length != 4) malformed(what);
+  for (size_t k = 0; k < 4; k++) {
+    if ((unsigned char)tag[k] < 0x20 || (unsigned char)tag[k] > 0x7e) malformed(what);
+  }
+  return HB_TAG(tag[0], tag[1], tag[2], tag[3]);
+}
+
+// Sets `f`'s variation axes to a job's variations, each a tag and its value in thousandths of the axis's unit, in
+// HarfBuzz and FreeType alike; an axis the job does not name takes its default, and HarfBuzz clamps each value to
+// the font's range (CSS Fonts 4 §7.2: clamped to the values that are supported by the font). An axis the font
+// does not have is ignored.
+static void set_variations(struct font *f, const struct json *job) {
+  const struct json *list = json_member(job, "variations");
+  if (list == NULL || list->kind != JSON_ARRAY) malformed("a job's variations are not an array");
+  hb_variation_t variations[MAX_VARIATIONS];
+  unsigned count = 0;
+  for (const struct json *item = list->first; item != NULL; item = item->next) {
+    static const char *const variation_names[] = {"tag", "value", NULL};
+    only(item, variation_names, "variation");
+    hb_tag_t tag = tag_of(item, "a variation's tag is not four ASCII characters");
+    const struct json *number = json_member(item, "value");
+    bool negative = number != NULL && number->kind == JSON_NUMBER && number->length > 1 && number->text[0] == '-';
+    struct json magnitude = number != NULL ? *number : (struct json){0};
+    if (negative) {
+      magnitude.text++;
+      magnitude.length--;
+    }
+    uint64_t value;
+    if (number == NULL || !json_natural(&magnitude, MAX_AXIS_VALUE, &value)) {
+      malformed("a variation's value is not an integer from -32768000 to 32768000");
+    }
+    if (count == MAX_VARIATIONS) malformed("more than 16 variations");
+    variations[count++] = (hb_variation_t){.tag = tag, .value = (negative ? -(float)value : (float)value) / 1000.0f};
+  }
+  hb_font_set_variations(f->shaper, variations, count);
+  if (FT_HAS_MULTIPLE_MASTERS(f->face)) {
+    // FreeType draws at HarfBuzz's normalized coordinates (after avar), 2.14 numbers as 16.16 ones; none for the
+    // default instance.
+    unsigned length;
+    const int *normalized = hb_font_get_var_coords_normalized(f->shaper, &length);
+    FT_Fixed coordinates[MAX_AXES];
+    if (length > MAX_AXES) length = MAX_AXES;
+    for (unsigned k = 0; k < length; k++) coordinates[k] = (FT_Fixed)normalized[k] * 4;
+    if (FT_Set_Var_Blend_Coordinates(f->face, length, length > 0 ? coordinates : NULL) != 0) {
+      quit(4, "FreeType could not set a font's variation");
+    }
+  }
+}
+
 static bool font_job(const struct json *job, struct font **f, uint64_t *size, uint64_t id) {
   *f = font_of(counter(job, "fontId"));
   *size = natural(job, "size", 1, MAX_SIZE);
@@ -511,6 +572,7 @@ static bool font_job(const struct json *job, struct font **f, uint64_t *size, ui
     send_error(id, "INVALID_REQUEST", "no font has this fontId");
     return false;
   }
+  set_variations(*f, job);
   set_size(*f, *size);
   return true;
 }
@@ -598,7 +660,7 @@ static void put_member(struct text *t, const char *name, int64_t value, bool fir
 }
 
 static void serve_font_metrics(uint64_t id, const struct json *job) {
-  static const char *const names[] = {"fontId", "size", NULL};
+  static const char *const names[] = {"fontId", "size", "variations", NULL};
   only(job, names, "fontMetrics");
   struct font *f;
   uint64_t size;
@@ -625,6 +687,39 @@ static void serve_font_metrics(uint64_t id, const struct json *job) {
   free(r.bytes);
 }
 
+// Appends `tag` as a JSON string, a character outside U+20 to U+7E (or a quote or backslash) as "?".
+static void put_tag(struct text *r, hb_tag_t tag, bool first) {
+  char text[5];
+  hb_tag_to_string(tag, text);
+  puts_text(r, first ? "\"" : ",\"");
+  for (int c = 0; c < 4; c++) {
+    char one[2] = {(text[c] >= 0x20 && text[c] <= 0x7e && text[c] != '"' && text[c] != '\\') ? text[c] : '?', 0};
+    puts_text(r, one);
+  }
+  puts_text(r, "\"");
+}
+
+// The variation axes the font's fvar table lists, each a four-character tag.
+static void serve_font_axes(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"fontId", NULL};
+  only(job, names, "fontAxes");
+  struct font *f = font_of(counter(job, "fontId"));
+  if (f == NULL) {
+    send_error(id, "INVALID_REQUEST", "no font has this fontId");
+    return;
+  }
+  hb_face_t *face = hb_font_get_face(f->shaper);
+  struct text r = {0};
+  puts_text(&r, "\"axes\":[");
+  hb_ot_var_axis_info_t axes[MAX_AXES];
+  unsigned count = MAX_AXES;
+  hb_ot_var_get_axis_infos(face, 0, &count, axes);
+  for (unsigned k = 0; k < count; k++) put_tag(&r, axes[k].tag, k == 0);
+  puts_text(&r, "]");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
 // The OpenType features the font's GSUB table lists, each a four-character tag (CSS Fonts 4 §6.6: whether a
 // feature is "available" is whether the font's feature list defines it).
 static void serve_font_features(uint64_t id, const struct json *job) {
@@ -632,7 +727,7 @@ static void serve_font_features(uint64_t id, const struct json *job) {
   only(job, names, "fontFeatures");
   struct font *f = font_of(counter(job, "fontId"));
   if (f == NULL) {
-    send_error(id, "INVALID_REQUEST", "no font of this fontId");
+    send_error(id, "INVALID_REQUEST", "no font has this fontId");
     return;
   }
   hb_face_t *face = hb_font_get_face(f->shaper);
@@ -645,15 +740,7 @@ static void serve_font_features(uint64_t id, const struct json *job) {
     unsigned count = 64;
     unsigned total = hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GSUB, start, &count, tags);
     for (unsigned k = 0; k < count; k++) {
-      char tag[5];
-      hb_tag_to_string(tags[k], tag);
-      tag[4] = 0;
-      puts_text(&r, first ? "\"" : ",\"");
-      for (int c = 0; c < 4; c++) {
-        char one[2] = {(tag[c] >= 0x20 && tag[c] <= 0x7e && tag[c] != '"' && tag[c] != '\\') ? tag[c] : '?', 0};
-        puts_text(&r, one);
-      }
-      puts_text(&r, "\"");
+      put_tag(&r, tags[k], first);
       first = false;
     }
     start += count;
@@ -708,7 +795,7 @@ static hb_direction_t direction_of(const struct json *job, bool *ok) {
 
 static void serve_shape_text(uint64_t id, const struct json *job) {
   static const char *const names[] = {"fontId", "size", "codePoints", "before", "after", "direction", "script",
-                                      "language", "features", NULL};
+                                      "language", "features", "variations", NULL};
   only(job, names, "shapeText");
   // The OpenType features set over the whole run: each a four-character tag of U+20 to U+7E and a value.
   const struct json *feature_list = json_member(job, "features");
@@ -718,15 +805,10 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
   for (const struct json *item = feature_list->first; item != NULL; item = item->next) {
     static const char *const feature_names[] = {"tag", "value", NULL};
     only(item, feature_names, "shapeText feature");
-    size_t tag_length;
-    const char *tag = json_string(item, "tag", &tag_length);
-    if (tag == NULL || tag_length != 4) malformed("a feature's tag is not four characters");
-    for (size_t k = 0; k < 4; k++) {
-      if ((unsigned char)tag[k] < 0x20 || (unsigned char)tag[k] > 0x7e) malformed("a feature's tag is not ASCII");
-    }
+    hb_tag_t tag = tag_of(item, "a feature's tag is not four ASCII characters");
     if (feature_count == MAX_FEATURES) malformed("more than 64 features");
     features[feature_count++] = (hb_feature_t){
-        .tag = HB_TAG(tag[0], tag[1], tag[2], tag[3]),
+        .tag = tag,
         .value = (uint32_t)natural(item, "value", 0, 65535),
         .start = HB_FEATURE_GLOBAL_START,
         .end = HB_FEATURE_GLOBAL_END,
@@ -810,7 +892,7 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
 }
 
 static void serve_raster_glyph(uint64_t id, const struct json *job) {
-  static const char *const names[] = {"fontId", "glyphId", "size", "x", NULL};
+  static const char *const names[] = {"fontId", "glyphId", "size", "x", "variations", NULL};
   only(job, names, "rasterGlyph");
   uint64_t glyph = counter(job, "glyphId");
   uint64_t x = natural(job, "x", 0, 63);
@@ -1000,6 +1082,7 @@ static void serve(const char *body, size_t length) {
         {"selfTest", serve_self_test},       {"decodeImage", serve_decode_image}, {"encodePng", serve_encode_png},
         {"loadFont", serve_load_font},       {"unloadFont", serve_unload_font},   {"fontMetrics", serve_font_metrics},
         {"fontFeatures", serve_font_features},
+        {"fontAxes", serve_font_axes},
         {"covers", serve_covers},            {"shapeText", serve_shape_text},     {"rasterGlyph", serve_raster_glyph},
         {"bidiLevels", serve_bidi_levels},
     };
