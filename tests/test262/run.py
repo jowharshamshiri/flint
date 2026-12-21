@@ -145,8 +145,7 @@ class Suite:
         if case == "strict":
             source = b'"use strict";\n' + source
         kind = b"module" if case == "module" else b"script"
-        now = str(int(time.time() * 1000)).encode()
-        runner.send([b"case", kind, now, path.encode(), source] + preludes)
+        runner.send([b"case", kind, path.encode(), source] + preludes)
         deadline = time.monotonic() + self.timeout
         while True:
             reply = runner.frame(deadline)

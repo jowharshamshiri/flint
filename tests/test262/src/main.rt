@@ -3,9 +3,8 @@
 //! big-endian length of `frame` and its body, and each body is a list of fields, each a 4-byte big-endian length
 //! and its bytes. Text is UTF-8 from the driver and UTF-16LE to it.
 //!
-//! - `case`, kind (`script` or `module`), the current time in milliseconds, the test's path, the test's source,
-//!   then the scripts to run before it (the harness and the test's includes): the runner runs the case and
-//!   answers `done`, after any `load`s.
+//! - `case`, kind (`script` or `module`), the test's path, the test's source, then the scripts to run before it
+//!   (the harness and the test's includes): the runner runs the case and answers `done`, after any `load`s.
 //! - `load`, the referrer's path, the specifier, and the `type` import attribute (empty if none): the runner asks
 //!   for a module the case imports. The driver answers `file`, the module's resolved path and its source, or
 //!   `missing` and why.
@@ -16,20 +15,56 @@
 //!
 //! The runner ends with 0 when its input ends between frames, 2 on a frame it cannot read, 3 when its input ends
 //! inside a frame, and 1 when it cannot write.
+//!
+//! Date reads the real clock at each call (`RealClock`), as a page's does (F06). Reading it is a system call that
+//! the agent makes through its clock, so the runner is unconfined, and its claim is a limit: its only system calls
+//! are reads, writes and reads of the real clock (`specs/Allows.antt` limits each of its functions alike).
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
-use frame::{body_length, header, write_all};
-use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
+use frame::{body_length, header};
+use js::agent::{Abrupt, Agent, Clock, Completion, MAX_ACTIVATIONS};
 use js::module::Referrer;
 use js::object::{Kind, PromiseState};
 use js::realm::{ErrorKind, Intrinsic};
 use js::value::Value;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// The real clock, which Date reads at each call (F06: real time).
+#[derive(Drop)]
+struct RealClock {}
+
+impl Clock for RealClock {
+    /// Milliseconds since the epoch, before it if the clock is set before it; None if Linux refuses the read or the
+    /// time does not fit.
+    #[total]
+    #[unconfined]
+    fn now(&mut self) -> Option<i64> {
+        let now = SystemTime::checked_now()?;
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(after) => milliseconds(after.as_millis(), false),
+            Err(before) => milliseconds(before.duration().as_millis(), true),
+        }
+    }
+}
+
+/// A count of milliseconds after the epoch, or before it, if it fits in an i64.
+#[total]
+fn milliseconds(count: u128, before: bool) -> Option<i64> {
+    if count > i64::MAX as u128 {
+        None
+    } else if before {
+        Some(-(count as i64))
+    } else {
+        Some(count as i64)
+    }
+}
 
 /// How reading a whole buffer ended.
 #[derive(Drop)]
@@ -41,10 +76,8 @@ enum Filled {
 }
 
 /// Fills the buffer from standard input, a read at a time.
+#[unconfined]
 fn fill(buffer: &mut [u8]) -> Filled
-    requires io { specs.Only specs.names io.old }
-    always io { specs.io.Own (specs.Only specs.names) io.log }
-    ensures io { specs.Only specs.names io.new }
 {
     let mut done = 0;
     while done < buffer.len() {
@@ -58,10 +91,8 @@ fn fill(buffer: &mut [u8]) -> Filled
 }
 
 /// A frame from standard input: its body, None when the input ended between frames, or the exit status.
+#[unconfined]
 fn read_frame() -> Result<Option<Vec<u8>>, u8>
-    requires io { specs.Only specs.names io.old }
-    always io { specs.io.Own (specs.Only specs.names) io.log }
-    ensures io { specs.Only specs.names io.new }
 {
     let mut head = [0u8; 4];
     match fill(&mut head) {
@@ -88,15 +119,23 @@ fn read_frame() -> Result<Option<Vec<u8>>, u8>
 }
 
 /// Writes a frame of `fields` on standard output.
+#[unconfined]
 fn send(fields: &[Vec<u8>]) -> bool
-    requires io { specs.Only specs.names io.old }
-    always io { specs.io.Own (specs.Only specs.names) io.log }
-    ensures io { specs.Only specs.names io.new }
 {
     let body = encode(fields);
     let Ok(length) = u32::try_from(body.len()) else { return false };
     let head = header(length);
-    write_all(head.as_slice()).is_ok() && write_all(body.as_slice()).is_ok()
+    write_all(head.as_slice()) && write_all(body.as_slice())
+}
+
+/// Writes all of `bytes` on standard output. A write may take only some of them.
+#[unconfined]
+fn write_all(mut bytes: &[u8]) -> bool {
+    while bytes.len() > 0 {
+        let Ok(written) = io::write(OUTPUT, bytes) else { return false };
+        bytes = bytes.split_at(written).1;
+    }
+    true
 }
 
 /// A body of fields, each its 4-byte big-endian length and its bytes.
@@ -134,21 +173,6 @@ fn decode(body: &[u8]) -> Option<Vec<Vec<u8>>> {
         rest = next;
     }
     Some(fields)
-}
-
-/// The decimal number of ASCII digits.
-fn decimal(digits: &[u8]) -> Option<i64> {
-    if digits.len() == 0 || digits.len() > 15 {
-        return None;
-    }
-    let mut value: i64 = 0;
-    for &digit in digits {
-        if digit < 0x30 || digit > 0x39 {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add((digit - 0x30) as i64)?;
-    }
-    Some(value)
 }
 
 /// UTF-16 code units as UTF-16LE bytes.
@@ -335,7 +359,8 @@ fn is_json_request(attributes: &[(Vec<u16>, Vec<u16>)]) -> bool {
 
 /// A JSON module of `source` (§16.2.1.8 for a JSON module, ParseJSONModule): its default export is JSON.parse of
 /// the source.
-fn json_module(agent: &mut Agent, source: &[u8]) -> Completion<u32> {
+#[unconfined]
+fn json_module(agent: &mut Agent<RealClock>, source: &[u8]) -> Completion<u32> {
     let Value::Object(global) = agent.intrinsic(Intrinsic::GlobalObject) else { return Err(Abrupt::Defect) };
     let json_key = agent.key(b"JSON")?;
     let json = agent.get(global, json_key, Value::Object(global), MAX_ACTIVATIONS)?;
@@ -349,10 +374,8 @@ fn json_module(agent: &mut Agent, source: &[u8]) -> Completion<u32> {
 
 /// Answers every load the agent asks for and runs the jobs, until it asks for none and has none left; the
 /// outcome if the driver failed or a task ended abruptly.
-fn serve(agent: &mut Agent, host: &mut Host) -> Result<Option<Outcome>, u8>
-    requires io { specs.Only specs.names io.old }
-    always io { specs.io.Own (specs.Only specs.names) io.log }
-    ensures io { specs.Only specs.names io.new }
+#[unconfined]
+fn serve(agent: &mut Agent<RealClock>, host: &mut Host) -> Result<Option<Outcome>, u8>
 {
     loop {
         let requests = agent.take_requests();
@@ -412,22 +435,17 @@ fn serve(agent: &mut Agent, host: &mut Host) -> Result<Option<Outcome>, u8>
 }
 
 /// Runs a case's fields (after `case`) and gives its outcome, or the exit status if the driver failed.
-fn run_case(agent: &mut Agent, fields: &[Vec<u8>]) -> Result<Outcome, u8>
-    requires io { specs.Only specs.names io.old }
-    always io { specs.io.Own (specs.Only specs.names) io.log }
-    ensures io { specs.Only specs.names io.new }
+#[unconfined]
+fn run_case(agent: &mut Agent<RealClock>, fields: &[Vec<u8>]) -> Result<Outcome, u8>
 {
-    let (Some(kind), Some(time), Some(path), Some(source)) = (fields.get(1), fields.get(2), fields.get(3), fields.get(4))
-    else {
+    let (Some(kind), Some(path), Some(source)) = (fields.get(1), fields.get(2), fields.get(3)) else {
         return Err(2);
     };
-    let Some(now) = decimal(time) else { return Err(2) };
-    agent.set_current_time(now);
     if let Err(stopped) = agent.install_test262_host() {
         return Ok(abrupt(stopped));
     }
     let mut host = Host { path: path.clone(), modules: Vec::new() };
-    let mut i: usize = 5;
+    let mut i: usize = 4;
     while i < fields.len() {
         let Some(prelude) = fields.get(i) else { return Err(2) };
         i += 1;
@@ -488,7 +506,7 @@ fn run_case(agent: &mut Agent, fields: &[Vec<u8>]) -> Result<Outcome, u8>
 }
 
 /// A string value's code units, or none.
-fn units_of(agent: &Agent, value: Value) -> Vec<u16> {
+fn units_of(agent: &Agent<RealClock>, value: Value) -> Vec<u16> {
     if let Value::String(s) = value {
         if let Some(units) = agent.heap.string(s) {
             return units.to_vec();
@@ -499,7 +517,8 @@ fn units_of(agent: &Agent, value: Value) -> Vec<u16> {
 
 /// The name of a thrown value's constructor and its message, read in a task of their own: a getter that throws or
 /// runs out leaves the part empty.
-fn describe(agent: &mut Agent, error: Value) -> (Vec<u16>, Vec<u16>) {
+#[unconfined]
+fn describe(agent: &mut Agent<RealClock>, error: Value) -> (Vec<u16>, Vec<u16>) {
     agent.begin_task();
     agent.roots.push(error);
     let Value::Object(o) = error else {
@@ -526,7 +545,8 @@ fn describe(agent: &mut Agent, error: Value) -> (Vec<u16>, Vec<u16>) {
 }
 
 /// The `done` frame of an outcome.
-fn report(agent: &mut Agent, outcome: Outcome) -> Vec<Vec<u8>> {
+#[unconfined]
+fn report(agent: &mut Agent<RealClock>, outcome: Outcome) -> Vec<Vec<u8>> {
     let (what, error): (&[u8], Option<Value>) = match outcome {
         Outcome::Normal => (b"normal", None),
         Outcome::Parse(error) => (b"parse", Some(error)),
@@ -551,8 +571,13 @@ fn report(agent: &mut Agent, outcome: Outcome) -> Vec<Vec<u8>> {
     fields
 }
 
+#[unconfined]
 fn main() -> u8
-    always io { specs.io.Own (specs.Only specs.names) io.log }
+    spec {
+        λ run. limited_to
+          (λ _. call_named "read" ∪ call_named "write" ∪ call_named "clock_gettime" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap)
+          this-clauses run
+    }
 {
     loop {
         let body = match read_frame() {
@@ -569,7 +594,7 @@ fn main() -> u8
             }
             None => return 2,
         }
-        let reply = match Agent::new() {
+        let reply = match Agent::new(RealClock {}) {
             Ok(mut agent) => {
                 let outcome = match run_case(&mut agent, &fields) {
                     Ok(outcome) => outcome,

@@ -48,3 +48,5 @@ changes on top. A capability that Rattle lacks is added there, never worked arou
 |---|---|
 | 59412cf | The bootstrap lets Cargo choose its target directory, and reads each executable's path from Cargo's JSON messages |
 | a5ca670 | The backend recheck takes a claim and crates from outside Rattle's tree (`CLAIMS`, whole crate paths) |
+| d8c2043 | Total claims assume that `clock_gettime` of the real clock (0) or the monotonic one (1) returns (`clock_reads_return`); the logic's `ClockReadsReturn` is proved for every executable's outside and given to every crate's proof beside `ReportsAreFree` |
+| baf9427 | Total code reads either clock: `std::os::linux::read_clock` (generated beside `clock_gettime`), `Reading::now` total and giving `None` on a refused call, `Instant::checked_now` and `SystemTime::checked_now`; `tests/programs/clocks` reads both from `#![total]` code |
