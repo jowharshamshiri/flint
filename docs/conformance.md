@@ -241,6 +241,19 @@ another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/`
 CSS animations and transitions to `paint`. One more, by its id, sends
 `/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` to `layout`: it matches its reference only with
 classic scrollbars, a root scrollbar covering what it draws at 100vw as a div's scrollbar does in the reference.
+Eight more, each by its id, go to the area whose feature decides them, since their flow layout is exact:
+
+| Case | Gate | Feature it needs |
+|---|---|---|
+| `/css/CSS2/borders/border-conflict-style-107.html` | `paint` | Border joins: two sides of one colour meeting at a corner join without a seam |
+| `/css/CSS2/normal-flow/intrinsic-size-with-negative-margins.html` | `paint` | Border joins, as above |
+| `/css/CSS2/stacking-context/root-element-creates-stacking-context.html` | `paint` | Border joins, as above |
+| `/css/CSS2/lists/list-style-image-007.html` | `paint` | List marker images: one that does not load leaves the `list-style-type` marker |
+| `/css/css-inline/empty-span-size-002.html` | `paint` | Outline painting: an outline edge at a fractional position snaps to device pixels as border edges do |
+| `/css/CSS2/positioning/auto-position-rtl-child-viewport-scrollbar.html` | `layout` | Overflow and scrolling: the viewport's classic scrollbars narrow the containing block |
+| `/css/css-tables/table-cell-overflow-auto.html` | `layout` | Overflow and scrolling: a table cell's horizontal scrollbar takes room from the cell |
+| `/css/css-sizing/stretch/positioned-non-replaced-1.html` | `layout` | Stretch sizing: an absolutely positioned box's `width` and `height: stretch` |
+
 `flow` then holds only the cases its own features decide.
 
 | Gate | Folders | What it needs |
