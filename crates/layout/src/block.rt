@@ -175,6 +175,23 @@ fn unaligned_static(p: &Pending, horizontal: bool, size: i32) -> i32 {
     }
 }
 
+/// How far a block container styled `s` moves its content down for `free` space below it (CSS Box Alignment 3
+/// §5.1): align-content's center or end, safe unless `unsafe` is given, so that content taller than the box keeps
+/// to its start; 0 for the other values and for boxes that are not block containers.
+fn block_content_shift(s: &BoxStyle, free: i32) -> i32 {
+    match s.display {
+        Display::Block | Display::ListItem | Display::FlowRoot | Display::InlineBlock | Display::TableCaption => {}
+        _ => return 0,
+    }
+    let a = s.align.align_content;
+    let shift = match a.pos {
+        Pos::Center | Pos::SpaceAround | Pos::SpaceEvenly => free / 2,
+        Pos::End | Pos::FlexEnd => free,
+        _ => 0,
+    };
+    if shift < 0 && !a.unsafe_ { 0 } else { shift }
+}
+
 /// A min or max size `v` as a content size: less the borders and paddings `frame` under `box-sizing: border-box`.
 fn content_size(s: &BoxStyle, v: i32, frame: i32) -> i32 {
     if s.border_box_sizing { geom::max(geom::sub(v, frame), 0) } else { v }
@@ -337,6 +354,8 @@ pub struct Ctx<'a, F: Fonts + Drop> {
     /// Each box's containing block as its sizing last began, by box id: what its percentages resolve against while
     /// the intrinsic sizes of its content are taken, before that content is laid out.
     bases: Vec<Option<Cb>>,
+    /// Each grid container laid out so far, with its lines and track edges.
+    grids: Vec<(BoxId, crate::grid::GridFrame)>,
 }
 
 /// Lays out `tree` in a viewport of `width × height` CSS pixels.
@@ -345,7 +364,7 @@ pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i
     let initial = BoxStyle::of(&css::computed::initial_style());
     let mut bases: Vec<Option<Cb>> = Vec::new();
     bases.resize(tree.boxes.len(), None);
-    let mut ctx = Ctx { tree, fonts, out: Layout::new(tree.boxes.len(), viewport), pending: Vec::new(), initial, imposed: None, narrowed: Vec::new(), bases };
+    let mut ctx = Ctx { tree, fonts, out: Layout::new(tree.boxes.len(), viewport), pending: Vec::new(), initial, imposed: None, narrowed: Vec::new(), bases, grids: Vec::new() };
     if let Some(root) = tree.root {
         let cb = Cb { x: viewport.x0, y: viewport.y0, width: geom::sub(viewport.x1, viewport.x0), height: Some(geom::sub(viewport.y1, viewport.y0)) };
         table::collapse_all(&mut ctx, root, 0);
@@ -380,6 +399,87 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     }
 
     /// The geometry box `id` has so far.
+    /// The margins `(ml, mr)` of in-flow block-level box `id`, `width` wide in `avail`, after its justify-self
+    /// (its parent's justify-items for `auto`) aligns it (CSS Box Alignment 3 §6.1): with a set width and neither
+    /// margin auto, center, end and left or right place its margin box in the containing block, the rest unsafe
+    /// only when asked; `normal`, `stretch` and the start-wise values keep CSS 2's margins.
+    fn justify_block(&self, id: BoxId, s: &BoxStyle, width: i32, ml: i32, mr: i32, avail: i32, margin: &[i32; 4], border: &[i32; 4], padding: &[i32; 4]) -> (i32, i32) {
+        if s.width.is_auto() || s.margin[LEFT].is_auto() || s.margin[RIGHT].is_auto() {
+            return (ml, mr);
+        }
+        let parent = match self.tree.parent_of(id) {
+            Some(p) => self.style(p),
+            None => return (ml, mr),
+        };
+        let a = match s.align.justify_self.pos {
+            Pos::Auto => parent.align.justify_items,
+            _ => s.align.justify_self,
+        };
+        let rtl = parent.rtl;
+        let how: u8 = match a.pos {
+            Pos::Center => 1,
+            Pos::End | Pos::FlexEnd => if rtl { 0 } else { 2 },
+            Pos::Start | Pos::FlexStart => if rtl { 2 } else { return (ml, mr) },
+            Pos::SelfEnd => if s.rtl { 0 } else { 2 },
+            Pos::SelfStart => if s.rtl { 2 } else { return (ml, mr) },
+            Pos::Right => 2,
+            Pos::Left => 0,
+            _ => return (ml, mr),
+        };
+        let frame = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
+        let outer = geom::add(geom::add(geom::add(width, frame), margin[LEFT]), margin[RIGHT]);
+        let free = geom::sub(avail, outer);
+        if free < 0 && !a.unsafe_ {
+            return (ml, mr);
+        }
+        let shift = match how {
+            1 => free / 2,
+            2 => free,
+            _ => 0,
+        };
+        let left = geom::add(margin[LEFT], shift);
+        (left, geom::sub(geom::sub(geom::sub(avail, left), width), frame))
+    }
+
+    /// Moves block container `id`'s content down by what its align-content makes of `free` space below it (CSS Box
+    /// Alignment 3 §5.1): the box with all it holds, and then the box itself back, so that the content and its
+    /// baselines stay moved.
+    fn align_content(&mut self, id: BoxId, s: &BoxStyle, free: i32, depth: usize) {
+        let dy = block_content_shift(s, free);
+        if dy == 0 {
+            return;
+        }
+        self.shift(id, 0, dy, depth);
+        if let Some(placed) = self.geometry_mut(id) {
+            placed.border_box = placed.border_box.translate(0, geom::sub(0, dy));
+            placed.overflow = placed.overflow.translate(0, geom::sub(0, dy));
+            for f in placed.fragments.iter_mut() {
+                f.rect = f.rect.translate(0, geom::sub(0, dy));
+            }
+        }
+    }
+
+    /// Grid container `id`'s lines and track edges from its latest layout.
+    pub fn grid_frame(&self, id: BoxId) -> Option<&crate::grid::GridFrame> {
+        for (g, f) in self.grids.iter() {
+            if *g == id {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Records grid container `id`'s lines and track edges, replacing those of an earlier layout.
+    pub fn set_grid_frame(&mut self, id: BoxId, frame: crate::grid::GridFrame) {
+        for entry in self.grids.iter_mut() {
+            if entry.0 == id {
+                entry.1 = frame;
+                return;
+            }
+        }
+        self.grids.push((id, frame));
+    }
+
     pub fn geometry(&self, id: BoxId) -> Option<&Geometry> {
         self.out.geometry.get(id)
     }
@@ -514,6 +614,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
         }
         let (width, ml, mr) = self.block_width(id, &s, avail, cb, &margin, &border, &padding);
+        let (ml, mr) = self.justify_block(id, &s, width, ml, mr, avail, &margin, &border, &padding);
         let border_x = geom::add(x0, ml);
         let mut g = Geometry::empty();
         g.placed = true;
@@ -680,6 +781,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         g.overflow = g.border_box;
         self.set_geometry(id, g);
         self.narrow_table(id);
+        self.align_content(id, &s, geom::sub(content_h, natural_h), depth);
         let out_strut = if through {
             strut.with(margin[BOTTOM]).join(child_strut)
         } else if bottom_closed || height_spec.is_some() || ratio_h.is_some() {
@@ -1493,6 +1595,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         g.overflow = g.border_box;
         self.set_geometry(id, g);
         self.narrow_table(id);
+        self.align_content(id, &s, geom::sub(h, natural), depth);
         if s.is_positioned() || crate::matrix::has(self.tree, id) {
             self.finish_positioned(Some(id), depth);
         }
@@ -1991,7 +2094,17 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                                 pad
                             }
                         }
-                        None => pad,
+                        // A descendant that is not the grid container's child takes the grid area its own
+                        // grid-placement properties give (CSS Grid 2 §9.1).
+                        None => match crate::grid::descendant_area(self, c, id) {
+                            Some(a) => Rect {
+                                x0: match a.x0 { Some(v) => geom::add(content.x0, v), None => pad.x0 },
+                                y0: match a.y0 { Some(v) => geom::add(content.y0, v), None => pad.y0 },
+                                x1: match a.x1 { Some(v) => geom::add(content.x0, v), None => pad.x1 },
+                                y1: match a.y1 { Some(v) => geom::add(content.y0, v), None => pad.y1 },
+                            },
+                            None => pad,
+                        },
                     }
                 }
                 None => self.out.viewport,
@@ -2060,7 +2173,14 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 (x, w)
             }
             (l, None, r) => {
-                let room = geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(cb.width, l.unwrap_or(0)), r.unwrap_or(0)), margin[LEFT]), margin[RIGHT]), frame_w);
+                // With both insets auto, the start inset is the static position (CSS 2 §10.3.7, CSS Positioned
+                // Layout 3 §3.5.1): the room runs from there to the containing block's far edge. A flex or grid
+                // container's child aligns in its area instead, which is all its room.
+                let static_inset = match (l, r, p.align) {
+                    (None, None, None) => if p.rtl { geom::sub(geom::add(cb.x, cb.width), p.dx) } else { geom::sub(p.dx, cb.x) },
+                    _ => 0,
+                };
+                let room = geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(cb.width, l.unwrap_or(0)), r.unwrap_or(0)), static_inset), margin[LEFT]), margin[RIGHT]), frame_w);
                 let w = match (l, r) {
                     (Some(_), Some(_)) => geom::max(room, 0),
                     _ => self.shrink_to_fit(id, geom::max(room, 0), depth),
