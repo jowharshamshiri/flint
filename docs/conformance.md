@@ -278,6 +278,11 @@ Ten more, each by its id, go to the area whose feature decides them, since their
 | `/css/css-text/white-space/white-space-intrinsic-size-024.html` | `layout` | Replaced elements: an `img` with no `src`, which represents nothing, has a natural size of 0×0 |
 | `/css/css-text/white-space/white-space-intrinsic-size-025.html` | `layout` | The same |
 | `/css/css-text/white-space/eol-spaces-bidi-004.html` | `paint` | Backgrounds: linear-gradient layers with sizes and positions draw its green cover and its reference |
+| `/css/css-text/line-breaking/line-breaking-030.html` | `paint` | Images: an `img` loaded and drawn covers the case's red |
+| `/css/css-text/line-breaking/line-breaking-031.html` | `paint` | The same |
+| `/css/css-text/line-breaking/line-breaking-032.html` | `paint` | The same |
+| `/css/css-text/line-breaking/line-breaking-replaced-002.html` | `paint` | The same |
+| `/css/css-text/line-breaking/line-breaking-replaced-003.html` | `paint` | The same |
 
 `flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
 too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
