@@ -52,10 +52,22 @@ def main():
     check(got.get("added") == [10], "Ahem is the first face after the 10 bundled ones")
     check(got.get("select-ahem") == [10], "a family that has the character is selected")
     check(got.get("select-hebrew") == [10], "with no face that has U+05D0, the first family's face")
+    check(got.get("select-equivalent") == [10, 2],
+          "a and U+0300 come whole from Ahem, which has their canonical equivalent U+00E0, not from monospace")
     check(got.get("select-sans-bold-italic") == [3], "sans-serif at 700 italic is Noto Sans Bold Italic")
     check(got.get("ranged-faces") == [11, 12], "two faces of one family, each with its unicode-range")
     check(got.get("select-ranged") == [11, 12, 4],
           "a composite family gives A and B from the face whose range holds each, C from the next family (serif)")
+    check(got.get("first-available") == [10, 4],
+          "the first available font is the first face whose unicode-range holds U+0020: Ahem; serif after the ranged faces")
+    check(got.get("select-cluster") == [4, 2, 11, 1],
+          "a cluster comes whole from the first face that has all of it (serif for B and U+0300); with none, its "
+          "longest start from the first face that has that (A from the ranged face)")
+    check(got.get("adjusted") == [768, 384, 153, 1536],
+          "size-adjust 150% draws Ahem at 1.5em, and the overrides are 50%, 25% and 10% of that")
+    sw = got.get("select-width", [])
+    check(len(sw) == 4 and sw[2] == sw[0] and sw[3] == sw[1],
+          f"semi-condensed text takes the condensed face, semi-expanded the normal one ({sw})")
     check(got.get("huge") == [419430, 104858, 1, 524288],
           "Ahem at 8192px, past the helper's 4096px: ascent 0.8em, descent 0.2em, advance 1em, and the helper lives")
     m = got.get("metrics", [])
@@ -65,11 +77,9 @@ def main():
     check(got.get("shape-ltr") == [0, 1024, 0, 0, 1, 1024, 0, 0, 2, 1024, 0, 0], "one 1em glyph a code point")
     check(got.get("shape-rtl") == [2, 1, 0], "right to left, in visual order")
     g = got.get("glyph", [])
-    check(g[:4] == [16, 17, 0, -13], "X's mask: 16x17 px, its top 13px above the pen")
-    if g[:2] == [16, 17]:
-        rows = [g[4 + r * 16:4 + (r + 1) * 16] for r in range(17)]
-        check(all(abs(v - 204) <= 1 for v in rows[0]) and all(v == 255 for r in rows[1:16] for v in r) and
-              all(abs(v - 51) <= 1 for v in rows[16]), "X's coverage: 0.8, then full, then 0.2")
+    # Grid-fitted vertically: the square's 12.8px above the baseline and 3.2px below it snap to 13 and 3.
+    check(g[:4] == [16, 16, 0, -13] and all(v == 255 for v in g[4:]),
+          f"X's mask grid-fitted: 16x16 px fully covered, its top 13px above the pen ({g[:4]}, rows {sorted(set(g[4:]))})")
     check("space-none" in got, "the space has no mask")
     k = got.get("kerning", [])
     check(len(k) == 5 and k[0] < k[4] and k[2] == k[4],

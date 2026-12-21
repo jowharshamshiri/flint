@@ -198,6 +198,21 @@ def _locked_impl(mctx):
             # The named colors and system colors of CSS Color 4, which crates/css/tables/generate.py turns into
             # crates/css/src/colors.rt.
             "csswg-drafts/css-color-4/Overview.bs",
+            # CSS Text 3's Appendix G, the small Kana mappings, which crates/layout/tables/casing.py turns into
+            # crates/layout/src/casing.rt.
+            "csswg-drafts/css-text-3/Overview.bs",
+        ],
+    )
+
+    mathml = _entry(lock, "mathml-core")
+    snapshot_members(
+        name = "mathml-core",
+        url = mathml["url"],
+        sha256 = mathml["sha256"],
+        members = [
+            # MathML Core's italic mappings (Appendix C.1), text-transform: math-auto's table, which
+            # crates/layout/tables/casing.py turns into crates/layout/src/casing.rt.
+            "mathml-core/tables/mathvariants-italic.html",
         ],
     )
 
@@ -231,6 +246,15 @@ def _locked_impl(mctx):
     for name in [
         "unicode-idna-mapping",
         "unicode-data",
+        "unicode-special-casing",
+        "unicode-prop-list",
+        "unicode-scripts",
+        "unicode-word-break",
+        "unicode-grapheme-break",
+        "unicode-grapheme-break-test",
+        "unicode-derived-core-properties",
+        "unicode-script-extensions",
+        "unicode-property-value-aliases",
         "unicode-normalization-properties",
         "unicode-bidi-class",
         "unicode-joining-type",

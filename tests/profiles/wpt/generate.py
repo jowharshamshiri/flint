@@ -47,8 +47,8 @@ function the rule's `functions` list names, or a
 dimension whose unit is in the rule's `units` list (CSS Values' units) but not among the units the list it names
 (css-properties.json) holds.
 
-A rule with `superseded` or `default_font_metrics` excludes the one case it names; docs/conformance.md says when
-each may.
+A rule with `superseded`, `default_font_metrics`, `linguistic_analysis`, `bundled_font_coverage`, `ua_defined` or
+`outside_profile` excludes the one case it names; docs/conformance.md says when each may.
 """
 
 import hashlib
@@ -56,6 +56,17 @@ import json
 import os
 import re
 import sys
+
+# The single-case rule kinds, each with the fields that say why its case is excluded, besides the case and its
+# case_sha256: bundled_font_coverage, a case that needs glyphs of a script the bundled fonts do not cover (the script,
+# and the metric the case assumes); ua_defined, a case that rests on what the frozen standard leaves to the UA (the
+# sections, their text and what the case relies on); outside_profile, a case that needs a feature outside the
+# profile which no declaration of it names (what it needs).
+SINGLE_CASE = {
+    "bundled_font_coverage": {"script", "assumes"},
+    "ua_defined": {"sections", "quote", "relies_on"},
+    "outside_profile": {"needs"},
+}
 
 WRAPPER = re.compile(r"^/html/syntax/parsing/html5lib_(url|write|write_single)\.html\?file=([A-Za-z0-9_-]+)$")
 
@@ -651,6 +662,31 @@ def generate(wpt, rules, rules_name, rules_dir):
             if not os.path.isfile(os.path.join(wpt, r["default_font_metrics"].lstrip("/"))):
                 fail("a default_font_metrics rule names %s, which the snapshot does not hold" % r["default_font_metrics"])
             id_rules.append(("case", r["default_font_metrics"], r["exclusion"]))
+            continue
+        kind = next((k for k in SINGLE_CASE if k in r), None)
+        if kind is not None:
+            # One case, held by the file whose hash the rule gives, that a single-case class excludes: see
+            # SINGLE_CASE for what each says of it.
+            fields = SINGLE_CASE[kind] | {kind, "case_sha256", "exclusion"}
+            if set(r) != fields:
+                fail("a %s rule for %r takes %s, all of them" % (kind, r["exclusion"], ", ".join(sorted(fields - {"exclusion"}))))
+            file_path = os.path.join(wpt, r[kind].lstrip("/"))
+            if not os.path.isfile(file_path):
+                fail("a %s rule names %s, which the snapshot does not hold" % (kind, r[kind]))
+            with open(file_path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != r["case_sha256"]:
+                    fail("a %s rule's case_sha256 is for another %s: the rule no longer holds" % (kind, r[kind]))
+            id_rules.append(("case", r[kind], r["exclusion"]))
+            continue
+        if "linguistic_analysis" in r:
+            # One case whose expectation needs a language's phrase analysis, which the frozen standard makes a
+            # should with a fallback Flint takes: the rule quotes the section and says what the case needs.
+            if set(r) != {"linguistic_analysis", "sections", "quote", "needs", "exclusion"}:
+                fail("a linguistic_analysis rule for %r takes linguistic_analysis, sections, quote and needs, all four"
+                     % r["exclusion"])
+            if not os.path.isfile(os.path.join(wpt, r["linguistic_analysis"].lstrip("/"))):
+                fail("a linguistic_analysis rule names %s, which the snapshot does not hold" % r["linguistic_analysis"])
+            id_rules.append(("case", r["linguistic_analysis"], r["exclusion"]))
             continue
         if "values" in r:
             if set(r) - {"values", "functions", "units", "keywords", "exclusion"}:

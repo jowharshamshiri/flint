@@ -268,28 +268,25 @@ def main():
           f"fontMetrics Ahem 16px: ascent 12.8px, descent 3.2px ({m})")
     check(m.get("zeroAdvance") == size and m.get("spaceAdvance") == size, "fontMetrics Ahem 16px: '0' and ' ' are 1 em")
     text = [ord(c) for c in "AbX"]
-    result, _ = helper.job({"shapeText": {"fontId": ahem, "size": size, "codePoints": text, "direction": "ltr",
+    result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": ahem, "size": size, "codePoints": text, "direction": "ltr",
                                           "language": "en", "features": []}})
     glyphs = result.get("glyphs", [])
     check([g["cluster"] for g in glyphs] == ["0", "1", "2"] and all(g["advance"] == size for g in glyphs) and
           all(g["x"] == 0 and g["y"] == 0 for g in glyphs), "shapeText Ahem ltr: one 1 em glyph a code point, in order")
-    result, _ = helper.job({"shapeText": {"fontId": ahem, "size": size, "codePoints": text, "direction": "rtl",
+    result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": ahem, "size": size, "codePoints": text, "direction": "rtl",
                                           "language": "en", "features": []}})
     check([g["cluster"] for g in result.get("glyphs", [])] == ["2", "1", "0"], "shapeText rtl: visual order")
     x_glyph = glyphs[2]["glyphId"]
 
-    # Ahem's X at 16px is a 16px square from 12.8px above the baseline to 3.2px below it, on 13 rows above the
-    # baseline and 4 below: the top row (12 to 13px up) is 0.8 covered, the bottom row (3 to 4px down) 0.2, and
-    # the 15 rows between fully.
+    # Ahem's X at 16px is a 16px square from 12.8px above the baseline to 3.2px below it. Light hinting fits it to
+    # the pixel grid vertically: 13 whole rows above the baseline and 3 below, all fully covered.
     result, _ = helper.job({"rasterGlyph": {"fontId": ahem, "glyphId": x_glyph, "size": size, "x": 0}})
     mask = result.get("mask", {})
     alpha = base64.b64decode(mask.get("alpha", ""))
     w, h = mask.get("width"), mask.get("height")
-    check((w, h, mask.get("left"), mask.get("top")) == (16, 17, 0, 13), f"rasterGlyph Ahem X: 16x17 at (0, 13) ({w}, {h}, {mask.get('left')}, {mask.get('top')})")
-    if (w, h) == (16, 17):
-        rows = [alpha[r * w:(r + 1) * w] for r in range(h)]
-        check(all(abs(v - 204) <= 1 for v in rows[0]) and all(v == 255 for row in rows[1:16] for v in row) and
-              all(abs(v - 51) <= 1 for v in rows[16]), "rasterGlyph Ahem X: coverage 0.8, then 1, then 0.2")
+    check((w, h, mask.get("left"), mask.get("top")) == (16, 16, 0, 13) and all(v == 255 for v in alpha),
+          f"rasterGlyph Ahem X grid-fitted: 16x16 at (0, 13), fully covered ({w}, {h}, {mask.get('left')}, "
+          f"{mask.get('top')}, coverages {sorted(set(alpha))})")
     # At half a pixel right, the square spans 17 columns, the outer ones half covered.
     result, _ = helper.job({"rasterGlyph": {"fontId": ahem, "glyphId": x_glyph, "size": size, "x": 32}})
     mask = result.get("mask", {})
@@ -314,11 +311,33 @@ def main():
     result, _ = helper.job({"covers": {"fontId": mplus, "codePoints": [0x4e2d, 0x0e01]}})
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
           "covers: the WOFF font has U+4E2D and no Thai")
-    result, _ = helper.job({"shapeText": {"fontId": mplus, "size": size, "codePoints": [0x4e2d, 0x6587],
+    result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": "Hani", "fontId": mplus, "size": size, "codePoints": [0x4e2d, 0x6587],
                                           "direction": "ltr", "language": "ja", "features": []}})
     glyphs = result.get("glyphs", [])
     check(len(glyphs) == 2 and all(g["advance"] == size and g["glyphId"] != "0" for g in glyphs),
           "shapeText of the WOFF font: two ideographs of 1 em, neither .notdef")
+    # Context: U+0639 ARABIC LETTER AIN alone takes its isolated form; with the same letter before and after it as
+    # context, which gives no glyphs, its medial form.
+    result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/noto/NotoNaskhArabic-regular.woff2"))}})
+    naskh = result.get("font", {}).get("fontId")
+    def ain(before, after):
+        result, _ = helper.job({"shapeText": {"before": before, "after": after, "script": "Arab", "fontId": naskh, "size": size,
+                                              "codePoints": [0x639], "direction": "rtl", "language": "ar",
+                                              "features": []}})
+        return [(g["glyphId"], g["cluster"]) for g in result.get("glyphs", [])]
+    isolated, medial = ain([], []), ain([0x639], [0x639])
+    check(len(isolated) == 1 and len(medial) == 1 and medial[0][1] == "0" and medial[0][0] != isolated[0][0],
+          f"shapeText takes the context around a run: ain alone {isolated}, between two ains {medial}")
+    # The script: a no-break space with two Arabic marks, shaped as Arabic, comes right to left with the marks
+    # before their base, which they sit on; shaped as Common, HarfBuzz reverses the run as left to right and the
+    # marks follow it.
+    def advances_in(script):
+        result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": script, "fontId": naskh,
+                                              "size": size, "codePoints": [0xa0, 0x654, 0x670], "direction": "rtl",
+                                              "language": "ar", "features": []}})
+        return [g["advance"] > 0 for g in result.get("glyphs", [])]
+    check(advances_in("Arab") == [False, False, True] and advances_in("Zyyy") == [True, False, False],
+          f"shapeText shapes in the run's script ({advances_in('Arab')}, {advances_in('Zyyy')})")
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("css/WOFF2/support/header-signature-001.woff2"))}})
     check(result.get("error", {}).get("code") == "UNSUPPORTED", "loadFont of a WOFF2 file with a bad signature")
     result, _ = helper.job({"loadFont": {"bytes": b64(b"wOF2" + bytes(60))}})
@@ -334,14 +353,14 @@ def main():
         result, _ = helper.job({"covers": {"fontId": font_id, "codePoints": [ord("A"), 0x5d0]}})
         check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
               f"bundled font {font_id}: has A, not U+05D0")
-    result, _ = helper.job({"shapeText": {"fontId": "8", "size": size, "codePoints": [ord(c) for c in "iWm."],
+    result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": "8", "size": size, "codePoints": [ord(c) for c in "iWm."],
                                           "direction": "ltr", "language": "en", "features": []}})
     advances = {g["advance"] for g in result.get("glyphs", [])}
     check(len(advances) == 1 and len(result["glyphs"]) == 4, "monospace: four glyphs of one advance")
     # Kerning: Noto Sans kerns "AV" closer than A's own advance; with the kern feature off, each glyph has the
     # advance it has alone.
     def advances(points, features):
-        result, _ = helper.job({"shapeText": {"fontId": "0", "size": size, "codePoints": points, "direction": "ltr",
+        result, _ = helper.job({"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": "0", "size": size, "codePoints": points, "direction": "ltr",
                                               "language": "en", "features": features}})
         return [g["advance"] for g in result.get("glyphs", [])]
     alone = advances([ord("A")], []) + advances([ord("V")], [])
@@ -349,7 +368,7 @@ def main():
     unkerned = advances([ord("A"), ord("V")], [{"tag": "kern", "value": 0}])
     check(len(kerned) == 2 and kerned[0] < alone[0], f"shapeText kerns AV by default ({kerned} against {alone})")
     check(unkerned == alone, f"shapeText with kern off: the advances of A and V alone ({unkerned})")
-    helper_ok = helper.job({"shapeText": {"fontId": "0", "size": size, "codePoints": [65], "direction": "ltr",
+    helper_ok = helper.job({"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": "0", "size": size, "codePoints": [65], "direction": "ltr",
                                           "language": "en", "features": [{"tag": "liga", "value": 1}] * 64}})
     check("glyphs" in helper_ok[0], "shapeText takes 64 features")
     result, _ = helper.job({"fontMetrics": {"fontId": "0", "size": size}})
@@ -375,7 +394,7 @@ def main():
               f"bidiLevels {points} {direction}: paragraph {level}, levels {levels} ({bidi})")
 
     # A frame that is not the protocol's ends the helper with status 2.
-    helper.send("renderJob", {"shapeText": {"fontId": "0"}})
+    helper.send("renderJob", {"shapeText": {"before": [], "after": [], "script": "Latn", "fontId": "0"}})
     check(helper.frame() is None and helper.process.wait(timeout=10) == 2, "a job missing members ends the helper")
 
     helper = Helper(helper_path, fonts)
@@ -386,6 +405,11 @@ def main():
     helper.next_id = 1
     helper.send("renderJob", {"bidiLevels": {"codePoints": [], "direction": "ltr"}})
     check(helper.frame() is None and helper.process.wait(timeout=10) == 2, "a reused id ends the helper")
+    helper = Helper(helper_path, fonts)
+    helper.send("renderJob", {"shapeText": {"before": [], "after": [], "script": "Ar1b", "fontId": "0", "size": 1024,
+                                            "codePoints": [65], "direction": "ltr", "language": "", "features": []}})
+    check(helper.frame() is None and helper.process.wait(timeout=10) == 2,
+          "a shapeText script that is not four letters ends the helper")
     helper = Helper(helper_path, fonts)
     check(helper.close() == 0, "the end of input between frames ends the helper with 0")
 

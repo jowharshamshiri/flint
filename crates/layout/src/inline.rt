@@ -4,11 +4,13 @@
 //! on the way are placed beside the line or below it, each line is aligned by `text-align` and reordered by its
 //! bidi levels, and its height comes from the inline boxes' half-leading and `vertical-align`.
 
+use crate::casing;
 use crate::block::{Cb, Contents, Ctx, Floats, Strut};
 use crate::frag::{InlineFragment, Line, LineItem, PlacedGlyph, TextRun};
 use crate::geom::{self, Rect};
-use crate::style::{BoxStyle, Clear, Display, Float, TabSize, TextAlign, UnicodeBidi, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
-use crate::text::{Break, FaceId, Family, Fonts, Glyph, Metrics, Request};
+use crate::style::{BoxStyle, Clear, Display, Float, LineHeight, OverflowWrap, TabSize, TextAlign, UnicodeBidi, VerticalAlign, BOTTOM, LEFT, RIGHT, TOP};
+use crate::text::{Break, FaceId, Family, FontStyle, Fonts, Glyph, Metrics, Request, WordBreak};
+use crate::transform::{self, Language, TextTransform};
 use crate::tree::{self, BoxId, Content};
 use css::text::{self, Text};
 use css::values::Cv;
@@ -64,12 +66,18 @@ struct Ifc {
     advance: Vec<i32>,
     /// By paragraph index: whether it is a space that collapses away at a line's end.
     collapsible: Vec<bool>,
+    /// By paragraph index: whether it is the space a collapsible segment break became, which the segment break
+    /// transformation may still remove (CSS Text 3 §4.1.3).
+    segment: Vec<bool>,
     /// By paragraph index: the break opportunity before it.
     breaks: Vec<Break>,
     glyphs: Vec<Shaped>,
+    /// By paragraph index: the face its first glyph comes from, NO_FACE for none.
+    glyph_face: Vec<u32>,
     /// By paragraph index: the bidi level.
     levels: Vec<u8>,
-    /// By paragraph index: whether it is white space that pre-wrap preserves, which hangs at a line's end.
+    /// By paragraph index: whether it is white space that pre-wrap preserves or an other space separator where white
+    /// space collapses, which hang at a line's end.
     hangs: Vec<bool>,
     /// The bidi paragraphs, in order: the paragraph index each starts at, and the direction its lines take, right
     /// to left or not; None for a plaintext paragraph with no strong character, whose lines take the direction of
@@ -78,6 +86,10 @@ struct Ifc {
     /// By paragraph index, for a preserved tab: the distance between its tab stops and the least advance it
     /// takes; empty when the paragraph has no tab.
     tabs: Vec<(i32, i32)>,
+    /// By paragraph index: the letter-spacing its advance holds before it and after it, in logical order: each
+    /// typographic character unit's half on each side (CSS Text 3 §8.2).
+    before: Vec<i32>,
+    after: Vec<i32>,
 }
 
 impl Ifc {
@@ -94,14 +106,22 @@ impl Ifc {
         geom::at(&self.advance, i)
     }
 
-    /// Whether code point `i` hangs past a line's end (CSS Text 3 §4.1.3): a collapsible space, or white space
-    /// that pre-wrap preserves.
+    /// Whether code point `i` hangs past a line's end (CSS Text 3 §4.1.3): a collapsible space, white space that
+    /// pre-wrap preserves, or an other space separator where white space collapses or pre-wrap preserves it.
     fn hangs_at(&self, i: usize) -> bool {
         self.is_collapsible(i)
             || match self.hangs.get(i) {
                 Some(h) => *h,
                 None => false,
             }
+    }
+
+    /// Whether code point `i` is the space a collapsible segment break became.
+    fn is_segment(&self, i: usize) -> bool {
+        match self.segment.get(i) {
+            Some(c) => *c,
+            None => false,
+        }
     }
 
     /// Whether code point `i` is a space that collapses away at a line's end.
@@ -197,11 +217,12 @@ impl Ifc {
 
 /// The font request a style makes.
 pub fn request(s: &BoxStyle) -> Request {
-    request_of(&s.font_family, s.font_weight, s.font_italic, s.font_size)
+    request_of(&s.font_family, s.font_weight, s.font_style, s.font_width, s.font_size)
 }
 
-/// The font request of a computed `font-family`, a weight, a slant and a size in layout units.
-pub fn request_of(family: &css::values::Value, weight: i32, italic: bool, size: i32) -> Request {
+/// The font request of a computed `font-family`, a weight, a style, a width (tenths of a percent) and a size in
+/// layout units.
+pub fn request_of(family: &css::values::Value, weight: i32, style: FontStyle, width: i32, size: i32) -> Request {
     let mut families: Vec<Family> = Vec::new();
     let mut name: Text = Vec::new();
     let mut generic = false;
@@ -237,7 +258,7 @@ pub fn request_of(family: &css::values::Value, weight: i32, italic: bool, size: 
     if name.len() > 0 {
         families.push(Family { name, generic });
     }
-    Request { families, weight, italic, size }
+    Request { families, weight, style, width, size }
 }
 
 fn is_generic(k: &[u32]) -> bool {
@@ -250,10 +271,42 @@ fn is_generic(k: &[u32]) -> bool {
     false
 }
 
-/// The metrics of the face a style draws a space with.
+/// Ifc::glyph_face's value for a code point with no glyph.
+const NO_FACE: u32 = u32::MAX;
+
+/// The ascent and descent above and below the baseline that text `a..b` of style `s` takes in its line: its first
+/// available font's, `first`, and where its line-height is normal, the highest ascent and deepest descent, each
+/// with half its line gap, of the faces its glyphs come from (CSS Inline 3 §4.1: "the layout bounds of an inline
+/// box encloses all its glyphs").
+fn glyph_extent<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &Ifc, s: &BoxStyle, a: usize, b: usize, first: (i32, i32)) -> (i32, i32) {
+    let (mut up, mut down) = first;
+    let normal = match s.line_height {
+        LineHeight::Normal => true,
+        _ => false,
+    };
+    if !normal {
+        return (up, down);
+    }
+    let mut last = NO_FACE;
+    let mut k = a;
+    while k < b && k < ifc.glyph_face.len() {
+        let face = ifc.glyph_face[k];
+        if face != NO_FACE && face != last {
+            last = face;
+            let m = ctx.fonts.metrics(FaceId(face), s.font_size);
+            let (fa, fd) = leading_box(&m, s);
+            up = geom::max(up, fa);
+            down = geom::max(down, fd);
+        }
+        k += 1;
+    }
+    (up, down)
+}
+
+/// The metrics of a style's first available font (CSS Fonts 4 §5.2), which its line height and baseline rest on.
 pub fn style_metrics<F: Fonts + Drop>(fonts: &mut F, s: &BoxStyle) -> Metrics {
     let req = request(s);
-    let face = fonts.select(&req, 0x20);
+    let face = fonts.first_available(&req);
     fonts.metrics(face, s.font_size)
 }
 
@@ -284,10 +337,14 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         collapsible: Vec::new(),
         breaks: Vec::new(),
         glyphs: Vec::new(),
+        glyph_face: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
+        segment: Vec::new(),
+        before: Vec::new(),
+        after: Vec::new(),
     };
     let mut last_space = true;
     let container = ctx.style(id).clone();
@@ -299,6 +356,8 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
     for &c in closing.iter() {
         push_char(&mut ifc, c, id, false);
     }
+    transform_segment_breaks(ctx, &mut ifc);
+    transform_text(ctx, &mut ifc);
     resolve_levels(ctx, &mut ifc, &container);
     let mut previous_rtl = container.rtl;
     shape(ctx, &mut ifc, &container);
@@ -309,6 +368,8 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
     let top = geom::add(y, strut.resolve());
     let mut line_y = top;
     let mut first_line = true;
+    // Whether the line before ended in a forced line break.
+    let mut after_forced = false;
     let mut any_line = false;
     let mut baseline: Option<i32> = None;
     let mut last_baseline: Option<i32> = None;
@@ -330,7 +391,10 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         deferred = Vec::new();
         let est = geom::add(strut_a, strut_d);
         let (mut l, mut r) = floats.band(left, right, line_y, est);
-        let indent = if first_line && indents(ctx, id) { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
+        // text-indent (CSS Text 3 §6.1) indents the first line, and with each-line every line after a forced break
+        // too; hanging inverts which lines it indents.
+        let starts = first_line && indents(ctx, id) || container.text_indent_each_line && (first_line || after_forced);
+        let indent = if starts != container.text_indent_hanging { container.text_indent.or_zero(Some(cb.width)) } else { 0 };
         // The line runs in the direction of the bidi paragraph it starts in, which plaintext gives each paragraph.
         // A plaintext paragraph with no strong character, and a line that holds no text, take the direction of
         // the line before, or the container's for the first line (CSS Text 3 §7.5).
@@ -373,6 +437,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         let line = finish_line(ctx, id, &ifc, &mut built, &container, rtl, geom::add(l, if rtl { 0 } else { indent }), avail, line_y, strut_a, strut_d, left, cb, depth);
         any_line = true;
         first_line = false;
+        after_forced = built.forced;
         if baseline.is_none() {
             baseline = Some(line.baseline);
         }
@@ -684,23 +749,21 @@ fn push_char(ifc: &mut Ifc, c: u32, owner: BoxId, collapsible: bool) {
     ifc.owner.push(owner);
     ifc.advance.push(0);
     ifc.collapsible.push(collapsible);
+    ifc.segment.push(false);
     ifc.breaks.push(Break::None);
 }
 
-/// Appends the text of text box `owner` after white-space processing and text-transform.
+/// Appends the text of text box `owner` after the first phase of white-space processing (CSS Text 3 §4.1.1).
 fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space: &mut bool) {
     let ws = s.white_space;
     let mut i = 0;
-    let mut cap_next = *last_space;
     while i < t.len() {
         let mut c = t[i];
         i += 1;
+        // A carriage return is a space in all respects (CSS Text 3 §4.1): the HTML parser turns those of the source
+        // into line feeds, so one here came from a character reference or the DOM.
         if c == 0x0D {
-            // CR and CRLF are segment breaks (normalized by the parser already; kept for robustness).
-            if i < t.len() && t[i] == 0x0A {
-                continue;
-            }
-            c = 0x0A;
+            c = 0x20;
         }
         if ws.collapse {
             if c == 0x0A && ws.keep_breaks {
@@ -710,6 +773,7 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
                     ifc.owner.pop();
                     ifc.advance.pop();
                     ifc.collapsible.pop();
+                    ifc.segment.pop();
                     ifc.hangs.pop();
                     ifc.breaks.pop();
                 }
@@ -717,13 +781,23 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
                 *last_space = true;
                 continue;
             }
-            if c == 0x0A || c == 0x09 || c == 0x0C || c == 0x20 {
-                if *last_space {
-                    continue;
+            // CSS Text 3 §4.1's document white space: spaces, tabs and segment breaks; a form feed is none, but a
+            // control character drawn visibly that forces a line break (UAX #14's BK).
+            if c == 0x0A || c == 0x09 || c == 0x20 {
+                // The white space around a collapsible segment break goes, so the space a run with one in it
+                // collapses to is that segment break, which the segment break transformation then treats.
+                if !*last_space {
+                    push_char(ifc, 0x20, owner, true);
+                    *last_space = true;
                 }
-                push_char(ifc, 0x20, owner, true);
-                *last_space = true;
-                cap_next = true;
+                if c == 0x0A {
+                    let n = ifc.text.len();
+                    if n > 0 && ifc.ch(n - 1) == 0x20 && ifc.is_collapsible(n - 1) {
+                        if let Some(m) = ifc.segment.last_mut() {
+                            *m = true;
+                        }
+                    }
+                }
                 continue;
             }
         } else {
@@ -733,10 +807,11 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
                 continue;
             }
         }
-        let out = transform(&s.text_transform, c, cap_next);
-        cap_next = !is_letter_or_digit(c);
-        push_char(ifc, out, owner, false);
-        if ws.hang && (out == 0x20 || out == 0x09 || out == 0x3000) {
+        push_char(ifc, c, owner, false);
+        // Preserved white space hangs at a line's end in pre-wrap; other space separators do too, and in normal,
+        // nowrap and pre-line (CSS Text 3 §4.1.3).
+        let other = transform::is_other_space_separator(c);
+        if ws.hang && (c == 0x20 || c == 0x09 || other) || ws.collapse && other {
             if let Some(h) = ifc.hangs.last_mut() {
                 *h = true;
             }
@@ -745,35 +820,376 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
     }
 }
 
-fn is_letter_or_digit(c: u32) -> bool {
-    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)
+/// Applies each text box's `text-transform` to the paragraph's text (CSS Text 3 §2.1), between the phases of
+/// white-space processing: the text changes length where a code point maps to several or none, and the items'
+/// indices move with it.
+fn transform_text<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &mut Ifc) {
+    let n = ifc.text.len();
+    let mut how: Vec<TextTransform> = Vec::new();
+    let mut languages: Vec<Language> = Vec::new();
+    let mut any = false;
+    // The owner of the code point before, and its style's transform and language.
+    let mut last: Option<BoxId> = None;
+    let mut t = TextTransform::none();
+    let mut l = Language::Other;
+    let mut i: usize = 0;
+    while i < n && i < ifc.owner.len() {
+        let owner = ifc.owner[i];
+        let same = match last {
+            Some(o) => o == owner,
+            None => false,
+        };
+        if !same {
+            let s = ctx.style(owner);
+            t = s.text_transform;
+            l = transform::language(&s.lang);
+            last = Some(owner);
+        }
+        if !t.is_none() {
+            any = true;
+        }
+        how.push(t);
+        languages.push(l);
+        i += 1;
+    }
+    if !any {
+        return;
+    }
+    // Whether each code point is the one character of its text box, collapsible spaces aside (for math-auto).
+    let mut alone: Vec<bool> = Vec::new();
+    alone.resize(n, false);
+    for it in ifc.items.iter() {
+        if let Item::Text { start, end, .. } = *it {
+            let mut only: Option<usize> = None;
+            let mut count: usize = 0;
+            let mut k = start;
+            while k < end && k < ifc.collapsible.len() {
+                if !ifc.collapsible[k] {
+                    only = Some(k);
+                    count = count.saturating_add(1);
+                }
+                k += 1;
+            }
+            if count == 1 {
+                if let Some(k) = only {
+                    if k < alone.len() {
+                        alone[k] = true;
+                    }
+                }
+            }
+        }
+    }
+    let out = transform::apply(&ifc.text, &how, &languages, &ifc.collapsible, &alone);
+    rebuild(ifc, out.text, &out.source);
 }
 
-/// `text-transform` of one code point: Latin letters change case (CSS Text 3 §2.1, for the scripts the bundled
-/// fonts cover in this profile; others stay as they are).
-fn transform(t: &[u32], c: u32, word_start: bool) -> u32 {
-    let upper = text::is(t, b"uppercase") || text::is(t, b"capitalize") && word_start;
-    let lower = text::is(t, b"lowercase");
-    if upper {
-        if (c >= 0x61 && c <= 0x7A) || (c >= 0xE0 && c <= 0xFE && c != 0xF7) {
-            return c - 32;
+/// Replaces the paragraph's text with `text`, whose code point `j` comes from code point `source[j]` of the text
+/// before (in order): each keeps what is known of its source, and the items' indices move with it.
+fn rebuild(ifc: &mut Ifc, text: Vec<u32>, source: &[usize]) {
+    let n = ifc.text.len();
+    // moved[i]: the index in the new text of the first code point from code point i or after.
+    let mut moved: Vec<usize> = Vec::new();
+    let mut j: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        while j < source.len() && source[j] < i {
+            j += 1;
         }
-        if c >= 0x100 && c <= 0x17F && c % 2 == 1 {
-            return c - 1;
+        moved.push(j);
+        i += 1;
+    }
+    moved.push(source.len());
+    let mut owner: Vec<BoxId> = Vec::new();
+    let mut collapsible: Vec<bool> = Vec::new();
+    let mut segment: Vec<bool> = Vec::new();
+    let mut hangs: Vec<bool> = Vec::new();
+    let mut advance: Vec<i32> = Vec::new();
+    let mut breaks: Vec<Break> = Vec::new();
+    for &from in source.iter() {
+        owner.push(index_at(&ifc.owner, from));
+        collapsible.push(ifc.is_collapsible(from));
+        segment.push(ifc.is_segment(from));
+        hangs.push(ifc.hangs_at(from));
+        advance.push(0);
+        breaks.push(Break::None);
+    }
+    ifc.text = text;
+    ifc.owner = owner;
+    ifc.collapsible = collapsible;
+    ifc.segment = segment;
+    ifc.hangs = hangs;
+    ifc.advance = advance;
+    ifc.breaks = breaks;
+    let mut items: Vec<Item> = Vec::new();
+    for it in ifc.items.iter() {
+        match *it {
+            Item::Text { owner, start, end } => {
+                let (start, end) = (index_at(&moved, start), index_at(&moved, end));
+                if end > start {
+                    items.push(Item::Text { owner, start, end });
+                }
+            }
+            Item::Atomic { id, at } => items.push(Item::Atomic { id, at: index_at(&moved, at) }),
+            Item::Break { at, id } => items.push(Item::Break { at: index_at(&moved, at), id }),
+            Item::Open(k) => items.push(Item::Open(k)),
+            Item::Close(k) => items.push(Item::Close(k)),
+            Item::Float(k) => items.push(Item::Float(k)),
+            Item::Abs(k) => items.push(Item::Abs(k)),
         }
     }
-    if lower {
-        if (c >= 0x41 && c <= 0x5A) || (c >= 0xC0 && c <= 0xDE && c != 0xD7) {
-            return c + 32;
+    ifc.items = items;
+}
+
+/// The segment break transformation (CSS Text 3 §4.1.3), whose rules this level leaves to the user agent: Flint
+/// takes the CSS Working Group's draft rules, which the frozen text keeps in a comment. A collapsible segment break,
+/// now a space, is removed when the character before or after it is a zero width space; or when both are in the
+/// space-discarding character set; or when both are of East Asian Width F, W or H (an Emoji taken as A) and neither
+/// is Hangul; or, in Chinese, Japanese or Yi text, when one is punctuation or a symbol of width A and the other of
+/// width F, W or H and not Hangul. Otherwise it stays a space.
+fn transform_segment_breaks<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &mut Ifc) {
+    let n = ifc.text.len();
+    let mut kept: Vec<usize> = Vec::new();
+    let mut text: Vec<u32> = Vec::new();
+    let mut removed = false;
+    let mut i = 0;
+    while i < n {
+        let c = ifc.ch(i);
+        let mut gone = false;
+        if c == 0x20 && i > 0 && i + 1 < n && ifc.is_segment(i) {
+            let cjy = transform::chinese_japanese_or_yi(&ctx.style(index_at(&ifc.owner, i)).lang);
+            gone = segment_break_removed(ifc.ch(i - 1), ifc.ch(i + 1), cjy);
         }
-        if c >= 0x100 && c <= 0x17F && c % 2 == 0 {
-            return c + 1;
+        if gone {
+            removed = true;
+        } else {
+            kept.push(i);
+            text.push(c);
+        }
+        i += 1;
+    }
+    if removed {
+        rebuild(ifc, text, &kept);
+    }
+}
+
+/// Whether the segment break between `before` and `after` is removed (see transform_segment_breaks); `cjy`: whether
+/// its writing system is Chinese, Japanese or Yi.
+fn segment_break_removed(before: u32, after: u32, cjy: bool) -> bool {
+    if before == 0x200B || after == 0x200B {
+        return true;
+    }
+    if transform::is_space_discarding(before) && transform::is_space_discarding(after) {
+        return true;
+    }
+    let wide_before = transform::is_east_asian_wide(before) && !transform::is_hangul(before);
+    let wide_after = transform::is_east_asian_wide(after) && !transform::is_hangul(after);
+    if wide_before && wide_after {
+        return true;
+    }
+    let ambiguous_before = transform::is_east_asian_ambiguous(before) && transform::is_punctuation_or_symbol(before);
+    let ambiguous_after = transform::is_east_asian_ambiguous(after) && transform::is_punctuation_or_symbol(after);
+    cjy && (ambiguous_before && wide_after || ambiguous_after && wide_before)
+}
+
+/// Whether item `item` lets a shaping group of style `s`, which has reached paragraph index `end`, go on: the edge of
+/// an inline box that takes no room, or text right after it whose style shapes as `s` does.
+fn shaping_continues<F: Fonts + Drop>(ctx: &Ctx<F>, item: Item, end: usize, s: &BoxStyle) -> bool {
+    match item {
+        Item::Open(b) => !breaks_shaping(ctx, b, true),
+        Item::Close(b) => !breaks_shaping(ctx, b, false),
+        Item::Text { owner, start, .. } => start == end && shapes_alike(s, ctx.style(owner)),
+        _ => false,
+    }
+}
+
+/// Whether inline box `b`'s start boundary (`start`) or end boundary must break shaping (CSS Text 3 §7.1): that edge
+/// has a margin, border or padding in the inline axis, or the box has a vertical-align other than baseline, or is a
+/// bidi isolation boundary.
+fn breaks_shaping<F: Fonts + Drop>(ctx: &Ctx<F>, b: BoxId, start: bool) -> bool {
+    let (start_edge, end_edge) = edge_widths(ctx, b, 0);
+    let edge = if start { start_edge } else { end_edge };
+    let s = ctx.style(b);
+    let shifted = match s.vertical_align {
+        VerticalAlign::Baseline => false,
+        _ => true,
+    };
+    let isolated = match s.unicode_bidi {
+        UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext => true,
+        _ => false,
+    };
+    edge != 0 || shifted || isolated
+}
+
+/// The text a shaping group from item `first` to item `last` (exclusive) is shaped with on each side: the paragraph
+/// indices where it starts before the group and ends after it, across the boundaries of boxes that need not break
+/// shaping (CSS Text 3 §7.1 says shaping should not break across a change of font), within the next text item on
+/// each side. The group's own start and end when a boundary must break.
+fn shaping_context<F: Fonts + Drop>(ctx: &Ctx<F>, items: &[Item], first: usize, last: usize, start: usize, end: usize) -> (usize, usize) {
+    let mut from = start;
+    let mut k = if first < items.len() { first } else { items.len() };
+    while k > 0 {
+        match items[k - 1] {
+            Item::Open(b) => {
+                if breaks_shaping(ctx, b, true) {
+                    break;
+                }
+                k -= 1;
+            }
+            Item::Close(b) => {
+                if breaks_shaping(ctx, b, false) {
+                    break;
+                }
+                k -= 1;
+            }
+            Item::Text { start: a, end: e, .. } => {
+                if e == start {
+                    from = a;
+                }
+                break;
+            }
+            _ => break,
         }
     }
-    if text::is(t, b"full-width") && c >= 0x21 && c <= 0x7E {
-        return c + 0xFEE0;
+    let mut to = end;
+    let mut j = last;
+    while j < items.len() {
+        match items[j] {
+            Item::Open(b) => {
+                if breaks_shaping(ctx, b, true) {
+                    break;
+                }
+                j += 1;
+            }
+            Item::Close(b) => {
+                if breaks_shaping(ctx, b, false) {
+                    break;
+                }
+                j += 1;
+            }
+            Item::Text { start: a, end: e, .. } => {
+                if a == end {
+                    to = e;
+                }
+                break;
+            }
+            _ => break,
+        }
     }
-    c
+    (from, to)
+}
+
+/// Whether `a` and `b` are the same font style.
+fn same_style(a: FontStyle, b: FontStyle) -> bool {
+    match (a, b) {
+        (FontStyle::Normal, FontStyle::Normal) | (FontStyle::Italic, FontStyle::Italic) | (FontStyle::Oblique, FontStyle::Oblique) => true,
+        _ => false,
+    }
+}
+
+/// Whether text of styles `a` and `b` shapes alike: the same font, size, OpenType features and language.
+fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
+    if a.font_size != b.font_size || a.font_weight != b.font_weight || a.font_width != b.font_width ||
+        !same_style(a.font_style, b.font_style)
+    {
+        return false;
+    }
+    if !text::same(&a.font_family.serialize(), &b.font_family.serialize()) || !text::same(&a.lang, &b.lang) {
+        return false;
+    }
+    if a.font_features.len() != b.font_features.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.font_features.len() && k < b.font_features.len() {
+        if a.font_features[k].tag != b.font_features[k].tag || a.font_features[k].value != b.font_features[k].value {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The face of each code point of paragraph indices `start..end` for request `req`, matched a cluster at a time
+/// (CSS Fonts 4 §5.4): each extended grapheme cluster takes the face that has all of it, else its longest start
+/// takes the face that has that and the rest of it is matched on its own.
+fn cluster_faces<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &Ifc, req: &Request, start: usize, end: usize) -> Vec<FaceId> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    let mut i = start;
+    while i < end {
+        let mut cluster_end = i + 1;
+        while cluster_end < end && transform::continues_cluster(&ifc.text, cluster_end) {
+            cluster_end += 1;
+        }
+        let (face, held) = ctx.fonts.select(req, ifc.span(i, cluster_end));
+        // The face draws the cluster's first `held` code points; the rest, which no face has with its start, are
+        // matched a code point at a time.
+        let mut j = i;
+        while j < cluster_end {
+            let f = if j < i.saturating_add(held) { face } else { ctx.fonts.select(req, ifc.span(j, j + 1)).0 };
+            faces.push(f);
+            j += 1;
+        }
+        i = cluster_end;
+    }
+    faces
+}
+
+/// The script of code point `i` in `scripts`, which transform::resolve_scripts gave one a code point.
+fn script_at(scripts: &[u32], i: usize) -> u32 {
+    match scripts.get(i) {
+        Some(s) => *s,
+        None => casing::SCRIPT_COMMON,
+    }
+}
+
+/// The face at `k` of `faces`, which cluster_faces gave one a code point.
+fn face_at(faces: &[FaceId], k: usize) -> FaceId {
+    match faces.get(k) {
+        Some(f) => *f,
+        None => FaceId(0),
+    }
+}
+
+/// Shapes paragraph indices `start..end`, text of style `s`, in runs of one face, one bidi level and one script of
+/// `scripts`, each in its level's direction (UAX #9: odd is rtl) and with the text around it from `from` to `to` as its context, and
+/// records the glyphs and their advances.
+fn shape_group<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, s: &BoxStyle, scripts: &[u32], start: usize, end: usize, from: usize, to: usize) {
+    if start >= end {
+        return;
+    }
+    let req = request(s);
+    let faces = cluster_faces(ctx, ifc, &req, start, end);
+    let mut run_start = start;
+    let mut run_face = face_at(&faces, 0);
+    let mut i = start.saturating_add(1);
+    while i <= end {
+        let face = if i < end { face_at(&faces, i.saturating_sub(start)) } else { run_face };
+        if i == end || face.0 != run_face.0 || ifc.level(i) != ifc.level(run_start) ||
+            script_at(scripts, i) != script_at(scripts, run_start)
+        {
+            let rtl_run = ifc.level(run_start) % 2 == 1;
+            let script = transform::script_tag(script_at(scripts, run_start));
+            let glyphs = ctx.fonts.shape(run_face, s.font_size, ifc.span(run_start, i), ifc.span(from, run_start), ifc.span(i, to), rtl_run, script, &s.font_features, &s.lang);
+            for g in glyphs.iter() {
+                let index = run_start.saturating_add(g.cluster);
+                // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its line and is
+                // not drawn.
+                if index < end && ifc.ch(index) != 0x0A && ifc.ch(index) != 0x09 {
+                    geom::grow(&mut ifc.advance, index, g.advance as i64);
+                    ifc.glyphs.push(Shaped { index, face: run_face, size: s.font_size, glyph: *g });
+                    if index < ifc.glyph_face.len() {
+                        ifc.glyph_face[index] = run_face.0;
+                    }
+                }
+            }
+            run_start = i;
+            run_face = face;
+        }
+        if i == end {
+            break;
+        }
+        i += 1;
+    }
 }
 
 /// Shapes each text item in runs of one face, and fills in advances and break opportunities; `cs` is the style
@@ -781,47 +1197,89 @@ fn transform(t: &[u32], c: u32, word_start: bool) -> u32 {
 fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
     let n = ifc.text.len();
     if n > 0 {
-        let breaks = ctx.fonts.breaks(&ifc.text);
+        // Where white-space preserves spaces (pre, pre-wrap, break-spaces), UAX #14 takes them as no-break spaces
+        // (CSS Text 3 §4.1.3), and the wrap opportunities they give are set below.
+        let mut word_break: Vec<WordBreak> = Vec::new();
+        let mut line_text: Vec<u32> = Vec::new();
+        let mut w: usize = 0;
+        while w < n {
+            let s = ctx.style(index_at(&ifc.owner, w));
+            word_break.push(s.word_break);
+            let c = ifc.ch(w);
+            line_text.push(if c == 0x20 && !s.white_space.collapse { 0xA0 } else { c });
+            w += 1;
+        }
+        let breaks = ctx.fonts.breaks(&line_text, &word_break);
         let mut i = 0;
         while i < n && i < breaks.len() {
             ifc.set_brk(i, breaks[i]);
             i += 1;
         }
+        // Preserved spaces and tabs that wrap: pre-wrap has an opportunity at the end of each sequence of them and
+        // none inside it (CSS Text 3 §4.1.3); break-spaces one after every one of them and after every other space
+        // separator (§3, break-spaces) but a no-break one, after which UAX #14 forbids a break untailorably (LB12),
+        // as it does before a segment break, which forces one (LB6).
+        let mut p = 1;
+        while p < n {
+            let prev = ifc.ch(p - 1);
+            let ws = ctx.style(index_at(&ifc.owner, p - 1)).white_space;
+            let next = ifc.ch(p);
+            if !ws.collapse && ws.wrap && next != 0x0A {
+                let white = prev == 0x20 || prev == 0x09;
+                let opportunity = if ws.hang {
+                    if white { Some(!(next == 0x20 || next == 0x09)) } else { None }
+                } else if white || transform::is_other_space_separator(prev) && !transform::is_no_break(prev) {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(o) = opportunity {
+                    match ifc.brk(p) {
+                        Break::Mandatory => {}
+                        _ => ifc.set_brk(p, if o { Break::Allowed } else { Break::None }),
+                    }
+                }
+            }
+            p += 1;
+        }
+    }
+    let (before, after) = letter_gaps(ctx, ifc);
+    ifc.before = before;
+    ifc.after = after;
+    ifc.glyph_face = Vec::new();
+    ifc.glyph_face.resize(ifc.text.len(), NO_FACE);
+    // Shaping: text items in a row shape together, across the edges of inline boxes that take no room between them,
+    // while nothing that shaping depends on changes, so that a box boundary does not break joining or ligatures
+    // (CSS Text 3 §7.1's "text shaping across element boundaries"; Arabic letters join across a span).
+    let items = ifc.items.clone();
+    // Each code point's script, which runs are shaped in (UAX #24).
+    let scripts = transform::resolve_scripts(&ifc.text);
+    let mut gi = 0;
+    while gi < items.len() {
+        if let Item::Text { owner, start, end } = items[gi] {
+            let s = ctx.style(owner).clone();
+            let mut group_end = end;
+            let mut gk = gi.saturating_add(1);
+            while gk < items.len() && shaping_continues(ctx, items[gk], group_end, &s) {
+                group_end = match items[gk] {
+                    Item::Text { end: e, .. } => e,
+                    _ => group_end,
+                };
+                gk += 1;
+            }
+            let (context_from, context_to) = shaping_context(ctx, &items, gi, gk, start, group_end);
+            shape_group(ctx, ifc, &s, &scripts, start, group_end, context_from, context_to);
+            gi = gk;
+        } else {
+            gi += 1;
+        }
     }
     // The container's space and half its ch, once a tab needs them.
     let mut space: Option<(i64, i32)> = None;
-    let items = ifc.items.clone();
     for it in items.iter() {
         match *it {
             Item::Text { owner, start, end } => {
                 let s = ctx.style(owner).clone();
-                let req = request(&s);
-                let mut run_start = start;
-                let mut run_face = ctx.fonts.select(&req, ifc.ch(start));
-                let mut i = start.saturating_add(1);
-                while i <= end {
-                    let face = if i < end { ctx.fonts.select(&req, ifc.ch(i)) } else { run_face };
-                    // A run is one face at one bidi level, shaped in its level's direction (UAX #9: odd is rtl).
-                    if i == end || face.0 != run_face.0 || ifc.level(i) != ifc.level(run_start) {
-                        let rtl_run = ifc.level(run_start) % 2 == 1;
-                        let glyphs = ctx.fonts.shape(run_face, s.font_size, ifc.span(run_start, i), rtl_run, &s.font_features, &s.lang);
-                        for g in glyphs.iter() {
-                            let index = run_start.saturating_add(g.cluster);
-                            // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its
-                            // line and is not drawn.
-                            if index < end && ifc.ch(index) != 0x0A && ifc.ch(index) != 0x09 {
-                                geom::grow(&mut ifc.advance, index, g.advance as i64);
-                                ifc.glyphs.push(Shaped { index, face: run_face, size: s.font_size, glyph: *g });
-                            }
-                        }
-                        run_start = i;
-                        run_face = face;
-                    }
-                    if i == end {
-                        break;
-                    }
-                    i += 1;
-                }
                 // Letter and word spacing (CSS Text 3 §7, §8), and no wrapping inside nowrap text. A preserved tab
                 // draws nothing, and its advance is set where its line is built, from its tab stops.
                 let ws = s.word_spacing.or_zero(Some(s.font_size));
@@ -829,9 +1287,9 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
                 while k < end {
                     let c = ifc.ch(k);
                     if c != 0x0A {
-                        geom::grow(&mut ifc.advance, k, s.letter_spacing as i64);
+                        geom::grow(&mut ifc.advance, k, (geom::at(&ifc.before, k) as i64).saturating_add(geom::at(&ifc.after, k) as i64));
                     }
-                    if c == 0x20 || c == 0xA0 {
+                    if is_word_separator(c) {
                         geom::grow(&mut ifc.advance, k, ws as i64);
                     }
                     if c == 0x0A || c == 0x09 {
@@ -923,12 +1381,80 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
     }
 }
 
+/// Whether code point `i` starts a typographic character unit for letter-spacing (CSS Text 3 §8.2): an extended
+/// grapheme cluster (UAX #29), unless it is a format character (Cf), a tab or a segment break.
+fn is_unit_at(ifc: &Ifc, i: usize) -> bool {
+    let c = ifc.ch(i);
+    !(c == 0x0A || c == 0x09 || transform::is_format(c) || transform::continues_cluster(&ifc.text, i))
+}
+
+/// Letter-spacing (CSS Text 3 §8.2): each typographic character unit takes half its spacing on each side, so the
+/// space between two is the sum of their halves, and an inline box's edge between them falls between the halves.
+/// Returns each code point's spacing before and after it in logical order. Marks and the like belong to the unit
+/// before them, format characters (Cf) and segment breaks are no units, and each consecutive run of atomic inlines
+/// is one, with its parent's letter-spacing: its first atomic inline takes the half before it and its last the
+/// half after, whose pieces carry them as text's advances do. finish_line takes the halves off a line's ends.
+fn letter_gaps<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc) -> (Vec<i32>, Vec<i32>) {
+    let n = ifc.text.len();
+    let mut before: Vec<i32> = Vec::new();
+    before.resize(n, 0);
+    let mut after: Vec<i32> = Vec::new();
+    after.resize(n, 0);
+    // Whether the unit after the one at hand is an atomic inline, and whether it is a letter of a cursive script.
+    let mut next_atomic = false;
+    let mut next_cursive = false;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let c = ifc.ch(i);
+        if !is_unit_at(ifc, i) {
+            continue;
+        }
+        // An atomic inline is a unit of its parent's inline formatting context: the spacing around it is its
+        // parent's.
+        let owner = index_at(&ifc.owner, i);
+        let styled = if c == OBJECT {
+            match ctx.tree.parent_of(owner) {
+                Some(p) => p,
+                None => owner,
+            }
+        } else {
+            owner
+        };
+        let ls = ctx.style(styled).letter_spacing();
+        let half = ls / 2;
+        geom::put(&mut before, i, half);
+        // An atomic inline before another is the same unit: no spacing between them. Nor is there any between two
+        // letters of a cursive script, which Flint cannot elongate without breaking their joins (§8.2.1): each
+        // word of one takes letter-spacing as one unit.
+        let cursive = transform::is_cursive_letter(c);
+        let joined = c == OBJECT && next_atomic || cursive && next_cursive;
+        if !joined {
+            geom::put(&mut after, i, geom::sub(ls, half));
+        }
+        if joined {
+            // The next unit, joined to this one, takes no half before it.
+            let mut k = i.saturating_add(1);
+            while k < n && !is_unit_at(ifc, k) {
+                k += 1;
+            }
+            geom::put(&mut before, k, 0);
+        }
+        next_atomic = c == OBJECT;
+        next_cursive = cursive;
+    }
+    (before, after)
+}
+
 /// The advance of a space of the block container with style `cs`, its letter- and word-spacing included, and half
 /// its `ch`: what a tab's tab stops are counted in, and the least advance a tab takes (CSS Text 3 §4.2).
 fn container_space<F: Fonts + Drop>(fonts: &mut F, cs: &BoxStyle) -> (i64, i32) {
-    let m = style_metrics(fonts, cs);
+    // The space as the container's font renders it: the face that draws U+0020, which need not be the first
+    // available font.
+    let (face, _) = fonts.select(&request(cs), &[0x20]);
+    let m = fonts.metrics(face, cs.font_size);
     let space = (m.space_advance as i64)
-        .saturating_add(cs.letter_spacing as i64)
+        .saturating_add(cs.letter_spacing() as i64)
         .saturating_add(cs.word_spacing.or_zero(Some(cs.font_size)) as i64);
     (space, m.zero_advance / 2)
 }
@@ -1129,6 +1655,11 @@ fn build_line<F: Fonts + Drop>(
     }
     // The last break opportunity on the line: the piece count, x, item and index to restart from.
     let mut last_break: Option<(usize, i32, usize, usize, bool)> = None;
+    // The letter-spacing after the line's last unit so far, which the line's end does not take (CSS Text 3 §8.2):
+    // a segment of only white space or a segment break ends the line after it.
+    let mut last_gap: i32 = 0;
+    // The letter-spacing before the line's first unit, which its start does not take; none until a unit or a tab.
+    let mut lead: Option<i32> = None;
     // How many floats were deferred at the last break opportunity: those deferred after it are met again on the
     // next line when the line wraps back to it.
     let mut deferred_at_break = deferred.len();
@@ -1136,6 +1667,8 @@ fn build_line<F: Fonts + Drop>(
     let mut marker_at: Option<(BoxId, i32)> = None;
     let mut item = start_item;
     let mut at = start_at;
+    // The paragraph index of the line's first code point, once text has started it.
+    let mut line_first: Option<usize> = None;
     let mut fuel = ifc.items.len().saturating_add(ifc.text.len()).saturating_mul(2).saturating_add(4);
     while item < ifc.items.len() && fuel > 0 {
         fuel -= 1;
@@ -1245,24 +1778,38 @@ fn build_line<F: Fonts + Drop>(
                     deferred_at_break = deferred.len();
                 }
                 let w = atomic_width(ctx, id, cb, depth);
+                // The spacing before and after it goes with it, as a code point's does with its advance; the
+                // line's start and end do not take theirs.
+                let gap_before = geom::at(&ifc.before, index);
+                let gap = geom::at(&ifc.after, index);
+                let line_lead = match lead {
+                    Some(l) => l,
+                    None => gap_before,
+                };
+                let fits_to = geom::sub(geom::add(geom::add(x, gap_before), w), line_lead);
                 // It goes to the next line only where a break opportunity lets the line end before it; otherwise
                 // it overflows the line, as nowrap content does.
-                if geom::add(x, w) > room && out.has_content {
+                if fits_to > room && out.has_content {
                     if let Some(at) = last_break {
                         deferred.truncate(deferred_at_break);
                         return wrap_at(out, at);
                     }
                 }
-                out.pieces.push(Piece::Atomic { id, at: index, x, w });
-                x = geom::add(x, w);
+                out.pieces.push(Piece::Atomic { id, at: index, x, w: geom::add(geom::add(gap_before, w), gap) });
+                last_gap = gap;
+                lead = Some(line_lead);
+                x = geom::add(geom::add(geom::add(x, gap_before), w), gap);
                 out.has_content = true;
-                if x > room && last_break.is_none() {
+                if fits_to > room && last_break.is_none() {
                     out.overflowed = true;
                 }
                 item += 1;
             }
             Item::Text { owner, start, end } => {
                 let mut i = if at > start && at < end { at } else { start };
+                if line_first.is_none() {
+                    line_first = Some(i);
+                }
                 // Spaces that collapse at the start of a line go (CSS Text 3 §4.1.2).
                 if !out.has_content {
                     while i < end && ifc.is_collapsible(i) {
@@ -1313,23 +1860,68 @@ fn build_line<F: Fonts + Drop>(
                             }
                         }
                         if ifc.ch(j) == 0x09 {
-                            let a = ifc.tab_advance(j, geom::add(origin, wx));
+                            // Tab stops count from the line's start, without the spacing its start does not take.
+                            let lead_now = match lead {
+                                Some(l) => l,
+                                None => 0,
+                            };
+                            let a = ifc.tab_advance(j, geom::sub(geom::add(origin, wx), lead_now));
                             geom::put(&mut ifc.advance, j, a);
                         }
                         wx = geom::add(wx, ifc.adv(j));
                         j += 1;
                     }
-                    let trailing = trailing_hanging(ifc, i, j);
                     // A segment that ends its item takes what follows it up to the next wrap opportunity, which no
                     // break separates from it.
                     let tail = if j >= end { unbreakable_after(ctx, ifc, item, cb.width, geom::add(origin, wx)) } else { 0 };
+                    // What hangs past the line's end if it breaks after the segment, and the letter-spacing the
+                    // line's end does not take (CSS Text 3 §8.2).
+                    let unit_gap = last_unit_spacing(ifc, i, j);
+                    let end_gap = match unit_gap {
+                        Some(g) => g,
+                        None => last_gap,
+                    };
+                    let line_lead = match lead {
+                        Some(l) => l,
+                        None => match first_unit_spacing(ifc, i, j) {
+                            Some(l) => l,
+                            None => 0,
+                        },
+                    };
+                    // What hangs runs back over the segments before it on the line, to its last glyph that does not.
+                    let hang_from = match line_first {
+                        Some(f) => f,
+                        None => i,
+                    };
+                    let trailing = geom::add(geom::add(trailing_hanging(ifc, hang_from, j), if tail == 0 { end_gap } else { 0 }), line_lead);
                     if geom::sub(geom::add(wx, tail), trailing) > room && out.has_content {
                         if let Some(at) = last_break {
                             deferred.truncate(deferred_at_break);
                             return wrap_at(out, at);
                         }
                     }
+                    // overflow-wrap (CSS Text 3 §5.5): with no other opportunity on the line, text that overflows it
+                    // breaks between grapheme clusters where the line runs out, keeping one on an empty line.
+                    if geom::sub(wx, trailing) > room && last_break.is_none() && wraps_anywhere(ctx.style(owner).overflow_wrap) {
+                        let (fit, fit_x) = fitting_clusters(ifc, i, j, x, geom::add(room, line_lead), out.has_content);
+                        if fit < j {
+                            if fit > i {
+                                out.pieces.push(Piece::Text { owner, a: i, b: fit, x, w: geom::sub(fit_x, x) });
+                                out.has_content = true;
+                            }
+                            out.next_item = item;
+                            out.next_at = fit;
+                            out.width = fit_x;
+                            return out;
+                        }
+                    }
                     out.pieces.push(Piece::Text { owner, a: i, b: j, x, w: geom::sub(wx, x) });
+                    if let Some(g) = unit_gap {
+                        last_gap = g;
+                    }
+                    if lead.is_none() {
+                        lead = first_unit_spacing(ifc, i, j);
+                    }
                     if has_visible(ifc, i, j) {
                         out.has_content = true;
                     }
@@ -1350,12 +1942,51 @@ fn build_line<F: Fonts + Drop>(
     out
 }
 
+fn wraps_anywhere(w: OverflowWrap) -> bool {
+    match w {
+        OverflowWrap::Normal => false,
+        _ => true,
+    }
+}
+
+/// How much of code points `i..j`, starting at `x`, fits in `room` in whole grapheme clusters: the index after the
+/// last cluster that fits, and the x there. On a line with no content yet the first cluster goes even if it does not
+/// fit.
+fn fitting_clusters(ifc: &Ifc, i: usize, j: usize, x: i32, room: i32, has_content: bool) -> (usize, i32) {
+    let mut fit = i;
+    let mut fit_x = x;
+    while fit < j {
+        let mut e = fit.saturating_add(1);
+        let mut ex = geom::add(fit_x, ifc.adv(fit));
+        while e < j && transform::continues_cluster(&ifc.text, e) {
+            ex = geom::add(ex, ifc.adv(e));
+            e += 1;
+        }
+        // The line's end does not take the spacing after the cluster's unit.
+        let end = match last_unit_spacing(ifc, fit, e) {
+            Some(g) => geom::sub(ex, g),
+            None => ex,
+        };
+        let first = fit == i && !has_content;
+        if end > room && !first {
+            break;
+        }
+        fit = e;
+        fit_x = ex;
+        if end > room {
+            break;
+        }
+    }
+    (fit, fit_x)
+}
+
 /// The width of what follows item `item` up to the next wrap opportunity, which must stay on the line with it:
 /// text, and the start and end edges (margins, borders and paddings) of the inline boxes opening and closing
 /// there. It starts `pos` from the container's start content edge, which a preserved tab's advance depends on.
 fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_width: i32, pos: i32) -> i32 {
     let mut w: i64 = 0;
-    // Collapsible spaces count only once something that does not hang follows them.
+    // Collapsible spaces, and white space that hangs at a line's end, count only once something that does not
+    // hang follows them.
     let mut spaces: i64 = 0;
     let mut k = item.saturating_add(1);
     while k < ifc.items.len() {
@@ -1372,7 +2003,7 @@ fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_w
                     } else {
                         ifc.adv(i)
                     };
-                    if ifc.is_collapsible(i) {
+                    if ifc.is_collapsible(i) || ifc.hangs_at(i) {
                         spaces = spaces.saturating_add(a as i64);
                     } else {
                         w = w.saturating_add(spaces).saturating_add(a as i64);
@@ -1416,10 +2047,14 @@ fn width_of(ifc: &Ifc, a: usize, b: usize) -> i32 {
     geom::clamp(w)
 }
 
-/// The width of the white space at the end of `a..b` that hangs past the line's end.
+/// The width of the white space at the end of `a..b` that hangs past the line's end, before the segment break that
+/// ends it, if one does: that takes no room and ends the line itself.
 fn trailing_hanging(ifc: &Ifc, a: usize, b: usize) -> i32 {
     let mut w: i64 = 0;
     let mut i = b;
+    while i > a && ifc.ch(i - 1) == 0x0A {
+        i -= 1;
+    }
     while i > a {
         i -= 1;
         if !ifc.hangs_at(i) {
@@ -1430,19 +2065,149 @@ fn trailing_hanging(ifc: &Ifc, a: usize, b: usize) -> i32 {
     geom::clamp(w)
 }
 
-/// The width of the hanging white space that ends a line of `pieces`, in logical order: that of its last text,
-/// past the end edges of the inline boxes that close after it.
-fn line_hang(ifc: &Ifc, pieces: &[Piece]) -> i32 {
+/// The widths of the hanging white space that ends a line of `pieces`, in logical order (that of its last text, past
+/// the end edges of the inline boxes that close after it): what hangs unconditionally, collapsible spaces and,
+/// where white space collapses, other space separators; and what pre-wrap's preserved white space hangs, only
+/// conditionally before a forced break (CSS Text 3 §4.1.3).
+fn line_hang<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, pieces: &[Piece]) -> (i32, i32) {
     let mut k = pieces.len();
     while k > 0 {
         k -= 1;
         match pieces.get(k) {
-            Some(Piece::Text { a, b, .. }) => return trailing_hanging(ifc, *a, *b),
+            Some(Piece::Text { a, b, .. }) => {
+                let mut always: i64 = 0;
+                let mut conditional: i64 = 0;
+                let mut i = *b;
+                while i > *a {
+                    i -= 1;
+                    if !ifc.hangs_at(i) {
+                        break;
+                    }
+                    let collapses = ctx.style(index_at(&ifc.owner, i)).white_space.collapse;
+                    if ifc.is_collapsible(i) || collapses {
+                        always = always.saturating_add(ifc.adv(i) as i64);
+                    } else {
+                        conditional = conditional.saturating_add(ifc.adv(i) as i64);
+                    }
+                }
+                return (geom::clamp(always), geom::clamp(conditional));
+            }
             Some(Piece::Close { .. }) => {}
-            _ => return 0,
+            _ => return (0, 0),
         }
     }
-    0
+    (0, 0)
+}
+
+/// Takes the letter-spacing off one end of a line of `pieces` in visual order, its start or its end (CSS Text 3
+/// §8.2): the half on that side of the unit at that end, the first or last of the first or last text piece that
+/// has one, or an atomic inline, past the edges that open before it or close after it. Returns that unit and the
+/// spacing taken; what follows it on the line moves back. The pieces from `skip`'s first to its last, an outside
+/// marker's, are passed over.
+fn trim_line_spacing(ifc: &Ifc, pieces: &mut Vec<Piece>, start: bool, skip: Option<(usize, usize)>) -> Option<(usize, i32)> {
+    let n = pieces.len();
+    let mut step = 0;
+    while step < n {
+        let k = if start { step } else { n - 1 - step };
+        step += 1;
+        if let Some((first, last)) = skip {
+            if k >= first && k <= last {
+                continue;
+            }
+        }
+        let piece = match pieces.get(k) {
+            Some(p) => *p,
+            None => return None,
+        };
+        let unit = match piece {
+            Piece::Text { a, b, .. } => {
+                // The unit at the piece's visual start is its logical first, or right to left its last.
+                let odd = ifc.level(a) % 2 == 1;
+                let (found, blocked) = edge_unit(ifc, a, b, start != odd);
+                if blocked {
+                    return None;
+                }
+                match found {
+                    Some(u) => u,
+                    None => continue,
+                }
+            }
+            Piece::Atomic { at, .. } => at,
+            Piece::Open { .. } | Piece::Close { .. } => continue,
+        };
+        // The half on the line's side: before the unit in logical order, or after it right to left.
+        let odd = ifc.level(unit) % 2 == 1;
+        let g = if start != odd { geom::at(&ifc.before, unit) } else { geom::at(&ifc.after, unit) };
+        if g == 0 {
+            return None;
+        }
+        if let Some(p) = pieces.get_mut(k) {
+            *p = match *p {
+                Piece::Text { owner, a, b, x, w } => Piece::Text { owner, a, b, x, w: geom::sub(w, g) },
+                Piece::Atomic { id, at, x, w } => Piece::Atomic { id, at, x, w: geom::sub(w, g) },
+                other => other,
+            };
+        }
+        let mut later = k.saturating_add(1);
+        while later < n {
+            if let Some(p) = pieces.get_mut(later) {
+                *p = moved(*p, geom::sub(0, g));
+            }
+            later += 1;
+        }
+        return Some((unit, g));
+    }
+    None
+}
+
+/// The first unit of `a..b` in logical order, or with `first` false its last, past what hangs and what is no unit;
+/// and whether a preserved tab comes first from that side, which takes the line's edge itself.
+fn edge_unit(ifc: &Ifc, a: usize, b: usize, first: bool) -> (Option<usize>, bool) {
+    let mut step = a;
+    while step < b {
+        let k = if first { step } else { b - 1 - (step - a) };
+        step += 1;
+        let c = ifc.ch(k);
+        if ifc.hangs_at(k) {
+            continue;
+        }
+        if c == 0x09 {
+            return (None, true);
+        }
+        if !is_unit_at(ifc, k) {
+            continue;
+        }
+        return (Some(k), false);
+    }
+    (None, false)
+}
+
+/// The spacing a line's or a piece's start does not take, once its first unit is known.
+fn lead_of(lead: Option<i64>) -> i64 {
+    match lead {
+        Some(l) => l,
+        None => 0,
+    }
+}
+
+/// The letter-spacing after the last unit of `a..b` that does not hang, which a line's end does not take: none
+/// before a preserved tab that does not hang, which takes the line's end itself, and nothing if `a..b` has neither.
+fn last_unit_spacing(ifc: &Ifc, a: usize, b: usize) -> Option<i32> {
+    match edge_unit(ifc, a, b, false) {
+        (Some(u), _) => Some(geom::at(&ifc.after, u)),
+        (None, true) => Some(0),
+        (None, false) => None,
+    }
+}
+
+/// The letter-spacing before the first unit of `a..b`, which a line's start does not take: none past a preserved
+/// tab, which takes the line's start itself, and nothing if `a..b` has neither.
+fn first_unit_spacing(ifc: &Ifc, a: usize, b: usize) -> Option<i32> {
+    match edge_unit(ifc, a, b, true) {
+        (Some(u), _) => Some(geom::at(&ifc.before, u)),
+        (None, true) => Some(0),
+        (None, false) => None,
+    }
 }
 
 fn has_visible(ifc: &Ifc, a: usize, b: usize) -> bool {
@@ -1540,16 +2305,28 @@ fn atomic_box<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId) -> Rect {
     r
 }
 
-/// How a line's content is aligned (CSS Text 3 §6.1): 0 to the left, 1 centered, 2 to the right, 3 justified,
-/// which a line that may be justified takes, others aligning to their start.
-fn alignment(cs: &BoxStyle, rtl: bool, justifiable: bool) -> u8 {
-    match cs.text_align {
+/// How a line's content is aligned (CSS Text 3 §6.1): 0 to the left, 1 centered, 2 to the right, 3 justified. A
+/// block's last line and a line before a forced break (`last_line`) take text-align-last, whose auto is
+/// text-align-all's value but start for justify.
+fn alignment(cs: &BoxStyle, rtl: bool, last_line: bool) -> u8 {
+    let a = if last_line {
+        match cs.text_align_last {
+            Some(a) => a,
+            None => match cs.text_align {
+                TextAlign::Justify => TextAlign::Start,
+                other => other,
+            },
+        }
+    } else {
+        cs.text_align
+    };
+    match a {
         TextAlign::Start => if rtl { 2 } else { 0 },
         TextAlign::End => if rtl { 0 } else { 2 },
         TextAlign::Left => 0,
         TextAlign::Right => 2,
         TextAlign::Center => 1,
-        TextAlign::Justify => if justifiable { 3 } else if rtl { 2 } else { 0 },
+        TextAlign::Justify => 3,
     }
 }
 
@@ -1557,9 +2334,10 @@ fn alignment(cs: &BoxStyle, rtl: bool, justifiable: bool) -> u8 {
 /// the static position of an absolutely positioned box that was inline-level (CSS 2 §10.3.7).
 pub fn empty_line_at(cs: &BoxStyle, rtl: bool, l: i32, r: i32) -> i32 {
     let extra = geom::max(geom::sub(r, l), 0);
-    match alignment(cs, rtl, false) {
+    match alignment(cs, rtl, true) {
         1 => geom::add(l, extra / 2),
         2 => geom::add(l, extra),
+        3 => if rtl { geom::add(l, extra) } else { l },
         _ => l,
     }
 }
@@ -1609,7 +2387,9 @@ fn finish_line<F: Fonts + Drop>(
         return Line { rect: Rect { x0: left, y0: line_y, x1: geom::add(left, avail), y1: line_y }, baseline: line_y, items: Vec::new() };
     }
     // Collapsible spaces at the end of the line are removed (CSS Text 3 §4.1.2): from their pieces, and what
-    // follows them on the line, edges closing and emptied text, moves back.
+    // follows them on the line, inline box edges and emptied text, moves back. Inline box edges are no content
+    // that would keep them from the line's end, and a preserved segment break that ends the line takes no room and
+    // draws nothing, so it goes with them.
     let mut used = built.width;
     let mut k = built.pieces.len();
     while k > 0 {
@@ -1621,7 +2401,7 @@ fn finish_line<F: Fonts + Drop>(
         match piece {
             Piece::Text { owner, a, b, x, w } => {
                 let mut kept = b;
-                while kept > a && ifc.is_collapsible(kept - 1) {
+                while kept > a && (ifc.is_collapsible(kept - 1) || ifc.ch(kept - 1) == 0x0A) {
                     kept -= 1;
                 }
                 let t = width_of(ifc, kept, b);
@@ -1632,11 +2412,7 @@ fn finish_line<F: Fonts + Drop>(
                 let mut later = k.saturating_add(1);
                 while later < built.pieces.len() {
                     if let Some(p) = built.pieces.get_mut(later) {
-                        *p = match *p {
-                            Piece::Close { id, x, w } => Piece::Close { id, x: geom::sub(x, t), w },
-                            Piece::Text { owner, a, b, x, w } => Piece::Text { owner, a, b, x: geom::sub(x, t), w },
-                            other => other,
-                        };
+                        *p = moved(*p, geom::sub(0, t));
                     }
                     later += 1;
                 }
@@ -1644,17 +2420,18 @@ fn finish_line<F: Fonts + Drop>(
                     break;
                 }
             }
-            Piece::Close { .. } => {}
-            _ => break,
+            Piece::Close { .. } | Piece::Open { .. } => {}
+            Piece::Atomic { .. } => break,
         }
     }
     // Preserved white space left at the line's end hangs (CSS Text 3 §4.1.3): alignment does not measure it, but
     // before a forced break it hangs only where it would not fit.
-    let hang = line_hang(ifc, &built.pieces);
-    // A line ends at a forced break or at the end of the block, where its white space hangs only conditionally:
-    // just the part that would overflow (CSS Text 3 §4.1.3, §8.2).
+    let (always, hang) = line_hang(ctx, ifc, &built.pieces);
+    // A line ends at a forced break or at the end of the block, where pre-wrap's white space hangs only
+    // conditionally: just the part that would overflow (CSS Text 3 §4.1.3, §8.2).
     let forced = built.forced || built.next_item >= ifc.items.len();
-    let measured = if forced { geom::max(geom::sub(used, hang), geom::min(used, avail)) } else { geom::sub(used, hang) };
+    let kept = geom::sub(used, always);
+    let mut measured = if forced { geom::max(geom::sub(kept, hang), geom::min(kept, avail)) } else { geom::sub(kept, hang) };
     // Bidi reordering of the line's text and atomic pieces: the white space that ends the line takes the
     // paragraph's level (UAX #9 L1), and the runs of each level reverse (L2).
     let paragraph: u8 = if rtl { 1 } else { 0 };
@@ -1680,10 +2457,27 @@ fn finish_line<F: Fonts + Drop>(
             k += 1;
         }
     }
+    // Letter-spacing stops at the line's start and end (CSS Text 3 §8.2): the units at its visual ends give up
+    // their halves on those sides, and what follows each on the line moves back. An outside marker is no part of
+    // the line's content.
+    let skip = match marker {
+        Some((first, last, _)) => Some((first, last)),
+        None => None,
+    };
+    let trimmed_start = trim_line_spacing(ifc, &mut built.pieces, true, skip);
+    let trimmed = trim_line_spacing(ifc, &mut built.pieces, false, skip);
+    if let Some((_, g)) = trimmed_start {
+        used = geom::sub(used, g);
+        measured = geom::sub(measured, g);
+    }
+    if let Some((_, g)) = trimmed {
+        used = geom::sub(used, g);
+        measured = geom::sub(measured, g);
+    }
     // Horizontal alignment.
     let last = !built.forced && built.next_item >= ifc.items.len();
     let extra = geom::max(geom::sub(avail, measured), 0);
-    let align = alignment(cs, rtl, !(last || built.forced));
+    let align = alignment(cs, rtl, last || built.forced);
     // Contents too long for the line are start-aligned, whatever text-align says, and overflow its end edge (CSS
     // Text 3 §6.1): a right-to-left line's hang off its left.
     let offset = if measured > avail {
@@ -1695,14 +2489,17 @@ fn finish_line<F: Fonts + Drop>(
             _ => 0,
         }
     };
-    // Justification: the extra space spread over the line's collapsible spaces.
+    // Justification (CSS Text 3 §7.3): the extra space spread over the line's word separators, but those of the
+    // white space that ends it, after its last content in logical order.
+    let solid_end = line_content_end(ifc, &built.pieces);
+    let after_tab = line_after_tab(ifc, &built.pieces);
     let mut gaps: i64 = 0;
     if align == 3 {
         for p in built.pieces.iter() {
             if let Piece::Text { a, b, .. } = *p {
                 let mut i = a;
                 while i < b {
-                    if ifc.ch(i) == 0x20 && i + 1 < b {
+                    if justifies_after(ifc, i, after_tab, solid_end) {
                         gaps = gaps.saturating_add(1);
                     }
                     i += 1;
@@ -1810,7 +2607,7 @@ fn finish_line<F: Fonts + Drop>(
             Piece::Text { owner, a: ta, b: tb, .. } => {
                 let s = ctx.style(owner).clone();
                 let m = style_metrics(ctx.fonts, &s);
-                let (a, d) = leading_box(&m, &s);
+                let (a, d) = glyph_extent(ctx, ifc, &s, ta, tb, leading_box(&m, &s));
                 if within.is_some() {
                     if !quirks || has_visible(ifc, ta, tb) {
                         extend(&mut subtrees, within, parent_shift, a, d);
@@ -1943,19 +2740,35 @@ fn finish_line<F: Fonts + Drop>(
                 // right edge.
                 let odd = ifc.level(a) % 2 == 1;
                 let mut pen: Vec<i32> = Vec::new();
+                // The spacing each code point takes after its glyphs in logical order, word-spacing and
+                // justification's: right to left, it lies left of them.
+                let mut spacing_after: Vec<i32> = Vec::new();
+                let ws = s.word_spacing.or_zero(Some(s.font_size)) as i64;
                 let mut acc: i64 = px as i64;
                 let mut j = a;
                 while j < b {
                     pen.push(geom::clamp(acc));
-                    acc = acc.saturating_add(ifc.adv(j) as i64);
-                    if align == 3 && ifc.ch(j) == 0x20 && j + 1 < b {
+                    let mut after_glyphs: i64 = if is_word_separator(ifc.ch(j)) { ws } else { 0 };
+                    let trim_end = match trimmed {
+                        Some((t, g)) => if t == j { g } else { 0 },
+                        None => 0,
+                    };
+                    let trim_start = match trimmed_start {
+                        Some((t, g)) => if t == j { g } else { 0 },
+                        None => 0,
+                    };
+                    acc = acc.saturating_add(ifc.adv(j) as i64).saturating_sub(trim_end as i64).saturating_sub(trim_start as i64);
+                    if align == 3 && justifies_after(ifc, j, after_tab, solid_end) && gaps > 0 {
                         let add = per_gap.saturating_add(if rem_gap > 0 { 1 } else { 0 });
                         if rem_gap > 0 {
                             rem_gap -= 1;
                         }
                         acc = acc.saturating_add(add);
                         extra_x = extra_x.saturating_add(add);
+                        after_glyphs = after_glyphs.saturating_add(add);
                     }
+                    // What the line's end trims of the code point's advance is trimmed of its spacing first.
+                    spacing_after.push(geom::clamp(geom::max_i64(after_glyphs.saturating_sub(trim_end as i64), 0)));
                     j += 1;
                 }
                 if odd {
@@ -1980,7 +2793,19 @@ fn finish_line<F: Fonts + Drop>(
                             within = 0;
                             last_index = gl.index;
                         }
-                        let p = (geom::at(&pen, gl.index - a) as i64).saturating_add(within).saturating_add(gl.glyph.x_offset as i64);
+                        // The glyphs start after the letter-spacing on the unit's left: its half before it, or right
+                        // to left after it, unless the line's start took it.
+                        let left_half = if odd { geom::at(&ifc.after, gl.index) } else { geom::at(&ifc.before, gl.index) };
+                        let taken = match trimmed_start {
+                            Some((t, g)) => if t == gl.index { g } else { 0 },
+                            None => 0,
+                        };
+                        let spacing_left = if odd { geom::at(&spacing_after, gl.index - a) } else { 0 };
+                        let p = (geom::at(&pen, gl.index - a) as i64)
+                            .saturating_add(geom::sub(left_half, taken) as i64)
+                            .saturating_add(spacing_left as i64)
+                            .saturating_add(within)
+                            .saturating_add(gl.glyph.x_offset as i64);
                         glyphs.push(PlacedGlyph {
                             face: gl.face,
                             size: gl.size,
@@ -2007,11 +2832,18 @@ fn finish_line<F: Fonts + Drop>(
                 items.push(LineItem::Text(ctx.out.runs.len()));
                 ctx.out.runs.push(run);
             }
-            Piece::Atomic { id, x, .. } => {
+            Piece::Atomic { id, at, x, .. } => {
                 let ab = atomic_box(ctx, id);
                 let (mx, my) = (ab.x0, ab.y0);
                 let (_, base) = atomic_extent(ctx, id);
-                let target_x = line_x(x0, x, extra_x);
+                // Its box starts after the letter-spacing on its left (CSS Text 3 §8.2), unless the line's start
+                // took it.
+                let left_half = if ifc.level(at) % 2 == 1 { geom::at(&ifc.after, at) } else { geom::at(&ifc.before, at) };
+                let taken = match trimmed_start {
+                    Some((t, g)) => if t == at { g } else { 0 },
+                    None => 0,
+                };
+                let target_x = geom::add(line_x(x0, x, extra_x), geom::sub(left_half, taken));
                 let target_y = geom::sub(geom::add(baseline, sh), base);
                 ctx.shift(id, geom::sub(target_x, mx), geom::sub(target_y, my), depth + 1);
                 // Placed where it would be unpositioned, a relatively positioned atomic inline then moves by its
@@ -2047,14 +2879,16 @@ fn finish_line<F: Fonts + Drop>(
         }
         i += 1;
     }
-    // Inline boxes still open continue on the next line.
+    // Inline boxes still open continue on the next line: this line holds a box's content from its start edge to
+    // the line's end, which is the line's left for a right-to-left box.
     let line_end = line_x(x0, used, extra_x);
     let mut k = open.len();
     while k > 0 {
         k -= 1;
         if let Some(&(id, start, osh)) = open.get(k) {
             let off = inline_offset(ctx, id, cb);
-            fragment(ctx, id, start, line_end, baseline, osh, false, off);
+            let (from, to) = if ctx.style(id).rtl { (x0, start) } else { (start, line_end) };
+            fragment(ctx, id, from, to, baseline, osh, false, off);
         }
     }
     // An absolutely positioned box's static position (CSS 2 §10.3.7): an originally inline-level one where it
@@ -2251,6 +3085,85 @@ fn shift_for(v: &VerticalAlign, parent: i32, pm: &Metrics, parent_size: i32, _m:
             (geom::sub(parent, up), None)
         }
     }
+}
+
+/// Whether `c` is a word-separator character (CSS Text 3 §7.1): what word-spacing widens and justification
+/// stretches.
+fn is_word_separator(c: u32) -> bool {
+    c == 0x20 || c == 0xA0 || c == 0x1361 || c == 0x10100 || c == 0x10101 || c == 0x1039F || c == 0x1091F
+}
+
+/// Whether a justification opportunity follows code point `j` of a line whose content ends before `solid_end`
+/// (CSS Text 3 §7.3). Under text-justify auto, which leaves the method to the user agent, Flint expands at word
+/// separators and between a CJK unit and the unit beside it, as CSS Text 3's example of a universal compromise
+/// does; and, so that tab stops still line up, at none before the line's last preserved tab, which ends before
+/// `after_tab`.
+fn justifies_after(ifc: &Ifc, j: usize, after_tab: usize, solid_end: usize) -> bool {
+    if j < after_tab {
+        return false;
+    }
+    let c = ifc.ch(j);
+    if is_word_separator(c) {
+        return j < solid_end;
+    }
+    let next = j.saturating_add(1);
+    if next >= solid_end || !is_unit_at(ifc, next) {
+        return false;
+    }
+    let n = ifc.ch(next);
+    !is_word_separator(n) && (is_cjk(c) || is_cjk(n))
+}
+
+/// Whether `c` is a CJK character for justification: East Asian Width F, W or H, but Hangul, which separates words
+/// with spaces.
+fn is_cjk(c: u32) -> bool {
+    transform::is_east_asian_wide(c) && !transform::is_hangul(c)
+}
+
+/// The paragraph index just past the last preserved tab of a line of `pieces`; 0 if it has none.
+fn line_after_tab(ifc: &Ifc, pieces: &[Piece]) -> usize {
+    let mut after: usize = 0;
+    for p in pieces.iter() {
+        if let Piece::Text { a, b, .. } = *p {
+            let mut i = a;
+            while i < b {
+                if ifc.ch(i) == 0x09 && i >= after {
+                    after = i.saturating_add(1);
+                }
+                i += 1;
+            }
+        }
+    }
+    after
+}
+
+/// The paragraph index just past the last content of a line of `pieces`, in logical order: of its last code point
+/// that is not white space ending the line, or of its last atomic inline; 0 if it has neither.
+fn line_content_end(ifc: &Ifc, pieces: &[Piece]) -> usize {
+    let mut end: usize = 0;
+    for p in pieces.iter() {
+        match *p {
+            Piece::Text { a, b, .. } => {
+                let mut i = b;
+                while i > a {
+                    i -= 1;
+                    if !is_line_end_space(ifc, i) {
+                        if i >= end {
+                            end = i.saturating_add(1);
+                        }
+                        break;
+                    }
+                }
+            }
+            Piece::Atomic { at, .. } => {
+                if at >= end {
+                    end = at.saturating_add(1);
+                }
+            }
+            Piece::Open { .. } | Piece::Close { .. } => {}
+        }
+    }
+    end
 }
 
 /// Whether code point `i` is white space that UAX #9 L1 gives the paragraph's level at a line's end: a space,
@@ -2575,10 +3488,14 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         collapsible: Vec::new(),
         breaks: Vec::new(),
         glyphs: Vec::new(),
+        glyph_face: Vec::new(),
         levels: Vec::new(),
         hangs: Vec::new(),
         paragraphs: Vec::new(),
         tabs: Vec::new(),
+        segment: Vec::new(),
+        before: Vec::new(),
+        after: Vec::new(),
     };
     let mut last_space = true;
     let cs = ctx.style(id).clone();
@@ -2590,6 +3507,8 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     for &c in closing.iter() {
         push_char(&mut ifc, c, id, false);
     }
+    transform_segment_breaks(ctx, &mut ifc);
+    transform_text(ctx, &mut ifc);
     resolve_levels(ctx, &mut ifc, &cs);
     shape(ctx, &mut ifc, &cs);
     let mut min: i64 = 0;
@@ -2598,6 +3517,13 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     let mut line: i64 = 0;
     let mut piece: i64 = 0;
     let mut piece_trailing: i64 = 0;
+    // The letter-spacing after the last unit that does not hang, which a line's or a piece's end does not take
+    // (CSS Text 3 §8.2), whatever inline box edges close after it, as finish_line trims it.
+    let mut end_gap: i64 = 0;
+    // The letter-spacing before the first unit of the current line and of the current piece, which their starts
+    // do not take either; none until a unit or a preserved tab.
+    let mut line_lead: Option<i64> = None;
+    let mut piece_lead: Option<i64> = None;
     // The white space that ends the current piece and hangs where a line wraps there, which the min-content size
     // does not count (CSS Text 3 §8.1): collapsible spaces, and those pre-wrap preserves.
     let mut piece_hang: i64 = 0;
@@ -2605,31 +3531,54 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
     // there, below the others (CSS 2 §9.5.2), so it adds to the line's width only with the floats of its row.
     let mut left: i64 = 0;
     let mut right: i64 = 0;
-    let indent = if indents(ctx, id) { ctx.style(id).text_indent.or_zero(Some(0)) as i64 } else { 0 };
+    // text-indent (CSS Text 3 §6.1): the first line's, and that of each line after a forced break, which each-line
+    // indents and hanging inverts.
+    let indent_style = ctx.style(id).clone();
+    let full = indent_style.text_indent.or_zero(Some(0)) as i64;
+    let first_starts = indents(ctx, id) || indent_style.text_indent_each_line;
+    let indent = if first_starts != indent_style.text_indent_hanging { full } else { 0 };
+    let indent_after = if indent_style.text_indent_each_line != indent_style.text_indent_hanging { full } else { 0 };
     line = line.saturating_add(indent);
     piece = piece.saturating_add(indent);
     let items = ifc.items.clone();
     for it in items.iter() {
         match *it {
-            Item::Text { start, end, .. } => {
+            Item::Text { owner, start, end } => {
+                // overflow-wrap: anywhere's opportunities count for min-content (CSS Text 3 §5.5), between
+                // grapheme clusters.
+                let anywhere = match ctx.style(owner).overflow_wrap {
+                    OverflowWrap::Anywhere => true,
+                    _ => false,
+                };
                 let mut i = start;
                 while i < end {
-                    match ifc.brk(i) {
+                    let brk = match ifc.brk(i) {
+                        Break::None => {
+                            if anywhere && !transform::continues_cluster(&ifc.text, i) { Break::Allowed } else { Break::None }
+                        }
+                        b => b,
+                    };
+                    match brk {
                         Break::Mandatory => {
-                            max = max.max(line.saturating_sub(piece_trailing).saturating_add(left).saturating_add(right));
-                            min = min.max(piece.saturating_sub(piece_hang));
+                            max = max.max(line.saturating_sub(piece_trailing).saturating_sub(end_gap).saturating_sub(lead_of(line_lead)).max(0).saturating_add(left).saturating_add(right));
+                            min = min.max(piece.saturating_sub(piece_hang).saturating_sub(end_gap).saturating_sub(lead_of(piece_lead)).max(0));
                             left = 0;
                             right = 0;
-                            line = 0;
-                            piece = 0;
+                            line = indent_after;
+                            piece = indent_after;
                             piece_trailing = 0;
                             piece_hang = 0;
+                            end_gap = 0;
+                            line_lead = None;
+                            piece_lead = None;
                         }
                         Break::Allowed => {
-                            min = min.max(piece.saturating_sub(piece_hang));
+                            min = min.max(piece.saturating_sub(piece_hang).saturating_sub(end_gap).saturating_sub(lead_of(piece_lead)).max(0));
                             piece = 0;
-                            piece_trailing = 0;
+                            // The max-content line's trailing white space runs on across break opportunities: only
+                            // content after it ends it.
                             piece_hang = 0;
+                            piece_lead = None;
                         }
                         Break::None => {}
                     }
@@ -2643,12 +3592,39 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                     if ifc.is_collapsible(i) {
                         piece_trailing = piece_trailing.saturating_add(a);
                         piece_hang = piece_hang.saturating_add(a_piece);
+                    } else if ifc.ch(i) == 0x0A {
+                        // A preserved segment break takes no room and ends the line: the white space before it
+                        // is still at the line's end.
                     } else if ifc.hangs_at(i) {
-                        piece_trailing = 0;
+                        // A glyph that hangs unconditionally (other space separators where white space collapses)
+                        // counts for neither intrinsic size; one that hangs conditionally (pre-wrap's preserved
+                        // white space) for the max-content size (CSS Text 3 §4.1.3, "hang", "conditionally hang").
+                        let unconditional = match ifc.owner.get(i) {
+                            Some(o) => ctx.style(*o).white_space.collapse,
+                            None => false,
+                        };
+                        piece_trailing = if unconditional { piece_trailing.saturating_add(a) } else { 0 };
                         piece_hang = piece_hang.saturating_add(a_piece);
                     } else {
                         piece_trailing = 0;
                         piece_hang = 0;
+                        // What is no unit (a segment break, the rest of a cluster, a format character)
+                        // leaves the spacing of the unit before it at the end.
+                        let c = ifc.ch(i);
+                        let unit = is_unit_at(&ifc, i);
+                        if unit {
+                            end_gap = geom::at(&ifc.after, i) as i64;
+                        } else if c == 0x09 {
+                            end_gap = 0;
+                        }
+                        // The first unit or preserved tab of the line and of the piece.
+                        let lead = if unit { Some(geom::at(&ifc.before, i) as i64) } else if c == 0x09 { Some(0) } else { None };
+                        if line_lead.is_none() {
+                            line_lead = lead;
+                        }
+                        if piece_lead.is_none() {
+                            piece_lead = lead;
+                        }
                     }
                     i += 1;
                 }
@@ -2666,28 +3642,43 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
             Item::Atomic { id: a, at } => {
                 if at < ifc.breaks.len() {
                     if let Break::Allowed = ifc.brk(at) {
-                        min = min.max(piece.saturating_sub(piece_hang));
+                        min = min.max(piece.saturating_sub(piece_hang).saturating_sub(end_gap).saturating_sub(lead_of(piece_lead)).max(0));
                         piece = 0;
                         piece_trailing = 0;
                         piece_hang = 0;
+                        piece_lead = None;
                     }
                 }
                 let (amin, amax) = crate::intrinsic::outer(ctx, a, depth + 1);
-                line = line.saturating_add(amax as i64);
-                min = min.max(piece.saturating_add(amin as i64));
-                piece = 0;
+                let gap_before = geom::at(&ifc.before, at) as i64;
+                let gap = geom::at(&ifc.after, at) as i64;
+                if line_lead.is_none() {
+                    line_lead = Some(gap_before);
+                }
+                if piece_lead.is_none() {
+                    piece_lead = Some(gap_before);
+                }
+                line = line.saturating_add(gap_before).saturating_add(amax as i64).saturating_add(gap);
+                // Its min-content contribution is a piece of its own unless no opportunity follows it.
+                min = min.max(piece.saturating_add(gap_before).saturating_add(amin as i64).saturating_sub(lead_of(piece_lead)));
+                piece = gap;
+                piece_lead = Some(0);
                 piece_trailing = 0;
                 piece_hang = 0;
+                end_gap = gap;
             }
             Item::Break { .. } => {
-                max = max.max(line.saturating_sub(piece_trailing).saturating_add(left).saturating_add(right));
-                min = min.max(piece.saturating_sub(piece_hang));
+                max = max.max(line.saturating_sub(piece_trailing).saturating_sub(end_gap).saturating_sub(lead_of(line_lead)).max(0).saturating_add(left).saturating_add(right));
+                min = min.max(piece.saturating_sub(piece_hang).saturating_sub(end_gap).saturating_sub(lead_of(piece_lead)).max(0));
                 left = 0;
                 right = 0;
-                line = 0;
-                piece = 0;
+                line = indent_after;
+                piece = indent_after;
                 piece_trailing = 0;
                 piece_hang = 0;
+                end_gap = 0;
+                line_lead = None;
+                piece_lead = None;
             }
             Item::Float(f) => {
                 let (fmin, fmax) = crate::intrinsic::outer(ctx, f, depth + 1);
@@ -2716,7 +3707,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
             Item::Abs(_) => {}
         }
     }
-    max = max.max(line.saturating_sub(piece_trailing).saturating_add(left).saturating_add(right));
-    min = min.max(piece.saturating_sub(piece_hang));
+    max = max.max(line.saturating_sub(piece_trailing).saturating_sub(end_gap).saturating_sub(lead_of(line_lead)).max(0).saturating_add(left).saturating_add(right));
+    min = min.max(piece.saturating_sub(piece_hang).saturating_sub(end_gap).saturating_sub(lead_of(piece_lead)).max(0));
     (geom::clamp(min), geom::clamp(max.max(min)))
 }

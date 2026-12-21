@@ -27,7 +27,7 @@ sys.path.insert(0, HERE)
 import png  # noqa: E402
 
 # The folders whose NAME.html pages the runner renders.
-PAGE_FOLDERS = ("flow",)
+PAGE_FOLDERS = ("flow", "text")
 
 
 def fail(message):

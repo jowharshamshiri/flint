@@ -96,6 +96,28 @@ the metric layout uses and what the standards make of it (`uses`), and the metri
 generation fails if the case is not in the snapshot. A case is named only once Flint's rendering of it has been
 shown to be what the standards give for the bundled face's metrics.
 
+A rule with `linguistic_analysis` matches the one case it names: a case whose expectation needs a language's
+phrase analysis, which a standard frozen in `deps.lock` makes a should with a required fallback that Flint takes.
+The rule names and quotes the section (`sections`, `quote`) and says what the case needs (`needs`); generation
+fails if the case is not in the snapshot. Flint freezes no phrase model: it renders `word-break: auto-phrase` as
+`normal`, as CSS Text 4 requires of a user agent that detects no phrase boundaries.
+
+A rule with `bundled_font_coverage` matches the one case it names: a case that needs glyphs of a script none of the
+bundled Noto Sans, Serif and Mono faces covers, and whose layout rests on their metrics. The rule names the script
+(`script`) and the metric the case assumes (`assumes`), and gives the case's SHA-256 (`case_sha256`); generation
+fails if the case's file differs. A case is named only once its rendering shows .notdef glyphs deciding it, and
+`tests/profiles/wpt/font_coverage.py` names the code points that neither the bundled faces nor the TrueType,
+OpenType or WOFF fonts its pages load map; or, with `--generic`, those that a generic family's bundled faces do not
+map, for a case that assumes that generic covers its text.
+
+A rule with `ua_defined` matches the one case it names: a case that rests on behaviour a standard frozen in
+`deps.lock` leaves to the user agent, and expects a choice Flint does not make. The rule names and quotes the section
+(`sections`, `quote`), says what the case relies on (`relies_on`) and gives the case's SHA-256 (`case_sha256`).
+
+A rule with `outside_profile` matches the one case it names: a case that needs a feature outside the profile which no
+declaration of it names, such as ruby given by its elements. The rule says what the case needs (`needs`) and gives
+the case's SHA-256 (`case_sha256`).
+
 ### Gates
 
 A rules file lists its gates in order; a case runs at the first that takes it, and the last takes every case left.
@@ -241,7 +263,7 @@ another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/`
 CSS animations and transitions to `paint`. One more, by its id, sends
 `/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` to `layout`: it matches its reference only with
 classic scrollbars, a root scrollbar covering what it draws at 100vw as a div's scrollbar does in the reference.
-Eight more, each by its id, go to the area whose feature decides them, since their flow layout is exact:
+Ten more, each by its id, go to the area whose feature decides them, since their flow or text layout is exact:
 
 | Case | Gate | Feature it needs |
 |---|---|---|
@@ -253,8 +275,12 @@ Eight more, each by its id, go to the area whose feature decides them, since the
 | `/css/CSS2/positioning/auto-position-rtl-child-viewport-scrollbar.html` | `layout` | Overflow and scrolling: the viewport's classic scrollbars narrow the containing block |
 | `/css/css-tables/table-cell-overflow-auto.html` | `layout` | Overflow and scrolling: a table cell's horizontal scrollbar takes room from the cell |
 | `/css/css-sizing/stretch/positioned-non-replaced-1.html` | `layout` | Stretch sizing: an absolutely positioned box's `width` and `height: stretch` |
+| `/css/css-text/white-space/white-space-intrinsic-size-024.html` | `layout` | Replaced elements: an `img` with no `src`, which represents nothing, has a natural size of 0×0 |
+| `/css/css-text/white-space/white-space-intrinsic-size-025.html` | `layout` | The same |
 
-`flow` then holds only the cases its own features decide.
+`flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
+too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
+container runs at `layout`, which lands on a tree that has both its layout and the text features.
 
 | Gate | Folders | What it needs |
 |---|---|---|
@@ -282,7 +308,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, units the css crate does not hold, and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
@@ -291,6 +317,9 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them in any engine, each named by an `unmatchable` rule (below) |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule (below) |
 | `open-issue-in-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation rests on behaviour a frozen standard leaves open with an issue, each named by an `open_issue` rule (below) |
+| `linguistic-analysis` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that need a language's phrase analysis, which CSS Text 4 makes a should with `normal` as the required fallback, each named by a `linguistic_analysis` rule (below) |
+| `bundled-font-coverage` | §2, §5: bundled sans/serif/monospace fonts, the bundled Noto Sans/Serif/Mono | Cases that need glyphs of a script the bundled faces do not cover, whose layout rests on those glyphs' metrics: Flint draws .notdef, whose advance is not the script's. Each is named by a `bundled_font_coverage` rule with the script and the metric it assumes |
+| `ua-defined` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that rest on behaviour a frozen standard leaves to the user agent and expect a choice Flint does not make, each named by a `ua_defined` rule quoting the section |
 
 The cases a frozen standard contradicts:
 
@@ -307,6 +336,7 @@ The reftests whose linked reference cannot match them, with what each renders (y
 | `/css/CSS2/css21-errata/s-11-1-1b-003.html` | `s-11-1-1b-001-ref.html` | nothing below y 58.79: a 5px table box, the div at y 38.79–58.79 | the black square at y 63.79–83.79, below a caption with a 10px bottom margin that the case does not have |
 | `/css/CSS2/css21-errata/s-11-1-1b-004.html` | `s-11-1-1b-001-ref.html` | the same as 003, with `overflow:scroll` | the same as for 003 |
 | `/css/css-tables/baseline-empty-cell-001.html` | `baseline-empty-cell-ref.html` | the empty second cell 3px wide | the second cell 7.15px wide: its `&nbsp;` keeps 4.15px of min-content, as CSS Tables 3's outer min-content width of a cell, max(min-width, min-content width), is not narrowed by its `max-width:0` |
+| `/css/css-text/letter-spacing/letter-spacing-202.html` | `reference/letter-spacing-202-ref.html` | a float 60px wide: letter-spacing 1em puts 1em between the two x of its second line, a plain xx | the same float without letter-spacing, 40px wide: only a rendering that ignores letter-spacing gives it |
 
 The cases a frozen standard's normative text contradicts:
 
@@ -317,6 +347,27 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-tables/fixed-layout-calc-width-001.html` | The same text; the `<wpt>` block of #distributing-width-to-columns lists this case, while #width-distribution-in-fixed-mode's text gives the two-column rule | the `<col>` of width `calc(20% + 80px)` in the 200px fixed-mode table sized as `width: auto`, its cells 100px and 100px | 120px and 80px: a 20% column and an 80px column, the auto column taking the 80px left |
 | `/css/css-tables/fixed-table-layout-collapsed-border-rtl-001.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Cells ignore their border and padding size if their width is a percentage ('box-sizing' is ignored)" | the `width: 50%` cell of the 100px fixed-mode table 75px wide, its 50% with its two 12.5px collapsed half-borders, leaving the auto columns 12.5px each | 50px, 25px and 25px: the 50% column takes 50px whatever its borders, and the auto columns share the rest |
 | `/css/css-tables/collapsed-border-large-rowgroup-001.html` | CSS Tables 3 #dimensioning-the-row-column-grid--step1 applies the HTML table formatting algorithm, whose processing of rows raises yheight to ycurrent+rowspan and whose ending of a row group adds rows up to yheight; #dimensioning-the-row-column-grid--step2 merges a track only if "both the said track and the previous one are spanned by the exact same set of cells"; #missing-cells-fixup fills only "table-row" boxes | its tbody's one row, B's `rowspan=2` clamped to it, so the table's 8px cyan bottom border wins under A | a second row with no row box that only B spans, so A's 4px black bottom border lies between the rows, black at x 8–31, y 40–47 where the reference is cyan |
+| `/css/css-text/text-transform/text-transform-upperlower-016.html` | CSS Text 3 #text-transform-mapping: "The UA must use the full case mappings for Unicode characters, including any conditional casing rules" | uppercase's simple mappings of the Greek letters with ypogegrammeni: U+1F80 to U+1F88, U+1F88 kept | SpecialCasing.txt's full mappings: U+1F80 and U+1F88 to U+1F08 U+0399, a capital and a capital iota |
+| `/css/css-text/text-transform/text-transform-capitalize-007.html` | CSS Text 3 #valdef-text-transform-capitalize: "Puts the first typographic letter unit of each word, if lowercase, in titlecase" | the uppercase digraphs that start words titlecased: DŽ (U+01C4) to Dž, and likewise LJ, NJ and DZ | those words unchanged: U+01C4, U+01C7, U+01CA and U+01F1 are uppercase (Lu), not lowercase |
+| `/css/css-text/text-transform/text-transform-multiple-001.html` | CSS Text 3 #text-transform-order: "full-width only transforms spaces (U+0020) to U+3000 IDEOGRAPHIC SPACE within preserved white space" | under `white-space: normal`, its full-width lines' collapsible spaces as U+3000 | those spaces U+0020: `normal` collapses them, so they are not preserved white space |
+| `/css/css-text/word-break/word-break-keep-all-001.html` | CSS Text 3 #valdef-word-break-keep-all: keep-all suppresses "implicit soft wrap opportunities between typographic letter units (or other typographic character units belonging to the NU, AL, AI, or ID Unicode line breaking classes)", letters being "the Letter or Number general categories"; "Otherwise this option is equivalent to normal" | no break before the fullwidth （ nor after ） inside 「往復切符（普通席）は、 | normal's opportunities beside the brackets, OP and CP punctuation of no class keep-all names |
+| `/css/css-text/word-break/word-break-keep-all-002.html` | The same | no break before ( nor after ) inside 표(일반석)는 | the same |
+| `/css/css-text/letter-spacing/letter-spacing-nesting-001.html` | CSS Text 3 #letter-spacing-property: "Letter-spacing is applied to each typographic character unit by inserting half of the additional spacing on each side; except it is not applied at the beginning or end of a line." | spacing only between the span's two letters, 1ch: the last letter under 5 | half of 1ch on each side of each of the span's letters, 2ch: under 6 |
+| `/css/css-text/letter-spacing/letter-spacing-nesting-002.html` | The same | no spacing for a span of one letter: the last letter under 3 | half of 1ch on each side of it, 1ch: under 4 |
+| `/css/css-text/tab-size/tab-size-integer-004.html` | The same | the X after the tab, in a span with letter-spacing 5px, where the reference's X stands with none: no spacing before it | half of 5px before the X, which does not start the line: 2.5px right of the reference's |
+| `/css/css-text/text-align/text-align-match-parent-05.html` | CSS Text 3 #valdef-text-align-match-parent, #text-align-last-property, #text-align-all-property | the last line right-aligned as the rtl parent's start, through text-align-last: match-parent | match-parent computes to the parent's auto, so the last line follows text-align-all: left |
+| `/css/css-fonts/separators.html` | CSS Text 3 #unicode-forced-breaks | V U+2028 O and V U+2029 O on one line, each separator drawn as a space | U+2028 and U+2029 are BK, forced line breaks: V and O on two lines |
+| `/css/css-text/line-breaking/line-breaking-022.html` | HTML #numeric-character-reference-end-state | a forced break after &#x0085;, as NEL | HTML's table turns &#x0085; into U+2026, so no NL reaches CSS: 5, the ellipsis and 6 on one line |
+| `/css/css-text/letter-spacing/letter-spacing-bidi-001.html` | The same | no spacing for the span's two letters, which reordering separates: the last letter under 4 | half of 1ch on each side of each after reordering, that at the line's end aside: 1.5ch |
+| `/css/css-text/letter-spacing/letter-spacing-203.html` | The same | spacing between two characters from their closest mutual ancestor: 1em between two spans of letter-spacing 0 in a p of 1em | each letter's own halves: none between the spans' letters |
+| `/css/css-text/letter-spacing/letter-spacing-206.html` | The same | 203's model again, also under nowrap and in min- and max-content sizes | each letter's own halves, in the line and the intrinsic sizes |
+| `/css/css-text/letter-spacing/letter-spacing-205.html` | The same | two empty bordered spans between A and D flush after A, all the spacing after them | A's half, the spans, D's half: the spans after A's half |
+| `/css/css-text/letter-spacing/letter-spacing-trim-end-010.html` | The same | 10px between a space and the zero-size span of letter-spacing 0 after it | the space's 5px half and the span letter's 0: 5px |
+| `/css/css-text/letter-spacing/letter-spacing-cursive-002.html` | The same, and #cursive-tracking: a UA that cannot elongate a cursive script "must not apply spacing between any pair of that script's typographic letter units at all (effectively treating each word as a single typographic letter unit for the purpose of letter-spacing)" | 1em extra at the space between two Arabic words | each word and the space units of 1em: 1em on each side of the space, 2em |
+| `/css/css-text/letter-spacing/letter-spacing-bidi-002.html` | The same | no spacing at the boundary of a bidi-split span: its assert, spacing "comes from their common ancestor" | the span's first letter's own half on its left |
+
+In each of the CSS Text cases among these, the section's `<wpt>` block indexes the case, and the section's normative
+text governs.
 
 The cases whose expectation rests on behaviour a frozen standard leaves open:
 
@@ -331,12 +382,85 @@ it:
 |---|---|---|
 | `/css/css-tables/auto-layout-calc-width-001.html` | `page` | It expects a `<col>` of width `calc(20% + 80px)` in a 200px auto-mode table sized as `width: auto` (cells 100px and 100px); CSS Tables 3 counts no percentage-plus-length width as auto, and makes such a column constrained (#computing-column-measures) |
 
+The cases that need a language's phrase analysis, each `word-break: auto-phrase` in Japanese text (`lang=ja`), under
+CSS Text 4 #valdef-word-break-auto-phrase: "If the content language of the element is unknown, or if the user agent
+does not know how to detect phrase boundaries for that particular language, this value must behave as normal.
+Otherwise, the user agent should detect phrase boundaries and suppress soft wrap opportunities within each phrase."
+
+| Case | What it needs |
+|---|---|
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-001.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-003.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-004.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-005.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-intrinsic-001.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-overflow-001.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-wbr-nobr-001.html` | Japanese phrase boundaries |
+| `/css/css-text/word-break/auto-phrase/word-break-auto-phrase-wbr-nobr-002.html` | Japanese phrase boundaries |
+
 The cases that assume a default font's metrics other than the bundled face's:
 
 | Case | Bundled face | Metric layout uses | Metric the case assumes |
 |---|---|---|---|
 | `/css/css-text/tab-size/tab-size-inheritance-001.html` | Noto Sans Mono Regular, the generic monospace | Ascent 1.069 em, descent 0.293 em, no line gap: at 20px CSS 2 §10.8.1 puts the 20px inline-block that sits on the baseline 1.38px below the line's top | A monospace ascent under 1 em (DejaVu Sans Mono's 0.928 em), which puts the inline-block at the line's top |
+| `/css/css-text/text-transform/text-transform-upperlower-006.html` | Noto Sans Regular, the generic sans-serif (the case's webfont DoulosSIL-R.woff is absent from the snapshot) | Its ccmp draws the lowercased U+0130, i and U+0307, as the dotless i (glyph 1768) and a combining dot centred on its advance (glyph 2663 at x −165 of 330, 1/64 px at 20px): about half a pixel left of the plain i's (glyph 76) own dot | A face whose combining dot over the dotless i lands where its i draws its dot |
+| `/css/css-text/white-space/trailing-other-space-separators-001.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
+| `/css/css-text/white-space/trailing-other-space-separators-003.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
+| `/css/css-text/white-space/trailing-other-space-separators-004.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
 | `/css/css-text/tab-size/tab-size-spacing-001.html` | Noto Serif Regular, the initial serif | A '0' of 0.559 em: at 16px the red guard's `8ch` is 71.55px, which puts it 177.6px to 193.6px, past the green square the tab places at 166.4px to 186.4px | A serif '0' of 0.47 em to 0.5 em (Times New Roman's 0.5 em), which hides the guard under the green square |
+
+The cases that need a script the bundled fonts do not cover:
+
+| Case | Script | Metric the case assumes |
+|---|---|---|
+| `/css/css-text/word-break/word-break-keep-all-005.html` | Han | 字 1em wide, so that 字字　字字 in a 4em box wraps into two lines of two |
+| `/css/css-text/word-break/word-break-keep-all-006.html` | Han | The same, with 、 between the pairs |
+| `/css/css-text/word-break/word-break-keep-all-007.html` | Han | The same as 005, under pre-wrap |
+| `/css/css-text/word-break/word-break-keep-all-008.html` | Han | The same as 005, under break-spaces |
+| `/css/css-text/overflow-wrap/overflow-wrap-normal-keep-all-001.html` | Han: no bundled face maps U+6587 (font_coverage.py) | Ideographs 1em wide, which decide where keep-all and overflow-wrap wrap |
+| `/css/css-text/word-break/word-break-keep-all-003.html` | Thai: no bundled face maps U+0E01, U+0E02, U+0E04, U+0E0A, U+0E14, U+0E15 and 18 more (font_coverage.py) | Thai glyphs of a Thai font, whose widths decide where the line wraps |
+| `/css/css-fonts/font-variant-emoji-1.html` | Emoji: no bundled face maps U+263A (font_coverage.py) | A font with emoji presentation glyphs for U+263A, which the case compares |
+| `/css/css-fonts/matching/font-unicode-PUA-primary-font.html` | Private Use Area: no bundled face maps U+E0AD, U+E0AE, U+E0AF, U+E0B0, U+E0B1, U+E0C0 and 3 more (font_coverage.py) | A primary font with glyphs for the private-use code points, which the case matches by them |
+| `/css/css-fonts/size-adjust-unicode-range-system-fallback.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | An installed font that has あ, which system fallback draws at the element's size: with none, its missing glyph comes from the primary font, the size-adjusted Ahem |
+| `/css/css-text/i18n/css3-text-line-break-opclns-201.html` | Thai: no bundled face, nor the page's mplus-1p WOFF font, maps U+0E5B (font_coverage.py) | A Thai glyph for ๛ about 1em wide, so that the third 中 no longer fits and goes to the next line with it |
+| `/css/css-fonts/system-ui-ar.html` | Arabic: system-ui is the bundled Noto Sans, which maps none of U+0627 U+0633 U+0644 U+0645 (font_coverage.py --generic system-ui) | A system-ui face for the page's Arabic text, other than the page's own fallback (noto-naskh at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-ar-notref.html, and the two render identically (0 pixels differ) |
+| `/css/css-fonts/system-ui-ur.html` | Arabic: system-ui is the bundled Noto Sans, which maps none of U+0627 U+0633 U+0644 U+0645 (font_coverage.py --generic system-ui) | A system-ui face for the page's Arabic text, other than the page's own fallback (noto-naskh at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-ur-notref.html, and the two render identically (0 pixels differ) |
+| `/css/css-fonts/system-ui-ur-vs-ar.html` | Arabic: system-ui is the bundled Noto Sans, which maps none of U+0627 U+0633 U+0644 U+0645 (font_coverage.py --generic system-ui) | A system-ui face for the page's Arabic text, other than the page's own fallback (noto-naskh at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-ar.html, and the two render identically (0 pixels differ) |
+| `/css/css-fonts/system-ui-ja.html` | Han: system-ui is the bundled Noto Sans, which maps none of U+76F4 (font_coverage.py --generic system-ui) | A system-ui face for the page's Han text, other than the page's own fallback (mplus at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-ja-notref.html, and the two render identically (0 pixels differ) |
+| `/css/css-fonts/system-ui-zh.html` | Han: system-ui is the bundled Noto Sans, which maps none of U+76F4 (font_coverage.py --generic system-ui) | A system-ui face for the page's Han text, other than the page's own fallback (mplus at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-zh-notref.html, and the two render identically (0 pixels differ) |
+| `/css/css-fonts/system-ui-ja-vs-zh.html` | Han: system-ui is the bundled Noto Sans, which maps none of U+76F4 (font_coverage.py --generic system-ui) | A system-ui face for the page's Han text, other than the page's own fallback (mplus at 50%); with none, the text falls to that fallback, as in the mismatched system-ui-zh.html, and the two render identically (0 pixels differ) |
+| `/css/css-text/white-space/trailing-ideographic-space-001.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-002.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-004.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-005.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-010.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-026.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-027.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ideographic-space-028.html` | Hiragana: no bundled face maps U+3042 (font_coverage.py) | Glyphs 1em wide, so that the ideographic spaces after them reach or pass the line's end where the case wraps or hangs them |
+| `/css/css-text/white-space/trailing-ogham-001.html` | Ogham: no bundled face maps U+168B, U+168C, U+1690, U+1691, U+169B, U+169C (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/trailing-ogham-002.html` | Ogham: no bundled face maps U+168B, U+168C, U+1690, U+1691, U+169B, U+169C (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/trailing-ogham-003.html` | Ogham: no bundled face maps U+168B, U+168C, U+1690, U+1691, U+169B, U+169C (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/trailing-ogham-004.html` | Ogham: no bundled face maps U+168B, U+168C, U+1690, U+1691, U+169B, U+169C (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/trailing-ogham-006.html` | Ogham: no bundled face maps U+05D0, U+05D1, U+05D2, U+05D3, U+05D4, U+05D5 (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/trailing-ogham-007.html` | Ogham: no bundled face maps U+168B, U+168C, U+1690, U+1691, U+169B, U+169C (font_coverage.py) | Ogham glyphs, U+1680 a visible mark among them, of the widths the case's min-content box is sized to |
+| `/css/css-text/white-space/white-space-wrap-after-nowrap-001.html` | Han: no bundled face maps U+56FD (font_coverage.py) | Ideographs 1em wide, which decide where the line wraps after the nowrap span |
+| `/css/css-text/word-break/word-break-break-all-020.html` | Hiragana and full-width punctuation: no bundled face maps U+3042, U+3044, U+FF08, U+FF09 (font_coverage.py) | Glyphs 1em wide, which decide where break-all wraps |
+| `/css/css-text/word-break/word-break-manual-001.html` | Thai: no bundled face maps U+0E01, U+0E04, U+0E07, U+0E17, U+0E1E, U+0E21 and 9 more (font_coverage.py) | Thai glyphs of a Thai font, whose widths decide where the manual breaks wrap |
+| `/css/css-text/writing-system/writing-system-segment-break-001.html` | Katakana: no bundled face maps U+30A2, U+30A4, U+30BF, U+30CC, U+31F0 (font_coverage.py) | Katakana glyphs 1em wide, which test and reference place differently only through their advances |
+
+The cases that rest on behaviour a frozen standard leaves to the user agent:
+
+| Case | Frozen text | The case relies on |
+|---|---|---|
+| `/css/css-text/letter-spacing/letter-spacing-bengali-yaphala-001.html` | CSS Text 3 #characters: the UA "must use the extended grapheme cluster [...] as the basis for its typographic character unit. However, the UA should tailor the definitions as required by typographic tradition [...] Note: The rules for such tailorings are out of scope for CSS." | A Bengali tailoring that joins the yaphala after a vowel letter to it: 3 and 4 spacing opportunities where Flint's untailored extended grapheme clusters give 4 and 5 |
+| `/css/css-text/line-breaking/segment-break-transformation-punctuation-001.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Removing a segment break in Japanese between Japanese text and a Latin word or ASCII punctuation (Mozilla bug 1935148), where Flint's rules, the CSS Working Group's draft, keep a space beside a character of East Asian Width Na |
+| `/css/css-text/line-breaking/segment-break-transformation-punctuation-002.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Removing a segment break in Japanese between Latin letters and full-width punctuation such as U+FF5E and U+30FB (Mozilla bug 1941096), which the draft's rules keep as a space |
+| `/css/css-text/line-breaking/segment-break-transformation-punctuation-003.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Removing a segment break in Japanese between an English word and Japanese text, beside an ideographic space and full-width punctuation (Mozilla bug 1950321), which the draft's rules keep as a space |
+| `/css/css-text/line-breaking/segment-break-transformation-ignorable-1.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Looking past default-ignorable characters (variation selectors, a soft hyphen, U+200E) for the characters beside a segment break (Mozilla bug 1927458); the draft's rules take the characters immediately before and after it |
+| `/css/css-text/line-breaking/segment-break-transformation-currency-001.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Keeping a space beside currency symbols in Japanese (Mozilla bug 1940947): the draft's rules remove the segment breaks beside € (a symbol of width A next to a wide character in Japanese) and ₩ (width H) |
+
+`/css/css-text/letter-spacing/letter-spacing-212.html` is outside the profile by an `outside_profile` rule: it checks
+letter-spacing on `<ruby>` annotations, and ruby is outside it.
 
 Where a standard leaves a value to the user agent, Flint takes the one browsers share, so that pages and cases
 written against them hold:

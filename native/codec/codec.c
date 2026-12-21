@@ -18,9 +18,10 @@
 //   unloadFont {fontId}                           → font, forgetting a loaded font
 //   fontMetrics {fontId, size}                    → metrics, the font's metrics at a size
 //   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
-//   shapeText {fontId, size, codePoints, direction, language, features}
+//   shapeText {fontId, size, codePoints, before, after, direction, script, language, features}
 //                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
-//   rasterGlyph {fontId, glyphId, size, x}        → mask, one glyph's 8-bit coverage at a subpixel offset x/64
+//   rasterGlyph {fontId, glyphId, size, x}        → mask, one glyph's 8-bit coverage, its pen x/64 px right of a
+//                                                    pixel corner, its outline grid-fitted vertically
 //   bidiLevels {codePoints, direction}            → bidi, one paragraph's embedding levels (UAX #9, FriBidi)
 //
 // Lengths, sizes and positions are integers in 1/64 px (FreeType's 26.6), at 1 px per CSS px. A job whose bytes do
@@ -70,6 +71,7 @@ const char program_name[] = "flint-codec";
 #define MAX_CODE_POINTS 65536
 #define MAX_LANGUAGE 64
 #define MAX_FEATURES 64
+#define MAX_CONTEXT 16
 
 // ---------------------------------------------------------------------------------------------------------------
 // Replies.
@@ -178,9 +180,9 @@ static unsigned char *bytes_of(const struct json *object, const char *name, size
 }
 
 // A member that is an array of Unicode scalar values (to free), with at most MAX_CODE_POINTS of them.
-static uint32_t *code_points_of(const struct json *object, size_t *count) {
-  const struct json *array = json_member(object, "codePoints");
-  if (array == NULL || array->kind != JSON_ARRAY) malformed("codePoints is not an array");
+static uint32_t *code_points_named(const struct json *object, const char *name, size_t *count) {
+  const struct json *array = json_member(object, name);
+  if (array == NULL || array->kind != JSON_ARRAY) malformed("a list of code points is not an array");
   size_t n = 0;
   for (const struct json *v = array->first; v != NULL; v = v->next) n++;
   if (n > MAX_CODE_POINTS) return NULL;
@@ -190,12 +192,16 @@ static uint32_t *code_points_of(const struct json *object, size_t *count) {
   for (const struct json *v = array->first; v != NULL; v = v->next) {
     uint64_t c;
     if (!json_natural(v, 0x10ffff, &c) || (c >= 0xd800 && c <= 0xdfff)) {
-      malformed("codePoints holds what is not a Unicode scalar value");
+      malformed("a list of code points holds what is not a Unicode scalar value");
     }
     points[i++] = (uint32_t)c;
   }
   *count = n;
   return points;
+}
+
+static uint32_t *code_points_of(const struct json *object, size_t *count) {
+  return code_points_named(object, "codePoints", count);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -661,7 +667,8 @@ static hb_direction_t direction_of(const struct json *job, bool *ok) {
 }
 
 static void serve_shape_text(uint64_t id, const struct json *job) {
-  static const char *const names[] = {"fontId", "size", "codePoints", "direction", "language", "features", NULL};
+  static const char *const names[] = {"fontId", "size", "codePoints", "before", "after", "direction", "script",
+                                      "language", "features", NULL};
   only(job, names, "shapeText");
   // The OpenType features set over the whole run: each a four-character tag of U+20 to U+7E and a value.
   const struct json *feature_list = json_member(job, "features");
@@ -688,27 +695,55 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
   bool ok;
   hb_direction_t direction = direction_of(job, &ok);
   if (!ok) malformed("shapeText's direction is neither ltr nor rtl");
+  // The run's script: an ISO 15924 code, four ASCII letters.
+  size_t script_length;
+  const char *script_code = json_string(job, "script", &script_length);
+  if (script_code == NULL || script_length != 4) malformed("shapeText's script is not four letters");
+  for (size_t k = 0; k < 4; k++) {
+    unsigned char c = (unsigned char)script_code[k];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) malformed("shapeText's script is not four letters");
+  }
+  hb_script_t script = hb_script_from_string(script_code, 4);
   size_t language_length;
   const char *language = json_string(job, "language", &language_length);
   if (language == NULL || language_length > MAX_LANGUAGE) malformed("shapeText's language is not a short string");
-  size_t count;
+  size_t count, before_count, after_count;
   uint32_t *points = code_points_of(job, &count);
-  if (points == NULL) {
+  // The text around the run, which shapes it (joining forms, contextual lookups) but gives no glyphs: at most
+  // MAX_CONTEXT code points on each side.
+  uint32_t *before = code_points_named(job, "before", &before_count);
+  uint32_t *after = code_points_named(job, "after", &after_count);
+  if (points == NULL || before == NULL || after == NULL) {
+    free(points);
+    free(before);
+    free(after);
     send_error(id, "RESOURCE_LIMIT", "a run of more than 65536 code points");
     return;
   }
+  if (before_count > MAX_CONTEXT || after_count > MAX_CONTEXT) malformed("shapeText's context is longer than 16 code points");
   struct font *f;
   uint64_t size;
   if (!font_job(job, &f, &size, id)) {
     free(points);
+    free(before);
+    free(after);
     return;
   }
-  hb_buffer_t *buffer = hb_buffer_create();
-  hb_buffer_add_codepoints(buffer, points, (int)count, 0, (int)count);
+  size_t total = before_count + count + after_count;
+  uint32_t *all = malloc((total == 0 ? 1 : total) * sizeof *all);
+  if (all == NULL) quit(4, "out of memory");
+  memcpy(all, before, before_count * sizeof *all);
+  memcpy(all + before_count, points, count * sizeof *all);
+  memcpy(all + before_count + count, after, after_count * sizeof *all);
   free(points);
+  free(before);
+  free(after);
+  hb_buffer_t *buffer = hb_buffer_create();
+  hb_buffer_add_codepoints(buffer, all, (int)total, (unsigned)before_count, (int)count);
+  free(all);
   hb_buffer_set_direction(buffer, direction);
+  hb_buffer_set_script(buffer, script);
   if (language_length > 0) hb_buffer_set_language(buffer, hb_language_from_string(language, (int)language_length));
-  hb_buffer_guess_segment_properties(buffer);
   hb_shape(f->shaper, buffer, features, feature_count);
   unsigned n;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buffer, &n);
@@ -719,7 +754,7 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
     puts_text(&r, i == 0 ? "{\"glyphId\":\"" : ",{\"glyphId\":\"");
     put_u64(&r, info[i].codepoint);
     puts_text(&r, "\",\"cluster\":\"");
-    put_u64(&r, info[i].cluster);
+    put_u64(&r, info[i].cluster - before_count);
     puts_text(&r, "\",\"advance\":");
     put_i64(&r, position[i].x_advance);
     puts_text(&r, ",\"x\":");
@@ -747,7 +782,10 @@ static void serve_raster_glyph(uint64_t id, const struct json *job) {
     return;
   }
   FT_GlyphSlot slot = f->face->glyph;
-  if (FT_Load_Glyph(f->face, (FT_UInt)glyph, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0 ||
+  // Light hinting snaps the outline to the pixel grid vertically only (FreeType's FT_LOAD_TARGET_LIGHT), so that
+  // its horizontal edges meet the whole-pixel baseline paint draws from and the pixel-snapped boxes beside it;
+  // its advances stay HarfBuzz's.
+  if (FT_Load_Glyph(f->face, (FT_UInt)glyph, FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP) != 0 ||
       slot->format != FT_GLYPH_FORMAT_OUTLINE) {
     send_error(id, "UNSUPPORTED", "the glyph has no outline");
     return;

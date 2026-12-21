@@ -7,7 +7,7 @@
 use crate::block;
 use crate::frag::Layout;
 use crate::geom::{self, Rect};
-use crate::text::{Break, FaceId, Feature, Fonts, Glyph, GlyphMask, Metrics, Request};
+use crate::text::{Break, FaceId, Feature, Fonts, Glyph, GlyphMask, Metrics, Request, WordBreak};
 use crate::tree::{self, NoImages, Tree};
 use css::document::Computer;
 use css::text::Num;
@@ -34,20 +34,30 @@ fn first_strong_rtl(text: &[u32], from: usize) -> bool {
 }
 
 /// Fonts with Ahem's metrics: every code point one glyph, 1 em wide (a newline none), ascent 0.8 em, descent
-/// 0.2 em; breaks after spaces and around U+FFFC, and after a newline by force.
+/// 0.2 em; breaks after spaces and around U+FFFC, and by force after a newline and UAX #14's other BK and NL
+/// characters, and after a zero width space. U+E100 to U+E1FF come from a second face, a fallback, of ascent 1 em
+/// and descent 0.5 em.
 #[derive(Drop)]
 struct AhemFonts;
 
 impl Fonts for AhemFonts {
-    fn select(&mut self, _request: &Request, _c: u32) -> FaceId {
+    fn select(&mut self, _request: &Request, cluster: &[u32]) -> (FaceId, usize) {
+        let tall = match cluster.first() {
+            Some(c) => *c >= 0xE100 && *c <= 0xE1FF,
+            None => false,
+        };
+        (FaceId(if tall { 1 } else { 0 }), cluster.len())
+    }
+
+    fn first_available(&mut self, _request: &Request) -> FaceId {
         FaceId(0)
     }
 
-    fn metrics(&mut self, _face: FaceId, size: i32) -> Metrics {
-        let ascent = size.saturating_mul(4) / 5;
+    fn metrics(&mut self, face: FaceId, size: i32) -> Metrics {
+        let ascent = if face.0 == 1 { size } else { size.saturating_mul(4) / 5 };
         Metrics {
             ascent,
-            descent: size.saturating_sub(ascent),
+            descent: if face.0 == 1 { size / 2 } else { size.saturating_sub(ascent) },
             line_gap: 0,
             x_height: ascent,
             cap_height: ascent,
@@ -58,11 +68,18 @@ impl Fonts for AhemFonts {
         }
     }
 
-    fn shape(&mut self, _face: FaceId, size: i32, text: &[u32], _rtl: bool, _features: &[Feature], _language: &[u32]) -> Vec<Glyph> {
+    fn shape(&mut self, _face: FaceId, size: i32, text: &[u32], _before: &[u32], _after: &[u32], _rtl: bool, _script: u32, _features: &[Feature], _language: &[u32]) -> Vec<Glyph> {
+        // U+E000 then U+E001 is a ligature: one glyph, 1 em wide, for the pair.
         let mut out: Vec<Glyph> = Vec::new();
         for (i, &c) in text.iter().enumerate() {
             let advance = if c == 0x0A { 0 } else { size };
-            out.push(Glyph { id: c, cluster: i, advance, x_offset: 0, y_offset: 0 });
+            let joined = c == 0xE001 && i > 0 && match text.get(i - 1) {
+                Some(p) => *p == 0xE000,
+                None => false,
+            };
+            if !joined {
+                out.push(Glyph { id: c, cluster: i, advance, x_offset: 0, y_offset: 0 });
+            }
         }
         out
     }
@@ -76,14 +93,29 @@ impl Fonts for AhemFonts {
         Some(GlyphMask { width: side, height: side, alpha, left: 0, top: 0 - px * 4 / 5 })
     }
 
-    fn breaks(&mut self, text: &[u32]) -> Vec<Break> {
+    /// Breaks after spaces and ideographic spaces, around objects, and with break-all between any two code points
+    /// other than spaces.
+    fn breaks(&mut self, text: &[u32], word_break: &[WordBreak]) -> Vec<Break> {
         let mut out: Vec<Break> = Vec::new();
         let mut before: Option<u32> = None;
-        for &c in text.iter() {
+        for (i, &c) in text.iter().enumerate() {
+            let break_all = match word_break.get(i) {
+                Some(WordBreak::BreakAll) => true,
+                _ => false,
+            };
+            // A no-break space (U+00A0) allows no break on either side of it (UAX #14 LB12, LB12a).
             let b = match before {
                 None => Break::None,
-                Some(0x0A) => Break::Mandatory,
-                Some(p) => if p == 0x20 || p == 0xFFFC || c == 0xFFFC { Break::Allowed } else { Break::None },
+                // After UAX #14's BK (vertical tab, form feed, U+2028, U+2029) and NL (U+0085), and a newline.
+                Some(0x0A) | Some(0x0B) | Some(0x0C) | Some(0x85) | Some(0x2028) | Some(0x2029) => Break::Mandatory,
+                Some(0xA0) => Break::None,
+                Some(p) => if c == 0xA0 {
+                    Break::None
+                } else if p == 0x20 || p == 0x3000 || p == 0x200B || p == 0xFFFC || c == 0xFFFC || break_all && c != 0x20 {
+                    Break::Allowed
+                } else {
+                    Break::None
+                },
             };
             out.push(b);
             before = Some(c);
@@ -1872,6 +1904,164 @@ fn a_top_aligned_box_taller_than_the_line_leaves_the_baseline_group_at_the_top()
     assert!(is(rect(&q, b"c"), (cx, 0, cw, ch)));
 }
 
+/// The code points of the glyphs of a page whose body is `body`, in the order of its runs: the fixture's glyphs are
+/// their code points.
+#[partial]
+fn transformed(body: &[u8]) -> Vec<u32> {
+    let mut html: Vec<u8> = Vec::new();
+    html.extend_from_slice(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>");
+    html.extend_from_slice(body);
+    let p = lay_out(&html);
+    let mut out: Vec<u32> = Vec::new();
+    for run in p.layout.runs.iter() {
+        for g in run.glyphs.iter() {
+            out.push(g.id);
+        }
+    }
+    out
+}
+
+#[partial]
+fn is_text(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+
+#[test]
+#[partial]
+#[unconfined]
+fn text_transform_maps_case_by_unicodes_full_mappings_over_the_whole_paragraph() {
+    // One code point may become several (ß to SS, ﬁ to FI); a capital sigma ending a word lowercases to a final
+    // sigma, even when the word ends in another inline box; capitalize's words run across inline box boundaries
+    // and out-of-flow boxes (CSS Text 3 §2.1.1), take in an apostrophe or middle dot between letters (UAX #29), and
+    // start with their first letter or number, which is titlecased if lowercase: ⅰ is, ⓐ is no letter.
+    let t = transformed(b"<div style='text-transform:uppercase'>a\xc3\x9f<span>\xef\xac\x81</span></div>");
+    assert!(is_text(&t, &[0x41, 0x53, 0x53, 0x46, 0x49]));
+    let t = transformed(b"<div style='text-transform:lowercase'>\xce\x9f\xce\x94<span>\xce\x9f\xce\xa3</span> \xce\xa3</div>");
+    assert!(is_text(&t, &[0x3BF, 0x3B4, 0x3BF, 0x3C2, 0x20, 0x3C3]));
+    let t = transformed(b"<div style='text-transform:capitalize'>p<span style='position:absolute'></span>ass d<span>o</span>n't cancel\xc2\xb7lar 2nd \xe2\x85\xb0\xe2\x85\xb0 \xe2\x93\x90\xe2\x93\x90</div>");
+    assert!(is_text(&t, &[0x50, 0x61, 0x73, 0x73, 0x20, 0x44, 0x6F, 0x6E, 0x27, 0x74, 0x20, 0x43, 0x61, 0x6E, 0x63, 0x65, 0x6C, 0xB7, 0x6C, 0x61, 0x72, 0x20, 0x32, 0x6E, 0x64, 0x20, 0x2160, 0x2170, 0x20, 0x24D0, 0x24D0]));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn text_transform_follows_the_content_languages_casing_rules() {
+    // Turkish i and ı, but not in Cyrillic-script Turkish; Dutch IJ; Greek capitals without accents, with a
+    // dialytika on a diphthong read apart and the disjunctive eta's tonos kept; Lithuanian's dot above.
+    let t = transformed(b"<div lang=tr style='text-transform:uppercase'>i\xc4\xb1</div>");
+    assert!(is_text(&t, &[0x130, 0x49]));
+    let t = transformed(b"<div lang=TR style='text-transform:lowercase'>II\xcc\x87</div>");
+    assert!(is_text(&t, &[0x131, 0x69]));
+    let t = transformed(b"<div lang=tr-Cyrl style='text-transform:lowercase'>I</div>");
+    assert!(is_text(&t, &[0x69]));
+    let t = transformed(b"<div lang=NL style='text-transform:capitalize'>ijsland</div>");
+    assert!(is_text(&t, &[0x49, 0x4A, 0x73, 0x6C, 0x61, 0x6E, 0x64]));
+    let t = transformed(b"<div lang=el style='text-transform:uppercase'>\xce\xbd\xce\xb5\xcf\x81\xce\xac\xce\xb9\xce\xb4\xce\xb1 \xce\xae \xce\xb5\xcf\x83\xcf\x8d \xce\xb8\xce\xb5\xcf\x8a\xce\xba\xcf\x8c</div>");
+    assert!(is_text(&t, &[0x39D, 0x395, 0x3A1, 0x391, 0x3AA, 0x394, 0x391, 0x20, 0x389, 0x20, 0x395, 0x3A3, 0x3A5, 0x20, 0x398, 0x395, 0x3AA, 0x39A, 0x39F]));
+    let t = transformed(b"<div lang=lt style='text-transform:lowercase'>\xc3\x8c</div>");
+    assert!(is_text(&t, &[0x69, 0x307, 0x300]));
+    let t = transformed(b"<div lang=lt style='text-transform:uppercase'>i\xcc\x87</div>");
+    assert!(is_text(&t, &[0x49]));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn full_width_and_full_size_kana_follow_the_case_transform() {
+    // Preserved spaces become U+3000 and collapsible ones stay (CSS Text 3 §2.1.2); the case transform comes
+    // first.
+    let t = transformed(b"<div style='text-transform:full-width full-size-kana;white-space:pre'>a b \xe3\x81\x81</div>");
+    assert!(is_text(&t, &[0xFF41, 0x3000, 0xFF42, 0x3000, 0x3042]));
+    let t = transformed(b"<div style='text-transform:full-width'>a b</div>");
+    assert!(is_text(&t, &[0xFF41, 0x20, 0xFF42]));
+    let t = transformed(b"<div style='text-transform:full-width uppercase'>a</div>");
+    assert!(is_text(&t, &[0xFF21]));
+}
+
+
+#[test]
+#[partial]
+#[unconfined]
+fn math_auto_italicizes_the_character_of_a_one_character_text_node() {
+    // MathML Core §4.2 and its italic mappings: x and ∂ alone, and h to U+210E; xy, two characters, stays.
+    let t = transformed(b"<div style='text-transform:math-auto'><span>x</span><span>xy</span> <span> \xe2\x88\x82</span><span>h</span></div>");
+    assert!(is_text(&t, &[0x1D465, 0x78, 0x79, 0x20, 0x1D715, 0x210E]));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn word_break_break_all_lets_a_word_break_between_its_letters() {
+    // Fonts::breaks gets each code point's word-break: with break-all, abcdef in 25px breaks after every second
+    // letter (CSS Text 3 §5.2); without it, the word overflows one line.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:25px;word-break:break-all'>abcdef</div><div style='width:25px'>ghijkl</div>");
+    assert!(glyph_x(&p, 0x62) == 10);
+    assert!(glyph_x(&p, 0x63) == 0);
+    assert!(glyph_x(&p, 0x65) == 0);
+    assert!(glyph_x(&p, 0x6C) == 50);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn overflow_wrap_breaks_an_overflowing_word_only_where_the_line_has_no_other_opportunity() {
+    // anywhere and break-word break abcdef where 25px runs out, as no other opportunity is on its line; break-word
+    // first takes the space after x. Only anywhere's opportunities count for min-content (CSS Text 3 §5.5): in a
+    // 0px container, its float is one letter wide, break-word's the whole word.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:25px;overflow-wrap:anywhere'>abcdef</div>
+        <div style='width:25px;overflow-wrap:break-word'>x ghijkl</div>
+        <div style='width:0'><div id=a style='float:left;overflow-wrap:anywhere'>mnop</div></div>
+        <div style='width:0'><div id=b style='float:left;overflow-wrap:break-word'>qrst</div></div>");
+    assert!(glyph_x(&p, 0x62) == 10);
+    assert!(glyph_x(&p, 0x63) == 0);
+    assert!(glyph_x(&p, 0x65) == 0);
+    assert!(glyph_x(&p, 0x67) == 0);
+    assert!(glyph_x(&p, 0x68) == 10);
+    assert!(glyph_x(&p, 0x69) == 0);
+    let (_, _, w, _) = rect(&p, b"a");
+    assert!(w == 10);
+    let (_, _, w, _) = rect(&p, b"b");
+    assert!(w == 40);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn letter_spacing_goes_between_units_and_not_at_a_lines_end() {
+    // CSS Text 3 §8.2: half of each unit's spacing on each side, none at the line's end, so right-aligned abc
+    // with 5px is 40px wide; between units of different spacing the mean; a mark and a format character are no
+    // units; min-content leaves out the end's spacing; a percentage is of the font size (CSS Text 4).
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='letter-spacing:5px;width:200px;text-align:right'>abc</div>
+        <div>d<span style='letter-spacing:10px'>ee</span>f</div>
+        <div style='letter-spacing:10px'>g\xcc\x81h</div>
+        <div style='letter-spacing:10px'>i\xe2\x80\x8bj</div>
+        <div style='letter-spacing:50%'>mn</div>
+        <div style='width:0'><div id=k style='float:left;letter-spacing:10px'>kl</div></div>");
+    assert!(is((glyph_x(&p, 0x61), 0, 0, 0), (160, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x62), 0, 0, 0), (175, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x63), 0, 0, 0), (190, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x66), 0, 0, 0), (50, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x68), 0, 0, 0), (30, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x6A), 0, 0, 0), (30, 0, 0, 0)));
+    let (_, _, w, _) = rect(&p, b"k");
+    assert!(is((w, 0, 0, 0), (30, 0, 0, 0)));
+    assert!(is((glyph_x(&p, 0x6E), 0, 0, 0), (15, 0, 0, 0)));
+}
+
 #[test]
 #[partial]
 #[unconfined]
@@ -1881,4 +2071,471 @@ fn a_relatively_positioned_inline_block_moves_by_its_offsets() {
     // Placed on its line as if not positioned, then moved by its offsets (CSS 2 §9.4.3).
     let (jx, jy, _, _) = rect(&p, b"j");
     assert!(is(rect(&p, b"i"), (geom::sub(jx, 5), geom::sub(jy, 20), 10, 10)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn other_space_separators_hang_at_a_lines_end_where_white_space_collapses() {
+    // CSS Text 3 §4.1.3: an ideographic space ending a line hangs, so a sits at the right of 20px; min-content
+    // leaves it out.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:20px;text-align:right'>a\xe3\x80\x80b</div>
+        <div style='width:0'><div id=c style='float:left'>c\xe3\x80\x80d</div></div>");
+    assert!(glyph_x(&p, 0x61) == 10);
+    let (_, _, w, _) = rect(&p, b"c");
+    assert!(w == 10);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn min_and_max_content_leave_out_the_end_spacing_inside_an_inline_box() {
+    // A letter-spaced span whose end edge ends the line: the spacing after its last letter is no part of the line
+    // (CSS Text 3 §8.2), so the float holding it is 30px wide, its letters 10px apart, as its line lays them out.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left'><span style='letter-spacing:10px'>pq</span></div></div>");
+    assert!(is(rect(&p, b"f"), (0, 0, 30, 10)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_preserved_segment_break_ends_the_line_without_the_spacing_before_it() {
+    // pre-wrap, 1em letter-spacing in 50px: "4 5" is 50px once the spacing after 5 goes, the newline ending the
+    // line (CSS Text 3 §8.2), so it stays on one line, 5 at 40px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:50px;white-space:pre-wrap;letter-spacing:10px'>4 5\nx</div>");
+    assert!(is((glyph_x(&p, 0x35), 0, 0, 0), (40, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_segment_break_in_the_next_box_ends_the_line_after_the_spacing_before_it() {
+    // pre-wrap in 50px: "1 2 3" fills the line once the spacing after 3, half of the span's 10px, goes at the
+    // line's end; the span's newline, in a segment of its own, ends the line there, so 3 stays on it at 40px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:50px;white-space:pre-wrap'>1 2 3<span style='letter-spacing:10px'>\n4</span></div>");
+    assert!(is((glyph_x(&p, 0x33), 0, 0, 0), (40, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn an_atomic_inline_takes_its_parents_letter_spacing_on_its_line() {
+    // The inline-block is a unit of its parent's line: its own letter-spacing, for the text inside it, puts no
+    // spacing beside it (CSS Text 3 §8.2), so after the 10px space it starts at 20px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'><div>
+        <span style='display:inline-block;width:10px;height:10px'></span> <span id=b style='display:inline-block;letter-spacing:10px;width:10px;height:10px'></span></div>");
+    let (bx, _, _, _) = rect(&p, b"b");
+    assert!(is((bx, 0, 0, 0), (20, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn format_characters_at_a_lines_end_leave_out_the_spacing_before_them() {
+    // A zero width space is no unit for letter-spacing (CSS Text 3 §8.2): ending the line, it leaves the spacing
+    // after y out of it, so the float, at its max-content width on one line, is x, its 10px, the space, y and the
+    // space: 50px (each 10px here).
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px'><div id=f style='float:left;letter-spacing:10px'>x\xe2\x80\x8by\xe2\x80\x8b</div></div>");
+    assert!(is(rect(&p, b"f"), (0, 0, 50, 10)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_run_of_atomic_inlines_is_one_unit_with_the_spacing_around_it() {
+    // Each consecutive run of atomic inlines is one typographic character unit (CSS Text 3 §8.2): 10px after a, none
+    // between the two inline-blocks, 10px before b, and none after b at the line's end. The float holds a, p, q and
+    // b, 10px each, and the two gaps: 60px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div id=f style='float:left;letter-spacing:10px'>a<span id=p style='display:inline-block;width:10px;height:10px'></span><span id=q style='display:inline-block;width:10px;height:10px'></span>b</div>");
+    let (px, _, _, _) = rect(&p, b"p");
+    let (qx, _, _, _) = rect(&p, b"q");
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((px, qx, w, 0), (20, 30, 60, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn an_atomic_inline_at_a_lines_end_leaves_out_the_spacing_after_it() {
+    // The inline-block ends the line, so the spacing after it is left out (CSS Text 3 §8.2): the right-aligned line
+    // is a, 10px, then the 10px box against the right edge at 90.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px;text-align:right;letter-spacing:10px'>a<span id=p style='display:inline-block;width:10px;height:10px'></span></div>");
+    let (px, _, _, _) = rect(&p, b"p");
+    assert!(is((px, 0, 0, 0), (90, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn an_inline_boxs_edge_between_two_letters_falls_between_their_halves() {
+    // Each unit takes half its letter-spacing on each side (CSS Text 3 §8.2): an empty span between a and b starts
+    // after a's half, at 15, and its 4px padding comes before b's half, so b is at 10 + 5 + 4 + 5 = 24 and the
+    // float, leaving out b's half at the line's end, is 34px wide.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left;letter-spacing:10px'>a<span id=s style='padding-left:4px'></span>b</div></div>");
+    let (sx, _, _, _) = rect(&p, b"s");
+    assert!(is((sx, glyph_x(&p, 0x62), 0, 0), (15, 24, 0, 0)));
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((w, 0, 0, 0), (34, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn letters_of_a_cursive_script_take_no_letter_spacing_between_them() {
+    // Flint cannot elongate Arabic without breaking its joins, so it puts no spacing between two of its letters
+    // (CSS Text 3 §8.2.1): the float holds two Arabic letters, 10px between the second and x, x, 10px and x, the
+    // line's end leaving out x's half: 60px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left;letter-spacing:10px'>\xd8\xa8\xd8\xa8xx</div></div>");
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((w, 0, 0, 0), (60, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn justification_spreads_the_extra_space_over_the_word_separators_before_the_lines_end() {
+    // CSS Text 3 §7.3: a justified line of a b c d e is 90px of 98, so each of its four separators takes 2px: b at
+    // 22, e at 88. A pre-wrap line's hanging space at its end takes none, and a no-break space is a separator too.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:98px;text-align:justify'>a b c d e f g h</div>
+        <div style='width:98px;text-align:justify;white-space:pre-wrap'>k l m n o p q</div>
+        <div style='width:98px;text-align:justify'>r\xc2\xa0s t u v w x y</div>");
+    assert!(is((glyph_x(&p, 0x62), glyph_x(&p, 0x65), 0, 0), (22, 88, 0, 0)));
+    assert!(is((glyph_x(&p, 0x6C), glyph_x(&p, 0x6F), 0, 0), (22, 88, 0, 0)));
+    assert!(is((glyph_x(&p, 0x73), glyph_x(&p, 0x76), 0, 0), (22, 88, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn preserved_white_space_after_an_inline_box_hangs_when_the_line_is_fitted() {
+    // pre-wrap's space hangs at the line's end (CSS Text 3 §4.1.3), so the space in the span after b takes no
+    // room when the line is fitted: a and b stay together on the first line, b at 10.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:20px;white-space:pre-wrap;word-break:break-all'>ab<span> </span>cd</div>");
+    assert!(is((glyph_x(&p, 0x62), 0, 0, 0), (10, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn preserved_white_space_before_a_segment_break_hangs_without_a_line_of_its_own() {
+    // pre-wrap's space before a preserved segment break hangs conditionally (CSS Text 3 §4.1.3), and no wrap
+    // opportunity lies before the segment break (UAX #14 LB6): " ab " fits the 30px line with its last space
+    // hanging, so cd starts the second line.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:30px;white-space:pre-wrap'> ab \n<span id=s>cd</span></div>");
+    let (_, sy, _, _) = rect(&p, b"s");
+    assert!(is((sy, 0, 0, 0), (10, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_collapsible_space_before_a_segment_break_in_the_next_box_is_removed() {
+    // The space after x ends its line, at the span's preserved segment break: it is removed (CSS Text 3 §4.1.2),
+    // so the float is x alone, 10px, and right-aligned in 100px x is at 90.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left'>w <span style='white-space:pre-line'>\nv</span></div></div>
+        <div style='width:100px;text-align:right'>x <span style='white-space:pre-line'>\ny</span></div>");
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((w, glyph_x(&p, 0x78), 0, 0), (10, 90, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn collapsible_spaces_before_an_inline_boxs_start_edge_at_a_lines_end_are_removed() {
+    // The spaces after a, inside the bordered span and after it all end the line, and edges are no content that
+    // would keep them (CSS Text 3 §4.1.2): the span's 10px border follows a directly, at 10.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div><span>a   <span id=s style='border-left:10px solid'>  </span>   </span></div>");
+    let (sx, _, _, _) = rect(&p, b"s");
+    assert!(is((sx, 0, 0, 0), (10, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_carriage_return_is_a_space() {
+    // CSS Text 3 §4.1: U+000D, here from a character reference, is treated as U+0020 in all respects, so under pre
+    // it is a 10px space on the line, not a segment break: b follows at 20.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='white-space:pre'>a&#x0D;b</div>");
+    assert!(is((glyph_x(&p, 0x62), 0, 0, 0), (20, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn white_space_between_table_parts_is_discarded_even_when_preserved() {
+    // CSS Tables 3 "Remove irrelevant boxes" discards white-space-only text between table-non-root boxes and at a
+    // tabular container's edges whatever white-space says: under pre the table is its one 20x10 cell.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div id=t style='display:table;white-space:pre'>
+          <div style='display:table-row'>
+            <div style='display:table-cell'>ab</div>
+          </div>
+        </div>");
+    assert!(is(rect(&p, b"t"), (0, 0, 20, 10)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_segment_break_between_east_asian_characters_is_removed() {
+    // Flint's segment break transformation, the CSS Working Group's draft (CSS Text 3 §4.1.3 leaves it to the user
+    // agent): between two ideographs the segment break goes, so 丁 follows 一 at 10; between two Hangul syllables
+    // it is a space, so 나 is at 20; between an ideograph and a quote of ambiguous width it goes in Japanese, “ at
+    // 10, and stays a space in English, ‘ at 20.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div>\xe4\xb8\x80\n\xe4\xb8\x81</div>
+        <div>\xea\xb0\x80\n\xeb\x82\x98</div>
+        <div lang=ja>\xe4\xb8\x82\n\xe2\x80\x9c</div>
+        <div lang=en>\xe4\xb8\x84\n\xe2\x80\x98</div>");
+    assert!(is((glyph_x(&p, 0x4E01), glyph_x(&p, 0xB098), glyph_x(&p, 0x201C), glyph_x(&p, 0x2018)), (10, 20, 10, 20)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn text_align_last_aligns_the_last_line_and_justify_all_justifies_it() {
+    // CSS Text 3 §6.1: text-align-last right puts the last line's b at the right, 90 in 100px; justify-all
+    // justifies the last line too, c d e f g spread over 98px with its four gaps 2px wider: d at 22.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px;text-align-last:right'>b</div>
+        <div style='width:98px;text-align:justify-all'>c d e f g</div>");
+    assert!(is((glyph_x(&p, 0x62), glyph_x(&p, 0x64), 0, 0), (90, 22, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn grapheme_clusters_pass_uax_29s_conformance_test() {
+    // Every case of Unicode 18.0.0's GraphemeBreakTest.txt: a boundary before each code point where the test has
+    // one, and none where it has none.
+    let mut text: Vec<u32> = Vec::new();
+    let mut boundary: Vec<bool> = Vec::new();
+    let mut failures: usize = 0;
+    let mut cases: usize = 0;
+    for &v in crate::grapheme_cases::GRAPHEME_CASES.iter() {
+        if v == crate::grapheme_cases::END {
+            let mut i = 1;
+            while i < text.len() {
+                let want = match boundary.get(i) {
+                    Some(b) => *b,
+                    None => true,
+                };
+                if crate::transform::continues_cluster(&text, i) == want {
+                    failures = failures.saturating_add(1);
+                }
+                i = i.saturating_add(1);
+            }
+            text = Vec::new();
+            boundary = Vec::new();
+            cases = cases.saturating_add(1);
+        } else {
+            text.push(v & 0xFFFFFF);
+            boundary.push(v & crate::grapheme_cases::BOUNDARY_BEFORE != 0);
+        }
+    }
+    let f: i32 = if failures > 100000 { 100000 } else { failures as i32 };
+    let c: i32 = if cases > 100000 { 100000 } else { cases as i32 };
+    assert!(is((f, c, 0, 0), (0, 853, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_conjunct_is_one_unit_for_letter_spacing() {
+    // ন্টি is one extended grapheme cluster (UAX #29 GB9c), so one typographic character unit (CSS Text 3 §8.2): the
+    // float holds a, its spacing, the conjunct's four code points and b, 10px between each unit.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left;letter-spacing:10px'>a\xe0\xa6\xa8\xe0\xa7\x8d\xe0\xa6\x9f\xe0\xa6\xbfb</div></div>");
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((w, 0, 0, 0), (80, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn justification_expands_between_cjk_units_and_not_before_a_tab() {
+    // Flint's text-justify auto (CSS Text 3 §7.3): 一丁 justified in 50px puts its 30px between the two, 丁 at 40.
+    // Tab stops line up, so the space between a and b, before the tab, takes nothing: b stays at 20, and the
+    // 70px left over go to the two spaces after the tab, e at 190.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:50px;text-align:justify-all'>\xe4\xb8\x80\xe4\xb8\x81</div>
+        <div style='width:200px;text-align:justify-all;white-space:pre-wrap'>a b\tc d e</div>");
+    assert!(is((glyph_x(&p, 0x4E01), glyph_x(&p, 0x62), glyph_x(&p, 0x65), 0), (40, 20, 190, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn text_shapes_across_an_inline_boxs_edges() {
+    // CSS Text 3 §7.1: a span that changes nothing shaping depends on does not break shaping, so the fixture's
+    // ligature of U+E000 and U+E001 forms across it, one glyph 10px wide: the float is 10px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=f style='float:left'>\xee\x80\x80<span>\xee\x80\x81</span></div></div>");
+    let (_, _, w, _) = rect(&p, b"f");
+    assert!(is((w, 0, 0, 0), (10, 0, 0, 0)));
+}
+
+/// The ISO 15924 code of code point `k`'s script in `scripts`; 0 past its end.
+fn tag_at(scripts: &[u32], k: usize) -> u32 {
+    match scripts.get(k) {
+        Some(s) => crate::transform::script_tag(*s),
+        None => 0,
+    }
+}
+
+#[test]
+#[partial]
+fn common_and_inherited_text_takes_the_script_around_it() {
+    // UAX #24 with Script_Extensions: a space after Latin is Latin, a digit after Arabic Arabic; Arabic marks, whose
+    // Script_Extensions are Arabic and Syriac, are Arabic after Arabic text, and a no-break space before them at the
+    // text's start, with no script before it, takes theirs.
+    let latn: u32 = 0x4C61746E;
+    let arab: u32 = 0x41726162;
+    let s = crate::transform::resolve_scripts(&[0x41, 0x20, 0x627, 0x31, 0x654]);
+    assert!(s.len() == 5 && tag_at(&s, 0) == latn && tag_at(&s, 1) == latn && tag_at(&s, 2) == arab &&
+        tag_at(&s, 3) == arab && tag_at(&s, 4) == arab);
+    let marked = crate::transform::resolve_scripts(&[0xA0, 0x654, 0x670]);
+    assert!(marked.len() == 3 && tag_at(&marked, 0) == arab && tag_at(&marked, 1) == arab && tag_at(&marked, 2) == arab);
+    // Latin, then a no-break space carrying Arabic marks: the cluster of the space and its marks is Arabic, as the
+    // marks' Script_Extensions are, though the text before it is Latin.
+    let after_latin = crate::transform::resolve_scripts(&[0x61, 0xA0, 0x654, 0x670]);
+    assert!(tag_at(&after_latin, 0) == latn && tag_at(&after_latin, 1) == arab && tag_at(&after_latin, 2) == arab &&
+        tag_at(&after_latin, 3) == arab);
+    // A combining mark takes its base's script, though its Script_Extensions do not hold it: U+0301 after ALEF.
+    let hebrew = crate::transform::resolve_scripts(&[0x5D0, 0x301]);
+    assert!(tag_at(&hebrew, 0) == 0x48656272 && tag_at(&hebrew, 1) == 0x48656272);
+    // Text of no script at all is Common.
+    let common = crate::transform::resolve_scripts(&[0x20, 0x31]);
+    assert!(tag_at(&common, 0) == 0x5A797979 && tag_at(&common, 1) == 0x5A797979);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_wbr_element_is_a_line_break_opportunity() {
+    // HTML: wbr represents a line break opportunity. AB<wbr>CD in a 30px box breaks between B and C: C starts the
+    // second line.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:30px'>AB<wbr>CD</div>");
+    assert!(is((glyph_x(&p, 0x43), glyph_y(&p, 0x43), glyph_y(&p, 0x41), 0), (0, 18, 8, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn hanging_space_separators_stay_on_the_line_they_end() {
+    // CSS Text 3 §4.1.3: other space separators and spaces at a line's end hang, all of them, across the break
+    // opportunities between them: in a 20px box, xx, an em space, a space and an em space make one line, 10px tall.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div id=d style='width:20px'>xx\xe2\x80\x83 \xe2\x80\x83</div>");
+    let (_, _, _, h) = rect(&p, b"d");
+    assert!(is((h, 0, 0, 0), (10, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn text_indent_each_line_and_hanging_choose_the_lines_they_indent() {
+    // CSS Text 3 §6.1: each-line indents the line after a forced break as well as the first; hanging indents every
+    // line but those. A, then B after a <br>: each-line puts both at 20px; hanging, C at 0 and D at 20px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px;text-indent:20px each-line'>A<br>B</div>
+        <div style='width:100px;text-indent:20px hanging'>C<br>D</div>");
+    assert!(is((glyph_x(&p, 0x41), glyph_x(&p, 0x42), glyph_x(&p, 0x43), glyph_x(&p, 0x44)), (20, 20, 0, 20)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn other_space_separators_at_a_lines_end_take_no_intrinsic_width() {
+    // CSS Text 3 §4.1.3: in normal white space, other space separators at a line's end hang unconditionally, and a
+    // hanging glyph counts for neither intrinsic size: a float of xx, an em space (U+2003), a space and an em space,
+    // all of which hang across the break opportunities between them, in room enough is its max-content width, 20px.
+    // In pre-wrap, preserved spaces hang conditionally and count for the max-content size: xx and two spaces, 40px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px'><div id=n style='float:left'>xx\xe2\x80\x83 \xe2\x80\x83</div></div>
+        <div style='width:100px;clear:left'><div id=w style='float:left;white-space:pre-wrap'>xx  </div></div>");
+    let (_, _, normal, _) = rect(&p, b"n");
+    let (_, _, wrap, _) = rect(&p, b"w");
+    assert!(is((normal, wrap, 0, 0), (20, 40, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_form_feed_is_no_white_space_and_forces_a_line_break() {
+    // CSS Text 3 §4.1: document white space is spaces, tabs and segment breaks alone, so a form feed does not
+    // collapse; it is of UAX #14's class BK, a forced line break (#unicode-forced-breaks). A&#x0C;B in a wide box:
+    // two lines, B at the start of the second.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div id=d style='width:100px'>A&#x0C;B</div>");
+    let (_, _, _, h) = rect(&p, b"d");
+    assert!(is((h, glyph_x(&p, 0x42), 0, 0), (20, 0, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_line_of_normal_height_holds_its_fallback_glyphs() {
+    // CSS Inline 3 §4.1: with line-height normal, text's layout bounds enclose all its glyphs; a glyph from the
+    // fixture's fallback face, of ascent 10px and descent 5px, makes the line 15px tall where its first available
+    // font's are 8px and 2px. With a line-height of 1, only the first available font counts: 10px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px'>
+        <div id=n>A\xee\x84\x80</div><div id=one style='line-height:1'>A\xee\x84\x80</div>");
+    let (_, _, _, normal) = rect(&p, b"n");
+    let (_, _, _, one) = rect(&p, b"one");
+    assert!(is((normal, one, 0, 0), (15, 10, 0, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_right_to_left_inline_box_holds_its_content_on_each_line() {
+    // A right-to-left span over a forced break: its first line's fragment runs from its start edge, at the line's
+    // right, left over AAA to 20px; its second over B. Its border box, the union of the two, is 30px wide.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:50px;direction:rtl'><span id=s>AAA<br>B</span></div>");
+    assert!(is(rect(&p, b"s"), (20, 0, 30, 20)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn right_to_left_word_spacing_follows_the_spaces_glyph() {
+    // Word-spacing goes after a word separator's glyph in logical order, which right to left is its left: in
+    // A B of 10px letters with 10px of word-spacing, right to left in 100px, A is at 90, the space's 20px are
+    // 70 to 90 with its glyph at their right, 80, and B is at 60.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:100px;direction:rtl;unicode-bidi:bidi-override;word-spacing:10px'>A B</div>");
+    assert!(is((glyph_x(&p, 0x41), glyph_x(&p, 0x20), glyph_x(&p, 0x42), 0), (90, 80, 60, 0)));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn shaping_breaks_only_at_an_inline_boxs_edge_with_room() {
+    // CSS Text 3 §7.1: padding on a box's edge between two characters breaks shaping there, and only there. With
+    // 5px of padding before U+E001, the ligature cannot form: two glyphs and the padding, 25px. With the padding
+    // after it instead, the ligature forms across the start edge: one glyph and the padding, 15px.
+    let p = lay_out(b"<!DOCTYPE html><body style='margin:0;font-size:10px;line-height:1'>
+        <div style='width:0'><div id=b style='float:left'>\xee\x80\x80<span style='padding-left:5px'>\xee\x80\x81</span></div></div>
+        <div style='width:0'><div id=a style='float:left'>\xee\x80\x80<span style='padding-right:5px'>\xee\x80\x81</span></div></div>");
+    let (_, _, before, _) = rect(&p, b"b");
+    let (_, _, after, _) = rect(&p, b"a");
+    assert!(is((before, after, 0, 0), (25, 15, 0, 0)));
 }

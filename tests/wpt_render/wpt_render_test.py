@@ -137,6 +137,10 @@ def equal(stats, fuzzy):
 
 
 def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport):
+    # A comparison is made once: references that are themselves reftests can form a cycle, which ends where a
+    # comparison of the same pair under the same relation comes round again, as wptrunner's chains do (A != B != C
+    # != A compares C with A, but A == B == A does not compare B with A again).
+    seen = {(relation,) + tuple(sorted((test_url, ref))) for ref, relation in references}
     stack = [((test_url, ref), relation) for ref, relation in reversed(references)]
     last = None
     while stack:
@@ -152,8 +156,10 @@ def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport)
         last = "%s %s %s: max channel difference %d, %d pixels differ" % (a, relation, b, stats[0], stats[1])
         if is_pass:
             refs, _ = node(sourcefile, root, b, cache)
-            if refs:
-                stack.extend(((b, r), rel) for r, rel in reversed(refs))
+            fresh = [(r, rel) for r, rel in refs if (rel,) + tuple(sorted((b, r))) not in seen]
+            if fresh:
+                seen.update((rel,) + tuple(sorted((b, r))) for r, rel in fresh)
+                stack.extend(((b, r), rel) for r, rel in reversed(fresh))
             else:
                 return True, None
     return False, last

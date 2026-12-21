@@ -10,7 +10,7 @@
 
 use crate::linebreak;
 use css::text::{self, Text};
-use layout::text::{Break, FaceId, Feature, Fonts, Glyph, GlyphMask, Metrics, Request};
+use layout::text::{Break, FaceId, Feature, FontStyle, Fonts, Glyph, GlyphMask, Metrics, Request, WordBreak};
 use std::collections::BTreeMap;
 use std::os::linux;
 use std::vec::Vec;
@@ -24,6 +24,9 @@ const EINTR: isize = -4;
 /// The largest size the helper takes (ipc-v1.json, fontSize): 4096 px. A larger size's metrics and shaping are
 /// those of this size, scaled, as an unhinted outline's are; its glyphs are not rasterized.
 const MAX_SIZE: i32 = 4096 * 64;
+
+/// The most code points of context on each side of a run that shapeText takes (ipc-v1.json).
+const MAX_CONTEXT: usize = 16;
 
 /// The most features one run is shaped with (ipc-v1.json, shapeText); later ones are not sent.
 const MAX_FEATURES: usize = 64;
@@ -43,6 +46,12 @@ fn language_tag(language: &[u32]) -> Vec<u8> {
         out.push(c as u8);
     }
     out
+}
+
+/// `part` millionths (WHOLE for all) of `size`, in i32's range.
+fn part_of(size: i32, part: i64) -> i32 {
+    let bounded = if part < 0 { 0 } else if part > MOST { MOST } else { part };
+    clamp_i32(size as i64 * bounded / WHOLE)
 }
 
 /// `value`, a length at MAX_SIZE, at `size`.
@@ -68,6 +77,9 @@ const BUNDLED: [(u64, &[u8], i32, bool); 10] = [
 /// UA's, which is serif.
 const DEFAULT_GENERIC: &[u8] = b"serif";
 
+/// Zyyy, the ISO 15924 code of the Common script, as Fonts::shape takes it.
+const COMMON: u32 = 0x5A797979;
+
 /// Coverage of a code point by a face, as far as asked.
 const UNKNOWN: u8 = 0;
 const COVERED: u8 = 1;
@@ -81,22 +93,57 @@ struct Face {
     /// regard to ASCII case.
     family: Text,
     generic: bool,
-    weight: i32,
-    italic: bool,
-    /// The code points the face is used for, as inclusive ranges (an @font-face rule's unicode-range); empty for
-    /// all.
-    ranges: Vec<(u32, u32)>,
+    /// What the face is used for and how its metrics are adjusted.
+    descriptors: Descriptors,
     /// Each code point's coverage by the face, UNKNOWN until asked: indexed by code point.
     coverage: Vec<u8>,
 }
 
-/// What an @font-face rule, or an installed font, says of a face: the weight it is used for (1 to 1000), whether
-/// it is italic, and its unicode-range (inclusive ranges; none for all code points).
+/// What an @font-face rule, or an installed font, says of a face: the weight it is used for (1 to 1000), its
+/// style (upright, italic or oblique), the width it is used for, its unicode-range (inclusive ranges; none for all
+/// code points), its metrics overrides and its
+/// size-adjust. The overrides and size-adjust are in millionths of the font size, WHOLE for 100%.
 #[derive(Clone, Drop)]
 pub struct Descriptors {
     pub weight: i32,
-    pub italic: bool,
+    pub style: FontStyle,
+    /// The width the face is used for (`font-stretch`), in tenths of a percent: 1000 for normal.
+    pub width: i32,
     pub ranges: Vec<(u32, u32)>,
+    /// `ascent-override`, `descent-override` and `line-gap-override` (CSS Fonts 4 §4.11): the metric as a part of
+    /// the font size; None for `normal`, the font's own.
+    pub ascent_override: Option<i64>,
+    pub descent_override: Option<i64>,
+    pub line_gap_override: Option<i64>,
+    /// `size-adjust` (CSS Fonts 5 §4.10): what the face's glyphs and metrics are scaled by.
+    pub size_adjust: i64,
+    /// `font-feature-settings` (CSS Fonts 4 §4.10): the features the face's text is shaped with, under those the
+    /// text's own properties set (§7.2).
+    pub features: Vec<Feature>,
+}
+
+/// 100%, in the millionths of the font size that Descriptors' overrides and size-adjust are given in.
+pub const WHOLE: i64 = 1_000_000;
+
+/// The most a metrics override or size-adjust is taken as: 10000%.
+pub const MOST: i64 = 100 * WHOLE;
+
+impl Descriptors {
+    /// A face used for `weight` and `style`, at the normal width, for the code points of `ranges`, with its font's
+    /// metrics at their size.
+    pub fn new(weight: i32, style: FontStyle, ranges: Vec<(u32, u32)>) -> Descriptors {
+        Descriptors {
+            weight,
+            style,
+            width: 1000,
+            ranges,
+            ascent_override: None,
+            descent_override: None,
+            line_gap_override: None,
+            size_adjust: WHOLE,
+            features: Vec::new(),
+        }
+    }
 }
 
 /// The fonts of one document or test page, through one codec helper.
@@ -174,10 +221,15 @@ fn clamp_i32(value: i64) -> i32 {
 
 /// A JSON array of code points.
 fn push_code_points(out: &mut Json, text: &[u32]) {
+    push_code_points_from(out, text, 0, text.len());
+}
+
+/// Writes `text[from..to]` as a JSON array of code points.
+fn push_code_points_from(out: &mut Json, text: &[u32], from: usize, to: usize) {
     out.raw(b"[");
-    let mut i = 0;
-    while i < text.len() {
-        if i > 0 {
+    let mut i = from;
+    while i < to && i < text.len() {
+        if i > from {
             out.raw(b",");
         }
         // A surrogate or a value past U+10FFFF is not a scalar value: U+FFFD stands for it, as for bad UTF-8.
@@ -193,6 +245,33 @@ fn push_code_points(out: &mut Json, text: &[u32]) {
 fn mask_key(face: usize, size: i32, id: u32, x_fraction: i32) -> u64 {
     ((face as u64 & 0xff) << 56) | (((size as u64) & 0x3ff_ffff) << 30) | (((id as u64) & 0xff_ffff) << 6) |
         ((x_fraction as u64) & 63)
+}
+
+/// How well a face's width matches a desired width, both in tenths of a percent, by CSS Fonts 4 §5.2's font-stretch
+/// matching: lower is better. At or under normal, narrower widths first, the nearest first, then wider ones;
+/// above normal, wider widths first, then narrower ones.
+fn width_rank(desired: i32, width: i32) -> i32 {
+    let d = if desired < 0 { 0 } else if desired > 100_000 { 100_000 } else { desired };
+    let w = if width < 0 { 0 } else if width > 100_000 { 100_000 } else { width };
+    if d <= 1000 {
+        if w <= d { d - w } else { 1_000_000 + (w - d) }
+    } else if w >= d {
+        w - d
+    } else {
+        1_000_000 + (d - w)
+    }
+}
+
+/// How well a face's style matches a desired style, by CSS Fonts 4 §5.2's font-style matching, where an upright face
+/// is oblique at 0deg and keyword oblique 14deg: lower is better. Italic text takes italic faces, then oblique ones,
+/// then upright ones; oblique text oblique faces, then upright ones, then italic ones; upright text upright faces,
+/// then oblique ones, then italic ones.
+fn style_rank(desired: FontStyle, face: FontStyle) -> i64 {
+    match (desired, face) {
+        (FontStyle::Italic, FontStyle::Italic) | (FontStyle::Oblique, FontStyle::Oblique) | (FontStyle::Normal, FontStyle::Normal) => 0,
+        (FontStyle::Italic, FontStyle::Oblique) | (FontStyle::Oblique, FontStyle::Normal) | (FontStyle::Normal, FontStyle::Oblique) => 1,
+        _ => 2,
+    }
 }
 
 /// How well a face's weight matches a desired weight, by CSS Fonts 4's font-weight matching: lower is better.
@@ -231,13 +310,12 @@ impl Helper {
         let mut i = 0;
         while i < BUNDLED.len() {
             let (font_id, family, weight, italic) = BUNDLED[i];
+            let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
             faces.push(Face {
                 font_id,
                 family: ascii(family),
                 generic: true,
-                weight,
-                italic,
-                ranges: Vec::new(),
+                descriptors: Descriptors::new(weight, style, Vec::new()),
                 coverage: Vec::new(),
             });
             i += 1;
@@ -382,7 +460,7 @@ impl Helper {
         answer
     }
 
-    /// Adds a face from a TrueType, OpenType, WOFF or WOFF2 font's bytes, for `family` at `weight`, italic or not, as
+    /// Adds a face from a TrueType, OpenType, WOFF or WOFF2 font's bytes, for `family` as `descriptors` say, as
     /// a page's @font-face rule does: Err with the helper's error code if it cannot read the font, or if it broke.
     pub fn add_face(&mut self, family: &[u32], descriptors: &Descriptors, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
         let mut payload = Json::new();
@@ -417,9 +495,7 @@ impl Helper {
             font_id,
             family: text::copy(family),
             generic: false,
-            weight: descriptors.weight,
-            italic: descriptors.italic,
-            ranges: descriptors.ranges.clone(),
+            descriptors: descriptors.clone(),
             coverage: Vec::new(),
         });
         Ok(FaceId((self.faces.len() - 1) as u32))
@@ -448,9 +524,7 @@ impl Helper {
                     font_id,
                     family: text::copy(family),
                     generic: false,
-                    weight: descriptors.weight,
-                    italic: descriptors.italic,
-                    ranges: descriptors.ranges.clone(),
+                    descriptors: descriptors.clone(),
                     coverage: Vec::new(),
                 });
                 return true;
@@ -497,25 +571,34 @@ impl Helper {
         self.masks = BTreeMap::new();
     }
 
+    /// Whether face `face`'s unicode-range holds `c` (CSS Fonts 4, "unicode-range"): any code point for a face with
+    /// none.
+    fn in_range(&self, face: usize, c: u32) -> bool {
+        if face >= self.faces.len() {
+            return false;
+        }
+        let ranges = &self.faces[face].descriptors.ranges;
+        if ranges.len() == 0 {
+            return true;
+        }
+        let mut r = 0;
+        while r < ranges.len() {
+            if c >= ranges[r].0 && c <= ranges[r].1 {
+                return true;
+            }
+            r += 1;
+        }
+        false
+    }
+
     /// Whether face `face` has a glyph for `c`, asking the helper once per code point and face.
     fn covers(&mut self, face: usize, c: u32) -> bool {
         if face >= self.faces.len() || c > 0x10ffff {
             return false;
         }
         // A face is used only for the code points of its unicode-range.
-        let ranges = &self.faces[face].ranges;
-        if ranges.len() > 0 {
-            let mut inside = false;
-            let mut r = 0;
-            while r < ranges.len() {
-                if c >= ranges[r].0 && c <= ranges[r].1 {
-                    inside = true;
-                }
-                r += 1;
-            }
-            if !inside {
-                return false;
-            }
+        if !self.in_range(face, c) {
+            return false;
         }
         if self.faces[face].coverage.len() == 0 {
             self.faces[face].coverage.resize(0x110000, UNKNOWN);
@@ -547,21 +630,22 @@ impl Helper {
         covered
     }
 
-    /// The faces of `family` (a name, or a generic family) that best match `weight` and `italic`, by CSS Fonts 4's
-    /// matching: italic faces for italic text if there are any, else upright ones, and then by weight. The faces
+    /// The faces of `family` (a name, or a generic family) that best match `width`, `style` and `weight`, by CSS
+    /// Fonts 4's matching (§5.2): by width first, then by style (style_rank), and then by weight. The faces
     /// that match equally make one composite font, whose faces are tried for a character from the last defined to
     /// the first (CSS Fonts 4, "unicode-range"); they come in that order.
-    fn matching(&self, family: &[u32], generic: bool, weight: i32, italic: bool) -> Vec<usize> {
+    fn matching(&self, family: &[u32], generic: bool, width: i32, weight: i32, style: FontStyle) -> Vec<usize> {
         let mut best: Vec<usize> = Vec::new();
-        let mut best_rank: i32 = 0;
+        let mut best_rank: i64 = 0;
         let mut i = self.faces.len();
         while i > 0 {
             i -= 1;
             let face = &self.faces[i];
             let named = face.generic == generic && text::same_ignoring_case(&face.family, family);
             if named {
-                let style_rank = if face.italic == italic { 0 } else { 10000 };
-                let rank = style_rank + weight_rank(weight, face.weight);
+                let rank = (width_rank(width, face.descriptors.width) as i64) * 1_000_000 +
+                    style_rank(style, face.descriptors.style) * 10000 +
+                    weight_rank(weight, face.descriptors.weight) as i64;
                 if best.len() == 0 || rank < best_rank {
                     best.clear();
                     best_rank = rank;
@@ -574,20 +658,50 @@ impl Helper {
         best
     }
 
-    /// Of the faces `candidates`, the first that has `c`; and in `first`, the first candidate, if it has none yet.
-    fn covering(&mut self, candidates: &[usize], c: u32, first: &mut Option<usize>) -> Option<usize> {
+    /// Of the faces `candidates`, the first that has every code point of `cluster`, or with `equivalent`, the first
+    /// that draws it whole as its canonically equivalent character (CSS Fonts 4 §5.4, step 1); in `first`, the first
+    /// candidate, if it has none yet; and in `best`, the first face that has the longest start of `cluster` and the
+    /// length of that start, if it is longer than `best`'s.
+    fn covering(&mut self, candidates: &[usize], cluster: &[u32], equivalent: bool, first: &mut Option<usize>, best: &mut (usize, usize)) -> Option<usize> {
         let mut k = 0;
         while k < candidates.len() {
             let face = candidates[k];
             if first.is_none() {
                 *first = Some(face);
             }
-            if self.covers(face, c) {
+            let mut n = 0;
+            while n < cluster.len() && self.covers(face, cluster[n]) {
+                n += 1;
+            }
+            if n == cluster.len() {
                 return Some(face);
+            }
+            if equivalent && n > 0 && cluster.len() > 1 && self.draws_whole(face, cluster) {
+                return Some(face);
+            }
+            if n > best.1 {
+                *best = (face, n);
             }
             k += 1;
         }
         None
+    }
+
+    /// Whether face `face` draws `cluster`, a base and its marks, with no .notdef glyph: HarfBuzz composes a cluster
+    /// whose marks the face lacks into the canonically equivalent character that it has.
+    fn draws_whole(&mut self, face: usize, cluster: &[u32]) -> bool {
+        let glyphs = self.font_shape(FaceId(face as u32), 1024, cluster, &[], &[], false, COMMON, &[], &[]);
+        if glyphs.len() == 0 {
+            return false;
+        }
+        let mut k = 0;
+        while k < glyphs.len() {
+            if glyphs[k].id == 0 {
+                return false;
+            }
+            k += 1;
+        }
+        true
     }
 
     /// The generic family that the bundled fonts give a generic name: sans-serif, serif or monospace.
@@ -602,44 +716,20 @@ impl Helper {
         }
         b"serif"
     }
-}
 
-impl Fonts for Helper {
-    fn select(&mut self, request: &Request, c: u32) -> FaceId {
-        let mut first: Option<usize> = None;
-        let mut i = 0;
-        while i < request.families.len() {
-            let candidates = if request.families[i].generic {
-                let generic = ascii(Helper::bundled_generic(&request.families[i].name));
-                self.matching(&generic, true, request.weight, request.italic)
-            } else {
-                self.matching(&request.families[i].name, false, request.weight, request.italic)
-            };
-            if let Some(face) = self.covering(&candidates, c, &mut first) {
-                return FaceId(face as u32);
-            }
-            i += 1;
+    /// The size `face` is drawn at for font size `size`: scaled by its size-adjust (CSS Fonts 5 §4.10).
+    fn adjusted(&self, face: FaceId, size: i32) -> i32 {
+        let index = face.0 as usize;
+        if index >= self.faces.len() {
+            return size;
         }
-        // The UA's default, then each bundled family, for a face that has `c`.
-        let fallbacks: [&[u8]; 4] = [DEFAULT_GENERIC, b"sans-serif", b"serif", b"monospace"];
-        let mut k = 0;
-        while k < fallbacks.len() {
-            let generic = ascii(fallbacks[k]);
-            let candidates = self.matching(&generic, true, request.weight, request.italic);
-            if let Some(face) = self.covering(&candidates, c, &mut first) {
-                return FaceId(face as u32);
-            }
-            k += 1;
-        }
-        match first {
-            Some(face) => FaceId(face as u32),
-            None => FaceId(4),
-        }
+        part_of(size, self.faces[index].descriptors.size_adjust)
     }
 
-    fn metrics(&mut self, face: FaceId, size: i32) -> Metrics {
+    /// The metrics of `face`'s font at `size`, as the helper gives them.
+    fn font_metrics(&mut self, face: FaceId, size: i32) -> Metrics {
         if size > MAX_SIZE {
-            let m = self.metrics(face, MAX_SIZE);
+            let m = self.font_metrics(face, MAX_SIZE);
             return Metrics {
                 ascent: scale_from_max(m.ascent, size),
                 descent: scale_from_max(m.descent, size),
@@ -715,9 +805,10 @@ impl Fonts for Helper {
         metrics
     }
 
-    fn shape(&mut self, face: FaceId, size: i32, text: &[u32], rtl: bool, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
+    /// The glyphs of `text` in `face`'s font at `size`, as the helper shapes them.
+    fn font_shape(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
         if size > MAX_SIZE {
-            let mut glyphs = self.shape(face, MAX_SIZE, text, rtl, features, language);
+            let mut glyphs = self.font_shape(face, MAX_SIZE, text, before, after, rtl, script, features, language);
             let mut i = 0;
             while i < glyphs.len() {
                 glyphs[i].advance = scale_from_max(glyphs[i].advance, size);
@@ -739,8 +830,16 @@ impl Fonts for Helper {
         payload.number(size as u64);
         payload.raw(b",\"codePoints\":");
         push_code_points(&mut payload, text);
+        // The text around the run, which shapes it: its last and first MAX_CONTEXT code points.
+        payload.raw(b",\"before\":");
+        push_code_points_from(&mut payload, before, before.len().saturating_sub(MAX_CONTEXT), before.len());
+        payload.raw(b",\"after\":");
+        push_code_points_from(&mut payload, after, 0, if after.len() > MAX_CONTEXT { MAX_CONTEXT } else { after.len() });
         payload.raw(b",\"direction\":");
         payload.raw(if rtl { b"\"rtl\"" } else { b"\"ltr\"" });
+        payload.raw(b",\"script\":");
+        let tag: [u8; 4] = [(script >> 24) as u8, (script >> 16) as u8, (script >> 8) as u8, script as u8];
+        payload.string(&tag);
         payload.raw(b",\"language\":");
         payload.string(&language_tag(language));
         payload.raw(b",\"features\":[");
@@ -799,7 +898,8 @@ impl Fonts for Helper {
         out
     }
 
-    fn glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
+    /// The coverage of glyph `id` of `face`'s font at `size`, as the helper rasterizes it.
+    fn font_glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
         let index = face.0 as usize;
         if index >= self.faces.len() || size <= 0 || size > MAX_SIZE || x_fraction < 0 || x_fraction > 63 {
             return None;
@@ -876,9 +976,140 @@ impl Fonts for Helper {
         }
         mask
     }
+}
 
-    fn breaks(&mut self, text: &[u32]) -> Vec<Break> {
-        let opportunities = linebreak::opportunities(text, false);
+impl Fonts for Helper {
+    fn select(&mut self, request: &Request, cluster: &[u32]) -> (FaceId, usize) {
+        // CSS Fonts 4 §5.4. Step 1: each family of the list, for a face that has the whole cluster or draws it as
+        // its canonically equivalent character.
+        let mut first: Option<usize> = None;
+        let mut best: (usize, usize) = (0, 0);
+        let mut i = 0;
+        while i < request.families.len() {
+            let candidates = if request.families[i].generic {
+                let generic = ascii(Helper::bundled_generic(&request.families[i].name));
+                self.matching(&generic, true, request.width, request.weight, request.style)
+            } else {
+                self.matching(&request.families[i].name, false, request.width, request.weight, request.style)
+            };
+            if let Some(face) = self.covering(&candidates, cluster, true, &mut first, &mut best) {
+                return (FaceId(face as u32), cluster.len());
+            }
+            i += 1;
+        }
+        // Step 2: the UA's installed fallback, the default family and then each bundled one, for a face that has
+        // the whole cluster.
+        let mut fallback_first: Option<usize> = None;
+        let mut fallback_best: (usize, usize) = (0, 0);
+        let fallbacks: [&[u8]; 4] = [DEFAULT_GENERIC, b"sans-serif", b"serif", b"monospace"];
+        let mut k = 0;
+        while k < fallbacks.len() {
+            let generic = ascii(fallbacks[k]);
+            let candidates = self.matching(&generic, true, request.width, request.weight, request.style);
+            if let Some(face) = self.covering(&candidates, cluster, false, &mut fallback_first, &mut fallback_best) {
+                return (FaceId(face as u32), cluster.len());
+            }
+            k += 1;
+        }
+        // Step 3: the list's face with the longest start of the cluster draws that start, and the rest is matched
+        // on its own. Where no face of the list has the cluster's first code point, the fallback with the longest
+        // start; where none has it at all, the first family's face draws it with its .notdef glyph.
+        if best.1 > 0 {
+            return (FaceId(best.0 as u32), best.1);
+        }
+        if fallback_best.1 > 0 {
+            return (FaceId(fallback_best.0 as u32), fallback_best.1);
+        }
+        let one = if cluster.len() > 0 { 1 } else { 0 };
+        match first {
+            Some(face) => (FaceId(face as u32), one),
+            None => (FaceId(4), one),
+        }
+    }
+
+    fn first_available(&mut self, request: &Request) -> FaceId {
+        // CSS Fonts 4 §5.2: the first face of the families whose unicode-range does not exclude U+0020, whether or
+        // not it has a glyph for it; else the UA's default font.
+        let mut i = 0;
+        while i < request.families.len() {
+            let candidates = if request.families[i].generic {
+                let generic = ascii(Helper::bundled_generic(&request.families[i].name));
+                self.matching(&generic, true, request.width, request.weight, request.style)
+            } else {
+                self.matching(&request.families[i].name, false, request.width, request.weight, request.style)
+            };
+            let mut k = 0;
+            while k < candidates.len() {
+                if self.in_range(candidates[k], 0x20) {
+                    return FaceId(candidates[k] as u32);
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        let defaults = self.matching(&ascii(DEFAULT_GENERIC), true, request.width, request.weight, request.style);
+        match defaults.first() {
+            Some(face) => FaceId(*face as u32),
+            None => FaceId(4),
+        }
+    }
+
+    fn metrics(&mut self, face: FaceId, size: i32) -> Metrics {
+        // size-adjust scales the font's metrics, and the overrides are parts of the adjusted size (CSS Fonts 5
+        // §4.10: "overrides provided by @font-face descriptors are scaled by the given percentage").
+        let used = self.adjusted(face, size);
+        let mut m = self.font_metrics(face, used);
+        let index = face.0 as usize;
+        if index < self.faces.len() {
+            let d = &self.faces[index].descriptors;
+            if let Some(p) = d.ascent_override {
+                m.ascent = part_of(used, p);
+            }
+            if let Some(p) = d.descent_override {
+                m.descent = part_of(used, p);
+            }
+            if let Some(p) = d.line_gap_override {
+                m.line_gap = part_of(used, p);
+            }
+        }
+        m
+    }
+
+    fn shape(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
+        let used = self.adjusted(face, size);
+        // The face's own features first, which the text's override (CSS Fonts 4 §7.2); past MAX_FEATURES, the
+        // face's earliest are left out.
+        let index = face.0 as usize;
+        if index >= self.faces.len() || self.faces[index].descriptors.features.len() == 0 {
+            return self.font_shape(face, used, text, before, after, rtl, script, features, language);
+        }
+        let own = self.faces[index].descriptors.features.clone();
+        let room = MAX_FEATURES.saturating_sub(features.len());
+        let mut all: Vec<Feature> = Vec::new();
+        let mut k = own.len().saturating_sub(room);
+        while k < own.len() {
+            all.push(own[k]);
+            k += 1;
+        }
+        all.extend_from_slice(features);
+        self.font_shape(face, used, text, before, after, rtl, script, &all, language)
+    }
+
+    fn glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
+        let used = self.adjusted(face, size);
+        self.font_glyph(face, used, id, x_fraction)
+    }
+
+    fn breaks(&mut self, text: &[u32], word_break: &[WordBreak]) -> Vec<Break> {
+        let mut modes: Vec<u8> = Vec::new();
+        for w in word_break.iter() {
+            modes.push(match w {
+                WordBreak::Normal => linebreak::WORD_NORMAL,
+                WordBreak::BreakAll => linebreak::BREAK_ALL,
+                WordBreak::KeepAll => linebreak::KEEP_ALL,
+            });
+        }
+        let opportunities = linebreak::opportunities(text, false, &modes);
         let mut out: Vec<Break> = Vec::new();
         let mut i = 0;
         while i < opportunities.len() {

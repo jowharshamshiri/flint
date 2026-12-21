@@ -13,6 +13,7 @@ Each folder of goldens names the kind of source it draws (KINDS):
   LABEL...`, an axis-aligned rectangle in CSS pixels filled with an opaque color, `#rrggbb`. The image starts
   white, as a page's canvas does, and the rectangles are filled in order, each over those before it. A line that starts
   with `#` is a comment.
+- text/NAME.rects: the same, for text and bidi pages set in Ahem, whose glyphs are boxes of known places.
 """
 
 import os
@@ -73,6 +74,7 @@ def draw_rects(path):
 # A folder of goldens, and the extension and drawing function of the sources it holds.
 KINDS = {
     "flow": (".rects", draw_rects),
+    "text": (".rects", draw_rects),
 }
 
 

@@ -8,8 +8,9 @@ tree, so the table is always that of the locked data.
 
 Each code point's value packs its line breaking class (the low 6 bits) with the flags that UAX #14's rules ask of
 it: East_Asian_Width F, W or H ($EastAsian, LB19a and LB30), General_Category Pi and Pf (LB15a, LB15b and LB19), and
-Extended_Pictographic with General_Category Cn (LB30b). LB1's resolution of AI, SG, XX and SA is made here, as its
-table gives it: AI, SG and XX are AL, and SA is CM for Mn and Mc and AL otherwise. CJ is kept, as CSS resolves it
+Extended_Pictographic with General_Category Cn (LB30b), and SA, which CSS Text 3 §5.1 breaks between letter units
+where no dictionary does. LB1's resolution of AI, SG, XX and SA is made here, as its table gives it: AI, SG and XX are
+AL, and SA is CM for Mn and Mc and AL otherwise. CJ is kept, as CSS resolves it
 by line-break. The table is a sorted list of range starts, the first 0, and each range's value, so that a binary
 search for the last start at most a code point finds its range.
 """
@@ -26,6 +27,7 @@ EAST_ASIAN = 1 << 6
 PI = 1 << 7
 PF = 1 << 8
 PICTOGRAPHIC_UNASSIGNED = 1 << 9
+SOUTHEAST_ASIAN = 1 << 10
 LAST = 0x10FFFF
 
 
@@ -100,6 +102,7 @@ def main():
     values = []
     for c in range(LAST + 1):
         name = classes[c]
+        southeast_asian = name == "SA"
         if name == "SA":
             name = "CM" if category[c] in ("Mn", "Mc") else "AL"
         name = RESOLVED.get(name, name)
@@ -114,6 +117,8 @@ def main():
             value |= PF
         if pictographic[c] and category[c] == "Cn":
             value |= PICTOGRAPHIC_UNASSIGNED
+        if southeast_asian:
+            value |= SOUTHEAST_ASIAN
         values.append(value)
 
     starts, packed = [], []
@@ -141,7 +146,9 @@ def main():
     out.write("/// General_Category Pf.\n")
     out.write(f"pub const PF: u16 = {PF};\n")
     out.write("/// Extended_Pictographic and General_Category Cn.\n")
-    out.write(f"pub const PICTOGRAPHIC_UNASSIGNED: u16 = {PICTOGRAPHIC_UNASSIGNED};\n\n")
+    out.write(f"pub const PICTOGRAPHIC_UNASSIGNED: u16 = {PICTOGRAPHIC_UNASSIGNED};\n")
+    out.write("/// Line_Break SA (Southeast Asian), before LB1 resolves it.\n")
+    out.write(f"pub const SOUTHEAST_ASIAN: u16 = {SOUTHEAST_ASIAN};\n\n")
     write_array(out, "LINE_STARTS", "u32", starts)
     write_array(out, "LINE_VALUES", "u16", packed)
 
