@@ -192,8 +192,15 @@ fn block_content_shift(s: &BoxStyle, free: i32) -> i32 {
     if shift < 0 && !a.unsafe_ { 0 } else { shift }
 }
 
+/// Whether an ancestor with an auto height ends quirks mode's walk up to the height a percentage height resolves
+/// against, leaving it indefinite: an absolutely positioned one, or a flex or grid container, which is no block
+/// container (the Quirks Mode Standard's percentage height calculation quirk, step 4).
+fn ends_percentage_quirk(s: &BoxStyle) -> bool {
+    s.is_out_of_flow_positioned() || crate::flex::is_flex(s.display) || crate::grid::is_grid(s.display)
+}
+
 /// A min or max size `v` as a content size: less the borders and paddings `frame` under `box-sizing: border-box`.
-fn content_size(s: &BoxStyle, v: i32, frame: i32) -> i32 {
+pub fn content_size(s: &BoxStyle, v: i32, frame: i32) -> i32 {
     if s.border_box_sizing { geom::max(geom::sub(v, frame), 0) } else { v }
 }
 
@@ -312,6 +319,9 @@ pub enum HeightRule {
     /// This content height, which a flex or grid container has resolved, and against which percentages inside
     /// resolve.
     Exact(i32),
+    /// This content height, which a flex container has resolved but which is not definite, so percentages inside
+    /// do not resolve against it (CSS Flexbox 1 §9.8).
+    Fixed(i32),
 }
 
 /// What laying out a block-level box in flow gives its parent.
@@ -356,6 +366,8 @@ pub struct Ctx<'a, F: Fonts + Drop> {
     bases: Vec<Option<Cb>>,
     /// Each grid container laid out so far, with its lines and track edges.
     grids: Vec<(BoxId, crate::grid::GridFrame)>,
+    /// Each grid item's grid area height as its grid last sized it, None while it is indefinite.
+    areas: Vec<(BoxId, Option<i32>)>,
 }
 
 /// Lays out `tree` in a viewport of `width × height` CSS pixels.
@@ -364,7 +376,7 @@ pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i
     let initial = BoxStyle::of(&css::computed::initial_style());
     let mut bases: Vec<Option<Cb>> = Vec::new();
     bases.resize(tree.boxes.len(), None);
-    let mut ctx = Ctx { tree, fonts, out: Layout::new(tree.boxes.len(), viewport), pending: Vec::new(), initial, imposed: None, narrowed: Vec::new(), bases, grids: Vec::new() };
+    let mut ctx = Ctx { tree, fonts, out: Layout::new(tree.boxes.len(), viewport), pending: Vec::new(), initial, imposed: None, narrowed: Vec::new(), bases, grids: Vec::new(), areas: Vec::new() };
     if let Some(root) = tree.root {
         let cb = Cb { x: viewport.x0, y: viewport.y0, width: geom::sub(viewport.x1, viewport.x0), height: Some(geom::sub(viewport.y1, viewport.y0)) };
         table::collapse_all(&mut ctx, root, 0);
@@ -467,6 +479,28 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
         }
         None
+    }
+
+    /// Grid item `id`'s grid area height, which its percentage height resolves against (CSS Grid 2 §6.2): Some(None)
+    /// while it is indefinite, None if `id` is no grid item its grid has sized.
+    pub fn area_height(&self, id: BoxId) -> Option<Option<i32>> {
+        for (k, h) in self.areas.iter() {
+            if *k == id {
+                return Some(*h);
+            }
+        }
+        None
+    }
+
+    /// Records grid item `id`'s grid area height, None while it is indefinite, replacing an earlier one.
+    pub fn set_area_height(&mut self, id: BoxId, height: Option<i32>) {
+        for entry in self.areas.iter_mut() {
+            if entry.0 == id {
+                entry.1 = height;
+                return;
+            }
+        }
+        self.areas.push((id, height));
     }
 
     /// Records grid container `id`'s lines and track edges, replacing those of an earlier layout.
@@ -1289,6 +1323,9 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             if !ps.height.is_auto() {
                 return *cb;
             }
+            if ends_percentage_quirk(ps) {
+                return *cb;
+            }
             at = self.tree.parent_of(p);
         }
         Cb { height: Some(geom::sub(self.out.viewport.y1, self.out.viewport.y0)), ..*cb }
@@ -1298,13 +1335,16 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     /// percentage of a definite containing block height, the initial containing block's at the root; or, for an
     /// absolutely positioned box of auto height, what its top and bottom insets leave of its containing block's
     /// (CSS 2 §10.6.4). A box's containing block is the one its sizing last began with, where it has begun: an
-    /// absolutely positioned box's is its positioned ancestor's padding box; else a percentage resolves against its
-    /// parent, or in quirks mode against the nearest ancestor whose height is not auto (Quirks Mode §3.5). Paddings
+    /// absolutely positioned box's is its positioned ancestor's padding box; a grid item's percentage resolves
+    /// against its grid area (CSS Grid 2 §6.2); else a percentage resolves against its parent, or in quirks mode
+    /// against the nearest ancestor whose height is not auto, up to an absolutely positioned box or a flex or grid
+    /// container (Quirks Mode §3.5). Paddings
     /// and borders resolve against that containing block's width. A table cell's or a table's height, and an auto
     /// height otherwise, are indefinite.
     pub fn definite_height(&self, id: BoxId) -> Option<i32> {
         // The boxes from `id` up to the first whose height decides without its ancestors.
         let mut chain: Vec<BoxId> = Vec::new();
+        let mut area: Option<Option<i32>> = None;
         let mut at = Some(id);
         while let Some(b) = at {
             if chain.len() >= tree::MAX_DEPTH {
@@ -1313,7 +1353,13 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             chain.push(b);
             let s = self.style(b);
             let based = self.basis(b).is_some();
-            if s.is_out_of_flow_positioned() {
+            let walks = s.height.has_percent() || (self.tree.quirks && s.height.is_auto() && b != id);
+            // A grid item's percentage is of its grid area, not of its grid container (CSS Grid 2 §6.2).
+            let grid_area = if walks { self.area_height(b) } else { None };
+            if let Some(a) = grid_area {
+                area = Some(a);
+                at = None;
+            } else if s.is_out_of_flow_positioned() {
                 // Its containing block is not its parent's content box: only the one its sizing began with serves.
                 if !based {
                     return None;
@@ -1321,15 +1367,17 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 at = None;
             } else if s.height.has_percent() && !based {
                 at = self.tree.parent_of(b);
-            } else if self.tree.quirks && s.height.is_auto() && b != id && !based {
+            } else if self.tree.quirks && s.height.is_auto() && b != id && !based && !ends_percentage_quirk(s) {
                 at = self.tree.parent_of(b);
             } else {
                 at = None;
             }
         }
-        // Down from the top: its containing block's height, which is the viewport's at the root.
-        let mut h: Option<i32> = match chain.last() {
-            Some(&top) => match self.basis(top) {
+        // Down from the top: a grid item's area height, else its containing block's height, which is the
+        // viewport's at the root.
+        let mut h: Option<i32> = match (area, chain.last()) {
+            (Some(a), _) => a,
+            (None, Some(&top)) => match self.basis(top) {
                 Some(cb) => {
                     let s = self.style(top);
                     self.quirk_cb(top, s, &cb).height
@@ -1339,7 +1387,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                     Some(_) => None,
                 },
             },
-            None => None,
+            (None, None) => None,
         };
         let mut k = chain.len();
         while k > 0 {
@@ -1512,6 +1560,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             (_, HeightRule::Style) => self.specified_height(id, &s, &quirk_cb, &border, &padding),
             (_, HeightRule::Content) => None,
             (_, HeightRule::Exact(h)) => Some(geom::max(h, 0)),
+            (_, HeightRule::Fixed(h)) => Some(geom::max(h, 0)),
         };
         // A table's captions, in its wrapper box, above and below its border box (CSS 2 §17.4).
         let table_box = is_table_box(s.display);
@@ -1522,11 +1571,12 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let y = geom::add(y, caption_top);
         let content_x = geom::add(geom::add(x, border[LEFT]), padding[LEFT]);
         let content_y = geom::add(geom::add(y, border[TOP]), padding[TOP]);
-        // Percentages inside resolve against the used height, within min-height and max-height (CSS 2 §10.5), or
-        // in a cell's second pass against its used height.
+        // Percentages inside resolve against the used height, within min-height and max-height (CSS 2 §10.5), in a
+        // cell's second pass against its used height, or against the height an aspect ratio gives an auto height.
         let used_spec = match (self.imposed, height_spec, rule) {
             (Some((c, h, _)), _, _) if c == id => Some(h),
             (_, Some(h), HeightRule::Exact(_)) => Some(h),
+            (_, Some(_), HeightRule::Fixed(_)) => None,
             (_, Some(h), _) => Some(self.clamp_height(&s, h, h, cb, &border, &padding)),
             (_, None, _) => self.ratio_height(id, &s, width, cb, &border, &padding),
         };
@@ -1833,7 +1883,10 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 (Some(ratio), Some(h)) => Ctx::<F>::width_from_ratio(&s, ratio, h, frame, frame_h),
                 _ => {
                     let avail = geom::max(geom::sub(geom::sub(geom::sub(cb.width, margin[LEFT]), margin[RIGHT]), frame), 0);
-                    self.shrink_to_fit(id, avail, depth)
+                    let w = self.shrink_to_fit(id, avail, depth);
+                    // Within the min-height and max-height an aspect ratio transfers (CSS Sizing 4 §5.2).
+                    let (floor, cap) = intrinsic::transferred_widths(self, id);
+                    intrinsic::within_transferred(w, w, floor, cap).0
                 }
             },
         };
@@ -2173,11 +2226,14 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 (x, w)
             }
             (l, None, r) => {
-                // With both insets auto, the start inset is the static position (CSS 2 §10.3.7, CSS Positioned
-                // Layout 3 §3.5.1): the room runs from there to the containing block's far edge. A flex or grid
-                // container's child aligns in its area instead, which is all its room.
-                let static_inset = match (l, r, p.align) {
-                    (None, None, None) => if p.rtl { geom::sub(geom::add(cb.x, cb.width), p.dx) } else { geom::sub(p.dx, cb.x) },
+                // With both insets auto, the insets follow the static position and the box's alignment (CSS 2
+                // §10.3.7, CSS Positioned Layout 3 §3.5.1); a flex or grid container's child aligns in its area
+                // instead, which is all its room.
+                let static_inset = match (l, r) {
+                    (None, None) => {
+                        let (a, b) = self.static_insets(&p, &cb);
+                        geom::add(a, b)
+                    }
                     _ => 0,
                 };
                 let room = geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(geom::sub(cb.width, l.unwrap_or(0)), r.unwrap_or(0)), static_inset), margin[LEFT]), margin[RIGHT]), frame_w);
@@ -2301,11 +2357,26 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     /// axis, and by its align-self about that zero-thickness rectangle at its block-start static position;
     /// `auto` takes the parent's justify-items or align-items, and the start-wise values keep CSS 2's position.
     fn block_static_start(&self, p: &Pending, g: &Geometry, horizontal: bool, size: i32) -> i32 {
-        let fallback = unaligned_static(p, horizontal, size);
+        let how = match self.block_static_alignment(p, horizontal) {
+            Some(h) => h,
+            None => return unaligned_static(p, horizontal, size),
+        };
+        if horizontal {
+            let area = g.content_box();
+            aligned(area.x0, geom::sub(area.x1, area.x0), size, how)
+        } else {
+            aligned(p.dy, 0, size, how)
+        }
+    }
+
+    /// How a block-level pending box `p` aligns in its static-position rectangle along x (`horizontal`) or y: 0
+    /// start, 1 centre, 2 end, physically; None for a box this does not apply to and for the start-wise values,
+    /// which keep CSS 2's static position (CSS Positioned Layout 3 §3.5).
+    fn block_static_alignment(&self, p: &Pending, horizontal: bool) -> Option<u8> {
         let s = self.style(p.id);
         let parent = self.style(p.parent);
-        if s.was_inline || crate::flex::is_flex(parent.display) || crate::grid::is_grid(parent.display) {
-            return fallback;
+        if p.align.is_some() || s.was_inline || crate::flex::is_flex(parent.display) || crate::grid::is_grid(parent.display) {
+            return None;
         }
         let own = if horizontal { s.align.justify_self.pos } else { s.align.align_self.pos };
         let pos = match own {
@@ -2323,15 +2394,41 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             Pos::Left => if horizontal { Some(0) } else { None },
             _ => None,
         };
-        let how = match how {
-            Some(h) => h,
-            None => return fallback,
+        how
+    }
+
+    /// The start and end insets that a pending box `p` with both horizontal insets auto takes in containing block
+    /// `cb` (CSS Positioned Layout 3 §3.5.1): for start alignment the static position to the start edge and zero,
+    /// for end alignment zero and the static-position rectangle's end to the end edge, for centre alignment those
+    /// that centre the largest room on the rectangle's centre; CSS 2's static position otherwise (§10.3.7).
+    fn static_insets(&self, p: &Pending, cb: &Cb) -> (i32, i32) {
+        let cb_end = geom::add(cb.x, cb.width);
+        let rect = match self.geometry(p.parent) {
+            Some(g) => g.content_box(),
+            None => return (0, 0),
         };
-        if horizontal {
-            let area = g.content_box();
-            aligned(area.x0, geom::sub(area.x1, area.x0), size, how)
-        } else {
-            aligned(p.dy, 0, size, how)
+        match self.block_static_alignment(p, true) {
+            Some(0) => (geom::sub(rect.x0, cb.x), 0),
+            Some(2) => (0, geom::sub(cb_end, rect.x1)),
+            Some(_) => {
+                let centre = geom::add(rect.x0, geom::sub(rect.x1, rect.x0) / 2);
+                let start = geom::sub(centre, cb.x);
+                let end = geom::sub(cb_end, centre);
+                if start <= end {
+                    (0, geom::sub(cb.width, geom::add(start, start)))
+                } else {
+                    (geom::sub(cb.width, geom::add(end, end)), 0)
+                }
+            }
+            None => {
+                if p.align.is_some() {
+                    (0, 0)
+                } else if p.rtl {
+                    (0, geom::sub(cb_end, p.dx))
+                } else {
+                    (geom::sub(p.dx, cb.x), 0)
+                }
+            }
         }
     }
 
