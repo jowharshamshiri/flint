@@ -84,6 +84,12 @@ standard frozen in `deps.lock` contradicts, where no case of the snapshot assert
 expects against what the standard gives (`expected`, `standard_gives`) and the case's SHA-256 (`case_sha256`);
 generation fails if the case's file differs. A case that only fails is never excluded this way.
 
+A rule with `open_issue` matches the one case it names: a case whose expectation rests on behaviour that a standard
+frozen in `deps.lock` leaves open with an issue, and that no other frozen text gives. The rule names the sections and
+quotes the issue with the normative text around it (`sections`, `quote`), says what the case relies on
+(`relies_on`) and gives the case's SHA-256 (`case_sha256`); generation fails if the case's file differs. A case that
+only fails is never excluded this way.
+
 A rule with `default_font_metrics` matches the one case it names: a case that passes only with a default font
 whose metrics differ from those of the bundled face Flint uses for its family. The rule names that face (`face`),
 the metric layout uses and what the standards make of it (`uses`), and the metric the case assumes (`assumes`);
@@ -271,6 +277,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule (below) |
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them in any engine, each named by an `unmatchable` rule (below) |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule (below) |
+| `open-issue-in-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation rests on behaviour a frozen standard leaves open with an issue, each named by an `open_issue` rule (below) |
 
 The cases a frozen standard contradicts:
 
@@ -296,6 +303,12 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-values/calc-width-table-fixed-1.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Columns whose size is computed as a sum of a percentage and a pixel length must be sized as if they counted as two columns, one with the pixel value, the other with the percentage value" | the fixed-mode cells of width `calc(50% + 1px)` and `calc(2 * 10% + 0.5 * 500px)` sized as `width: auto`, 394px beside the 104px cell | 251.35px and 246.64px, and 380.93px and 117.06px: a percentage column and a length column each, the excess width going in proportion to the length columns' widths |
 | `/css/css-tables/fixed-layout-calc-width-001.html` | The same text; the `<wpt>` block of #distributing-width-to-columns lists this case, while #width-distribution-in-fixed-mode's text gives the two-column rule | the `<col>` of width `calc(20% + 80px)` in the 200px fixed-mode table sized as `width: auto`, its cells 100px and 100px | 120px and 80px: a 20% column and an 80px column, the auto column taking the 80px left |
 | `/css/css-tables/fixed-table-layout-collapsed-border-rtl-001.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Cells ignore their border and padding size if their width is a percentage ('box-sizing' is ignored)" | the `width: 50%` cell of the 100px fixed-mode table 75px wide, its 50% with its two 12.5px collapsed half-borders, leaving the auto columns 12.5px each | 50px, 25px and 25px: the 50% column takes 50px whatever its borders, and the auto columns share the rest |
+
+The cases whose expectation rests on behaviour a frozen standard leaves open:
+
+| Case | Frozen text | The case relies on |
+|---|---|---|
+| `/css/css-tables/visibility-collapse-colspan-003.html` | CSS Tables 3: "ISSUE(478): We need a resolution on what visibility:collapse does."; CSS 2 §17.5.5: the suppression of a collapsed row or column "does not otherwise affect the layout of the table", and §17.5.2.2's automatic table layout is not required | the extra min-content of a `colspan=3` cell, longer than in its reference, going wholly to the collapsed column, so that the visible columns stay as in the reference |
 
 A case whose standing against the frozen text its gate settles by measuring Flint's rendering, before any rule names
 it:

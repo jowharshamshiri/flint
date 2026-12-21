@@ -575,7 +575,7 @@ def generate(wpt, rules, rules_name, rules_dir):
     rule_fields = ("id", "type", "reference", "source")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
     # ("values", (functions, units outside the css crate), name), ("case", case id, name) for a superseded,
-    # contradicts_frozen or default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
+    # contradicts_frozen, open_issue or default-font-metrics rule, or ("unmatchable", (case id, linked reference), name).
     id_rules = []
     for r in rules["rules"]:
         if "unmatchable" in r:
@@ -608,6 +608,21 @@ def generate(wpt, rules, rules_name, rules_dir):
                 if hashlib.sha256(f.read()).hexdigest() != r["case_sha256"]:
                     fail("a contradicts_frozen rule's case_sha256 is for another %s: the rule no longer holds" % r["contradicts_frozen"])
             id_rules.append(("case", r["contradicts_frozen"], r["exclusion"]))
+            continue
+        if "open_issue" in r:
+            # One case whose expectation rests on behaviour that the frozen standard leaves open with an issue: the
+            # rule quotes the issue and the normative text around it, says what the case relies on that no frozen
+            # text gives, and holds only while the case is the file it names.
+            fields = {"open_issue", "sections", "quote", "relies_on", "case_sha256", "exclusion"}
+            if set(r) != fields:
+                fail("an open_issue rule for %r takes %s, all of them" % (r["exclusion"], ", ".join(sorted(fields - {"exclusion"}))))
+            file_path = os.path.join(wpt, r["open_issue"].lstrip("/"))
+            if not os.path.isfile(file_path):
+                fail("an open_issue rule names %s, which the snapshot does not hold" % r["open_issue"])
+            with open(file_path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != r["case_sha256"]:
+                    fail("an open_issue rule's case_sha256 is for another %s: the rule no longer holds" % r["open_issue"])
+            id_rules.append(("case", r["open_issue"], r["exclusion"]))
             continue
         if "superseded" in r:
             # One case that asserts behaviour a frozen standard replaced: the rule names the frozen section it
