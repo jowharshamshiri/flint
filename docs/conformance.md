@@ -232,6 +232,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule; css.json has none |
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them, each named by an `unmatchable` rule; css.json has none |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule; css.json has none |
+| `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | `css-variables/vars-font-shorthand-001`, which passes only with a default serif whose 16px space is a whole pixel (Times New Roman's 0.25 em): Noto Serif's 0.2598 em space puts its inline-blocks at fractional x, where each snapped background shows a column of red beside the antialiased edge of the glyph covering it |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -283,6 +284,7 @@ Ten more, each by its id, go to the area whose feature decides them, since their
 | `/css/css-text/line-breaking/line-breaking-032.html` | `paint` | The same |
 | `/css/css-text/line-breaking/line-breaking-replaced-002.html` | `paint` | The same |
 | `/css/css-text/line-breaking/line-breaking-replaced-003.html` | `paint` | The same |
+| `/css/css-text-decor/text-decoration-propagation-01.html` | `paint` | SVG in HTML: an `<svg>` replaced element whose `<text>` the inline layout does not lay out |
 
 `flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
 too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
@@ -314,7 +316,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective, filters, blend modes and isolation, masks and clip-path, multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | `calc-size()`, units the css crate does not hold, and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
