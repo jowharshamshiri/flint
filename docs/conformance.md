@@ -270,10 +270,8 @@ and a crashtest passes when its page loads and renders without failing.
 Ahead of `flow`, three gates with `with` patterns route a case of a flow folder whose pages use a feature
 another area owns: web fonts (an `@font-face` rule, or a font sheet of `/fonts/` other than Ahem's) to
 `text`; a flex or grid container to `layout`; images, canvas, SVG, rounded corners, shadows, gradients,
-CSS animations and transitions to `paint`. One more, by its id, sends
-`/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` to `layout`: it matches its reference only with
-classic scrollbars, a root scrollbar covering what it draws at 100vw as a div's scrollbar does in the reference.
-Twenty-three more, each by its id, go to the area whose feature decides them, since their own layout or paint is exact:
+CSS animations and transitions to `paint`.
+Twenty-two more, each by its id, go to the area whose feature decides them, since their own layout or paint is exact:
 
 | Case | Gate | Feature it needs |
 |---|---|---|
@@ -283,7 +281,6 @@ Twenty-three more, each by its id, go to the area whose feature decides them, si
 | `/css/CSS2/lists/list-style-image-007.html` | `paint` | List marker images: one that does not load leaves the `list-style-type` marker |
 | `/css/css-inline/empty-span-size-002.html` | `paint` | Outline painting: an outline edge at a fractional position snaps to device pixels as border edges do |
 | `/css/CSS2/positioning/auto-position-rtl-child-viewport-scrollbar.html` | `layout` | Overflow and scrolling: the viewport's classic scrollbars narrow the containing block |
-| `/css/css-tables/table-cell-overflow-auto.html` | `layout` | Overflow and scrolling: a table cell's horizontal scrollbar takes room from the cell |
 | `/css/css-sizing/stretch/positioned-non-replaced-1.html` | `layout` | Stretch sizing: an absolutely positioned box's `width` and `height: stretch` |
 | `/css/css-text/white-space/white-space-intrinsic-size-024.html` | `layout` | Replaced elements: an `img` with no `src`, which represents nothing, has a natural size of 0×0 |
 | `/css/css-text/white-space/white-space-intrinsic-size-025.html` | `layout` | The same |
@@ -529,6 +526,8 @@ The cases that rest on behaviour a frozen standard leaves to the user agent:
 | `/css/css-text/line-breaking/segment-break-transformation-punctuation-003.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Removing a segment break in Japanese between an English word and Japanese text, beside an ideographic space and full-width punctuation (Mozilla bug 1950321), which the draft's rules keep as a space |
 | `/css/css-text/line-breaking/segment-break-transformation-ignorable-1.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Looking past default-ignorable characters (variation selectors, a soft hyphen, U+200E) for the characters beside a segment break (Mozilla bug 1927458); the draft's rules take the characters immediately before and after it |
 | `/css/css-text/line-breaking/segment-break-transformation-currency-001.html` | CSS Text 3 #line-break-transform: "The rules for this operation are UA-defined in this level." Flint takes the CSS Working Group's draft rules (docs/interfaces.md) | Keeping a space beside currency symbols in Japanese (Mozilla bug 1940947): the draft's rules remove the segment breaks beside € (a symbol of width A next to a wide character in Japanese) and ₩ (width H) |
+| `/css/css-flexbox/content-height-with-scrollbars.html` | CSS Overflow 3 #scrollbar-gutter-property: "Whether classic scrollbars or overlay scrollbars are used [...] is UA defined. [...] In the case of overlay scrollbars, no scrollbar gutter is present." Flint's are overlay scrollbars (above) | A classic scrollbar 15px high, whose gutter leaves a wrapping 100px column too short for its two 50px items, so that the second starts a column beside the first |
+| `/css/css-values/viewport-units-scrollbars-auto-vhw-001.html` | The same | Classic scrollbars 15px wide along the viewport's right and bottom edges, covering the 4px borders at the end edges of a 100vw by 100vh body |
 
 `/css/css-text/letter-spacing/letter-spacing-212.html` is outside the profile by an `outside_profile` rule: it checks
 letter-spacing on `<ruby>` annotations, and ruby is outside it.
