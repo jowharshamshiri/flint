@@ -35,7 +35,9 @@ A reftest or crashtest, which has no subtests, is excluded by its first `content
 is one of the rules file's `script_apis`: an absent script API that a page merely touches does not decide it.
 
 A rule excludes a case when each pattern it gives matches: `id` the case's id, `type` its type, `reference` the
-URL of one of its references, `source` the text of one of its pages. A rule with `declares` instead excludes a
+URL of one of its references, `source` the text of one of its pages, `linked` a rule (its selector and block) of a
+style sheet of the snapshot that one of its pages links and that can apply there: the page has every class, id and
+element that one of the rule's selectors names. A rule with `declares` instead excludes a
 case one of whose pages declares a CSS property that the list it names (css-properties.json, the css crate's
 longhands, shorthands and aliases) does not hold, in a style attribute, a <style> element or a style sheet of the
 snapshot that a page links; the rule's `in_profile` list names properties the profile's features name that the
@@ -522,9 +524,9 @@ def declared(wpt, path, text):
     return {name for name, _ in declarations(wpt, path, text)}
 
 
-def declarations(wpt, path, text):
-    """The declarations of a page's CSS, as (property, value): those `declared` names, with their values."""
-    sheets = [m.group(1) for m in STYLE_ELEMENT.finditer(text)]
+def linked_sheets(wpt, path, text):
+    """The texts of the snapshot's style sheets that a page links."""
+    sheets = []
     for link in LINKED_SHEET.finditer(text):
         h = HREF.search(link.group(0))
         if h is None:
@@ -538,6 +540,42 @@ def declarations(wpt, path, text):
         if os.path.isfile(file):
             with open(file, "rb") as f:
                 sheets.append(f.read().decode("utf-8", "replace"))
+    return sheets
+
+
+CLASS_ATTRIBUTE = re.compile(r"""\sclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
+ID_ATTRIBUTE = re.compile(r"""\sid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
+ELEMENT = re.compile(r"<([a-zA-Z][a-zA-Z0-9-]*)")
+# What a selector names: a class, an id, or an element type; attribute selectors and pseudo-classes and -elements,
+# with their arguments, name none.
+NOT_NAMES = re.compile(r"\[[^\]]*\]|::?[a-zA-Z-]+(?:\([^()]*\))?")
+SELECTOR_NAME = re.compile(r"([.#]?)(-?[_a-zA-Z][\w-]*)")
+
+
+def linked_rules(wpt, path, text):
+    """The rules of the style sheets a page links that can apply to it, each as its selector and its block."""
+    def values(pattern):
+        return {v for m in pattern.finditer(text) for v in next(g for g in m.groups() if g is not None).split()}
+
+    present = {".": values(CLASS_ATTRIBUTE), "#": values(ID_ATTRIBUTE),
+               "": {m.group(1).lower() for m in ELEMENT.finditer(text)} | {"html", "head", "body"}}
+    out = []
+    for sheet in linked_sheets(wpt, path, text):
+        sheet = re.sub(r"/\*.*?\*/", "", sheet, flags=re.S)
+        for m in re.finditer(r"\{([^{}]*)\}", sheet):
+            prelude = re.split(r"[{};]", sheet[:m.start()])[-1].strip()
+            if prelude.startswith("@"):
+                continue
+            for selector in prelude.split(","):
+                names = SELECTOR_NAME.findall(NOT_NAMES.sub(" ", selector))
+                if all((name if kind else name.lower()) in present[kind] for kind, name in names):
+                    out.append(selector.strip() + " {" + m.group(1) + "}")
+    return out
+
+
+def declarations(wpt, path, text):
+    """The declarations of a page's CSS, as (property, value): those `declared` names, with their values."""
+    sheets = [m.group(1) for m in STYLE_ELEMENT.finditer(text)] + linked_sheets(wpt, path, text)
     bodies = [next(g for g in m.groups() if g is not None) for m in STYLE_ATTRIBUTE.finditer(text)]
     for sheet in sheets:
         sheet = re.sub(r"/\*.*?\*/", "", sheet, flags=re.S)
@@ -593,7 +631,7 @@ def is_about(property_name, case_id, pages):
 
 def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
-    rule_fields = ("id", "type", "reference", "source")
+    rule_fields = ("id", "type", "reference", "source", "linked")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
     # ("values", (functions, units and keywords by property outside the css crate), name), ("case", case id, name)
     # for a superseded, contradicts_frozen, open_issue or default-font-metrics rule, or ("unmatchable", (case id,
@@ -741,6 +779,7 @@ def generate(wpt, rules, rules_name, rules_dir):
     def excluded(case_id, item_type, pages):
         declared_props = None
         page_declarations = None
+        page_linked = None
         for kind, patterns, name in id_rules:
             if kind == "values":
                 functions, outside, outside_keywords = patterns
@@ -778,6 +817,11 @@ def generate(wpt, rules, rules_name, rules_dir):
                 continue
             if "source" in patterns and not any(patterns["source"].search(text) for _, text in pages):
                 continue
+            if "linked" in patterns:
+                if page_linked is None:
+                    page_linked = [rule for path, text in pages for rule in linked_rules(wpt, path, text)]
+                if not any(patterns["linked"].search(rule) for rule in page_linked):
+                    continue
             return name
         return None
 
