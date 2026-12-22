@@ -442,7 +442,7 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 | `align` | box alignment (CSS Box Alignment 3): `AlignStyle` (the six alignment properties, flow-start and flow-end as flex-start and flex-end compute to, and the gaps) and `distribute`, content distribution of free space |
 | `flex` | flex layout (CSS Flexbox 1 §9): `FlexStyle`; `layout`, the items' flex base sizes, automatic minimum sizes, lines, flexible lengths, cross sizes, stretching, baselines and alignment, and the static positions of absolutely positioned children; `intrinsic`; `sort_by_order`, order-modified document order |
 | `grid` | grid layout (CSS Grid 1): `GridStyle` (track lists with line names and repeat(), areas, auto tracks and flow, line placement); `layout`, the explicit grid, line, name and span placement, auto-placement (sparse and dense), the track sizing algorithm (§11) for fixed, intrinsic, fit-content and flexible tracks, collapsed auto-fit tracks, content and self alignment and auto margins; `intrinsic`; `GridFrame`, the lines and track edges `layout` records on `Ctx` for each grid container, and `descendant_area`, the grid area an absolutely positioned descendant's grid-placement properties give it in the grid container that is its containing block (CSS Grid 2 §9.1) |
-| `transform` | two-dimensional transforms: `TransformStyle` (`transform`, `translate`, `rotate`, `scale`, `transform-origin`) and `matrix(style, border_box)`, a box's transform in page coordinates as a fixed-point affine `Matrix` (`apply`, `apply_scaled`, `bounds`, `inverse`, `then_after`), sines and cosines exact at quarter turns |
+| `matrix` | two-dimensional transforms: `TransformStyle` (`transform`, `translate`, `rotate`, `scale`, `transform-origin`) and `matrix(style, border_box)`, a box's transform in page coordinates as a fixed-point affine `Matrix` (`apply`, `apply_scaled`, `bounds`, `inverse`, `then_after`), sines and cosines exact at quarter turns |
 | `sticky` | `apply`: sticky positioning with every scroll container at its initial scroll position (CSS Positioned Layout 3 §3.4), once the document is laid out |
 | `scroll` | `is_scroll_container`: whether a box's `overflow` makes it a scroll container (CSS Overflow 3 §3.1). Flint's scrollbars are overlay scrollbars (CSS Overflow 3 §5.2, which leaves the kind to the user agent): a scroll container keeps no scrollbar gutter, and captures draw no scrollbar; the viewport takes the root's or the body's overflow in the box tree's construction (`tree`) |
 | `ellipsis` | `TextOverflow`, and `apply`: `text-overflow`'s ellipsis and string markers on the lines that overflow a block container that clips (CSS Overflow 4 §5.1), the characters and atomic inlines they would cover hidden |
@@ -533,9 +533,9 @@ clips, layers, masks, malformed lists, whole pages painted end to end, flex item
 ## The goldens
 
 `tests/goldens` holds T04's independent expected rectangles and golden PNGs, each folder a kind of case:
-`flow/` pages for tables and stacking, `text/` pages for letter-spacing, alignment, justification, text-transform,
-word-spacing and bidi reordering, set in Ahem, whose glyphs are boxes, `svg/` pages of SVG, and `canvas/` Canvas 2D
-scripts. Each flow and text page holds, in a comment, the working from the frozen standards that places each of its
+`flow/` pages for tables, stacking, flex and grid containers and overflow, `text/` pages for letter-spacing,
+alignment, justification, text-transform, word-spacing and bidi reordering, set in Ahem, whose glyphs are boxes,
+`svg/` pages of SVG, and `canvas/` Canvas 2D scripts. Each flow and text page holds, in a comment, the working from the frozen standards that places each of its
 boxes, and `NAME.rects` the rectangles that working gives, in painting order, each a flat opaque color.
 `generate.py`, a reference writer that shares no code with crates/paint, draws `NAME.png`: a flow or text page's from
 its rectangles, an SVG page or canvas script with its reference rasterizer (exact area coverage, 8-bit compositing
