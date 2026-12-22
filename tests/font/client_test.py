@@ -96,6 +96,8 @@ def main():
     # Grid-fitted vertically: the square's 12.8px above the baseline and 3.2px below it snap to 13 and 3.
     check(g[:4] == [16, 16, 0, -13] and all(v == 255 for v in g[4:]),
           f"X's mask grid-fitted: 16x16 px fully covered, its top 13px above the pen ({g[:4]}, rows {sorted(set(g[4:]))})")
+    check(got.get("first-face-draws") == [1] and len(g) > 4 and got.get("glyph-256") == g,
+          f"face 256 draws Ahem's X, not face 0's cached glyph of that number ({got.get('glyph-256', [])[:4]})")
     check("space-none" in got, "the space has no mask")
     k = got.get("kerning", [])
     check(len(k) == 5 and k[0] < k[4] and k[2] == k[4],

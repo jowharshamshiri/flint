@@ -122,7 +122,15 @@ brotli's decoder and zlib, built static from `deps.lock`'s archives with its fla
 woff2's decoder through `native/codec/woff2_decode.cc`, its C interface). It decodes and encodes images, loads fonts,
 reports their metrics and coverage, shapes runs, rasterizes glyphs and resolves bidi embedding levels, each when a
 `renderJob` frame asks (`schemas/ipc-v1.json`), and decides nothing: which font a text uses, where lines break and how
-a line's runs are ordered are layout's, in Rattle. Review of the adapter: it parses only the
+a line's runs are ordered are layout's, in Rattle. Its client, `crates/font`, is a proved build that assumes nothing
+beyond this register: whatever the helper answers, the client does not panic. That the helper answers at all is not
+claimed: `Helper`'s methods that wait for it, those of `layout::text::Fonts` but `breaks` among them, are
+`#[partial]` and `#[never_panics]`, since a read or write of its pipes may block. Layout and paint, which call them,
+stay sound: a `#[total]` generic function claims to end only if every method of its bounds ends (Rattle's `total_if`
+of `bounds-end`, `toolchain/rattle/rattle/compiler/proving/statements/README.md`, "The spec that each word means"),
+and claims the rest, that it never panics among it, whether or not they end. So over `Helper`, `layout::block::layout`
+and `paint::build::display_list` are proved not to panic and are not claimed to end, and a crate that calls them is
+`#![never_panics]`, not `#![total]`. Review of the adapter: it parses only the
 supervisor's frames, reads no environment, reads only the bundled fonts (`resources/fonts`, deps.lock's Noto
 releases) and the bytes that jobs carry, and checks each input's size before it decodes it: at most 16 MiB of bytes
 and of decoded pixels or font (§11), 64 loaded fonts and 64 MiB of them, sizes up to 4096 px, glyph coverage up to
