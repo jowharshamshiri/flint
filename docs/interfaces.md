@@ -450,6 +450,10 @@ blocks); or when both are of East Asian Width F, W or H, an Emoji counting as A,
 whose content language is Chinese, Japanese or Yi, when one is punctuation or a symbol of width A and the other of
 width F, W or H and not Hangul. Otherwise it becomes a space. The tables are `crates/layout/src/casing.rt`'s.
 
+Where CSS Text 3 leaves the prioritization of soft wrap opportunities to the user agent ("CSS does not define
+prioritization of soft wrap opportunities"), `inline` gives none: a line breaks at the last soft wrap opportunity
+whose content, with what hangs at its end hanging, fits.
+
 Where CSS Text 3 §7.3 leaves `text-justify: auto`'s method to the user agent, `inline` expands a justified line at
 its word separators and between a CJK unit (East Asian Width F, W or H, but Hangul) and the unit beside it, as the
 specification's example of a universal compromise does; it expands at none before the line's last preserved tab, so
