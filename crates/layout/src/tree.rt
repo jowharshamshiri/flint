@@ -46,6 +46,14 @@ pub enum Content {
     LineBreak,
 }
 
+/// One piece of what a pseudo-element's `content` generates.
+#[derive(Clone, Drop)]
+enum Generated {
+    Text(Text),
+    /// An image the host loaded, by its number, and its natural size in layout units.
+    Image { image: usize, width: i32, height: i32 },
+}
+
 /// A replaced element's natural size, in layout units, if it has one.
 #[derive(Clone, Copy)]
 pub struct Replaced {
@@ -84,6 +92,9 @@ pub struct LayoutBox {
     /// inline box that comes before it. The inline boxes it was inside still move it by their relative offsets,
     /// and stack and group it with themselves.
     pub wrapped_by: Option<BoxId>,
+    /// Whether the box is a fieldset's rendered legend (HTML, rendering, the fieldset and legend elements), which is
+    /// none of the fieldset's content.
+    pub legend: bool,
 }
 
 /// Why a box tree could not be made.
@@ -596,6 +607,7 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
             row_span: 1,
             is_body: false,
             wrapped_by: None,
+            legend: false,
         })
     }
 
@@ -665,6 +677,9 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
         }
         self.pseudo(id, e, PseudoElement::Before, depth)?;
         self.children(id, e, &style, depth)?;
+        if node.is_html_element(b"fieldset") {
+            self.render_legend(id);
+        }
         self.pseudo(id, e, PseudoElement::After, depth)?;
         self.close_scope(depth);
         Ok(id)
@@ -684,6 +699,30 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
         s.float = Float::None;
         s.clear = crate::style::Clear::None;
         s
+    }
+
+    /// Marks fieldset box `id`'s rendered legend: its first child box of a legend element that neither floats nor is
+    /// positioned out of flow.
+    fn render_legend(&mut self, id: BoxId) {
+        let kids = self.tree.children_of(id);
+        for &k in kids.iter() {
+            let is_legend = match self.tree.get(k) {
+                Some(b) => match b.content {
+                    Content::Element(e) => match self.dom.node(e) {
+                        Ok(n) => n.is_html_element(b"legend") && !b.style.is_floated() && !b.style.is_out_of_flow_positioned(),
+                        Err(_) => false,
+                    },
+                    _ => false,
+                },
+                None => false,
+            };
+            if is_legend {
+                if let Some(b) = self.tree.boxes.get_mut(k) {
+                    b.legend = true;
+                }
+                return;
+            }
+        }
     }
 
     /// The boxes of `e`'s children, attached to `parent`.
@@ -770,32 +809,50 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
             return Err(TreeError::TooLarge);
         }
         self.apply_counters(None, &style, depth + 1, false);
-        let text = match self.content_text(e, &style, depth + 1) {
+        let content = match self.generated(e, &style, depth + 1) {
             Some(t) => t,
             None => return Ok(()),
         };
         if let Display::Contents = style.display {
             // The pseudo-element makes no box: its content goes where it would have been (CSS Display 3 §2.5).
-            if text.len() > 0 {
-                let t = self.new_box(Content::Text(text), anonymous_style(&style, Display::Inline), Some(e))?;
-                self.tree.attach(parent, t);
-            }
-            return Ok(());
+            return self.attach_generated(parent, e, &style, &content);
         }
         let s = self.as_child_of(parent, style.clone());
         let id = self.new_box(Content::Pseudo { element: e, after }, s.clone(), Some(e))?;
-        if text.len() > 0 {
-            let t = self.new_box(Content::Text(text), anonymous_style(&s, Display::Inline), Some(e))?;
-            self.tree.attach(id, t);
-        }
+        self.attach_generated(id, e, &s, &content)?;
         self.tree.attach(parent, id);
         Ok(())
     }
 
-    /// The text a computed `content` value generates (CSS Generated Content 3: strings, `attr()`, quotes as the
-    /// empty string); None for `none` and `normal`.
-    fn content_text(&mut self, e: NodeId, style: &BoxStyle, depth: usize) -> Option<Text> {
+    /// Attaches to box `to` the inline boxes of a pseudo-element's generated `content`, in order: text, and images as
+    /// replaced elements, in style `s`'s inherited values.
+    fn attach_generated(&mut self, to: BoxId, e: NodeId, s: &BoxStyle, content: &[Generated]) -> Result<(), TreeError> {
+        for g in content.iter() {
+            let k = match g {
+                Generated::Text(t) => {
+                    if t.len() == 0 {
+                        continue;
+                    }
+                    self.new_box(Content::Text(t.clone()), anonymous_style(s, Display::Inline), Some(e))?
+                }
+                Generated::Image { image, width, height } => {
+                    let k = self.new_box(Content::Anonymous, anonymous_style(s, Display::Inline), Some(e))?;
+                    if let Some(b) = self.tree.boxes.get_mut(k) {
+                        b.replaced = Some(Replaced { width: Some(*width), height: Some(*height), image: Some(*image), svg: None, ratio: None });
+                    }
+                    k
+                }
+            };
+            self.tree.attach(to, k);
+        }
+        Ok(())
+    }
+
+    /// What a computed `content` value generates, in order (CSS Generated Content 3: strings, counters and `attr()`
+    /// as text, quotes as the empty string, images that load); None for `none` and `normal`.
+    fn generated(&mut self, e: NodeId, style: &BoxStyle, depth: usize) -> Option<Vec<Generated>> {
         let v = &style.content;
+        let mut list: Vec<Generated> = Vec::new();
         let mut out: Text = Vec::new();
         let mut any = false;
         let mut i = 0;
@@ -818,15 +875,36 @@ impl<'a, I: Images + Drop, M: FontMetrics + Drop> Builder<'a, I, M> {
                     if text::is(name, b"counter") || text::is(name, b"counters") {
                         let t = self.counter_function(text::is(name, b"counters"), args, depth);
                         text::push_all(&mut out, &t);
+                    } else {
+                        let mut image = css::values::Value { parts: Vec::new(), calc: v.calc.clone() };
+                        image.parts.push(v.parts[i].clone());
+                        for a in args.iter() {
+                            image.parts.push(a.clone());
+                        }
+                        if let Some((image, width, height)) = crate::decor::content_image(&image, e, &mut *self.images) {
+                            list.push(Generated::Text(out));
+                            out = Vec::new();
+                            list.push(Generated::Image { image, width, height });
+                        }
                     }
                     i = i.saturating_add(*len);
+                    any = true;
+                }
+                Cv::Url(_) => {
+                    let image = css::values::Value::one(v.parts[i].clone());
+                    if let Some((image, width, height)) = crate::decor::content_image(&image, e, &mut *self.images) {
+                        list.push(Generated::Text(out));
+                        out = Vec::new();
+                        list.push(Generated::Image { image, width, height });
+                    }
                     any = true;
                 }
                 _ => {}
             }
             i = i.saturating_add(1);
         }
-        if any { Some(out) } else { None }
+        list.push(Generated::Text(out));
+        if any { Some(list) } else { None }
     }
 
     /// Whether a pseudo-element's computed `content` generates something (not `none` or `normal`).
@@ -1443,6 +1521,7 @@ fn wrap_run(tree: &mut Tree, style: &BoxStyle, run: &mut Vec<BoxId>, out: &mut V
         row_span: 1,
         is_body: false,
         wrapped_by: None,
+        legend: false,
     })?;
     let taken = core::mem::replace(run, Vec::new());
     set_children(tree, block, taken);
@@ -1522,6 +1601,7 @@ fn split_inline(tree: &mut Tree, id: BoxId, out: &mut Vec<BoxId>, depth: usize) 
                 row_span: 1,
                 is_body: false,
                 wrapped_by: None,
+                legend: false,
             };
             part = tree.add(copy)?;
         }

@@ -43,6 +43,8 @@ struct Builder<'a, F: Fonts + Drop> {
     hosts: Vec<Option<BoxId>>,
     /// By box id: the blocks the box paints as their host.
     hosted: Vec<Vec<BoxId>>,
+    /// How many transformed boxes the one being painted is, or is inside.
+    transformed: usize,
 }
 
 /// The display list of `tree` laid out as `layout`, with the decoded `images` that the tree's image numbers name,
@@ -52,7 +54,7 @@ pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F
     let (hosts, hosted) = hosting(tree);
     let mut list = DisplayList::new();
     list.images = images;
-    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted };
+    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0 };
     let mut canvas = Rgba::WHITE;
     if let Some(root) = tree.root {
         let (c, from) = canvas_background(tree, root);
@@ -71,7 +73,7 @@ pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F
                     x1: geom::max(layout.page.x1, layout.viewport.x1),
                     y1: geom::max(layout.page.y1, layout.viewport.y1),
                 };
-                background::canvas(&mut b.list, &sb.style.decor, &areas, &page, &sb.style.color, &layout.viewport);
+                background::canvas(&mut b.list, &sb.style.decor, &areas, &page, &sb.style.color, Some(layout.viewport));
             }
         }
         b.stacking_context(root, 0);
@@ -239,7 +241,11 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
     /// What box `id` clips its content to: its padding box, unbounded along an axis whose overflow is `visible`
     /// beside `clip` in the other, the one pairing that clips a single axis (CSS Overflow 3 §3.1).
     fn clip_box(&self, id: BoxId) -> Rect {
-        let r = self.padding_box(id);
+        self.clipped_axes(id, self.padding_box(id))
+    }
+
+    /// `r` as box `id`'s overflow clips to it: unbounded along the axis it does not clip.
+    fn clipped_axes(&self, id: BoxId, r: Rect) -> Rect {
         let (x, y) = match self.tree.get(id) {
             Some(b) => (b.style.overflow_x, b.style.overflow_y),
             None => return r,
@@ -321,6 +327,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 }
             }
         }
+        if self.is_plain_inline(id) {
+            overflow = self.inline_overflow(id, overflow);
+        }
         // A transformed stacking context paints everything it holds through its transform.
         let matrix = match (self.tree.get(id), self.geometry(id)) {
             (Some(_), Some(g)) => layout::matrix::of_box(self.tree, id, &g.border_box),
@@ -328,6 +337,10 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         };
         if let Some(m) = matrix {
             self.list.push_transform(m);
+        }
+        let transformed = layout::matrix::has(self.tree, id);
+        if transformed {
+            self.transformed = self.transformed.saturating_add(1);
         }
         let layered = opacity < 1000000;
         if layered {
@@ -373,6 +386,15 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if matrix.is_some() {
             self.list.pop_transform();
         }
+        if transformed {
+            self.transformed = self.transformed.saturating_sub(1);
+        }
+    }
+
+    /// The positioning area of a `background-attachment: fixed` layer: the viewport; None in a transformed box, where
+    /// such a layer is as `scroll` (CSS Transforms 1 §2).
+    fn fixed_area(&self) -> Option<Rect> {
+        if self.transformed > 0 { None } else { Some(self.layout.viewport) }
     }
 
     /// Paints a positioned descendant or child stacking context `c` of stacking context `sc`, inside the clips of
@@ -658,6 +680,19 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             }
             return;
         }
+        // An inline box that takes its own place in the stacking order: its part of each line of the block container
+        // it is in, then the blocks it hosts.
+        let container = if self.is_plain_inline(id) { self.line_container(id) } else { None };
+        if let Some(c) = container {
+            let lines = match self.layout.lines.get(c) {
+                Some(l) => l.clone(),
+                None => return,
+            };
+            for line in lines.iter() {
+                self.inline_fragments(c, id, line);
+                self.line_content(c, id, line, depth + 1);
+            }
+        }
         let has_lines = match self.layout.lines.get(id) {
             Some(l) => l.len() > 0,
             None => false,
@@ -668,7 +703,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         }
         let kids = self.children(id);
         for &k in kids.iter() {
-            if !self.in_flow(k) || self.floated(k) {
+            if !self.in_flow(k) || self.floated(k) || container.is_some() && self.tree.is_inline_level(k) {
                 continue;
             }
             let clip = self.clip_of(k);
@@ -758,19 +793,84 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 continue;
             }
             if self.in_flow(k) {
-                let frags = match self.geometry(k) {
-                    Some(g) => g.fragments.clone(),
-                    None => Vec::new(),
-                };
-                // Each fragment paints on its own line, which its content area may reach past.
-                for f in frags.iter() {
-                    if f.line == line.baseline {
-                        self.fragment_decorations(k, &f.rect, f.starts, f.ends, (container, line.baseline));
-                    }
-                }
+                self.inline_fragments(container, k, line);
+            } else if self.placed(k) {
+                // It paints at its own place in the stacking order.
+                continue;
             }
             self.line_content(container, k, line, depth + 1);
         }
+    }
+
+    /// The backgrounds and borders of inline box `k`'s fragments on `line` of block container `container`: each
+    /// fragment paints on its own line, which its content area may reach past.
+    fn inline_fragments(&mut self, container: BoxId, k: BoxId, line: &Line) {
+        let frags = match self.geometry(k) {
+            Some(g) => g.fragments.clone(),
+            None => Vec::new(),
+        };
+        for f in frags.iter() {
+            if f.line == line.baseline {
+                self.fragment_decorations(k, &f.rect, f.starts, f.ends, (container, line.baseline));
+            }
+        }
+    }
+
+    /// Whether box `id` is an inline box that is not replaced, whose contents its block container's lines hold.
+    fn is_plain_inline(&self, id: BoxId) -> bool {
+        match self.tree.get(id) {
+            Some(b) => b.replaced.is_none() && self.is_inline_box(id),
+            None => false,
+        }
+    }
+
+    /// The block container whose lines hold inline box `id`; None if it has no line.
+    fn line_container(&self, id: BoxId) -> Option<BoxId> {
+        let mut at = self.tree.parent_of(id);
+        let mut fuel = tree::MAX_DEPTH;
+        while let Some(p) = at {
+            if fuel == 0 {
+                return None;
+            }
+            fuel -= 1;
+            if !self.is_plain_inline(p) {
+                return match self.layout.lines.get(p) {
+                    Some(l) => if l.len() > 0 { Some(p) } else { None },
+                    None => None,
+                };
+            }
+            at = self.tree.parent_of(p);
+        }
+        None
+    }
+
+    /// What inline box `id` paints over: `own`, and the text and atomic inlines in it.
+    fn inline_overflow(&self, id: BoxId, own: Rect) -> Rect {
+        let mut out = own;
+        let c = match self.line_container(id) {
+            Some(c) => c,
+            None => return out,
+        };
+        if let Some(lines) = self.layout.lines.get(c) {
+            for line in lines.iter() {
+                for it in line.items.iter() {
+                    let (owner, r) = match *it {
+                        LineItem::Text(r) => match self.layout.runs.get(r) {
+                            Some(run) => (run.owner, run.rect),
+                            None => continue,
+                        },
+                        LineItem::Atomic(a) => match self.geometry(a) {
+                            Some(g) => (a, g.overflow),
+                            None => continue,
+                        },
+                    };
+                    if self.within(owner, id) {
+                        out = layout::block::union(&out, &r);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The background and borders of box `id`'s border box, and a replaced element's image.
@@ -795,9 +895,11 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if let Some(index) = r.svg {
             // An outer svg element's scene, clipped to its content box where its overflow clips.
             if let Some(scene) = self.tree.svgs.get(index) {
-                let clip = b.style.clips_overflow();
+                // Overflow applies to it whatever its display (CSS Overflow 3 §3.1: replaced elements).
+                let clip = !matches!((b.style.overflow_x, b.style.overflow_y), (Overflow::Visible, Overflow::Visible));
                 if clip {
-                    self.list.push_clip(areas.content);
+                    let to = self.clipped_axes(id, areas.content);
+                    self.list.push_clip(to);
                 }
                 svg::paint(&mut self.list, scene, &areas.content);
                 if clip {
@@ -903,7 +1005,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                     None => continue,
                 };
                 self.list.push_clip(cell);
-                background::background(&mut self.list, decor, fill, clip, &areas, current, &self.layout.viewport, &masks);
+                let fixed = self.fixed_area();
+                background::background(&mut self.list, decor, fill, clip, &areas, current, fixed, &masks);
                 self.list.pop_clip();
             }
         }
@@ -1156,7 +1259,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 let needs = clip_needs(clip, &decor.layers);
                 let radii = background::radii(decor, &rect);
                 let masks = self.clip_masks(id, &rect, needs, bw, b.style.border_style, &radii, None);
-                background::background(&mut self.list, decor, fill, clip, &areas, &current, &self.layout.viewport, &masks);
+                let fixed = self.fixed_area();
+                background::background(&mut self.list, decor, fill, clip, &areas, &current, fixed, &masks);
             }
         }
         background::shadows(&mut self.list, decor, &areas, &current, true);
@@ -1272,7 +1376,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         };
         let needs = clip_needs(clip, &decor.layers);
         let masks = self.clip_masks(id, rect, needs, widths, styles, &background::SQUARE, Some(on));
-        background::background(&mut self.list, decor, fill, clip, &areas, &current_color, &self.layout.viewport, &masks);
+        let fixed = self.fixed_area();
+        background::background(&mut self.list, decor, fill, clip, &areas, &current_color, fixed, &masks);
         if let Some(c) = cut {
             self.list.push_clip(c);
         }
@@ -1340,11 +1445,30 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             self.list.path(ring, Rule::EvenOdd, c);
             return;
         }
+        // Solid sides of one color are one path, with no seam where two of them meet.
+        let mut drawn = [false; 4];
         let mut side = 0;
         while side < 4 {
-            if w[side] > 0 {
+            if w[side] > 0 && !drawn[side] {
                 if let Some(c) = color::of_css(&colors[side], current) {
-                    self.border_side(side, outer, inner, w, styles[side], c);
+                    if let BorderStyle::Solid = styles[side] {
+                        let mut p = Path::new();
+                        let mut other = side;
+                        while other < 4 {
+                            let same = match color::of_css(&colors[other], current) {
+                                Some(o) => o.same(&c),
+                                None => false,
+                            };
+                            if let (BorderStyle::Solid, true, true) = (styles[other], same, w[other] > 0) {
+                                add_trapezoid(&mut p, other, outer, inner);
+                                drawn[other] = true;
+                            }
+                            other += 1;
+                        }
+                        self.list.path(p, Rule::NonZero, c);
+                    } else {
+                        self.border_side(side, outer, inner, w, styles[side], c);
+                    }
                 }
             }
             side += 1;
@@ -1473,18 +1597,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
 
     /// The trapezoid of `side` between rectangles `outer` and `inner` (x0, y0, x1, y1), filled with `c`.
     fn trapezoid(&mut self, side: usize, outer: [i32; 4], inner: [i32; 4], c: Rgba) {
-        let pts = match side {
-            TOP => [device_point(outer[0], outer[1]), device_point(outer[2], outer[1]), device_point(inner[2], inner[1]), device_point(inner[0], inner[1])],
-            RIGHT => [device_point(outer[2], outer[1]), device_point(outer[2], outer[3]), device_point(inner[2], inner[3]), device_point(inner[2], inner[1])],
-            BOTTOM => [device_point(outer[2], outer[3]), device_point(outer[0], outer[3]), device_point(inner[0], inner[3]), device_point(inner[2], inner[3])],
-            _ => [device_point(outer[0], outer[3]), device_point(outer[0], outer[1]), device_point(inner[0], inner[1]), device_point(inner[0], inner[3])],
-        };
         let mut p = Path::new();
-        p.move_to(pts[0]);
-        p.line_to(pts[1]);
-        p.line_to(pts[2]);
-        p.line_to(pts[3]);
-        p.close();
+        add_trapezoid(&mut p, side, outer, inner);
         self.list.path(p, Rule::NonZero, c);
     }
 
@@ -1607,7 +1721,7 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             }
             // Decorations do not propagate into out-of-flow descendants or atomic inlines (§2.1).
             let atomic = match s.display {
-                Display::InlineBlock | Display::InlineTable => true,
+                Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid => true,
                 _ => false,
             };
             if s.is_floated() || s.is_out_of_flow_positioned() || atomic {
@@ -1796,6 +1910,21 @@ fn device(v: i32) -> i32 {
 /// Device pixel `(x, y)` in layout units.
 fn device_point(x: i32, y: i32) -> Point {
     Point { x: geom::clamp(geom::wide(x).saturating_mul(64)), y: geom::clamp(geom::wide(y).saturating_mul(64)) }
+}
+
+/// Adds to `p` the trapezoid of `side` between rectangles `outer` and `inner` (x0, y0, x1, y1), clockwise.
+fn add_trapezoid(p: &mut Path, side: usize, outer: [i32; 4], inner: [i32; 4]) {
+    let pts = match side {
+        TOP => [device_point(outer[0], outer[1]), device_point(outer[2], outer[1]), device_point(inner[2], inner[1]), device_point(inner[0], inner[1])],
+        RIGHT => [device_point(outer[2], outer[1]), device_point(outer[2], outer[3]), device_point(inner[2], inner[3]), device_point(inner[2], inner[1])],
+        BOTTOM => [device_point(outer[2], outer[3]), device_point(outer[0], outer[3]), device_point(inner[0], inner[3]), device_point(inner[2], inner[3])],
+        _ => [device_point(outer[0], outer[3]), device_point(outer[0], outer[1]), device_point(inner[0], inner[1]), device_point(inner[0], inner[3])],
+    };
+    p.move_to(pts[0]);
+    p.line_to(pts[1]);
+    p.line_to(pts[2]);
+    p.line_to(pts[3]);
+    p.close();
 }
 
 /// Which masks a box's background clips need: the text, the border area, and both together (CSS Backgrounds 4
