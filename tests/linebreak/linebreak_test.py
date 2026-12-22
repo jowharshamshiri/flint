@@ -95,6 +95,24 @@ def main():
             print(f"FAIL word-break {mode}: got {got}\n     want {want}")
         else:
             print(f"ok   word-break {['normal', 'break-all', 'keep-all'][mode]}: CSS Text 3 §5.2's example")
+    # CSS Text 3 §5.1: a soft wrap opportunity before and after an atomic inline (U+FFFC), even beside characters that
+    # suppress one, U+00A0 among them, but none beside another character of class GL, WJ or ZWJ. UAX #14 has none
+    # beside U+00A0.
+    for c in (0xA0, 0x3A, 0x29, 0x201D, 0x20, 0x61, 0x5B57):
+        if ask(process, [0xFFFC, c, 0xFFFC], False) != [0, 1, 1]:
+            failures += 1
+            print(f"FAIL no wrap opportunity between an atomic inline and U+{c:04X}")
+    for c in (0x202F, 0x2007, 0x2011, 0x180E, 0x035C, 0x0F08, 0x2060, 0xFEFF, 0x200D):
+        if ask(process, [0xFFFC, c, 0xFFFC], False) != [0, 0, 0]:
+            failures += 1
+            print(f"FAIL a wrap opportunity between an atomic inline and U+{c:04X}")
+    if ask(process, [0xFFFC, 0xA0, 0xFFFC], True) != [0, 0, 0]:
+        failures += 1
+        print("FAIL UAX #14 broke between U+FFFC and U+00A0")
+    # A mark on the atomic inline stays with it, and the line may wrap after it.
+    if ask(process, [0xFFFC, 0x0301, 0x61], False) != [0, 0, 1]:
+        failures += 1
+        print("FAIL a mark does not stay with the atomic inline before it")
     # A newline's break is mandatory.
     if ask(process, [0x61, 0x0A, 0x62], False) != [0, 0, 2]:
         failures += 1
