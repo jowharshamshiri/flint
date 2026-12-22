@@ -285,6 +285,7 @@ Ten more, each by its id, go to the area whose feature decides them, since their
 | `/css/css-text/line-breaking/line-breaking-replaced-002.html` | `paint` | The same |
 | `/css/css-text/line-breaking/line-breaking-replaced-003.html` | `paint` | The same |
 | `/css/css-text-decor/text-decoration-propagation-01.html` | `paint` | SVG in HTML: an `<svg>` replaced element whose `<text>` the inline layout does not lay out |
+| `/css/CSS2/visudet/line-height-201.html` | `paint` | Images: a background image paints the green over its red |
 
 `flow` then holds only the cases its own features decide. Ahead of the `text` gate, the flex and grid gate covers the text folders
 too: a case of `css-text`, `css-text-decor`, `css-fonts` or `css-writing-modes` whose pages lay out a flex or grid
@@ -415,6 +416,7 @@ The cases that assume a default font's metrics other than the bundled face's:
 |---|---|---|---|
 | `/css/css-text/tab-size/tab-size-inheritance-001.html` | Noto Sans Mono Regular, the generic monospace | Ascent 1.069 em, descent 0.293 em, no line gap: at 20px CSS 2 §10.8.1 puts the 20px inline-block that sits on the baseline 1.38px below the line's top | A monospace ascent under 1 em (DejaVu Sans Mono's 0.928 em), which puts the inline-block at the line's top |
 | `/css/css-text/white-space/white-space-pre-wrap-trailing-spaces-021.html` | Noto Sans Mono Regular, the generic monospace | ascent 1.069 em and descent 0.293 em: at 32px a span's content area (43.57px) is taller than line-height 1.25 (40px), and its background rises 1.79px into the box's top border | a monospace under 1.25 em tall, such as DejaVu Sans Mono (1.164 em) |
+| `/css/CSS2/visudet/line-height-205.html` | Noto Serif Regular, the generic serif | ascent 1.069 em: the strut of the div of two spans reaches 2.13px above Revalia's ascent at 100px, so its line is taller than the div whose fonts fall back | a serif whose ascent stays within the two faces', such as Times New Roman (0.891 em) |
 | `/css/css-text/text-transform/text-transform-upperlower-006.html` | Noto Sans Regular, the generic sans-serif (the case's webfont DoulosSIL-R.woff is absent from the snapshot) | Its ccmp draws the lowercased U+0130, i and U+0307, as the dotless i (glyph 1768) and a combining dot centred on its advance (glyph 2663 at x −165 of 330, 1/64 px at 20px): about half a pixel left of the plain i's (glyph 76) own dot | A face whose combining dot over the dotless i lands where its i draws its dot |
 | `/css/css-text/white-space/trailing-other-space-separators-001.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
 | `/css/css-text/white-space/trailing-other-space-separators-003.html` | Noto Serif Regular, the initial serif | Ascent 1.0693 em and descent 0.2930 em: the span's content area, its first available font's ascent plus descent (CSS 2 §10.6.1 leaves it to the UA), is taller than its 1em line | A content area no taller than the 1em line |
