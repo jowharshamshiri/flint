@@ -116,6 +116,18 @@ return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), see
          "l[0] instanceof DOMRect, l.item(99)]; }", [True, True, True, True, None], "getClientRects gives a rectangle a line")
     same("() => { const r = new DOMRect(1, 2, -3, 4); r.width = -5; return [r.left, r.right, r.top, r.bottom, JSON.stringify(DOMRect.fromRect({x: 1}))]; }",
          [-4, 1, 2, 6, '{"x":1,"y":0,"width":0,"height":0,"top":0,"right":1,"bottom":0,"left":1}'], "a DOMRect's sides follow its size")
+    same("""async () => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'width: 50px; height: 50px; overflow: auto'; d.innerHTML = '<div style="height: 300px"></div>'; const seen = [];
+d.onscroll = () => seen.push('scroll'); d.onscrollend = () => seen.push('scrollend'); d.scrollTop = 100; await frame(); seen.length = 0; d.firstChild.style.height = '0'; await frame(); await frame(); const r = [seen, d.scrollTop]; d.remove(); return r; }""",
+         [["scroll", "scrollend"], 0], "what has no more to scroll is back at its start, and told so with a frame")
+    same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=line style="width: 50px" value="' + 'abcdefghij'.repeat(5) + '"><textarea id=area rows=2 cols=8>' + 'word '.repeat(20) + '</textarea>'); const l = $('line');
+l.scrollLeft = 10; const some = l.scrollLeft; l.scrollBy({ left: 5 }); const more = l.scrollLeft; l.scrollLeft = 1e6; const most = l.scrollLeft; l.scrollLeft = 0; l.focus(); l.setSelectionRange(0, 0); return [some, more, most > 200]; }""",
+         [10, 15, True], "a text control scrolls its text")
+    flint.ask("key", key="End")
+    same("() => { const l = $('line'), end = l.scrollLeft; l.scrollLeft = 1e6; return [end > 200, l.scrollLeft - end < 3]; }", [True, True], "a key that moves the insertion point scrolls to it")
+    flint.ask("key", key="Home")
+    same("() => { const at = $('line').scrollLeft, a = $('area'); a.focus(); a.setSelectionRange(0, 0); return [at, a.scrollTop]; }", [0, 0], "and back")
+    flint.ask("key", key="End")
+    same("() => { const a = $('area'), top = a.scrollTop; $('line').remove(); a.remove(); return top > 0; }", True, "in a textarea to its line")
     same("async () => { scrollTo(0, 2000); seen.length = 0; $('tall').style.height = '900px'; const y = scrollY; await frame(); return [y < 2000, seen.length]; }",
          [True, 4], "a page with less content is scrolled less far, and told")
 
