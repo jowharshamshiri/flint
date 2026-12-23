@@ -1,7 +1,40 @@
 //! Scroll containers (CSS Overflow 3 §3.1): the boxes whose overflow hides, scrolls or may scroll. Flint's scrollbars
 //! are overlay scrollbars, so a scroll container keeps no scrollbar gutter.
+//!
+//! The page scrolls under the viewport: boxes stay where they are on the page, and what is fixed to the viewport moves over
+//! it. The content of any other scroll container moves within it.
 
-use crate::style::{BoxStyle, Overflow};
+use crate::block::{Ctx, positioned_cb, union};
+use crate::frag::{Layout, LineItem, Scroller};
+use crate::geom::{self, Rect};
+use crate::style::{BoxStyle, Overflow, Position, BOTTOM, RIGHT};
+use crate::text::Fonts;
+use crate::tree::{BoxId, Tree};
+use dom::node::NodeId;
+use std::vec::Vec;
+
+/// How far a document is scrolled, right and down, in layout units: its page, and each element that is a scroll container.
+#[derive(Clone, Drop)]
+pub struct Scrolled {
+    pub page: (i32, i32),
+    pub elements: Vec<(NodeId, (i32, i32))>,
+}
+
+impl Scrolled {
+    pub fn none() -> Scrolled {
+        Scrolled { page: (0, 0), elements: Vec::new() }
+    }
+
+    /// How far `element` is scrolled.
+    pub fn of(&self, element: NodeId) -> (i32, i32) {
+        for &(known, at) in self.elements.iter() {
+            if known == element {
+                return at;
+            }
+        }
+        (0, 0)
+    }
+}
 
 /// Whether a box is a scroll container: its overflow is hidden, scroll or auto in either axis; clip makes none
 /// (CSS Overflow 3 §3.1).
@@ -16,3 +49,152 @@ fn scrolls(o: Overflow) -> bool {
     }
 }
 
+/// The boxes of a tree, each parent before its children, in document order.
+pub fn tree_order(tree: &Tree) -> Vec<BoxId> {
+    let mut order: Vec<BoxId> = Vec::new();
+    let mut stack: Vec<BoxId> = Vec::new();
+    if let Some(root) = tree.root {
+        stack.push(root);
+    }
+    // Each box is taken once.
+    for _ in 0..tree.boxes.len() {
+        let id = match stack.pop() {
+            Some(id) => id,
+            None => break,
+        };
+        order.push(id);
+        for &c in tree.children_of(id).iter().rev() {
+            stack.push(c);
+        }
+    }
+    order
+}
+
+/// An offset within what there is to scroll.
+fn within(at: (i32, i32), most: (i32, i32)) -> (i32, i32) {
+    (geom::max(geom::min(at.0, most.0), 0), geom::max(geom::min(at.1, most.1), 0))
+}
+
+/// The boxes, by id, that move with scroll container `scroller`, or with the viewport for None: those whose containing blocks
+/// lead there.
+fn carried<F: Fonts + Drop>(ctx: &Ctx<F>, order: &[BoxId], scroller: Option<BoxId>) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new();
+    out.resize(ctx.tree.boxes.len(), false);
+    for &id in order.iter() {
+        let (around, fixed) = match ctx.style(id).position {
+            Position::Absolute => (positioned_cb(ctx.tree, id), false),
+            Position::Fixed => (positioned_cb(ctx.tree, id), true),
+            _ => (ctx.tree.parent_of(id), false),
+        };
+        let moves = match (around, scroller) {
+            // Nothing is around the root, nor around a box that the viewport or the initial containing block holds.
+            (None, None) => fixed,
+            (None, Some(_)) => false,
+            (Some(a), s) => s == Some(a) || out.get(a).copied().unwrap_or(false),
+        };
+        if let Some(place) = out.get_mut(id) {
+            *place = moves;
+        }
+    }
+    out
+}
+
+/// How far the content of box `id` reaches past its padding box, right and down.
+pub fn beyond_port(tree: &Tree, layout: &Layout, id: BoxId) -> (i32, i32) {
+    // The content of a box that is scrolled has moved: what it had was noted before.
+    for scroller in layout.scrollers.iter() {
+        if scroller.id == id {
+            return scroller.most;
+        }
+    }
+    let (port, padding) = match layout.get(id) {
+        Some(g) if g.placed => (g.padding_box(), g.padding),
+        _ => return (0, 0),
+    };
+    let mut o: Rect = port;
+    for &k in tree.children_of(id).iter() {
+        let (g, in_flow) = match (layout.get(k), tree.get(k)) {
+            (Some(g), Some(b)) => (g, !matches!(b.style.position, Position::Absolute | Position::Fixed)),
+            _ => continue,
+        };
+        // What another box contains does not scroll here.
+        if !g.placed || (!in_flow && positioned_cb(tree, k) != Some(id)) {
+            continue;
+        }
+        o = union(&o, &match crate::matrix::of_box(tree, k, &g.border_box) {
+            Some(m) => m.bounds(&g.overflow),
+            None => g.overflow,
+        });
+        // The padding after what it holds in flow is part of what scrolls (CSS Overflow 3 §2.2).
+        if in_flow {
+            let m = g.margin_box();
+            o.x1 = geom::max(o.x1, geom::add(geom::max(m.x1, g.border_box.x1), padding[RIGHT]));
+            o.y1 = geom::max(o.y1, geom::add(geom::max(m.y1, g.border_box.y1), padding[BOTTOM]));
+        }
+    }
+    if let Some(lines) = layout.lines.get(id) {
+        for line in lines.iter() {
+            o = union(&o, &line.rect);
+            for it in line.items.iter() {
+                if let LineItem::Text(r) = *it {
+                    if let Some(run) = layout.runs.get(r) {
+                        o = union(&o, &run.rect);
+                    }
+                }
+            }
+        }
+    }
+    (geom::max(geom::sub(o.x1, port.x1), 0), geom::max(geom::sub(o.y1, port.y1), 0))
+}
+
+/// Moves what scrolls to where it is scrolled to, and notes how far each scroll container may scroll.
+pub fn apply<F: Fonts + Drop>(ctx: &mut Ctx<F>, scrolled: &Scrolled) {
+    let order = tree_order(ctx.tree);
+    for &id in order.iter() {
+        // The root's overflow is the viewport's.
+        if ctx.tree.root == Some(id) || !is_scroll_container(ctx.style(id)) {
+            continue;
+        }
+        let most = beyond_port(ctx.tree, &ctx.out, id);
+        if most.0 == 0 && most.1 == 0 {
+            continue;
+        }
+        let wanted = match ctx.tree.get(id) {
+            Some(b) => match b.node {
+                Some(node) => scrolled.of(node),
+                None => (0, 0),
+            },
+            None => (0, 0),
+        };
+        let at = within(wanted, most);
+        ctx.out.scrollers.push(Scroller { id, at, most });
+        if at.0 == 0 && at.1 == 0 {
+            continue;
+        }
+        let (dx, dy) = (geom::sub(0, at.0), geom::sub(0, at.1));
+        let moves = carried(ctx, &order, Some(id));
+        for &k in order.iter() {
+            if moves.get(k).copied().unwrap_or(false) {
+                ctx.shift_box(k, dx, dy);
+            }
+        }
+        // Its own lines move, and the box itself stays.
+        ctx.shift_box(id, dx, dy);
+        if let Some(g) = ctx.geometry_mut(id) {
+            g.translate(at.0, at.1);
+        }
+    }
+    let port = ctx.out.viewport;
+    let most = (geom::max(geom::sub(ctx.out.page.x1, port.x1), 0), geom::max(geom::sub(ctx.out.page.y1, port.y1), 0));
+    let at = within(scrolled.page, most);
+    if at.0 == 0 && at.1 == 0 {
+        return;
+    }
+    let moves = carried(ctx, &order, None);
+    for &k in order.iter() {
+        if moves.get(k).copied().unwrap_or(false) {
+            ctx.shift_box(k, at.0, at.1);
+        }
+    }
+    ctx.out.viewport = port.translate(at.0, at.1);
+}

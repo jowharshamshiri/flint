@@ -1,0 +1,782 @@
+//! Where the page's elements are, and how far it is scrolled, as script sees them (CSSOM View Module Level 1, Geometry
+//! Interfaces Module Level 1 §3): client rectangles, offsets and sizes, scrolling with its events, and the element at a point.
+//!
+//! Lengths of layout are in layout units, 64 to a CSS pixel; those of script are doubles, in CSS pixels.
+
+use crate::collections::{self, List};
+use crate::events::{self, WINDOW_TARGET, member_value};
+use crate::inspect;
+use crate::interfaces::*;
+use crate::nodes::{done, object};
+use crate::things::{self, Thing};
+use crate::view::{self, Rendered};
+use crate::window::{Window, text};
+use dom::events::Target;
+use dom::name;
+use dom::node::NodeId;
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::to_boolean;
+use js::number::{add, divide, less_than, multiply, subtract, to_int32};
+use js::object::Kind;
+use js::property::Property;
+use js::realm::Intrinsic;
+use js::value::{Value, from_i64, is_finite};
+use layout::geom::Rect;
+use layout::style::{Display, Position};
+use layout::tree::{Content, Tree};
+use std::vec::Vec;
+
+/// The farthest that a scroll position may be asked for, in CSS pixels: beyond any page's.
+const FAR: i64 = 1 << 24;
+
+/// How many layout units there are to a CSS pixel.
+const UNITS: i64 = 64;
+
+/// A length in layout units in CSS pixels.
+fn px(units: i32) -> Value {
+    Value::Number(divide(from_i64(units as i64), from_i64(UNITS)))
+}
+
+/// A length in layout units as the nearest whole number of CSS pixels, a half rounded up.
+fn rounded(units: i32) -> Value {
+    Value::Number(from_i64((units as i64).saturating_add(32).div_euclid(UNITS)))
+}
+
+/// A number of CSS pixels in layout units, one that is not finite as 0 (CSSOM View §3, "normalize non-finite values").
+pub fn units_of(number: u64) -> i32 {
+    if !is_finite(number) {
+        return 0;
+    }
+    if less_than(number, from_i64(0 - FAR)) == Some(true) {
+        return ((0 - FAR) * UNITS) as i32;
+    }
+    if less_than(from_i64(FAR), number) == Some(true) {
+        return (FAR * UNITS) as i32;
+    }
+    to_int32(multiply(number, from_i64(UNITS)))
+}
+
+// ---- Boxes
+
+/// Brings the page's boxes up to date: false for a page that has none, as one whose host gave it no fonts.
+#[unconfined]
+fn laid_out(agent: &mut Agent<Window>) -> Completion<bool> {
+    let nodes = agent.host.nodes.dom.capacity() as u64;
+    agent.charge((nodes / 64).saturating_add(1))?;
+    Ok(view::update(&mut agent.host).is_ok())
+}
+
+/// The first box that an element makes.
+pub fn box_of(tree: &Tree, element: NodeId) -> Option<usize> {
+    let mut id: usize = 0;
+    for found in &tree.boxes {
+        if let Content::Element(of) = found.content {
+            if of == element {
+                return Some(id);
+            }
+        }
+        id = id.saturating_add(1);
+    }
+    None
+}
+
+/// Whether an element is the page's document element, which stands for the viewport (the body does in quirks mode).
+fn is_root(host: &Window, element: NodeId) -> bool {
+    host.nodes.dom.document_element(host.nodes.document) == Ok(Some(element))
+}
+
+fn is_quirks(host: &Window) -> bool {
+    css::document::is_quirks(&host.nodes.dom, host.nodes.document) == Ok(true)
+}
+
+fn is_body(host: &Window, element: NodeId) -> bool {
+    events::body(&host.nodes.dom, host.nodes.document) == Ok(Some(element))
+}
+
+/// The element that stands for the viewport where script asks of its scrolling and its size.
+fn stands_for_viewport(host: &Window, element: NodeId) -> bool {
+    if is_quirks(host) { is_body(host, element) && !scrolls_itself(host, element) } else { is_root(host, element) }
+}
+
+/// Whether an element's box is a scroll container of its own.
+fn scrolls_itself(host: &Window, element: NodeId) -> bool {
+    let Some(rendered) = host.view.rendered() else { return false };
+    let Some(id) = box_of(&rendered.tree, element) else { return false };
+    match rendered.tree.get(id) {
+        Some(found) => layout::scroll::is_scroll_container(&found.style),
+        None => false,
+    }
+}
+
+/// `document.scrollingElement`.
+fn scrolling_element(host: &Window) -> Option<NodeId> {
+    if is_quirks(host) {
+        return match events::body(&host.nodes.dom, host.nodes.document) {
+            Ok(Some(body)) => if scrolls_itself(host, body) { None } else { Some(body) },
+            _ => None,
+        };
+    }
+    host.nodes.dom.document_element(host.nodes.document).unwrap_or(None)
+}
+
+/// The rectangles of an element's boxes in the viewport, one for each of its fragments.
+#[unconfined]
+fn client_rects(agent: &mut Agent<Window>, element: NodeId) -> Completion<Vec<Rect>> {
+    if !laid_out(agent)? {
+        return Ok(Vec::new());
+    }
+    let (dx, dy) = agent.host.view.position();
+    let mut out: Vec<Rect> = Vec::new();
+    if let Some(rendered) = agent.host.view.rendered() {
+        for rect in inspect::rects_of(&rendered.tree, &rendered.layout, element) {
+            out.push(rect.translate(layout::geom::sub(0, dx), layout::geom::sub(0, dy)));
+        }
+    }
+    Ok(out)
+}
+
+/// The rectangle around an element's boxes in the viewport (§6, getBoundingClientRect).
+#[unconfined]
+pub fn bounding_rect(agent: &mut Agent<Window>, element: NodeId) -> Completion<Rect> {
+    let rects = client_rects(agent, element)?;
+    let mut out: Option<Rect> = None;
+    for rect in &rects {
+        if rect.x1 > rect.x0 && rect.y1 > rect.y0 {
+            out = Some(match out {
+                Some(sum) => layout::block::union(&sum, rect),
+                None => *rect,
+            });
+        }
+    }
+    Ok(match (out, rects.first()) {
+        (Some(rect), _) => rect,
+        (None, Some(first)) => *first,
+        (None, None) => Rect { x0: 0, y0: 0, x1: 0, y1: 0 },
+    })
+}
+
+// ---- DOMRect
+
+#[unconfined]
+fn rect_object(agent: &mut Agent<Window>, rect: &Rect, budget: u32) -> Completion<Value> {
+    let sides = [px(rect.x0), px(rect.y0), px(rect.x1.saturating_sub(rect.x0)), px(rect.y1.saturating_sub(rect.y0))];
+    let mut numbers: [u64; 4] = [0; 4];
+    for (place, side) in numbers.iter_mut().zip(sides) {
+        if let Value::Number(bits) = side {
+            *place = bits;
+        }
+    }
+    things::make(agent, I_DOM_RECT, Thing::Rect(numbers), Value::Undefined, budget)
+}
+
+/// A rectangle of four `unrestricted double`s, each 0 where it is absent.
+#[unconfined]
+fn four(agent: &mut Agent<Window>, given: [Value; 4], budget: u32) -> Completion<[u64; 4]> {
+    let mut numbers: [u64; 4] = [0; 4];
+    for (place, value) in numbers.iter_mut().zip(given) {
+        if value != Value::Undefined {
+            *place = agent.to_number(value, budget)?;
+        }
+    }
+    Ok(numbers)
+}
+
+/// The constructors, static functions and members of DOMRect and DOMRectReadOnly.
+#[unconfined]
+fn rect_member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_DOM_RECT || id == NEW_DOM_RECT_READ_ONLY {
+        let given = [argument(arguments, 0), argument(arguments, 1), argument(arguments, 2), argument(arguments, 3)];
+        let numbers = four(agent, given, budget)?;
+        let place = if id == NEW_DOM_RECT { I_DOM_RECT } else { I_DOM_RECT_READ_ONLY };
+        return Ok(Some(things::make(agent, place, Thing::Rect(numbers), new_target, budget)?));
+    }
+    if id == STATIC_DOM_RECT_FROM_RECT || id == STATIC_DOM_RECT_READ_ONLY_FROM_RECT {
+        let init = argument(arguments, 0);
+        // The members in the order of their names (Web IDL §3.2.17).
+        let height = member_value(agent, init, b"height", budget)?;
+        let height = four(agent, [height, Value::Undefined, Value::Undefined, Value::Undefined], budget)?[0];
+        let width = member_value(agent, init, b"width", budget)?;
+        let width = four(agent, [width, Value::Undefined, Value::Undefined, Value::Undefined], budget)?[0];
+        let x = member_value(agent, init, b"x", budget)?;
+        let x = four(agent, [x, Value::Undefined, Value::Undefined, Value::Undefined], budget)?[0];
+        let y = member_value(agent, init, b"y", budget)?;
+        let y = four(agent, [y, Value::Undefined, Value::Undefined, Value::Undefined], budget)?[0];
+        let place = if id == STATIC_DOM_RECT_FROM_RECT { I_DOM_RECT } else { I_DOM_RECT_READ_ONLY };
+        return Ok(Some(things::make(agent, place, Thing::Rect([x, y, width, height]), Value::Undefined, budget)?));
+    }
+    let side = match id {
+        SET_DOM_RECT_X => Some(0),
+        SET_DOM_RECT_Y => Some(1),
+        SET_DOM_RECT_WIDTH => Some(2),
+        SET_DOM_RECT_HEIGHT => Some(3),
+        _ => None,
+    };
+    let Some((_, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if let Some(side) = side {
+        let number = agent.to_number(argument(arguments, 0), budget)?;
+        agent.host.things.set_side(handle, side, number);
+        return Ok(Some(Value::Undefined));
+    }
+    let Some(Thing::Rect([x, y, width, height])) = agent.host.things.thing(handle).cloned() else { return Ok(None) };
+    let (right, bottom) = (add(x, width), add(y, height));
+    // The lesser and the greater of two sides; NaN if either is.
+    let lesser = |a: u64, b: u64| -> u64 {
+        match less_than(a, b) {
+            Some(true) => a,
+            Some(false) => b,
+            None => add(a, b),
+        }
+    };
+    let greater = |a: u64, b: u64| -> u64 {
+        match less_than(a, b) {
+            Some(true) => b,
+            Some(false) => a,
+            None => add(a, b),
+        }
+    };
+    if id == DOM_RECT_READ_ONLY_TO_JSON {
+        let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+        let made = agent.object(Kind::Ordinary, prototype)?;
+        let sides: [(&[u8], u64); 8] = [
+            (b"x", x), (b"y", y), (b"width", width), (b"height", height), (b"top", lesser(y, bottom)), (b"right", greater(x, right)),
+            (b"bottom", greater(y, bottom)), (b"left", lesser(x, right)),
+        ];
+        for (side, number) in sides {
+            let key = agent.key(side)?;
+            agent.put_own(made, key, Property::plain(Value::Number(number)))?;
+        }
+        return Ok(Some(Value::Object(made)));
+    }
+    Ok(Some(Value::Number(match id {
+        DOM_RECT_X | DOM_RECT_READ_ONLY_X => x,
+        DOM_RECT_Y | DOM_RECT_READ_ONLY_Y => y,
+        DOM_RECT_WIDTH | DOM_RECT_READ_ONLY_WIDTH => width,
+        DOM_RECT_HEIGHT | DOM_RECT_READ_ONLY_HEIGHT => height,
+        DOM_RECT_READ_ONLY_TOP => lesser(y, bottom),
+        DOM_RECT_READ_ONLY_RIGHT => greater(x, right),
+        DOM_RECT_READ_ONLY_BOTTOM => greater(y, bottom),
+        DOM_RECT_READ_ONLY_LEFT => lesser(x, right),
+        _ => return Ok(None),
+    })))
+}
+
+// ---- Scrolling
+
+/// Where a call of scroll, scrollTo or scrollBy goes: each coordinate that it gives, in layout units. It takes two numbers or a
+/// dictionary (§4, §6).
+#[unconfined]
+fn asked(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<(Option<i32>, Option<i32>)> {
+    if arguments.len() >= 2 {
+        let x = agent.to_number(argument(arguments, 0), budget)?;
+        let y = agent.to_number(argument(arguments, 1), budget)?;
+        return Ok((Some(units_of(x)), Some(units_of(y))));
+    }
+    let options = argument(arguments, 0);
+    if !options.is_nullish() && !options.is_object() {
+        return Err(agent.type_error(b"The options are no object"));
+    }
+    check_behavior(agent, options, budget)?;
+    let mut out: [Option<i32>; 2] = [None; 2];
+    for (place, side) in out.iter_mut().zip([b"left".as_slice(), b"top"]) {
+        let value = member_value(agent, options, side, budget)?;
+        if value != Value::Undefined {
+            *place = Some(units_of(agent.to_number(value, budget)?));
+        }
+    }
+    Ok((out[0], out[1]))
+}
+
+/// Reads the `behavior` member: Flint scrolls at once whatever it is, as §3.1 lets a user agent.
+#[unconfined]
+fn check_behavior(agent: &mut Agent<Window>, options: Value, budget: u32) -> Completion<()> {
+    one_of(agent, options, b"behavior", &[b"auto", b"instant", b"smooth"], budget)?;
+    Ok(())
+}
+
+/// The place among `values` of an enumeration member, the first by default.
+#[unconfined]
+fn one_of(agent: &mut Agent<Window>, options: Value, member: &[u8], values: &[&[u8]], budget: u32) -> Completion<Option<usize>> {
+    let given = member_value(agent, options, member, budget)?;
+    if given == Value::Undefined {
+        return Ok(None);
+    }
+    let written = text(agent, given, budget)?;
+    let mut place: usize = 0;
+    for known in values {
+        if name::is(&written, known) {
+            return Ok(Some(place));
+        }
+        place = place.saturating_add(1);
+    }
+    Err(agent.type_error(b"The value is not one of the enumeration's"))
+}
+
+/// The promise that a scrolling function returns: Flint scrolls at once, so it is fulfilled, and no scroll is interrupted.
+#[unconfined]
+fn scrolled(agent: &mut Agent<Window>) -> Completion<Value> {
+    let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+    let result = agent.object(Kind::Ordinary, prototype)?;
+    let base = agent.roots.len();
+    agent.roots.push(Value::Object(result));
+    let key = agent.key(b"interrupted")?;
+    agent.put_own(result, key, Property::plain(Value::Boolean(false)))?;
+    let promise = agent.new_promise()?;
+    agent.roots.push(promise);
+    let settled = agent.settle(promise, Value::Object(result), false);
+    agent.roots.truncate(base);
+    settled?;
+    Ok(promise)
+}
+
+/// How far an element is scrolled, or the page for None, and how far it may be.
+fn scroll_state(rendered: &Rendered, element: Option<NodeId>) -> ((i32, i32), (i32, i32)) {
+    let layout = &rendered.layout;
+    let Some(element) = element else {
+        let port = layout.viewport;
+        let (width, height) = (port.x1.saturating_sub(port.x0), port.y1.saturating_sub(port.y0));
+        return ((port.x0, port.y0), (layout.page.x1.saturating_sub(width).max(0), layout.page.y1.saturating_sub(height).max(0)));
+    };
+    let id = box_of(&rendered.tree, element);
+    for scroller in &layout.scrollers {
+        if Some(scroller.id) == id {
+            return (scroller.at, scroller.most);
+        }
+    }
+    ((0, 0), (0, 0))
+}
+
+/// Scrolls an element, or the page for None, to `to`, or by it: each coordinate that is given, as far as there is content.
+#[unconfined]
+pub fn scroll(agent: &mut Agent<Window>, element: Option<NodeId>, to: (Option<i32>, Option<i32>), by: bool) -> Completion<()> {
+    if !laid_out(agent)? {
+        return Ok(());
+    }
+    let Some(rendered) = agent.host.view.rendered() else { return Ok(()) };
+    let (at, most) = scroll_state(rendered, element);
+    let side = |at: i32, most: i32, to: Option<i32>| -> i32 {
+        match to {
+            Some(to) => (if by { at.saturating_add(to) } else { to }).min(most).max(0),
+            None => at,
+        }
+    };
+    let new = (side(at.0, most.0, to.0), side(at.1, most.1, to.1));
+    if new != at {
+        agent.host.view.scroll_to(element, new);
+        agent.host.events.want_frame();
+    }
+    Ok(())
+}
+
+/// Scrolls what an element is in, innermost first, so that it is seen: `block` and `inline` say where it goes, 0 to the start, 1 to
+/// the center, 2 to the end and 3 no farther than it must (§6.1).
+#[unconfined]
+pub fn into_view(agent: &mut Agent<Window>, element: NodeId, block: usize, inline: usize) -> Completion<()> {
+    if !laid_out(agent)? {
+        return Ok(());
+    }
+    let mut around: Vec<Option<NodeId>> = Vec::new();
+    if let Some(rendered) = agent.host.view.rendered() {
+        let mut at = box_of(&rendered.tree, element);
+        for _ in 0..rendered.tree.boxes.len() {
+            let Some(id) = at else { break };
+            let mut parent = rendered.tree.parent_of(id);
+            // What is fixed to the viewport is in nothing that scrolls.
+            if let Some(found) = rendered.tree.get(id) {
+                if matches!(found.style.position, Position::Fixed) {
+                    parent = None;
+                    around.push(Some(element));
+                }
+            }
+            if let Some(found) = parent.and_then(|id| rendered.tree.get(id)) {
+                for scroller in &rendered.layout.scrollers {
+                    if Some(scroller.id) == parent {
+                        around.push(found.node);
+                    }
+                }
+            }
+            at = parent;
+        }
+    }
+    // A fixed element ends the list by itself; for any other the page is the outermost.
+    if around.last() == Some(&Some(element)) {
+        around.pop();
+    } else {
+        around.push(None);
+    }
+    for scroller in around {
+        if !laid_out(agent)? {
+            return Ok(());
+        }
+        let Some(rendered) = agent.host.view.rendered() else { return Ok(()) };
+        let mut target: Option<Rect> = None;
+        for rect in inspect::rects_of(&rendered.tree, &rendered.layout, element) {
+            target = Some(match target {
+                Some(sum) => layout::block::union(&sum, &rect),
+                None => rect,
+            });
+        }
+        let Some(target) = target else { return Ok(()) };
+        let port = match scroller {
+            None => rendered.layout.viewport,
+            Some(scroller) => match box_of(&rendered.tree, scroller).and_then(|id| rendered.layout.get(id)) {
+                Some(geometry) => geometry.padding_box(),
+                None => continue,
+            },
+        };
+        let by = (moved(target.x0, target.x1, port.x0, port.x1, inline), moved(target.y0, target.y1, port.y0, port.y1, block));
+        scroll(agent, scroller, (Some(by.0), Some(by.1)), true)?;
+    }
+    Ok(())
+}
+
+/// How far to scroll so that `a0` to `a1` is where `how` says in `p0` to `p1`.
+fn moved(a0: i32, a1: i32, p0: i32, p1: i32, how: usize) -> i32 {
+    let (start, end) = (a0.saturating_sub(p0), a1.saturating_sub(p1));
+    match how {
+        0 => start,
+        1 => start.saturating_add(end) / 2,
+        2 => end,
+        // Nearest: nothing for what is seen whole, or covers all that is seen; else the edge that is closer.
+        _ => {
+            if (start >= 0 && end <= 0) || (start <= 0 && end >= 0) {
+                0
+            } else if start.saturating_abs() < end.saturating_abs() {
+                start
+            } else {
+                end
+            }
+        }
+    }
+}
+
+/// Fires the events of what was scrolled since the last frame, and of a viewport that has another size (§4.1, "run the resize
+/// steps"; §3.1, "run the scroll steps"): Flint scrolls at once, so each `scroll` is followed by its `scrollend`.
+#[unconfined]
+pub fn run_steps(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if agent.host.view.take_resized() {
+        events::fire(agent, Target::Host(WINDOW_TARGET), None, b"resize", I_UI_EVENT, (false, false), &[], budget)?;
+    }
+    let moved = agent.host.view.take_scrolled();
+    for kind in [b"scroll".as_slice(), b"scrollend"] {
+        for &element in &moved {
+            // The page's events are its document's, and bubble to its Window.
+            let (node, bubbles) = match element {
+                Some(element) => (element, false),
+                None => (agent.host.nodes.document, true),
+            };
+            if agent.host.nodes.dom.node(node).is_ok() {
+                events::fire(agent, Target::Node(node), None, kind, I_EVENT, (bubbles, false), &[], budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- The element at a point
+
+/// The topmost element at a point of the viewport, in layout units; None outside it, or where there is only the canvas.
+#[unconfined]
+pub fn element_at(host: &mut Window, x: i32, y: i32) -> Option<NodeId> {
+    let (dx, dy) = host.view.position();
+    let id = host.view.hit(x.saturating_add(dx), y.saturating_add(dy))?;
+    let rendered = host.view.rendered()?;
+    // The element that made the box, or the one around it for text and for what is generated.
+    let mut at = Some(id);
+    for _ in 0..rendered.tree.boxes.len() {
+        let found = rendered.tree.get(at?)?;
+        if let Some(node) = found.node {
+            if host.nodes.dom.node(node).ok()?.is_element() {
+                return Some(node);
+            }
+        }
+        at = found.parent;
+    }
+    None
+}
+
+/// `elementFromPoint` (§5).
+#[unconfined]
+fn element_from_point(agent: &mut Agent<Window>, document: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let mut point: [i32; 2] = [0; 2];
+    for (place, &given) in point.iter_mut().zip(arguments) {
+        let number = agent.to_number(given, budget)?;
+        if !is_finite(number) {
+            return Err(agent.type_error(b"The coordinate is not finite"));
+        }
+        *place = units_of(number);
+    }
+    let (width, height) = agent.host.viewport;
+    let inside = point[0] >= 0 && point[1] >= 0 && point[0] as i64 <= width as i64 * UNITS && point[1] as i64 <= height as i64 * UNITS;
+    if document != agent.host.nodes.document || !inside || !laid_out(agent)? {
+        return Ok(Value::Null);
+    }
+    let found = match element_at(&mut agent.host, point[0], point[1]) {
+        Some(element) => Some(element),
+        None => done!(agent, agent.host.nodes.dom.document_element(document)),
+    };
+    match found {
+        Some(element) => object(agent, element),
+        None => Ok(Value::Null),
+    }
+}
+
+/// Where a mouse event is on the page, or in its target's padding box (§7): `at` is where it is in the viewport.
+#[unconfined]
+pub fn mouse_place(agent: &mut Agent<Window>, id: u32, at: (Value, Value), target: Option<Target>) -> Completion<Value> {
+    let (Value::Number(x), Value::Number(y)) = at else { return Ok(Value::Number(0)) };
+    let (dx, dy) = agent.host.view.position();
+    let across = id == MOUSE_EVENT_PAGE_X || id == MOUSE_EVENT_OFFSET_X || id == MOUSE_EVENT_LAYER_X;
+    let on_page = |number: u64, by: i32| -> u64 { add(number, divide(from_i64(by as i64), from_i64(UNITS))) };
+    let page = if across { on_page(x, dx) } else { on_page(y, dy) };
+    if id != MOUSE_EVENT_OFFSET_X && id != MOUSE_EVENT_OFFSET_Y {
+        return Ok(Value::Number(page));
+    }
+    let Some(Target::Node(node)) = target else { return Ok(Value::Number(page)) };
+    if !laid_out(agent)? {
+        return Ok(Value::Number(page));
+    }
+    let Some(rendered) = agent.host.view.rendered() else { return Ok(Value::Number(page)) };
+    let Some(geometry) = box_of(&rendered.tree, node).and_then(|id| rendered.layout.get(id)) else { return Ok(Value::Number(page)) };
+    let origin = geometry.padding_box();
+    let edge = if across { origin.x0 } else { origin.y0 };
+    Ok(Value::Number(subtract(page, divide(from_i64(edge as i64), from_i64(UNITS)))))
+}
+
+// ---- Sizes and offsets
+
+/// clientWidth and the like, scrollWidth and scrollHeight (§6).
+#[unconfined]
+fn size_member(agent: &mut Agent<Window>, id: u32, element: NodeId) -> Completion<Value> {
+    if !laid_out(agent)? {
+        return Ok(Value::Number(from_i64(0)));
+    }
+    let viewport = stands_for_viewport(&agent.host, element);
+    let (width, height) = agent.host.viewport;
+    let host = &agent.host;
+    let Some(rendered) = host.view.rendered() else { return Ok(Value::Number(from_i64(0))) };
+    if viewport {
+        let page = rendered.layout.page;
+        match id {
+            ELEMENT_CLIENT_WIDTH => return Ok(Value::Number(from_i64(width as i64))),
+            ELEMENT_CLIENT_HEIGHT => return Ok(Value::Number(from_i64(height as i64))),
+            ELEMENT_SCROLL_WIDTH => return Ok(rounded(page.x1)),
+            ELEMENT_SCROLL_HEIGHT => return Ok(rounded(page.y1)),
+            _ => {}
+        }
+    }
+    let nothing = Ok(Value::Number(from_i64(0)));
+    let Some(place) = box_of(&rendered.tree, element) else { return nothing };
+    let (Some(found), Some(geometry)) = (rendered.tree.get(place), rendered.layout.get(place)) else { return nothing };
+    // An inline box that is not replaced has none of these.
+    if !geometry.placed || (matches!(found.style.display, Display::Inline) && found.replaced.is_none()) {
+        return nothing;
+    }
+    let port = geometry.padding_box();
+    let (wide, high) = (port.x1.saturating_sub(port.x0), port.y1.saturating_sub(port.y0));
+    let most = match id {
+        ELEMENT_SCROLL_WIDTH | ELEMENT_SCROLL_HEIGHT => layout::scroll::beyond_port(&rendered.tree, &rendered.layout, place),
+        _ => (0, 0),
+    };
+    Ok(match id {
+        ELEMENT_CLIENT_TOP => rounded(geometry.border[0]),
+        ELEMENT_CLIENT_LEFT => rounded(geometry.border[3]),
+        ELEMENT_CLIENT_WIDTH => rounded(wide),
+        ELEMENT_CLIENT_HEIGHT => rounded(high),
+        ELEMENT_SCROLL_WIDTH => rounded(wide.saturating_add(most.0)),
+        _ => rounded(high.saturating_add(most.1)),
+    })
+}
+
+/// `offsetParent`: the nearest ancestor that a position is given from (§8).
+fn offset_parent(host: &Window, element: NodeId) -> Option<NodeId> {
+    let rendered = host.view.rendered()?;
+    let own = rendered.tree.get(box_of(&rendered.tree, element)?)?;
+    if is_root(host, element) || is_body(host, element) || matches!(own.style.position, Position::Fixed) {
+        return None;
+    }
+    let dom = &host.nodes.dom;
+    let mut at = dom.parent_element(element).ok()?;
+    for _ in 0..dom::node::MAX_DEPTH {
+        let ancestor = at?;
+        if is_body(host, ancestor) {
+            return at;
+        }
+        if let Some(id) = box_of(&rendered.tree, ancestor) {
+            let positioned = match rendered.tree.get(id) {
+                Some(found) => found.style.is_positioned() || layout::matrix::has(&rendered.tree, id),
+                None => false,
+            };
+            if positioned {
+                return at;
+            }
+        }
+        let node = dom.node(ancestor).ok()?;
+        let is_cell = node.is_html_element(b"td") || node.is_html_element(b"th") || node.is_html_element(b"table");
+        if is_cell && matches!(own.style.position, Position::Static) {
+            return at;
+        }
+        at = dom.parent_element(ancestor).ok()?;
+    }
+    None
+}
+
+/// offsetParent, offsetTop and the like (§8).
+#[unconfined]
+fn offset_member(agent: &mut Agent<Window>, id: u32, element: NodeId) -> Completion<Value> {
+    if !laid_out(agent)? {
+        return Ok(if id == HTML_ELEMENT_OFFSET_PARENT { Value::Null } else { Value::Number(from_i64(0)) });
+    }
+    let parent = offset_parent(&agent.host, element);
+    if id == HTML_ELEMENT_OFFSET_PARENT {
+        return match parent {
+            Some(parent) => object(agent, parent),
+            None => Ok(Value::Null),
+        };
+    }
+    let nothing = Ok(Value::Number(from_i64(0)));
+    let Some(rendered) = agent.host.view.rendered() else { return nothing };
+    let mut around: Option<Rect> = None;
+    if let Some(geometry) = box_of(&rendered.tree, element).and_then(|id| rendered.layout.get(id)) {
+        for fragment in &geometry.fragments {
+            around = Some(match around {
+                Some(sum) => layout::block::union(&sum, &fragment.rect),
+                None => fragment.rect,
+            });
+        }
+        if around.is_none() && geometry.placed {
+            around = Some(geometry.border_box);
+        }
+    }
+    let Some(own) = around else { return nothing };
+    if id == HTML_ELEMENT_OFFSET_WIDTH {
+        return Ok(rounded(own.x1.saturating_sub(own.x0)));
+    }
+    if id == HTML_ELEMENT_OFFSET_HEIGHT {
+        return Ok(rounded(own.y1.saturating_sub(own.y0)));
+    }
+    // From the parent's padding edge; from the page's origin for a body that is not positioned, or without a parent.
+    let mut origin = (0, 0);
+    if is_body(&agent.host, element) {
+        return nothing;
+    }
+    if let Some(parent) = parent {
+        if let Some(place) = box_of(&rendered.tree, parent) {
+            let positioned = match rendered.tree.get(place) {
+                Some(found) => found.style.is_positioned(),
+                None => false,
+            };
+            if let Some(geometry) = rendered.layout.get(place) {
+                if positioned || !is_body(&agent.host, parent) {
+                    let port = geometry.padding_box();
+                    origin = (port.x0, port.y0);
+                }
+            }
+        }
+    }
+    Ok(rounded(if id == HTML_ELEMENT_OFFSET_LEFT { own.x0.saturating_sub(origin.0) } else { own.y0.saturating_sub(origin.1) }))
+}
+
+// ---- Members
+
+/// The members of Element and HTMLElement here; None if `id` is another.
+#[unconfined]
+fn element_member(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let value = match id {
+        ELEMENT_GET_BOUNDING_CLIENT_RECT => {
+            let rect = bounding_rect(agent, element)?;
+            rect_object(agent, &rect, budget)?
+        }
+        ELEMENT_GET_CLIENT_RECTS => {
+            let mut rects: Vec<Value> = Vec::new();
+            let base = agent.roots.len();
+            for rect in client_rects(agent, element)? {
+                let made = rect_object(agent, &rect, budget)?;
+                agent.roots.push(made);
+                rects.push(made);
+            }
+            let list = collections::list(agent, List::Rects(rects));
+            agent.roots.truncate(base);
+            list?
+        }
+        ELEMENT_SCROLL | ELEMENT_SCROLL_TO | ELEMENT_SCROLL_BY => {
+            let to = asked(agent, arguments, budget)?;
+            let of = if stands_for_viewport(&agent.host, element) { None } else { Some(element) };
+            scroll(agent, of, to, id == ELEMENT_SCROLL_BY)?;
+            scrolled(agent)?
+        }
+        ELEMENT_SCROLL_INTO_VIEW => {
+            let given = argument(arguments, 0);
+            let (mut block, mut inline) = (0, 3);
+            if given.is_object() {
+                check_behavior(agent, given, budget)?;
+                let places: [&[u8]; 4] = [b"start", b"center", b"end", b"nearest"];
+                block = one_of(agent, given, b"block", &places, budget)?.unwrap_or(0);
+                inline = one_of(agent, given, b"inline", &places, budget)?.unwrap_or(3);
+            } else if !given.is_nullish() && !to_boolean(&agent.heap, given) {
+                block = 2;
+            }
+            into_view(agent, element, block, inline)?;
+            scrolled(agent)?
+        }
+        ELEMENT_SCROLL_TOP | ELEMENT_SCROLL_LEFT => {
+            if !laid_out(agent)? {
+                return Ok(Some(Value::Number(from_i64(0))));
+            }
+            let of = if stands_for_viewport(&agent.host, element) { None } else { Some(element) };
+            let at = match agent.host.view.rendered() {
+                Some(rendered) => scroll_state(rendered, of).0,
+                None => (0, 0),
+            };
+            px(if id == ELEMENT_SCROLL_LEFT { at.0 } else { at.1 })
+        }
+        SET_ELEMENT_SCROLL_TOP | SET_ELEMENT_SCROLL_LEFT => {
+            let to = units_of(agent.to_number(argument(arguments, 0), budget)?);
+            let of = if stands_for_viewport(&agent.host, element) { None } else { Some(element) };
+            scroll(agent, of, if id == SET_ELEMENT_SCROLL_LEFT { (Some(to), None) } else { (None, Some(to)) }, false)?;
+            Value::Undefined
+        }
+        ELEMENT_SCROLL_WIDTH | ELEMENT_SCROLL_HEIGHT | ELEMENT_CLIENT_TOP | ELEMENT_CLIENT_LEFT | ELEMENT_CLIENT_WIDTH | ELEMENT_CLIENT_HEIGHT => {
+            size_member(agent, id, element)?
+        }
+        HTML_ELEMENT_OFFSET_PARENT | HTML_ELEMENT_OFFSET_TOP | HTML_ELEMENT_OFFSET_LEFT | HTML_ELEMENT_OFFSET_WIDTH | HTML_ELEMENT_OFFSET_HEIGHT => {
+            offset_member(agent, id, element)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The members of the interfaces here; None if `id` is of another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    match id {
+        WINDOW_SCROLL_X | WINDOW_PAGE_X_OFFSET | WINDOW_SCROLL_Y | WINDOW_PAGE_Y_OFFSET => {
+            laid_out(agent)?;
+            let at = agent.host.view.position();
+            return Ok(Some(px(if id == WINDOW_SCROLL_X || id == WINDOW_PAGE_X_OFFSET { at.0 } else { at.1 })));
+        }
+        WINDOW_SCROLL | WINDOW_SCROLL_TO | WINDOW_SCROLL_BY => {
+            let to = asked(agent, arguments, budget)?;
+            scroll(agent, None, to, id == WINDOW_SCROLL_BY)?;
+            return Ok(Some(scrolled(agent)?));
+        }
+        _ => {}
+    }
+    if let Some(value) = rect_member(agent, id, this, arguments, new_target, budget)? {
+        return Ok(Some(value));
+    }
+    let Some(node) = crate::nodes::node_of(agent, this) else { return Ok(None) };
+    if id == DOCUMENT_ELEMENT_FROM_POINT {
+        return Ok(Some(element_from_point(agent, node, arguments, budget)?));
+    }
+    if id == DOCUMENT_SCROLLING_ELEMENT {
+        laid_out(agent)?;
+        let found = if node == agent.host.nodes.document { scrolling_element(&agent.host) } else { None };
+        return Ok(Some(match found {
+            Some(element) => object(agent, element)?,
+            None => Value::Null,
+        }));
+    }
+    element_member(agent, id, node, arguments, budget)
+}

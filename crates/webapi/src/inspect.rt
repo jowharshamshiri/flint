@@ -3,6 +3,7 @@
 //!
 //! A node is named by its number in the page's node store, which no other node of the page ever has.
 
+use crate::geometry;
 use crate::nodes::failed;
 use crate::text as units;
 use crate::view::{self, Unshown};
@@ -116,20 +117,9 @@ pub fn attribute_of(host: &Window, node: NodeId, name: &[u8]) -> Result<Option<V
     }
 }
 
-/// The rectangle around everything of box `id`, through the transforms of the boxes it is in (CSSOM View §6, "bounding box").
-fn rect_of_box(tree: &Tree, layout: &Layout, id: usize) -> Option<Rect> {
-    let geometry = layout.geometry.get(id)?;
-    if !geometry.placed {
-        return None;
-    }
-    let mut out: Option<Rect> = None;
-    for fragment in &geometry.fragments {
-        out = Some(match out {
-            Some(sum) => layout::block::union(&sum, &fragment.rect),
-            None => fragment.rect,
-        });
-    }
-    let mut rect = out.unwrap_or(geometry.border_box);
+/// A rectangle of box `id`, through the transforms of the boxes it is in.
+fn transformed(tree: &Tree, layout: &Layout, id: usize, given: Rect) -> Rect {
+    let mut rect = given;
     let mut at = Some(id);
     for _ in 0..tree.boxes.len() {
         let Some(place) = at else { break };
@@ -140,43 +130,88 @@ fn rect_of_box(tree: &Tree, layout: &Layout, id: usize) -> Option<Rect> {
         }
         at = tree.parent_of(place);
     }
-    Some(rect)
+    rect
 }
 
-/// The rectangle around a node's boxes on the page, in layout units (1/64 px); None for one that has no box.
-#[unconfined]
-pub fn page_rect(host: &mut Window, node: NodeId) -> Result<Option<Rect>, Refusal> {
-    if let Err(exception) = host.nodes.dom.node(node) {
-        return Err(stale(exception));
-    }
-    view::update(host).map_err(Refusal::Unshown)?;
-    let Some(rendered) = host.view.rendered() else { return Err(Refusal::Defect) };
-    let mut out: Option<Rect> = None;
-    for id in 0..rendered.tree.boxes.len() {
-        let Some(found) = rendered.tree.get(id) else { break };
+/// The rectangles of a node's boxes on the page, one for each fragment (CSSOM View §6, getClientRects).
+pub fn rects_of(tree: &Tree, layout: &Layout, node: NodeId) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    let mut id: usize = 0;
+    for found in &tree.boxes {
         // An element's own boxes, not its pseudo-elements' or its marker's.
         let own = match found.content {
             tree::Content::Element(element) => element == node,
             tree::Content::Text(_) => found.node == Some(node),
             _ => false,
         };
-        if !own {
-            continue;
+        if let (true, Some(geometry)) = (own, layout.geometry.get(id)) {
+            if geometry.placed {
+                for fragment in &geometry.fragments {
+                    out.push(transformed(tree, layout, id, fragment.rect));
+                }
+                if geometry.fragments.len() == 0 {
+                    out.push(transformed(tree, layout, id, geometry.border_box));
+                }
+            }
         }
-        if let Some(rect) = rect_of_box(&rendered.tree, &rendered.layout, id) {
-            out = Some(match out {
-                Some(sum) => layout::block::union(&sum, &rect),
-                None => rect,
-            });
-        }
+        id = id.saturating_add(1);
     }
-    Ok(out)
+    out
+}
+
+/// The rectangle around a node's boxes in the viewport, in layout units (1/64 px); None for one that has no box.
+#[unconfined]
+pub fn client_rect(host: &mut Window, node: NodeId) -> Result<Option<Rect>, Refusal> {
+    if let Err(exception) = host.nodes.dom.node(node) {
+        return Err(stale(exception));
+    }
+    view::update(host).map_err(Refusal::Unshown)?;
+    let Some(rendered) = host.view.rendered() else { return Err(Refusal::Defect) };
+    let (dx, dy) = host.view.position();
+    let mut out: Option<Rect> = None;
+    for rect in rects_of(&rendered.tree, &rendered.layout, node) {
+        out = Some(match out {
+            Some(sum) => layout::block::union(&sum, &rect),
+            None => rect,
+        });
+    }
+    Ok(out.map(|rect| rect.translate(0i32.saturating_sub(dx), 0i32.saturating_sub(dy))))
+}
+
+/// Scrolls the page to a point given as two JSON numbers, as far as there is content: where it is then, in layout units.
+#[unconfined]
+pub fn scroll(agent: &mut Agent<Window>, x: &[u8], y: &[u8]) -> Completion<Result<(i32, i32), Refusal>> {
+    let mut list: Vec<u16> = Vec::new();
+    list.push(b'[' as u16);
+    list.extend_from_slice(&units::units(x));
+    list.push(b',' as u16);
+    list.extend_from_slice(&units::units(y));
+    list.push(b']' as u16);
+    agent.begin_task();
+    let written = agent.string(&list)?;
+    let Value::Object(pair) = agent.call_json(JsonFn::Parse, &[written], MAX_ACTIVATIONS)? else { return Err(Abrupt::Defect) };
+    let mut to: [i32; 2] = [0; 2];
+    let mut index: u64 = 0;
+    for place in to.iter_mut() {
+        let key = agent.index_key(index)?;
+        let Value::Number(number) = agent.get(pair, key, Value::Object(pair), MAX_ACTIVATIONS)? else { return Err(Abrupt::Defect) };
+        *place = geometry::units_of(number);
+        index = index.saturating_add(1);
+    }
+    if let Err(unshown) = view::update(&mut agent.host) {
+        return Ok(Err(Refusal::Unshown(unshown)));
+    }
+    geometry::scroll(agent, None, (Some(to[0]), Some(to[1])), false)?;
+    Ok(match view::update(&mut agent.host) {
+        Ok(()) => Ok(agent.host.view.position()),
+        Err(unshown) => Err(Refusal::Unshown(unshown)),
+    })
 }
 
 /// Whether an element is visible as `wait` means it: a box with an area, whose `visibility` is `visible`.
 #[unconfined]
 pub fn is_visible(host: &mut Window, node: NodeId) -> Result<bool, Refusal> {
-    let Some(rect) = page_rect(host, node)? else { return Ok(false) };
+    let Some(rect) = client_rect(host, node)? else { return Ok(false) };
     if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
         return Ok(false);
     }

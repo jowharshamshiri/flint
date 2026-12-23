@@ -10,11 +10,12 @@ use crate::frag::{Geometry, Layout, LineItem};
 use crate::geom::{self, Rect};
 use crate::inline;
 use crate::intrinsic;
+use crate::scroll::Scrolled;
 use crate::style::{BoxStyle, Clear, Display, Float, Len, Overflow, Position, BOTTOM, LEFT, RIGHT, TOP};
 use crate::flex;
 use crate::table;
 use crate::text::Fonts;
-use crate::tree::{self, BoxId, Content, Tree};
+use crate::tree::{self, BoxId, Content, MAX_DEPTH, Tree};
 use std::vec::Vec;
 
 /// Margins that are adjoining and collapse: the largest positive one and the most negative one (CSS 2 §8.3.1).
@@ -399,8 +400,14 @@ pub struct Ctx<'a, F: Fonts + Drop> {
     areas: Vec<(BoxId, Option<i32>)>,
 }
 
-/// Lays out `tree` in a viewport of `width × height` CSS pixels.
+/// Lays out `tree` in a viewport of `width × height` CSS pixels, nothing of it scrolled.
 pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i32) -> Layout {
+    layout_scrolled(tree, fonts, width, height, &Scrolled::none())
+}
+
+/// Lays out `tree` in a viewport of `width × height` CSS pixels, its page and its scroll containers scrolled as `scrolled`
+/// says, each as far as it has content.
+pub fn layout_scrolled<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i32, scrolled: &Scrolled) -> Layout {
     let viewport = Rect::px(0, 0, width, height);
     let initial = BoxStyle::of(&css::computed::initial_style());
     let mut bases: Vec<Option<Cb>> = Vec::new();
@@ -418,14 +425,15 @@ pub fn layout<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, width: i32, height: i
             let _ = placed;
         }
         ctx.finish_positioned(None, 0);
-        crate::sticky::apply(&mut ctx);
-        crate::ellipsis::apply(&mut ctx);
         let mut page = viewport;
         if let Some(g) = ctx.geometry(root) {
             page.x1 = geom::max(page.x1, g.overflow.x1);
             page.y1 = geom::max(page.y1, geom::max(g.overflow.y1, g.margin_box().y1));
         }
         ctx.out.page = page;
+        crate::scroll::apply(&mut ctx, scrolled);
+        crate::sticky::apply(&mut ctx);
+        crate::ellipsis::apply(&mut ctx);
     }
     ctx.out
 }
@@ -2229,39 +2237,15 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
 
     /// Records absolutely positioned box `id`, whose parent is `parent`, with its static position `(x, y)`.
     pub fn defer_positioned(&mut self, id: BoxId, parent: BoxId, x: i32, y: i32, rtl: bool) {
-        let cb = self.positioned_cb(id);
+        let cb = positioned_cb(self.tree, id);
         self.pending.push(Pending { id, cb, parent, dx: x, dy: y, rtl, align: None, area: None });
     }
 
     /// Records absolutely positioned box `id`, a child of flex or grid container `parent`, whose static position
     /// `align` gives; `area` is its grid area, which is its containing block if `parent` is.
     pub fn defer_positioned_aligned(&mut self, id: BoxId, parent: BoxId, align: StaticAlign, area: Option<GridArea>) {
-        let cb = self.positioned_cb(id);
+        let cb = positioned_cb(self.tree, id);
         self.pending.push(Pending { id, cb, parent, dx: 0, dy: 0, rtl: false, align: Some(align), area });
-    }
-
-    /// The box that is `id`'s containing block for absolute positioning: the nearest positioned or transformed
-    /// ancestor, or None for the initial containing block; for fixed positioning, the nearest transformed ancestor,
-    /// or None for the viewport (CSS Transforms 1 §2).
-    fn positioned_cb(&self, id: BoxId) -> Option<BoxId> {
-        let fixed = match self.style(id).position {
-            Position::Fixed => true,
-            _ => false,
-        };
-        let mut at = self.tree.parent_of(id);
-        let mut fuel = tree::MAX_DEPTH;
-        while let Some(p) = at {
-            if fuel == 0 {
-                return None;
-            }
-            fuel -= 1;
-            let ps = self.style(p);
-            if crate::matrix::has(self.tree, p) || !fixed && ps.is_positioned() {
-                return Some(p);
-            }
-            at = self.tree.parent_of(p);
-        }
-        None
     }
 
     /// Lays out the absolutely positioned boxes whose containing block is `cb` (None: the initial containing
@@ -2659,6 +2643,24 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         if (dx == 0 && dy == 0) || depth >= tree::MAX_DEPTH {
             return;
         }
+        self.shift_box(id, dx, dy);
+        for p in self.pending.iter_mut() {
+            if p.parent == id {
+                p.dx = geom::add(p.dx, dx);
+                p.dy = geom::add(p.dy, dy);
+            }
+        }
+        let kids = self.tree.children_of(id);
+        for &k in kids.iter() {
+            // An absolutely positioned descendant whose containing block is outside this box is placed later.
+            if !self.is_pending(k) {
+                self.shift(k, dx, dy, depth + 1);
+            }
+        }
+    }
+
+    /// Moves box `id` and its own lines by `(dx, dy)`, and none of the boxes in it.
+    pub fn shift_box(&mut self, id: BoxId, dx: i32, dy: i32) {
         match self.out.geometry.get_mut(id) {
             Some(g) => g.translate(dx, dy),
             None => return,
@@ -2680,19 +2682,6 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         }
         if let Some(l) = self.out.lines.get_mut(id) {
             *l = lines;
-        }
-        for p in self.pending.iter_mut() {
-            if p.parent == id {
-                p.dx = geom::add(p.dx, dx);
-                p.dy = geom::add(p.dy, dy);
-            }
-        }
-        let kids = self.tree.children_of(id);
-        for &k in kids.iter() {
-            // An absolutely positioned descendant whose containing block is outside this box is placed later.
-            if !self.is_pending(k) {
-                self.shift(k, dx, dy, depth + 1);
-            }
         }
     }
 
@@ -2751,51 +2740,82 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
 
     /// Grows `id`'s overflow rectangle by its children's, unless it clips them.
     pub fn grow_overflow(&mut self, id: BoxId) {
-        let clips = self.style(id).clips_overflow();
-        let mut o = match self.geometry(id) {
+        let own = match self.geometry(id) {
             Some(g) => g.border_box,
             None => return,
         };
-        if !clips {
-            let kids = self.tree.children_of(id);
-            for &k in kids.iter() {
-                if let Some(kg) = self.geometry(k) {
-                    if kg.placed && !kg.overflow.is_empty() {
-                        // A transformed child overflows where its transform puts it.
-                        let ko = match crate::matrix::of_box(self.tree, k, &kg.border_box) {
-                            Some(m) => m.bounds(&kg.overflow),
-                            None => kg.overflow,
-                        };
-                        o = union(&o, &ko);
-                    }
-                }
-            }
-            if let Some(lines) = self.out.lines.get(id) {
-                for line in lines.iter() {
-                    o = union(&o, &line.rect);
-                    // Its content may reach past it.
-                    for it in line.items.iter() {
-                        let r = match *it {
-                            LineItem::Text(r) => match self.out.runs.get(r) {
-                                Some(run) => run.rect,
-                                None => continue,
-                            },
-                            LineItem::Atomic(a) => match self.geometry(a) {
-                                Some(g) => g.overflow,
-                                None => continue,
-                            },
-                        };
-                        if !r.is_empty() {
-                            o = union(&o, &r);
-                        }
-                    }
-                }
-            }
-        }
+        let o = if self.style(id).clips_overflow() { own } else { union(&own, &contents_overflow(self.tree, &self.out, id)) };
         if let Some(g) = self.geometry_mut(id) {
             g.overflow = o;
         }
     }
+}
+
+/// The rectangle around everything that box `id` holds: its children, each with what overflows it, and its lines.
+fn contents_overflow(tree: &Tree, layout: &Layout, id: BoxId) -> Rect {
+    let mut o = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
+    let kids = tree.children_of(id);
+    for &k in kids.iter() {
+        if let Some(kg) = layout.get(k) {
+            if kg.placed && !kg.overflow.is_empty() {
+                // A transformed child overflows where its transform puts it.
+                let ko = match crate::matrix::of_box(tree, k, &kg.border_box) {
+                    Some(m) => m.bounds(&kg.overflow),
+                    None => kg.overflow,
+                };
+                o = union(&o, &ko);
+            }
+        }
+    }
+    if let Some(lines) = layout.lines.get(id) {
+        for line in lines.iter() {
+            o = union(&o, &line.rect);
+            // Its content may reach past it.
+            for it in line.items.iter() {
+                let r = match *it {
+                    LineItem::Text(r) => match layout.runs.get(r) {
+                        Some(run) => run.rect,
+                        None => continue,
+                    },
+                    LineItem::Atomic(a) => match layout.get(a) {
+                        Some(g) => g.overflow,
+                        None => continue,
+                    },
+                };
+                if !r.is_empty() {
+                    o = union(&o, &r);
+                }
+            }
+        }
+    }
+    o
+}
+
+/// The box that is `id`'s containing block for absolute positioning: the nearest positioned or transformed
+/// ancestor, or None for the initial containing block; for fixed positioning, the nearest transformed ancestor,
+/// or None for the viewport (CSS Transforms 1 §2).
+pub fn positioned_cb(tree: &Tree, id: BoxId) -> Option<BoxId> {
+    let fixed = match tree.get(id) {
+        Some(b) => matches!(b.style.position, Position::Fixed),
+        None => return None,
+    };
+    let mut at = tree.parent_of(id);
+    let mut fuel = MAX_DEPTH;
+    while let Some(p) = at {
+        if fuel == 0 {
+            return None;
+        }
+        fuel -= 1;
+        let positioned = match tree.get(p) {
+            Some(b) => b.style.is_positioned(),
+            None => false,
+        };
+        if crate::matrix::has(tree, p) || !fixed && positioned {
+            return Some(p);
+        }
+        at = tree.parent_of(p);
+    }
+    None
 }
 
 /// What a block container's contents give its box.

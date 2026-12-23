@@ -241,7 +241,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents, cases compared with one, and the old `css3-modsel` XML tests |
 | `encodings` | F03: encoding UTF-8 only | Pages and style sheets in other encodings (`css-syntax/charset/`) |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
-| `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images |
+| `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images: 5 cases, each by an `img`, which Flint shows (F11) though the profile, fixed before it did, leaves them out of every gate |
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
@@ -346,7 +346,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents, and cases compared with one: most of `CSS2/`, which is XHTML, and the cases whose reference is `css/reference/ref-filled-green-100px-square.xht` or another XHTML page |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
-| `image-formats` | §2: PNG and JPEG resources | SVG documents shown as images, and GIF, WebP, AVIF, BMP and ICO images |
+| `image-formats` | §2: PNG and JPEG resources | GIF, WebP, AVIF, BMP and ICO images, and SVG documents shown as images. 128 of the 542 cases show an SVG file by an `img`, which Flint does (F11) though the profile, fixed before it did, leaves them out of every gate; 388 show one another way, as a background or a border image, which Flint does not |
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, use, symbol, filter or filter primitive (`fe…`) elements inside an svg element |
 | `recorded-choice` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect a behaviour a frozen standard leaves to the user agent, where Flint chose another (below) |
 | `non-standard-metadata` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect an image's layout metadata read from where no standard puts it (below) |
@@ -667,7 +667,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 93 interfaces:
+page's scripts. It keeps 104 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -677,6 +677,12 @@ page's scripts. It keeps 93 interfaces:
   `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, unknown elements, and `script`), `DOMStringMap`, `Window`,
   `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
   `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
+- Input: `UIEvent`, `FocusEvent`, `MouseEvent`, `PointerEvent` (without coalesced and predicted events and the angles),
+  `KeyboardEvent`, `InputEvent` (without `dataTransfer` and target ranges), `SubmitEvent` and `FormDataEvent`.
+- Geometry and scrolling (CSSOM View): `getBoundingClientRect`, `getClientRects`, the `client`, `offset` and `scroll` members,
+  `scrollIntoView`, `scrollTo` and its like on elements and the window, `elementFromPoint`, `scrollingElement`, and `DOMRect`,
+  `DOMRectReadOnly` and `DOMRectList`. F10's scrolling and §8.2's `scroll` show them, and cases of the `page` gate use them. A
+  scroll is instant whatever its `behavior`.
 - SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
   An SVG `script` element runs as one of HTML does.
 - CSSOM: the style sheets, their rules and the declarations of a rule, a `style` attribute and `getComputedStyle`.
@@ -692,8 +698,7 @@ element has a box before the page worker lays the page out. Setting it needs non
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer` and
-`runScripts` options, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, layout geometry
-(`getBoundingClientRect` and the rest), `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+`runScripts` options, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
 `matchMedia`, `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none), and forms, which are the page worker's (FormData takes no form).

@@ -230,7 +230,11 @@ HEADER = '''// Derived from web-platform-tests (BSD-3-Clause): licenses/web-plat
 // Content Security Policy Level 3, https://w3c.github.io/webappsec-csp/;
 // Referrer Policy, https://w3c.github.io/webappsec-referrer-policy/;
 // Scalable Vector Graphics (SVG) 2, https://w3c.github.io/svgwg/svg2-draft/;
-// MathML Core, https://w3c.github.io/mathml-core/.
+// MathML Core, https://w3c.github.io/mathml-core/;
+// Geometry Interfaces Module Level 1, https://drafts.csswg.org/geometry-1/;
+// UI Events, https://w3c.github.io/uievents/;
+// Pointer Events, https://w3c.github.io/pointerevents/;
+// Input Events Level 2, https://w3c.github.io/input-events/.
 // Copyright © 2026 World Wide Web Consortium. https://www.w3.org/copyright/software-license-2023/
 
 //! The Web IDL interfaces a page's realm has, written by crates/webapi/tables/generate.py from Flint's profile

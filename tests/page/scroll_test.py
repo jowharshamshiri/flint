@@ -1,0 +1,135 @@
+"""Scrolling and where elements are, through `flint run` (docs/specification.md §8.2 scroll; CSSOM View).
+
+    scroll_test.py FLINT
+
+The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import base64
+import http.server
+import sys
+import tempfile
+import threading
+
+from commands_test import FAILURES, Flint, check, launcher_of
+from images_test import pixels
+
+PAGE = """<!doctype html><title>Scroll</title><style>
+body { margin: 0 } div { box-sizing: border-box }
+#fixed { position: fixed; left: 0; top: 0; width: 50px; height: 50px; background: #f00 }
+#tall { height: 3000px; width: 1500px; background: linear-gradient(#0f0, #0f0) }
+#sticky { position: sticky; top: 10px; left: 0; width: 60px; height: 20px; margin-left: 100px; background: #00f }
+#box { margin: 980px 0 0 300px; width: 200px; height: 100px; border: 5px solid #000; padding: 10px; overflow: auto }
+#inner { position: relative; width: 400px; height: 500px; background: #ff0 }
+#deep { position: absolute; left: 350px; top: 450px; width: 10px; height: 10px; background: #f0f }
+#out { position: absolute; left: 700px; top: 1000px; width: 20px; height: 20px; background: #0ff }
+#turned { position: absolute; left: 0; top: 500px; width: 100px; height: 20px; transform: rotate(90deg) }
+</style><div id=tall><div id=sticky></div><div id=box><div id=inner><div id=deep></div></div><div id=out></div></div>
+<div id=turned></div></div><div id=fixed></div><p id=line style="width:60px;margin:0">aa <span id=span>bb bb bb bb</span></p>
+<script>window.seen = [];
+for (const t of ['scroll', 'scrollend']) {
+  document.addEventListener(t, e => seen.push('document ' + t + ' ' + e.bubbles + ' ' + (e.target === document)));
+  window.addEventListener(t, e => seen.push('window ' + t));
+  document.querySelector('#box').addEventListener(t, e => seen.push('box ' + t + ' ' + e.bubbles));
+}
+const $ = id => document.getElementById(id);
+const rect = id => { const r = $(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+const at = (x, y) => { const e = document.elementFromPoint(x, y); return e && (e.id || e.localName); };
+const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+</script>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(PAGE)))
+        self.end_headers()
+        self.wfile.write(PAGE.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def scrolling(flint, origin):
+    check(flint.ask("scroll", x=0, y=0) == "NO_DOCUMENT", "scroll without a document is NO_DOCUMENT")
+    flint.ask("navigate", url=origin + "/")
+
+    def run(source, *args):
+        answer = flint.ask("evaluate", source=source, args=list(args))
+        return answer["value"] if isinstance(answer, dict) else answer
+
+    def same(source, wanted, what):
+        seen = run(source)
+        check(seen == wanted, what, seen)
+
+    def color(x, y):
+        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        return tuple(rows[y][x * 4:x * 4 + 3])
+
+    node = {i: flint.ask("query", selector="#" + i)["node"] for i in ["fixed", "tall", "box", "sticky"]}
+    check(flint.ask("scroll", x=20, y=900.5) == {"x": 20, "y": 900.5}, "scroll answers where the page is")
+    check(flint.ask("rect", node=node["tall"])["rect"] == {"x": -20, "y": -900.5, "width": 1500, "height": 3000},
+          "rect is where an element is in the viewport")
+    check(flint.ask("rect", node=node["fixed"])["rect"] == {"x": 0, "y": 0, "width": 50, "height": 50}, "a fixed box stays in it")
+    check(flint.ask("rect", node=node["sticky"])["rect"]["y"] == 10, "a sticky box stops at its edge")
+    check(color(25, 25) == (255, 0, 0) and color(110, 15) == (0, 0, 255) and color(200, 200) == (0, 255, 0),
+          "a screenshot shows the page where it is scrolled to")
+    last = flint.ask("scroll", x=1e9, y=1e9)
+    same("() => [scrollX, scrollY, document.scrollingElement.scrollWidth - innerWidth, document.documentElement.scrollHeight - innerHeight]",
+         [last["x"], last["y"], round(last["x"]), round(last["y"])], "and stops at the page's end")
+    check(last["x"] == 220 and 2280 < last["y"] < 2400, "which its content sets", last)
+    check(flint.ask("scroll", x=-5, y=-5) == {"x": 0, "y": 0}, "and at its start")
+    check(flint.ask("scroll", x="1", y=0) == "INVALID_REQUEST", "scroll refuses what is no number")
+
+    run("() => { seen.length = 0; }")
+    same("async () => { scrollTo(0, 100); scrollBy({top: 5}); await frame(); return seen; }",
+         ["document scroll true true", "window scroll", "document scrollend true true", "window scrollend"],
+         "a scroll is told of once a frame, on the document")
+    same("async () => { seen.length = 0; scrollTo(0, 105); await frame(); return seen; }", [], "and not where nothing moved")
+    same("async () => { const r = await scrollTo({left: 3}); return [r, scrollX, scrollY]; }", [{"interrupted": False}, 3, 105],
+         "scrollTo's promise is fulfilled")
+
+    same("() => { scrollTo(0, 0); return [$('box').clientLeft, $('box').clientTop, $('box').clientWidth, $('box').clientHeight]; }",
+         [5, 5, 190, 90], "the client area is the padding box")
+    same("() => [$('box').scrollWidth, $('box').scrollHeight, $('box').offsetWidth, $('box').offsetHeight, $('box').offsetTop]",
+         [420, 520, 200, 100, 1000], "a box's scrolling area has its content and its padding")
+    same("""async () => { await frame(); seen.length = 0; $('box').scrollTo(1000, 30); await frame();
+return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), seen]; }""",
+         [230, 30, [85, 985, 400, 500], [700, 1000, 20, 20], ["box scroll false", "box scrollend false"]],
+         "its content moves within it, but for what another box contains")
+    same("() => { $('box').scrollTop = -4; $('box').scrollLeft = 7.5; return [$('box').scrollLeft, $('box').scrollTop]; }", [7.5, 0],
+         "scrollTop and scrollLeft scroll it")
+    same("() => { $('deep').scrollIntoView({block: 'center', inline: 'nearest'}); const d = rect('deep'), b = rect('box'); "
+         "return [d[1] > b[1] && d[1] < b[1] + b[3], d[0] > b[0] && d[0] < b[0] + b[2], scrollY > 0, at(d[0] + 5, d[1] + 5)]; }",
+         [True, True, True, "deep"], "scrollIntoView scrolls every box around")
+
+    same("() => { scrollTo(0, 0); return [at(25, 25), at(400, 300), at(-1, 5), at(110, 15)]; }", ["fixed", "tall", None, "sticky"],
+         "elementFromPoint gives the topmost element")
+    same("() => { const r = rect('turned'); return [r, at(50, 470), at(10, 505)]; }", [[40, 460, 20, 100], "turned", "tall"],
+         "through its transform")
+    same("() => { $('fixed').style.visibility = 'hidden'; const r = at(25, 25); $('fixed').style.visibility = ''; return r; }", "tall",
+         "and not one that is hidden")
+    same("() => { const l = $('span').getClientRects(); return [l.length > 1, l.length === [...l].length, l[0] === l[0], "
+         "l[0] instanceof DOMRect, l.item(99)]; }", [True, True, True, True, None], "getClientRects gives a rectangle a line")
+    same("() => { const r = new DOMRect(1, 2, -3, 4); r.width = -5; return [r.left, r.right, r.top, r.bottom, JSON.stringify(DOMRect.fromRect({x: 1}))]; }",
+         [-4, 1, 2, 6, '{"x":1,"y":0,"width":0,"height":0,"top":0,"right":1,"bottom":0,"left":1}'], "a DOMRect's sides follow its size")
+    same("async () => { scrollTo(0, 2000); seen.length = 0; $('tall').style.height = '900px'; const y = scrollY; await frame(); return [y < 2000, seen.length]; }",
+         [True, 4], "a page with less content is scrolled less far, and told")
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+        scrolling(flint, origin)
+        flint.close()
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
