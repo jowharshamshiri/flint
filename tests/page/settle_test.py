@@ -28,6 +28,9 @@ PAGES = {
 setTimeout(() => { document.body.append(Object.assign(document.createElement('p'), {id: 'later'})); }, 300);""",
     "/failing": START % "setTimeout(() => { location.href = '/drop'; }, 100);",
     "/posting": "<!doctype html><form method=post action=/slow><input name=a value=1></form><script>setTimeout(() => { document.forms[0].submit(); }, 50);</script>",
+    "/form": """<!doctype html><title>Form</title><meta http-equiv=Content-Security-Policy content="form-action 'self'"><script>window.said = []; addEventListener('securitypolicyviolation', e => said.push([e.effectiveDirective, e.blockedURI]))</script>
+<form method=post><input name=a value=1><button>go</button></form><a href=/next>x</a>""",
+    "/around": "<!doctype html><title>Around</title><iframe src=/form></iframe>",
     "/next": "<!doctype html><title>Next</title><p id=next>next</p><script>setTimeout(() => { document.title = 'Later'; }, 50)</script>",
     "/slow": "<!doctype html><title>Slow</title><p id=next>slow</p>",
     "/waiting": START % "setTimeout(() => { location.href = '/unloaded'; }, 50);",
@@ -36,6 +39,7 @@ setTimeout(() => { document.body.append(Object.assign(document.createElement('p'
     "/returning": START % "setTimeout(() => { history.back(); }, 100);",
 }
 SENT = []
+AWAY = []
 RELEASED = threading.Event()
 
 
@@ -49,6 +53,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/never":
             RELEASED.wait()
+            return
+        if path in ("/away", "/get-away"):
+            self.send_response(307)
+            self.send_header("Location", self.path.split("?to=", 1)[1] if path == "/away" else AWAY[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if path == "/slow":
             time.sleep(0.8)
@@ -146,21 +156,54 @@ def returning(page):
     check(flint.ask("forward")["url"].endswith("/returning"), "and that the history is at")
 
 
+def redirected(page):
+    """form-action holds where a form's submission is redirected to (Content Security Policy §6.4.1), whoever fetches its document."""
+    flint = page.flint
+    aim = "(to, method, inner) => { const d = inner ? frames[0].document : document, form = d.forms[0]; form.action = to; form.method = method; if (inner) form.target = '_top'; }"
+    away, home = f"/away?to={page.other}/next", "/away?to=/away?to=/next"
+    for method in ["post", "get"]:
+        # A GET's query is the form's, so its redirect is the server's to know.
+        flint.ask("navigate", url=page.origin + "/form")
+        flint.ask("evaluate", source=aim, args=[away if method == "post" else "/get-away", method, False])
+        SENT.clear()
+        answer = flint.ask("click", node=page.node("button"))
+        check(answer == "POLICY_DENIED" and flint.ask("info")["state"] == "Ready" and page.url() == "/form", f"a {method} that is redirected where form-action does not let it is refused, and its page stays", answer)
+        page.same("() => said", [["form-action", page.origin + (away if method == "post" else "/get-away?a=1")]], "which is told of the URL that the form was sent to")
+        check(len(SENT) == 1, "and nothing is asked for there", SENT)
+    flint.ask("navigate", url=page.origin + "/form")
+    flint.ask("evaluate", source=aim, args=[home, "post", False])
+    check(flint.ask("click", node=page.node("button")) == {} and page.url() == "/next", "one that is redirected within the origin comes to its document", page.url())
+    flint.ask("navigate", url=page.origin + "/around")
+    flint.ask("evaluate", source=aim, args=[away, "post", True])
+    page.run("() => { setTimeout(() => frames[0].document.forms[0].submit(), 100); setTimeout(() => { document.body.append(Object.assign(document.createElement('p'), { id: 'later' })); }, 400); }")
+    found = flint.ask("wait", selector="#later", state="attached", timeoutMs=3000)
+    check(isinstance(found, dict) and page.url() == "/around", "a wait goes on in a page whose frame's form is refused", found)
+    page.same("() => [frames[0].said, window.said]", [[["form-action", page.origin + away]], None], "and the frame is told, whose policy it is")
+    flint.ask("navigate", url=page.origin + "/form")
+    flint.ask("evaluate", source="to => { document.querySelector('a').href = to; }", args=[away])
+    check(flint.ask("click", node=page.node("a")) == {} and flint.ask("info")["url"] == page.other + "/next", "a link is no form", flint.ask("info"))
+
+
 def main():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [waits, meanwhile, returning]:
+    servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+    for server in servers:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
+    AWAY.append(other + "/next")
+    for part in [waits, meanwhile, returning, redirected]:
         with tempfile.TemporaryDirectory() as folder:
-            flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+            flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
+            page = Page(flint, origin)
+            page.other = other
             try:
-                part(Page(flint, origin))
+                part(page)
             except (AssertionError, KeyError, TypeError, ValueError) as error:
                 check(False, f"{part.__name__} went to its end", repr(error))
             check(flint.close() == 0, f"{part.__name__}: flint ends with 0")
     RELEASED.set()
-    server.shutdown()
+    for server in servers:
+        server.shutdown()
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
 
