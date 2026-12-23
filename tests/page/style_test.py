@@ -228,6 +228,14 @@ def rules(page):
               [True, False, True, True, "\\31 a\\ b"], "CSS.supports and CSS.escape")
 
 
+def names(page):
+    page.flint.ask("navigate", url=page.origin + "/used")
+    page.same("""() => { const of = (i, n) => { const d = Object.getOwnPropertyDescriptor(i.prototype, n); return [d.get.name, d.set.name]; };
+return [of(CSSFontFaceDescriptors, 'fontWeight'), of(CSSFontFaceDescriptors, 'font-weight'), of(CSSStyleProperties, 'webkitAlignContent'), of(CSSStyleProperties, 'WebkitAlignContent')]; }""",
+              [["get fontWeight", "set fontWeight"], ["get font-weight", "set font-weight"], ["get webkitAlignContent", "set webkitAlignContent"], ["get WebkitAlignContent", "set WebkitAlignContent"]],
+              "each attribute of a property has functions with its name")
+
+
 def sheets(page):
     page.flint.ask("navigate", url=page.origin + "/rules")
     page.same("""() => { const s = document.head.appendChild(document.createElement('style')).sheet;
@@ -347,7 +355,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many, between, routes]:
+        for part in [used, text, long, motion, rules, names, sheets, alternate, pseudo, many, between, routes]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

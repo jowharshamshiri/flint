@@ -6,6 +6,7 @@
 use crate::grammar;
 use crate::parse::Stream;
 use crate::selector;
+use crate::supports;
 use crate::text::{self, Num, Text};
 use crate::token::Kind;
 use crate::values::{Cv, Range, Value, P};
@@ -42,14 +43,8 @@ pub fn descriptor(name: &[u32], s: &Stream, start: usize, end: usize) -> Option<
         let kws: [&[u8]; 3] = [b"auto", b"normal", b"italic"];
         if p.kw(&mut v, &kws) {
             true
-        } else if p.eat_keyword(b"oblique") {
-            v.parts.push(Cv::Keyword(text::ascii(b"oblique")));
-            if p.angle(&mut v) {
-                let _ = p.angle(&mut v);
-            }
-            true
         } else {
-            false
+            grammar::oblique(&mut p, &mut v, 2)
         }
     } else if text::is(name, b"font-weight") {
         let auto: [&[u8]; 1] = [b"auto"];
@@ -60,6 +55,7 @@ pub fn descriptor(name: &[u32], s: &Stream, start: usize, end: usize) -> Option<
             while n < 2 && weight(&mut p, &mut v) {
                 n += 1;
             }
+            one_if_same(&mut v);
             n > 0
         }
     } else if text::is(name, b"font-stretch") || text::is(name, b"font-width") {
@@ -72,6 +68,7 @@ pub fn descriptor(name: &[u32], s: &Stream, start: usize, end: usize) -> Option<
             while n < 2 && (p.kw(&mut v, &kws) || p.percentage(&mut v, Range::NonNegative)) {
                 n += 1;
             }
+            one_if_same(&mut v);
             n > 0
         }
     } else if text::is(name, b"ascent-override") || text::is(name, b"descent-override") ||
@@ -95,19 +92,34 @@ pub fn descriptor(name: &[u32], s: &Stream, start: usize, end: usize) -> Option<
     Some(v.serialize())
 }
 
+/// A range whose ends are the same is written as one value (CSS Fonts 4 §13.2).
+fn one_if_same(v: &mut Value) {
+    if let [low, high] = &v.parts[..] {
+        if Value::one(low.clone()).serialize() == Value::one(high.clone()).serialize() && !matches!(low, Cv::Calc { .. }) {
+            v.parts.pop();
+        }
+    }
+}
+
+/// One <font-weight-absolute>.
 fn weight(p: &mut P, v: &mut Value) -> bool {
     let kws: [&[u8]; 2] = [b"normal", b"bold"];
     if p.kw(v, &kws) {
         return true;
     }
-    let len = v.parts.len();
+    let (at, len) = (p.save(), v.parts.len());
     if !p.number(v, Range::Positive, false) {
         return false;
     }
-    match v.parts.get(len) {
-        Some(Cv::Number { n, .. }) => !Num::of_int(1000).less(*n),
+    let within = match v.parts.get(len) {
+        Some(Cv::Number { n, .. }) => !Num::of_int(1000).less(*n) && !n.less(Num::of_int(1)),
         _ => true,
+    };
+    if !within {
+        p.restore(at);
+        v.parts.truncate(len);
     }
+    within
 }
 
 /// `font-family`: one family name (no generic family), serialized as a string.
@@ -125,60 +137,80 @@ fn family(s: &Stream, start: usize, end: usize) -> Option<Text> {
     Some(out)
 }
 
-/// `src`: [ <url> [ format(<string> | <ident>) ]? | local(<family-name>) ]#
+/// `src`: the sources of the list that parse and are of a format and technologies that the font helper reads (CSS Fonts 4
+/// §4.3.1); None if there are none.
 fn src(s: &Stream, start: usize, end: usize) -> Option<Text> {
     let mut out: Text = Vec::new();
-    let mut first = true;
     for (a, b) in s.split_commas(start, end) {
-        if !first {
+        let Some(written) = source(s, a, b) else { continue };
+        if out.len() > 0 {
             text::push_ascii(&mut out, b", ");
         }
-        first = false;
-        let i = s.skip_ws(a, b);
-        let t = s.tok(i)?;
-        if i >= b {
+        text::push_all(&mut out, &written);
+    }
+    if out.len() > 0 { Some(out) } else { None }
+}
+
+/// <font-src>: <url> [ format( <font-format> ) ]? [ tech( <font-tech># ) ]? | local( <font-family-name> )
+fn source(s: &Stream, start: usize, end: usize) -> Option<Text> {
+    let mut out: Text = Vec::new();
+    let i = s.skip_ws(start, end);
+    if i < end && s.tok(i)?.is_function(b"local") {
+        let (a, b) = s.inside(i, end);
+        let name = family(s, a, b)?;
+        if !s.is_blank(s.next(i), end) {
             return None;
         }
-        if t.is_function(b"local") {
-            let (x, y) = s.inside(i, b);
-            let name = family(s, x, y)?;
-            if !s.is_blank(s.next(i), b) {
+        text::push_ascii(&mut out, b"local(");
+        text::push_all(&mut out, &name);
+        out.push(0x29);
+        return Some(out);
+    }
+    let mut p = P::new(s, i, end);
+    let mut v = Value::new();
+    if !p.url(&mut v) {
+        return None;
+    }
+    text::push_all(&mut out, &v.serialize());
+    if p.peek().map_or(false, |t| t.is_function(b"format")) {
+        let (a, b) = p.inside();
+        let format = supports::only_token(s, a, b)?;
+        let name = text::lowercase(&format.value);
+        text::push_ascii(&mut out, b" format(");
+        if format.kind == Kind::String {
+            // An older string may name the technology too: `woff2-variations`.
+            let varies = supports::FONT_FORMATS.iter().any(|known| *known != b"collection"
+                && name.len() == known.len() + 11 && text::is(&name[..known.len()], known) && text::is(&name[known.len()..], b"-variations"));
+            if !varies && !supports::one_of(&name, &supports::FONT_FORMATS) {
                 return None;
             }
-            text::push_ascii(&mut out, b"local(");
-            text::push_all(&mut out, &name);
-            out.push(0x29);
-            continue;
-        }
-        let mut p = P::new(s, i, b);
-        let mut v = Value::new();
-        if !p.url(&mut v) {
-            return None;
-        }
-        text::push_all(&mut out, &v.serialize());
-        match p.peek() {
-            Some(f) => {
-                if !f.is_function(b"format") {
-                    return None;
-                }
-                let (x, y) = p.inside();
-                let j = s.skip_ws(x, y);
-                let ft = s.tok(j)?;
-                if j >= y || !s.is_blank(j + 1, y) || (ft.kind != Kind::String && ft.kind != Kind::Ident) {
-                    return None;
-                }
-                text::push_ascii(&mut out, b" format(");
-                selector::write_string(&mut out, &text::lowercase(&ft.value));
-                out.push(0x29);
-                p.bump();
+            selector::write_string(&mut out, &name);
+        } else {
+            if format.kind != Kind::Ident || !supports::one_of(&name, &supports::FONT_FORMATS) {
+                return None;
             }
-            None => {}
+            text::push_all(&mut out, &name);
         }
-        if !p.done() {
-            return None;
-        }
+        out.push(0x29);
+        p.bump();
     }
-    Some(out)
+    if p.peek().map_or(false, |t| t.is_function(b"tech")) {
+        let (a, b) = p.inside();
+        text::push_ascii(&mut out, b" tech(");
+        for (at, (x, y)) in s.split_commas(a, b).into_iter().enumerate() {
+            let tech = supports::only_token(s, x, y)?;
+            if tech.kind != Kind::Ident || !supports::one_of(&tech.value, &supports::FONT_TECHS) {
+                return None;
+            }
+            if at > 0 {
+                text::push_ascii(&mut out, b", ");
+            }
+            text::push_all(&mut out, &text::lowercase(&tech.value));
+        }
+        out.push(0x29);
+        p.bump();
+    }
+    if p.done() { Some(out) } else { None }
 }
 
 /// `unicode-range`: <urange>#, read from the descriptor's text (CSS Syntax 3, "consume the value of a
