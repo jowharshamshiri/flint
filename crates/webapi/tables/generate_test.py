@@ -93,7 +93,7 @@ def main(argv):
           and t.handlers == [("onload", 0), ("onerror", 1), ("onready", 0)],
           "attributes that differ only in a name share their functions")
 
-    refused("[Exposed=Window] interface A { [Reflect] attribute long n; };", "reflects a type the tables lack",
+    refused("[Exposed=Window] interface A { [Reflect] attribute double n; };", "reflects a type the tables lack",
             "a reflecting attribute of a type the bindings do not reflect")
     refused("[Exposed=Window] interface A { undefined f(); Promise<any> f(long x); };", "from some overloads only",
             "overloads that disagree on returning a promise")
@@ -114,7 +114,9 @@ def main(argv):
             used.append(b)
     check(sorted(used) == list(range(1, len(t.functions) + 1)), "every function belongs to one member or constructor")
     check(max(len(t.interfaces), len(t.handlers), max(f[3] for f in t.functions)) < 256, "the places fit a u8")
-    check(text.isascii() and '"alert"' not in text, "the text is ASCII and names nothing outside the profile")
+    # The notices of the files that it is made from are quoted as they are, in the comments of its head.
+    code = "".join(line for line in text.splitlines(True) if not line.startswith("//"))
+    check(code.isascii() and '"alert"' not in code, "the text is ASCII and names nothing outside the profile")
     if FAILURES:
         sys.stderr.write(f"generate_test.py: {len(FAILURES)} failed\n")
         sys.exit(1)

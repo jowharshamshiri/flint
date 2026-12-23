@@ -1,0 +1,137 @@
+"""Canvas 2D as scripts and the page's picture show it, through `flint run` (docs/specification.md F11).
+
+    canvas_test.py FLINT
+
+The pages are served by this driver on two loopback ports, two origins. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import base64
+import http.server
+import os
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from images_test import pixels  # noqa: E402
+from input_test import Page  # noqa: E402
+
+PAGE = """<!doctype html><style>body { margin: 0; background: #fff } canvas { display: block }</style>
+<canvas id=c width=100 height=50></canvas><canvas id=big width=20 height=10 style="width: 40px; height: 20px"></canvas>
+<img id=own src=/red.svg><img id=other src=OTHER/red.svg>
+<script>const $ = id => document.getElementById(id); let c = $('c').getContext('2d');
+const at = (x, y, from = c) => [...from.getImageData(x, y, 1, 1).data].join();
+const fresh = () => { $('c').width = 100; return c; };
+const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };</script>"""
+RED = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="10" fill="#f00"/><rect x="5" width="5" height="10" fill="#00f"/></svg>'
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body, kind = (RED, "image/svg+xml") if self.path == "/red.svg" else (PAGE.replace("OTHER", self.server.other).encode(), "text/html")
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+def state(page):
+    page.same("() => [$('c').getContext('2d') === c, c.canvas === $('c'), $('c').getContext('webgl'), c instanceof CanvasRenderingContext2D, Object.prototype.toString.call(c)]",
+              [True, True, None, True, "[object CanvasRenderingContext2D]"], "an element has one context, for 2d alone")
+    page.same("() => [c.fillStyle, c.strokeStyle, c.lineWidth, c.lineCap, c.lineJoin, c.miterLimit, c.globalAlpha, c.font, c.textAlign, c.textBaseline, c.direction, c.getLineDash()]",
+              ["#000000", "#000000", 1, "butt", "miter", 10, 1, "10px sans-serif", "start", "alphabetic", "inherit", []], "its state begins as the standard says")
+    page.same("""() => { fresh(); c.save(); c.fillStyle = 'rgb(255 0 0 / 0.5)'; c.strokeStyle = 'hsl(120 100% 50%)'; c.lineWidth = 2.5; c.lineWidth = -1; c.lineWidth = NaN; c.globalAlpha = 2;
+        c.lineCap = 'round'; c.lineCap = 'Round'; c.font = 'italic bold 2em Unknown, serif'; c.font = 'nonsense'; c.font = 'inherit'; c.setLineDash([1, 2, 3]); c.setLineDash([1, -1]); c.fillStyle = 'no color';
+        const set = [c.fillStyle, c.strokeStyle, c.lineWidth, c.globalAlpha, c.lineCap, c.font, c.getLineDash()]; c.restore(); c.restore();
+        return [set, c.fillStyle, c.lineWidth, c.lineCap, c.font, c.getLineDash()]; }""",
+              [["rgba(255, 0, 0, 0.5)", "#00ff00", 2.5, 1, "round", "italic 700 32px Unknown, serif", [1, 2, 3, 1, 2, 3]], "#000000", 1, "butt", "10px sans-serif", []],
+              "what it takes is kept, what it does not is ignored, and save and restore keep it all")
+    page.same("() => { $('c').style.color = 'rgb(1, 2, 3)'; c.fillStyle = 'currentcolor'; return c.fillStyle; }", "#010203", "currentcolor is the element's own")
+    page.same("() => { c.fillRect(0, 0, 9, 9); c.scale(2, 2); $('c').height = 50; c.fillRect(0, 0, 1, 1); return [at(0, 0), at(1, 1), $('c').width, c.fillStyle]; }",
+              ["0,0,0,255", "0,0,0,0", 100, "#000000"], "setting a size, the same one too, begins anew")
+    page.same("() => { const e = document.createElement('canvas'); const d = [e.width, e.height]; e.width = 7; e.setAttribute('height', 'x'); return [d, e.width, e.getAttribute('width'), e.height]; }",
+              [[300, 150], 7, "7", 150], "a size that is none is the default")
+
+
+def paths(page):
+    page.same("() => { fresh(); c.fillStyle = '#0f0'; c.fillRect(10, 10, 20, 20); c.clearRect(15, 15, 5, 5); return [at(9, 9), at(10, 10), at(29, 29), at(30, 30), at(16, 16), at(21, 21)]; }",
+              ["0,0,0,0", "0,255,0,255", "0,255,0,255", "0,0,0,0", "0,0,0,0", "0,255,0,255"], "rectangles are filled and cleared")
+    page.same("() => { fresh(); c.fillRect(NaN, 0, 9, 9); c.fillRect(0, 0, Infinity, 9); c.strokeStyle = '#f00'; c.lineWidth = 4; c.strokeRect(10, 10, 30, 30); return [at(0, 0), at(9, 9), at(25, 25), at(39, 25)]; }",
+              ["0,0,0,0", "255,0,0,255", "0,0,0,0", "255,0,0,255"], "one is stroked around its edge, and what is not finite draws nothing")
+    page.same("""() => { fresh(); c.beginPath(); c.moveTo(0, 0); c.lineTo(40, 0); c.lineTo(40, 40); c.lineTo(0, 40); c.closePath(); c.moveTo(10, 10); c.lineTo(30, 10); c.lineTo(30, 30); c.lineTo(10, 30); c.closePath();
+        c.fill('evenodd'); const odd = [at(5, 5), at(20, 20)]; c.fill(); return [odd, at(20, 20), thrown(() => c.fill('other'))]; }""",
+              [["0,0,0,255", "0,0,0,0"], "0,0,0,255", "TypeError"], "a path is filled by either rule")
+    page.same("""() => { fresh(); c.beginPath(); c.arc(25, 25, 20, 0, Math.PI, true); c.fill(); const arc = [at(25, 10), at(25, 40), at(7, 7)];
+        c.beginPath(); c.moveTo(50, 0); c.arcTo(100, 0, 100, 50, 40); c.lineTo(50, 50); c.fill(); return [arc, at(97, 2), at(80, 10), at(55, 45), thrown(() => c.arc(0, 0, -1, 0, 1)), thrown(() => c.arcTo(0, 0, 1, 1, -1))]; }""",
+              [["0,0,0,255", "0,0,0,0", "0,0,0,0"], "0,0,0,0", "0,0,0,255", "0,0,0,255", "IndexSizeError", "IndexSizeError"], "arcs go the way they are told, and arcTo rounds a corner")
+    page.same("""() => { fresh(); c.save(); c.translate(50, 25); c.rotate(Math.PI / 2); c.scale(2, 1); c.fillRect(0, 0, 10, 5); c.restore(); const turned = [at(47, 30), at(47, 44), at(47, 46), at(52, 30)];
+        c.setTransform({ a: 2, m22: 2, e: 10 }); c.fillRect(0, 0, 2, 2); c.setTransform(); c.fillRect(0, 40, 1, 1); return [turned, at(13, 3), at(14, 0), at(0, 40), thrown(() => c.setTransform({ a: 1, m11: 2 }))]; }""",
+              [["0,0,0,255", "0,0,0,255", "0,0,0,0", "0,0,0,0"], "0,0,0,255", "0,0,0,0", "0,0,0,255", "TypeError"], "transforms turn, scale and move what is drawn")
+    page.same("""() => { fresh(); c.save(); c.beginPath(); c.rect(0, 0, 20, 20); c.clip(); c.save(); c.beginPath(); c.rect(10, 10, 20, 20); c.clip(); c.fillStyle = '#f00'; c.fillRect(0, 0, 50, 50); c.restore();
+        const inner = [at(5, 5), at(15, 15), at(25, 25)]; c.fillStyle = '#00f'; c.fillRect(0, 0, 50, 50); const outer = [at(5, 5), at(15, 15), at(25, 25)]; c.restore(); c.fillRect(25, 25, 1, 1); return [inner, outer, at(25, 25)]; }""",
+              [["0,0,0,0", "255,0,0,255", "0,0,0,0"], ["0,0,255,255", "0,0,255,255", "0,0,0,0"], "0,0,0,255"], "a clip holds until its state is restored, and the one under it then")
+
+
+def text(page):
+    page.same("""() => { fresh(); c.font = '20px sans-serif'; const m = c.measureText('Hello'), twice = c.measureText('HelloHello'); c.fillText('Hello', 5, 30);
+        const drawn = c.getImageData(0, 0, 100, 50); let x0 = 99, x1 = 0, y1 = 0; for (let y = 0; y < 50; y++) for (let x = 0; x < 100; x++) if (drawn.data[(y * 100 + x) * 4 + 3] > 40) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+        return [m instanceof TextMetrics, m.width > 35 && m.width < 60, Math.abs(twice.width - 2 * m.width) < 1, x0 >= 5 && x0 <= 9, x1 > 5 + m.width - 5 && x1 <= 5 + m.width + 1, y1 >= 28 && y1 <= 30, m.fontBoundingBoxAscent > 10, c.measureText('').width]; }""",
+              [True, True, True, True, True, True, True, 0], "text is drawn on its baseline from its point, as wide as it is measured")
+    page.same("""() => { const ink = (set, ...more) => { fresh(); c.font = '20px sans-serif'; set(); c.fillText('Hi', 50, 25, ...more); const d = c.getImageData(0, 0, 100, 50).data; let l = 0, r = 0, u = 0, b = 0;
+          for (let i = 0; i < 5000; i++) if (d[i * 4 + 3] > 40) { i % 100 < 50 ? l++ : r++; i < 2500 ? u++ : b++; } return [l > 0, r > 0, u > 0, b > 0]; };
+        return [ink(() => {}), ink(() => c.textAlign = 'end'), ink(() => c.direction = 'rtl'), ink(() => c.textBaseline = 'top'), ink(() => {}, 0), ink(() => { c.translate(50, 25); c.rotate(Math.PI); c.translate(-50, -25); })]; }""",
+              [[False, True, True, False], [True, False, True, False], [True, False, True, False], [False, True, False, True], [False] * 4, [True, False, False, True]],
+              "alignment, direction, baseline and the transform place it, and no width at all shows none")
+
+
+def pictures(page):
+    page.same("""() => { fresh(); c.drawImage($('own'), 0, 0); const whole = [at(2, 5), at(7, 5), at(11, 5)]; c.drawImage($('own'), 5, 0, 5, 10, 20, 0, 20, 20); c.drawImage($('own'), 50, 0, 40, 40);
+        return [whole, at(22, 10), at(38, 10), at(60, 20), at(80, 20)]; }""",
+              [["255,0,0,255", "0,0,255,255", "0,0,0,0"], "0,0,255,255", "0,0,255,255", "255,0,0,255", "0,0,255,255"], "an img is drawn whole, scaled, or a part of it")
+    page.same("() => [thrown(() => c.drawImage({}, 0, 0)), thrown(() => c.drawImage($('own'), 0, 0, 1)), thrown(() => { const e = document.createElement('canvas'); e.width = 0; c.drawImage(e, 0, 0); })]",
+              ["TypeError", "TypeError", "InvalidStateError"], "what is no picture is refused")
+    page.same("""() => { const e = document.createElement('canvas'), d = e.getContext('2d'); d.drawImage($('other'), 0, 0); const own = thrown(() => d.getImageData(0, 0, 1, 1)); const f = document.createElement('canvas').getContext('2d');
+        f.drawImage(e, 0, 0); const passed = thrown(() => f.getImageData(0, 0, 1, 1)); f.canvas.width = 5; return [own, passed, thrown(() => f.getImageData(0, 0, 1, 1))]; }""",
+              ["SecurityError", "SecurityError", "nothing"], "a picture of another origin closes a canvas, and those that it is drawn on, until they begin anew")
+    page.same("""() => { fresh(); const made = c.createImageData(2, 3), n = new ImageData(new Uint8ClampedArray(16), 2); made.data.fill(200); c.putImageData(made, 10, 10, 1, 1, 1, 1); history.replaceState({ made }, '');
+        const kept = history.state.made; made.data[0] = 1; return [made.width, made.height, made.data.constructor.name, made.data.length, n.height, at(10, 10), at(11, 11), at(11, 12), kept instanceof ImageData, kept.width, kept.data[0]]; }""",
+              [2, 3, "Uint8ClampedArray", 24, 2, "0,0,0,0", "200,200,200,200", "0,0,0,0", True, 2, 200], "an ImageData is made, put in part, and cloned")
+    page.same("""() => [thrown(() => c.getImageData(0, 0, 0, 1)), thrown(() => new ImageData(new Uint8ClampedArray(5), 1)), thrown(() => new ImageData(new Uint8ClampedArray(16), 3)), thrown(() => new ImageData(1e5, 1e5)),
+        thrown(() => c.getImageData(2 ** 31, 0, 1, 1)), at(-1, -1), c.getImageData(5, 5, -2, -2).width]""",
+              ["IndexSizeError", "InvalidStateError", "IndexSizeError", "RangeError", "TypeError", "0,0,0,0", 2], "a size that is none, or too large, is refused")
+    page.same("""() => { const e = document.createElement('canvas'); e.width = e.height = 60000; const d = e.getContext('2d'); d.fillRect(0, 0, 1, 1); const o = document.createElement('canvas').getContext('2d', { alpha: false });
+        return [at(0, 0, d), at(0, 0, o)]; }""", ["0,0,0,0", "0,0,0,255"], "one past the limit has no pixels, and one without alpha is over black")
+    page.run("() => { fresh(); c.fillStyle = '#f00'; c.fillRect(0, 0, 50, 50); const b = $('big').getContext('2d'); b.fillStyle = '#00f'; b.fillRect(0, 0, 10, 10); }")
+    rows = pixels(base64.b64decode(page.flint.ask("screenshot")["base64"]))
+    seen = [tuple(rows[y][x * 4:x * 4 + 3]) for x, y in [(10, 10), (60, 10), (5, 60), (18, 68), (30, 60)]]
+    check(seen == [(255, 0, 0), (255, 255, 255), (0, 0, 255), (0, 0, 255), (255, 255, 255)], "the page shows each canvas's bitmap in its box, scaled to it", seen)
+
+
+def main():
+    servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+    origins = [f"http://127.0.0.1:{server.server_port}" for server in servers]
+    for server, other in zip(servers, reversed(origins)):
+        server.other = other
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher_of(sys.argv[1]), origins, folder)
+        flint.ask("navigate", url=origins[0] + "/")
+        for part in [state, paths, text, pictures]:
+            try:
+                part(Page(flint, origins[0]))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+        check(flint.close() == 0, "flint ends with 0")
+    for server in servers:
+        server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

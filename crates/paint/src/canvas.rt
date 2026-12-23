@@ -12,10 +12,12 @@ use crate::stroke::{self, Poly, Stroke};
 use crate::surface::{side, SizeError, Surface};
 use css::space::{self, ONE};
 use css::svg::{self, Affine, IDENTITY};
+use layout::geom::{self, Pixels};
+use layout::text::GlyphMask;
 use std::vec::Vec;
 
 /// The most states that `save` keeps.
-pub const MAX_SAVED: usize = 1024;
+pub const MAX_SAVED: usize = 65536;
 
 /// The drawing state (HTML's "drawing state").
 #[derive(Clone, Drop)]
@@ -31,8 +33,26 @@ struct State {
     alpha: i64,
     dashes: Vec<i64>,
     dash_offset: i64,
-    /// The clipping region's coverage of each pixel, if one was set.
-    clip: Option<Vec<u8>>,
+    /// The clipping region, by its place among the canvas's, if one was set.
+    clip: Option<usize>,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            transform: IDENTITY,
+            fill: Rgba::BLACK,
+            stroke: Rgba::BLACK,
+            line_width: ONE,
+            cap: 0,
+            join: 0,
+            miter_limit: 10 * ONE,
+            alpha: ONE,
+            dashes: Vec::new(),
+            dash_offset: 0,
+            clip: None,
+        }
+    }
 }
 
 /// A canvas: its bitmap and its context's state.
@@ -43,6 +63,9 @@ pub struct Canvas {
     saved: Vec<State>,
     /// The current path's subpaths, in pixels, and whether the last one is open.
     path: Vec<Poly>,
+    /// The clipping regions of the state and the saved ones, each its coverage of every pixel. A state's is the last of those
+    /// that it and the states under it have.
+    clips: Vec<Vec<u8>>,
 }
 
 /// The inverse of an affine transform; None if it is singular.
@@ -82,35 +105,44 @@ impl Canvas {
         let surface = Surface::new(width, height)?;
         Ok(Canvas {
             surface,
-            state: State {
-                transform: IDENTITY,
-                fill: Rgba::BLACK,
-                stroke: Rgba::BLACK,
-                line_width: ONE,
-                cap: 0,
-                join: 0,
-                miter_limit: 10 * ONE,
-                alpha: ONE,
-                dashes: Vec::new(),
-                dash_offset: 0,
-                clip: None,
-            },
+            state: State::new(),
             saved: Vec::new(),
             path: Vec::new(),
+            clips: Vec::new(),
         })
+    }
+
+    /// The bytes that its clipping regions take.
+    pub fn clip_bytes(&self) -> usize {
+        self.clips.len().saturating_mul(self.surface.width()).saturating_mul(self.surface.height())
+    }
+
+    /// The current clipping region.
+    fn region(&self) -> Option<&Vec<u8>> {
+        match self.state.clip {
+            Some(at) => self.clips.get(at),
+            None => None,
+        }
     }
 
     // ---- State
 
-    pub fn save(&mut self) {
-        if self.saved.len() < MAX_SAVED {
-            self.saved.push(self.state.clone());
+    /// `save`: false when no more states are kept.
+    pub fn save(&mut self) -> bool {
+        if self.saved.len() >= MAX_SAVED {
+            return false;
         }
+        self.saved.push(self.state.clone());
+        true
     }
 
     pub fn restore(&mut self) {
         if let Some(s) = self.saved.pop() {
             self.state = s;
+            self.clips.truncate(match self.state.clip {
+                Some(at) => at.saturating_add(1),
+                None => 0,
+            });
         }
     }
 
@@ -284,6 +316,49 @@ impl Canvas {
         }
     }
 
+    /// `arcTo(x1, y1, x2, y2, r)`: a line towards the first point and an arc of radius `r` that touches it and the line from there
+    /// to the second point; a negative radius is ignored.
+    pub fn arc_to(&mut self, x1: i64, y1: i64, x2: i64, y2: i64, r: i64) {
+        if r < 0 {
+            return;
+        }
+        let corner = (x1, y1);
+        let from = match (self.here(), inverse(&self.state.transform)) {
+            (Some(at), Some(inv)) => map(&inv, at),
+            (None, _) => {
+                self.move_to(x1, y1);
+                return;
+            }
+            (_, None) => return,
+        };
+        let (before, after) = (stroke::distance(corner, from), stroke::distance(corner, (x2, y2)));
+        if before == 0 || after == 0 || r == 0 {
+            self.line_to(x1, y1);
+            return;
+        }
+        // Unit vectors from the corner along both lines, and the cosine and sine of the angle between them.
+        let u = (space::div(from.0.saturating_sub(x1), before), space::div(from.1.saturating_sub(y1), before));
+        let v = (space::div(x2.saturating_sub(x1), after), space::div(y2.saturating_sub(y1), after));
+        let cos = space::mul(u.0, v.0).saturating_add(space::mul(u.1, v.1));
+        let sin = space::mul(u.0, v.1).saturating_sub(space::mul(u.1, v.0));
+        // The points on one line, to a millionth: no arc touches both sides of it.
+        if sin.saturating_abs() < ONE / 1_000_000 {
+            self.line_to(x1, y1);
+            return;
+        }
+        // The arc touches the lines at r / tan(angle / 2) from the corner.
+        let along = space::div(space::mul(r, ONE.saturating_add(cos)), sin.saturating_abs());
+        let touch = |d: (i64, i64)| -> (i64, i64) { (x1.saturating_add(space::mul(d.0, along)), y1.saturating_add(space::mul(d.1, along))) };
+        let (start, end) = (touch(u), touch(v));
+        self.line_to(start.0, start.1);
+        let t = self.state.transform;
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        stroke::arc_to(&mut points, start, r, r, 0, false, sin < 0, end, stroke::scale_of(&svg::multiply(&TO_UNITS, &t)));
+        for p in points.iter() {
+            self.extend(map(&t, *p));
+        }
+    }
+
     /// `rect(x, y, w, h)`: a closed subpath, then a new one at its start.
     pub fn rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
         self.move_to(x, y);
@@ -338,38 +413,84 @@ impl Canvas {
 
     // ---- Drawing
 
+    /// The pixels that a path may touch.
+    fn touched(&self, path: &Path) -> Pixels {
+        let b = path.bounds();
+        Pixels { x0: geom::floor_px(b.x0), y0: geom::floor_px(b.y0), x1: geom::ceil_px(b.x1), y1: geom::ceil_px(b.y1) }.intersect(&self.surface.bounds())
+    }
+
+    /// How much of the clipping region covers a pixel of the bitmap.
+    fn clipped(&self, x: i32, y: i32) -> u8 {
+        let Some(mask) = self.region() else { return 255 };
+        if x < 0 || y < 0 {
+            return 0;
+        }
+        match mask.get((y as usize).saturating_mul(self.surface.width()).saturating_add(x as usize)) {
+            Some(&c) => c,
+            None => 0,
+        }
+    }
+
     /// Draws a path's coverage onto the bitmap with `paint`, through the clip and at the global alpha.
     fn draw(&mut self, path: &Path, rule: Rule, paint: &Paint) {
         let bounds = self.surface.bounds();
-        match &self.state.clip {
-            None => path.fill_paint(&mut self.surface, &bounds, rule, paint),
-            Some(mask) => {
-                let mut layer = match Surface::new(self.surface.width(), self.surface.height()) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                };
-                path.fill_paint(&mut layer, &bounds, rule, paint);
-                let (w, h) = (self.surface.width(), self.surface.height());
-                let mut y: usize = 0;
-                while y < h {
-                    let mut x: usize = 0;
-                    while x < w {
-                        let k = y.saturating_mul(w).saturating_add(x);
-                        let cover = match mask.get(k) {
-                            Some(&c) => c,
-                            None => 0,
-                        };
-                        let (px, py) = (side(x), side(y));
-                        let c = layer.get(px, py);
-                        if c.a != 0 && cover != 0 {
-                            self.surface.blend(px, py, c.scale(cover));
-                        }
-                        x += 1;
-                    }
-                    y += 1;
-                }
-            }
+        if self.state.clip.is_none() {
+            path.fill_paint(&mut self.surface, &bounds, rule, paint);
+            return;
         }
+        let mut layer = match Surface::new(self.surface.width(), self.surface.height()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        path.fill_paint(&mut layer, &bounds, rule, paint);
+        let area = self.touched(path);
+        let mut y = area.y0;
+        while y < area.y1 {
+            let mut x = area.x0;
+            while x < area.x1 {
+                let c = layer.get(x, y);
+                let cover = self.clipped(x, y);
+                if c.a != 0 && cover != 0 {
+                    self.surface.blend(x, y, c.scale(cover));
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Draws a glyph's coverage in the fill color, its pen at pixel `(x, y)`, through the clip and at the global alpha.
+    pub fn fill_glyph(&mut self, mask: &GlyphMask, x: i32, y: i32) {
+        let ink = self.faded(self.state.fill);
+        let (left, top) = (x.saturating_add(mask.left), y.saturating_add(mask.top));
+        let area = Pixels { x0: left, y0: top, x1: left.saturating_add(side(mask.width)), y1: top.saturating_add(side(mask.height)) }.intersect(&self.surface.bounds());
+        let mut py = area.y0;
+        while py < area.y1 {
+            let mut px = area.x0;
+            while px < area.x1 {
+                let (row, col) = (py.saturating_sub(top), px.saturating_sub(left));
+                if row >= 0 && col >= 0 {
+                    if let Some(&a) = mask.alpha.get((row as usize).saturating_mul(mask.width).saturating_add(col as usize)) {
+                        let cover = color::mul255(a, self.clipped(px, py));
+                        if cover != 0 {
+                            self.surface.blend(px, py, ink.scale(cover));
+                        }
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// The current transform.
+    pub fn current_transform(&self) -> Affine {
+        self.state.transform
+    }
+
+    /// The fill color, as it was set.
+    pub fn fill_color(&self) -> Rgba {
+        self.state.fill
     }
 
     /// A color at the global alpha.
@@ -465,65 +586,45 @@ impl Canvas {
         let poly = self.rect_poly(x, y, w, h);
         let mut p = Path::new();
         stroke::add(&mut p, &TO_UNITS, &poly.points);
-        let (sw, sh) = (self.surface.width(), self.surface.height());
-        let mut cover = match Surface::new(sw, sh) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let bounds = cover.bounds();
-        p.fill(&mut cover, &bounds, Rule::NonZero, Rgba::WHITE);
-        let mut yy: usize = 0;
-        while yy < sh {
-            let mut xx: usize = 0;
-            while xx < sw {
-                let (px, py) = (side(xx), side(yy));
-                let mut k = cover.get(px, py).a;
-                if let Some(mask) = &self.state.clip {
-                    let m = match mask.get(yy.saturating_mul(sw).saturating_add(xx)) {
-                        Some(&c) => c,
-                        None => 0,
-                    };
-                    k = color::mul255(k, m);
-                }
+        let area = self.touched(&p);
+        let Some(cover) = p.coverage(&area, Rule::NonZero) else { return };
+        let mut at = cover.iter();
+        let mut y = area.y0;
+        while y < area.y1 {
+            let mut x = area.x0;
+            while x < area.x1 {
+                let Some(&c) = at.next() else { return };
+                let k = color::mul255(c, self.clipped(x, y));
                 if k != 0 {
-                    let d = self.surface.get(px, py);
-                    self.surface.set(px, py, d.scale(255 - k));
+                    let d = self.surface.get(x, y);
+                    self.surface.set(x, y, d.scale(255 - k));
                 }
-                xx += 1;
+                x += 1;
             }
-            yy += 1;
+            y += 1;
         }
     }
 
     /// `clip(rule)`: the clipping region becomes its intersection with the current path.
     pub fn clip(&mut self, even_odd: bool) {
         let p = self.filled();
-        let (w, h) = (self.surface.width(), self.surface.height());
-        let mut cover = match Surface::new(w, h) {
-            Ok(s) => s,
-            Err(_) => return,
+        let bounds = self.surface.bounds();
+        let Some(cover) = p.coverage(&bounds, if even_odd { Rule::EvenOdd } else { Rule::NonZero }) else { return };
+        let mask: Vec<u8> = match self.region() {
+            Some(old) => cover.iter().zip(old.iter()).map(|(&c, &o)| color::mul255(c, o)).collect(),
+            None => cover,
         };
-        let bounds = cover.bounds();
-        p.fill(&mut cover, &bounds, if even_odd { Rule::EvenOdd } else { Rule::NonZero }, Rgba::WHITE);
-        let mut mask: Vec<u8> = Vec::new();
-        let mut y: usize = 0;
-        while y < h {
-            let mut x: usize = 0;
-            while x < w {
-                let mut c = cover.get(side(x), side(y)).a;
-                if let Some(old) = &self.state.clip {
-                    let o = match old.get(y.saturating_mul(w).saturating_add(x)) {
-                        Some(&v) => v,
-                        None => 0,
-                    };
-                    c = color::mul255(c, o);
-                }
-                mask.push(c);
-                x += 1;
-            }
-            y += 1;
-        }
-        self.state.clip = Some(mask);
+        // A region that no saved state has is let go of.
+        let kept = match self.saved.last() {
+            Some(under) => match under.clip {
+                Some(at) => at.saturating_add(1),
+                None => 0,
+            },
+            None => 0,
+        };
+        self.clips.truncate(kept);
+        self.clips.push(mask);
+        self.state.clip = Some(kept);
     }
 
     /// `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)`: the source rectangle of `image` (its pixels) drawn into

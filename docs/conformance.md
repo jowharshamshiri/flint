@@ -678,7 +678,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 132 interfaces:
+page's scripts. It keeps 136 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -699,6 +699,12 @@ page's scripts. It keeps 132 interfaces:
   `scrollIntoView`, `scrollTo` and its like on elements and the window, `elementFromPoint`, `scrollingElement`, and `DOMRect`,
   `DOMRectReadOnly` and `DOMRectList`. F10's scrolling and §8.2's `scroll` show them, and cases of the `page` gate use them. A
   scroll is instant whatever its `behavior`.
+- Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData` and
+  `TextMetrics`. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
+  `save` and `restore`, `fillText` and `measureText` with `font`, `textAlign`, `textBaseline` and `direction`, `drawImage` of an
+  `img` or a `canvas`, and image data in sRGB bytes. Gradients, patterns, `Path2D`, shadows, filters, compositing modes, stroked
+  text, `toDataURL` and `toBlob` are not in F11 and do not exist. A canvas has at most 8 388 608 pixels, and all of them 64 MiB: one
+  past that has no bitmap, which the console says.
 - SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
   An SVG `script` element runs as one of HTML does.
 - CSSOM: the style sheets, their rules and the declarations of a rule, a `style` attribute and `getComputedStyle`.

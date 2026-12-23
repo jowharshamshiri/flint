@@ -43,8 +43,9 @@ class TableError(Exception):
 
 
 def constant(name):
-    """An IDL name as a constant's: innerHTML is INNER_HTML, URLSearchParams URL_SEARCH_PARAMS, HTMLIFrameElement HTML_IFRAME_ELEMENT."""
-    name = name.replace("IFrame", "Iframe")
+    """An IDL name as a constant's: innerHTML is INNER_HTML, URLSearchParams URL_SEARCH_PARAMS, HTMLIFrameElement HTML_IFRAME_ELEMENT,
+    CanvasRenderingContext2D CANVAS_RENDERING_CONTEXT_2D."""
+    name = name.replace("IFrame", "Iframe").replace("Context2D", "Context_2d")
     name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     return re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", name).upper()
 

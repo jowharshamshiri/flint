@@ -242,6 +242,9 @@ def model(definitions, profile):
                         break
                     kept.append(a)
                 m["arguments"] = kept
+                # An overload that needs an argument whose type the profile drops does not exist (fill without a Path2D is another).
+                if m["kind"] == "operation" and any(a["type"]["generic"] is None and a["type"]["name"] in profile.get("drop", []) for a in kept):
+                    continue
             for a in m.get("arguments", []):
                 a["type"] = _resolve(a["type"], by_name, profile)
                 _named_types(a["type"], named)

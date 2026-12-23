@@ -54,7 +54,8 @@ def main(argv):
     timeout = [x for x in interfaces["Window"]["members"] if x["name"] == "setTimeout"][0]
     check(timeout["length"] == 1 and [s["name"] for s in timeout["overloads"][0]["arguments"][0]["type"]["subtypes"]]
           == ["DOMString", "Function"], "setTimeout's handler drops TrustedScript, and its length is 1")
-    check(interfaces["FormData"]["constructors"][0]["arguments"] == [], "FormData takes no form")
+    check([a["type"]["name"] for a in interfaces["FormData"]["constructors"][0]["arguments"]] == ["HTMLFormElement", "HTMLElement"],
+          "FormData takes a form and its submitter")
     check(interfaces["File"]["constructors"] == [] and {x["name"] for x in interfaces["File"]["members"]}
           == {"name", "lastModified"}, "File has no constructor, as the manifest's file-reading exclusion says")
     document = {x["name"]: x for x in interfaces["Document"]["members"] if x["kind"] == "operation"}
@@ -81,6 +82,9 @@ def main(argv):
     f = [x for x in small["interfaces"][0]["members"] if x["name"] == "f"]
     check(small["interfaces"][0]["name"] == "A" and f and f[0]["length"] == 0 and len(f[0]["overloads"]) == 2,
           "overloads go together, the length the fewest")
+    drawn = idl.parse("[Exposed=Window] interface A { undefined f(Dropped d, long x); undefined f(long x); }; [Exposed=Window] interface Dropped {};")
+    f = bindings.model(drawn, {"files": [], "drop": ["Dropped"], "interfaces": {"A": {}}})["interfaces"][0]["members"][0]
+    check(len(f["overloads"]) == 1 and f["length"] == 1, "an overload that needs a dropped type is left out")
     refused(bindings, tiny, {"interfaces": {"A": {}, "B": {}}}, "B inherits from C", "a parent the profile leaves out")
     refused(bindings, tiny, {"interfaces": {"A": {}}}, "A.b names B", "a member naming an interface left out")
     refused(bindings, tiny, {"interfaces": {"W": {}}}, "not exposed to Window", "an interface not exposed to Window")

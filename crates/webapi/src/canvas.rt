@@ -1,0 +1,1416 @@
+//! Canvas 2D as a page's scripts see it (HTML §4.12.5; docs/specification.md F11's "basic Canvas 2D"): a `canvas` element's
+//! bitmap and its context, whose drawing is `paint::canvas`'s, and ImageData.
+//!
+//! What the profile leaves out does not exist: gradients, patterns, Path2D, shadows, filters, compositing modes, stroked text and
+//! encoded pictures. Text is laid out as the page's is, as one line of a document of its own (§4.12.5.1.4, "text preparation
+//! algorithm"). A canvas that a picture of another origin was drawn on gives no pixels to script.
+
+use crate::cssom;
+use crate::drawing;
+use crate::events::member_value;
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::nodes::{done, object};
+use crate::things::{self, Thing};
+use crate::view::Measures;
+use crate::window::{Window, text};
+use css::color::{self, Color, Space};
+use css::decl::Block;
+use css::document::Computer;
+use css::props;
+use css::space::{self, ONE};
+use css::svg::Affine;
+use css::text::{self as csstext, Num, Text};
+use css::parse::Stream;
+use css::values::{Cv, Unit};
+use dom::name;
+use dom::node::{Dom, NodeId};
+use font::helper::Helper;
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::builtins::buffer::ElementType;
+use js::builtins::typed_array::TypedArraySlots;
+use js::convert::to_boolean;
+use js::number::{divide, integer_or_infinity, less_than, multiply, to_uint32};
+use js::object::Kind;
+use js::realm::ErrorKind;
+use js::value::{Value, from_i64, from_u32, is_finite, is_zero, to_i64_exact};
+use layout::block;
+use layout::frag::PlacedGlyph;
+use layout::geom::{self, Rect};
+use layout::inline::style_metrics;
+use layout::style::BoxStyle;
+use layout::text::{CssMetrics, FaceId, Fonts, GlyphMask};
+use layout::tree::{self, NoImages};
+use paint::canvas::Canvas;
+use paint::color::{self as painted, Rgba};
+use paint::display::{self, DisplayList};
+use paint::shade::Image;
+use paint::surface::Surface;
+use paint::svg;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The most pixels that a canvas or an ImageData has: 32 MiB of them (docs/specification.md §11).
+const MAX_PIXELS: u64 = 8 * 1024 * 1024;
+
+/// The most bytes that the bitmaps of all canvases take, and those that one's clipping regions take.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// How far a coordinate may be from the origin, in pixels, as drawing keeps it.
+const FAR: i64 = 1 << 30;
+
+const CAPS: [&[u8]; 3] = [b"butt", b"round", b"square"];
+const JOINS: [&[u8]; 3] = [b"miter", b"round", b"bevel"];
+const ALIGNS: [&[u8]; 5] = [b"start", b"end", b"left", b"right", b"center"];
+const BASELINES: [&[u8]; 6] = [b"top", b"hanging", b"middle", b"alphabetic", b"ideographic", b"bottom"];
+const DIRECTIONS: [&[u8]; 3] = [b"ltr", b"rtl", b"inherit"];
+
+/// The part of the drawing state that script reads back as it was set; `paint::canvas` keeps what draws.
+#[derive(Clone, Drop)]
+struct Look {
+    fill: Color,
+    stroke: Color,
+    /// Bits of doubles.
+    line_width: u64,
+    miter_limit: u64,
+    alpha: u64,
+    dash_offset: u64,
+    dashes: Vec<u64>,
+    /// The places of the words that these are.
+    cap: usize,
+    join: usize,
+    align: usize,
+    baseline: usize,
+    direction: usize,
+    font: Text,
+}
+
+impl Look {
+    fn new() -> Look {
+        Look {
+            fill: Color::rgba(0, 0, 0, Num::of_int(1)),
+            stroke: Color::rgba(0, 0, 0, Num::of_int(1)),
+            line_width: from_u32(1),
+            miter_limit: from_u32(10),
+            alpha: from_u32(1),
+            dash_offset: from_u32(0),
+            dashes: Vec::new(),
+            cap: 0,
+            join: 0,
+            align: 0,
+            baseline: 3,
+            direction: 2,
+            font: csstext::ascii(b"10px sans-serif"),
+        }
+    }
+}
+
+/// A canvas that has a context.
+#[derive(Drop)]
+struct Drawn {
+    width: u32,
+    height: u32,
+    /// Its bitmap; None for one without pixels, or with more than there may be.
+    canvas: Option<Canvas>,
+    look: Look,
+    saved: Vec<Look>,
+    /// Nothing of another origin was drawn on it ("origin-clean").
+    clean: bool,
+    /// Its context was asked for without `alpha`: it is over black.
+    opaque: bool,
+}
+
+/// The canvases that have a context, by their elements.
+#[derive(Drop)]
+pub struct Canvases {
+    drawn: HashMap<NodeId, Drawn>,
+}
+
+/// Premultiplied pixels over black.
+fn over_black(data: &mut Vec<u8>) {
+    for pixel in data.chunks_mut(4) {
+        if let Some(alpha) = pixel.get_mut(3) {
+            *alpha = 255;
+        }
+    }
+}
+
+impl Canvases {
+    pub fn new() -> Canvases {
+        Canvases { drawn: HashMap::new() }
+    }
+
+    /// Whether an element has a bitmap to show.
+    pub fn shows(&self, element: NodeId) -> bool {
+        match self.drawn.get(&element) {
+            Some(drawn) => drawn.canvas.is_some(),
+            None => false,
+        }
+    }
+
+    /// The bitmap of an element.
+    pub fn picture(&self, element: NodeId) -> Option<Image> {
+        let drawn = self.drawn.get(&element)?;
+        let mut image = drawn.canvas.as_ref()?.bitmap();
+        if drawn.opaque {
+            over_black(&mut image.data);
+        }
+        Some(image)
+    }
+
+    /// Forgets the canvas of a node that was released.
+    pub fn forget(&mut self, element: NodeId) {
+        self.drawn.remove(&element);
+    }
+
+    /// A bitmap of this size, if there may be one.
+    fn bitmap(&self, width: u32, height: u32) -> Option<Canvas> {
+        let pixels = (width as u64).saturating_mul(height as u64);
+        if pixels > MAX_PIXELS {
+            return None;
+        }
+        let mut taken = (pixels as usize).saturating_mul(4);
+        for drawn in self.drawn.values() {
+            if let Some(canvas) = &drawn.canvas {
+                taken = taken.saturating_add(canvas.surface.data().len());
+            }
+        }
+        if taken > MAX_BYTES {
+            return None;
+        }
+        Canvas::new(width as usize, height as usize).ok()
+    }
+}
+
+// ---- Numbers
+
+/// A finite number in the fixed point that drawing uses.
+fn fixed(bits: u64) -> i64 {
+    if less_than(bits, from_i64(0 - FAR)) == Some(true) {
+        return (0 - FAR) * ONE;
+    }
+    if less_than(from_i64(FAR), bits) == Some(true) {
+        return FAR * ONE;
+    }
+    to_i64_exact(integer_or_infinity(multiply(bits, from_i64(ONE)))).unwrap_or(0)
+}
+
+/// A length in layout units as a double, in pixels.
+fn px(units: i64) -> u64 {
+    divide(from_i64(units), from_i64(64))
+}
+
+/// The arguments as numbers, each converted; None if one is not finite, for which nothing is done.
+#[unconfined]
+fn numbers(agent: &mut Agent<Window>, arguments: &[Value], from: usize, count: usize, budget: u32) -> Completion<Option<Vec<i64>>> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut finite = true;
+    for &value in arguments.iter().skip(from).take(count) {
+        let bits = agent.to_number(value, budget)?;
+        finite = finite && is_finite(bits);
+        out.push(if is_finite(bits) { fixed(bits) } else { 0 });
+    }
+    Ok(if finite && out.len() == count { Some(out) } else { None })
+}
+
+/// An `[EnforceRange] long`.
+#[unconfined]
+fn whole(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<i64> {
+    let bits = agent.to_number(value, budget)?;
+    if is_finite(bits) {
+        if let Some(n) = to_i64_exact(integer_or_infinity(bits)) {
+            if n >= i32::MIN as i64 && n <= i32::MAX as i64 {
+                return Ok(n);
+            }
+        }
+    }
+    Err(agent.type_error(b"The number is not a long"))
+}
+
+// ---- The element
+
+/// The width and height that an element's attributes give its bitmap (§4.12.5).
+fn size_of(dom: &Dom, element: NodeId) -> (u32, u32) {
+    let side = |local: &[u8], otherwise: u32| -> u32 {
+        match dom.attribute_value(element, local) {
+            Ok(Some(given)) => match css::hints::non_negative_integer(&given) {
+                Some(n) => u32::try_from(n).ok().filter(|&n| n <= i32::MAX as u32).unwrap_or(otherwise),
+                None => otherwise,
+            },
+            _ => otherwise,
+        }
+    };
+    (side(b"width", 300), side(b"height", 150))
+}
+
+/// Gives the canvas of an element a bitmap of its size, and its context the state that it begins with ("reset the rendering
+/// context to its default state").
+#[unconfined]
+fn reset(agent: &mut Agent<Window>, element: NodeId, opaque: bool) {
+    let (width, height) = size_of(&agent.host.nodes.dom, element);
+    agent.host.canvases.drawn.remove(&element);
+    let canvas = agent.host.canvases.bitmap(width, height);
+    if canvas.is_none() && width > 0 && height > 0 {
+        agent.host.log_error(b"A canvas past the limit of a canvas's pixels, or of all canvases', has no bitmap");
+    }
+    agent.host.canvases.drawn.insert(element, Drawn { width, height, canvas, look: Look::new(), saved: Vec::new(), clean: true, opaque });
+    agent.host.page.view.changed();
+    agent.host.events.want_frame();
+}
+
+/// An attribute of an element was set or removed: a canvas's bitmap begins anew with its width or height, whatever it was.
+#[unconfined]
+pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u16]) {
+    if !name::is(local, b"width") && !name::is(local, b"height") {
+        return;
+    }
+    let opaque = match agent.host.canvases.drawn.get(&element) {
+        Some(drawn) => drawn.opaque,
+        None => return,
+    };
+    reset(agent, element, opaque);
+}
+
+/// getContext(contextId, options): the one context of the element, for `2d`; null for any other.
+#[unconfined]
+fn get_context(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let asked = text(agent, argument(arguments, 0), budget)?;
+    let options = argument(arguments, 1);
+    if !name::is(&asked, b"2d") {
+        return Ok(Value::Null);
+    }
+    if let Some(known) = agent.host.things.kept_by(element) {
+        return Ok(known);
+    }
+    let opaque = options.is_object() && {
+        let alpha = member_value(agent, options, b"alpha", budget)?;
+        alpha != Value::Undefined && !to_boolean(&agent.heap, alpha)
+    };
+    let holds = object(agent, element)?;
+    let prototype = agent.host.page.interfaces.prototype(I_CANVAS_RENDERING_CONTEXT_2D);
+    let (handle, made) = things::add(agent, I_CANVAS_RENDERING_CONTEXT_2D as u32, prototype, Thing::Context(element), holds)?;
+    agent.host.things.keep(element, handle);
+    reset(agent, element, opaque);
+    Ok(made)
+}
+
+/// The members of HTMLCanvasElement; None if `id` is another.
+#[unconfined]
+pub fn of_node(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    Ok(Some(match id {
+        HTML_CANVAS_ELEMENT_WIDTH => Value::Number(from_u32(size_of(&agent.host.nodes.dom, element).0)),
+        HTML_CANVAS_ELEMENT_HEIGHT => Value::Number(from_u32(size_of(&agent.host.nodes.dom, element).1)),
+        SET_HTML_CANVAS_ELEMENT_WIDTH | SET_HTML_CANVAS_ELEMENT_HEIGHT => {
+            let is_width = id == SET_HTML_CANVAS_ELEMENT_WIDTH;
+            let given = to_uint32(agent.to_number(argument(arguments, 0), budget)?);
+            // One past 2^31 - 1 is the attribute's default (§2.6.1, "reflect" as a non-negative number).
+            let given = if given > i32::MAX as u32 { if is_width { 300 } else { 150 } } else { given };
+            let local: &[u8] = if is_width { b"width" } else { b"height" };
+            let written = crate::resources::dimension_text(given);
+            done!(agent, agent.host.nodes.dom.set_attribute_value(element, &name::ascii(local), written));
+            Value::Undefined
+        }
+        HTML_CANVAS_ELEMENT_GET_CONTEXT => get_context(agent, element, arguments, budget)?,
+        _ => return Ok(None),
+    }))
+}
+
+// ---- ImageData
+
+/// A Uint8ClampedArray of these bytes.
+#[unconfined]
+fn clamped(agent: &mut Agent<Window>, bytes: &[u8]) -> Completion<Value> {
+    let Value::Object(buffer) = agent.new_byte_buffer(bytes)? else { return Err(Abrupt::Defect) };
+    let element = ElementType::Uint8Clamped;
+    let prototype = agent.intrinsic(element.prototype());
+    agent.roots.push(Value::Object(buffer));
+    let made = agent.object(Kind::TypedArray(TypedArraySlots { element, buffer, byte_offset: 0, length: Some(bytes.len() as u64) }), prototype);
+    agent.roots.pop();
+    Ok(Value::Object(made?))
+}
+
+/// An ImageData that holds the array `data`.
+#[unconfined]
+fn image_data(agent: &mut Agent<Window>, width: u32, height: u32, data: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    agent.roots.push(data);
+    let made = image_data_steps(agent, width, height, data, new_target, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn image_data_steps(agent: &mut Agent<Window>, width: u32, height: u32, data: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_IMAGE_DATA) };
+    let (_, made) = things::add(agent, I_IMAGE_DATA as u32, prototype, Thing::Pixels(width, height), data)?;
+    Ok(made)
+}
+
+/// An ImageData of these pixels, straight RGBA.
+#[unconfined]
+fn image_data_of(agent: &mut Agent<Window>, width: u32, height: u32, bytes: &[u8], new_target: Value, budget: u32) -> Completion<Value> {
+    agent.charge_text(bytes.len() as u64)?;
+    let data = clamped(agent, bytes)?;
+    image_data(agent, width, height, data, new_target, budget)
+}
+
+/// The bytes that an ImageData of this size has; a RangeError for one that is too large, an IndexSizeError for an empty one.
+#[unconfined]
+fn room(agent: &mut Agent<Window>, width: u64, height: u64) -> Completion<usize> {
+    if width == 0 || height == 0 {
+        return Err(exception::throw(agent, b"IndexSizeError", b"The width or height is zero"));
+    }
+    let pixels = width.saturating_mul(height);
+    if pixels > MAX_PIXELS {
+        return Err(agent.error(ErrorKind::Range, b"The ImageData is too large"));
+    }
+    Ok((pixels as usize).saturating_mul(4))
+}
+
+/// The settings of an ImageData: sRGB in bytes is what the profile has.
+#[unconfined]
+fn settings(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<()> {
+    if given.is_nullish() {
+        return Ok(());
+    }
+    if !given.is_object() {
+        return Err(agent.type_error(b"The settings are not an object"));
+    }
+    for (member, words) in [(b"colorSpace".as_slice(), [b"srgb".as_slice(), b"display-p3"]), (b"pixelFormat", [b"rgba-unorm8", b"rgba-float16"])] {
+        let value = member_value(agent, given, member, budget)?;
+        if value == Value::Undefined {
+            continue;
+        }
+        let word = text(agent, value, budget)?;
+        if name::is(&word, words[1]) {
+            return Err(exception::throw(agent, b"NotSupportedError", b"An ImageData is sRGB, in bytes"));
+        }
+        if !name::is(&word, words[0]) {
+            return Err(agent.type_error(b"The setting is none of its enumeration"));
+        }
+    }
+    Ok(())
+}
+
+/// The Uint8ClampedArray that a value is.
+fn as_clamped(agent: &Agent<Window>, value: Value) -> Option<TypedArraySlots> {
+    let Value::Object(o) = value else { return None };
+    match &agent.heap.object(o)?.kind {
+        Kind::TypedArray(slots) if slots.element == ElementType::Uint8Clamped => Some(*slots),
+        _ => None,
+    }
+}
+
+/// `new ImageData(sw, sh, settings)` and `new ImageData(data, sw, sh, settings)`.
+#[unconfined]
+fn new_image_data(agent: &mut Agent<Window>, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    if let Some(slots) = as_clamped(agent, first) {
+        let width = to_uint32(agent.to_number(argument(arguments, 1), budget)?);
+        let height = match argument(arguments, 2) {
+            Value::Undefined => None,
+            given => Some(to_uint32(agent.to_number(given, budget)?)),
+        };
+        settings(agent, argument(arguments, 3), budget)?;
+        let length = agent.typed_array_length_of(slots)?.unwrap_or(0);
+        if length == 0 || length % 4 != 0 {
+            return Err(exception::throw(agent, b"InvalidStateError", b"The array holds no whole pixels"));
+        }
+        let pixels = length / 4;
+        if width == 0 || pixels % (width as u64) != 0 {
+            return Err(exception::throw(agent, b"IndexSizeError", b"The array is no whole number of rows"));
+        }
+        let rows = pixels / width as u64;
+        if height.map_or(false, |height| height as u64 != rows) {
+            return Err(exception::throw(agent, b"IndexSizeError", b"The array has another number of rows"));
+        }
+        let Ok(rows) = u32::try_from(rows) else { return Err(agent.error(ErrorKind::Range, b"The ImageData is too large")) };
+        return image_data(agent, width, rows, first, new_target, budget);
+    }
+    if first.is_object() {
+        return Err(agent.type_error(b"The data is no Uint8ClampedArray"));
+    }
+    let width = to_uint32(agent.to_number(first, budget)?);
+    let height = to_uint32(agent.to_number(argument(arguments, 1), budget)?);
+    settings(agent, argument(arguments, 2), budget)?;
+    let bytes = room(agent, width as u64, height as u64)?;
+    image_data_of(agent, width, height, &vec![0; bytes], new_target, budget)
+}
+
+/// What a value that is an ImageData has: its width and height, and its array.
+fn pixels_of(agent: &Agent<Window>, value: Value) -> Option<(u32, u32, Value)> {
+    let (class, handle) = agent.platform_object(value)?;
+    if class != I_IMAGE_DATA as u32 {
+        return None;
+    }
+    match agent.host.things.thing(handle) {
+        Some(Thing::Pixels(width, height)) => Some((*width, *height, agent.host.things.held(handle))),
+        _ => None,
+    }
+}
+
+/// A copy of an ImageData, for a structured clone; None for a value that is none.
+#[unconfined]
+pub fn cloned(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Option<Value>> {
+    let Some((width, height, data)) = pixels_of(agent, value) else { return Ok(None) };
+    let Some(bytes) = agent.bytes_of(data)? else { return Err(Abrupt::Defect) };
+    Ok(Some(image_data_of(agent, width, height, &bytes, Value::Undefined, budget)?))
+}
+
+// ---- Colors
+
+/// The color that a text names, `currentcolor` as the element's own; None for no color.
+#[unconfined]
+fn color_of(agent: &mut Agent<Window>, element: NodeId, given: &[u16]) -> Completion<Option<Color>> {
+    let written = csstext::from_dom(given);
+    agent.charge(written.len() as u64)?;
+    let s = Stream::new(&written);
+    let Some(found) = color::parse(&s, 0, s.len(), false) else { return Ok(None) };
+    let own = match in_home(agent, element, |agent| Ok(done!(agent, cssom::computed_style(&mut agent.host, element, None))))? {
+        Some(style) => style.color.computed(),
+        None => Color::rgba(0, 0, 0, Num::of_int(1)),
+    };
+    let found = found.resolve(&own).computed();
+    Ok(Some(match (found.space, found.srgb()) {
+        (Space::Hsl | Space::Hwb, Some((r, g, b, a))) => {
+            let mut plain = Color::rgba(0, 0, 0, a);
+            plain.c = [r, g, b];
+            plain
+        }
+        _ => found,
+    }))
+}
+
+/// A color as script reads it (§2.4.6, "serialization of a color").
+fn color_text(given: &Color) -> Text {
+    let mut out: Text = Vec::new();
+    if given.space == Space::Srgb && given.missing == 0 && given.alpha == Num::of_int(1) {
+        out.push(0x23);
+        csstext::push_all(&mut out, &given.computed_hex());
+    } else {
+        given.write(&mut out);
+    }
+    out
+}
+
+fn ink(given: &Color) -> Rgba {
+    painted::of_css(given, given).unwrap_or(Rgba::BLACK)
+}
+
+// ---- Text
+
+/// A line of text as it is drawn: its glyphs, placed in layout units from the line's start and its baseline, and its sizes.
+#[derive(Drop)]
+struct Line {
+    glyphs: Vec<PlacedGlyph>,
+    width: i32,
+    ascent: i32,
+    descent: i32,
+    rtl: bool,
+}
+
+/// Runs `steps` in the document that a node is of.
+#[unconfined]
+fn in_home<T: Drop, F: (FnOnce(&mut Agent<Window>) -> Completion<T>) + Drop>(agent: &mut Agent<Window>, node: NodeId, steps: F) -> Completion<T> {
+    match frames::home(agent, node) {
+        Some(realm) if realm != agent.host.page.realm && agent.host.local(realm).is_some() => {
+            let before = frames::enter(agent, realm)?;
+            let done = steps(agent);
+            frames::leave(agent, before)?;
+            done
+        }
+        _ => steps(agent),
+    }
+}
+
+/// A document of its own that shows one line in `font`: the document, its root, whose font is `around`, and the line's element.
+fn line_document(around: &Text, font: &Text, given: &[u16], rtl: bool) -> Option<(Dom, NodeId, NodeId)> {
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok()?;
+    let styled = |dom: &mut Dom, local: &[u8], parts: &[(&[u8], &Text)]| -> Option<NodeId> {
+        let made = dom.create_element(document, name::Namespace::Html, None, name::ascii(local)).ok()?;
+        let mut style: Text = Vec::new();
+        for (property, value) in parts {
+            csstext::push_ascii(&mut style, property);
+            style.push(0x3A);
+            csstext::push_all(&mut style, value);
+            style.push(0x3B);
+        }
+        dom.set_attribute_value(made, &name::ascii(b"style"), csstext::to_dom(&style)).ok()?;
+        Some(made)
+    };
+    let root = styled(&mut dom, b"html", &[(b"font", around)])?;
+    let word = |word: &[u8]| -> Text { csstext::ascii(word) };
+    let direction = word(if rtl { b"rtl" } else { b"ltr" });
+    let line = styled(&mut dom, b"div", &[
+        (b"font", font), (b"line-height", &word(b"normal")), (b"white-space", &word(b"pre")), (b"position", &word(b"absolute")), (b"left", &word(b"0")),
+        (b"top", &word(b"0")), (b"width", &word(b"max-content")), (b"direction", &direction),
+    ])?;
+    dom.append_child(root, document).ok()?;
+    dom.append_child(line, root).ok()?;
+    // White space of any kind is a space.
+    let mut shown: Vec<u16> = Vec::new();
+    for &unit in given {
+        shown.push(if name::is_ascii_whitespace(unit) { 0x20 } else { unit });
+    }
+    let node = dom.create_text(document, shown).ok()?;
+    dom.append_child(node, line).ok()?;
+    Some((dom, document, line))
+}
+
+/// A computed style's `font` as a text, the line's height left out.
+fn font_text(computer: &mut Computer, dom: &Dom, element: NodeId, fonts: &mut Helper) -> Option<Text> {
+    let state = computer.state.clone();
+    let mut metrics = Measures { fonts: Some(fonts) };
+    let found = computer.get_computed_style(dom, element, &csstext::ascii(b"font"), &state, &mut metrics).ok()?;
+    if found.len() == 0 { None } else { Some(found) }
+}
+
+/// The font that a context's `font` becomes when it is set to `given`, whose relative lengths are of the element's own font; None
+/// for a text that is no font.
+#[unconfined]
+fn font_of(agent: &mut Agent<Window>, element: NodeId, given: &[u16]) -> Completion<Option<Text>> {
+    let written = csstext::from_dom(given);
+    agent.charge(written.len() as u64)?;
+    let property = csstext::ascii(b"font");
+    let mut block = Block::new();
+    if !block.set_property(&property, &written, &[], false) {
+        return Ok(None);
+    }
+    let value = block.get_property_value(&property);
+    // Neither a CSS-wide keyword nor a variable is a font here (§4.12.5.1.4).
+    for word in [b"inherit".as_slice(), b"initial", b"unset", b"revert", b"revert-layer", b""] {
+        if csstext::is_ignoring_case(&value, word) {
+            return Ok(None);
+        }
+    }
+    let around = in_home(agent, element, |agent| {
+        if done!(agent, cssom::computed_style(&mut agent.host, element, None)).is_none() {
+            return Ok(None);
+        }
+        let (Some(computer), Some(fonts)) = (&mut agent.host.page.styles.computer, &mut agent.host.fonts) else { return Ok(None) };
+        Ok(font_text(computer, &agent.host.nodes.dom, element, fonts))
+    })?;
+    let around = around.unwrap_or(csstext::ascii(b"10px sans-serif"));
+    let Some(fonts) = &mut agent.host.fonts else { return Ok(None) };
+    let Some((dom, document, line)) = line_document(&around, &value, &[], false) else { return Err(Abrupt::Defect) };
+    let Ok(mut computer) = Computer::new(&dom, document, Num::of_int(300), Num::of_int(150)) else { return Err(Abrupt::Defect) };
+    Ok(font_text(&mut computer, &dom, line, fonts))
+}
+
+/// Whether text in a canvas runs from right to left.
+#[unconfined]
+fn is_rtl(agent: &mut Agent<Window>, element: NodeId, direction: usize) -> Completion<bool> {
+    if direction != 2 {
+        return Ok(direction == 1);
+    }
+    let style = in_home(agent, element, |agent| Ok(done!(agent, cssom::computed_style(&mut agent.host, element, None))))?;
+    Ok(match style {
+        Some(style) => style.values.get(props::id_of(b"direction")).map_or(false, |value| value.is_keyword(b"rtl")),
+        None => false,
+    })
+}
+
+/// Lays out one line of text in a font; None if the page has no fonts.
+#[unconfined]
+fn line_of(agent: &mut Agent<Window>, element: NodeId, look: &Look, given: &[u16]) -> Completion<Option<Line>> {
+    agent.charge((given.len() as u64).saturating_mul(4))?;
+    let rtl = is_rtl(agent, element, look.direction)?;
+    // The fonts are to have the faces of the canvas's own document.
+    in_home(agent, element, |agent| {
+        let _ = crate::view::update(&mut agent.host);
+        Ok(())
+    })?;
+    let Some((dom, document, inner)) = line_document(&look.font, &look.font, given, rtl) else { return Err(Abrupt::Defect) };
+    let Some(fonts) = &mut agent.host.fonts else { return Ok(None) };
+    let Ok(mut computer) = Computer::new(&dom, document, Num::of_int(300), Num::of_int(150)) else { return Err(Abrupt::Defect) };
+    let state = computer.state.clone();
+    let style = match computer.style(&dom, inner, &state, &mut Measures { fonts: Some(&mut *fonts) }) {
+        Ok(style) => BoxStyle::of(style),
+        Err(_) => return Err(Abrupt::Defect),
+    };
+    let Ok(tree) = tree::build(&dom, document, &mut computer, &mut NoImages, &mut CssMetrics { fonts: &mut *fonts }) else { return Ok(None) };
+    let laid = block::layout(&tree, fonts, 300, 150);
+    let metrics = style_metrics(fonts, &style);
+    let width = match crate::geometry::box_of(&tree, inner).and_then(|id| laid.geometry.get(id)) {
+        Some(found) => {
+            let content = found.content_box();
+            content.x1.saturating_sub(content.x0)
+        }
+        None => return Ok(None),
+    };
+    let mut glyphs: Vec<PlacedGlyph> = Vec::new();
+    for run in &laid.runs {
+        for glyph in &run.glyphs {
+            glyphs.push(PlacedGlyph { y: glyph.y.saturating_sub(run.baseline), ..*glyph });
+        }
+    }
+    Ok(Some(Line { glyphs, width, ascent: metrics.ascent, descent: metrics.descent, rtl }))
+}
+
+/// Where a line begins from the point it is drawn at, across and down to its baseline, in layout units.
+fn anchor(line: &Line, look: &Look) -> (i32, i32) {
+    let end = 0i32.saturating_sub(line.width);
+    let across = match look.align {
+        0 => if line.rtl { end } else { 0 },
+        1 => if line.rtl { 0 } else { end },
+        2 => 0,
+        3 => end,
+        _ => end / 2,
+    };
+    // The em square's edges, the font's ascent and descent scaled to add up to one em, are not told apart from those of its box.
+    let down = match look.baseline {
+        0 => line.ascent,
+        1 => ((line.ascent as i64) * 4 / 5) as i32,
+        2 => line.ascent.saturating_sub(line.descent) / 2,
+        3 => 0,
+        _ => 0i32.saturating_sub(line.descent),
+    };
+    (across, down)
+}
+
+/// The glyphs of a line with where each one's pen is on whole pixels, `at` layout units from its start, `scale` times their size.
+#[unconfined]
+fn masks(fonts: &mut Helper, line: &Line, at: (i64, i64), scale: i64) -> Vec<(GlyphMask, i32, i32)> {
+    let mut out: Vec<(GlyphMask, i32, i32)> = Vec::new();
+    for glyph in &line.glyphs {
+        let size = geom::clamp(space::mul(glyph.size as i64, scale));
+        let x = geom::clamp(at.0.saturating_add(space::mul(glyph.x as i64, scale)));
+        let y = geom::clamp(at.1.saturating_add(space::mul(glyph.y as i64, scale)));
+        if size <= 0 {
+            continue;
+        }
+        if let Some(mask) = fonts.glyph(FaceId(glyph.face.0), size, glyph.id, x & 63) {
+            out.push((mask, geom::floor_px(x), geom::floor_px(y.saturating_add(32))));
+        }
+    }
+    out
+}
+
+/// The rectangle that masks cover, in pixels.
+fn extent(masks: &[(GlyphMask, i32, i32)]) -> Option<(i32, i32, i32, i32)> {
+    let mut out: Option<(i32, i32, i32, i32)> = None;
+    for (mask, x, y) in masks {
+        let (left, top) = (x.saturating_add(mask.left), y.saturating_add(mask.top));
+        let (right, bottom) = (left.saturating_add(mask.width as i32), top.saturating_add(mask.height as i32));
+        out = Some(match out {
+            Some((a, b, c, d)) => (a.min(left), b.min(top), c.max(right), d.max(bottom)),
+            None => (left, top, right, bottom),
+        });
+    }
+    out
+}
+
+/// fillText(text, x, y, maxWidth).
+#[unconfined]
+fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<()> {
+    let given = text(agent, argument(arguments, 0), budget)?;
+    let has_most = argument(arguments, 3) != Value::Undefined;
+    let Some(at) = numbers(agent, arguments, 1, if has_most { 3 } else { 2 }, budget)? else { return Ok(()) };
+    let most = if has_most { at[2] } else { i64::MAX };
+    if most <= 0 {
+        return Ok(());
+    }
+    let Some(look) = agent.host.canvases.drawn.get(&element).map(|drawn| drawn.look.clone()) else { return Err(Abrupt::Defect) };
+    let Some(line) = line_of(agent, element, &look, &given)? else { return Ok(()) };
+    let (across, down) = anchor(&line, &look);
+    let host = &mut agent.host;
+    let (Some(fonts), Some(drawn)) = (&mut host.fonts, host.canvases.drawn.get_mut(&element)) else { return Ok(()) };
+    let Some(canvas) = &mut drawn.canvas else { return Ok(()) };
+    let m = canvas.current_transform();
+    let width = (line.width as i64).saturating_mul(ONE / 64);
+    if width <= most && m[1] == 0 && m[2] == 0 && m[0] == m[3] && m[0] > 0 {
+        // Upright text is drawn at the size it has on the bitmap.
+        let units = |v: i64| -> i64 { v / (ONE / 64) };
+        let start = (
+            units(space::mul(m[0], at[0]).saturating_add(m[4])).saturating_add(space::mul(across as i64, m[0])),
+            units(space::mul(m[3], at[1]).saturating_add(m[5])).saturating_add(space::mul(down as i64, m[0])),
+        );
+        for (mask, x, y) in &masks(fonts, &line, start, m[0]) {
+            canvas.fill_glyph(mask, *x, *y);
+        }
+        return Ok(());
+    }
+    // Any other is drawn upright first, and that picture through the transform.
+    let drawn_masks = masks(fonts, &line, (0, 0), ONE);
+    let Some((x0, y0, x1, y1)) = extent(&drawn_masks) else { return Ok(()) };
+    let (wide, high) = (x1.saturating_sub(x0) as usize, y1.saturating_sub(y0) as usize);
+    if (wide as u64).saturating_mul(high as u64) > MAX_PIXELS {
+        return Ok(());
+    }
+    let Ok(mut upright) = Canvas::new(wide, high) else { return Ok(()) };
+    upright.set_fill(canvas.fill_color());
+    for (mask, x, y) in &drawn_masks {
+        upright.fill_glyph(mask, x.saturating_sub(x0), y.saturating_sub(y0));
+    }
+    let squeeze = if width > most { space::div(most, width) } else { ONE };
+    let pixels = |n: i32| -> i64 { (n as i64).saturating_mul(ONE) };
+    let left = pixels(x0).saturating_add((across as i64).saturating_mul(ONE / 64));
+    let place = (
+        at[0].saturating_add(space::mul(left, squeeze)),
+        at[1].saturating_add(pixels(y0)).saturating_add((down as i64).saturating_mul(ONE / 64)),
+        space::mul(pixels(wide as i32), squeeze),
+        pixels(high as i32),
+    );
+    canvas.draw_image(&upright.bitmap(), (0, 0, pixels(wide as i32), pixels(high as i32)), place);
+    Ok(())
+}
+
+/// measureText(text): the line's width, and what its glyphs and its font reach from the point it is drawn at.
+#[unconfined]
+fn measure_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let given = text(agent, argument(arguments, 0), budget)?;
+    let Some(look) = agent.host.canvases.drawn.get(&element).map(|drawn| drawn.look.clone()) else { return Err(Abrupt::Defect) };
+    let mut sizes: [i64; 7] = [0; 7];
+    if let Some(line) = line_of(agent, element, &look, &given)? {
+        let (across, down) = anchor(&line, &look);
+        let ink = match &mut agent.host.fonts {
+            Some(fonts) => extent(&masks(fonts, &line, (across as i64, down as i64), ONE)),
+            None => None,
+        };
+        let (x0, y0, x1, y1) = ink.unwrap_or((0, 0, 0, 0));
+        sizes = [
+            line.width as i64, 0 - (x0 as i64) * 64, (x1 as i64) * 64, (line.ascent as i64) - down as i64, (line.descent as i64) + down as i64,
+            0 - (y0 as i64) * 64, (y1 as i64) * 64,
+        ];
+    }
+    let mut out: [u64; 7] = [0; 7];
+    for (place, size) in out.iter_mut().zip(sizes) {
+        *place = px(size);
+    }
+    things::make(agent, I_TEXT_METRICS, Thing::Metrics(out), Value::Undefined, budget)
+}
+
+// ---- Pictures
+
+/// A picture that is drawn: its pixels, the size that its element's coordinates are of, and whether script may read it.
+#[derive(Drop)]
+struct Source {
+    image: Image,
+    width: u32,
+    height: u32,
+    clean: bool,
+}
+
+/// The pixels of an SVG file at its natural size.
+fn rastered(found: &layout::svg::Drawing) -> Option<Image> {
+    let (width, height) = drawing::size(found);
+    if (width as u64).saturating_mul(height as u64) > MAX_PIXELS {
+        return None;
+    }
+    let mut surface = Surface::new(width as usize, height as usize).ok()?;
+    let mut list = DisplayList::new();
+    svg::paint(&mut list, &found.scene, &Rect::px(0, 0, width as i32, height as i32));
+    display::render(&list, &mut surface, 0, 0).ok()?;
+    Some(Image { width: surface.width(), height: surface.height(), data: surface.data().to_vec() })
+}
+
+/// "Check the usability of the image argument" (§4.12.5.1.14): None for one that is not there yet, which draws nothing.
+#[unconfined]
+fn source_of(agent: &mut Agent<Window>, given: Value) -> Completion<Option<Source>> {
+    let element = match agent.platform_object(given) {
+        Some((class, handle)) if class == I_HTML_IMAGE_ELEMENT as u32 || class == I_HTML_CANVAS_ELEMENT as u32 => handle as usize,
+        _ => return Err(agent.type_error(b"The image is neither an img nor a canvas element")),
+    };
+    if done!(agent, agent.host.nodes.dom.node(element)).is_html_element(b"canvas") {
+        let (width, height) = size_of(&agent.host.nodes.dom, element);
+        if width == 0 || height == 0 {
+            return Err(exception::throw(agent, b"InvalidStateError", b"The canvas has no pixels"));
+        }
+        let clean = agent.host.canvases.drawn.get(&element).map_or(true, |drawn| drawn.clean);
+        // One without a context is transparent.
+        let image = agent.host.canvases.picture(element);
+        return Ok(image.map(|image| Source { image, width, height, clean }));
+    }
+    in_home(agent, element, |agent| {
+        if !done!(agent, crate::resources::is_complete(agent, element)) {
+            return Ok(None);
+        }
+        let (width, height) = agent.host.page.resources.natural_size(element);
+        let Some((url, clean)) = agent.host.page.resources.images.get(&element).map(|image| (crate::text::utf8(&image.url), image.readable)) else { return Ok(None) };
+        if url.len() == 0 {
+            return Ok(None);
+        }
+        let view = &agent.host.page.view;
+        let image = match (view.drawing_at(&url), view.picture_at(&url)) {
+            (Some(found), _) => rastered(found),
+            (None, Some(found)) => Some(found.clone()),
+            (None, None) => None,
+        };
+        match image {
+            Some(image) => Ok(if width == 0 || height == 0 { None } else { Some(Source { image, width, height, clean }) }),
+            None => Err(exception::throw(agent, b"InvalidStateError", b"The image is broken")),
+        }
+    })
+}
+
+/// drawImage in its three forms.
+#[unconfined]
+fn draw_image(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<()> {
+    let count = arguments.len().min(9);
+    if count != 3 && count != 5 && count != 9 {
+        return Err(agent.type_error(b"drawImage takes 3, 5 or 9 arguments"));
+    }
+    let class = agent.platform_object(argument(arguments, 0)).map(|(class, _)| class);
+    if class != Some(I_HTML_IMAGE_ELEMENT as u32) && class != Some(I_HTML_CANVAS_ELEMENT as u32) {
+        return Err(agent.type_error(b"The image is neither an img nor a canvas element"));
+    }
+    let Some(given) = numbers(agent, arguments, 1, count.saturating_sub(1), budget)? else { return Ok(()) };
+    let Some(source) = source_of(agent, argument(arguments, 0))? else { return Ok(()) };
+    let (width, height) = ((source.width as i64).saturating_mul(ONE), (source.height as i64).saturating_mul(ONE));
+    let (mut from, mut to) = match given.as_slice() {
+        &[x, y] => ([0, 0, width, height], [x, y, width, height]),
+        &[x, y, w, h] => ([0, 0, width, height], [x, y, w, h]),
+        &[sx, sy, sw, sh, x, y, w, h] => ([sx, sy, sw, sh], [x, y, w, h]),
+        _ => return Err(Abrupt::Defect),
+    };
+    // A rectangle of a negative size is the same one from its other side.
+    for rect in [&mut from, &mut to] {
+        for side in 0..2 {
+            if rect[side + 2] < 0 {
+                rect[side] = rect[side].saturating_add(rect[side + 2]);
+                rect[side + 2] = rect[side + 2].saturating_neg();
+            }
+        }
+    }
+    // What of the source rectangle is outside the picture is left out of both.
+    for side in 0..2 {
+        let most = if side == 0 { width } else { height };
+        let (start, length) = (from[side], from[side + 2]);
+        if length == 0 || to[side + 2] == 0 {
+            return Ok(());
+        }
+        let (first, last) = (start.max(0), start.saturating_add(length).min(most));
+        if first >= last {
+            return Ok(());
+        }
+        let ratio = space::div(to[side + 2], length);
+        to[side] = to[side].saturating_add(space::mul(first.saturating_sub(start), ratio));
+        to[side + 2] = space::mul(last.saturating_sub(first), ratio);
+        from[side] = first;
+        from[side + 2] = last.saturating_sub(first);
+    }
+    // Into the picture's own pixels, of which an img of another density has more or fewer.
+    let across = space::ratio(source.image.width as i64, source.width as i64);
+    let down = space::ratio(source.image.height as i64, source.height as i64);
+    let from = (space::mul(from[0], across), space::mul(from[1], down), space::mul(from[2], across), space::mul(from[3], down));
+    let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
+    drawn.clean = drawn.clean && source.clean;
+    if let Some(canvas) = &mut drawn.canvas {
+        canvas.draw_image(&source.image, from, (to[0], to[1], to[2], to[3]));
+    }
+    Ok(())
+}
+
+/// getImageData(sx, sy, sw, sh, settings).
+#[unconfined]
+fn get_image_data(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let mut given: [i64; 4] = [0; 4];
+    for (index, place) in given.iter_mut().enumerate() {
+        *place = whole(agent, argument(arguments, index), budget)?;
+    }
+    settings(agent, argument(arguments, 4), budget)?;
+    let [mut x, mut y, width, height] = given;
+    let bytes = room(agent, width.unsigned_abs(), height.unsigned_abs())?;
+    let Some(drawn) = agent.host.canvases.drawn.get(&element) else { return Err(Abrupt::Defect) };
+    if !drawn.clean {
+        return Err(exception::throw(agent, b"SecurityError", b"A picture of another origin was drawn on the canvas"));
+    }
+    if width < 0 {
+        x = x.saturating_add(width);
+    }
+    if height < 0 {
+        y = y.saturating_add(height);
+    }
+    let (wide, high) = (width.unsigned_abs() as u32, height.unsigned_abs() as u32);
+    let mut data: Vec<u8> = match (&drawn.canvas, i32::try_from(x), i32::try_from(y)) {
+        (Some(canvas), Ok(x), Ok(y)) => canvas.get_image_data(x, y, wide as usize, high as usize),
+        _ => vec![0; bytes],
+    };
+    if drawn.opaque {
+        // Straight pixels over black.
+        for pixel in data.chunks_mut(4) {
+            if let [r, g, b, a] = pixel {
+                for channel in [r, g, b] {
+                    *channel = painted::mul255(*channel, *a);
+                }
+                *a = 255;
+            }
+        }
+    }
+    image_data_of(agent, wide, high, &data, Value::Undefined, budget)
+}
+
+/// putImageData(imageData, dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight).
+#[unconfined]
+fn put_image_data(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], budget: u32) -> Completion<()> {
+    let count = arguments.len().min(7);
+    if count != 3 && count != 7 {
+        return Err(agent.type_error(b"putImageData takes 3 or 7 arguments"));
+    }
+    let Some((width, height, data)) = pixels_of(agent, argument(arguments, 0)) else { return Err(agent.type_error(b"The data is no ImageData")) };
+    let mut given: [i64; 6] = [0, 0, 0, 0, width as i64, height as i64];
+    for index in 1..count {
+        given[index - 1] = whole(agent, argument(arguments, index), budget)?;
+    }
+    let [dx, dy, mut x, mut y, mut w, mut h] = given;
+    let Some(bytes) = agent.bytes_of(data)? else { return Err(Abrupt::Defect) };
+    if bytes.len() as u64 != (width as u64) * (height as u64) * 4 {
+        return Err(exception::throw(agent, b"InvalidStateError", b"The ImageData's array was detached"));
+    }
+    if w < 0 {
+        x += w;
+        w = 0 - w;
+    }
+    if h < 0 {
+        y += h;
+        h = 0 - h;
+    }
+    let (left, right) = (x.max(0), (x + w).min(width as i64));
+    let (top, bottom) = (y.max(0), (y + h).min(height as i64));
+    if left >= right || top >= bottom {
+        return Ok(());
+    }
+    agent.charge_text(bytes.len() as u64)?;
+    let mut part: Vec<u8> = Vec::new();
+    for row in top..bottom {
+        let start = ((row * width as i64 + left) * 4) as usize;
+        if let Some(found) = bytes.get(start..start.saturating_add(((right - left) * 4) as usize)) {
+            part.extend_from_slice(found);
+        }
+    }
+    if let (Ok(x), Ok(y)) = (i32::try_from(dx + left), i32::try_from(dy + top)) {
+        if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
+            canvas.put_image_data(&part, (right - left) as usize, x, y);
+        }
+    }
+    Ok(())
+}
+
+// ---- The context
+
+/// The element of the context that a value is.
+fn element_of(agent: &Agent<Window>, value: Value) -> Option<NodeId> {
+    let (class, handle) = agent.platform_object(value)?;
+    if class != I_CANVAS_RENDERING_CONTEXT_2D as u32 {
+        return None;
+    }
+    match agent.host.things.thing(handle) {
+        Some(Thing::Context(element)) => Some(*element),
+        _ => None,
+    }
+}
+
+/// What an attribute of the context is.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, id: u32, element: NodeId, budget: u32) -> Completion<Option<Value>> {
+    let Some(look) = agent.host.canvases.drawn.get(&element).map(|drawn| drawn.look.clone()) else { return Err(Abrupt::Defect) };
+    let word = |words: &[&'static [u8]], at: usize| -> &'static [u8] { words.get(at).copied().unwrap_or(b"") };
+    Ok(Some(match id {
+        CANVAS_RENDERING_CONTEXT_2D_CANVAS => object(agent, element)?,
+        CANVAS_RENDERING_CONTEXT_2D_GLOBAL_ALPHA => Value::Number(look.alpha),
+        CANVAS_RENDERING_CONTEXT_2D_LINE_WIDTH => Value::Number(look.line_width),
+        CANVAS_RENDERING_CONTEXT_2D_MITER_LIMIT => Value::Number(look.miter_limit),
+        CANVAS_RENDERING_CONTEXT_2D_LINE_DASH_OFFSET => Value::Number(look.dash_offset),
+        CANVAS_RENDERING_CONTEXT_2D_FILL_STYLE => agent.string(&csstext::to_dom(&color_text(&look.fill)))?,
+        CANVAS_RENDERING_CONTEXT_2D_STROKE_STYLE => agent.string(&csstext::to_dom(&color_text(&look.stroke)))?,
+        CANVAS_RENDERING_CONTEXT_2D_FONT => agent.string(&csstext::to_dom(&look.font))?,
+        CANVAS_RENDERING_CONTEXT_2D_LINE_CAP => agent.ascii(word(&CAPS, look.cap))?,
+        CANVAS_RENDERING_CONTEXT_2D_LINE_JOIN => agent.ascii(word(&JOINS, look.join))?,
+        CANVAS_RENDERING_CONTEXT_2D_TEXT_ALIGN => agent.ascii(word(&ALIGNS, look.align))?,
+        CANVAS_RENDERING_CONTEXT_2D_TEXT_BASELINE => agent.ascii(word(&BASELINES, look.baseline))?,
+        CANVAS_RENDERING_CONTEXT_2D_DIRECTION => agent.ascii(word(&DIRECTIONS, look.direction))?,
+        CANVAS_RENDERING_CONTEXT_2D_GET_LINE_DASH => {
+            let mut values: Vec<Value> = Vec::new();
+            for &length in &look.dashes {
+                values.push(Value::Number(length));
+            }
+            agent.create_array_from_list(&values, budget)?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Sets an attribute that is a number: one that it does not take is ignored.
+#[unconfined]
+fn set_number(agent: &mut Agent<Window>, id: u32, element: NodeId, given: Value, budget: u32) -> Completion<bool> {
+    let is_alpha = id == SET_CANVAS_RENDERING_CONTEXT_2D_GLOBAL_ALPHA;
+    let is_width = id == SET_CANVAS_RENDERING_CONTEXT_2D_LINE_WIDTH;
+    let is_limit = id == SET_CANVAS_RENDERING_CONTEXT_2D_MITER_LIMIT;
+    if !is_alpha && !is_width && !is_limit && id != SET_CANVAS_RENDERING_CONTEXT_2D_LINE_DASH_OFFSET {
+        return Ok(false);
+    }
+    let bits = agent.to_number(given, budget)?;
+    let negative = less_than(bits, from_u32(0)) == Some(true);
+    if !is_finite(bits) || (is_alpha && (negative || less_than(from_u32(1), bits) == Some(true))) || ((is_width || is_limit) && (negative || is_zero(bits))) {
+        return Ok(true);
+    }
+    let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
+    let value = fixed(bits);
+    if is_alpha {
+        drawn.look.alpha = bits;
+    } else if is_width {
+        drawn.look.line_width = bits;
+    } else if is_limit {
+        drawn.look.miter_limit = bits;
+    } else {
+        drawn.look.dash_offset = bits;
+    }
+    if let Some(canvas) = &mut drawn.canvas {
+        if is_alpha {
+            canvas.set_global_alpha(value);
+        } else if is_width {
+            // One too thin for fixed point is as thin as it has.
+            canvas.set_line_width(value.max(1));
+        } else if is_limit {
+            canvas.set_miter_limit(value.max(1));
+        } else {
+            canvas.set_line_dash_offset(value);
+        }
+    }
+    Ok(true)
+}
+
+/// Sets an attribute that is one of some words: another is ignored.
+#[unconfined]
+fn set_word(agent: &mut Agent<Window>, id: u32, element: NodeId, given: Value, budget: u32) -> Completion<bool> {
+    let words: &[&[u8]] = match id {
+        SET_CANVAS_RENDERING_CONTEXT_2D_LINE_CAP => &CAPS,
+        SET_CANVAS_RENDERING_CONTEXT_2D_LINE_JOIN => &JOINS,
+        SET_CANVAS_RENDERING_CONTEXT_2D_TEXT_ALIGN => &ALIGNS,
+        SET_CANVAS_RENDERING_CONTEXT_2D_TEXT_BASELINE => &BASELINES,
+        SET_CANVAS_RENDERING_CONTEXT_2D_DIRECTION => &DIRECTIONS,
+        _ => return Ok(false),
+    };
+    let word = text(agent, given, budget)?;
+    let Some(at) = words.iter().position(|known| name::is(&word, known)) else { return Ok(true) };
+    let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
+    match id {
+        SET_CANVAS_RENDERING_CONTEXT_2D_LINE_CAP => drawn.look.cap = at,
+        SET_CANVAS_RENDERING_CONTEXT_2D_LINE_JOIN => drawn.look.join = at,
+        SET_CANVAS_RENDERING_CONTEXT_2D_TEXT_ALIGN => drawn.look.align = at,
+        SET_CANVAS_RENDERING_CONTEXT_2D_TEXT_BASELINE => drawn.look.baseline = at,
+        _ => drawn.look.direction = at,
+    }
+    if let Some(canvas) = &mut drawn.canvas {
+        canvas.set_line_cap(drawn.look.cap as u8);
+        canvas.set_line_join(drawn.look.join as u8);
+    }
+    Ok(true)
+}
+
+/// Sets an attribute of the context, or its line dash; false if `id` is another member.
+#[unconfined]
+fn write(agent: &mut Agent<Window>, id: u32, element: NodeId, given: Value, budget: u32) -> Completion<bool> {
+    match id {
+        SET_CANVAS_RENDERING_CONTEXT_2D_FILL_STYLE | SET_CANVAS_RENDERING_CONTEXT_2D_STROKE_STYLE => {
+            let written = text(agent, given, budget)?;
+            let Some(found) = color_of(agent, element, &written)? else { return Ok(true) };
+            let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
+            let fills = id == SET_CANVAS_RENDERING_CONTEXT_2D_FILL_STYLE;
+            if let Some(canvas) = &mut drawn.canvas {
+                if fills { canvas.set_fill(ink(&found)) } else { canvas.set_stroke(ink(&found)) }
+            }
+            if fills { drawn.look.fill = found } else { drawn.look.stroke = found }
+            Ok(true)
+        }
+        SET_CANVAS_RENDERING_CONTEXT_2D_FONT => {
+            let written = text(agent, given, budget)?;
+            if let Some(font) = font_of(agent, element, &written)? {
+                if let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) {
+                    drawn.look.font = font;
+                }
+            }
+            Ok(true)
+        }
+        CANVAS_RENDERING_CONTEXT_2D_SET_LINE_DASH => {
+            if !given.is_object() {
+                return Err(agent.type_error(b"The line dash is no sequence"));
+            }
+            let base = agent.roots.len();
+            let listed = dash_of(agent, given, budget);
+            agent.roots.truncate(base);
+            let Some(mut dashes) = listed? else { return Ok(true) };
+            if dashes.len() % 2 == 1 {
+                let again = dashes.clone();
+                dashes.extend_from_slice(&again);
+            }
+            if let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) {
+                if let Some(canvas) = &mut drawn.canvas {
+                    let lengths: Vec<i64> = dashes.iter().map(|&length| fixed(length)).collect();
+                    canvas.set_line_dash(&lengths);
+                }
+                drawn.look.dashes = dashes;
+            }
+            Ok(true)
+        }
+        _ => Ok(set_number(agent, id, element, given, budget)? || set_word(agent, id, element, given, budget)?),
+    }
+}
+
+/// The lengths of a dash; None if one is negative or not finite, for which it stays as it is.
+#[unconfined]
+fn dash_of(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Option<Vec<u64>>> {
+    let values = agent.iterable_to_list(given, budget)?;
+    agent.roots.extend_from_slice(&values);
+    let mut out: Vec<u64> = Vec::new();
+    let mut usable = true;
+    for &value in &values {
+        let bits = agent.to_number(value, budget)?;
+        usable = usable && is_finite(bits) && less_than(bits, from_u32(0)) != Some(true);
+        out.push(bits);
+    }
+    Ok(if usable { Some(out) } else { None })
+}
+
+/// The matrix that setTransform is given: six numbers, or a dictionary (Geometry Interfaces 1 §4, "fixup a 2D matrix"). None if
+/// one is not finite.
+#[unconfined]
+fn matrix_of(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Option<Affine>> {
+    if arguments.len() >= 6 {
+        return Ok(match numbers(agent, arguments, 0, 6, budget)?.as_deref() {
+            Some(&[a, b, c, d, e, f]) => Some([a, b, c, d, e, f]),
+            _ => None,
+        });
+    }
+    let given = argument(arguments, 0);
+    if arguments.len() > 1 || !(given.is_nullish() || given.is_object()) {
+        return Err(agent.type_error(b"setTransform takes six numbers or a matrix"));
+    }
+    let mut out: Affine = [ONE, 0, 0, ONE, 0, 0];
+    let mut finite = true;
+    let names: [(&[u8], &[u8]); 6] = [(b"a", b"m11"), (b"b", b"m12"), (b"c", b"m21"), (b"d", b"m22"), (b"e", b"m41"), (b"f", b"m42")];
+    for (place, (short, long)) in out.iter_mut().zip(names) {
+        let mut found: Option<u64> = None;
+        for member in [short, long] {
+            let value = member_value(agent, given, member, budget)?;
+            if value == Value::Undefined {
+                continue;
+            }
+            let bits = agent.to_number(value, budget)?;
+            if found.map_or(false, |known| known != bits && !(is_zero(known) && is_zero(bits))) {
+                return Err(agent.type_error(b"The matrix says two things of one number"));
+            }
+            found = Some(bits);
+        }
+        if let Some(bits) = found {
+            finite = finite && is_finite(bits);
+            *place = if is_finite(bits) { fixed(bits) } else { 0 };
+        }
+    }
+    Ok(if finite { Some(out) } else { None })
+}
+
+/// Whether `fill` and `clip` are to go by the even-odd rule.
+#[unconfined]
+fn is_even_odd(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<bool> {
+    if given == Value::Undefined {
+        return Ok(false);
+    }
+    let word = text(agent, given, budget)?;
+    if name::is(&word, b"evenodd") {
+        return Ok(true);
+    }
+    if name::is(&word, b"nonzero") {
+        return Ok(false);
+    }
+    Err(agent.type_error(b"The fill rule is neither nonzero nor evenodd"))
+}
+
+/// The operations whose arguments are numbers alone, and how many.
+fn takes(id: u32) -> Option<usize> {
+    Some(match id {
+        CANVAS_RENDERING_CONTEXT_2D_ROTATE => 1,
+        CANVAS_RENDERING_CONTEXT_2D_SCALE | CANVAS_RENDERING_CONTEXT_2D_TRANSLATE | CANVAS_RENDERING_CONTEXT_2D_MOVE_TO | CANVAS_RENDERING_CONTEXT_2D_LINE_TO => 2,
+        CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT | CANVAS_RENDERING_CONTEXT_2D_FILL_RECT | CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT | CANVAS_RENDERING_CONTEXT_2D_RECT
+        | CANVAS_RENDERING_CONTEXT_2D_QUADRATIC_CURVE_TO => 4,
+        CANVAS_RENDERING_CONTEXT_2D_ARC | CANVAS_RENDERING_CONTEXT_2D_ARC_TO => 5,
+        CANVAS_RENDERING_CONTEXT_2D_TRANSFORM | CANVAS_RENDERING_CONTEXT_2D_BEZIER_CURVE_TO => 6,
+        CANVAS_RENDERING_CONTEXT_2D_ELLIPSE => 7,
+        _ => return None,
+    })
+}
+
+/// Draws, or adds to the path or the transform, by numbers.
+#[unconfined]
+fn by_numbers(agent: &mut Agent<Window>, id: u32, element: NodeId, count: usize, arguments: &[Value], budget: u32) -> Completion<()> {
+    let Some(n) = numbers(agent, arguments, 0, count, budget)? else { return Ok(()) };
+    let around = to_boolean(&agent.heap, argument(arguments, count));
+    let radius = match (id, n.as_slice()) {
+        (CANVAS_RENDERING_CONTEXT_2D_ARC, &[_, _, r, ..]) => r,
+        (CANVAS_RENDERING_CONTEXT_2D_ARC_TO, &[_, _, _, _, r]) => r,
+        (CANVAS_RENDERING_CONTEXT_2D_ELLIPSE, &[_, _, rx, ry, ..]) => rx.min(ry),
+        _ => 0,
+    };
+    if radius < 0 {
+        return Err(exception::throw(agent, b"IndexSizeError", b"The radius is negative"));
+    }
+    let Some(c) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) else { return Ok(()) };
+    match (id, n.as_slice()) {
+        (CANVAS_RENDERING_CONTEXT_2D_ROTATE, &[angle]) => c.rotate(angle),
+        (CANVAS_RENDERING_CONTEXT_2D_SCALE, &[x, y]) => c.scale(x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_TRANSLATE, &[x, y]) => c.translate(x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_MOVE_TO, &[x, y]) => c.move_to(x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_LINE_TO, &[x, y]) => c.line_to(x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT, &[x, y, w, h]) => c.clear_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_FILL_RECT, &[x, y, w, h]) => c.fill_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT, &[x, y, w, h]) => c.stroke_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_RECT, &[x, y, w, h]) => c.rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_QUADRATIC_CURVE_TO, &[cx, cy, x, y]) => c.quadratic_curve_to(cx, cy, x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_ARC, &[x, y, r, start, end]) => c.arc(x, y, r, start, end, around),
+        (CANVAS_RENDERING_CONTEXT_2D_ARC_TO, &[x1, y1, x2, y2, r]) => c.arc_to(x1, y1, x2, y2, r),
+        (CANVAS_RENDERING_CONTEXT_2D_TRANSFORM, &[a, b, cc, d, e, f]) => c.transform([a, b, cc, d, e, f]),
+        (CANVAS_RENDERING_CONTEXT_2D_BEZIER_CURVE_TO, &[ax, ay, bx, by, x, y]) => c.bezier_curve_to(ax, ay, bx, by, x, y),
+        (CANVAS_RENDERING_CONTEXT_2D_ELLIPSE, &[x, y, rx, ry, turn, start, end]) => c.ellipse(x, y, rx, ry, turn, start, end, around),
+        _ => return Err(Abrupt::Defect),
+    }
+    Ok(())
+}
+
+/// Pays for an operation that may touch every pixel of the bitmap.
+#[unconfined]
+fn pay(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let pixels = match agent.host.canvases.drawn.get(&element) {
+        Some(drawn) => (drawn.width as u64).saturating_mul(drawn.height as u64).min(MAX_PIXELS),
+        None => 0,
+    };
+    agent.charge_text(pixels / 16)
+}
+
+/// The operations of the context.
+#[unconfined]
+fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    if let Some(count) = takes(id) {
+        if id == CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT || id == CANVAS_RENDERING_CONTEXT_2D_FILL_RECT || id == CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT {
+            pay(agent, element)?;
+        }
+        by_numbers(agent, id, element, count, arguments, budget)?;
+        agent.host.events.want_frame();
+        return Ok(Value::Undefined);
+    }
+    let first = argument(arguments, 0);
+    match id {
+        CANVAS_RENDERING_CONTEXT_2D_FILL_TEXT => {
+            pay(agent, element)?;
+            fill_text(agent, element, arguments, budget)?;
+        }
+        CANVAS_RENDERING_CONTEXT_2D_MEASURE_TEXT => return measure_text(agent, element, arguments, budget),
+        CANVAS_RENDERING_CONTEXT_2D_DRAW_IMAGE => {
+            pay(agent, element)?;
+            draw_image(agent, element, arguments, budget)?;
+        }
+        CANVAS_RENDERING_CONTEXT_2D_GET_IMAGE_DATA => return get_image_data(agent, element, arguments, budget),
+        CANVAS_RENDERING_CONTEXT_2D_PUT_IMAGE_DATA => put_image_data(agent, element, arguments, budget)?,
+        CANVAS_RENDERING_CONTEXT_2D_CREATE_IMAGE_DATA => {
+            if let Some((width, height, _)) = pixels_of(agent, first) {
+                let bytes = room(agent, width as u64, height as u64)?;
+                return image_data_of(agent, width, height, &vec![0; bytes], Value::Undefined, budget);
+            }
+            if arguments.len() < 2 {
+                return Err(agent.type_error(b"createImageData takes a size or an ImageData"));
+            }
+            let (width, height) = (whole(agent, first, budget)?, whole(agent, argument(arguments, 1), budget)?);
+            settings(agent, argument(arguments, 2), budget)?;
+            let bytes = room(agent, width.unsigned_abs(), height.unsigned_abs())?;
+            return image_data_of(agent, width.unsigned_abs() as u32, height.unsigned_abs() as u32, &vec![0; bytes], Value::Undefined, budget);
+        }
+        CANVAS_RENDERING_CONTEXT_2D_SET_TRANSFORM => {
+            if let Some(matrix) = matrix_of(agent, arguments, budget)? {
+                if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
+                    canvas.set_transform(matrix);
+                }
+            }
+        }
+        CANVAS_RENDERING_CONTEXT_2D_FILL | CANVAS_RENDERING_CONTEXT_2D_CLIP => {
+            let even_odd = is_even_odd(agent, first, budget)?;
+            pay(agent, element)?;
+            if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
+                if id == CANVAS_RENDERING_CONTEXT_2D_FILL {
+                    canvas.fill(even_odd);
+                } else {
+                    canvas.clip(even_odd);
+                    if canvas.clip_bytes() > MAX_BYTES {
+                        return Err(Abrupt::Heap);
+                    }
+                }
+            }
+        }
+        _ => {
+            if id == CANVAS_RENDERING_CONTEXT_2D_STROKE {
+                pay(agent, element)?;
+            }
+            let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
+            match id {
+                CANVAS_RENDERING_CONTEXT_2D_SAVE => {
+                    if drawn.canvas.as_mut().map_or(false, |canvas| !canvas.save()) {
+                        return Err(Abrupt::Heap);
+                    }
+                    if drawn.canvas.is_some() {
+                        drawn.saved.push(drawn.look.clone());
+                    }
+                }
+                CANVAS_RENDERING_CONTEXT_2D_RESTORE => {
+                    if let Some(look) = drawn.saved.pop() {
+                        drawn.look = look;
+                    }
+                    if let Some(canvas) = &mut drawn.canvas {
+                        canvas.restore();
+                    }
+                }
+                _ => if let Some(canvas) = &mut drawn.canvas {
+                    match id {
+                        CANVAS_RENDERING_CONTEXT_2D_RESET_TRANSFORM => canvas.reset_transform(),
+                        CANVAS_RENDERING_CONTEXT_2D_BEGIN_PATH => canvas.begin_path(),
+                        CANVAS_RENDERING_CONTEXT_2D_CLOSE_PATH => canvas.close_path(),
+                        CANVAS_RENDERING_CONTEXT_2D_STROKE => canvas.stroke(),
+                        _ => return Err(Abrupt::Defect),
+                    }
+                },
+            }
+        }
+    }
+    agent.host.events.want_frame();
+    Ok(Value::Undefined)
+}
+
+/// The members of CanvasRenderingContext2D, ImageData and TextMetrics; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_IMAGE_DATA {
+        return Ok(Some(new_image_data(agent, arguments, new_target, budget)?));
+    }
+    if let Some((width, height, data)) = pixels_of(agent, this) {
+        return Ok(Some(match id {
+            IMAGE_DATA_WIDTH => Value::Number(from_u32(width)),
+            IMAGE_DATA_HEIGHT => Value::Number(from_u32(height)),
+            IMAGE_DATA_DATA => data,
+            _ => return Ok(None),
+        }));
+    }
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if class == I_TEXT_METRICS as u32 {
+        let Some(Thing::Metrics(sizes)) = agent.host.things.thing(handle) else { return Err(Abrupt::Defect) };
+        let [width, left, right, font_ascent, font_descent, ascent, descent] = *sizes;
+        return Ok(Some(Value::Number(match id {
+            TEXT_METRICS_WIDTH => width,
+            TEXT_METRICS_ACTUAL_BOUNDING_BOX_LEFT => left,
+            TEXT_METRICS_ACTUAL_BOUNDING_BOX_RIGHT => right,
+            TEXT_METRICS_FONT_BOUNDING_BOX_ASCENT => font_ascent,
+            TEXT_METRICS_FONT_BOUNDING_BOX_DESCENT => font_descent,
+            TEXT_METRICS_ACTUAL_BOUNDING_BOX_ASCENT => ascent,
+            TEXT_METRICS_ACTUAL_BOUNDING_BOX_DESCENT => descent,
+            _ => return Ok(None),
+        })));
+    }
+    let Some(element) = element_of(agent, this) else { return Ok(None) };
+    if let Some(value) = read(agent, id, element, budget)? {
+        return Ok(Some(value));
+    }
+    if write(agent, id, element, argument(arguments, 0), budget)? {
+        return Ok(Some(Value::Undefined));
+    }
+    Ok(Some(operate(agent, id, element, arguments, budget)?))
+}
