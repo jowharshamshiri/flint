@@ -1,11 +1,12 @@
 """The page gate: WPT's cases that need a page in Flint, run through `flint run` against WPT's own test server
 (docs/conformance.md; docs/specification.md §14).
 
-    wpt_test.py FLINT LOCALPATHS HTML_DOM CSS WEBAPI RULES
+    wpt_test.py FLINT LOCALPATHS [MANIFEST RULES]...
 
 FLINT is a flint_runtime whose network helper knows WPT's names (wpt_names.c); all else of it is what Flint ships. LOCALPATHS is
-the snapshot's tools/localpaths.py, which locates the snapshot. The next three are the frozen manifests of tests/profiles/wpt,
-whose cases with the run `page` this runs, and RULES webapi.rules.json. Each case has a session of its own, which starts empty.
+the snapshot's tools/localpaths.py, which locates the snapshot. Each MANIFEST is a frozen manifest of tests/profiles/wpt, whose cases
+with the run `page` this runs, and RULES the rules file beside it, whose `absent` names judge its partial cases. Each case has a
+session of its own, which starts empty.
 tests/webapi's gate.py says where a case loads from and judges what testharness.js says; a crash test passes when its page loads
 and is drawn; a reftest is judged as tests/wpt_render/wpt_render_test.py says, by the pictures that `screenshot` gives.
 
@@ -289,9 +290,9 @@ SETTLED = """() => new Promise(resolve => {
 
 
 def main(argv):
-    if len(argv) != 6:
-        sys.exit("usage: wpt_test.py FLINT LOCALPATHS HTML_DOM CSS WEBAPI RULES")
-    launcher, localpaths, *manifests, rules_path = (os.path.abspath(p) for p in argv)
+    if len(argv) < 4 or len(argv) % 2:
+        sys.exit("usage: wpt_test.py FLINT LOCALPATHS [MANIFEST RULES]...")
+    launcher, localpaths, *manifests = (os.path.abspath(p) for p in argv)
     launcher = os.path.join(launcher, "flint") if os.path.isdir(launcher) else launcher
     webapi_test, gate = module_at("webapi_test", "..", "webapi"), module_at("gate", "..", "webapi")
     render = module_at("wpt_render_test", "..", "wpt_render")
@@ -300,14 +301,14 @@ def main(argv):
     import localpaths as _  # noqa: F401 (puts the snapshot's tools/third_party on the path)
     from manifest import item
 
-    cases = {}
-    for path in manifests:
-        with open(path, encoding="utf-8") as source:
+    cases, absent = {}, {}
+    for path, rules_path in zip(manifests[::2], manifests[1::2]):
+        with open(path, encoding="utf-8") as source, open(rules_path, encoding="utf-8") as rules:
+            names = json.load(rules)["absent"]
             for case in gate.cases(json.load(source), "page"):
                 cases.setdefault(case["id"], case)
+                absent.setdefault(case["id"], names)
     cases = [cases[name] for name in sorted(cases)]
-    with open(rules_path, encoding="utf-8") as source:
-        absent = json.load(source)["absent"]
     only = os.environ.get("WPT_ONLY", "").split()
     if only:
         cases = [case for case in cases if case["id"].startswith(tuple(only))]
@@ -378,7 +379,7 @@ def main(argv):
         finally:
             if session is not None:
                 session.end()
-        verdict = gate.judge(case, harness, subtests, absent)
+        verdict = gate.judge(case, harness, subtests, absent[case["id"]])
         verdict["console"] = console
         verdict["seconds"] = round(time.monotonic() - began, 2)
         if lines is not None:
