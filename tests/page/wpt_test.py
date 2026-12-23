@@ -26,6 +26,7 @@ A wheel and a button that is held down are in no command, and an action that nee
 import base64
 import concurrent.futures
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -341,9 +342,18 @@ def rgb(png):
             data += png[at + 8:at + 8 + length]
         at += 12 + length
     raw, stride, out, before = zlib.decompress(data), width * 4, bytearray(), bytearray(width * 4)
+    # A row filtered by what is left of each pixel, as Flint's encoder writes them all, depends on no other row: equal ones are decoded once.
+    summed = {}
     for start in range(0, len(raw), stride + 1):
         how, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
-        if how == 2 and any(row):
+        if how == 1:
+            given = bytes(row)
+            if given not in summed:
+                for channel in range(4):
+                    row[channel::4] = bytes(value & 255 for value in itertools.accumulate(row[channel::4]))
+                summed[given] = row
+            row = summed[given]
+        elif how == 2 and any(row):
             row = bytearray((a + b) & 255 for a, b in zip(row, before))
         elif how == 2:
             row = before
@@ -352,7 +362,7 @@ def rgb(png):
                 a, b, c = row[i - 4] if i > 3 else 0, before[i], before[i - 4] if i > 3 else 0
                 p = a + b - c
                 paeth = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
-                row[i] = (row[i] + (a if how == 1 else (a + b) // 2 if how == 3 else paeth)) & 255
+                row[i] = (row[i] + ((a + b) // 2 if how == 3 else paeth)) & 255
         out += row
         before = row
     del out[3::4]
