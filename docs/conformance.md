@@ -722,7 +722,8 @@ An `iframe` shows a document of the page's own origin in a window of its own, wh
 address, `srcdoc`, a `javascript:` or `blob:` URL, or empty. The page and its frames have one event loop and one session history.
 A document of another origin is blocked (F14), and so are those whose origin is opaque: a `data:` URL's, and one in a `sandbox`
 without `allow-same-origin`. It is not fetched, or not shown where a redirect leads to it; the frame has an empty document in its
-place, `contentDocument` is null, and the element's `load` event fires. The same goes for a document that `frame-src`,
+place, `contentDocument` is null, and the element's `load` event fires. Script sees of its window what
+HTML §7.2.1 lets any origin see; the same holds for a frame that `document.domain` parts from the page. The same goes for a document that `frame-src`,
 `frame-ancestors` or `X-Frame-Options` keeps out. A `sandbox` without `allow-scripts` runs none. A page has at most 256 frames, 16
 deep. `object`, `embed` and `frame` show no document.
 
