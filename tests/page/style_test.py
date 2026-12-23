@@ -88,7 +88,7 @@ def used(page):
 d.style.cssText = 'display: grid; width: 400px; grid-template-columns: [a] 50% [b] repeat(auto-fit, [c] 60px) [d e] minmax(50px, 1fr) [\\\\31 st]; grid-auto-columns: 20px; grid-auto-rows: 30px';
 const s = getComputedStyle(d), r = [s.gridTemplateColumns, s.gridTemplateRows]; d.style.gridTemplateColumns = 'none'; d.style.gridAutoColumns = 'auto'; d.textContent = ''; r.push(s.gridTemplateColumns);
 d.style.gridTemplateColumns = 'repeat(2, 1fr)'; d.style.display = 'none'; r.push(s.gridTemplateColumns); d.remove(); return r; }""",
-              ["20px [a] 200px [b c] 0px [c] 0px [c] 0px [d e] 180px [\\31 st]", "30px", "none", "repeat(2, 1fr)"],
+              ["20px 20px [a] 200px [b c] 0px [c] 0px [d e] 160px [\\31 st]", "30px", "none", "repeat(2, 1fr)"],
               "a grid's tracks are its used ones, the implicit among them, each in px with the names of the lines, and those of its style without a box")
 
 
