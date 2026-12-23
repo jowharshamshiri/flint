@@ -71,6 +71,8 @@ def used(page):
     page.same("() => of('still', 'top', 'left')", ["10%", "auto"], "as the insets of what is not positioned")
     page.same("() => of('tr', 'width')", ["40px"], "and a transform changes none")
     page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
+    page.same("() => { $('abs').style.cssText = 'left: 20.7px; margin-top: 1.23px; width: 33.3px; height: 12.5%'; return of('abs', 'left', 'marginTop', 'width', 'height'); }",
+              ["20.7px", "1.23px", "33.3px", "25px"], "and a length that is used as it was given is told as it was given")
 
 
 def text(page):
