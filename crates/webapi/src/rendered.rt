@@ -1,0 +1,410 @@
+//! An element's text as it is rendered: `innerText`'s getter (HTML §3.2.7, "get the text steps" and "rendered text collection
+//! steps"), over the tree and its computed styles.
+
+use crate::cssom;
+use crate::nodes::done;
+use crate::window::Window;
+use css::text as csstext;
+use dom::node::{Exception, NodeId};
+use js::agent::{Agent, Completion};
+use layout::style::{BoxStyle, Display, Float, Position, Visibility};
+use layout::transform::{self, Language, TextTransform};
+use std::vec::Vec;
+
+/// What an element says of the text in it.
+#[derive(Clone, Drop)]
+struct Around {
+    display: Display,
+    visible: bool,
+    collapse: bool,
+    keep_breaks: bool,
+    transform: TextTransform,
+    language: Language,
+    /// A `select`, of whose content only the options are rendered.
+    choosing: bool,
+    /// SVG content other than text's.
+    drawing: bool,
+}
+
+/// What comes after an element's content.
+#[derive(Clone, Copy)]
+struct After {
+    /// The line breaks that are required there.
+    breaks: usize,
+    /// The box is one character to the text around it, whose white space it does not share.
+    atomic: bool,
+    /// A tab after a cell, or a line break after a row; 0 for neither.
+    mark: u32,
+}
+
+#[derive(Drop)]
+enum Step {
+    Enter(NodeId),
+    Leave(After),
+}
+
+/// The text so far.
+#[derive(Drop)]
+struct Rendering {
+    text: Vec<u32>,
+    how: Vec<TextTransform>,
+    languages: Vec<Language>,
+    /// A collapsible space waits for what follows it on its line.
+    space: Option<(TextTransform, Language)>,
+    /// Nothing is on the line yet.
+    fresh: bool,
+    /// How many line breaks are required before what comes next.
+    breaks: usize,
+}
+
+impl Rendering {
+    fn push(&mut self, c: u32, how: TextTransform, language: Language) {
+        // Those at the start of the text are left out, and so are those at its end, before which nothing comes.
+        if self.text.len() > 0 {
+            for _ in 0..self.breaks {
+                self.add(0x0A, TextTransform::none(), Language::Other);
+            }
+        }
+        self.breaks = 0;
+        self.add(c, how, language);
+    }
+
+    fn add(&mut self, c: u32, how: TextTransform, language: Language) {
+        self.text.push(c);
+        self.how.push(how);
+        self.languages.push(language);
+    }
+
+    /// Puts down the space that waits.
+    fn settle(&mut self) {
+        if let Some((how, language)) = self.space.take() {
+            self.push(0x20, how, language);
+        }
+    }
+
+    /// The line ends here: the white space around its end is none.
+    fn end_line(&mut self) {
+        self.space = None;
+        self.fresh = true;
+    }
+
+    fn require(&mut self, breaks: usize) {
+        if breaks > 0 {
+            self.end_line();
+            self.breaks = self.breaks.max(breaks);
+        }
+    }
+
+    fn write(&mut self, written: &[u16], around: &Around) {
+        let (how, language) = (around.transform, around.language);
+        for &c in &csstext::from_dom(written) {
+            let line = c == 0x0A;
+            if !around.collapse {
+                self.settle();
+                self.push(if c == 0x0D { 0x0A } else { c }, how, language);
+                self.fresh = line;
+            } else if line && around.keep_breaks {
+                self.end_line();
+                self.push(0x0A, how, language);
+            } else if line || c == 0x20 || c == 0x09 || c == 0x0D {
+                if !self.fresh && self.space.is_none() {
+                    self.space = Some((how, language));
+                }
+            } else {
+                self.settle();
+                self.push(c, how, language);
+                self.fresh = false;
+            }
+        }
+    }
+}
+
+/// The elements whose boxes hold no text of the document's.
+const REPLACED: [&[u8]; 9] = [b"input", b"textarea", b"iframe", b"audio", b"video", b"canvas", b"object", b"img", b"embed"];
+/// SVG's elements that are never drawn themselves (SVG 2 §5.5, "never-rendered elements").
+const NEVER_DRAWN: [&[u8]; 12] = [b"clipPath", b"defs", b"desc", b"linearGradient", b"marker", b"mask", b"metadata", b"pattern", b"radialGradient",
+    b"script", b"style", b"title"];
+
+/// Whether an element is an HTML element of one of these names.
+fn is_one(host: &Window, element: NodeId, names: &[&[u8]]) -> bool {
+    match host.nodes.dom.element(element) {
+        Ok(found) => names.iter().any(|name| found.is_html(name)),
+        Err(_) => false,
+    }
+}
+
+/// The style of an element's box, and what it says of its text; `outer` is what is around it.
+#[unconfined]
+fn style_of(host: &mut Window, element: NodeId, outer: Option<&Around>) -> Result<Option<(BoxStyle, Around)>, Exception> {
+    let Some(style) = cssom::computed_style(host, element, None)? else { return Ok(None) };
+    let style = BoxStyle::of(&style);
+    let mut language = outer.map_or(Language::Other, |outer| outer.language);
+    if let Some(tag) = host.nodes.dom.attribute_value(element, b"lang")? {
+        language = transform::language(&csstext::from_dom(&tag));
+    }
+    let choosing = outer.map_or(false, |outer| outer.choosing);
+    let found = host.nodes.dom.element(element)?;
+    let svg = !found.namespace.is_html();
+    let text = svg && (dom::name::is(&found.local, b"text") || dom::name::is(&found.local, b"foreignObject"));
+    let drawing = svg && !text && outer.map_or(true, |outer| outer.drawing || !is_svg_text(host, element));
+    let around = Around {
+        display: style.display,
+        visible: matches!(style.visibility, Visibility::Visible),
+        collapse: style.white_space.collapse,
+        keep_breaks: style.white_space.keep_breaks,
+        transform: style.text_transform,
+        language,
+        choosing: is_one(host, element, &[b"select"]) || (choosing && !is_one(host, element, &[b"option"])),
+        drawing,
+    };
+    Ok(Some((style, around)))
+}
+
+/// Whether an SVG element is in one that shows text.
+fn is_svg_text(host: &Window, element: NodeId) -> bool {
+    let mut at = host.nodes.dom.parent(element).ok().flatten();
+    for _ in 0..host.nodes.dom.capacity() {
+        let Some(node) = at else { return false };
+        let Ok(found) = host.nodes.dom.element(node) else { return false };
+        if found.namespace.is_html() {
+            return false;
+        }
+        if dom::name::is(&found.local, b"text") {
+            return true;
+        }
+        at = host.nodes.dom.parent(node).ok().flatten();
+    }
+    false
+}
+
+/// Whether a `details` element that is not open hides this child of it: all but its first `summary` are.
+fn is_folded(host: &Window, element: NodeId, child: NodeId) -> Result<bool, Exception> {
+    if !is_one(host, element, &[b"details"]) || host.nodes.dom.attribute_value(element, b"open")?.is_some() {
+        return Ok(false);
+    }
+    for &other in host.nodes.dom.children(element)? {
+        if is_one(host, other, &[b"summary"]) {
+            return Ok(other != child);
+        }
+    }
+    Ok(true)
+}
+
+/// The elements around an element, itself first, if it is rendered: it and each of them have a box, or only content, that shows what is
+/// in it.
+#[unconfined]
+fn rendered_in(host: &mut Window, element: NodeId) -> Result<Option<Vec<NodeId>>, Exception> {
+    let mut at = Some(element);
+    let mut chain: Vec<NodeId> = Vec::new();
+    for _ in 0..host.nodes.dom.capacity() {
+        let Some(node) = at else { break };
+        if !host.nodes.dom.node(node)?.is_element() {
+            break;
+        }
+        let Some((style, _)) = style_of(host, node, None)? else { return Ok(None) };
+        if matches!(style.display, Display::None) {
+            return Ok(None);
+        }
+        if let Some(&child) = chain.last() {
+            if is_one(host, node, &REPLACED) || is_folded(host, node, child)? {
+                return Ok(None);
+            }
+        }
+        chain.push(node);
+        at = host.nodes.dom.parent(node)?;
+    }
+    Ok(Some(chain))
+}
+
+/// The display of the next sibling of `node` that is an element with a box, and which it is.
+#[unconfined]
+fn next_box(host: &mut Window, node: NodeId) -> Result<Option<(NodeId, Display)>, Exception> {
+    let mut at = host.nodes.dom.next_sibling(node)?;
+    for _ in 0..host.nodes.dom.capacity() {
+        let Some(next) = at else { break };
+        if host.nodes.dom.node(next)?.is_element() {
+            if let Some((style, _)) = style_of(host, next, None)? {
+                if !matches!(style.display, Display::None) {
+                    return Ok(Some((next, style.display)));
+                }
+            }
+        }
+        at = host.nodes.dom.next_sibling(next)?;
+    }
+    Ok(None)
+}
+
+/// Whether another row of its table comes after a row: beside it, or in a later group than its own.
+#[unconfined]
+fn has_later_row(host: &mut Window, row: NodeId) -> Result<bool, Exception> {
+    let mut at = row;
+    for _ in 0..host.nodes.dom.capacity() {
+        let Some((next, display)) = next_box(host, at)? else { break };
+        if matches!(display, Display::TableRow) {
+            return Ok(true);
+        }
+        at = next;
+    }
+    let Some(group) = host.nodes.dom.parent(row)? else { return Ok(false) };
+    match style_of(host, group, None)? {
+        Some((style, _)) if style.display.is_row_group() => {}
+        _ => return Ok(false),
+    }
+    let mut at = group;
+    for _ in 0..host.nodes.dom.capacity() {
+        let Some((next, display)) = next_box(host, at)? else { break };
+        if matches!(display, Display::TableRow) {
+            return Ok(true);
+        }
+        if display.is_row_group() {
+            let children = host.nodes.dom.children(next)?.clone();
+            for child in children {
+                if host.nodes.dom.node(child)?.is_element() {
+                    if let Some((style, _)) = style_of(host, child, None)? {
+                        if matches!(style.display, Display::TableRow) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        at = next;
+    }
+    Ok(false)
+}
+
+/// What an element puts around its content.
+#[unconfined]
+fn edges(host: &mut Window, element: NodeId, style: &BoxStyle, outer: &Around, visible: bool) -> Result<(usize, After), Exception> {
+    let option = is_one(host, element, &[b"option", b"optgroup"]);
+    let flows = matches!(style.float, Float::None) && !matches!(style.position, Position::Absolute | Position::Fixed);
+    // A flex or grid container's children are block-level (CSS Flexbox 1 §4, CSS Grid 1 §6).
+    let item = matches!(outer.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+    let block = option || !flows || item || style.display.is_block_level() || matches!(style.display, Display::TableCaption);
+    let paragraph = is_one(host, element, &[b"p"]);
+    let mut after = After { breaks: 0, atomic: false, mark: 0 };
+    if matches!(style.display, Display::Contents) {
+        return Ok((0, after));
+    }
+    after.atomic = !block && (is_one(host, element, &[b"select"]) || is_one(host, element, &REPLACED)
+        || matches!(style.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid));
+    if visible {
+        after.breaks = if paragraph { 2 } else if block { 1 } else { 0 };
+        if !block && matches!(style.display, Display::TableCell) {
+            if let Some((_, Display::TableCell)) = next_box(host, element)? {
+                after.mark = 0x09;
+            }
+        } else if !block && matches!(style.display, Display::TableRow) && has_later_row(host, element)? {
+            after.mark = 0x0A;
+        }
+    }
+    Ok((after.breaks, after))
+}
+
+/// `innerText` of an element: its rendered text, or its text content if it is not rendered.
+#[unconfined]
+pub fn inner_text(agent: &mut Agent<Window>, element: NodeId) -> Completion<Vec<u16>> {
+    agent.charge((agent.host.nodes.dom.capacity() as u64 / 64).saturating_add(1))?;
+    let Some(chain) = done!(agent, rendered_in(&mut agent.host, element)) else {
+        return Ok(done!(agent, agent.host.nodes.dom.descendant_text_content(element)));
+    };
+    if is_one(&agent.host, element, &REPLACED) {
+        return Ok(Vec::new());
+    }
+    let mut outer: Option<Around> = None;
+    // The language is that of the nearest `lang`.
+    for &ancestor in chain.iter().skip(1).rev() {
+        outer = done!(agent, style_of(&mut agent.host, ancestor, outer.as_ref())).map(|found| found.1);
+    }
+    if let Some(outer) = &mut outer {
+        outer.choosing = false;
+    }
+    let Some((_, own)) = done!(agent, style_of(&mut agent.host, element, outer.as_ref())) else { return Ok(Vec::new()) };
+    let mut out = Rendering { text: Vec::new(), how: Vec::new(), languages: Vec::new(), space: None, fresh: true, breaks: 0 };
+    let mut around: Vec<Around> = Vec::new();
+    around.push(own);
+    let mut steps: Vec<Step> = Vec::new();
+    let children = done!(agent, shown_children(&agent.host, element));
+    steps.extend(children.iter().rev().map(|&child| Step::Enter(child)));
+    while let Some(step) = steps.pop() {
+        agent.charge(1)?;
+        let node = match step {
+            Step::Enter(node) => node,
+            Step::Leave(after) => {
+                around.pop();
+                if after.atomic {
+                    out.space = None;
+                    out.fresh = false;
+                }
+                if after.mark != 0 {
+                    out.end_line();
+                    out.push(after.mark, TextTransform::none(), Language::Other);
+                }
+                out.require(after.breaks);
+                continue;
+            }
+        };
+        let Some(outer) = around.last() else { break };
+        let kept = done!(agent, agent.host.nodes.dom.node(node));
+        if !kept.is_element() {
+            // White space between a table's parts makes no box.
+            let part = matches!(outer.display, Display::Table | Display::InlineTable | Display::TableRow) || outer.display.is_row_group();
+            if !kept.is_text() || !outer.visible || outer.choosing || outer.drawing {
+                continue;
+            }
+            let written: Vec<u16> = kept.data().map_or(Vec::new(), |data| data.to_vec());
+            if !part || !written.iter().all(|&unit| dom::name::is_ascii_whitespace(unit)) {
+                agent.charge((written.len() as u64 / 64).saturating_add(1))?;
+                out.write(&written, outer);
+            }
+            continue;
+        }
+        let outer = outer.clone();
+        let option = is_one(&agent.host, node, &[b"option", b"optgroup"]);
+        if done!(agent, is_never_drawn(&agent.host, node)) {
+            continue;
+        }
+        let Some((style, own)) = done!(agent, style_of(&mut agent.host, node, Some(&outer))) else { continue };
+        if matches!(style.display, Display::None) && !(option && outer.choosing) {
+            continue;
+        }
+        if is_one(&agent.host, node, &[b"br"]) {
+            if own.visible {
+                out.end_line();
+                out.push(0x0A, TextTransform::none(), Language::Other);
+            }
+            continue;
+        }
+        let (before, after) = done!(agent, edges(&mut agent.host, node, &style, &outer, own.visible && (option || !outer.choosing)));
+        out.require(before);
+        if after.atomic {
+            out.settle();
+            out.fresh = true;
+        }
+        // What a noscript element has is not parsed where script runs.
+        let children = if is_one(&agent.host, node, &REPLACED) || is_one(&agent.host, node, &[b"noscript"]) { Vec::new() } else { done!(agent, shown_children(&agent.host, node)) };
+        around.push(own);
+        steps.push(Step::Leave(after));
+        steps.extend(children.iter().rev().map(|&child| Step::Enter(child)));
+    }
+    let plain: Vec<bool> = out.text.iter().map(|_| false).collect();
+    let shaped = transform::apply(&out.text, &out.how, &out.languages, &plain, &plain);
+    Ok(csstext::to_dom(&shaped.text))
+}
+
+/// The children of an element but those that a `details` hides.
+fn shown_children(host: &Window, element: NodeId) -> Result<Vec<NodeId>, Exception> {
+    let mut out: Vec<NodeId> = Vec::new();
+    for &child in host.nodes.dom.children(element)? {
+        if !is_folded(host, element, child)? {
+            out.push(child);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an element is one of SVG's that are only referred to.
+fn is_never_drawn(host: &Window, element: NodeId) -> Result<bool, Exception> {
+    let found = host.nodes.dom.element(element)?;
+    Ok(!found.namespace.is_html() && NEVER_DRAWN.iter().any(|name| dom::name::is(&found.local, name)))
+}

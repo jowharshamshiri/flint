@@ -25,6 +25,11 @@ body { margin: 0; width: 800px } #a { width: 50%; height: auto; padding: 5% 10px
 </style><div id=a><i id=in>text</i></div><div id=b></div><div id=rel><div id=abs></div></div><div id=rel2>r</div><div id=fix></div><div id=sticky></div>
 <div id=none></div><div id=still>s</div><div id=tr>t</div>
 <script>const $ = id => document.getElementById(id); const of = (id, ...names) => names.map(n => getComputedStyle($(id))[n]);</script>""",
+    "/text": """<!doctype html><style>.u { text-transform: uppercase } .v { visibility: hidden } .n { display: none } .i { display: inline-block }</style>
+<div id=a>  one <b> two</b><br> three<span class=n>gone</span><span class=v>hid<i style="visibility: visible">seen</i></span><p>four</p>five <img width=1 height=1> six</div>
+<table id=t><tr><td>a<td>b<tr><td>c<td>d</table><div id=w class=n>  as   it is </div><pre id=p>x  y
+z</pre><div id=m>a<div></div><span class=i> in </span><span class=u>straße</span></div><details id=d><summary>sum</summary>more</details>
+<select id=s><option>one<option>two</select>""",
     "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
 @media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
 <script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
@@ -62,6 +67,15 @@ def used(page):
     page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
 
 
+def text(page):
+    page.flint.ask("navigate", url=page.origin + "/text")
+    for name, wanted, what in [("a", "one two\nthreeseen\n\nfour\n\nfive  six", "innerText has what is seen, its white space collapsed and its lines as blocks make them"),
+                               ("t", "a\tb\nc\td", "a table's cells and rows are apart"), ("w", "  as   it is ", "what is not rendered has its text as it is"),
+                               ("p", "x  y\nz", "white space that is kept is"), ("m", "a\ninSTRASSE", "text is transformed"), ("d", "sum", "closed details show their summary"),
+                               ("s", "one\ntwo", "a select has its options")]:
+        page.same("() => document.getElementById('%s').innerText" % name, wanted, what)
+
+
 def rules(page):
     page.flint.ask("navigate", url=page.origin + "/rules")
     page.same("() => [...rules].map(r => r.constructor.name)", ["CSSNamespaceRule", "CSSLayerStatementRule", "CSSMediaRule", "CSSSupportsRule", "CSSLayerBlockRule"],
@@ -82,7 +96,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, rules]:
+        for part in [used, text, rules]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

@@ -708,8 +708,9 @@ page's scripts. It keeps 118 interfaces:
   `URLSearchParams`, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, `Headers`, `Request`, `Response`,
   `XMLHttpRequest` and its event targets, `ProgressEvent`, `DOMException` and `QuotaExceededError`.
 
-`innerText` gives an element's descendant text, as the HTML Standard says of an element that is not being rendered: no
-element has a box before the page worker lays the page out. Setting it needs none.
+`innerText` gives the text of an element that is rendered as it is (HTML §3.2.7): white space collapsed, hidden text left out, line
+breaks where blocks, `br` and rows are, and tabs between cells. Text that `::first-line` or `::first-letter` changes is as it is without
+them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer` and
