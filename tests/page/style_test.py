@@ -97,6 +97,13 @@ def motion(page):
     page.same("() => { const e = new AnimationEvent('x', { animationName: 'n', elapsedTime: 1.5 }); return [e.animationName, e.elapsedTime, e.pseudoElement]; }", ["n", 1.5, ""], "script makes the events")
 
 
+    page.flint.ask("navigate", url=page.origin + "/rules")
+    page.same("""async () => { const e = document.createElement('p'); document.body.append(e); getComputedStyle(e).color; const ran = [];
+        const end = new Promise(r => { e.ontransitionrun = () => ran.push('run'); e.ontransitionend = r; setTimeout(r, 1000); });
+        e.style.color = 'rgb(0, 200, 0)'; e.style.transition = 'color 40ms'; await end; return ran; }""", ["run"],
+              "the first transition of a page starts from what was shown before it was declared")
+
+
 def rules(page):
     page.flint.ask("navigate", url=page.origin + "/rules")
     page.same("() => [...rules].map(r => r.constructor.name)", ["CSSNamespaceRule", "CSSLayerStatementRule", "CSSMediaRule", "CSSSupportsRule", "CSSLayerBlockRule"],
