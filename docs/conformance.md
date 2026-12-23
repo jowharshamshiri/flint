@@ -218,8 +218,43 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
 | `streams` | the same | `streamHTML` and its kin, which return a WritableStream |
 | `trusted-types` | F04, F07, F08 | Trusted Types |
-| `input-events-outside-profile` | F12: keyboard/pointer/mouse/input/change/submit events | Touch and wheel events |
+| `input-events-outside-profile` | F12: keyboard/pointer/mouse/input/change/submit events | Touch, wheel, composition, drag and device events, and pointer actions that no command of §8.2 has: a button held between two commands, a pointer that only moves |
 | `layout-outside-profile` | F07, F10 | CSS scroll snapping, VisualViewport |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
+| `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
+| `over-budget` | §11: 10 million steps a task | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries |
+| `structured-clone` | F07: APIs outside profile absent | postMessage, MessageChannel, MessageEvent, and pages that hear of their frames by messages |
+| `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
+| `navigation-api` | the same | `window.navigation` |
+| `resource-timing` | F06: performance.now | `performance.getEntriesByName` |
+| `file-reading` | F07: Blob | FileReader |
+| `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
+| `page-events` | F12's list of events | BeforeUnloadEvent |
+| `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
+| `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
+| `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `javascript-urls` | F14: no javascript: top-level navigation | A link of the page to a `javascript:` URL |
+| `embedded-objects` | F14's frames | The obsolete `frame` element, which shows no document |
+| `media-elements` | §2 Excluded: audio/video playback | `audio`, `video` and `track` |
+| `svg-outside-profile` | F11: SVG basic shapes | `relList` of the `a` element of SVG and of MathML |
+| `selectors-outside-profile` | F09's list of selectors | `:lang()`, `:invalid`, `::first-line`, `::first-letter` |
+| `at-rules-outside-profile` | F09's list of features | @container |
+| `properties-outside-profile` | F10, F11 | `content-visibility` |
+| `test-harness-actions` | §2 Excluded: accessibility platform bridges | A subtest that asks its driver for an element's computed role |
+
+The cases and subtests that `contradicts-frozen-standard` takes out:
+
+| Case | Frozen text | What the case expects | What the standard gives |
+|---|---|---|---|
+| `/dom/events/Event-dispatch-throwing-multiple-globals.html` | DOM, "inner invoke": "If listenerGlobal is a Window object, then set listenerGlobal's current event to currentEvent" | `window.event` to be the event still, after an `await`, when its listeners have returned | undefined |
+| `/dom/nodes/Document-insertion-mutated-in-unload.https.html`, `ParentNode-replaceChildren-mutated-in-unload.https.html` and `crashtests/multiple-append-mutated-in-unload.https.html` beside it | HTML, "The iframe element": the removing steps "destroy a child navigable", and "This happens without any unload events firing (the element's content document is destroyed, not unloaded)" | the `unload` event of an iframe's document as script removes the iframe | no event |
+| `/dom/nodes/insertion-removing-steps/script-does-not-run-on-child-removal.window.html` | HTML, "The script element": the children changed steps "Run the script HTML element post-connection steps", whatever changed; DOM, "remove", runs them | a script that has not run yet not to run when a child of it is removed | it runs |
+| `/dom/events/Event-dispatch-single-activation-behavior.html`, 8 subtests | HTML, "Form submission algorithm": `submit` is fired with bubbles true, and `reset` too | only the inner form of two that submit, or two that reset, to hear the event | it bubbles to the form around |
+| `/dom/nodes/ParentNode-querySelector-escapes.html`, 2 subtests | CSS Syntax 3, "non-ASCII ident code point", names the code points: U+00A0 and U+2003 are not among them | `#` and one of the two to be a selector | it is none |
+| `/dom/nodes/ParentNode-querySelector-All.html`, `:empty` | Selectors 4, "The :empty pseudo-class": an element with white space alone is empty | such an element not to match | it matches |
+| `/dom/nodes/moveBefore/select-option-optgroup.html`, 1 subtest | HTML, "The select element", the selectedness setting algorithm keeps the last selected option | the first of two that are selected to stay so | the last does |
+| `/dom/nodes/processing-instruction-attributes.html`, 96 subtests | DOM, `setAttribute`: "If name is not a valid attribute local name, then throw an InvalidCharacterError". It asks nothing of the value | an error for a value with a control character, and for names such as `$`, `-` or `0` | those are valid names, and any value is taken |
+| that case's two of U+0000, and three of `/html/syntax/parsing/processing-instruction-parsing.html` | HTML, "Processing instruction data state": "Anything else: Append the current input character to the current processing instruction token's data" | U+FFFD in the place of U+0000 | U+0000 |
 
 ## WPT: CSS parsing, selectors and cascade
 
@@ -273,8 +308,29 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `cross-origin-documents` | §2 Excluded; F14 | Documents and style sheets of another origin |
 | `superseded-by-standards` | §3 D09: standards frozen in deps.lock specify behaviour | Cases a frozen standard contradicts, each named by a `superseded` rule; css.json has none |
 | `reference-cannot-match` | §14: suite-native harnesses, expected outputs unmodified | Reftests whose linked reference cannot match them, each named by an `unmatchable` rule; css.json has none |
-| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases whose expectation a frozen standard's normative text contradicts, each named by a `contradicts_frozen` rule; css.json has none |
-| `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | `css-variables/vars-font-shorthand-001`, which passes only with a default serif whose 16px space is a whole pixel (Times New Roman's 0.25 em): Noto Serif's 0.2598 em space puts its inline-blocks at fractional x, where each snapped background shows a column of red beside the antialiased edge of the glyph covering it |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
+| `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | `css-variables/vars-font-shorthand-001`, which passes only with a default serif whose 16px space is a whole pixel (Times New Roman's 0.25 em): Noto Serif's 0.2598 em space puts its inline-blocks at fractional x, where each snapped background shows a column of red beside the antialiased edge of the glyph covering it; and one subtest of `variable-presentation-attribute`, which expects the default font to be called Times New Roman |
+| `document-open` | F03: document.write for active synchronous parser scripts only | Writes into a document that no parser reads |
+| `domparser-xmlserializer` | F07: APIs outside profile absent | DOMParser |
+| `structured-clone` | the same | postMessage |
+| `font-loading` | the same | `document.fonts` |
+| `input-events-outside-profile` | F12's list of events; §8.2 | A pointer that only moves |
+| `layout-outside-profile` | F10 | A `meta` element of the name `viewport` |
+| `over-budget` | §11: 100,000 CSS rules | `css-cascade/tons-of-declarations-crash`, which makes 131,072 rules; the page ends with RESOURCE_LIMIT |
+
+The cases and subtests that `contradicts-frozen-standard` takes out:
+
+| Case | Frozen text | What the case expects | What the standard gives |
+|---|---|---|---|
+| `/css/cssom/HTMLLinkElement-load-event.html` | HTML, "Fetching and processing a resource from a link element", which goes in parallel; Fetch, "scheme fetch", for a `data:` URL too | the sheet of a link that a script writes in `document.styleSheets` as soon as `document.write` returns | the sheet comes in a task of its own, after that script |
+| `/css/cssom/getComputedStyle-realm.html` | CSSOM: "[NewObject] CSSStyleProperties getComputedStyle(...)" | `CSSStyleDeclaration.prototype` as the prototype of a computed style | `CSSStyleProperties.prototype` |
+| `/css/css-syntax/non-ascii-codepoints.html`, the error in which it ends | ECMA-262: `[a, b][c, d]`, with no semicolon between, reads a property | no error of its own script. Its 15 subtests pass | a TypeError |
+| `/css/cssom/css-style-attr-decl-block.html`, 1 subtest | CSS Values 4, "style resource base URL": the "relevant settings object's API base URL" | a style attribute's `url()` to keep the base URL it was set under | the new base URL |
+| `/css/cssom/cssstyledeclaration-csstext.html`, 1 subtest | CSSOM, "serialize a CSS declaration block": a declaration between counts if it has "a different mapping logic"; CSS Logical 1 has two, flow-relative and physical | `margin-block` between two of `margin-inline` to keep them apart | both are flow-relative |
+| `/css/cssom/getComputedStyle-insets-sticky.html`, 72 subtests | CSS Positioned Layout 3: "For sticky positioned boxes, the inset is instead relative to the relevant scrollport's size" | percentages of the containing block | percentages of the scrollport |
+| `/css/selectors/parsing/parse-is-where.html`, `:is(,,,)` and `:where(,,,)` | Selectors 4, forgiving selector lists: "Remove all failure items from selector list" | the commas serialized | nothing is left between the brackets |
+| `/css/css-variables/variable-reference-name-substitution-attr-taint.html`, 1 subtest | CSS Images 4, "Serialization": "omitting components when possible without changing the meaning"; 1x is the default | `1dppx` in an `image-set()` | none |
+| `/css/css-variables/variable-presentation-attribute.html`, `fill`, `stroke`, `stop-color` and `pointer-events` | CSS Color 4 serializes a color that is computed as `rgb()`; SVG 2: `stroke` is `none` and `stop-color` black at first, `pointer-events` is `auto` | `black`, nothing, nothing and `visiblePainted` | `rgb(0, 0, 0)`, `none`, `rgb(0, 0, 0)` and `auto` |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -593,7 +649,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-5,814 cases: 1,923 included (1,368 at `webapi`, 555 at `page`), 3,891 excluded; 281 included cases are partial.
+5,814 cases: 1,642 included (1,368 at `webapi`, 274 at `page`), 4,172 excluded; 157 included cases are partial.
 
 ### Where a case runs
 
@@ -784,6 +840,15 @@ scripts make none).
 | `image-formats` | §5: libpng, libjpeg-turbo | A case that waits for GIF images to load |
 | `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
 | `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
+| `ancestor-origins` | F07: APIs outside profile absent | `Location.ancestorOrigins` |
+| `reporting` | F08's directives; F07: APIs outside profile absent | Cases that learn of a violation by a report, over the network or by ReportingObserver |
+| `navigation-api` | F07: APIs outside profile absent | `window.navigation` |
+| `font-loading` | the same | `document.fonts` |
+| `cssom-view` | the same | `matchMedia` |
+| `embedded-objects` | F14's frames | A document in an `object` element |
+| `forms-outside-profile` | F12's list of input types | An input of the type `image` |
+| `dialogs-and-print` | §2 Excluded: printing | `print`, `alert` and their kin |
+| `url-credentials` | §12 S02: no URL userinfo | A fetch from a URL with a user name and a password |
 
 `contradicts-the-standard` sets aside three subtests of
 `/content-security-policy/style-src/inline-style-allowed-while-cloning-objects.sub.html`, whose policy is
@@ -825,6 +890,25 @@ It sets aside, where the pinned text says otherwise:
 - The two `consume-empty` cases of `/fetch/api/`, the subtest that expects an empty FormData's body to be empty text. The
   `multipart/form-data` encoding ends with its closing boundary.
 
+- `/cookies/attributes/attributes-ctl.sub.html`, one that expects a cookie whose attribute is `Secure` and a tab to be set by a page of
+  plain http. RFC 6265bis has white space around an attribute's name removed, and a Secure cookie refused there.
+- `/html/semantics/scripting-1/the-script-element/module/dynamic-import/string-compilation-other-document.html`, four that expect
+  `import()` in code that another window's `eval` or handler compiled to resolve in that window. HTML's HostLoadImportedModule takes the
+  referencing script's settings object, which is the page's.
+- `/html/semantics/scripting-1/the-template-element/template-for/template-for-multiple-cases.html`, those that cut the markup into pieces of
+  a whole number of characters and lose the rest: the last characters, `</template>`'s among them, are never parsed, and only that end tag
+  takes a patch's markers away. Its "Unclosed element in template content with only start" expects text that, by the case's own first
+  scenario, the patch deletes.
+
+It leaves out, each by a `contradicts_frozen` rule:
+
+- `option.html` and `textarea.html` of `/fetch/security/dangling-markup/`: they expect a form not to be sent for a control whose markup does
+  not end. HTML's form submission algorithm has no such step.
+- `template-for-invokes-pagehide-with-end.html` and `-without-end.html` of `template-for/`: they expect `pagehide` as an iframe is removed. HTML:
+  "This happens without any unload events firing (the element's content document is destroyed, not unloaded)".
+- `/xhr/open-url-multi-window-4.htm`: it expects an `error` event of a request whose window went with its iframe. HTML, aborting a document,
+  has the fetch canceled, "discarding any tasks queued for them".
+
 Flint goes beyond the pinned HTML Standard in one check. A script element whose module is in the module map already gets it from there,
 with no fetch and so, by the standard's text, no check of the page's policy: a `modulepreload` link, whose request counts as "not
 parser-inserted", would let a parser-inserted script past `strict-dynamic`. Flint checks such an element against the policy as if it
@@ -834,7 +918,10 @@ and `script-src-strict_dynamic_modulepreload_integrity_mismatch.html` of `/conte
 `either-outcome` also leaves out `/fetch/http-cache/partial.any.html` and `post-patch.any.html`: RFC 9111 lets a cache store a
 partial response (§3.3) or the content that answers a POST (§9.3.3 of RFC 9110) and asks none to. It leaves out
 `history_pushstate_too_many_calls.optional.html` and `history_replacestate_too_many_calls.optional.html` too, which want a limit on how
-often a page may call them: the HTML Standard allows one and asks for none. And it sets aside the three subtests of
+often a page may call them: the HTML Standard allows one and asks for none; and `location_replace_session_history.html`, which waits for a page
+kept for the history to show again: HTML leaves it to the user agent to keep one. Three subtests each of the two `_ordering` cases of that limit,
+which tell what comes before it, go with it, and one of `/cookies/value/value.html`, a cookie with an LF inside, whose response the network helper
+rejects, as RFC 9110 §5.5 allows. And it sets aside the three subtests of
 `/fetch/h1-parsing/status-code.window.html` that take a status of one or two digits, which RFC 9112 §4 calls no status code.
 
 `either-outcome` sets aside four subtests of the same `ignore-content-type.any.html`, whose Content-Type has a CR or an LF
