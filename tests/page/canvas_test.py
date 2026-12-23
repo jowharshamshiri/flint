@@ -51,6 +51,8 @@ def state(page):
         return [set, c.fillStyle, c.lineWidth, c.lineCap, c.font, c.getLineDash()]; }""",
               [["rgba(255, 0, 0, 0.5)", "#00ff00", 2.5, 1, "round", "italic 700 32px Unknown, serif", [1, 2, 3, 1, 2, 3]], "#000000", 1, "butt", "10px sans-serif", []],
               "what it takes is kept, what it does not is ignored, and save and restore keep it all")
+    page.same("""() => { $('c').width = 0; c.lineWidth = 3; c.save(); c.lineWidth = 5; c.fillStyle = '#f00'; const set = c.lineWidth; c.restore(); const back = [c.lineWidth, c.fillStyle]; c.restore();
+        fresh(); return [set, back]; }""", [5, [3, "#000000"]], "and so they do for a canvas without a pixel")
     page.same("() => { $('c').style.color = 'rgb(1, 2, 3)'; c.fillStyle = 'currentcolor'; return c.fillStyle; }", "#010203", "currentcolor is the element's own")
     page.same("() => { c.fillRect(0, 0, 9, 9); c.scale(2, 2); $('c').height = 50; c.fillRect(0, 0, 1, 1); return [at(0, 0), at(1, 1), $('c').width, c.fillStyle]; }",
               ["0,0,0,255", "0,0,0,0", 100, "#000000"], "setting a size, the same one too, begins anew")
