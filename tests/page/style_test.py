@@ -76,6 +76,9 @@ def used(page):
     page.same("() => of('none', 'width', 'marginLeft')", ["50%", "10%"], "what is not rendered has computed values")
     page.same("() => of('still', 'top', 'left')", ["10%", "auto"], "as the insets of what is not positioned")
     page.same("() => of('tr', 'width')", ["40px"], "and a transform changes none")
+    page.same("""() => { const t = $('tr'); t.style.cssText = 'box-sizing: border-box; height: 20px; padding: 0'; return ['scale(2)', 'none', 'translate(50%, 10px) rotate(90deg)', 'skewX(45deg) matrix(1, 0, 0, 1, 3, 4)', 'scale(0.5) translate(3px)']
+        .map(v => { t.style.transform = v; return getComputedStyle(t).transform; }); }""",
+              ["matrix(2, 0, 0, 2, 0, 0)", "none", "matrix(0, 1, -1, 0, 20, 10)", "matrix(1, 0, 1, 1, 7, 4)", "matrix(0.5, 0, 0, 0.5, 1.5, 0)"], "a computed transform is one matrix")
     page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
     page.same("() => { $('abs').style.cssText = 'left: 20.7px; margin-top: 1.23px; width: 33.3px; height: 12.5%'; return of('abs', 'left', 'marginTop', 'width', 'height'); }",
               ["20.7px", "1.23px", "33.3px", "25px"], "and a length that is used as it was given is told as it was given")
@@ -183,13 +186,20 @@ def many(page):
     check(isinstance(flint.ask("navigate", url=page.origin + "/rules"), dict), "and the session shows the next page")
 
 
+def alternate(page):
+    page.flint.ask("navigate", url=page.origin + "/rules")
+    page.same("""() => { document.head.insertAdjacentHTML('beforeend', '<style title=one>p { top: 1px }</style><style title=two>p { top: 2px }</style>'); const p = document.body.appendChild(document.createElement('p'));
+        const m = document.createElement('meta'); m.httpEquiv = 'default-style'; m.content = 'two'; const before = getComputedStyle(p).top; document.head.append(m); return [before, getComputedStyle(p).top]; }""",
+              ["1px", "2px"], "a meta default-style names the sheets that count from then on")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, sheets, many]:
+        for part in [used, text, long, motion, rules, sheets, alternate, many]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
