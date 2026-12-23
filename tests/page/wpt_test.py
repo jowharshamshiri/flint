@@ -320,6 +320,8 @@ def report_of(session, url, limit):
             return json.loads(seen["report"])
         else:
             serve_request(session, seen)
+            # The page goes on at once, and may soon ask again.
+            pause = 0.01
     return None
 
 
