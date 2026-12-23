@@ -8,15 +8,17 @@
 //! whose sheet it is.
 
 use crate::collections::{self, List};
+use crate::events::member_value;
 use crate::exception;
 use crate::geometry;
 use crate::input;
 use crate::interfaces::*;
 use crate::nodes::{self, done, node_of};
 use crate::realm::{GET_PROPERTY, Interfaces, SET_PROPERTY};
-use crate::reflect::base;
+use crate::reflect::{base, base_url};
 use crate::resources;
 use crate::text as units;
+use crate::things::scalar;
 use crate::view::Measures;
 use crate::window::{Window, text};
 use css::computed::{self, NoLayout, Style};
@@ -40,10 +42,10 @@ use js::builtins::argument;
 use js::heap::Roots;
 use js::number::to_uint32;
 use js::property::{Property, Slot};
-use js::value::{Ref, Value, from_u32};
+use js::value::{Ref, Value, from_i64, from_u32, from_u64};
 use policy::referrer::Policy;
 use policy::url::{self, Url};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::vec::Vec;
 
 /// The bits of a rule's handle that hold its place in its sheet; the sheet's number is above them.
@@ -71,6 +73,8 @@ pub struct PageSheet {
     asked: Vec<usize>,
     object: Option<Ref>,
     rules: HashMap<usize, Ref>,
+    /// `replace` is under way: no rule is script's to change until it is done.
+    replacing: bool,
 }
 
 /// Whose declarations a CSSStyleDeclaration holds.
@@ -98,6 +102,8 @@ pub struct Styles {
     /// The address and the referrer policy of the sheet that each URL is loaded by; the document's own are not here.
     loaders: HashMap<Vec<u8>, (Url, Policy)>,
     adopted_array: Value,
+    /// The sheets that `replace` was called on, each with its new text and the promise.
+    pub replacements: VecDeque<(u64, Vec<u16>, Value)>,
     /// The title of the sheets that count of those that have one: the first that came and is no alternate has it ("preferred CSS style
     /// sheet set name", CSSOM §6.2.4).
     preferred: Vec<u16>,
@@ -146,6 +152,7 @@ impl Styles {
             adopted: Vec::new(),
             loaders: HashMap::new(),
             adopted_array: Value::Undefined,
+            replacements: VecDeque::new(),
             preferred: Vec::new(),
             computer: None,
             changes: 0,
@@ -183,6 +190,7 @@ impl Styles {
             asked: Vec::new(),
             object: None,
             rules: HashMap::new(),
+            replacing: false,
         });
         number
     }
@@ -310,6 +318,9 @@ impl Styles {
     /// The collector's links between a sheet's object and those of its element, its rules and the sheets it imported.
     pub fn trace(&self, objects: &[Option<Ref>], out: &mut Roots) {
         out.values.push(self.adopted_array);
+        for (_, _, promise) in &self.replacements {
+            out.values.push(*promise);
+        }
         for (_, entry) in &self.sheets {
             let Some(hub) = entry.object else { continue };
             if let Some(owner) = entry.owner {
@@ -698,7 +709,7 @@ fn block_of(host: &Window, of: Declarations) -> Result<Block, Exception> {
     Ok(match of {
         Declarations::Inline(element) => style_attribute(&host.nodes.dom, element, quirks(host)?)?,
         Declarations::Rule(number, rule) => match host.styles.sheets.get(&number).and_then(|entry| entry.sheet.rules.get(rule)) {
-            Some(Rule::Style { block, .. }) => block.clone(),
+            Some(Rule::Style { block, .. } | Rule::Keyframe { block, .. }) => block.clone(),
             _ => Block::new(),
         },
         Declarations::Computed(..) | Declarations::Nothing => Block::new(),
@@ -716,7 +727,7 @@ fn put_block(host: &mut Window, of: Declarations, block: Block) -> Result<(), Ex
         }
         Declarations::Rule(number, rule) => {
             if let Some(entry) = host.styles.sheets.get_mut(&number) {
-                if let Some(Rule::Style { block: kept, .. }) = entry.sheet.rules.get_mut(rule) {
+                if let Some(Rule::Style { block: kept, .. } | Rule::Keyframe { block: kept, .. }) = entry.sheet.rules.get_mut(rule) {
                     *kept = block;
                 }
             }
@@ -975,10 +986,8 @@ pub fn sheet_object(agent: &mut Agent<Window>, number: u64) -> Completion<Value>
     Ok(made)
 }
 
-/// The style sheet that a CSS module exports (HTML §8.1.4.2 "create a CSS module script"): one of no element, whose `@import` rules
-/// are dropped (CSSOM §6.1.2 "synchronously replace the rules").
-#[unconfined]
-pub fn module_sheet(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Completion<Value> {
+/// A sheet of this text, whose `@import` rules are dropped (CSSOM §6.1.2 "synchronously replace the rules").
+fn without_imports(source: &[u16]) -> Sheet {
     let mut sheet = Sheet::parse_dom(source, sheet::Origin::Author, false);
     let mut top: Vec<usize> = Vec::new();
     for &rule in &sheet.top {
@@ -988,7 +997,101 @@ pub fn module_sheet(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Co
         }
     }
     sheet.top = top;
+    sheet
+}
+
+/// `new CSSStyleSheet(options)` (CSSOM §6.1.2).
+#[unconfined]
+fn make_sheet(agent: &mut Agent<Window>, options: Value, budget: u32) -> Completion<Value> {
+    let document = agent.host.nodes.document;
+    let mut base = base_url(agent, document)?;
+    // The members in the order of their names (Web IDL §3.2.17).
+    let given = member_value(agent, options, b"baseURL", budget)?;
+    if !given.is_nullish() {
+        let written = units::utf8(&text(agent, given, budget)?);
+        match url::parse(&written, Some(&base)) {
+            Ok(parsed) => base = parsed,
+            Err(_) => return Err(exception::throw(agent, b"NotAllowedError", b"The sheet's base URL does not parse")),
+        }
+    }
+    let disabled = member_value(agent, options, b"disabled", budget)?;
+    let disabled = js::convert::to_boolean(&agent.heap, disabled);
+    let media = member_value(agent, options, b"media", budget)?;
+    let media = if media == Value::Undefined {
+        MediaList::empty()
+    } else {
+        // A MediaList's text is what it says.
+        MediaList::parse_text(&csstext::from_dom(&text(agent, media, budget)?))
+    };
+    let mut sheet = Sheet::empty(sheet::Origin::Author, false);
+    sheet.disabled = disabled;
+    sheet.media = media;
     let number = agent.host.styles.add(sheet, None, true, None, None);
+    if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+        entry.base = Some(base);
+    }
+    sheet_object(agent, number)
+}
+
+/// Refuses to replace the rules of a sheet that script did not make, or that is being replaced.
+#[unconfined]
+fn replaceable(agent: &mut Agent<Window>, number: u64) -> Completion<()> {
+    match agent.host.styles.get(number) {
+        Some(entry) if entry.base.is_some() && !entry.replacing => Ok(()),
+        _ => Err(exception::throw(agent, b"NotAllowedError", b"The style sheet's rules cannot be replaced")),
+    }
+}
+
+/// Puts other rules in place of a sheet's.
+fn replace_rules(styles: &mut Styles, number: u64, source: &[u16]) {
+    if let Some(entry) = styles.sheets.get_mut(&number) {
+        let new = without_imports(source);
+        // The rules that script has keep what they say: they are the sheet's no more.
+        let kept = entry.sheet.rules.len();
+        let Sheet { rules, top, namespaces, .. } = new;
+        for rule in rules {
+            entry.sheet.rules.push(moved(rule, kept));
+        }
+        entry.sheet.top = top.iter().map(|&rule| rule.saturating_add(kept)).collect();
+        entry.sheet.namespaces = namespaces;
+        entry.replacing = false;
+    }
+    styles.sheets_changed = true;
+}
+
+/// A rule whose own rules are `by` places further on.
+fn moved(rule: Rule, by: usize) -> Rule {
+    let on = |rules: Vec<usize>| -> Vec<usize> { rules.iter().map(|&rule| rule.saturating_add(by)).collect() };
+    match rule {
+        Rule::Media { media, rules } => Rule::Media { media, rules: on(rules) },
+        Rule::Supports { condition, matches, rules } => Rule::Supports { condition, matches, rules: on(rules) },
+        Rule::LayerBlock { name, rules } => Rule::LayerBlock { name, rules: on(rules) },
+        Rule::Keyframes { name, frames } => Rule::Keyframes { name, frames: on(frames) },
+        other => other,
+    }
+}
+
+/// Does the first replacement that `replace` asked for, and fulfills its promise.
+#[unconfined]
+pub fn replace_next(agent: &mut Agent<Window>) -> Completion<()> {
+    let Some((number, source, promise)) = agent.host.styles.replacements.pop_front() else { return Ok(()) };
+    replace_rules(&mut agent.host.styles, number, &source);
+    let base = agent.roots.len();
+    agent.roots.push(promise);
+    let sheet = sheet_object(agent, number);
+    let settled = match sheet {
+        Ok(sheet) => agent.resolve_promise(promise, sheet, js::agent::MAX_ACTIVATIONS),
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    settled
+}
+
+/// The style sheet that a CSS module exports (HTML §8.1.4.2 "create a CSS module script"): one of no element, whose `@import` rules
+/// are dropped (CSSOM §6.1.2 "synchronously replace the rules").
+#[unconfined]
+pub fn module_sheet(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Completion<Value> {
+    let number = agent.host.styles.add(without_imports(source), None, true, None, None);
     if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
         entry.base = Some(base.clone());
     }
@@ -1061,6 +1164,8 @@ fn interface_of(rule: &Rule) -> u8 {
         Rule::LayerBlock { .. } => I_CSS_LAYER_BLOCK_RULE,
         Rule::LayerStatement { .. } => I_CSS_LAYER_STATEMENT_RULE,
         Rule::Namespace { .. } => I_CSS_NAMESPACE_RULE,
+        Rule::Keyframes { .. } => I_CSS_KEYFRAMES_RULE,
+        Rule::Keyframe { .. } => I_CSS_KEYFRAME_RULE,
         _ => I_CSS_RULE,
     }
 }
@@ -1143,8 +1248,15 @@ fn readable(agent: &mut Agent<Window>, number: u64) -> Completion<()> {
 /// `insertRule` and `deleteRule` of a sheet or of a rule that holds others.
 #[unconfined]
 fn change_rules(agent: &mut Agent<Window>, number: u64, list: sheet::List, inserts: bool, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let (made, replacing) = match agent.host.styles.get(number) {
+        Some(entry) => (entry.base.is_some(), entry.replacing),
+        None => return Err(Abrupt::Defect),
+    };
     if !inserts {
         let index = to_uint32(agent.to_number(argument(arguments, 0), budget)?) as usize;
+        if replacing {
+            return Err(exception::throw(agent, b"NotAllowedError", b"The style sheet's rules are being replaced"));
+        }
         let deleted = match agent.host.styles.sheets.get_mut(&number) {
             Some(entry) => entry.sheet.delete_rule(list, index),
             None => return Err(Abrupt::Defect),
@@ -1156,6 +1268,12 @@ fn change_rules(agent: &mut Agent<Window>, number: u64, list: sheet::List, inser
     let source = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
     let given = argument(arguments, 1);
     let index = if given == Value::Undefined { 0 } else { to_uint32(agent.to_number(given, budget)?) as usize };
+    if replacing {
+        return Err(exception::throw(agent, b"NotAllowedError", b"The style sheet's rules are being replaced"));
+    }
+    if made && sheet::is_import(&source) {
+        return Err(exception::throw(agent, b"SyntaxError", b"A style sheet that script made imports none"));
+    }
     let inserted = match agent.host.styles.sheets.get_mut(&number) {
         Some(entry) => entry.sheet.insert_rule(list, &source, index),
         None => return Err(Abrupt::Defect),
@@ -1191,6 +1309,21 @@ fn parent_of(sheet: &Sheet, rule: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a rule is still in its sheet: in its own list, or under a rule that is.
+fn is_held(sheet: &Sheet, rule: usize) -> bool {
+    let mut at = rule;
+    for _ in 0..sheet.rules.len() {
+        if sheet.top.contains(&at) {
+            return true;
+        }
+        match parent_of(sheet, at) {
+            Some(above) => at = above,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// A URL as script sees it, or null.
@@ -1239,6 +1372,45 @@ fn sheet_member(agent: &mut Agent<Window>, id: u32, number: u64, arguments: &[Va
             readable(agent, number)?;
             collections::list(agent, List::Rules(number, sheet::List::Top))
         }
+        CSS_STYLE_SHEET_REPLACE_SYNC => {
+            let given = scalar(agent, argument(arguments, 0), budget)?;
+            replaceable(agent, number)?;
+            replace_rules(&mut agent.host.styles, number, &given);
+            Ok(Value::Undefined)
+        }
+        CSS_STYLE_SHEET_REPLACE => {
+            let given = scalar(agent, argument(arguments, 0), budget)?;
+            replaceable(agent, number)?;
+            let promise = agent.new_promise()?;
+            if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+                entry.replacing = true;
+            }
+            agent.host.styles.replacements.push_back((number, given, promise));
+            Ok(promise)
+        }
+        CSS_STYLE_SHEET_ADD_RULE => {
+            readable(agent, number)?;
+            let mut written: Vec<u16> = Vec::new();
+            for (place, before) in [(0, b"".as_slice()), (1, b" { ")] {
+                written.extend_from_slice(&name::ascii(before));
+                let given = argument(arguments, place);
+                written.extend_from_slice(&if given == Value::Undefined { name::ascii(b"undefined") } else { text(agent, given, budget)? });
+            }
+            written.extend_from_slice(&name::ascii(b" }"));
+            let given = argument(arguments, 2);
+            let index = if given == Value::Undefined { Value::Number(from_u64(rules_length(agent, number, sheet::List::Top) as u64)) } else { given };
+            let rule = agent.string(&written)?;
+            agent.roots.push(rule);
+            let changed = change_rules(agent, number, sheet::List::Top, true, &[rule, index], budget);
+            agent.roots.pop();
+            changed?;
+            Ok(Value::Number(from_i64(-1)))
+        }
+        CSS_STYLE_SHEET_REMOVE_RULE => {
+            readable(agent, number)?;
+            let given = argument(arguments, 0);
+            change_rules(agent, number, sheet::List::Top, false, &[if given == Value::Undefined { Value::Number(from_u64(0)) } else { given }], budget)
+        }
         CSS_STYLE_SHEET_INSERT_RULE | CSS_STYLE_SHEET_DELETE_RULE => {
             readable(agent, number)?;
             change_rules(agent, number, sheet::List::Top, id == CSS_STYLE_SHEET_INSERT_RULE, arguments, budget)
@@ -1252,6 +1424,41 @@ fn set_disabled(styles: &mut Styles, number: u64, disabled: bool) {
         entry.sheet.disabled = disabled;
         styles.sheets_changed = true;
     }
+}
+
+/// What script changes or looks up of `@keyframes` rules (CSS Animations 1 §7).
+#[unconfined]
+fn keyframes_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let given = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
+    let Some(entry) = agent.host.styles.sheets.get_mut(&number) else { return Err(Abrupt::Defect) };
+    let list = sheet::List::Of(rule);
+    match id {
+        SET_CSS_KEYFRAMES_RULE_NAME => if let Some(Rule::Keyframes { name, .. }) = entry.sheet.rules.get_mut(rule) {
+            *name = given;
+        },
+        SET_CSS_KEYFRAME_RULE_KEY_TEXT => if !entry.sheet.set_key_text(rule, &given) {
+            return Err(exception::throw(agent, b"SyntaxError", b"The text is no keyframe selector"));
+        },
+        CSS_KEYFRAMES_RULE_APPEND_RULE => {
+            // What is no keyframe adds none.
+            let end = entry.sheet.list(list).map_or(0, |frames| frames.len());
+            let _ = entry.sheet.insert_rule(list, &given, end);
+        }
+        _ => {
+            let found = entry.sheet.find_keyframe(rule, &given);
+            if id == CSS_KEYFRAMES_RULE_FIND_RULE {
+                return match found {
+                    Some(index) => Ok(rules_item(agent, number, list, index)?.unwrap_or(Value::Null)),
+                    None => Ok(Value::Null),
+                };
+            }
+            if let Some(index) = found {
+                done!(agent, entry.sheet.delete_rule(list, index));
+            }
+        }
+    }
+    agent.host.styles.sheets_changed = true;
+    Ok(Value::Undefined)
 }
 
 /// The members of CSSRule and the interfaces that inherit from it.
@@ -1271,8 +1478,8 @@ fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arg
             Some(above) => rule_object(agent, number, above),
             None => Ok(Value::Null),
         },
-        CSS_RULE_PARENT_STYLE_SHEET => sheet_object(agent, number),
-        CSS_GROUPING_RULE_CSS_RULES => collections::list(agent, List::Rules(number, sheet::List::Of(rule))),
+        CSS_RULE_PARENT_STYLE_SHEET => if is_held(&entry.sheet, rule) { sheet_object(agent, number) } else { Ok(Value::Null) },
+        CSS_GROUPING_RULE_CSS_RULES | CSS_KEYFRAMES_RULE_CSS_RULES => collections::list(agent, List::Rules(number, sheet::List::Of(rule))),
         CSS_GROUPING_RULE_INSERT_RULE | CSS_GROUPING_RULE_DELETE_RULE => {
             change_rules(agent, number, sheet::List::Of(rule), id == CSS_GROUPING_RULE_INSERT_RULE, arguments, budget)
         }
@@ -1323,6 +1530,18 @@ fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arg
             Some(imported) => sheet_object(agent, imported),
             None => Ok(Value::Null),
         },
+        CSS_KEYFRAMES_RULE_LENGTH => Ok(Value::Number(from_u64(rules_length(agent, number, sheet::List::Of(rule)) as u64))),
+        CSS_KEYFRAMES_RULE_NAME => {
+            let Rule::Keyframes { name, .. } = kept else { return Err(Abrupt::Defect) };
+            let written = csstext::to_dom(name);
+            agent.string(&written)
+        }
+        CSS_KEYFRAME_RULE_KEY_TEXT => {
+            let written = entry.sheet.key_text(rule);
+            agent.string(&csstext::to_dom(&written))
+        }
+        SET_CSS_KEYFRAMES_RULE_NAME | SET_CSS_KEYFRAME_RULE_KEY_TEXT | CSS_KEYFRAMES_RULE_APPEND_RULE | CSS_KEYFRAMES_RULE_DELETE_RULE
+        | CSS_KEYFRAMES_RULE_FIND_RULE => keyframes_member(agent, id, number, rule, arguments, budget),
         CSS_STYLE_RULE_SELECTOR_TEXT => {
             let written = entry.sheet.selector_text(rule);
             agent.string(&csstext::to_dom(&written))
@@ -1336,7 +1555,7 @@ fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arg
             }
             Ok(Value::Undefined)
         }
-        CSS_STYLE_RULE_STYLE => collections::list(agent, List::Declarations(Declarations::Rule(number, rule))),
+        CSS_STYLE_RULE_STYLE | CSS_KEYFRAME_RULE_STYLE => collections::list(agent, List::Declarations(Declarations::Rule(number, rule))),
         _ => Err(Abrupt::Defect),
     }
 }
@@ -1443,6 +1662,9 @@ pub fn media_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: Optio
 pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
     if id == WINDOW_GET_COMPUTED_STYLE {
         return Ok(Some(get_computed_style(agent, arguments, budget)?));
+    }
+    if id == NEW_CSS_STYLE_SHEET {
+        return Ok(Some(make_sheet(agent, argument(arguments, 0), budget)?));
     }
     if id == CSS_ESCAPE || id == CSS_SUPPORTS {
         return Ok(Some(namespace_member(agent, id, arguments, budget)?));
