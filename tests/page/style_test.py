@@ -90,6 +90,13 @@ def text(page):
         page.same("() => document.getElementById('%s').innerText" % name, wanted, what)
 
 
+def long(page):
+    page.flint.ask("navigate", url=page.origin + "/text")
+    # Each glyph of a run was once looked for from its first: this took longer than a command may.
+    page.same("() => { $('p').textContent = 'a{b}'.repeat(15000); return $('p').offsetHeight > 0 && $('p').innerText.length; }".replace("$", "document.getElementById"), 60000,
+              "a line of 60000 characters is laid out within a command's time")
+
+
 def motion(page):
     page.flint.ask("navigate", url=page.origin + "/motion")
     page.same("""async () => { getComputedStyle($('t')).width; $('t').classList.add('on'); const w = getComputedStyle($('t')).width; const end = ends('transitionend');
@@ -102,6 +109,16 @@ def motion(page):
               [["animationstart", "twice", 0], ["animationiteration", "twice", 60], ["animationend", "twice", 120]], "each iteration is told of")
     page.same("""async () => { $('n').style.display = 'none'; getComputedStyle($('n')).width; $('n').style.display = ''; $('n').style.width = '90px'; const w = getComputedStyle($('n')).width;
         await new Promise(r => setTimeout(r, 50)); return [w, seen.length]; }""", ["90px", 0], "what was not rendered has nothing to go from")
+    page.same("""async () => { const box = document.body.appendChild(document.createElement('div')), seen = []; box.innerHTML = '<b>x</b><i>x</i><u>x</u>'; const [b, i, u] = box.children;
+        const heard = n => new Promise(r => { const look = () => seen.length >= n ? r() : setTimeout(look, 5); look(); });
+        for (const type of ['transitionstart', 'transitioncancel', 'animationstart', 'animationcancel']) box.addEventListener(type, e => seen.push([e.target.localName, type, e.propertyName || e.animationName, e.elapsedTime < 1]));
+        for (const e of [b, u]) { getComputedStyle(e).opacity; e.style.transition = 'opacity 100s'; e.style.opacity = 0; } i.style.animation = 'go 100s'; await heard(3); seen.splice(0);
+        b.style.display = 'none'; i.style.animationName = 'none'; await heard(2); const first = seen.splice(0).sort(); box.style.display = 'none'; await heard(1); return [first, seen]; }""",
+              [[["b", "transitioncancel", "opacity", True], ["i", "animationcancel", "go", True]], [["u", "transitioncancel", "opacity", True]]], "what stops before its end is told of, with a parent that is hidden too")
+    page.same("""async () => { const e = document.body.appendChild(document.createElement('p')), seen = []; for (const [type, delay] of [['animationstart', '-100s'], ['animationiteration', '-200s'], ['animationend', '0s']])
+        e.addEventListener(type, x => { seen.push([type, x.elapsedTime]); if (seen.length < 3) e.style.animationDelay = delay; });
+        e.style.animation = 'go 100s 2'; for (let i = 0; i < 200 && seen.length < 3; i++) await new Promise(r => setTimeout(r, 5)); return seen; }""",
+              [["animationstart", 0], ["animationiteration", 100], ["animationend", 200]], "a delay that changes moves an animation that plays")
     page.same("() => { const e = new AnimationEvent('x', { animationName: 'n', elapsedTime: 1.5 }); return [e.animationName, e.elapsedTime, e.pseudoElement]; }", ["n", 1.5, ""], "script makes the events")
 
 
@@ -172,7 +189,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, motion, rules, sheets, many]:
+        for part in [used, text, long, motion, rules, sheets, many]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

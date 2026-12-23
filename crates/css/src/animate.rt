@@ -836,24 +836,35 @@ fn at_progress(list: &[Frame], p: i64, easing: &Value, backwards: bool) -> Value
 /// The events of an animation between two times, as CSS Animations 1 §4.2 sends them: 0 animationstart, 1
 /// animationiteration, 2 animationend, each with its elapsed time (seconds, fixed point).
 pub fn animation_events(t: &Timing, from: i64, to: i64) -> Vec<(u8, i64)> {
-    let mut out: Vec<(u8, i64)> = Vec::new();
+    events_after(t, moment(t, from), to).0
+}
+
+/// The phase and the iteration that an animation is in at a time.
+fn moment(t: &Timing, time: i64) -> (u8, i64) {
     let filled = Timing { duration: t.duration, delay: t.delay, iterations: t.iterations, direction: t.direction, fill: 3 };
-    let (a, b) = (sample(&filled, from), sample(&filled, to));
+    let sampled = sample(&filled, time);
+    (sampled.phase, sampled.iteration)
+}
+
+/// The events of an animation that was in the phase and the iteration `before`, whatever its timing was then, and what it is in at `to`.
+fn events_after(t: &Timing, before: (u8, i64), to: i64) -> (Vec<(u8, i64)>, (u8, i64)) {
+    let mut out: Vec<(u8, i64)> = Vec::new();
+    let after = moment(t, to);
     let active = match t.iterations {
         Some(n) => space::mul(t.duration, n),
         None => i64::MAX,
     };
-    if a.phase == 0 && b.phase >= 1 {
+    if before.0 == 0 && after.0 >= 1 {
         out.push((0, 0));
     }
-    if b.phase == 1 && a.phase == 1 && b.iteration > a.iteration {
-        out.push((1, space::mul(t.duration, b.iteration.saturating_mul(ONE))));
+    if after.0 == 1 && before.0 == 1 && after.1 != before.1 {
+        out.push((1, space::mul(t.duration, after.1.saturating_mul(ONE))));
     }
     // Skipping the whole active interval at once sends the start, then the end.
-    if a.phase <= 1 && b.phase == 2 {
+    if before.0 <= 1 && after.0 == 2 {
         out.push((2, active));
     }
-    out
+    (out, after)
 }
 
 /// A transition (CSS Transitions 1 §3): a property's value changing from `from` to `to` at `start` seconds, over
@@ -905,13 +916,14 @@ impl Transition {
 // ---------------------------------------------------------------------------------------------------------------
 // What plays on a page.
 
-/// An animation of an element's: its name, when it started, its timing, and until when its events were told.
+/// An animation of an element's: its name, when it started, its timing, and the phase and the iteration that its events were told up
+/// to, None before any were.
 #[derive(Clone, Drop)]
 pub struct Animation {
     pub name: Text,
     pub start: i64,
     timing: Timing,
-    told: i64,
+    told: Option<(u8, i64)>,
 }
 
 /// What plays on an element: its animations, and its transitions, each with until when its events were told.
@@ -928,7 +940,7 @@ pub struct Told {
     /// Whether it is a transition's, which is of the property `name`, and not an animation's of that name.
     pub transition: bool,
     pub name: Text,
-    /// As `animation_events` and `Transition::events` number them.
+    /// As `animation_events` and `Transition::events` number them, and 3 for one that was canceled.
     pub which: u8,
     /// Seconds, fixed point.
     pub elapsed: i64,
@@ -944,6 +956,8 @@ pub struct Motion {
     /// nothing says `transition`.
     before: HashMap<NodeId, Style>,
     pub transitional: bool,
+    /// What was canceled since the last events were told.
+    canceled: Vec<Told>,
 }
 
 /// The items of a comma-separated property.
@@ -980,7 +994,7 @@ fn has_between(a: &Value, b: &Value) -> bool {
 
 impl Motion {
     pub fn new() -> Motion {
-        Motion { time: 0, playing: HashMap::new(), before: HashMap::new(), transitional: false }
+        Motion { time: 0, playing: HashMap::new(), before: HashMap::new(), transitional: false, canceled: Vec::new() }
     }
 
     /// What plays on an element.
@@ -990,19 +1004,23 @@ impl Motion {
 
     /// Notes the style that an element had before anything played on it.
     pub fn start_from(&mut self, node: NodeId, style: Style) {
-        if !style.values.get(props::id_of(b"display")).map_or(false, |v| v.is_keyword(b"none")) {
+        if !style.is_hidden() {
             self.before.insert(node, style);
         }
     }
 
     /// Whether anything has still to change or to be told of as time goes.
     pub fn is_active(&self) -> bool {
+        if self.canceled.len() > 0 {
+            return true;
+        }
         for (_, playing) in &self.playing {
             if playing.transitions.len() > 0 {
                 return true;
             }
             for animation in &playing.animations {
-                if sample(&animation.timing, animation.told.saturating_sub(animation.start)).phase < 2 {
+                // One that had ended goes on if its timing changed since.
+                if animation.told.map_or(true, |told| told.0 < 2) || moment(&animation.timing, self.time.saturating_sub(animation.start)).0 < 2 {
                     return true;
                 }
             }
@@ -1010,9 +1028,41 @@ impl Motion {
         false
     }
 
-    /// Forgets an element: it is gone from the document.
+    /// Notes that an animation stopped before its end (CSS Animations 1 §4.2, `animationcancel`): one that was told to have started.
+    fn cancel_animation(&mut self, node: NodeId, animation: &Animation) {
+        if animation.told.map_or(false, |told| told.0 < 2) {
+            let elapsed = self.time.saturating_sub(animation.start).saturating_sub(animation.timing.delay).max(0);
+            self.canceled.push(Told { node, transition: false, name: animation.name.clone(), which: 3, elapsed });
+        }
+    }
+
+    /// Notes that a transition stopped before its end (CSS Transitions 1 §6, `transitioncancel`): one that was told to run, until `told`.
+    fn cancel_transition(&mut self, node: NodeId, transition: &Transition, told: i64) {
+        if told >= transition.start {
+            let elapsed = self.time.saturating_sub(transition.start).saturating_sub(transition.delay).max(0);
+            self.canceled.push(Told { node, transition: true, name: text::ascii(props::name(transition.property)), which: 3, elapsed });
+        }
+    }
+
+    /// The elements on which something plays.
+    pub fn playing_nodes(&self) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for (&node, _) in &self.playing {
+            out.push(node);
+        }
+        out
+    }
+
+    /// Forgets an element: it is gone from the document, which cancels what plays on it.
     pub fn forget(&mut self, node: NodeId) {
-        self.playing.remove(&node);
+        if let Some(playing) = self.playing.remove(&node) {
+            for animation in &playing.animations {
+                self.cancel_animation(node, animation);
+            }
+            for (transition, told) in &playing.transitions {
+                self.cancel_transition(node, transition, *told);
+            }
+        }
         self.before.remove(&node);
     }
 
@@ -1031,9 +1081,9 @@ impl Motion {
     }
 
     /// Starts and ends what an element's new style says: `known` tells which names have keyframes.
-    pub fn play<F: Fn(&[u32]) -> bool>(&mut self, node: NodeId, style: &Style, known: &F) {
+    /// `hidden`: the element or one around it is not displayed.
+    pub fn play<F: Fn(&[u32]) -> bool>(&mut self, node: NodeId, style: &Style, hidden: bool, known: &F) {
         let mut playing = self.playing.remove(&node).unwrap_or(Playing { animations: Vec::new(), transitions: Vec::new() });
-        let hidden = style.values.get(props::id_of(b"display")).map_or(false, |v| v.is_keyword(b"none"));
         let mut animations: Vec<Animation> = Vec::new();
         for i in 0..items_of(style, b"animation-name").min(MAX_ANIMATIONS) {
             let name = keyword_of(&item(style, b"animation-name", i));
@@ -1043,15 +1093,28 @@ impl Motion {
             let timing = timing_of(style, i);
             let (start, told) = match playing.animations.iter().find(|old| text::same(&old.name, &name)) {
                 Some(old) => (old.start, old.told),
-                None => (self.time, self.time.saturating_sub(1)),
+                None => (self.time, None),
             };
             animations.push(Animation { name, start, timing, told });
         }
-        playing.animations = animations;
+        let old = std::mem::replace(&mut playing.animations, animations);
+        for animation in &old {
+            if !playing.animations.iter().any(|kept| text::same(&kept.name, &animation.name)) {
+                self.cancel_animation(node, animation);
+            }
+        }
         if self.transitional {
+            let old = playing.transitions.clone();
             match self.before.get(&node) {
                 Some(before) if !hidden => transit(&mut playing.transitions, before, style, self.time),
                 _ => playing.transitions = Vec::new(),
+            }
+            for (transition, told) in &old {
+                // One that turns elsewhere is another, of another start or another end.
+                let kept = playing.transitions.iter().any(|(kept, _)| kept.property == transition.property && kept.start == transition.start && is_same(&kept.to, &transition.to));
+                if !kept {
+                    self.cancel_transition(node, transition, *told);
+                }
             }
             if hidden {
                 self.before.remove(&node);
@@ -1070,11 +1133,12 @@ impl Motion {
         for (&node, playing) in &mut self.playing {
             for animation in &mut playing.animations {
                 let since = animation.start;
-                for (which, elapsed) in animation_events(&animation.timing, animation.told.saturating_sub(since), time.saturating_sub(since)) {
+                let (events, told) = events_after(&animation.timing, animation.told.unwrap_or((0, 0)), time.saturating_sub(since));
+                for (which, elapsed) in events {
                     let at = since.saturating_add(animation.timing.delay).saturating_add(elapsed);
                     due.push((at, Told { node, transition: false, name: animation.name.clone(), which, elapsed }));
                 }
-                animation.told = time;
+                animation.told = Some(told);
             }
             let mut left: Vec<(Transition, i64)> = Vec::new();
             for (transition, told) in std::mem::replace(&mut playing.transitions, Vec::new()) {
@@ -1092,7 +1156,11 @@ impl Motion {
         }
         self.time = time;
         due.sort_by_key(|event| (event.0, event.1.node, event.1.which));
-        due.into_iter().map(|event| event.1).collect()
+        let mut all = std::mem::replace(&mut self.canceled, Vec::new());
+        for (_, event) in due {
+            all.push(event);
+        }
+        all
     }
 }
 

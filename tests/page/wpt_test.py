@@ -283,6 +283,10 @@ def serve_request(session, asked):
     done = {}
     if asked["what"] == "click":
         done = ("INTERNAL", "the element is in no document") if node is None else session.ask("click", node=node)
+        if isinstance(done, tuple) and done[0] == "NOT_INTERACTABLE":
+            # WebDriver clicks a disabled control, on which that fires nothing; Flint's own command refuses to.
+            disabled = session.need("evaluate", source="id => __flint_asked.find(a => a.id === id).element.matches(':disabled')", args=[asked["id"]])["value"]
+            done = {} if disabled else done
     else:
         session.need("evaluate", source="id => { __flint_asked.find(a => a.id === id).element.focus(); }", args=[asked["id"]])
         for part in re.findall("[\ue000-\uf8ff]|[^\ue000-\uf8ff]+", asked["given"]):
