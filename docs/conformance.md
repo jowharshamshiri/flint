@@ -173,6 +173,16 @@ python3 -I tests/profiles/wpt/generate.py WPT tests/profiles/wpt/NAME.rules.json
 where `python3` is deps.lock's Python (`@python`) and `WPT` the root of the snapshot. §14 allows removing a case
 from the profile only to correct an inclusion that was objectively wrong, never because the case fails.
 
+### The page gate
+
+The cases that run at `page`, of the three manifests html-dom.json, css.json and webapi.json, are `//tests/page:wpt_test`: each is a
+page that `flint run` navigates to in a session of its own, on WPT's own test server. testharness.js reports to its window, which
+`evaluate` reads; what testdriver.js asks for, a click, keys and simple pointer actions, is done with the commands `click`, `key` and
+`type`; pictures are those of `screenshot`. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
+addresses alone and no name that resolves to one, and WPT's server is `http://web-platform.test` on loopback: the gate's supervisor
+(`crates/supervisor/src/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
+and nothing else, on loopback.
+
 ## WPT: HTML parsing and DOM core
 
 Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-insertion/` and the `dataset` tests of

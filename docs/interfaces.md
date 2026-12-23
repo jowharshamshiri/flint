@@ -276,7 +276,7 @@ that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trus
 | `json` | `parse(&[u8]) -> Result<Document, Refusal>`; `Document::{node, member, element, unknown_member, is_string, text_of}`; `Node {kind, span, key, count, next}`; `MAX_DEPTH` = 256; `utf8_sequence`, `is_utf8` |
 | `text` | `Text` (canonical JSON writer: `raw`, `string`, `number`, `counter`, `key`, `boolean`); `counter(&[u8]) -> Option<u64>` (§7 counters); `integer(text, low, high)` |
 | `errors` | `Code` (the 17 response codes, `name`, `named`); `Diagnostic` (standard error's codes) |
-| `origin` | `parse(&[u8]) -> Result<Origin, Refusal>` for canonical serialized origins; `Origin {scheme, host, port, text}`; `ipv6_text` |
+| `origin` | `parse(&[u8], PlainHttp) -> Result<Origin, Refusal>` for canonical serialized origins; `PlainHttp {Loopback, TestServer}`, which hosts an `http` origin may have: Flint takes literal loopback addresses alone; `Origin {scheme, host, port, text}`; `ipv6_text` |
 | `config` | `validate(&[u8]) -> Result<Config, Problem>`, `Problem {field, message}`; `is_pem_bundle`; the §8.1 limits and defaults |
 | `envelope` | `parse(line, &mut Recent) -> Result<Request, Rejection>`; `Method`; `Recent` (the 1024-id window); `Lines`; `success`, `failure`, `ready`, `diagnostic` |
 | `frame` | `header`, `body_length`, `frame`, `Frames`, `MAX_BODY` |

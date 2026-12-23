@@ -1,0 +1,410 @@
+"""The page gate: WPT's cases that need a page in Flint, run through `flint run` against WPT's own test server
+(docs/conformance.md; docs/specification.md §14).
+
+    wpt_test.py FLINT LOCALPATHS HTML_DOM CSS WEBAPI RULES
+
+FLINT is a flint_runtime whose network helper knows WPT's names (wpt_names.c); all else of it is what Flint ships. LOCALPATHS is
+the snapshot's tools/localpaths.py, which locates the snapshot. The next three are the frozen manifests of tests/profiles/wpt,
+whose cases with the run `page` this runs, and RULES webapi.rules.json. Each case has a session of its own, which starts empty.
+tests/webapi's gate.py says where a case loads from and judges what testharness.js says; a crash test passes when its page loads
+and is drawn; a reftest is judged as tests/wpt_render/wpt_render_test.py says, by the pictures that `screenshot` gives.
+
+A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser, a
+click, keys and simple pointer and key actions, this does with Flint's commands.
+
+    WPT_ONLY   runs only the cases whose id starts with one of these prefixes, separated by spaces: for development, and never a
+               pass of the gate
+    WPT_JOBS   how many cases run at a time (2)
+    WPT_OUT    a file for the whole report, as JSON; beside it, the same name with .lines has each verdict as it comes, a line each
+"""
+
+import base64
+import concurrent.futures
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOSTS = ["web-platform.test", "not-web-platform.test"]
+# WPT's subdomains (tools/serve/serve.py), as they are in URLs.
+SUBDOMAINS = ["", "www.", "www1.", "www2.", "xn--n8j6ds53lwwkrqhv28a.", "xn--lve-6lad."]
+
+REPORT = """
+setup({ output: false });
+add_completion_callback((tests, status) => {
+  window.__flint_report = JSON.stringify({
+    harness: { status: ["OK", "ERROR", "TIMEOUT", "PRECONDITION_FAILED"][status.status], message: status.message },
+    subtests: tests.map(t => ({ name: t.name, status: ["PASS", "FAIL", "TIMEOUT", "NOTRUN", "PRECONDITION_FAILED"][t.status],
+                                message: t.message })),
+  });
+});
+"""
+# What the page asks of its driver: each entry waits in __flint_asked until __flint_answer settles it.
+VENDOR = """
+(() => {
+  const asked = window.__flint_asked = [], waiting = new Map();
+  let last = 0;
+  const ask = (what, element, given) => new Promise((resolve, reject) => {
+    const id = ++last;
+    waiting.set(id, [resolve, reject]);
+    asked.push({ id, what, element, given });
+  });
+  window.__flint_answer = (id, error) => {
+    const [resolve, reject] = waiting.get(id);
+    waiting.delete(id);
+    error === null ? resolve() : reject(new Error(error));
+  };
+  window.__flint_mark = (id, on) => {
+    const element = asked.find(a => a.id === id).element;
+    on ? element.setAttribute("data-flint-asked", id) : element.removeAttribute("data-flint-asked");
+  };
+  const internal = window.test_driver_internal;
+  internal.in_automation = true;
+  internal.click = element => ask("click", element, null);
+  internal.send_keys = (element, keys) => ask("keys", element, keys);
+  internal.action_sequence = actions => {
+    // A press and release over an element is a click; keys go one by one. Others are not Flint's to do.
+    let over = null, down = false;
+    const steps = [];
+    for (const source of actions) {
+      for (const action of source.actions) {
+        if (action.type === "pointerMove") {
+          over = action.origin instanceof Element ? action.origin : document.elementFromPoint(action.x, action.y);
+        } else if (action.type === "pointerDown") {
+          down = true;
+        } else if (action.type === "pointerUp") {
+          if (down && over) steps.push(["click", over, null]);
+          down = false;
+        } else if (action.type === "keyDown") {
+          steps.push(["keys", document.activeElement, action.value]);
+        } else if (action.type !== "keyUp" && action.type !== "pause") {
+          return Promise.reject(new Error("the driver has no " + action.type));
+        }
+      }
+    }
+    if (down) return Promise.reject(new Error("the driver holds no button down"));
+    return steps.reduce((before, step) => before.then(() => ask(...step)), Promise.resolve());
+  };
+})();
+"""
+LOOK = """() => {
+  if (window.__flint_report) return { report: window.__flint_report };
+  const next = window.__flint_asked && window.__flint_asked.find(a => !a.taken);
+  if (!next) return null;
+  next.taken = true;
+  return { id: next.id, what: next.what, given: next.given };
+}"""
+# WebDriver's code points for the keys that `key` has (testdriver's send_keys).
+KEYS = {"\ue003": "Backspace", "\ue004": "Tab", "\ue006": "Enter", "\ue007": "Enter", "\ue00c": "Escape", "\ue010": "End", "\ue011": "Home",
+        "\ue012": "ArrowLeft", "\ue013": "ArrowUp", "\ue014": "ArrowRight", "\ue015": "ArrowDown", "\ue017": "Delete"}
+# testharness.js's own limits are 10 s and, for a case that says it is long, 60 s; a page has that and some more.
+LIMIT = {False: 15, True: 60}
+VIEWPORT = (800, 600)
+
+
+def module_at(name, *folders):
+    """A module of another folder of tests: Python runs isolated, without them on its path."""
+    path = os.path.join(HERE, *folders, name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def is_long(root, case_id):
+    path = root + re.sub(r"\.(any|window)\.html$", r".\1.js", re.split(r"[?#]", case_id)[0])
+    with open(path, "rb") as source:
+        text = source.read(65536)
+    return re.search(rb"""(name=["']?timeout["']?\s+content=["']?long|META:\s*timeout=long)""", text) is not None
+
+
+class Gone(Exception):
+    """The page or its session ended, and why."""
+
+
+class Session:
+    def __init__(self, launcher, folder, origins, ca, env, timeout, viewport=VIEWPORT):
+        path = os.path.join(folder, "flint-%d.json" % threading.get_ident())
+        with open(path, "w", encoding="utf-8") as out:
+            json.dump({"version": 1, "allowOrigins": origins, "caBundle": ca, "timeoutMs": int(timeout * 1000),
+                       "viewport": {"width": viewport[0], "height": viewport[1]}}, out)
+        self.process = subprocess.Popen([launcher, "run", "--config", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=env)
+        self.last = 0
+        self.read()
+
+    def read(self):
+        line = self.process.stdout.readline()
+        if not line:
+            raise Gone("flint ended with %d" % self.process.wait())
+        return json.loads(line)
+
+    def ask(self, method, **params):
+        """The method's result, or its error as (code, message)."""
+        self.last += 1
+        self.process.stdin.write(json.dumps({"id": str(self.last), "method": method, "params": params}).encode() + b"\n")
+        self.process.stdin.flush()
+        answer = self.read()
+        return answer["result"] if answer["ok"] else (answer["error"]["code"], answer["error"]["message"])
+
+    def need(self, method, **params):
+        result = self.ask(method, **params)
+        if isinstance(result, tuple):
+            raise Gone("%s: %s: %s" % ((method,) + result))
+        return result
+
+    def errors(self):
+        entries = self.ask("console")
+        return [] if isinstance(entries, tuple) else [e["message"][:400] for e in entries["entries"] if e["severity"] == "error"][:20]
+
+    def picture(self):
+        shot = self.need("screenshot")
+        return base64.b64decode(shot["base64"])
+
+    def end(self):
+        self.process.kill()
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+def serve_request(session, asked):
+    """Does what the page asked of testdriver.js, and tells it."""
+    error = None
+    session.need("evaluate", source="id => __flint_mark(id, true)", args=[asked["id"]])
+    node = session.need("query", selector='[data-flint-asked="%d"]' % asked["id"])["node"]
+    session.need("evaluate", source="id => __flint_mark(id, false)", args=[asked["id"]])
+    done = {}
+    if asked["what"] == "click":
+        done = ("INTERNAL", "the element is in no document") if node is None else session.ask("click", node=node)
+    else:
+        session.need("evaluate", source="id => { __flint_asked.find(a => a.id === id).element.focus(); }", args=[asked["id"]])
+        for part in re.findall("[\ue000-\uf8ff]|[^\ue000-\uf8ff]+", asked["given"]):
+            if part in KEYS:
+                done = session.ask("key", key=KEYS[part])
+            elif "\ue000" <= part <= "\uf8ff":
+                done = ("UNSUPPORTED", "the driver has no key %04x" % ord(part))
+            else:
+                done = session.ask("type", text=part)
+            if isinstance(done, tuple):
+                break
+    if isinstance(done, tuple):
+        error = "%s: %s" % done
+    session.need("evaluate", source="(id, error) => __flint_answer(id, error)", args=[asked["id"], error])
+
+
+def report_of(session, url, limit):
+    """What testharness.js said of the page, or None once the time is over."""
+    ends = time.monotonic() + limit
+    session.need("navigate", url=url, wait="domcontentloaded")
+    pause = 0.01
+    while time.monotonic() < ends:
+        seen = session.ask("evaluate", source=LOOK)
+        if isinstance(seen, tuple):
+            if session.need("info")["state"] != "Ready":
+                raise Gone("%s: %s" % seen)
+            seen = {"value": None}
+        seen = seen["value"]
+        if seen is None:
+            time.sleep(pause)
+            pause = min(pause * 1.5, 0.2)
+        elif "report" in seen:
+            return json.loads(seen["report"])
+        else:
+            serve_request(session, seen)
+    return None
+
+
+def rgb(png):
+    """The pixels of an RGBA8 PNG without their alpha, as one string of bytes."""
+    at, data, width = 8, b"", 0
+    while at < len(png):
+        length = int.from_bytes(png[at:at + 4], "big")
+        kind = png[at + 4:at + 8]
+        if kind == b"IHDR":
+            width = int.from_bytes(png[at + 8:at + 12], "big")
+        elif kind == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += 12 + length
+    raw, stride, out, before = zlib.decompress(data), width * 4, bytearray(), bytearray(width * 4)
+    for start in range(0, len(raw), stride + 1):
+        how, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if how == 2 and any(row):
+            row = bytearray((a + b) & 255 for a, b in zip(row, before))
+        elif how == 2:
+            row = before
+        elif how != 0:
+            for i in range(stride):
+                a, b, c = row[i - 4] if i > 3 else 0, before[i], before[i - 4] if i > 3 else 0
+                p = a + b - c
+                paeth = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+                row[i] = (row[i] + (a if how == 1 else (a + b) // 2 if how == 3 else paeth)) & 255
+        out += row
+        before = row
+    del out[3::4]
+    return bytes(out)
+
+
+class Pictures:
+    """Compares pages as wpt_render_test.py's runner does, by Flint's own pictures of them."""
+
+    def __init__(self, load):
+        self.load, self.known = load, {}
+
+    def compare(self, a, b, viewport):
+        try:
+            for page in (a, b):
+                if page not in self.known:
+                    self.known[page] = self.load(page, viewport)
+        except Gone as error:
+            return None, str(error)
+        one, other = self.known[a], self.known[b]
+        if one == other:
+            return (0, 0), None
+        most, count = 0, 0
+        for at in range(0, len(one), 3):
+            if one[at:at + 3] != other[at:at + 3]:
+                count += 1
+                most = max([most] + [abs(x - y) for x, y in zip(one[at:at + 3], other[at:at + 3])])
+        return (most, count), None
+
+
+SETTLED = """() => new Promise(resolve => {
+  const root = document.documentElement;
+  const waits = () => root && (root.classList.contains("reftest-wait") || root.classList.contains("test-wait"));
+  const look = () => waits() ? setTimeout(look, 20) : requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)));
+  if (root) root.dispatchEvent(new Event("TestRendered", { bubbles: true }));
+  look();
+})"""
+
+
+def main(argv):
+    if len(argv) != 6:
+        sys.exit("usage: wpt_test.py FLINT LOCALPATHS HTML_DOM CSS WEBAPI RULES")
+    launcher, localpaths, *manifests, rules_path = (os.path.abspath(p) for p in argv)
+    launcher = os.path.join(launcher, "flint") if os.path.isdir(launcher) else launcher
+    webapi_test, gate = module_at("webapi_test", "..", "webapi"), module_at("gate", "..", "webapi")
+    render = module_at("wpt_render_test", "..", "wpt_render")
+    root = os.path.dirname(os.path.dirname(os.path.realpath(localpaths)))
+    sourcefile = render.load_sourcefile(root)
+    import localpaths as _  # noqa: F401 (puts the snapshot's tools/third_party on the path)
+    from manifest import item
+
+    cases = {}
+    for path in manifests:
+        with open(path, encoding="utf-8") as source:
+            for case in gate.cases(json.load(source), "page"):
+                cases.setdefault(case["id"], case)
+    cases = [cases[name] for name in sorted(cases)]
+    with open(rules_path, encoding="utf-8") as source:
+        absent = json.load(source)["absent"]
+    only = os.environ.get("WPT_ONLY", "").split()
+    if only:
+        cases = [case for case in cases if case["id"].startswith(tuple(only))]
+    if not cases:
+        sys.exit("no case was chosen")
+    folder = tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
+    env = webapi_test.sealed_environment(folder)
+    reports = os.path.join(folder, "report")
+    os.makedirs(reports)
+    for name, text in [("testharnessreport.js", REPORT), ("testdriver-vendor.js", VENDOR)]:
+        with open(os.path.join(reports, name), "w", encoding="utf-8") as out:
+            out.write(text)
+    server = webapi_test.Server(os.path.join(HERE, "..", "webapi", "wptserve.py"), root, folder, env,
+                                [{"url-path": "/resources/" + name, "local-dir": reports} for name in sorted(os.listdir(reports))])
+    ca = os.path.join(root, "tools", "certs", "cacert.pem")
+    origins = [f"{'http' if kind == 'http' else 'https'}://{sub}{host}:{port}" for host in HOSTS for sub in SUBDOMAINS
+               for kind in ("http", "https", "h2") for port in server.ports[kind]]
+    lock = threading.Lock()
+
+    def page_of(url, viewport, limit):
+        """A session whose page has loaded and says that it is as it is to be drawn."""
+        session = Session(launcher, folder, origins, ca, env, limit, viewport)
+        try:
+            session.need("navigate", url=url)
+            session.need("evaluate", source=SETTLED)
+            return session, session.picture()
+        except Gone:
+            session.end()
+            raise
+
+    def run(case):
+        began, session, limit = time.monotonic(), None, LIMIT[is_long(root, case["id"])]
+        console = []
+        try:
+            url = gate.url(case["id"], item, server.ports)
+            if case["type"] == "reftest":
+                source = sourcefile.SourceFile(root, render.path_of(case["id"]).lstrip("/"), "/")
+                found = next(it for it in source.manifest_items()[1] if it.id == case["id"])
+
+                def load(page, viewport):
+                    drawn, picture = page_of(gate.url(page, item, server.ports), viewport, limit)
+                    drawn.end()
+                    return rgb(picture)
+
+                size = getattr(found, "viewport_size", None)
+                viewport = tuple(int(n) for n in size.split("x")) if size else VIEWPORT
+                passed, message = render.run_reftest(Pictures(load), sourcefile, root, case["id"], found.references, {}, viewport)
+                harness, subtests = {"status": "OK" if passed else "FAIL", "message": message}, []
+            elif case["type"] == "crashtest":
+                session, _ = page_of(url, VIEWPORT, limit)
+                harness, subtests = {"status": "OK", "message": None}, []
+            else:
+                session = Session(launcher, folder, origins, ca, env, limit)
+                report = report_of(session, url, limit)
+                if report is None:
+                    harness, subtests = {"status": "TIMEOUT", "message": "testharness.js did not end"}, []
+                else:
+                    harness, subtests = report["harness"], report["subtests"]
+            if session is not None:
+                console = session.errors()
+        except Gone as error:
+            harness, subtests = {"status": "CRASH", "message": str(error)}, []
+        finally:
+            if session is not None:
+                session.end()
+        verdict = gate.judge(case, harness, subtests, absent)
+        verdict["console"] = console
+        verdict["seconds"] = round(time.monotonic() - began, 2)
+        if lines is not None:
+            with lock:
+                lines.write(json.dumps(verdict) + "\n")
+                lines.flush()
+        return verdict
+
+    # Each verdict is written as it comes, so that a run which is cut short has said what it found.
+    lines = open(os.environ["WPT_OUT"] + ".lines", "w", encoding="utf-8") if os.environ.get("WPT_OUT") else None
+    try:
+        with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("WPT_JOBS", "2"))) as pool:
+            verdicts = list(pool.map(run, cases))
+    finally:
+        server.stop()
+    if os.environ.get("WPT_OUT"):
+        with open(os.environ["WPT_OUT"], "w", encoding="utf-8") as out:
+            json.dump(verdicts, out, indent=1)
+    passed = 0
+    for verdict in verdicts:
+        for name in verdict["out_of_profile"]:
+            print(f"out of profile: {verdict['id']}: {name}")
+        if verdict["passed"]:
+            passed += 1
+            continue
+        harness = verdict["harness"]
+        print(f"FAIL {verdict['id']}: {harness['status']} {(harness['message'] or '')[:200]}")
+        for failure in verdict["failures"][:20]:
+            print(f"     {failure['status']} {failure['name']}: {(failure['message'] or '')[:200]}")
+    print(f"{passed} of {len(verdicts)} cases pass" + (" (a selection, not the gate)" if only else ""))
+    shutil.rmtree(folder)
+    sys.exit(0 if passed == len(verdicts) else 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
