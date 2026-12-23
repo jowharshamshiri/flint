@@ -5,6 +5,7 @@
 use crate::clone;
 use crate::events::{self, WINDOW_TARGET};
 use crate::exception;
+use crate::input;
 use crate::interfaces::*;
 use crate::origin::Origin;
 use crate::realm::Interfaces;
@@ -15,6 +16,7 @@ use dom::events::Target;
 use js::agent::{Abrupt, Agent, Completion};
 use js::atom::Key;
 use js::builtins::argument;
+use js::builtins::json::JsonFn;
 use js::number::to_int32;
 use js::property::{Property, Slot};
 use js::realm::Intrinsic;
@@ -38,6 +40,15 @@ pub enum Navigation {
     Reload,
     /// To the entry this many from the current one, which is of another document.
     Traverse(i32),
+}
+
+/// What the session's history is to have: an entry of the page's document that script or a fragment made, or how many entries of
+/// it the page went by.
+#[derive(Clone, Drop)]
+pub enum Change {
+    /// The entry's URL and its state's JSON, None for a state that JSON does not hold, and whether it is in the current one's place.
+    Entry { url: Url, state: Option<Vec<u8>>, replace: bool },
+    Moved(i32),
 }
 
 /// A task of the page's own.
@@ -64,6 +75,8 @@ pub struct History {
     manual: bool,
     tasks: VecDeque<Task>,
     navigations: Vec<Navigation>,
+    /// What the page's host has not been told.
+    changes: Vec<Change>,
     location: Value,
     object: Value,
 }
@@ -81,6 +94,7 @@ impl History {
             manual: false,
             tasks: VecDeque::new(),
             navigations: Vec::new(),
+            changes: Vec::new(),
             location: Value::Undefined,
             object: Value::Undefined,
         }
@@ -122,6 +136,22 @@ impl History {
     /// The navigations asked for since the host last took them.
     pub fn take_navigations(&mut self) -> Vec<Navigation> {
         std::mem::replace(&mut self.navigations, Vec::new())
+    }
+
+    /// Says how many entries the session has before the document's and after it.
+    pub fn set_place(&mut self, before: usize, after: usize) {
+        self.before = before;
+        self.after = after;
+    }
+
+    /// What changed in the document's entries since the host was last told.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        std::mem::replace(&mut self.changes, Vec::new())
+    }
+
+    /// Whether script restores how far the page is scrolled itself.
+    pub fn is_manual(&self) -> bool {
+        self.manual
     }
 
     fn navigate(&mut self, navigation: Navigation) {
@@ -168,6 +198,21 @@ pub fn install(agent: &mut Agent<Window>) -> Completion<()> {
     Ok(())
 }
 
+/// Gives the document's first entry the state that the session kept for it, as JSON: one that does not parse is null.
+#[unconfined]
+pub fn restore_state(agent: &mut Agent<Window>, json: &[u8]) -> Completion<()> {
+    let written = agent.string(&units::units(json))?;
+    let state = match agent.call_json(JsonFn::Parse, &[written], js::agent::MAX_ACTIVATIONS) {
+        Ok(state) => state,
+        Err(Abrupt::Throw(_)) => Value::Null,
+        Err(limit) => return Err(limit),
+    };
+    if let Some(entry) = agent.host.history.entries.first_mut() {
+        entry.state = state;
+    }
+    Ok(())
+}
+
 /// Queues a task of the page's own.
 #[unconfined]
 fn queue(agent: &mut Agent<Window>, task: Task) -> Completion<()> {
@@ -184,7 +229,7 @@ fn same_document(a: &Url, b: &Url) -> bool {
 
 /// Navigates to `to` (§7.4.2): within the document if only the fragment changes and there is one, or else by the host.
 #[unconfined]
-fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, budget: u32) -> Completion<()> {
+pub fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, budget: u32) -> Completion<()> {
     let current = agent.host.url.clone();
     // A page at the URL it goes to is loaded again in its entry's place.
     let same = to.serialize(true) == current.serialize(true);
@@ -196,8 +241,10 @@ fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, budget: u32) -> C
         return Ok(());
     }
     agent.host.history.add(Entry { url: to.clone(), state: Value::Null }, replace || same);
+    agent.host.history.changes.push(Change::Entry { url: to.clone(), state: None, replace: replace || same });
     agent.host.url = to.clone();
     fire_popstate(agent, budget)?;
+    input::show_fragment(agent)?;
     if !same {
         queue(agent, Task::HashChange { old: current.serialize(true), new: to.serialize(true) })?;
     }
@@ -235,7 +282,7 @@ fn hash_change(agent: &mut Agent<Window>, old: &[u8], new: &[u8], budget: u32) -
 
 /// Goes `delta` entries forward or back (§7.4.3), nowhere past either end.
 #[unconfined]
-fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completion<()> {
+pub fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completion<()> {
     let history = &agent.host.history;
     let place = history.before.saturating_add(history.index);
     let distance = delta.unsigned_abs() as usize;
@@ -260,6 +307,7 @@ fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completion<()
         return Ok(());
     }
     agent.host.history.index = within;
+    agent.host.history.changes.push(Change::Moved(delta));
     let Some(entry) = agent.host.history.entries.get(within) else { return Err(Abrupt::Defect) };
     let url = entry.url.clone();
     let old = std::mem::replace(&mut agent.host.url, url.clone());
@@ -301,6 +349,16 @@ fn set_state(agent: &mut Agent<Window>, arguments: &[Value], replace: bool, budg
             }
         }
     }
+    let base = agent.roots.len();
+    agent.roots.push(state);
+    let json = match agent.call_json(JsonFn::Stringify, &[state], budget) {
+        Ok(Value::String(written)) => agent.utf8_of(written).map(Some),
+        // A state that JSON does not hold is not kept for another document.
+        Ok(_) | Err(Abrupt::Throw(_)) => Ok(None),
+        Err(limit) => Err(limit),
+    };
+    agent.roots.truncate(base);
+    agent.host.history.changes.push(Change::Entry { url: to.clone(), state: json?, replace });
     agent.host.history.add(Entry { url: to.clone(), state }, replace);
     agent.host.url = to;
     Ok(Value::Undefined)

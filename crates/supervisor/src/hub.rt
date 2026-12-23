@@ -79,7 +79,7 @@ impl Awaited {
                 }
                 self.done = eof;
             }
-            Event::Fatal { code: _ } | Event::Write => {}
+            Event::Fatal { code: _ } | Event::Write | Event::Page => {}
         }
         Ok(())
     }
@@ -127,6 +127,26 @@ pub struct Hub {
     /// The supervisor's own requests of the network helper and of the worker.
     own: Option<Awaited>,
     command: Option<Awaited>,
+    /// What the page told of its history that the session has not taken, in order.
+    pub news: Vec<News>,
+}
+
+/// The most of a page's news that wait for the session.
+const MAX_NEWS: usize = 1024;
+
+/// What a page tells of its history, or asks for (ipc-v1.json, "Page requests").
+#[derive(Clone, Drop)]
+pub enum News {
+    /// The page is scrolled this far, in 1/64 of a CSS pixel.
+    Scrolled(u32, u32),
+    /// The document has a new entry, or its current one another URL and state.
+    Entry { url: Url, state: Option<Vec<u8>>, replace: bool },
+    /// The page went to another entry of its document.
+    Moved(i32),
+    /// The page is to go elsewhere.
+    Navigate { url: Url, replace: bool },
+    Reload,
+    Traverse(i32),
 }
 
 /// The codec helper's jobs that a page may ask for: all but the self-test.
@@ -173,6 +193,7 @@ impl Hub {
             jobs: Vec::new(),
             own: None,
             command: None,
+            news: Vec::new(),
         }
     }
 
@@ -283,12 +304,86 @@ impl Hub {
         let id = match event {
             Event::Reply { id, .. } | Event::Chunk { id, .. } => id,
             Event::Fatal { code: _ } => return Err((Who::Worker, Broken::Ended)),
+            Event::Page => {
+                return match self.news_of(&frame) {
+                    Some(news) if self.news.len() < MAX_NEWS => {
+                        self.news.push(news);
+                        Ok(())
+                    }
+                    _ => Err(violation(Violation::Malformed)),
+                };
+            }
             Event::Write => return if self.write(&frame) { Ok(()) } else { Err(violation(Violation::Malformed)) },
         };
         match self.command.as_mut() {
             Some(command) if command.id == id => command.take(frame, event).map_err(violation),
             _ => Err(violation(Violation::Id)),
         }
+    }
+
+    /// What a page's request says of its history; None for one that is none of the protocol's.
+    fn news_of(&self, frame: &Frame) -> Option<News> {
+        let document = &frame.document;
+        let payload = document.node(frame.payload)?;
+        if payload.kind != Kind::Object || payload.count != 1 {
+            return None;
+        }
+        let object = |name: &[u8], members: &[&[u8]]| -> Option<usize> {
+            let at = document.member(frame.payload, name)?;
+            let node = document.node(at)?;
+            let whole = node.kind == Kind::Object && node.count == members.len() && document.unknown_member(at, members).is_none();
+            if whole { Some(at) } else { None }
+        };
+        let integer = |at: usize, name: &[u8]| -> Option<i64> {
+            let node = document.node(document.member(at, name)?)?;
+            if node.kind != Kind::Number {
+                return None;
+            }
+            let written = frame.source.get(node.span.start..node.span.end)?;
+            match written.strip_prefix(b"-") {
+                Some(digits) => Some(0 - wire::text::integer(digits, 1, i32::MAX as u64)? as i64),
+                None => Some(wire::text::integer(written, 0, i32::MAX as u64)? as i64),
+            }
+        };
+        let flag = |at: usize| -> Option<bool> {
+            match document.node(document.member(at, b"replace")?)?.kind {
+                Kind::True => Some(true),
+                Kind::False => Some(false),
+                _ => None,
+            }
+        };
+        let url_of = |at: usize| -> Option<Url> {
+            let node = document.node(document.member(at, b"url")?)?;
+            if node.kind != Kind::String { None } else { url::parse(document.text_of(node.span), None).ok() }
+        };
+        if let Some(at) = object(b"scrolled", &[b"x", b"y"]) {
+            return Some(News::Scrolled(u32::try_from(integer(at, b"x")?).ok()?, u32::try_from(integer(at, b"y")?).ok()?));
+        }
+        if let Some(at) = object(b"entry", &[b"url", b"state", b"replace"]) {
+            let state = document.node(document.member(at, b"state")?)?;
+            let state = match state.kind {
+                Kind::Null => None,
+                Kind::String => Some(document.text_of(state.span).to_vec()),
+                _ => return None,
+            };
+            let url = url_of(at)?;
+            // A document's URL changes within its origin alone.
+            if url.origin()? != self.page.as_ref()?.origin()? {
+                return None;
+            }
+            return Some(News::Entry { url, state, replace: flag(at)? });
+        }
+        if let Some(at) = object(b"moved", &[b"delta"]) {
+            return Some(News::Moved(i32::try_from(integer(at, b"delta")?).ok()?));
+        }
+        if let Some(at) = object(b"navigate", &[b"url", b"replace"]) {
+            return Some(News::Navigate { url: url_of(at)?, replace: flag(at)? });
+        }
+        if let Some(at) = object(b"traverse", &[b"delta"]) {
+            return Some(News::Traverse(i32::try_from(integer(at, b"delta")?).ok()?));
+        }
+        object(b"reload", &[])?;
+        Some(News::Reload)
     }
 
     /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of
@@ -533,7 +628,7 @@ impl Hub {
         let (id, ok, last) = match event {
             Event::Reply { id, ok, streamed } => (id, ok, !streamed),
             Event::Chunk { id, eof, .. } => (id, true, eof),
-            Event::Fatal { code: _ } | Event::Write => return Err((Who::Network, Broken::Ended)),
+            Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Network, Broken::Ended)),
         };
         if let Some(own) = self.own.as_mut() {
             if own.id == id {
@@ -738,7 +833,7 @@ impl Hub {
         let (number, last) = match event {
             Event::Reply { id, streamed, .. } => (id, !streamed),
             Event::Chunk { id, eof, .. } => (id, eof),
-            Event::Fatal { code: _ } | Event::Write => return Err((Who::Codec, Broken::Ended)),
+            Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Codec, Broken::Ended)),
         };
         let mut page: Option<u64> = None;
         for &(job, asked) in &self.jobs {
@@ -790,6 +885,7 @@ impl Hub {
         let worker = child::spawn(&mut self.launcher, generation, Role::Worker)?;
         put(&mut self.launcher, &mut self.worker, worker);
         self.page = page;
+        self.news = Vec::new();
         Ok(())
     }
 
@@ -809,7 +905,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);

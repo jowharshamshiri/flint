@@ -11,6 +11,8 @@ use transport::exchange::Header;
 use transport::route;
 use webapi::csp::{self, Delivery, Disposition};
 use webapi::headers::List;
+use webapi::history::{self, Change, Navigation};
+use webapi::input;
 use webapi::line::Line;
 use webapi::net::{self, Net};
 use webapi::origin::{self, Origin};
@@ -22,6 +24,7 @@ use webapi::view;
 use webapi::window::{Step, VIEWPORT, Window, step};
 use wire::errors::Code;
 use wire::pipe::now_ms;
+use wire::text::Text;
 
 /// How long the page may be left while it waits for the network, in milliseconds: an exchange that takes too long is given
 /// up.
@@ -37,6 +40,11 @@ pub struct Head {
     pub jar: Jar,
     /// How many bytes the session stores for other origins.
     pub stored: usize,
+    /// How many entries the session's history has before the document's and after it, and the JSON of the state that the
+    /// document's entry has.
+    pub before: usize,
+    pub after: usize,
+    pub state: Option<Vec<u8>>,
 }
 
 #[derive(Drop)]
@@ -52,6 +60,19 @@ pub struct Page {
     pub until: Option<u64>,
     /// Why the page ended, once it has: a limit that stopped it, or a defect.
     pub ended: Option<Code>,
+    /// How far the page was scrolled when the supervisor was last told, in layout units.
+    told: (i32, i32),
+}
+
+fn push_delta(out: &mut Text, name: &[u8], delta: i32) {
+    out.raw(b"{");
+    out.key(name);
+    out.raw(b"{\"delta\":");
+    if delta < 0 {
+        out.raw(b"-");
+    }
+    out.number(delta.unsigned_abs() as u64);
+    out.raw(b"}}");
 }
 
 /// The policies that the headers give the document (Content Security Policy §2.2.2): each header's value is a list.
@@ -105,12 +126,17 @@ fn agent_of(head: &Head, given: csp::List, generation: u64, viewport: (u32, u32)
     };
     host.jar = head.jar.clone();
     host.storage.total = head.stored;
+    host.history.set_place(head.before, head.after);
+    host.input.fragment_due = host.url.fragment.is_some();
+    if let Some(state) = &head.state {
+        history::restore_state(&mut agent, state)?;
+    }
     Ok(agent)
 }
 
 impl Page {
     pub fn new() -> Page {
-        Page { generation: 0, viewport: VIEWPORT, agent: None, items: Vec::new(), evaluating: false, until: None, ended: None }
+        Page { generation: 0, viewport: VIEWPORT, agent: None, items: Vec::new(), evaluating: false, until: None, ended: None, told: (0, 0) }
     }
 
     /// Ends the page.
@@ -159,6 +185,57 @@ impl Page {
         }
     }
 
+    /// What the session is to hear of the page's history since this was asked last, each a request's payload: its entries, how far it
+    /// is scrolled, and the navigation that it asks for (schemas/ipc-v1.json, "Page requests").
+    pub fn take_news(&mut self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let Some(agent) = &mut self.agent else { return out };
+        let at = agent.host.view.position();
+        // How far an entry was scrolled is told before the page leaves it.
+        let changes = agent.host.history.take_changes();
+        if at != self.told && changes.len() == 0 {
+            self.told = at;
+            let mut news = Text::new();
+            news.raw(b"{\"scrolled\":{\"x\":");
+            news.number(at.0.max(0) as u64);
+            news.raw(b",\"y\":");
+            news.number(at.1.max(0) as u64);
+            news.raw(b"}}");
+            out.push(news.bytes);
+        }
+        for change in changes {
+            let mut news = Text::new();
+            match &change {
+                Change::Entry { url, state, replace } => {
+                    news.raw(b"{\"entry\":{\"url\":");
+                    news.string(&url.serialize(true));
+                    news.raw(b",\"state\":");
+                    match state {
+                        Some(json) => news.string(json),
+                        None => news.raw(b"null"),
+                    }
+                    news.raw(if *replace { b",\"replace\":true}}" } else { b",\"replace\":false}}" });
+                }
+                Change::Moved(delta) => push_delta(&mut news, b"moved", *delta),
+            }
+            out.push(news.bytes);
+        }
+        for navigation in agent.host.history.take_navigations() {
+            let mut news = Text::new();
+            match &navigation {
+                Navigation::To { url, replace } => {
+                    news.raw(b"{\"navigate\":{\"url\":");
+                    news.string(&url.serialize(true));
+                    news.raw(if *replace { b",\"replace\":true}}" } else { b",\"replace\":false}}" });
+                }
+                Navigation::Reload => news.raw(b"{\"reload\":{}}"),
+                Navigation::Traverse(delta) => push_delta(&mut news, b"traverse", *delta),
+            }
+            out.push(news.bytes);
+        }
+        out
+    }
+
     /// Gives the page more of its document.
     #[unconfined]
     pub fn feed(&mut self, bytes: &[u8], eof: bool) -> Result<(), Code> {
@@ -197,6 +274,10 @@ fn step_of(agent: &mut Agent<Window>, longest: u32) -> Completion<u32> {
         net::catch_up(agent)?;
     }
     view::take_loaded(agent)?;
+    if agent.host.input.fragment_due && agent.host.scripting.is_content_loaded() {
+        agent.host.input.fragment_due = false;
+        input::show_fragment(agent)?;
+    }
     let pause = match step(agent)? {
         Step::Again | Step::Task(_) => return Ok(0),
         // Rounded up, so that a timer is due when the wait ends.

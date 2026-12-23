@@ -1,0 +1,217 @@
+"""click, key, focus and following links, through `flint run` (docs/specification.md §7, §8.2, F12, F15).
+
+    input_test.py FLINT
+
+The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import http.server
+import sys
+import tempfile
+import threading
+import time
+
+from commands_test import FAILURES, Flint, check, launcher_of
+
+PAGES = {
+    "/": """<!doctype html><title>Input</title><style>
+body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px; height: 30px }
+#a:hover { color: #f00 } #a:focus { width: 120px } #link:focus-visible { color: rgb(1, 2, 3) }
+#cover { position: absolute; left: 300px; top: 0; width: 100px; height: 100px } #under { position: absolute; left: 320px; top: 20px; width: 20px; height: 20px }
+#far { position: absolute; left: 0; top: 3000px } #hidden { visibility: hidden } #none { display: none }
+#details { position: absolute; left: 500px; top: 0 }
+</style>
+<div id=outer><div id=a tabindex=0>press <b id=inner>me</b></div></div><div id=under>u</div><div id=cover>c</div>
+<p id=links style="padding-top: 200px"><a id=link href="/two">two</a> <a id=off href="/two">stopped</a> <a id=hash href="#far">far</a>
+<a id=script href="javascript:window.ran = 1">run</a> <a id=denied href="https://not-allowed.example/">denied</a> <a id=plain>plain</a></p>
+<span id=hidden>h</span><span id=none>n</span><button id=button disabled>no</button><div id=far tabindex=2>far away</div>
+<details id=details><summary id=summary>sum</summary>inside</details><div id=empty></div>
+<script>window.seen = [];
+const TYPES = ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'focus',
+  'focusin', 'pointerup', 'mouseup', 'click', 'blur', 'focusout', 'pointerout', 'pointerleave', 'mouseout', 'mouseleave', 'keydown', 'keypress', 'keyup'];
+const $ = id => document.getElementById(id);
+for (const type of TYPES) $('a').addEventListener(type, e => seen.push(type));
+$('off').addEventListener('click', e => e.preventDefault());
+window.last = null; document.addEventListener('click', e => { last = e; });
+</script>""",
+    "/two": "<!doctype html><title>Two</title><p id=p>two</p><a id=back href='/'>back</a>",
+    "/chain": "<!doctype html><script>location.href = '/chain2'</script>",
+    "/chain2": "<!doctype html><script>onload = () => location.replace('/two?end')</script>",
+    "/later": "<!doctype html><p id=start>start</p><script>setTimeout(() => { location.href = '/two?later' }, 300)</script>",
+    "/state": """<!doctype html><body style="height: 3000px"><p id=p>state</p><script>window.pops = [];
+onpopstate = e => pops.push(e.state && e.state.n); onhashchange = e => pops.push('hash');</script>""",
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = PAGES.get(self.path.split("?")[0], "")
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class Page:
+    def __init__(self, flint, origin):
+        self.flint, self.origin = flint, origin
+
+    def node(self, selector):
+        return self.flint.ask("query", selector=selector)["node"]
+
+    def click(self, selector):
+        return self.flint.ask("click", node=self.node(selector))
+
+    def run(self, source):
+        answer = self.flint.ask("evaluate", source=source, args=[])
+        return answer["value"] if isinstance(answer, dict) else answer
+
+    def same(self, source, wanted, what):
+        seen = self.run(source)
+        check(seen == wanted, what, seen)
+
+    def url(self):
+        return (self.flint.ask("info")["url"] or "").replace(self.origin, "")
+
+
+def pointing(page):
+    flint = page.flint
+    check(flint.ask("click", node={"generation": "1", "nodeId": "1"}) == "NO_DOCUMENT", "click without a document is NO_DOCUMENT")
+    check(flint.ask("key", key="Enter") == "NO_DOCUMENT", "key without a document is NO_DOCUMENT")
+    flint.ask("navigate", url=page.origin + "/")
+    check(page.click("#a") == {}, "click answers an empty object")
+    page.same("() => seen", ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove", "pointerdown", "mousedown",
+                             "focus", "focusin", "pointerup", "mouseup", "click"], "its events come in their order")
+    page.same("() => [last.constructor.name, last.isTrusted, last.detail, last.clientX, last.clientY, last.button, last.buttons, last.pointerType, "
+              "last.view === window, last.composed, last.target.id]", ["PointerEvent", True, 1, 60, 25, 0, 0, "mouse", True, True, "inner"],
+              "a click is a trusted pointer event at the element's center")
+    page.same("() => [document.activeElement.id, $('a').matches(':hover'), $('a').matches(':focus'), $('a').matches(':focus-visible'), "
+              "getComputedStyle($('a')).color, $('a').offsetWidth]", ["a", True, True, False, "rgb(255, 0, 0)", 120],
+              "the element has the pointer and the focus, and selectors see it")
+    for selector, why in [("#under", "covered"), ("#hidden", "hidden"), ("#none", "without a box"), ("#button", "disabled"), ("#empty", "empty")]:
+        check(page.click(selector) == "NOT_INTERACTABLE", f"an element that is {why} is NOT_INTERACTABLE")
+    page.same("() => { const d = document.createElement('div'); document.body.append(d); d.id = 'gone'; d.textContent = 'x'; return 1; }", 1, "(made)")
+    gone = page.node("#gone")
+    page.run("() => { $('gone').remove(); }")
+    check(flint.ask("click", node=gone) in ("NOT_INTERACTABLE", "STALE_NODE"), "an element that left the document is not clicked")
+    check(flint.ask("click", node={"generation": "1", "nodeId": "99999"}) == "STALE_NODE", "a node that never was is STALE_NODE")
+    check(page.click("#far") == {} and page.run("() => [scrollY > 2000, document.activeElement.id]") == [True, "far"],
+          "an element out of view is scrolled to")
+    page.click("#summary")
+    page.same("() => $('details').hasAttribute('open')", True, "a summary opens its details")
+    page.run("() => $('summary').click()")
+    page.same("() => [$('details').hasAttribute('open'), last.isTrusted, last.constructor.name]", [False, False, "PointerEvent"],
+              "click() activates it too, by an event that is not trusted")
+    page.same("() => { $('summary').dispatchEvent(new MouseEvent('click', {bubbles: true})); $('summary').dispatchEvent(new Event('click')); return $('details').hasAttribute('open'); }",
+              True, "as a MouseEvent of script's does, and an Event does not")
+
+
+def keys(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/")
+    order = []
+    for _ in range(4):
+        flint.ask("key", key="Tab")
+        order.append(page.run("() => document.activeElement.id"))
+    check(order == ["far", "a", "link", "off"], "Tab goes by tabindex, then in document order", order)
+    page.same("() => seen.slice(0, 8)", ["focus", "focusin", "keyup", "keydown", "blur", "focusout"], "and tells of the key and the focus")
+    flint.ask("key", key="Shift+Tab")
+    page.same("() => [document.activeElement.id, getComputedStyle($('link')).color]", ["link", "rgb(1, 2, 3)"],
+              "Shift+Tab goes back, and a focus from the keyboard is shown")
+    page.run("() => { window.keys = []; for (const t of ['keydown', 'keypress', 'keyup']) document.addEventListener(t, "
+             "e => { keys.push([t, e.key, e.code, e.keyCode, e.target.id]); if (window.stop) e.preventDefault(); }); window.stop = 1; }")
+    flint.ask("key", key="Enter")
+    page.same("() => keys", [["keydown", "Enter", "Enter", 13, "link"], ["keyup", "Enter", "Enter", 13, "link"]], "a canceled key does nothing")
+    check(page.url() == "/", "and the page stays")
+    page.run("() => { window.stop = 0; $('a').blur(); $('link').blur(); keys.length = 0; scrollTo(0, 0); }")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => [scrollY, keys[0]]", [40, ["keydown", "ArrowDown", "ArrowDown", 40, ""]], "an arrow scrolls the page")
+    flint.ask("key", key="End")
+    page.same("() => scrollY > 2000", True, "and End goes to its end")
+    page.run("() => $('link').focus()")
+    flint.ask("key", key="Enter")
+    check(page.url() == "/two", "Enter on a link follows it", page.url())
+    check(flint.ask("key", key="a") == "INVALID_REQUEST", "key refuses a key that is not the protocol's")
+
+
+def links(page):
+    flint = page.flint
+    first = flint.ask("navigate", url=page.origin + "/")
+    old = page.node("#link")
+    page.click("#off")
+    check(page.url() == "/", "a click that is canceled follows nothing")
+    page.click("#script")
+    check(page.url() == "/", "a script URL leaves the page")
+    check(page.click("#denied") == "POLICY_DENIED" and flint.ask("info")["state"] == "Ready", "a link to an origin that is not allowed is refused")
+    page.click("#hash")
+    info = flint.ask("info")
+    check(info["url"].endswith("/#far") and info["generation"] == first["generation"], "a link to a fragment keeps the document", info)
+    page.same("() => [scrollY > 2000, $('far').matches(':target')]", [True, True], "and scrolls to what it names")
+    check(page.click("#link") == {} and page.url() == "/two", "a link is followed, and its load waited for", page.url())
+    flint.ask("back")
+    page.run("() => { scrollTo(0, 2100); $('link').focus({preventScroll: true}); }")
+    flint.ask("key", key="Enter")
+    check(page.node("#p") is not None and flint.ask("click", node=old) == "STALE_NODE", "a node of the last document is STALE_NODE")
+    back = flint.ask("back")
+    check(back["url"].endswith("/#far") and page.run("() => scrollY") == 2100, "back loads the entry, scrolled as it was", back)
+    check(flint.ask("forward")["url"].endswith("/two"), "forward goes on")
+
+
+def history(page):
+    flint = page.flint
+    done = flint.ask("navigate", url=page.origin + "/chain")
+    check(done["url"].endswith("/two?end") and done["generation"] == flint.ask("info")["generation"],
+          "a page that goes elsewhere as it loads is followed", done)
+    flint.ask("navigate", url=page.origin + "/later")
+    until = time.monotonic() + 3
+    while page.url() != "/two?later" and time.monotonic() < until:
+        time.sleep(0.05)
+    check(page.url() == "/two?later", "and one that goes later by itself", page.url())
+
+    before = flint.ask("navigate", url=page.origin + "/state")
+    page.run("() => { history.pushState({n: 1}, '', '/state?1'); history.pushState({n: 2}, '', '/state?2'); history.replaceState({n: 3}, ''); }")
+    check(page.url() == "/state?2", "pushState changes the session's URL", page.url())
+    back = flint.ask("back")
+    check(back["url"].endswith("/state?1") and back["generation"] == before["generation"], "back within a document keeps it", back)
+    page.same("() => [history.state.n, location.search, pops]", [1, "?1", [1]], "and the page is told")
+    flint.ask("forward")
+    page.same("() => [history.state.n, pops]", [3, [1, 3]], "as it is going forward")
+    page.run("() => { history.back(); }")
+    time.sleep(0.2)
+    check(page.url() == "/state?1", "history.back() moves the session too", page.url())
+    page.run("() => scrollTo(0, 700)")
+    flint.ask("navigate", url=page.origin + "/two")
+    check(flint.ask("back")["url"].endswith("/state?1"), "back from another document")
+    page.same("() => [history.state.n, scrollY, history.length >= 3]", [1, 700, True], "restores the entry's state and where it was scrolled")
+    page.run("() => { history.go(-1); }")
+    time.sleep(0.5)
+    check(page.url() == "/state", "script goes to an entry of another document", page.url())
+    reload = flint.ask("reload")
+    check(reload["url"].endswith("/state") and reload["generation"] == flint.ask("info")["generation"], "reload loads the entry again")
+    page.run("() => { location.reload(); }")
+    check(int(flint.ask("info")["generation"]) == int(reload["generation"]) + 1, "and so does location.reload()")
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in [pointing, keys, links, history]:
+        with tempfile.TemporaryDirectory() as folder:
+            flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+            try:
+                part(Page(flint, origin))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+            check(flint.close() == 0, f"{part.__name__}: flint ends with 0")
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
