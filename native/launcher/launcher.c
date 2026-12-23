@@ -365,11 +365,17 @@ static char fonts_folder[PATH_MAX];
 // A read-only tmpfs becomes the codec helper's root, with /fonts the package's fonts bound read-only.
 static void codec_root(void) {
   if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) sandbox_failed("making mounts private");
+  // Taken before the root is mounted on /tmp, which hides a package that was unpacked there.
+  int fonts = (int)syscall(SYS_open_tree, AT_FDCWD, fonts_folder, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  if (fonts < 0) sandbox_failed("finding the bundled fonts");
   if (mount("flint", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=4,mode=0755") != 0) {
     sandbox_failed("mounting the codec helper's root");
   }
   if (mkdir("/tmp/fonts", 0555) != 0) sandbox_failed("making the codec helper's /fonts");
-  if (mount(fonts_folder, "/tmp/fonts", NULL, MS_BIND, NULL) != 0) sandbox_failed("binding the bundled fonts");
+  if (syscall(SYS_move_mount, fonts, "", AT_FDCWD, "/tmp/fonts", MOVE_MOUNT_F_EMPTY_PATH) != 0) {
+    sandbox_failed("binding the bundled fonts");
+  }
+  close(fonts);
   if (mount(NULL, "/tmp/fonts", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) !=
       0) {
     sandbox_failed("making the bundled fonts read-only");

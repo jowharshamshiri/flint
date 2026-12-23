@@ -13,6 +13,8 @@
 use crate::broker::{Broker, NETWORK_GENERATION};
 use crate::child::{self, Broken, CODEC_GENERATION, Child, Launcher, PageLine};
 use crate::os;
+use policy::address::Address;
+use policy::host::Host;
 use policy::url::{self, Url};
 use session::cookie::Context;
 use session::site;
@@ -25,6 +27,10 @@ use wire::text::Text;
 
 /// How many bytes may wait for a process that does not read before what fills its queue is no longer read.
 const MAX_BACKLOG: usize = 4 * 1024 * 1024;
+
+/// How long the addresses of a name are used again, in milliseconds, and the most names kept. Each use checks them anew.
+const NAME_MS: u64 = 60_000;
+const MAX_NAMES: usize = 64;
 
 /// Which process broke.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +115,8 @@ pub struct Hub {
     /// The URL of the worker's document.
     pub page: Option<Url>,
     relays: Vec<Relay>,
+    /// The names that were resolved, each with its addresses and until when they are used.
+    names: Vec<(Vec<u8>, Vec<Address>, u64)>,
     /// The page's codec jobs, each by the codec helper's id and the page's.
     jobs: Vec<(u64, u64)>,
     /// The supervisor's own requests of the network helper and of the worker.
@@ -155,6 +163,7 @@ impl Hub {
             codec: None,
             page: None,
             relays: Vec::new(),
+            names: Vec::new(),
             jobs: Vec::new(),
             own: None,
             command: None,
@@ -367,7 +376,27 @@ impl Hub {
                 let Some(addresses) = permitted else { return self.refuse(id, Code::PolicyDenied, b"the address is not one a request may reach") };
                 (self.fetch_of(fetch, &target, addresses, context), Stage::Fetching(None))
             }
-            Some(Route::Resolve(name)) => (exchange::resolve_payload(&name), Stage::Resolving(fetch)),
+            Some(Route::Resolve(name)) => {
+                if let Some(found) = self.known(&name) {
+                    return self.send_fetch(id, fetch, target, &found, context);
+                }
+                // One lookup serves every request that waits for the same name.
+                let mut asked: Option<u64> = None;
+                for relay in &self.relays {
+                    if let Stage::Resolving(_) = relay.stage {
+                        if let Some(Host::Domain(other)) = &relay.url.host {
+                            if *other == name {
+                                asked = Some(relay.network);
+                            }
+                        }
+                    }
+                }
+                if let Some(number) = asked {
+                    self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage: Stage::Resolving(fetch), dropped: false });
+                    return Ok(());
+                }
+                (exchange::resolve_payload(&name), Stage::Resolving(fetch))
+            }
             None => return self.refuse(id, Code::PolicyDenied, b"the URL's host is not one the network can reach"),
         };
         let Some(network) = self.network.as_mut() else { return self.refuse(id, Code::NetworkError, b"the network helper is gone") };
@@ -456,20 +485,24 @@ impl Hub {
                 return own.take(frame, event).map_err(violation);
             }
         }
-        let mut place: Option<usize> = None;
-        let mut at: usize = 0;
-        for relay in &self.relays {
-            if relay.network == id {
-                place = Some(at);
-            }
-            at = at.saturating_add(1);
+        // A lookup may have several that wait for it; a request that was sent has one. One of the supervisor's own that it no
+        // longer waits for has none.
+        let mut mine: Vec<Relay> = Vec::new();
+        let mut others: Vec<Relay> = Vec::new();
+        for relay in std::mem::replace(&mut self.relays, Vec::new()) {
+            if relay.network == id { mine.push(relay) } else { others.push(relay) }
         }
-        // A request of the supervisor's own that it no longer waits for is nobody's.
-        let Some(place) = place else { return Ok(()) };
-        if place >= self.relays.len() {
-            return Ok(());
+        self.relays = others;
+        for relay in mine {
+            self.relay_says(relay, &frame, ok, last)?;
         }
-        let relay = self.relays.remove(place);
+        Ok(())
+    }
+
+    /// What the network helper said of one of the page's requests.
+    #[unconfined]
+    fn relay_says(&mut self, relay: Relay, frame: &Frame, ok: bool, last: bool) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| (Who::Network, Broken::Violation(violation));
         if relay.dropped {
             if !last {
                 self.relays.push(relay);
@@ -481,7 +514,7 @@ impl Hub {
             Stage::Resolving(fetch) => fetch,
             Stage::Fetching(chunks) => {
                 if frame.kind == FrameKind::Reply && ok {
-                    match exchange::response(&frame) {
+                    match exchange::response(frame) {
                         Ok(response) => if credentials {
                             for header in &response.headers {
                                 if route::same_name(&header.name, b"set-cookie") {
@@ -500,20 +533,30 @@ impl Hub {
                     };
                     self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), dropped: false });
                 }
-                return self.tell(frame.kind, page, ipc::payload_text(&frame), last);
+                return self.tell(frame.kind, page, ipc::payload_text(frame), last);
             }
         };
         if !ok {
-            return self.tell(FrameKind::Reply, page, ipc::payload_text(&frame), true);
+            return self.tell(FrameKind::Reply, page, ipc::payload_text(frame), true);
         }
-        let Some(found) = exchange::resolved(&frame) else { return Err(violation(Violation::Malformed)) };
+        let Some(found) = exchange::resolved(frame) else { return Err(violation(Violation::Malformed)) };
+        if let Some(Host::Domain(name)) = &target.host {
+            self.learn(name, &found);
+        }
+        self.send_fetch(page, fetch, target, &found, context)
+    }
+
+    /// Sends a request of the page's to the addresses that were found for its host, if each is permitted.
+    #[unconfined]
+    fn send_fetch(&mut self, page: u64, fetch: Fetch, target: Url, found: &[Address], context: Context) -> Result<(), (Who, Broken)> {
         let permitted = match &target.host {
-            Some(host) => route::permitted(host, &found),
+            Some(host) => route::permitted(host, found),
             None => None,
         };
         let Some(addresses) = permitted else { return self.refuse(page, Code::PolicyDenied, b"the host resolves to an address that is not public") };
+        let credentials = fetch.credentials;
         let payload = self.fetch_of(fetch, &target, addresses, context);
-        let Some(network) = self.network.as_mut() else { return Ok(()) };
+        let Some(network) = self.network.as_mut() else { return self.refuse(page, Code::NetworkError, b"the network helper is gone") };
         match network.ask(&payload) {
             Ok(number) => {
                 self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(None), dropped: false });
@@ -522,6 +565,29 @@ impl Hub {
             Err(Broken::Violation(Violation::Id)) => self.refuse(page, Code::ResourceLimit, b"too many requests are open"),
             Err(broken) => Err((Who::Network, broken)),
         }
+    }
+
+    /// The addresses of a name that was resolved within `NAME_MS`.
+    #[unconfined]
+    pub fn known(&mut self, name: &[u8]) -> Option<Vec<Address>> {
+        let now = os::now_ms();
+        self.names.retain(|entry| entry.2 > now);
+        for (known, addresses, _) in &self.names {
+            if known.as_slice() == name {
+                return Some(addresses.clone());
+            }
+        }
+        None
+    }
+
+    /// Keeps the addresses of a name.
+    #[unconfined]
+    pub fn learn(&mut self, name: &[u8], addresses: &[Address]) {
+        self.names.retain(|entry| entry.0.as_slice() != name);
+        if self.names.len() >= MAX_NAMES {
+            self.names.remove(0);
+        }
+        self.names.push((name.to_vec(), addresses.to_vec(), os::now_ms().saturating_add(NAME_MS)));
     }
 
     /// The network helper broke: every request of the page's has failed, and there is none until one is started again.
@@ -688,7 +754,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, worker, network, codec, page: _, relays: _, jobs: _, own: _, command: _ } = self;
+        let Hub { mut launcher, broker: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);
