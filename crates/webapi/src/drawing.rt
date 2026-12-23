@@ -1,0 +1,183 @@
+//! SVG files as pictures (docs/specification.md F11): a file's document, read as XML and kept apart from the page, becomes the
+//! scene that layout and paint draw in the box of an `img`. No script of it runs, and nothing that it names is fetched
+//! (SVG 2 §2.2.4, "secure static mode").
+
+use crate::text as units;
+use crate::view::Measures;
+use css::document::Computer;
+use css::space::{self, ONE};
+use css::text::Num;
+use dom::name;
+use dom::node::{Dom, NodeId};
+use html::xml;
+use layout::svg::{self, Align, Builder, Drawing};
+use policy::percent;
+use std::vec::Vec;
+
+/// The default object size, for a picture that has no size of its own (CSS Images 3 §5.1), in CSS pixels.
+const DEFAULT_SIZE: (i64, i64) = (300, 150);
+
+/// The most elements that the `use` elements of a file may stand for, all together.
+const MAX_USED: usize = 65536;
+
+fn attribute(dom: &Dom, element: NodeId, local: &[u8]) -> Vec<u16> {
+    match dom.attribute_value(element, local) {
+        Ok(Some(value)) => value,
+        _ => Vec::new(),
+    }
+}
+
+/// The id that an address names in the file itself; None for an address of anything else.
+fn local_id(address: &[u16]) -> Option<Vec<u16>> {
+    match address.split_first() {
+        Some((&first, id)) if first == 0x23 && id.len() > 0 => Some(id.to_vec()),
+        _ => None,
+    }
+}
+
+/// Where a `use` element points: its `href`, or its XLink `href` without one (SVG 2 §5.6).
+fn address(dom: &Dom, element: NodeId) -> Vec<u16> {
+    if let Ok(Some(value)) = dom.attribute_value(element, b"href") {
+        return value;
+    }
+    match dom.get_attribute_ns(element, Some(&name::ascii(name::XLINK_NS)), &name::ascii(b"href")) {
+        Ok(Some(value)) => value,
+        _ => Vec::new(),
+    }
+}
+
+/// The first element of an id among those that the file itself has.
+fn first_of(ids: &[(Vec<u16>, NodeId)], id: &[u16]) -> Option<NodeId> {
+    for (known, element) in ids {
+        if name::is_same(known, id) {
+            return Some(*element);
+        }
+    }
+    None
+}
+
+/// Whether `element` is what a reference to `id` would show again within itself (SVG 2 §5.6: a circular reference, which shows
+/// nothing).
+fn is_within(dom: &Dom, element: NodeId, id: &[u16]) -> bool {
+    let mut at = Some(element);
+    for _ in 0..dom::node::MAX_DEPTH + 2 {
+        let Some(node) = at else { return false };
+        if name::is_same(&attribute(dom, node, b"id"), id) {
+            return true;
+        }
+        at = match dom.parent_element(node) {
+            Ok(parent) => parent,
+            Err(_) => return true,
+        };
+    }
+    true
+}
+
+/// Gives every `use` element a copy of what it names, in place of its own content.
+fn expand(dom: &mut Dom, document: NodeId, ids: &[(Vec<u16>, NodeId)]) -> Option<()> {
+    let mut left: Vec<NodeId> = Vec::new();
+    for element in dom.descendant_elements(document).ok()? {
+        if svg::is_svg(dom, element, b"use") {
+            left.push(element);
+        }
+    }
+    let mut made: usize = left.len();
+    // Each copy may hold others: with what is made bounded, so are the rounds.
+    for _ in 0..MAX_USED {
+        let Some(element) = left.pop() else { return Some(()) };
+        for child in dom.children(element).ok()?.clone() {
+            dom.remove(child, true).ok()?;
+        }
+        let Some(id) = local_id(&address(dom, element)) else { continue };
+        let Some(named) = first_of(ids, &id) else { continue };
+        if is_within(dom, element, &id) {
+            continue;
+        }
+        made = made.saturating_add(dom.subtree(named).ok()?.len());
+        if made > MAX_USED {
+            return None;
+        }
+        let copy = dom.clone_node(named, None, true).ok()?;
+        dom.append_child(copy, element).ok()?;
+        for inner in dom.subtree(copy).ok()? {
+            if svg::is_svg(dom, inner, b"use") {
+                left.push(inner);
+            }
+        }
+    }
+    None
+}
+
+/// The picture of an SVG file whose URL has this fragment; None for bytes that are no SVG document.
+pub fn read(bytes: &[u8], fragment: Option<&[u8]>) -> Option<Drawing> {
+    let mut dom = Dom::new();
+    let document = xml::parse(&mut dom, b"image/svg+xml", bytes).ok()?;
+    let root = dom.document_element(document).ok()??;
+    if !svg::is_svg(&dom, root, b"svg") {
+        return None;
+    }
+    let mut ids: Vec<(Vec<u16>, NodeId)> = Vec::new();
+    for element in dom.descendant_elements(document).ok()? {
+        let id = attribute(&dom, element, b"id");
+        if id.len() > 0 {
+            ids.push((id, element));
+        }
+    }
+    expand(&mut dom, document, &ids)?;
+    let mut computer = Computer::new(&dom, document, Num::of_int(DEFAULT_SIZE.0), Num::of_int(DEFAULT_SIZE.1)).ok()?;
+    computer.state.target = match fragment {
+        Some(fragment) => first_of(&ids, &units::units(&percent::decode(fragment))),
+        None => None,
+    };
+    let (width, height, ratio) = svg::natural(&dom, root);
+    let state = computer.state.clone();
+    let mut metrics = Measures { fonts: None };
+    let mut builder = Builder {
+        dom: &dom,
+        styles: &mut computer,
+        state: &state,
+        metrics: &mut metrics,
+        items: Vec::new(),
+        named: Vec::new(),
+        patterns: Vec::new(),
+        instances: true,
+    };
+    let mut scene = builder.scene(root);
+    if let (None, Some(width), Some(height)) = (scene.view_box, width, height) {
+        // A picture is scaled whole: one without a view box has its natural size for one.
+        if width > 0 && height > 0 {
+            scene.view_box = Some([0, 0, width, height]);
+            scene.align = Align { none: true, x: 0, y: 0, slice: false };
+        }
+    }
+    Some(Drawing { scene, width: layout::tree::svg_units(width), height: layout::tree::svg_units(height), ratio })
+}
+
+/// A drawing's width and height in whole CSS pixels: its natural ones, one from the other by its ratio, and else those that the
+/// default object size gives it (CSS Images 3 §5.3).
+pub fn size(drawing: &Drawing) -> (u32, u32) {
+    let px = |units: i32| -> i64 { (units as i64).saturating_mul(ONE / 64) };
+    let by = |length: i64, over: i64, under: i64| -> i64 { space::mul(length, space::div(over, under)) };
+    let (width, height) = match (drawing.width, drawing.height, drawing.ratio) {
+        (Some(width), Some(height), _) => (px(width), px(height)),
+        (Some(width), None, Some((a, b))) => (px(width), by(px(width), b, a)),
+        (None, Some(height), Some((a, b))) => (by(px(height), a, b), px(height)),
+        (None, None, Some((a, b))) => {
+            let (most_wide, most_high) = (DEFAULT_SIZE.0 * ONE, DEFAULT_SIZE.1 * ONE);
+            let high = by(most_wide, b, a);
+            if high <= most_high { (most_wide, high) } else { (by(most_high, a, b), most_high) }
+        }
+        (width, height, None) => (
+            match width {
+                Some(width) => px(width),
+                None => DEFAULT_SIZE.0 * ONE,
+            },
+            match height {
+                Some(height) => px(height),
+                None => DEFAULT_SIZE.1 * ONE,
+            },
+        ),
+    };
+    let whole = |length: i64| -> u32 { u32::try_from(length.saturating_add(ONE / 2) / ONE).unwrap_or(0) };
+    (whole(width), whole(height))
+}

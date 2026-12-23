@@ -1,0 +1,114 @@
+"""SVG files that `img` elements show, through `flint run` (docs/specification.md F11).
+
+    images_test.py FLINT
+
+Colors are read from the screenshot's pixels. The pages are served by this driver on loopback. FLINT is the launcher of a
+flint_runtime folder.
+"""
+
+import base64
+import http.server
+import struct
+import sys
+import tempfile
+import threading
+import zlib
+
+from commands_test import FAILURES, Flint, check, launcher_of
+
+NS = "xmlns='http://www.w3.org/2000/svg'"
+RED, GREEN, BLUE, WHITE = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
+SVG = "image/svg+xml"
+FILES = {
+    "/sized.svg": (SVG, f"<svg {NS} width='40' height='20'><rect width='40' height='20' fill='lime'/></svg>"),
+    "/ratio.svg": (SVG, f"<svg {NS} viewBox='0 0 2 1'><rect width='2' height='1' fill='blue'/></svg>"),
+    "/chosen.svg": (SVG, f"""<svg {NS} xmlns:l="http://www.w3.org/1999/xlink" width="20" height="20">
+<style>use:not(:target) {{ display: none }}</style><defs><rect id="r" width="20" height="20"/></defs>
+<use id="green" l:href="#r" fill="lime"/><use id="red" href="#r" fill="red"/></svg>"""),
+    "/moved.svg": (SVG, f"""<svg {NS} width="40" height="20"><g id="g"><rect width="10" height="20" fill="blue"/></g>
+<use href="#g" x="20"/><g id="loop"><use href="#loop"/></g></svg>"""),
+    "/inert.svg": (SVG, f"""<svg {NS} width="20" height="20"><script>document.documentElement.remove()</script>
+<image href="/asked.png" width="20" height="20"/><rect width="20" height="20" fill="lime"/></svg>"""),
+    "/broken.svg": (SVG, f"<svg {NS} width='20' height='20'><rect></svg>"),
+    "/other.svg": (SVG, "<html xmlns='http://www.w3.org/1999/xhtml'/>"),
+    "/typeless.svg": ("text/plain", f"<svg {NS} width='20' height='20'/>"),
+    "/": ("text/html", """<!doctype html><style>body{margin:0} img{position:absolute;left:0}</style>
+<img src=sized.svg style="top:0"><img src=sized.svg width=80 style="top:20px">
+<img src=ratio.svg style="top:100px;width:100px;height:100px;object-fit:contain">
+<img src=chosen.svg#green style="top:200px"><img src=chosen.svg#red style="top:220px"><img src=moved.svg style="top:240px">
+<img src=inert.svg style="top:260px">
+<img src=ratio.svg style="top:300px;height:50px"><img srcset="sized.svg 2x" style="top:400px">
+<img class=bad src=broken.svg><img class=bad src=other.svg><img class=bad src=typeless.svg>
+<script>window.failed = []; for (const i of document.querySelectorAll('.bad')) i.onerror = () => failed.push(i.getAttribute('src'));</script>"""),
+}
+ASKED = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ASKED.append(self.path)
+        kind, body = FILES.get(self.path, ("text/plain", ""))
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def pixels(png):
+    """The rows of an RGBA8 PNG whose rows may be filtered in any way."""
+    at, data, width = 8, b"", 0
+    while at < len(png):
+        length, kind = struct.unpack(">I4s", png[at:at + 8])
+        if kind == b"IHDR":
+            width = struct.unpack(">I", png[at + 8:at + 12])[0]
+            assert png[at + 16:at + 18] == b"\x08\x06", "RGBA8"
+        if kind == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += 12 + length
+    raw, stride, rows, before = zlib.decompress(data), width * 4, [], bytearray(width * 4)
+    for start in range(0, len(raw), stride + 1):
+        how, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            a, b, c = row[i - 4] if i > 3 else 0, before[i], before[i - 4] if i > 3 else 0
+            p = a + b - c
+            paeth = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            row[i] = (row[i] + [0, a, b, (a + b) // 2, paeth][how]) & 255
+        rows.append(row)
+        before = row
+    return rows
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+        flint.ask("navigate", url=origin + "/")
+        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        for x, y, color, what in [
+            (39, 19, GREEN, "a file is drawn at its natural size"), (41, 10, WHITE, "and no further"),
+            (79, 59, GREEN, "one with a natural size and no view box is scaled whole"),
+            (50, 120, WHITE, "object-fit keeps a view box's ratio"), (50, 150, BLUE, "within its box"),
+            (10, 210, GREEN, "the URL's fragment is the file's :target"), (10, 230, RED, "and another gives another picture"),
+            (5, 250, BLUE, "an element that is used is drawn where it is"), (25, 250, BLUE, "and where it is used"),
+            (15, 250, WHITE, "and not between"), (10, 270, GREEN, "a file's script does not run"),
+            (99, 349, BLUE, "a width follows from the height and the ratio"), (101, 325, WHITE, "and no more"),
+            (19, 409, GREEN, "a 2x source has half its natural size"), (21, 405, WHITE, "in each direction"),
+        ]:
+            check(tuple(rows[y][x * 4:x * 4 + 3]) == color, what, (x, y, tuple(rows[y][x * 4:x * 4 + 4])))
+        check("/asked.png" not in ASKED, "nothing that a file names is fetched", ASKED)
+        failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
+        check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
+        flint.close()
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
