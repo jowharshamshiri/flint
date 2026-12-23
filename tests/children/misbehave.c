@@ -33,12 +33,12 @@ static void misbehave(__attribute__((unused)) const struct request *r) {
   __attribute__((unused)) char body[512], other[24];
   __attribute__((unused)) size_t at = 0;
 #if SCENARIO == KIND
-  // A storage write: a kind that a worker of this release may not send.
-  put(body, &at, "{\"v\":1,\"kind\":\"storageWrite\",\"id\":\"");
+  // A storage read: a kind that no role may send.
+  put(body, &at, "{\"v\":1,\"kind\":\"storageRead\",\"id\":\"");
   put(body, &at, r->id);
   put(body, &at, "\",\"generation\":\"");
   put(body, &at, r->generation);
-  put(body, &at, "\",\"payload\":{\"origin\":\"https://127.0.0.1:8443\",\"storage\":\"local\",\"op\":\"clear\"}}");
+  put(body, &at, "\",\"payload\":{\"origin\":\"https://127.0.0.1:8443\",\"storage\":\"local\",\"key\":\"a\"}}");
   send_frame(body);
 #elif SCENARIO == SEQUENCE
   // A streamed reply whose first chunk claims sequence 1.
