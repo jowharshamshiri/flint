@@ -194,6 +194,17 @@ def painting(page):
     page.same("() => $('a').contentWindow.innerWidth", 400, "its viewport is its box's size as the page is")
 
 
+def resizing(page):
+    """A frame whose box has another size is told of it at the next frame, though nothing asks for a layout (HTML §8.1.7.3)."""
+    page.flint.ask("navigate", url=page.origin + "/")
+    seen = page.run("""async () => { document.body.style.display = 'none'; const f = document.createElement('iframe'); f.style.cssText = 'width: 100px; height: 80px; border: 0';
+const loaded = new Promise(r => { f.onload = r; }); f.srcdoc = '<!doctype html><style>body { margin: 0 } div { width: 50vw; height: 50vh }</style><div></div>'; document.body.append(f); await loaded;
+const size = () => { const r = f.contentDocument.querySelector('div').getBoundingClientRect(); return [r.width, r.height]; }, out = [];
+const told = change => { const resized = new Promise(r => f.contentWindow.addEventListener('resize', () => r(true), { once: true })); change(); return Promise.race([resized, new Promise(r => setTimeout(() => r(false), 1000))]); };
+out.push(await told(() => { document.body.style.display = ''; }), size()); out.push(await told(() => { f.style.width = '300px'; f.style.height = '200px'; }), size()); f.remove(); return out; }""")
+    check(seen == [True, [50, 40], True, [150, 100]], "a frame that gets a box, or another size, gets a resize event and the size", seen)
+
+
 def pointing(page):
     page.go("/input")
     check(page.click("#f") == {}, "a frame is clicked")
@@ -398,7 +409,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
+    for part in [loading, history, painting, resizing, pointing, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:
