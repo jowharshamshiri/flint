@@ -120,13 +120,36 @@ def rules(page):
               [True, False, True, True, "\\31 a\\ b"], "CSS.supports and CSS.escape")
 
 
+def sheets(page):
+    page.flint.ask("navigate", url=page.origin + "/rules")
+    page.same("""() => { const s = document.head.appendChild(document.createElement('style')).sheet;
+        s.insertRule('@font-face { font-family: "A B"; src: url(a.woff2) }', 0); const r = s.cssRules[0]; r.style.unicodeRange = 'u+a?'; r.style.src = '';
+        return [r.constructor.name, r.style.constructor.name, r.style.fontFamily, r.style.length, r.style[1], r.style.cssText, r.style.parentRule === r]; }""",
+              ["CSSFontFaceRule", "CSSFontFaceDescriptors", "A B", 2, "unicode-range", "font-family: A B; unicode-range: U+A0-AF;", True], "an @font-face rule has its descriptors")
+    page.same("""() => { const s = document.head.appendChild(document.createElement('style')).sheet; s.insertRule('@keyframes k { from { top: 1px } to { top: 2px } }', 0);
+        const r = s.cssRules[0]; return [r[0].keyText, r[1] === r.cssRules[1], r[2] === undefined, r.length, r.constructor.name, [...r].length]; }""",
+              ["0%", True, True, 2, "CSSKeyframesRule", 2], "a @keyframes rule has its keyframes by their places")
+    page.same("""() => { const s = document.head.appendChild(document.createElement('style')).sheet; s.insertRule('@import "data:text/css,"screen', 0);
+        const r = s.cssRules[0], child = r.styleSheet, before = [child.parentStyleSheet === s, child.media === r.media, r.media.mediaText, child.cssRules.length];
+        s.deleteRule(0); return [...before, child.parentStyleSheet]; }""", [True, True, "screen", 0, None], "an @import rule has its sheet at once, until it goes")
+    page.same("""() => { const a = new CSSStyleSheet, b = new CSSStyleSheet, all = document.adoptedStyleSheets, p = document.body.appendChild(document.createElement('p'));
+        a.replaceSync('p { top: 1px }'); b.replaceSync('p { top: 2px }'); const top = () => getComputedStyle(p).top, seen = [];
+        all.push(a, b); seen.push(top()); all.pop(); seen.push(top()); all[1] = b; seen.push(top()); all.length = 0; seen.push(top());
+        for (const f of [() => all.push(1), () => { all[0] = document.styleSheets[0]; }, () => { all[3] = a; if (all.length) throw 0; }, () => { all.length = -1; }]) try { f(); seen.push(all.length); } catch (e) { seen.push(e.name); }
+        return [Array.isArray(all), all === document.adoptedStyleSheets, ...seen]; }""",
+              [True, True, "2px", "1px", "2px", "auto", "TypeError", "NotAllowedError", 0, "RangeError"], "the adopted sheets are an array that script changes")
+    page.same("""() => { const p = document.body.appendChild(document.createElement('p')); p.style.setProperty('--own', '1'); p.style.backgroundImage = 'url(x.png)';
+        const s = getComputedStyle(p); return [s[s.length - 1], s.backgroundImage.startsWith('url("http://'), s.minWidth, p.style.backgroundImage]; }""",
+              ["--own", True, "0px", 'url("x.png")'], "a computed style lists custom properties, and its URLs are absolute")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, motion, rules]:
+        for part in [used, text, motion, rules, sheets]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

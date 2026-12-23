@@ -88,7 +88,8 @@ impl Sheet {
                 if kind == At::Import && *k != At::Import && *k != At::LayerStatement {
                     allowed = false;
                 }
-                if kind == At::Namespace && *k != At::Import && *k != At::Namespace {
+                // A @layer statement is ignored where @import rules are to come first, and so where @namespace rules are.
+                if kind == At::Namespace && *k != At::Import && *k != At::Namespace && *k != At::LayerStatement {
                     allowed = false;
                 }
             }
@@ -157,7 +158,7 @@ impl Sheet {
             let matches = supports::condition(s, raw.prelude_start, raw.prelude_end, &self.namespaces)?;
             let start = s.skip_ws(raw.prelude_start, raw.prelude_end);
             let end = s.trim_end(start, raw.prelude_end);
-            let condition = s.text_of(start, end);
+            let condition = supports::condition_text(s, start, end);
             let rules = self.children(s, a, b, depth - 1);
             return Some(self.push(Rule::Supports { condition, matches, rules }));
         }
@@ -232,23 +233,81 @@ impl Sheet {
     fn keyframe(&mut self, s: &Stream, raw: &Raw) -> Option<usize> {
         let (a, b) = raw.block?;
         let keys = keyframe_selectors(s, raw.prelude_start, raw.prelude_end)?;
-        let mut block = Block::parse_keyframe(s, a, b, &self.namespaces);
-        // The animation properties but animation-timing-function are ignored.
-        let mut kept: Vec<decl::Declaration> = Vec::new();
-        for d in block.decls {
-            let keep = match &d.name {
-                decl::Name::Long(id) => {
-                    let n = text::ascii(props::name(*id));
-                    !text::starts_ignoring_case(&n, b"animation-") || text::is(&n, b"animation-timing-function")
-                }
-                decl::Name::Custom(_) => true,
-            };
-            if keep {
-                kept.push(d);
+        let block = in_keyframe(Block::parse_keyframe(s, a, b, &self.namespaces));
+        Some(self.push(Rule::Keyframe { keys, block }))
+    }
+
+    /// The descriptors of an `@font-face` rule, each with its serialized value.
+    pub fn descriptors(&self, i: usize) -> &[(Text, Text)] {
+        match self.rules.get(i) {
+            Some(Rule::FontFace { descriptors }) => descriptors,
+            _ => &[],
+        }
+    }
+
+    /// The value of a descriptor of an `@font-face` rule, empty for one it has not.
+    pub fn descriptor(&self, i: usize, name: &[u32]) -> Text {
+        for (known, value) in self.descriptors(i) {
+            if text::same(known, name) {
+                return declared(known, value);
             }
         }
-        block = Block { decls: kept };
-        Some(self.push(Rule::Keyframe { keys, block }))
+        Vec::new()
+    }
+
+    /// Sets a descriptor of an `@font-face` rule, or takes it away for an empty value: whether anything changed. A value that is not
+    /// valid changes nothing.
+    pub fn set_descriptor(&mut self, i: usize, name: &[u32], source: &[u32]) -> bool {
+        let s = Stream::new(source);
+        let n = s.len();
+        let start = s.skip_ws(0, n);
+        let given = if start == n { None } else { crate::fontface::descriptor(name, &s, start, s.trim_end(start, n)) };
+        if given.is_none() && start < n {
+            return false;
+        }
+        let Some(Rule::FontFace { descriptors }) = self.rules.get_mut(i) else { return false };
+        let place = descriptors.iter().position(|(known, _)| text::same(known, name));
+        match (place, given) {
+            (Some(at), Some(value)) => {
+                if let Some(entry) = descriptors.get_mut(at) {
+                    entry.1 = value;
+                }
+                true
+            }
+            (Some(at), None) => {
+                descriptors.remove(at);
+                true
+            }
+            (None, Some(value)) => {
+                descriptors.push((text::copy(name), value));
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// Puts the descriptors of a text in place of an `@font-face` rule's (`cssText`).
+    pub fn set_descriptors(&mut self, i: usize, source: &[u32]) {
+        let s = Stream::new(source);
+        let given = font_face(&s, 0, s.len());
+        if let Some(Rule::FontFace { descriptors }) = self.rules.get_mut(i) {
+            *descriptors = given;
+        }
+    }
+
+    /// The descriptors of an `@font-face` rule as `cssText` has them.
+    pub fn descriptors_text(&self, i: usize) -> Text {
+        let mut out: Text = Vec::new();
+        for (name, value) in self.descriptors(i) {
+            if out.len() > 0 {
+                out.push(0x20);
+            }
+            text::push_all(&mut out, name);
+            text::push_ascii(&mut out, b": ");
+            text::push_all(&mut out, &declared(name, value));
+            out.push(0x3B);
+        }
+        out
     }
 
     /// A keyframe rule's `keyText`: its offsets.
@@ -733,12 +792,13 @@ fn import(s: &Stream, start: usize, end: usize) -> Option<Rule> {
                 i = s.skip_ws(i + 1, end);
             } else if i < end && t2.is_function(b"layer") {
                 let (a, b) = s.inside(i, end);
-                let names = layer_names(s, a, b)?;
-                if names.len() != 1 {
-                    return None;
+                // What is no layer's name is a media query that is not known (CSS Cascade 5 §2).
+                if let Some(names) = layer_names(s, a, b) {
+                    if names.len() == 1 {
+                        layer = Some(Some(text::copy(&names[0])));
+                        i = s.skip_ws(s.next(i), end);
+                    }
                 }
-                layer = Some(Some(text::copy(&names[0])));
-                i = s.skip_ws(s.next(i), end);
             }
         }
         None => {}
@@ -902,6 +962,34 @@ fn keyframe_selectors(s: &Stream, start: usize, end: usize) -> Option<Vec<Num>> 
         }
     }
     Some(out)
+}
+
+/// A descriptor's value as a declaration has it: a family's name, which is kept as a string, without quotes where it needs none.
+fn declared(name: &[u32], value: &[u32]) -> Text {
+    let mut out: Text = Vec::new();
+    match Stream::new(value).tok(0) {
+        Some(token) if text::is(name, b"font-family") && token.kind == Kind::String => values::write_family(&mut out, &token.value),
+        _ => text::push_all(&mut out, value),
+    }
+    out
+}
+
+/// The declarations that a keyframe takes: of the animation properties, animation-timing-function alone (CSS Animations 1 §3).
+pub fn in_keyframe(block: Block) -> Block {
+    let mut kept: Vec<decl::Declaration> = Vec::new();
+    for d in block.decls {
+        let keep = match &d.name {
+            decl::Name::Long(id) => {
+                let n = text::ascii(props::name(*id));
+                !text::starts_ignoring_case(&n, b"animation-") || text::is(&n, b"animation-timing-function")
+            }
+            decl::Name::Custom(_) => true,
+        };
+        if keep {
+            kept.push(d);
+        }
+    }
+    Block { decls: kept }
 }
 
 /// The descriptors of an @font-face block that are valid (CSS Fonts 4, "Font Resources"), each as its
