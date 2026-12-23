@@ -57,7 +57,7 @@ def png(color):
 # What a style uses comes late: the page has loaded by the time that it is asked for.
 FILES["/late.png"] = ("image/png", png(GREEN))
 FILES["/late"] = ("text/html", """<!doctype html><style>@font-face{font-family:late;src:url(late.ttf)}
-body{margin:0;font:40px late} div{width:40px;height:20px;background:url(late.png)}</style><p style="margin:0"><span>iiii</span></p><div></div>""")
+body{margin:0;font:40px late} div{width:40px;height:20px;background:url(late.png)}</style><body onload="atLoad = {value: document.querySelector('span').offsetWidth}"><p style="margin:0"><span>iiii</span></p><div></div>""")
 # After the load event script changes what the styles use without an end.
 FILES["/later"] = ("text/html", """<!doctype html><div id=d style="width:40px;height:20px"></div><script>let n = 0;
 const next = () => { d.style.backgroundImage = 'url(late.png?' + n++ + ')'; }; onload = () => { next(); setInterval(next, 20); };</script>""")
@@ -121,6 +121,7 @@ def late(flint, origin):
     check(sorted(asked) == ["/late.png", "/late.ttf"], "what the styles use is asked for once", asked)
     wide = "() => document.querySelector('span').offsetWidth"
     width = flint.ask("evaluate", source=wide, args=[])
+    check(flint.ask("evaluate", source="() => atLoad.value", args=[]) == width, "the load event comes after them: a page measures its text there", width)
     time.sleep(0.6)
     check(flint.ask("screenshot")["base64"] == seen, "a page is drawn with the font and the picture that came last")
     check(flint.ask("evaluate", source=wide, args=[]) == width, "and measured with them", width)
