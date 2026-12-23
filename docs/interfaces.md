@@ -25,8 +25,13 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 4 | the supervisor's control requests (frames), which the launcher reads |
 | 5 | the launcher's private folder: a tmpfs reachable through no path, holding the children's FIFOs |
 | 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
+| 7, 8 | the page worker's requests to the network helper, which the supervisor reads, and their answers, which it writes |
+| 9, 10 | the page worker's jobs for the codec helper, and their answers, likewise |
 
-A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1, `/dev/null` as 2, and nothing else.
+A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1 and `/dev/null` as 2. A worker also gets the
+other ends of 7 to 10 as its descriptors 3 to 6; there is one worker at a time, and the launcher empties these pipes before
+each. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
+Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
 What each process may do is in docs/trust-register.md, "The launcher boundary".
@@ -70,14 +75,27 @@ which this is.
 
 What a valid request gets depends on the session's state (`crates/supervisor/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
-`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). The methods of a document's
-own (`query` to `screenshot`, `console`) answer `UNSUPPORTED` in Ready until the DOM, layout and script are part of the build.
+`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). `click`, `type`, `key` and `scroll` answer
+`UNSUPPORTED` in Ready until input is part of the build.
+
+### Reading a page
+
+| Method | Answers | and an error |
+|---|---|---|
+| `query`, `queryAll` | the handle of the first match or null; every match in document order | `INVALID_SELECTOR`; over 1000 matches `RESOURCE_LIMIT` |
+| `text`, `attribute`, `rect` | the textContent; the value or null; the rectangle around the element's boxes through its transforms, or null without a box | `STALE_NODE` for a node of a retired document, or one that is gone |
+| `wait` | the first match once it is attached, visible or hidden (null where nothing matches `hidden`) | `INVALID_SELECTOR`; `TIMEOUT` by `timeoutMs`, which leaves the page as it is |
+| `evaluate` | the function's value, awaited if it is a promise. As JSON.stringify writes it: an undefined member is left out, an undefined element is null, and `toJSON` is called | `JS_EXCEPTION` with what was thrown, or for a source that is no function; `SERIALIZATION` for a function, symbol, BigInt, cycle or number that is not finite; over 1 MiB `RESOURCE_LIMIT`. A script that runs past a limit, or a promise that is not settled by the timeout, ends the page (Failed) |
+| `console` | the session's last 128 entries, those of its earlier documents among them | |
+| `screenshot` | the viewport, or with `fullPage` the page from its top | a page over 1920 × 4096, or a PNG over 11 MiB, `RESOURCE_LIMIT` |
 
 ### Navigation and state
 
 `navigate` takes an absolute URL (`INVALID_REQUEST` otherwise) and fetches it through the network broker
-(`crates/supervisor/src/broker.rt`), following up to 10 redirects. The document is committed once all of it has
-arrived: a new generation with a fresh worker, a history entry, and Ready. `back` and `forward` reload the history
+(`crates/supervisor/src/broker.rt`), following up to 10 redirects. Once all of the document has arrived it goes to a fresh
+worker, a new generation; it is committed, with a history entry and Ready, once the page has loaded as far as `wait` says.
+`load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
+policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. `back` and `forward` reload the history
 entry before or after (`NO_HISTORY` at either end), and `reload` the current one, each as a new generation.
 
 | A navigation | is answered | and the session |
@@ -135,9 +153,29 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | Payload | Reply result |
 |---|---|
 | `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` | `{"width":W,"height":H}` |
+| `{"open":{"url","status","headers","start"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding |
+| `{"feed":{"bytes","eof"}}` | `{}`: more of the document |
+| `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far |
+| `{"command":{"method","params"}}` for a method that reads the page | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
 | `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","socket","openRoot"}`, each a system call's answer |
 
-The supervisor sends a viewport command when a worker starts, so the worker knows its surface before the ready line.
+The supervisor sends a viewport command when a worker starts, so the worker knows its surface before the ready line. The page's
+event loop runs between requests and while one waits.
+
+### A page's requests and jobs
+
+The page's client of the network (`webapi::line`) and of the codec helper (`font::helper`) write to the worker's descriptors 3
+and 5 the frames that they would write to the helper itself, and read its answers from 4 and 6. `wire::ipc::Served` checks each:
+its kind, its generation, and an id that is one more than the last. The supervisor (`crates/supervisor/src/hub.rt`) then acts:
+
+| The page asks | The supervisor |
+|---|---|
+| for a fetch, `{"fetch":{...},"credentials":BOOL}` with no addresses | ends the worker unless `sourceOrigin` is its document's; refuses a URL that the allowlist or S02 does not permit (`POLICY_DENIED`); resolves the host, whose addresses it uses again for 60 s and checks each time; takes out any `Cookie` header and, with credentials, puts in the session's cookies; and passes on the answer, whose `Set-Cookie` it stores |
+| to cancel a fetch | tells the network helper, whose last frame of it still goes to the page |
+| for a codec job, any but `selfTest` | passes it to a codec helper of the page's own, which it starts for the first job and ends with the worker |
+
+What a process does not read waits in a queue; while over 4 MiB waits, what fills the queue is not read. A codec helper that
+breaks ends its page; a network helper that breaks fails the requests that are open and is started again.
 
 ### Network helper requests
 

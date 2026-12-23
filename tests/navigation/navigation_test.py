@@ -152,7 +152,6 @@ def transport(fixture, flint):
     info = flint.ask("info")["result"]
     check(info["state"] == "Ready" and info["url"] == f"{https}/ok?three" and info["generation"] == reload["result"]["generation"],
           "info names the committed document")
-    check(code(flint.ask("query", {"selector": "p"})) == "UNSUPPORTED", "document methods are UNSUPPORTED")
 
 
 def state(fixture, flint, folder, runtime, ca):

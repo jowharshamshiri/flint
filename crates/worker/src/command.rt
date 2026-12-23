@@ -5,10 +5,13 @@ use crate::{Answer, integer};
 use policy::url;
 use std::vec::Vec;
 use transport::exchange;
+use webapi::inspect::{self, Evaluated, Refusal};
 use webapi::view::{self, Unshown};
+use webapi::window::Window;
 use wire::errors::Code;
 use wire::ipc::Frame;
 use wire::json::Kind;
+use wire::pipe::now_ms;
 use wire::text::Text;
 
 /// The most bytes of a screenshot's PNG (§8.2).
@@ -40,6 +43,10 @@ fn boolean(frame: &Frame, object: usize, name: &[u8]) -> Option<bool> {
         Kind::False => Some(false),
         _ => None,
     }
+}
+
+fn refused(code: Code, message: &[u8]) -> Answer {
+    Answer::Refused(code, message.to_vec())
 }
 
 fn done() -> Answer {
@@ -83,7 +90,7 @@ fn open(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
     }
     Some(match page.open(&Head { url, status, headers }, &start) {
         Ok(()) => done(),
-        Err(code) => Answer::Refused(code, b"the page cannot show the document"),
+        Err(code) => refused(code, b"the page cannot show the document"),
     })
 }
 
@@ -95,7 +102,7 @@ fn feed(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
     let eof = boolean(frame, object, b"eof")?;
     Some(match page.feed(&bytes, eof) {
         Ok(()) => done(),
-        Err(code) => Answer::Refused(code, b"the page ended"),
+        Err(code) => refused(code, b"the page ended"),
     })
 }
 
@@ -109,11 +116,11 @@ fn load(page: &Page, frame: &Frame, at: usize) -> Option<Answer> {
         return None;
     }
     let Some(agent) = &page.agent else {
-        return Some(Answer::Refused(page.ended.unwrap_or(Code::NoDocument), b"the page ended"));
+        return Some(refused(page.ended.unwrap_or(Code::NoDocument), b"the page ended"));
     };
     let host = &agent.host;
     if host.scripting.refused().is_some() {
-        return Some(Answer::Refused(Code::Unsupported, b"the document is in an encoding other than UTF-8"));
+        return Some(refused(Code::Unsupported, b"the document is in an encoding other than UTF-8"));
     }
     let come = if whole { host.scripting.is_loaded() && !host.resources.awaits_styles() } else { host.scripting.is_content_loaded() };
     Some(if come { done() } else { Answer::Later })
@@ -139,7 +146,255 @@ fn command(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
         let whole = boolean(frame, params, b"fullPage")?;
         return Some(screenshot(page, whole));
     }
+    let Some(agent) = &mut page.agent else { return Some(refused(page.ended.unwrap_or(Code::NoDocument), b"there is no page")) };
+    let host = &mut agent.host;
+    if method == b"query" {
+        let params = body(frame, params, &[b"selector"])?;
+        return Some(match inspect::query(host, &string(frame, params, b"selector")?) {
+            Ok(found) => Answer::Done(node_text(found, page.generation)),
+            Err(refusal) => refusal_of(refusal),
+        });
+    }
+    if method == b"queryAll" {
+        let params = body(frame, params, &[b"selector"])?;
+        return Some(match inspect::query_all(host, &string(frame, params, b"selector")?) {
+            Ok(found) => {
+                let mut out = Text::new();
+                out.raw(b"{\"nodes\":[");
+                let mut first = true;
+                for node in found {
+                    if !first {
+                        out.raw(b",");
+                    }
+                    first = false;
+                    push_handle(&mut out, node, page.generation);
+                }
+                out.raw(b"]}");
+                Answer::Done(out.bytes)
+            }
+            Err(refusal) => refusal_of(refusal),
+        });
+    }
+    if method == b"text" {
+        let node = node_param(frame, body(frame, params, &[b"node"])?)?;
+        return Some(match inspect::text_of(host, node) {
+            Ok(text) => Answer::Done(member_text(b"text", Some(&text))),
+            Err(refusal) => refusal_of(refusal),
+        });
+    }
+    if method == b"attribute" {
+        let params = body(frame, params, &[b"node", b"name"])?;
+        return Some(match inspect::attribute_of(host, node_param(frame, params)?, &string(frame, params, b"name")?) {
+            Ok(value) => Answer::Done(member_text(b"value", value.as_deref())),
+            Err(refusal) => refusal_of(refusal),
+        });
+    }
+    if method == b"rect" {
+        let node = node_param(frame, body(frame, params, &[b"node"])?)?;
+        return Some(match inspect::page_rect(host, node) {
+            Ok(Some(rect)) => {
+                let mut out = Text::new();
+                out.raw(b"{\"rect\":{\"x\":");
+                push_px(&mut out, rect.x0);
+                out.raw(b",\"y\":");
+                push_px(&mut out, rect.y0);
+                out.raw(b",\"width\":");
+                push_px(&mut out, rect.x1.saturating_sub(rect.x0));
+                out.raw(b",\"height\":");
+                push_px(&mut out, rect.y1.saturating_sub(rect.y0));
+                out.raw(b"}}");
+                Answer::Done(out.bytes)
+            }
+            Ok(None) => Answer::Done(b"{\"rect\":null}".to_vec()),
+            Err(refusal) => refusal_of(refusal),
+        });
+    }
+    if method == b"console" {
+        body(frame, params, &[])?;
+        let (messages, _) = host.take_messages();
+        let mut out = Text::new();
+        out.raw(b"{\"entries\":[");
+        let mut first = true;
+        for message in &messages {
+            if !first {
+                out.raw(b",");
+            }
+            first = false;
+            out.raw(b"{\"severity\":");
+            out.string(message.severity.name());
+            out.raw(b",\"message\":");
+            out.string(cut(&webapi::text::utf8(&message.text), MAX_MESSAGE_BYTES));
+            out.raw(b"}");
+        }
+        out.raw(b"]}");
+        return Some(Answer::Done(out.bytes));
+    }
+    if method == b"wait" {
+        let params = body(frame, params, &[b"selector", b"state", b"timeoutMs"])?;
+        let state = string(frame, params, b"state")?;
+        let time = integer(frame, params, b"timeoutMs", 100, 60_000)?;
+        let selector = string(frame, params, b"selector")?;
+        return Some(wait(page, &selector, &state, time));
+    }
+    if method == b"evaluate" {
+        let params = body(frame, params, &[b"source", b"args"])?;
+        let args = frame.document.node(frame.document.member(params, b"args")?)?;
+        if args.kind != Kind::Array {
+            return None;
+        }
+        return Some(evaluate(page, &string(frame, params, b"source")?, frame.source.get(args.span.start..args.span.end)?));
+    }
     None
+}
+
+/// The most bytes of a console entry's message (§7).
+const MAX_MESSAGE_BYTES: usize = 4096;
+
+/// The first `most` bytes of UTF-8 text, less those of a character that they cut.
+fn cut(text: &[u8], most: usize) -> &[u8] {
+    if text.len() <= most {
+        return text;
+    }
+    let mut end = most;
+    while end > 0 && text[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn refusal_of(refusal: Refusal) -> Answer {
+    match refusal {
+        Refusal::Selector => refused(Code::InvalidSelector, b"the selector is not one of the profile's"),
+        Refusal::Stale => refused(Code::StaleNode, b"the document has no such node, or no longer"),
+        Refusal::TooMany => refused(Code::ResourceLimit, b"the selector matches more than 1000 nodes"),
+        Refusal::Unshown(Unshown::TooLarge) => refused(Code::ResourceLimit, b"the page has more boxes than it may"),
+        Refusal::Unshown(Unshown::Fonts) => refused(Code::ProcessCrash, b"the codec helper failed"),
+        Refusal::Unshown(Unshown::Defect) | Refusal::Defect => refused(Code::Internal, b"the page could not answer"),
+    }
+}
+
+/// The number of the node that a handle in `params` names; its generation is the page's, which the supervisor has checked.
+fn node_param(frame: &Frame, params: usize) -> Option<usize> {
+    let handle = frame.document.member(params, b"node")?;
+    let handle = body(frame, handle, &[b"generation", b"nodeId"])?;
+    usize::try_from(wire::text::counter(&string(frame, handle, b"nodeId")?)?).ok()
+}
+
+fn push_handle(out: &mut Text, node: usize, generation: u64) {
+    out.raw(b"{\"generation\":");
+    out.counter(generation);
+    out.raw(b",\"nodeId\":");
+    out.counter(node as u64);
+    out.raw(b"}");
+}
+
+/// `{"node":HANDLE|null}`.
+fn node_text(node: Option<usize>, generation: u64) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"node\":");
+    match node {
+        Some(node) => push_handle(&mut out, node, generation),
+        None => out.raw(b"null"),
+    }
+    out.raw(b"}");
+    out.bytes
+}
+
+/// An object of one member, a string or null.
+fn member_text(name: &[u8], value: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{");
+    out.key(name);
+    match value {
+        Some(text) => out.string(text),
+        None => out.raw(b"null"),
+    }
+    out.raw(b"}");
+    out.bytes
+}
+
+/// A length in layout units as CSS pixels, exactly: a 64th has at most six decimals.
+fn push_px(out: &mut Text, units: i32) {
+    let size = units.unsigned_abs() as u64;
+    if units < 0 {
+        out.raw(b"-");
+    }
+    out.number(size / 64);
+    let mut rest = size % 64 * 1_000_000 / 64;
+    if rest == 0 {
+        return;
+    }
+    let mut digits = [b'0'; 6];
+    let mut at: usize = 6;
+    while at > 0 {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    let mut length: usize = 6;
+    while length > 1 && digits[length - 1] == b'0' {
+        length -= 1;
+    }
+    out.raw(b".");
+    out.raw(&digits[..length]);
+}
+
+/// Answers once an element that the selector matches is as `state` says, or its time is over, which leaves the page as it is.
+#[unconfined]
+fn wait(page: &mut Page, selector: &[u8], state: &[u8], time: u32) -> Answer {
+    let Some(now) = now_ms() else { return refused(Code::Internal, b"the clock cannot be read") };
+    let until = page.until.unwrap_or(now.saturating_add(time as u64));
+    page.until = Some(until);
+    let answer = match &mut page.agent {
+        Some(agent) => reached(&mut agent.host, selector, state),
+        None => Err(Refusal::Defect),
+    };
+    let answer = match answer {
+        Ok(Some(node)) => Answer::Done(node_text(node, page.generation)),
+        Ok(None) => if now >= until { refused(Code::Timeout, b"the element did not come to the state in time") } else { Answer::Later },
+        Err(refusal) => refusal_of(refusal),
+    };
+    if !matches!(answer, Answer::Later) {
+        page.until = None;
+    }
+    answer
+}
+
+/// The element that a wait ends with, or none for `hidden` where no element matches; None if it does not end yet.
+#[unconfined]
+fn reached(host: &mut Window, selector: &[u8], state: &[u8]) -> Result<Option<Option<usize>>, Refusal> {
+    let found = inspect::query(host, selector)?;
+    let Some(node) = found else { return Ok(if state == b"hidden" { Some(None) } else { None }) };
+    if state == b"attached" {
+        return Ok(Some(found));
+    }
+    let visible = inspect::is_visible(host, node)?;
+    Ok(if visible == (state == b"visible") { Some(found) } else { None })
+}
+
+/// Calls the operator's function once, and answers with its value once that is settled.
+#[unconfined]
+fn evaluate(page: &mut Page, source: &[u8], args: &[u8]) -> Answer {
+    let Some(agent) = &mut page.agent else { return refused(Code::Internal, b"there is no page") };
+    let come = if page.evaluating { inspect::settled(agent) } else { inspect::evaluate(agent, source, args) };
+    page.evaluating = false;
+    match come {
+        Ok(Evaluated::Pending) => {
+            page.evaluating = true;
+            Answer::Later
+        }
+        Ok(Evaluated::Value(value)) => {
+            let mut out: Vec<u8> = Vec::new();
+            out.extend_from_slice(b"{\"value\":");
+            out.extend_from_slice(&value);
+            out.push(b'}');
+            Answer::Done(out)
+        }
+        Ok(Evaluated::Threw(text)) => refused(Code::JsException, cut(&text, MAX_MESSAGE_BYTES)),
+        Ok(Evaluated::Unserializable(why)) => refused(Code::Serialization, why),
+        Ok(Evaluated::TooLarge) => refused(Code::ResourceLimit, b"the value is over 1 MiB"),
+        Err(abrupt) => refused(page.end(abrupt), b"the page ended: its script ran past a limit"),
+    }
 }
 
 fn size_text(width: u64, height: u64) -> Vec<u8> {
@@ -155,20 +410,20 @@ fn size_text(width: u64, height: u64) -> Vec<u8> {
 /// The page's pixels as a PNG.
 #[unconfined]
 fn screenshot(page: &mut Page, whole: bool) -> Answer {
-    let Some(agent) = &mut page.agent else { return Answer::Refused(page.ended.unwrap_or(Code::NoDocument), b"there is no page") };
+    let Some(agent) = &mut page.agent else { return refused(page.ended.unwrap_or(Code::NoDocument), b"there is no page") };
     let surface = match view::picture(&mut agent.host, whole) {
         Ok(surface) => surface,
-        Err(Unshown::TooLarge) => return Answer::Refused(Code::ResourceLimit, b"the page is larger than a picture may be"),
-        Err(Unshown::Fonts) => return Answer::Refused(Code::ProcessCrash, b"the codec helper failed"),
-        Err(Unshown::Defect) => return Answer::Refused(Code::Internal, b"the page could not be laid out"),
+        Err(Unshown::TooLarge) => return refused(Code::ResourceLimit, b"the page is larger than a picture may be"),
+        Err(Unshown::Fonts) => return refused(Code::ProcessCrash, b"the codec helper failed"),
+        Err(Unshown::Defect) => return refused(Code::Internal, b"the page could not be laid out"),
     };
-    let Some(fonts) = &mut agent.host.view.fonts else { return Answer::Refused(Code::Internal, b"the page has no codec") };
+    let Some(fonts) = &mut agent.host.view.fonts else { return refused(Code::Internal, b"the page has no codec") };
     match fonts.encode_png(surface.width(), surface.height(), surface.data()) {
         Ok(png) => if png.len() > MAX_PNG_BYTES {
-            Answer::Refused(Code::ResourceLimit, b"the PNG is over 11 MiB")
+            refused(Code::ResourceLimit, b"the PNG is over 11 MiB")
         } else {
             Answer::Streamed(size_text(surface.width() as u64, surface.height() as u64), png)
         },
-        Err(_) => Answer::Refused(Code::ProcessCrash, b"the picture could not be encoded"),
+        Err(_) => refused(Code::ProcessCrash, b"the picture could not be encoded"),
     }
 }

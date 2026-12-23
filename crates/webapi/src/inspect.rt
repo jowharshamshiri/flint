@@ -1,0 +1,479 @@
+//! What the operator asks of a page from outside it (docs/specification.md §8.2): its elements by selectors, their text,
+//! attributes and rectangles, and a function of the operator's own, run in the page.
+//!
+//! A node is named by its number in the page's node store, which no other node of the page ever has.
+
+use crate::nodes::failed;
+use crate::text as units;
+use crate::view::{self, Unshown};
+use crate::window::{self, Window};
+use css::matching::{Attributes, DomMatcher};
+use css::selector::{self, Selectors};
+use dom::node::{Exception, NodeId};
+use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
+use js::builtins::json::JsonFn;
+use js::builtins::object::Collect;
+use js::convert::is_callable;
+use js::object::{Kind, PromiseState};
+use js::value::{Ref, Value};
+use layout::frag::Layout;
+use layout::geom::Rect;
+use layout::matrix;
+use layout::tree::{self, Tree};
+use std::vec::Vec;
+
+/// The most nodes that `query_all` gives.
+pub const MAX_NODES: usize = 1000;
+
+/// The most bytes of a value's JSON (§8.2).
+pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
+
+/// How deep a value may nest: that of the JSON that the protocol reads, less what holds the value.
+const MAX_DEPTH: u32 = 200;
+
+/// Why a question has no answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The selector does not parse.
+    Selector,
+    /// No node of the page has the number, or no longer.
+    Stale,
+    /// There are more nodes than are given.
+    TooMany,
+    /// The page could not be laid out.
+    Unshown(Unshown),
+    Defect,
+}
+
+/// What an evaluation came to.
+#[derive(Drop)]
+pub enum Evaluated {
+    /// The value's JSON.
+    Value(Vec<u8>),
+    /// The promise that the function returned is not settled.
+    Pending,
+    /// The source is no function, or script threw: what, as text.
+    Threw(Vec<u8>),
+    /// The value is none that JSON holds.
+    Unserializable(&'static [u8]),
+    TooLarge,
+}
+
+fn parsed(given: &[u8]) -> Result<Selectors, Refusal> {
+    match selector::parse_text(&css::text::from_utf8(given)) {
+        Some(selectors) => Ok(selectors),
+        None => Err(Refusal::Selector),
+    }
+}
+
+/// The first element of the page's document that the selector matches, in document order.
+pub fn query(host: &Window, given: &[u8]) -> Result<Option<NodeId>, Refusal> {
+    let selectors = parsed(given)?;
+    let state = Attributes::none();
+    let matcher = DomMatcher { selectors: &selectors, state: &state };
+    host.nodes.dom.query_selector(host.nodes.document, &matcher).map_err(|_| Refusal::Defect)
+}
+
+/// Every element that the selector matches, in document order.
+pub fn query_all(host: &Window, given: &[u8]) -> Result<Vec<NodeId>, Refusal> {
+    let selectors = parsed(given)?;
+    let state = Attributes::none();
+    let matcher = DomMatcher { selectors: &selectors, state: &state };
+    match host.nodes.dom.query_selector_all(host.nodes.document, &matcher) {
+        Ok(found) => if found.len() > MAX_NODES { Err(Refusal::TooMany) } else { Ok(found) },
+        Err(_) => Err(Refusal::Defect),
+    }
+}
+
+fn stale(exception: Exception) -> Refusal {
+    match exception {
+        Exception::Stale => Refusal::Stale,
+        _ => Refusal::Defect,
+    }
+}
+
+/// A node's textContent, empty for one that has none.
+pub fn text_of(host: &Window, node: NodeId) -> Result<Vec<u8>, Refusal> {
+    match host.nodes.dom.text_content(node) {
+        Ok(Some(text)) => Ok(units::utf8(&text)),
+        Ok(None) => Ok(Vec::new()),
+        Err(exception) => Err(stale(exception)),
+    }
+}
+
+/// An attribute's value, None for one that the element has not, or for a node that is no element.
+pub fn attribute_of(host: &Window, node: NodeId, name: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+    match host.nodes.dom.node(node) {
+        Ok(found) => if !found.is_element() {
+            return Ok(None);
+        },
+        Err(exception) => return Err(stale(exception)),
+    }
+    match host.nodes.dom.get_attribute(node, &units::units(name)) {
+        Ok(Some(value)) => Ok(Some(units::utf8(&value))),
+        Ok(None) => Ok(None),
+        Err(exception) => Err(stale(exception)),
+    }
+}
+
+/// The rectangle around everything of box `id`, through the transforms of the boxes it is in (CSSOM View §6, "bounding box").
+fn rect_of_box(tree: &Tree, layout: &Layout, id: usize) -> Option<Rect> {
+    let geometry = layout.geometry.get(id)?;
+    if !geometry.placed {
+        return None;
+    }
+    let mut out: Option<Rect> = None;
+    for fragment in &geometry.fragments {
+        out = Some(match out {
+            Some(sum) => layout::block::union(&sum, &fragment.rect),
+            None => fragment.rect,
+        });
+    }
+    let mut rect = out.unwrap_or(geometry.border_box);
+    let mut at = Some(id);
+    for _ in 0..tree.boxes.len() {
+        let Some(place) = at else { break };
+        if let Some(around) = layout.geometry.get(place) {
+            if let Some(map) = matrix::of_box(tree, place, &around.border_box) {
+                rect = map.bounds(&rect);
+            }
+        }
+        at = tree.parent_of(place);
+    }
+    Some(rect)
+}
+
+/// The rectangle around a node's boxes on the page, in layout units (1/64 px); None for one that has no box.
+#[unconfined]
+pub fn page_rect(host: &mut Window, node: NodeId) -> Result<Option<Rect>, Refusal> {
+    if let Err(exception) = host.nodes.dom.node(node) {
+        return Err(stale(exception));
+    }
+    view::update(host).map_err(Refusal::Unshown)?;
+    let Some(rendered) = host.view.rendered() else { return Err(Refusal::Defect) };
+    let mut out: Option<Rect> = None;
+    for id in 0..rendered.tree.boxes.len() {
+        let Some(found) = rendered.tree.get(id) else { break };
+        // An element's own boxes, not its pseudo-elements' or its marker's.
+        let own = match found.content {
+            tree::Content::Element(element) => element == node,
+            tree::Content::Text(_) => found.node == Some(node),
+            _ => false,
+        };
+        if !own {
+            continue;
+        }
+        if let Some(rect) = rect_of_box(&rendered.tree, &rendered.layout, id) {
+            out = Some(match out {
+                Some(sum) => layout::block::union(&sum, &rect),
+                None => rect,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an element is visible as `wait` means it: a box with an area, whose `visibility` is `visible`.
+#[unconfined]
+pub fn is_visible(host: &mut Window, node: NodeId) -> Result<bool, Refusal> {
+    let Some(rect) = page_rect(host, node)? else { return Ok(false) };
+    if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
+        return Ok(false);
+    }
+    let Some(rendered) = host.view.rendered() else { return Err(Refusal::Defect) };
+    for id in 0..rendered.tree.boxes.len() {
+        if let Some(found) = rendered.tree.get(id) {
+            if let tree::Content::Element(element) = found.content {
+                if element == node {
+                    return Ok(tree::is_visible(&rendered.tree, id));
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+// ---- A function of the operator's
+
+/// Calls the function that `source` is with the values of the JSON array `args`, in a task of its own. The policies of the page
+/// do not apply to it, as they do not to its operator.
+#[unconfined]
+pub fn evaluate(agent: &mut Agent<Window>, source: &[u8], args: &[u8]) -> Completion<Evaluated> {
+    agent.begin_task();
+    let called = call_source(agent, source, args);
+    let value = match called {
+        Ok(value) => value,
+        Err(Abrupt::Throw(error)) => {
+            let shown = shown_error(agent, error)?;
+            window::checkpoint(agent, MAX_ACTIVATIONS)?;
+            return Ok(Evaluated::Threw(shown));
+        }
+        Err(limit) => return Err(limit),
+    };
+    agent.host.evaluation = Some(value);
+    // The page would tell of a rejection that the operator is told of.
+    if promise_of(agent, value).is_some() {
+        agent.promise_then(value, Value::Undefined, Value::Undefined, (Value::Undefined, Value::Undefined, Value::Undefined))?;
+    }
+    window::checkpoint(agent, MAX_ACTIVATIONS)?;
+    settled(agent)
+}
+
+#[unconfined]
+fn call_source(agent: &mut Agent<Window>, source: &[u8], args: &[u8]) -> Completion<Value> {
+    let mut whole: Vec<u8> = Vec::new();
+    // A line of its own ends a comment that the source may end in.
+    whole.extend_from_slice(b"(");
+    whole.extend_from_slice(source);
+    whole.extend_from_slice(b"\n)");
+    let unit = agent.parse_script(&whole)?;
+    let global = agent.intrinsic(js::realm::Intrinsic::GlobalEnvironment);
+    let frame = agent.top_frame(unit, global, global, global)?;
+    let function = agent.run_frame(frame, MAX_ACTIVATIONS)?;
+    if !is_callable(&agent.heap, function) {
+        return Err(agent.type_error(b"The source is not a function"));
+    }
+    let base = agent.roots.len();
+    agent.roots.push(function);
+    let result = call_with(agent, function, args);
+    agent.roots.truncate(base);
+    result
+}
+
+#[unconfined]
+fn call_with(agent: &mut Agent<Window>, function: Value, args: &[u8]) -> Completion<Value> {
+    let text = agent.string(&units::units(args))?;
+    let list = agent.call_json(JsonFn::Parse, &[text], MAX_ACTIVATIONS)?;
+    agent.roots.push(list);
+    let Value::Object(array) = list else { return Err(Abrupt::Defect) };
+    let mut values: Vec<Value> = Vec::new();
+    let length = agent.length_of_array_like(array, MAX_ACTIVATIONS)?;
+    for index in 0..length {
+        agent.charge(1)?;
+        let key = agent.index_key(index)?;
+        values.push(agent.get(array, key, list, MAX_ACTIVATIONS)?);
+    }
+    agent.call(function, Value::Undefined, &values, MAX_ACTIVATIONS)
+}
+
+/// A promise's state and result.
+fn promise_of(agent: &Agent<Window>, value: Value) -> Option<(PromiseState, Value)> {
+    let Value::Object(o) = value else { return None };
+    match &agent.heap.object(o)?.kind {
+        Kind::Promise(promise) => Some((promise.state, promise.result)),
+        _ => None,
+    }
+}
+
+/// What the function that was called last came to by now.
+#[unconfined]
+pub fn settled(agent: &mut Agent<Window>) -> Completion<Evaluated> {
+    let Some(value) = agent.host.evaluation else { return Err(Abrupt::Defect) };
+    let result = match promise_of(agent, value) {
+        Some((PromiseState::Pending, _)) => return Ok(Evaluated::Pending),
+        Some((PromiseState::Fulfilled, result)) => result,
+        Some((PromiseState::Rejected, reason)) => {
+            agent.begin_task();
+            let shown = shown_error(agent, reason)?;
+            agent.host.evaluation = None;
+            return Ok(Evaluated::Threw(shown));
+        }
+        None => value,
+    };
+    agent.begin_task();
+    let base = agent.roots.len();
+    agent.roots.push(result);
+    let mut writing = Writing { out: Vec::new(), within: Vec::new(), refused: None, too_large: false };
+    let written = write(agent, &mut writing, result, true, MAX_DEPTH);
+    agent.roots.truncate(base);
+    agent.host.evaluation = None;
+    let ended = match written {
+        Ok(_) => if writing.too_large || writing.out.len() > MAX_VALUE_BYTES {
+            Evaluated::TooLarge
+        } else {
+            match writing.refused {
+                Some(why) => Evaluated::Unserializable(why),
+                None => Evaluated::Value(writing.out),
+            }
+        },
+        Err(Abrupt::Throw(error)) => Evaluated::Threw(shown_error(agent, error)?),
+        Err(limit) => return Err(limit),
+    };
+    // Reading the value may have run script.
+    window::checkpoint(agent, MAX_ACTIVATIONS)?;
+    Ok(ended)
+}
+
+/// What was thrown, as text.
+#[unconfined]
+fn shown_error(agent: &mut Agent<Window>, error: Value) -> Completion<Vec<u8>> {
+    let base = agent.roots.len();
+    agent.roots.push(error);
+    let text = window::text(agent, error, MAX_ACTIVATIONS);
+    agent.roots.truncate(base);
+    match text {
+        Ok(text) => Ok(units::utf8(&text)),
+        Err(Abrupt::Throw(_)) => Ok(b"An exception that has no text".to_vec()),
+        Err(limit) => Err(limit),
+    }
+}
+
+/// A value's JSON as it is written.
+#[derive(Drop)]
+struct Writing {
+    out: Vec<u8>,
+    /// The objects that hold what is being written.
+    within: Vec<Ref>,
+    /// Why the value is none that JSON holds.
+    refused: Option<&'static [u8]>,
+    too_large: bool,
+}
+
+fn quote(out: &mut Vec<u8>, text: &[u8]) {
+    let mut quoted = wire::text::Text::new();
+    quoted.string(text);
+    out.extend_from_slice(&quoted.bytes);
+}
+
+/// Writes a value, `undefined` as null where it is the whole of it or an array's element: whether it is any value that is
+/// written (a member that is undefined is left out, as JSON.stringify does). Nothing more is written once a value is refused.
+#[unconfined]
+fn write(agent: &mut Agent<Window>, writing: &mut Writing, given: Value, holds_place: bool, depth: u32) -> Completion<bool> {
+    agent.charge(1)?;
+    if writing.refused.is_some() || writing.too_large {
+        return Ok(true);
+    }
+    if writing.out.len() > MAX_VALUE_BYTES {
+        writing.too_large = true;
+        return Ok(true);
+    }
+    match given {
+        Value::Undefined => {
+            if holds_place {
+                writing.out.extend_from_slice(b"null");
+            }
+            Ok(holds_place)
+        }
+        Value::Null => {
+            writing.out.extend_from_slice(b"null");
+            Ok(true)
+        }
+        Value::Boolean(set) => {
+            writing.out.extend_from_slice(if set { b"true" } else { b"false" });
+            Ok(true)
+        }
+        Value::Number(bits) => {
+            // The exponent of a NaN or an infinity is all ones.
+            if bits >> 52 & 0x7ff == 0x7ff {
+                writing.refused = Some(b"the value has a number that is not finite");
+                return Ok(true);
+            }
+            let Value::String(text) = agent.number_to_string(bits)? else { return Err(Abrupt::Defect) };
+            writing.out.extend_from_slice(&agent.utf8_of(text)?);
+            Ok(true)
+        }
+        Value::String(text) => {
+            let text = units::utf8(&agent.text_units(text)?);
+            agent.charge(text.len() as u64 / 64)?;
+            quote(&mut writing.out, &text);
+            Ok(true)
+        }
+        Value::Symbol(_) => {
+            writing.refused = Some(b"the value has a symbol");
+            Ok(true)
+        }
+        Value::BigInt(_) => {
+            writing.refused = Some(b"the value has a BigInt");
+            Ok(true)
+        }
+        Value::Object(o) => {
+            if is_callable(&agent.heap, given) {
+                writing.refused = Some(b"the value has a function");
+                return Ok(true);
+            }
+            if writing.within.contains(&o) {
+                writing.refused = Some(b"the value holds itself");
+                return Ok(true);
+            }
+            if depth == 0 {
+                writing.refused = Some(b"the value nests too deeply");
+                return Ok(true);
+            }
+            let base = agent.roots.len();
+            agent.roots.push(given);
+            writing.within.push(o);
+            let written = write_object(agent, writing, given, o, holds_place, depth - 1);
+            writing.within.pop();
+            agent.roots.truncate(base);
+            written
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+#[unconfined]
+fn write_object(agent: &mut Agent<Window>, writing: &mut Writing, given: Value, o: Ref, holds_place: bool, depth: u32) -> Completion<bool> {
+    let primitive = match agent.heap.object(o) {
+        Some(object) => match object.kind {
+            Kind::Primitive(value) => Some(value),
+            _ => None,
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    if let Some(value) = primitive {
+        return write(agent, writing, value, holds_place, depth);
+    }
+    let key = agent.key(b"toJSON")?;
+    let to_json = agent.get(o, key, given, MAX_ACTIVATIONS)?;
+    if is_callable(&agent.heap, to_json) {
+        let name = agent.string(&[])?;
+        let value = agent.call(to_json, given, &[name], MAX_ACTIVATIONS)?;
+        agent.roots.push(value);
+        if value != given {
+            return write(agent, writing, value, holds_place, depth);
+        }
+    }
+    if agent.is_array(given)? {
+        writing.out.push(b'[');
+        let length = agent.length_of_array_like(o, MAX_ACTIVATIONS)?;
+        for index in 0..length {
+            if writing.refused.is_some() || writing.too_large {
+                return Ok(true);
+            }
+            if index > 0 {
+                writing.out.push(b',');
+            }
+            let key = agent.index_key(index)?;
+            let value = agent.get(o, key, given, MAX_ACTIVATIONS)?;
+            write(agent, writing, value, true, depth)?;
+        }
+        writing.out.push(b']');
+        return Ok(true);
+    }
+    writing.out.push(b'{');
+    let keys = agent.enumerable_own_properties(o, Collect::Keys, MAX_ACTIVATIONS)?;
+    agent.roots.extend_from_slice(&keys);
+    let mut first = true;
+    for &name in &keys {
+        if writing.refused.is_some() || writing.too_large {
+            return Ok(true);
+        }
+        let Value::String(text) = name else { return Err(Abrupt::Defect) };
+        let written_name = units::utf8(&agent.text_units(text)?);
+        let key = agent.to_property_key(name, MAX_ACTIVATIONS)?;
+        let value = agent.get(o, key, given, MAX_ACTIVATIONS)?;
+        let before = writing.out.len();
+        if !first {
+            writing.out.push(b',');
+        }
+        quote(&mut writing.out, &written_name);
+        writing.out.push(b':');
+        if write(agent, writing, value, false, depth)? {
+            first = false;
+        } else {
+            writing.out.truncate(before);
+        }
+    }
+    writing.out.push(b'}');
+    Ok(true)
+}
