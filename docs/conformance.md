@@ -578,8 +578,8 @@ the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windo
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
 `referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
-`Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. Navigations, `a`,
-`area`, `iframe` and `rel=noreferrer` are the page worker's.
+`Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
+say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
 5,814 cases: 2,085 included (1,368 at `webapi`, 717 at `page`), 3,729 excluded; 355 included cases are partial.
 

@@ -10,6 +10,8 @@ use crate::os;
 use policy::address::Address;
 use policy::allow::Allowlist;
 use policy::host::Host;
+use policy::origin::Origin;
+use policy::referrer::{self, Policy, Source};
 use policy::url::{self, Url};
 use session::cookie::{Context, Jar};
 use session::site;
@@ -42,6 +44,8 @@ pub struct Fetched {
     pub status: u16,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
+    /// The referrer that its request had.
+    pub referrer: Option<Vec<u8>>,
 }
 
 /// What decides about requests: the allowlist and the cookie jar.
@@ -89,23 +93,31 @@ pub struct Trip {
     post: Option<(Vec<u8>, Vec<u8>)>,
     /// The origin that a POST names (Fetch §3.2): none to tell once a redirect took it to another and on.
     own: Option<Vec<u8>>,
+    by: Option<Origin>,
     redirects: u8,
     /// The caller starts a navigation as a user would. One that a page starts, or a redirect, from another site makes the
     /// rest of the chain cross-site, for SameSite cookies.
     same_site: bool,
+    /// What the last request told of the page that asks, or before any the page's URL, and the policy that says how much is told.
+    told: Option<Url>,
+    policy: Policy,
     deadline: u64,
     leg: Leg,
 }
 
 impl Trip {
-    /// A navigation to `url` by the caller, or by the page at `by`.
-    pub fn new(url: Url, by: Option<&Url>, post: Option<(Vec<u8>, Vec<u8>)>, deadline: u64) -> Trip {
+    /// A navigation to `url` by the caller, or by the page at `by`, of which `source` is told.
+    pub fn new(url: Url, by: Option<&Url>, source: Option<Source>, post: Option<(Vec<u8>, Vec<u8>)>, deadline: u64) -> Trip {
         let method = if post.is_some() { Method::post() } else { Method::get() };
         let (own, same_site) = match by {
             Some(page) => (page.origin(), site::same_site(page, &url)),
             None => (None, true),
         };
-        Trip { current: url, method, post, own, redirects: 0, same_site, deadline, leg: Leg::Start }
+        let (told, policy) = match source {
+            Some(Source { url, policy }) => (Some(url), policy),
+            None => (None, Policy::Empty),
+        };
+        Trip { current: url, method, post, own, by: by.map(Origin::of), redirects: 0, same_site, told, policy, deadline, leg: Leg::Start }
     }
 }
 
@@ -183,10 +195,25 @@ impl Hub {
         if cookies.len() > 0 {
             headers.push(Header { name: owned(b"Cookie"), value: cookies });
         }
+        // A redirect never says more than was said before it.
+        trip.told = match &trip.told {
+            Some(page) => match referrer::value(trip.policy, page, &trip.current) {
+                Some(value) => url::parse(&value, None).ok(),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(told) = &trip.told {
+            headers.push(Header { name: owned(b"Referer"), value: told.serialize(false) });
+        }
         let mut body: Vec<u8> = Vec::new();
         if let (Some((mime, given)), true) = (&trip.post, trip.method.is(b"POST")) {
             headers.push(Header { name: owned(b"Content-Type"), value: mime.clone() });
-            headers.push(Header { name: owned(b"Origin"), value: trip.own.clone().unwrap_or(owned(b"null")) });
+            let own = match (&trip.own, &trip.by) {
+                (Some(own), Some(by)) if !referrer::hides_origin(trip.policy, by, &trip.current) => own.clone(),
+                _ => owned(b"null"),
+            };
+            headers.push(Header { name: owned(b"Origin"), value: own });
             body = given.clone();
         }
         let Some(source_origin) = trip.current.origin() else { return Err(Failure::Denied(b"the URL has no origin")) };
@@ -235,7 +262,7 @@ impl Hub {
         }
         let target = match route::header(response.headers.as_slice(), b"location") {
             Some(target) if route::is_redirect(response.status) => target,
-            _ => return Ok(Some(Fetched { url: trip.current.clone(), status: response.status, headers: response.headers, body: answered.body })),
+            _ => return Ok(Some(Fetched { url: trip.current.clone(), status: response.status, headers: response.headers, body: answered.body, referrer: trip.told.as_ref().map(|told| told.serialize(false)) })),
         };
         if trip.redirects >= route::MAX_REDIRECTS {
             return Err(Failure::Failed(Code::NetworkError, b"the navigation was redirected more than 10 times"));
@@ -250,6 +277,12 @@ impl Hub {
         trip.same_site = trip.same_site && site::same_site(&trip.current, &next);
         if trip.own != trip.current.origin() && trip.current.origin() != next.origin() {
             trip.own = None;
+        }
+        // What the redirect says of the referrer counts from the next request on.
+        for header in &response.headers {
+            if route::same_name(&header.name, b"referrer-policy") {
+                trip.policy = referrer::of_header(&header.value).or(trip.policy);
+            }
         }
         trip.method = route::redirect_method(response.status, trip.method.clone());
         trip.redirects += 1;

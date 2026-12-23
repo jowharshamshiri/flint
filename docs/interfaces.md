@@ -127,6 +127,10 @@ loads is followed, at most 20 times for a command.
 | redirected more than 10 times | `NETWORK_ERROR` | is Failed |
 | that got a response (404 included) | `{url, generation, status}` | is Ready |
 
+A navigation that a page starts carries the `Referer` that its policy lets it (Referrer Policy §8.3): the `referrerpolicy` of its link,
+or its document's; none with `rel=noreferrer`. The page names the policy, and the supervisor the page. A redirect says no more than
+the request before it, and its own `Referrer-Policy` counts from then on. A document that is loaded again has the referrer it had.
+
 Every request carries `User-Agent: flint/1.0.0` and its cookies; every response's `Set-Cookie` is stored, a
 redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.json`): the cookie jar and
 localStorage, in a stable order; a key or value with a lone surrogate is written as its code units (`{"units":[...]}`). One longer than a line may be is `RESOURCE_LIMIT`. `importState` checks the whole snapshot first (version, limits, each origin one
@@ -174,7 +178,7 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | Payload | Reply result |
 |---|---|
 | `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` | `{"width":W,"height":H}` |
-| `{"open":{"url","status","headers","start","cookies","stored","before","after","state","scroll"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, `state` is the JSON of the state that its entry has, or null, and `scroll` how far that was scrolled, in 1/64 of a CSS pixel: the page is scrolled there once it has loaded, unless its `scrollRestoration` is `manual` |
+| `{"open":{"url","status","headers","start","cookies","stored","before","after","state","scroll","referrer"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, `state` is the JSON of the state that its entry has, or null, and `scroll` how far that was scrolled, in 1/64 of a CSS pixel: the page is scrolled there once it has loaded, unless its `scrollRestoration` is `manual`; `referrer` is what the request said, or empty |
 | `{"store":{"storage","entries","eof"}}` | `{}`: more of the origin's localStorage or sessionStorage, before the document |
 | `{"feed":{"bytes","eof"}}` | `{}`: more of the document |
 | `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far |
@@ -199,7 +203,7 @@ before the answer to what caused them. One of another origin than the document's
 | `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel |
 | `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
 | `{"moved":{"delta":N}}` | the page went to another entry of its document |
-| `{"navigate":{"url","replace","post"}}`, `post` null or a form's `{"type","body"}`; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
+| `{"navigate":{"url","replace","post","policy"}}`, `post` null or a form's `{"type","body"}`, `policy` the referrer policy, or empty; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
 
 ### A page's requests and jobs
 
@@ -293,6 +297,8 @@ cases, the lifecycle's signals, and isolation).
 | `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0 (`unicode.rt`, generated from deps.lock by `tables/generate.py`) |
 | `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
 | `address` | `Address {V4, V6}`, `Class`, `class_v4`, `class_v6`, `permits(host, address)`: a domain only at public addresses; a literal address only at itself, never link-local, unspecified or multicast |
+| `origin` | `Origin {tuple, scheme, host, port}`, `of(url)`, `opaque`, `same`, `serialize`, `is_potentially_trustworthy`; `host_text`; `url_is_potentially_trustworthy`: origins as pages have them, and Secure Contexts' trust (§3) |
+| `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_header(value)`, `value(policy, from, to) -> Option<Vec<u8>>`, `hides_origin(policy, from, to)`, `Source {url, policy}`: the referrer policies, and the `Referer` and `Origin` that each gives (Referrer Policy §3, §8; Fetch §3.2) |
 | `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
 | `data` | `process(&Url) -> Result<DataUrl, DataError>`: the Fetch Standard's data: URL processor, a subresource's `DataUrl {mime, body}` with percent-decoding and forgiving-base64 (`forgiving_base64`); `DataError {NotData, NoComma, Base64, TooLarge}`, a body over `MAX_BODY` (16 MiB, §11's decoded resource) refused. Navigating to a data: URL stays refused by `allow`. |
 
@@ -556,10 +562,9 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `node_api` | `member(agent, id, this, arguments, new_target, budget)`: the methods and attributes of a page's nodes, by their numbers in `interfaces` (DOM §4) |
 | `nodes` | `Nodes {dom, document, elements, new, release_if_unseen(node), trace}`, `object(agent, node) -> Value`, `object_or_null`, `constructed`, `node_of(agent, value) -> Option<NodeId>`, `failed(agent, exception) -> Abrupt`: the page's node store and the one script object of each node, those of a tree living and freed together, and its nodes released with them |
 | `observers` | `Observers`, `member`, `notify(agent, budget)`: MutationObserver and MutationRecord, and the microtask that gives each observer its records (DOM §4.3) |
-| `origin` | `Origin {tuple, scheme, host, port}`, `of(url)`, `opaque`, `same`, `serialize`, `is_potentially_trustworthy`; `same_site`, `schemelessly_same_site`; `url_is_potentially_trustworthy`: origins, sites and Secure Contexts' trust (§3) |
+| `origin` | `same_site`, `schemelessly_same_site`: which origins are of one site (HTML §7.1.1) |
 | `page` | `Objects`, `install`, `member`, `random_uuid`, `LANGUAGE`: navigator, screen, crypto and the Window's own attributes |
 | `realm` | `Interfaces {none, install(agent, secure), prototype(place), object(place), own_properties(place), create(agent, place, handle, prototype, own), inherits(place, ancestor), trace}`: the interfaces made in a realm, over any host (Web IDL §3.7) |
-| `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_headers(list)`, `value(policy, from, to) -> Option<Vec<u8>>`: the referrer policies and the `Referer` that each gives (Referrer Policy §3, §8) |
 | `reflect` | `attribute(agent, receiver, place, kind, flags, new, budget)`, `base_url(agent, node) -> Url`, `base_uri`, `document_url`: attributes that reflect content attributes, and a document's URL and base URL (HTML §2.4, §2.6.1) |
 | `request` | `Destination`: Fetch's request destinations |
 | `resources` | `Resources {take_decodes -> Vec<Decode>, take_fonts, has_decodes, delays_load, blocks_scripts, ...}`, `appeared`, `connected`, `disconnected`, `attribute_changed`, `children_changed`, `decoded(agent, number, size)`, `arrived`, `run_task`, `ELEMENT_TASK`: what elements load beside scripts (images, style sheets with their imports, fonts, prefetches and preloads) and their events (HTML §4.2.4, §4.8.4) |

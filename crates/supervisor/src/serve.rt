@@ -19,6 +19,7 @@ use crate::hub::{self, Awaited, Hub, News, Who};
 use crate::os::{self, Read};
 use crate::state::{self, Admission, State};
 use crate::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
+use policy::referrer::{Policy, Source};
 use policy::url::{self, Url};
 use session::history::{Entry, History, MAX_ENTRIES};
 use session::snapshot;
@@ -427,7 +428,9 @@ fn open_request(hub: &Hub, fetched: &Fetched, place: &Place) -> Vec<u8> {
     open.number(place.scroll.0 as u64);
     open.raw(b",\"y\":");
     open.number(place.scroll.1 as u64);
-    open.raw(b"}}}");
+    open.raw(b"},\"referrer\":");
+    open.string(fetched.referrer.as_deref().unwrap_or(b""));
+    open.raw(b"}}");
     open.bytes
 }
 
@@ -474,6 +477,8 @@ struct Travel {
     step: Move,
     /// The entry that it goes to, for a move through history.
     target: Option<usize>,
+    /// The page that its document is asked for by, and is again: None for the caller's.
+    source: Option<Source>,
     /// A page asked for it, whose later one takes its place.
     by_page: bool,
     deadline: u64,
@@ -532,17 +537,17 @@ fn failed(session: &mut Session, failure: Failure) -> Astray {
 }
 
 /// Starts a navigation to `url`, in place of any other: its document's entry goes where `step` says, or is the one at `target`. `by`
-/// is the URL of the page that asks for it, None for the caller, and `post` the body that its form sends, with its type.
+/// is the URL of the page that asks for it, None for the caller, `source` what is told of a page, and `post` the body that its form sends, with its type.
 #[unconfined]
-fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Option<Url>, step: Move, target: Option<usize>, deadline: u64)
+fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Option<Url>, source: Option<Source>, step: Move, target: Option<usize>, deadline: u64)
     -> Result<(), Astray>
 {
     if let Err(denial) = session.hub.broker.allow.authorize(&url) {
         return Err(failed(session, Failure::Denied(denial.message())));
     }
     session.hub.drop_own();
-    let trip = Trip::new(url, by.as_ref(), post, deadline);
-    session.travel = Some(Travel { trip, delivery: None, step, target, by_page: by.is_some(), deadline });
+    let trip = Trip::new(url, by.as_ref(), source.clone(), post, deadline);
+    session.travel = Some(Travel { trip, delivery: None, step, target, source, by_page: by.is_some(), deadline });
     Ok(())
 }
 
@@ -611,7 +616,7 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
                 session.travel = Some(travel);
             }
             None => {
-                commit(session, travel.step, travel.target, delivery);
+                commit(session, travel.step, travel.target, travel.source, delivery);
                 return Ok(true);
             }
         }
@@ -664,9 +669,9 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
 }
 
 /// The document that was delivered is the session's.
-fn commit(session: &mut Session, step: Move, target: Option<usize>, delivery: &Delivery) {
+fn commit(session: &mut Session, step: Move, target: Option<usize>, source: Option<Source>, delivery: &Delivery) {
     let url = delivery.fetched.url.serialize(true);
-    let entry = Entry { url: url.clone(), state: delivery.place.state.clone(), scroll: delivery.place.scroll, generation: delivery.generation };
+    let entry = Entry { url: url.clone(), state: delivery.place.state.clone(), scroll: delivery.place.scroll, generation: delivery.generation, source };
     if let Some(index) = target {
         session.history.index = index;
     }
@@ -745,7 +750,7 @@ fn loaded(session: &mut Session, wait: &[u8], deadline: u64) -> Result<(), Astra
 /// Where a page asked to go.
 #[derive(Drop)]
 enum Wanted {
-    To(Url, bool, Option<(Vec<u8>, Vec<u8>)>),
+    To(Url, bool, Option<(Vec<u8>, Vec<u8>)>, Policy),
     Reload,
     Traverse(i32),
 }
@@ -764,7 +769,11 @@ fn absorb(session: &mut Session) -> Option<Wanted> {
                     session.hub.drop_own();
                 }
                 document.url = url.serialize(true);
-                let entry = Entry { url: document.url.clone(), state, scroll: (0, 0), generation: document.generation };
+                let source = match session.history.current() {
+                    Some(entry) => entry.source.clone(),
+                    None => None,
+                };
+                let entry = Entry { url: document.url.clone(), state, scroll: (0, 0), generation: document.generation, source };
                 if replace { session.history.replace(entry) } else { session.history.push(entry) }
             }
             News::Moved(delta) => {
@@ -777,7 +786,7 @@ fn absorb(session: &mut Session) -> Option<Wanted> {
                     document.url = url;
                 }
             }
-            News::Navigate { url, replace, post } => wanted = Some(Wanted::To(url, replace, post)),
+            News::Navigate { url, replace, post, policy } => wanted = Some(Wanted::To(url, replace, post, policy)),
             News::Reload => wanted = Some(Wanted::Reload),
             News::Traverse(delta) => wanted = Some(Wanted::Traverse(delta)),
         }
@@ -792,9 +801,14 @@ const MAX_FOLLOWED: usize = 20;
 #[unconfined]
 fn set_off(session: &mut Session, wanted: Wanted, deadline: u64) -> Result<bool, Astray> {
     match wanted {
-        Wanted::To(url, replace, post) => {
+        Wanted::To(url, replace, post, policy) => {
             let by = session.hub.page.clone();
-            depart(session, url, post, by, if replace { Move::Replace } else { Move::Push }, None, deadline)?;
+            // The page says how much is told of it; where it is, the session knows.
+            let source = match &session.document {
+                Some(document) => url::parse(&document.url, None).ok().map(|url| Source { url, policy }),
+                None => None,
+            };
+            depart(session, url, post, by, source, if replace { Move::Replace } else { Move::Push }, None, deadline)?;
         }
         Wanted::Reload => revisit_entry(session, 0, true, deadline)?,
         Wanted::Traverse(delta) => {
@@ -823,13 +837,13 @@ fn follow(session: &mut Session, deadline: u64) -> Result<(), Astray> {
 /// Starts to load the document of the entry `delta` from the current one, which there is, again.
 #[unconfined]
 fn revisit_entry(session: &mut Session, delta: i32, by_page: bool, deadline: u64) -> Result<(), Astray> {
-    let Some((place, target)) = session.history.at(delta).map(|(place, entry)| (place, entry.url.clone())) else {
+    let Some((place, target, source)) = session.history.at(delta).map(|(place, entry)| (place, entry.url.clone(), entry.source.clone())) else {
         return Err(astray(Code::NoHistory, b"there is no history entry to go to", false));
     };
     let Ok(url) = url::parse(target.as_slice(), None) else {
         return Err(astray(Code::Internal, b"a history entry's URL did not parse", false));
     };
-    depart(session, url, None, None, Move::Replace, Some(place), deadline)?;
+    depart(session, url, None, None, source, Move::Replace, Some(place), deadline)?;
     if let Some(travel) = session.travel.as_mut() {
         travel.by_page = by_page;
     }
@@ -856,7 +870,7 @@ fn arrived(session: &Session, id: &[u8], gone: Result<(), Astray>) -> Handled {
 /// Goes to a URL that the caller gave, and on to where its page goes.
 #[unconfined]
 fn visit(session: &mut Session, url: Url, wait: &[u8], deadline: u64) -> Result<(), Astray> {
-    depart(session, url, None, None, Move::Push, None, deadline)?;
+    depart(session, url, None, None, None, Move::Push, None, deadline)?;
     arrive(session)?;
     loaded(session, wait, deadline)?;
     follow(session, deadline)
