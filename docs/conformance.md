@@ -237,6 +237,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `properties-outside-profile`, by subtest | F10: 2D transforms; F11: no 3D filters/compositing requirement | In ten cases of `css-transforms/` the subtests of 3D are set aside: a `rotate` about an axis, a third value of `scale` or `translate` that leaves the plane, `rotateX()`, `rotateY()`, `scale3d()`, `matrix3d()`, `translateZ()` and `perspective()`, and the properties of 3D |
 | interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Seven cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `cssom-view` (`matchMedia`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
 | `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
 | `javascript-urls` | F14: no javascript: top-level navigation | A link of the page to a `javascript:` URL |
@@ -688,7 +689,7 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 ### Properties that only a script names
 
 `properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 142 cases give one to
-script alone, where that rule does not look: each is named by its id, with the property. In 11 others the subtests that name one are set
+script alone, where that rule does not look: each is named by its id, with the property. In 12 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
 | Property | Nearest feature | Why it is not that feature |
