@@ -8,7 +8,7 @@
 //! whose sheet it is.
 
 use crate::collections::{self, List};
-use crate::events::member_value;
+use crate::events::{self, member_value};
 use crate::exception;
 use crate::geometry;
 use crate::input;
@@ -19,8 +19,9 @@ use crate::reflect::{base, base_url};
 use crate::resources;
 use crate::text as units;
 use crate::things::scalar;
-use crate::view::Measures;
+use crate::view::{self, Measures};
 use crate::window::{Window, text};
+use css::animate::Motion;
 use css::computed::{self, NoLayout, Style};
 use css::decl::Block;
 use css::document::{Computer, style_attribute};
@@ -29,18 +30,20 @@ use css::parse::Stream;
 use css::props::{self, Specified};
 use css::selector::{self, PseudoElement};
 use css::sheet::{self, Rule, Sheet};
+use css::space::ONE;
 use css::shorthand::SHORTHANDS;
 use css::supports;
 use css::text::{self as csstext, Num, Text};
 use css::token::Kind;
 use css::values::Cv;
+use dom::events::Target;
 use dom::name;
 use dom::node::{Dom, Exception, Kind as NodeKind, NodeId, StyleAttribute};
 use js::agent::{Abrupt, Agent, Completion};
 use js::builtin::Builtin;
 use js::builtins::argument;
 use js::heap::Roots;
-use js::number::to_uint32;
+use js::number::{divide, to_uint32};
 use js::property::{Property, Slot};
 use js::value::{Ref, Value, from_i64, from_u32, from_u64};
 use policy::referrer::Policy;
@@ -108,6 +111,10 @@ pub struct Styles {
     /// sheet set name", CSSOM §6.2.4).
     preferred: Vec<u16>,
     pub computer: Option<Computer>,
+    /// What plays, while there is no computer.
+    motion: Option<Motion>,
+    /// The styles may start animations or transitions: they are worked out for each frame.
+    moves: bool,
     /// Count what changed when the computer was brought up to date: anything, and the sheets.
     pub changes: u64,
     pub sheet_changes: u64,
@@ -155,6 +162,8 @@ impl Styles {
             replacements: VecDeque::new(),
             preferred: Vec::new(),
             computer: None,
+            motion: None,
+            moves: false,
             changes: 0,
             sheet_changes: 0,
             sheets_changed: false,
@@ -168,9 +177,11 @@ impl Styles {
         self.tree_changed = true;
     }
 
-    /// Forgets what was worked out of the sheets: the viewport changed.
+    /// Forgets what was worked out of the sheets: the viewport changed. What plays goes on.
     pub fn forget_computed(&mut self) {
-        self.computer = None;
+        if let Some(mut computer) = self.computer.take() {
+            self.motion = Some(std::mem::replace(&mut computer.motion, Motion::new()));
+        }
         self.sheets_changed = true;
     }
 
@@ -641,7 +652,14 @@ pub fn refresh(host: &mut Window) -> Result<(), Exception> {
     if host.styles.computer.is_none() {
         let (sheets, top, loaders) = given(host)?;
         host.styles.loaders = loaders;
-        host.styles.computer = Some(Computer::with_sheets(&host.nodes.dom, document, width, height, sheets, top)?);
+        let mut computer = Computer::with_sheets(&host.nodes.dom, document, width, height, sheets, top)?;
+        computer.live = true;
+        if let Some(motion) = host.styles.motion.take() {
+            let transitional = computer.motion.transitional || motion.transitional;
+            computer.motion = motion;
+            computer.motion.transitional = transitional;
+        }
+        host.styles.computer = Some(computer);
     } else if sheets_changed {
         let (sheets, top, loaders) = given(host)?;
         host.styles.loaders = loaders;
@@ -664,12 +682,73 @@ pub fn refresh(host: &mut Window) -> Result<(), Exception> {
     host.styles.tree_changed = false;
     // What has the pointer and the focus, and what the URL names, are for selectors to ask of.
     let state = input::state(host);
+    let now = timeline(host);
     if let Some(computer) = &mut host.styles.computer {
+        // While something plays its frames move the time; what starts after a rest starts now.
+        if !computer.motion.is_active() {
+            computer.motion.time = now.max(computer.motion.time);
+        }
+        host.styles.moves = computer.motion.transitional || computer.styles.sheets.iter().any(|sheet| sheet.rules.iter().any(|rule| matches!(rule, Rule::Keyframes { .. })));
         if computer.state != state {
             computer.state = state;
             computer.invalidate();
             host.styles.changes = host.styles.changes.saturating_add(1);
         }
+    }
+    Ok(())
+}
+
+/// The time of the document's timeline: how long the page has been there, in seconds (fixed point).
+#[unconfined]
+fn timeline(host: &mut Window) -> i64 {
+    let micros = host.elapsed().unwrap_or(0) as i64;
+    (micros / 1_000_000).saturating_mul(ONE).saturating_add((micros % 1_000_000).saturating_mul(ONE) / 1_000_000)
+}
+
+/// Whether something plays, or a change to the page may start it: frames go on for it.
+pub fn wants_frame(styles: &Styles) -> bool {
+    let active = match &styles.computer {
+        Some(computer) => computer.motion.is_active(),
+        None => false,
+    };
+    active || (styles.moves && (styles.tree_changed || styles.sheets_changed)) || (styles.computer.is_none() && styles.changes == 0 && styles.sheets_changed)
+}
+
+/// Goes on with what plays, for a frame, and fires its events (CSS Animations 1 §4, CSS Transitions 1 §6).
+#[unconfined]
+pub fn play(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if !wants_frame(&agent.host.styles) {
+        return Ok(());
+    }
+    // Every element's style is worked out for the frame, so that what a change starts has started.
+    let _ = view::update(&mut agent.host);
+    let now = timeline(&mut agent.host);
+    let host = &mut agent.host;
+    let Some(computer) = &mut host.styles.computer else { return Ok(()) };
+    if !computer.motion.is_active() {
+        return Ok(());
+    }
+    for node in computer.motion.nodes() {
+        if !host.nodes.dom.is_connected(node).unwrap_or(false) {
+            computer.motion.forget(node);
+        }
+    }
+    let told = computer.motion.advance(now);
+    computer.time_changed();
+    host.styles.changes = host.styles.changes.saturating_add(1);
+    for event in &told {
+        if agent.host.nodes.dom.node(event.node).is_err() {
+            continue;
+        }
+        let elapsed = Value::Number(divide(from_i64(event.elapsed), from_i64(ONE)));
+        let name = agent.string(&csstext::to_dom(&event.name))?;
+        let (interface, kind, values) = if event.transition {
+            (I_TRANSITION_EVENT, [b"transitionrun".as_slice(), b"transitionstart", b"transitionend"], [(TRANSITION_EVENT_PROPERTY_NAME, name), (TRANSITION_EVENT_ELAPSED_TIME, elapsed)])
+        } else {
+            (I_ANIMATION_EVENT, [b"animationstart".as_slice(), b"animationiteration", b"animationend"], [(ANIMATION_EVENT_ANIMATION_NAME, name), (ANIMATION_EVENT_ELAPSED_TIME, elapsed)])
+        };
+        let Some(kind) = kind.get(event.which as usize) else { continue };
+        events::fire(agent, Target::Node(event.node), None, kind, interface, (true, false), &values, budget)?;
     }
     Ok(())
 }

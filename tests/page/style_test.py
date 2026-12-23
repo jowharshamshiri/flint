@@ -30,6 +30,12 @@ body { margin: 0; width: 800px } #a { width: 50%; height: auto; padding: 5% 10px
 <table id=t><tr><td>a<td>b<tr><td>c<td>d</table><div id=w class=n>  as   it is </div><pre id=p>x  y
 z</pre><div id=m>a<div></div><span class=i> in </span><span class=u>straße</span></div><details id=d><summary>sum</summary>more</details>
 <select id=s><option>one<option>two</select>""",
+    "/motion": """<!doctype html><style>@keyframes go { from { opacity: 0 } to { opacity: 1 } } @keyframes twice { to { width: 300px } }
+#t { width: 100px; color: rgb(0, 0, 0); transition: width 200ms linear, color 1s } #t.on { width: 200px } #a { opacity: 0.5 } #a.on { animation: go 150ms linear }
+#b { width: 100px } #b.on { animation: twice 60ms 2 } #n { transition: display 1s, width 1s; width: 10px }</style><div id=t>t</div><div id=a>a</div><div id=b>b</div><div id=n>n</div>
+<script>window.seen = []; const $ = id => document.getElementById(id); for (const t of ['transitionrun', 'transitionstart', 'transitionend', 'animationstart', 'animationiteration', 'animationend'])
+document.addEventListener(t, e => seen.push([e.target.id, e.type, e.propertyName || e.animationName, Math.round(e.elapsedTime * 1000), e.isTrusted, e.constructor.name]));
+const ends = type => new Promise(r => document.addEventListener(type, () => r(), { once: true }));</script>""",
     "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
 @media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
 <script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
@@ -76,6 +82,21 @@ def text(page):
         page.same("() => document.getElementById('%s').innerText" % name, wanted, what)
 
 
+def motion(page):
+    page.flint.ask("navigate", url=page.origin + "/motion")
+    page.same("""async () => { getComputedStyle($('t')).width; $('t').classList.add('on'); const w = getComputedStyle($('t')).width; const end = ends('transitionend');
+        await new Promise(r => setTimeout(r, 100)); const middle = parseFloat(getComputedStyle($('t')).width); await end; return [w, middle > 100 && middle < 200, getComputedStyle($('t')).width, seen.splice(0)]; }""",
+              ["100px", True, "200px", [["t", "transitionrun", "width", 0, True, "TransitionEvent"], ["t", "transitionstart", "width", 0, True, "TransitionEvent"],
+                                       ["t", "transitionend", "width", 200, True, "TransitionEvent"]]], "a transition goes from the old value to the new, and tells")
+    page.same("""async () => { $('a').className = 'on'; const o = getComputedStyle($('a')).opacity; await ends('animationend'); return [o, getComputedStyle($('a')).opacity, seen.splice(0).map(e => e.slice(0, 4))]; }""",
+              ["0", "0.5", [["a", "animationstart", "go", 0], ["a", "animationend", "go", 150]]], "an animation starts with its keyframes, and ends")
+    page.same("""async () => { $('b').className = 'on'; await ends('animationend'); return seen.splice(0).map(e => e.slice(1, 4)); }""",
+              [["animationstart", "twice", 0], ["animationiteration", "twice", 60], ["animationend", "twice", 120]], "each iteration is told of")
+    page.same("""async () => { $('n').style.display = 'none'; getComputedStyle($('n')).width; $('n').style.display = ''; $('n').style.width = '90px'; const w = getComputedStyle($('n')).width;
+        await new Promise(r => setTimeout(r, 50)); return [w, seen.length]; }""", ["90px", 0], "what was not rendered has nothing to go from")
+    page.same("() => { const e = new AnimationEvent('x', { animationName: 'n', elapsedTime: 1.5 }); return [e.animationName, e.elapsedTime, e.pseudoElement]; }", ["n", 1.5, ""], "script makes the events")
+
+
 def rules(page):
     page.flint.ask("navigate", url=page.origin + "/rules")
     page.same("() => [...rules].map(r => r.constructor.name)", ["CSSNamespaceRule", "CSSLayerStatementRule", "CSSMediaRule", "CSSSupportsRule", "CSSLayerBlockRule"],
@@ -96,7 +117,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, rules]:
+        for part in [used, text, motion, rules]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

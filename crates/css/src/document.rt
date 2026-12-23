@@ -6,16 +6,16 @@
 //! and dropped together when anything they depend on changes (`invalidate`).
 
 use crate::attr::Attributes;
-use crate::animate;
+use crate::animate::{self, Motion};
 use crate::cascade::{self, Collected, Element, Styles};
 use crate::computed::{self, FontMetrics, Style, Viewport};
-use crate::decl::Block;
+use crate::decl::{Block, Name};
 use crate::hints;
 use crate::matching::{Attributes as State, ElementState};
 use crate::media::Env;
 use crate::selector::PseudoElement;
 use crate::values::Value;
-use crate::sheet::{Origin, Sheet};
+use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
 use dom::node::{Dom, Exception, Kind, Mode, NodeId, StyleAttribute, MAX_DEPTH};
 use std::vec::Vec;
@@ -123,6 +123,22 @@ fn compact(s: &mut Style) {
     s.values.shrink_to_fit();
 }
 
+/// Whether declarations say how long a transition takes.
+fn sets_transitions(block: &Block) -> bool {
+    let (duration, delay) = (crate::props::id_of(b"transition-duration"), crate::props::id_of(b"transition-delay"));
+    block.decls.iter().any(|declaration| match declaration.name {
+        Name::Long(id) => id == duration || id == delay,
+        _ => false,
+    })
+}
+
+fn has_transitions(sheets: &[Sheet]) -> bool {
+    sheets.iter().any(|sheet| sheet.rules.iter().any(|rule| match rule {
+        Rule::Style { block, .. } => sets_transitions(block),
+        _ => false,
+    }))
+}
+
 /// Whether the document is in quirks mode.
 pub fn is_quirks(dom: &Dom, document: NodeId) -> Result<bool, Exception> {
     Ok(dom.document_data(document)?.mode == Mode::Quirks)
@@ -143,9 +159,11 @@ pub struct Computer {
     initials: Vec<Value>,
     /// What has the pointer and the focus, and what the document's URL names. The host calls `invalidate` after it changes it.
     pub state: State,
-    /// The document's time, in seconds (fixed point): how long its animations have been running, which they are
-    /// sampled at.
-    pub time: i64,
+    /// The document's timeline, and what plays by it.
+    pub motion: Motion,
+    /// Whether the document is live, so that each element's animations and transitions start as its style says. In one that is
+    /// not, every animation started at 0.
+    pub live: bool,
 }
 
 impl Computer {
@@ -167,6 +185,8 @@ impl Computer {
         styles.order = top;
         let collected = styles.collect();
         let link_colors = link_colors(dom, document)?;
+        let mut motion = Motion::new();
+        motion.transitional = has_transitions(&styles.sheets);
         Ok(Computer {
             styles,
             viewport: Viewport { width, height, link_colors },
@@ -175,7 +195,8 @@ impl Computer {
             initial: computed::initial_style(),
             initials: crate::props::initials(),
             state: State::none(),
-            time: 0,
+            motion,
+            live: false,
         })
     }
 
@@ -189,6 +210,7 @@ impl Computer {
     pub fn set_sheets(&mut self, dom: &Dom, document: NodeId, sheets: Vec<Sheet>, top: Vec<usize>) -> Result<(), Exception> {
         self.styles.sheets = sheets;
         self.styles.order = top;
+        self.motion.transitional = self.motion.transitional || has_transitions(&self.styles.sheets);
         self.tree_changed(dom, document)
     }
 
@@ -218,7 +240,17 @@ impl Computer {
         let mut parent: Option<NodeId> = None;
         for &n in chain.iter() {
             if self.cached(n).is_none() {
-                let s = self.compute_one(dom, n, parent, state, None, metrics)?;
+                let s = if self.live {
+                    if !self.motion.transitional && sets_transitions(&style_attribute(dom, n, self.styles.quirks)?) {
+                        self.motion.transitional = true;
+                    }
+                    let base = self.base_style(dom, n, parent, state, None, metrics)?;
+                    let (styles, collected) = (&self.styles, &self.collected);
+                    self.motion.play(n, &base.0, &|name| animate::has_keyframes(styles, collected, name));
+                    self.play_style(dom, n, parent, None, base)?
+                } else {
+                    self.compute_one(dom, n, parent, state, None, metrics)?
+                };
                 self.store(n, s);
             }
             parent = Some(n);
@@ -287,16 +319,47 @@ impl Computer {
         Ok(None)
     }
 
+    /// Forgets the styles that time changes: all of them, since what plays on an element is inherited.
+    pub fn time_changed(&mut self) {
+        self.cache = Vec::new();
+    }
+
     /// The computed style of `element` (or its pseudo-element) given its parent's, which is computed already.
     fn compute_one<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, metrics: &mut M) -> Result<Style, Exception> {
-        let quirks = self.styles.quirks;
-        let parent_style: &Style = match parent {
+        let base = self.base_style(dom, element, parent, state, pseudo, metrics)?;
+        self.play_style(dom, element, parent, pseudo, base)
+    }
+
+    fn parent_style(&self, parent: Option<NodeId>) -> &Style {
+        match parent {
             Some(p) => match self.cached(p) {
                 Some(s) => s,
                 None => &self.initial,
             },
             None => &self.initial,
+        }
+    }
+
+    /// Puts what plays on an element into its style.
+    fn play_style(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, pseudo: Option<PseudoElement>, base: (Style, Vec<bool>)) -> Result<Style, Exception> {
+        let attrs = element_attributes(dom, element)?;
+        let playing = if self.live && pseudo.is_none() { self.motion.of(element) } else { None };
+        let starts: &[animate::Animation] = match playing {
+            Some(playing) => &playing.animations,
+            None => &[],
         };
+        let (style, important) = base;
+        let mut out = animate::apply(style, &self.styles, &self.collected, &important, self.parent_style(parent), &self.viewport, &attrs, starts, self.motion.time);
+        if let Some(playing) = playing {
+            playing.apply(&mut out, self.motion.time);
+        }
+        Ok(out)
+    }
+
+    /// The style of `element` (or its pseudo-element) before anything plays on it, and which properties an important declaration won.
+    fn base_style<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
+        let quirks = self.styles.quirks;
+        let parent_style = self.parent_style(parent);
         let attribute = if pseudo.is_none() {
             style_attribute(dom, element, quirks)?
         } else {
@@ -338,7 +401,7 @@ impl Computer {
             pass += 1;
         }
         match style {
-            Some(s) => Ok(animate::apply(s, &self.styles, collected, &important, parent_style, &viewport, &attrs, self.time)),
+            Some(s) => Ok((s, important)),
             None => Err(Exception::Corrupt),
         }
     }
