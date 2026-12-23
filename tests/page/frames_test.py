@@ -1,0 +1,250 @@
+"""Frames of the page's own origin, through `flint run` (docs/specification.md §2, F14; HTML §4.8.5, §7.3, §7.4).
+
+    frames_test.py FLINT
+
+The pages are served by this driver on two ports of loopback, which are two origins that the session may both reach: a document of
+the second is blocked in a frame because of its origin, not for want of permission. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import base64
+import http.server
+import os
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from images_test import pixels  # noqa: E402
+
+INNER = """<!doctype html><title>Inner</title><body style="margin: 0; background: #0f0"><p id=p>inner</p>
+<script>window.v = 7; window.when = [parent === top, self !== top, frameElement && frameElement.id, parent.document.title];</script>"""
+PAGES = {
+    "/": """<!doctype html><title>Outer</title><body style="margin: 0"><script>window.loads = []; window.seen = [];</script>
+<iframe id=a name=an src="/inner" width=200 height=100 onload="loads.push('a')" style="border: 0; display: block"></iframe>
+<iframe id=b srcdoc="<b>doc</b><script>window.base = document.baseURI</script>" onload="loads.push('b')"></iframe>
+<iframe id=c onload="loads.push('c')"></iframe>
+<script>loads.push('script'); addEventListener('load', () => loads.push('window')); const $ = id => document.getElementById(id);</script>""",
+    "/inner": INNER,
+    "/one": "<!doctype html><title>one</title><script>onpopstate = e => top.seen.push(['pop', e.state]);"
+            " onhashchange = () => top.seen.push('hash');</script>one",
+    "/two": "<!doctype html><title>two</title>two",
+    "/history": "<!doctype html><title>History</title><iframe id=f src=/one></iframe><script>window.seen = [];"
+                " const f = document.getElementById('f');</script>",
+    "/input": """<!doctype html><title>Input</title><body style="margin: 0"><input id=before><iframe id=f src="/field"
+ style="position: absolute; left: 100px; top: 50px; width: 300px; height: 100px; border: 10px solid red"></iframe><input id=after>""",
+    "/field": """<!doctype html><body style="margin: 0"><button id=button style="position: absolute; left: 100px; top: 0; width: 100px;
+ height: 100px">b</button><input id=text style="position: absolute; left: 0; top: 0; width: 50px"><script>window.got = [];
+for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => got.push([type, e.target.id, e.clientX, e.view === window]));</script>""",
+    "/typed": """<!doctype html><title>Typed</title><body style="margin: 0"><iframe id=f src="/only"
+ style="position: absolute; left: 0; top: 0; width: 200px; height: 100px; border: 0"></iframe>""",
+    "/only": """<!doctype html><body style="margin: 0"><textarea id=text style="width: 200px; height: 100px; border: 0"></textarea>""",
+    "/self": "<!doctype html><title>Self</title><iframe id=f src=/self></iframe>",
+    "/empty": "<!doctype html><title>Empty</title><body>",
+    "/framed-out": INNER,
+    "/ancestors": INNER,
+}
+HEADERS = {
+    "/framed-out": [("X-Frame-Options", "DENY")],
+    "/ancestors": [("Content-Security-Policy", "frame-ancestors 'none'")],
+    "/policy": [("Content-Security-Policy", "frame-src 'none'; script-src 'unsafe-inline'")],
+}
+PAGES["/policy"] = "<!doctype html><title>Policy</title><script>window.said = []; document.addEventListener('securitypolicyviolation', e =>" \
+                   " said.push([e.effectiveDirective, e.blockedURI]))</script><iframe id=f src=/inner></iframe>"
+SEEN = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        SEEN.append((self.server.server_port, self.path, self.headers.get("Referer")))
+        path = self.path.split("?")[0]
+        if path == "/away":
+            self.send_response(302)
+            self.send_header("Location", self.path.split("?to=")[1])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = PAGES.get(path)
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for name, value in HEADERS.get(path, []):
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body or "")))
+        self.end_headers()
+        self.wfile.write((body or "").encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class Page:
+    def __init__(self, flint, origin, other):
+        self.flint, self.origin, self.other = flint, origin, other
+
+    def go(self, path):
+        return self.flint.ask("navigate", url=self.origin + path)
+
+    def run(self, source, *args):
+        answer = self.flint.ask("evaluate", source=source, args=list(args))
+        return answer["value"] if isinstance(answer, dict) else answer
+
+    def same(self, source, wanted, what):
+        seen = self.run(source)
+        check(seen == wanted, what, seen)
+
+    def later(self, source, wanted, what):
+        """As same, for what comes within a second."""
+        seen = None
+        for _ in range(50):
+            seen = self.run(source)
+            if seen == wanted:
+                break
+            time.sleep(0.02)
+        check(seen == wanted, what, seen)
+
+    def click(self, selector):
+        return self.flint.ask("click", node=self.flint.ask("query", selector=selector)["node"])
+
+    def frame(self, markup):
+        """An empty page with this frame in it, once the frame has loaded."""
+        self.go("/empty")
+        return self.run("""html => new Promise(done => { const box = document.createElement('div'); box.innerHTML = html;
+const f = box.firstChild; f.id = 'f'; f.onload = () => done('loaded'); document.body.append(box); setTimeout(() => done('nothing'), 1500); })""", markup)
+
+
+def loading(page):
+    page.go("/")
+    page.same("() => [loads.indexOf('c') < loads.indexOf('script'), loads.at(-1), [...loads].sort()]",
+              [True, "window", ["a", "b", "c", "script", "window"]], "an empty frame loads at once, and the page after its frames")
+    page.same("() => $('a').contentWindow.when", [True, True, "a", "Outer"], "a frame's script runs in a window of its own, with the page around it")
+    page.same("() => { const w = $('a').contentWindow; return [w.v, w.document.title, w.Array !== Array, w === frames[0], w === window.an, length,"
+              " w.document.getElementById('p') instanceof w.HTMLElement, w.document.defaultView === w, w.location.pathname, w.innerWidth, w.innerHeight] }",
+              [7, "Inner", True, True, True, 3, True, True, "/inner", 200, 100], "the page reaches the frame's window, its realm and its size")
+    page.same("() => [$('b').contentDocument.URL, $('b').contentWindow.base === document.baseURI, $('b').contentWindow.origin === origin]",
+              ["about:srcdoc", True, True], "a srcdoc document has the page's base URL and origin")
+    page.same("() => { window.w = $('a').contentWindow; $('a').remove(); return [$ && w.closed, w.parent, w.top, length] }", [True, None, None, 2],
+              "a frame that is taken away is closed")
+    page.same("() => { let runs = 0; w.setTimeout(() => runs++, 0); return new Promise(r => setTimeout(() => r(runs), 50)) }", 0,
+              "and nothing of it runs any more")
+    page.go("/self")
+    page.same("() => [f.contentDocument.URL, f.contentWindow.length]", ["about:blank", 0], "a page is not shown in itself")
+
+
+def history(page):
+    page.go("/history")
+    before = page.run("() => history.length")
+    page.run("() => new Promise(r => { f.onload = r; f.contentWindow.location = '/two' })")
+    page.same("() => [f.contentDocument.title, history.length]", ["two", before + 1], "a frame's navigation is an entry of the page's history")
+    generation = page.flint.ask("info")["generation"]
+    page.flint.ask("back")
+    page.later("() => f.contentDocument.title", "one", "going back shows what the frame did")
+    check(page.flint.ask("info")["generation"] == generation, "and leaves the page's document")
+    page.flint.ask("forward")
+    page.later("() => f.contentDocument.title", "two", "and going forward what it did after")
+    page.go("/history")
+    page.run("() => { f.contentWindow.history.pushState('s', '', '?pushed'); f.contentWindow.location.hash = 'h' }")
+    page.later("() => seen", [["pop", None], "hash"], "a frame's fragment changes within its document")
+    page.run("() => { seen.length = 0; history.go(-2) }")
+    page.later("() => [f.contentWindow.location.href.split('/').pop(), seen]", ["one", [["pop", None], "hash"]],
+               "a frame's own entries are gone back over within its document")
+
+
+def painting(page):
+    page.go("/")
+    shot = page.flint.ask("screenshot")
+    rows = pixels(base64.b64decode(shot["base64"]))
+    at = lambda x, y: tuple(rows[y][x * 4:x * 4 + 3])  # noqa: E731
+    check(at(150, 80) == (0, 255, 0), "a frame's document is drawn in its box", at(150, 80))
+    check(at(210, 80) == (255, 255, 255), "and not beside it", at(210, 80))
+    page.run("() => { $('a').style.width = '400px' }")
+    page.same("() => $('a').contentWindow.innerWidth", 400, "its viewport is its box's size as the page is")
+
+
+def pointing(page):
+    page.go("/input")
+    check(page.click("#f") == {}, "a frame is clicked")
+    page.same("() => f.contentWindow.got", [["click", "button", 150, True]], "the click is of what is there in its document")
+    page.same("() => [document.activeElement.id, f.contentDocument.activeElement.id, document.hasFocus(), f.contentDocument.hasFocus()]",
+              ["f", "button", True, True], "which has the focus, in the frame that has the page's")
+    page.go("/typed")
+    page.click("#f")
+    check(page.flint.ask("type", text="hé") == {}, "text is typed into a frame's field")
+    page.same("() => f.contentDocument.getElementById('text').value", "hé", "which has it")
+    page.go("/input")
+    page.run("() => before.focus()")
+    order = []
+    for _ in range(4):
+        page.flint.ask("key", key="Tab")
+        order.append(page.run("() => { const a = document.activeElement; return a.id === 'f' ? 'f ' + a.contentDocument.activeElement.id : a.id }"))
+    check(order == ["f button", "f text", "after", "before"], "the Tab key goes through a frame's document in its place", order)
+
+
+def referrers(page):
+    def sent(markup, path):
+        SEEN.clear()
+        loaded = page.frame(markup)
+        found = [referrer for _, at, referrer in SEEN if at.split("?")[0] == path]
+        check(loaded == "loaded" and len(found) == 1, f"{markup} loads once", (loaded, found))
+        return found[0] if found else None
+
+    whole = page.origin + "/empty"
+    check(sent("<iframe src=/inner>", "/inner") == whole, "a frame's request says which page it is in")
+    page.same("() => f.contentDocument.referrer === location.href", True, "and its document says the same")
+    check(sent("<iframe src=/inner referrerpolicy=no-referrer>", "/inner") is None, "a frame of no-referrer says nothing")
+    page.same("() => f.contentDocument.referrer", "", "nor does its document")
+    check(sent("<iframe src=/inner referrerpolicy=origin>", "/inner") == page.origin + "/", "one of origin says the origin alone")
+    SEEN.clear()
+    page.frame("<iframe srcdoc='<a id=l href=/two rel=noreferrer>x</a>'>")
+    page.run("() => new Promise(r => { f.onload = r; f.contentDocument.getElementById('l').click() })")
+    check([r for _, at, r in SEEN if at == "/two"] == [None], "a noreferrer link in a frame says nothing", SEEN)
+    page.frame("<iframe srcdoc='<a id=l href=/two>x</a>'>")
+    SEEN.clear()
+    page.run("() => new Promise(r => { f.onload = r; f.contentDocument.getElementById('l').click() })")
+    check([r for _, at, r in SEEN if at == "/two"] == [whole], "a link in a srcdoc document says the page around it", SEEN)
+
+
+def blocked(page):
+    def refused(markup, what, asked=None):
+        SEEN.clear()
+        loaded = page.frame(markup)
+        page.same("() => [f.contentDocument, f.contentWindow !== null, document.title]", [None, True, "Empty"], what)
+        check(loaded == "loaded", f"{what}: its load event fires", loaded)
+        if asked is not None:
+            check(not any(port == asked for port, _, _ in SEEN), f"{what}: it is not asked for", SEEN)
+
+    refused(f"<iframe src='{page.other}/inner'>", "a frame of another origin shows nothing", int(page.other.rsplit(":", 1)[1]))
+    refused(f"<iframe src='/away?to={page.other}/inner'>", "nor does one that is sent to another origin")
+    refused("<iframe sandbox src=/inner>", "nor one whose sandbox gives it an origin of its own")
+    refused("<iframe src='data:text/html,x'>", "nor a data: URL's document")
+    refused("<iframe src=/framed-out>", "nor a document that X-Frame-Options keeps out")
+    refused("<iframe src=/ancestors>", "nor one that frame-ancestors keeps out")
+    check(page.frame("<iframe sandbox='allow-same-origin allow-scripts' src=/inner>") == "loaded", "a sandbox of the page's origin loads")
+    page.same("() => f.contentWindow.v", 7, "and its scripts run where it allows them")
+    check(page.frame("<iframe sandbox='allow-same-origin' src=/inner>") == "loaded", "one that allows no scripts loads")
+    page.same("() => [f.contentDocument.title, f.contentWindow.v]", ["Inner", None], "and runs none")
+    page.go("/policy")
+    page.same("() => [f.contentDocument, said]", [None, [["frame-src", page.origin + "/inner"]]], "frame-src keeps a frame out, and says so")
+
+
+def main():
+    servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
+    for part in [loading, history, painting, pointing, referrers, blocked]:
+        with tempfile.TemporaryDirectory() as folder:
+            flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
+            try:
+                part(Page(flint, origin, other))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+            check(flint.close() == 0, f"{part.__name__}: flint ends with 0")
+    for server in servers:
+        server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
