@@ -147,13 +147,32 @@ l.scrollLeft = 10; const some = l.scrollLeft; l.scrollBy({ left: 5 }); const mor
          [True, 4], "a page with less content is scrolled less far, and told")
 
 
+def tables(flint, origin):
+    """A table's principal box is its wrapper box, which holds its captions (CSS 2 §17.4; CSSOM View §6, §8)."""
+    flint.ask("navigate", url=origin + "/")
+    source = """(markup) => { const d = document.createElement('div'); d.style.cssText = 'position: absolute; left: 0; top: 0'; d.innerHTML = markup; document.body.append(d);
+const t = d.querySelector('table'), c = t.querySelector('caption'), td = t.querySelector('td'), n = r => [r.x, r.y, r.width, r.height];
+const r = {offset: [t.offsetLeft, t.offsetTop, t.offsetWidth, t.offsetHeight], client: [t.clientLeft, t.clientTop, t.clientWidth, t.clientHeight],
+  scroll: [t.scrollWidth, t.scrollHeight], rects: [...t.getClientRects()].map(n), bounding: n(t.getBoundingClientRect()), inside: [c.offsetTop, td.offsetTop], parents: c.offsetParent === t && td.offsetParent === t};
+d.remove(); return r; }"""
+    table = "<table style='margin: 0 0 0 5px; border: 2px solid; border-spacing: 0; width: 60px; height: 34px'><caption style='height: 20px; margin: 3px 0 7px'></caption>" \
+            "<caption style='caption-side: bottom; height: 10px; margin: 1px 0'></caption><tr><td style='padding: 0'></table>"
+    seen = flint.ask("evaluate", source=source, args=[table])["value"]
+    # 3 + 20 + 7 px of a caption above, 34px of the table, 1 + 10 + 1 px of one below.
+    wanted = {"offset": [5, 0, 60, 76], "client": [0, 0, 60, 76], "scroll": [60, 76], "rects": [[5, 30, 60, 34], [5, 3, 60, 20], [5, 65, 60, 10]],
+              "bounding": [5, 3, 60, 72], "inside": [3, 32], "parents": True}
+    for name, value in wanted.items():
+        check(seen[name] == value, f"a table with captions: {name}", seen[name])
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        scrolling(flint, origin)
+        for part in [scrolling, tables]:
+            part(flint, origin)
         flint.close()
     server.shutdown()
     print(f"{len(FAILURES)} failures")
