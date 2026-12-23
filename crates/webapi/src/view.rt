@@ -8,6 +8,8 @@
 use crate::cssom;
 use crate::drawing;
 use crate::forms;
+use crate::frames;
+use crate::geometry;
 use crate::reflect::base;
 use crate::resources::{self, Decode};
 use crate::text as units;
@@ -22,6 +24,7 @@ use font::helper::Helper;
 use js::agent::{Agent, Completion};
 use layout::block;
 use layout::frag::Layout;
+use layout::geom::Rect;
 use layout::scroll::Scrolled;
 use layout::svg::Drawing;
 use layout::text::CssMetrics;
@@ -38,13 +41,25 @@ use std::vec::Vec;
 /// The width and height that a picture of the whole page has at most (docs/specification.md §8.2).
 const MAX_PICTURE: (usize, usize) = (1920, 4096);
 
+/// The width and height of a frame that nothing says the size of.
+pub const FRAME: (u32, u32) = (300, 150);
+
+/// What a box shows as an image.
+#[derive(Clone, Drop, PartialEq, Eq)]
+enum Shows {
+    /// The picture at a URL.
+    Picture(Vec<u8>),
+    /// The document in the frame that an element is.
+    Frame(NodeId),
+}
+
 /// The page's boxes and where they are.
 #[derive(Drop)]
 pub struct Rendered {
     pub tree: Tree,
     pub layout: Layout,
     /// The pictures the boxes show, by the numbers that the tree has for them.
-    shown: Vec<Vec<u8>>,
+    shown: Vec<Shows>,
     /// What they were made from: the count of the styles' changes and of the view's own.
     styles: u64,
     own: u64,
@@ -73,6 +88,8 @@ pub struct View {
     changes: u64,
     /// The count of the sheets' changes and of the fonts that came when the faces were read.
     faces: Option<(u64, usize)>,
+    /// The document has faces of its own.
+    has_faces: bool,
     rendered: Option<Rendered>,
     /// How far the page and its scroll containers are scrolled.
     scrolled: Scrolled,
@@ -86,7 +103,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { pictures: HashMap::new(), drawings: HashMap::new(), files: HashMap::new(), changes: 0, faces: None, rendered: None, scrolled: Scrolled::none(), moved: Vec::new(), resized: false, areas: None }
+        View { pictures: HashMap::new(), drawings: HashMap::new(), files: HashMap::new(), changes: 0, faces: None, has_faces: false, rendered: None, scrolled: Scrolled::none(), moved: Vec::new(), resized: false, areas: None }
     }
 
     /// How far the page is scrolled, in layout units.
@@ -145,6 +162,23 @@ impl View {
         self.rendered.as_ref()
     }
 
+    /// The width and height of the content box of an element's first box, in CSS pixels; None if it has none.
+    pub fn content_size(&self, element: NodeId) -> Option<(u32, u32)> {
+        let rect = self.content_box(element)?;
+        Some((pixels(rect.x1.saturating_sub(rect.x0)) as u32, pixels(rect.y1.saturating_sub(rect.y0)) as u32))
+    }
+
+    /// The content box of an element's first box, on the page, in layout units.
+    pub fn content_box(&self, element: NodeId) -> Option<Rect> {
+        let rendered = self.rendered.as_ref()?;
+        let id = geometry::box_of(&rendered.tree, element)?;
+        let found = rendered.layout.geometry.get(id)?;
+        if !found.placed {
+            return None;
+        }
+        Some(found.content_box())
+    }
+
     /// Notes that something which the boxes come from changed.
     pub fn changed(&mut self) {
         self.changes = self.changes.saturating_add(1);
@@ -175,7 +209,9 @@ struct Shown<'a> {
     images: &'a HashMap<NodeId, resources::Image>,
     controls: &'a HashMap<NodeId, tree::Control>,
     base: &'a Url,
-    urls: Vec<Vec<u8>>,
+    /// The elements that are frames.
+    frames: &'a [NodeId],
+    shown: Vec<Shows>,
 }
 
 impl<'a> Shown<'a> {
@@ -183,13 +219,13 @@ impl<'a> Shown<'a> {
         let picture = self.pictures.get(&key)?;
         let (width, height) = (i32::try_from(picture.width).ok()?, i32::try_from(picture.height).ok()?);
         let mut at: usize = 0;
-        for known in &self.urls {
-            if *known == key {
+        for known in &self.shown {
+            if matches!(known, Shows::Picture(url) if *url == key) {
                 return Some((at, width, height));
             }
             at = at.saturating_add(1);
         }
-        self.urls.push(key);
+        self.shown.push(Shows::Picture(key));
         Some((at, width, height))
     }
 }
@@ -225,6 +261,14 @@ impl<'a> tree::Images for Shown<'a> {
         found.height = image.shown_length(found.height);
         Some(found)
     }
+
+    fn frame(&mut self, element: NodeId) -> Option<usize> {
+        if !self.frames.contains(&element) {
+            return None;
+        }
+        self.shown.push(Shows::Frame(element));
+        Some(self.shown.len().saturating_sub(1))
+    }
 }
 
 /// Reads the page's `@font-face` rules again if they changed or a font came: the faces whose font has come are the fonts' from
@@ -232,7 +276,12 @@ impl<'a> tree::Images for Shown<'a> {
 #[unconfined]
 fn read_faces(host: &mut Window) -> Result<(), Exception> {
     let now = (host.page.styles.sheet_changes, host.page.view.files.len());
-    if host.page.view.faces == Some(now) {
+    // The fonts have the faces of one document at a time.
+    let has_own = match host.faced {
+        Some(realm) => realm == host.page.realm,
+        None => !host.page.view.has_faces,
+    };
+    if host.page.view.faces == Some(now) && has_own {
         return Ok(());
     }
     host.page.view.faces = Some(now);
@@ -246,6 +295,8 @@ fn read_faces(host: &mut Window) -> Result<(), Exception> {
             }
         }
     }
+    host.page.view.has_faces = rules.len() > 0;
+    host.faced = if rules.len() > 0 { Some(host.page.realm) } else { None };
     let Some(fonts) = &mut host.fonts else { return Ok(()) };
     fonts.end_page();
     for rule in &rules {
@@ -281,9 +332,24 @@ pub fn resize(host: &mut Window, viewport: (u32, u32)) {
     }
 }
 
+/// Gives a frame's document the size that the document around it has for it now: what cannot be laid out leaves it as it was.
+#[unconfined]
+pub fn fit(host: &mut Window) {
+    let Some((parent, _)) = host.page.around else { return };
+    if !host.page.active || host.fonts.is_none() {
+        return;
+    }
+    let own = host.page.realm;
+    if frames::swap(host, parent) {
+        let _ = update(host);
+        frames::swap(host, own);
+    }
+}
+
 /// Brings the page's boxes up to date.
 #[unconfined]
 pub fn update(host: &mut Window) -> Result<(), Unshown> {
+    fit(host);
     if cssom::refresh(host).is_err() || read_faces(host).is_err() {
         return Err(Unshown::Defect);
     }
@@ -294,7 +360,8 @@ pub fn update(host: &mut Window) -> Result<(), Unshown> {
         }
     }
     let document = host.page.document;
-    let Ok(base) = base(&host.nodes.dom, document, &host.page.url, &host.page.policies) else { return Err(Unshown::Defect) };
+    let elements = host.frames.elements(host.page.realm);
+    let Ok(base) = base(&host.nodes.dom, document, host.page.fallback_base(), &host.page.policies) else { return Err(Unshown::Defect) };
     let mut controls: HashMap<NodeId, tree::Control> = HashMap::new();
     for element in host.nodes.dom.descendant_elements(document).unwrap_or(Vec::new()) {
         if let Some(control) = forms::shown(host, element) {
@@ -303,7 +370,7 @@ pub fn update(host: &mut Window) -> Result<(), Unshown> {
     }
     let local = &mut *host.page;
     let (Some(computer), Some(fonts)) = (&mut local.styles.computer, &mut host.fonts) else { return Err(Unshown::Fonts) };
-    let mut shown = Shown { pictures: &local.view.pictures, drawings: &local.view.drawings, images: &local.resources.images, controls: &controls, base: &base, urls: Vec::new() };
+    let mut shown = Shown { pictures: &local.view.pictures, drawings: &local.view.drawings, images: &local.resources.images, controls: &controls, base: &base, frames: &elements, shown: Vec::new() };
     let built = tree::build(&host.nodes.dom, document, computer, &mut shown, &mut CssMetrics { fonts: &mut *fonts });
     let tree = match built {
         Ok(tree) => tree,
@@ -316,7 +383,7 @@ pub fn update(host: &mut Window) -> Result<(), Unshown> {
     if fonts.failure().is_some() {
         return Err(Unshown::Fonts);
     }
-    let shown = shown.urls;
+    let shown = shown.shown;
     // What has less content now is scrolled less far.
     let at = (layout.viewport.x0, layout.viewport.y0);
     if at != host.page.view.scrolled.page {
@@ -335,23 +402,44 @@ pub fn update(host: &mut Window) -> Result<(), Unshown> {
     }
     host.page.view.areas = None;
     host.page.view.rendered = Some(Rendered { tree, layout, shown, styles, own });
+    // The frames have the sizes of their boxes.
+    for &element in &elements {
+        let size = host.page.view.content_size(element).unwrap_or((0, 0));
+        frames::resize(host, element, size);
+    }
     Ok(())
 }
 
 /// The page's pixels: of its viewport, or of the whole page from its top.
 #[unconfined]
 pub fn picture(host: &mut Window, whole: bool) -> Result<Surface, Unshown> {
+    picture_on(host, whole, true)
+}
+
+/// As `picture`, the canvas filled where `opaque`, or else as the document has it (CSS Color Adjustment, HTML §15.2: a frame's
+/// canvas without a background is transparent).
+#[unconfined]
+fn picture_on(host: &mut Window, whole: bool, opaque: bool) -> Result<Surface, Unshown> {
+    update(host)?;
+    let mut images: Vec<Image> = Vec::new();
+    let shown = match &host.page.view.rendered {
+        Some(rendered) => rendered.shown.clone(),
+        None => return Err(Unshown::Defect),
+    };
+    for one in &shown {
+        images.push(match one {
+            Shows::Picture(key) => match host.page.view.pictures.get(key) {
+                Some(image) => image.clone(),
+                None => return Err(Unshown::Defect),
+            },
+            Shows::Frame(element) => frame_picture(host, *element)?,
+        });
+    }
+    // The faces that the documents in it brought may have gone in the place of its own.
     update(host)?;
     let (width, height) = (host.page.viewport.0 as usize, host.page.viewport.1 as usize);
     let view = &host.page.view;
     let (Some(rendered), Some(fonts)) = (&view.rendered, &mut host.fonts) else { return Err(Unshown::Fonts) };
-    let mut images: Vec<Image> = Vec::new();
-    for key in &rendered.shown {
-        match view.pictures.get(key) {
-            Some(image) => images.push(image.clone()),
-            None => return Err(Unshown::Defect),
-        }
-    }
     let (list, canvas) = build::display_list(&rendered.tree, &rendered.layout, fonts, images);
     if fonts.failure().is_some() {
         return Err(Unshown::Fonts);
@@ -362,13 +450,33 @@ pub fn picture(host: &mut Window, whole: bool) -> Result<Surface, Unshown> {
         return Err(Unshown::TooLarge);
     }
     let Ok(mut surface) = Surface::new(size.0, size.1) else { return Err(Unshown::TooLarge) };
-    surface.clear(canvas);
+    surface.clear(if opaque { canvas } else { build::canvas_color(&rendered.tree) });
     let port = rendered.layout.viewport;
     let at = if whole { (0, 0) } else { (port.x0 / 64, port.y0 / 64) };
     match display::render(&list, &mut surface, at.0, at.1) {
         Ok(()) => Ok(surface),
         Err(_) => Err(Unshown::Defect),
     }
+}
+
+/// The pixels of the document in the frame that an element is: of what its viewport shows, on nothing where it has no background.
+#[unconfined]
+fn frame_picture(host: &mut Window, element: NodeId) -> Result<Image, Unshown> {
+    let own = host.page.realm;
+    let empty = Image { width: 1, height: 1, data: vec![0, 0, 0, 0] };
+    let Some(realm) = host.frames.realm_in(element) else { return Ok(empty) };
+    if !frames::swap(host, realm) {
+        return Ok(empty);
+    }
+    let (width, height) = host.page.viewport;
+    let drawn = if width == 0 || height == 0 { Ok(empty) } else {
+        match picture_on(host, false, false) {
+            Ok(surface) => Ok(Image { width: surface.width(), height: surface.height(), data: surface.data().to_vec() }),
+            Err(why) => Err(why),
+        }
+    };
+    frames::swap(host, own);
+    drawn
 }
 
 /// How many device pixels a length in layout units reaches into.

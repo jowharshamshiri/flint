@@ -1,0 +1,1173 @@
+//! The documents that a page's `iframe` elements show (HTML §4.8.5, §7.3 and §7.4): each has a window of its own, whose realm is
+//! another of the page's agent, and its state is a `Local` of its own.
+//!
+//! The host's functions work on `Window::page`. What concerns another document enters it first (`enter`) and leaves it after
+//! (`leave`), whatever happened between. A document that another took the place of, or whose frame is gone, keeps its state while
+//! script can reach anything of its realm (`forget_dead`).
+//!
+//! A frame shows documents of the page's own origin alone (docs/specification.md §2, F14). One of another origin, an opaque one
+//! among them, is not fetched, or, where only a redirect leads to it, not shown: the frame has an empty document in its place,
+//! which script does not see.
+
+use crate::body::utf8_decode;
+use crate::cors::Credentials;
+use crate::csp::{self, Delivery, Disposition, Inline};
+use crate::events::{self, fire};
+use crate::fetch::{Mode, Referrer, Request, Response};
+use crate::headers::{List, extract_mime_type};
+use crate::history::{self, Navigation, Post};
+use crate::interfaces::{I_EVENT, I_NODE, I_PAGE_TRANSITION_EVENT, PAGE_TRANSITION_EVENT_PERSISTED};
+use crate::local::Local;
+use crate::net::{self, Goal};
+use crate::nodes::{self, done};
+use crate::realm::Interfaces;
+use crate::reflect::{base_url, referrer_policy};
+use crate::request::Destination;
+use crate::scripting::{self, load_if_done};
+use crate::sources::Written;
+use crate::text as units;
+use crate::view;
+use crate::violations::Resource;
+use crate::window::{Window, report, text};
+use dom::events::Target;
+use dom::name::{self, Namespace};
+use dom::node::{Dom, Exception, NodeId};
+use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
+use js::realm::Intrinsic;
+use js::value::Value;
+use policy::origin::{self, Origin};
+use policy::percent;
+use policy::referrer::Policy;
+use policy::url::{self, Url};
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+use transport::exchange::Method;
+
+/// The number of the tasks of a document's frames, in the page's event loop.
+pub const FRAME_TASK: u64 = (1 << 63) + 7;
+
+/// The most frames that a page has at once, and the most documents around one: more are not made.
+const MAX_FRAMES: usize = 256;
+const MAX_DEPTH: usize = 16;
+
+/// What a frame is to show.
+#[derive(Clone, Drop)]
+struct Wanted {
+    url: Url,
+    post: Option<Post>,
+    /// The text of a `srcdoc` attribute.
+    text: Option<Vec<u16>>,
+    policy: Policy,
+}
+
+/// A frame: an element that shows a document of its own.
+#[derive(Drop)]
+struct Frame {
+    number: u64,
+    element: NodeId,
+    /// The realm of the document that the element is in, and that of the document it shows.
+    parent: u32,
+    realm: u32,
+    /// What stands for the shown document's window in script.
+    proxy: Value,
+    /// It shows the empty document that it began with.
+    initial: bool,
+    /// The number of the navigation that counts: an earlier one gives nothing any more. And the fetch of it that is under way, by
+    /// the realm of the document that asked.
+    navigation: u64,
+    fetch: Option<(u32, u64)>,
+    /// The document around it waits for its load.
+    busy: bool,
+    /// What it shows, for a reload.
+    shown: Option<Wanted>,
+}
+
+/// The page's frames, and the state of every document but the one that is entered.
+#[derive(Drop)]
+pub struct Frames {
+    list: Vec<Frame>,
+    others: HashMap<u32, Box<Local>>,
+    next: u64,
+    /// The realms whose documents were entered, outermost first: what is entered is kept until it is left.
+    entered: Vec<u32>,
+}
+
+/// A task of a document's frames.
+#[derive(Drop)]
+pub enum FrameTask {
+    /// The document in the frame of this number has loaded, by this navigation: the element's `load` event is due.
+    Loaded(u64, u64),
+    /// A document that needs no network is to be shown.
+    Show(u64, u64, Box<Made>),
+    /// The script of a `javascript:` URL is to run in the frame.
+    Script(u64, u64, Vec<u8>),
+}
+
+/// A document to show, before there is any of it.
+#[derive(Drop)]
+pub struct Made {
+    url: Url,
+    origin: Origin,
+    source: Url,
+    about_base: Option<Url>,
+    policies: csp::List,
+    referrer: Vec<u8>,
+    referrer_policy: Policy,
+    status: u16,
+    last_modified: Option<u64>,
+    content_type: Option<Vec<u8>>,
+    body: Vec<u8>,
+    /// Script may not see it: it is another origin's, or no document came.
+    hidden: bool,
+}
+
+impl Frames {
+    pub fn new() -> Frames {
+        Frames { list: Vec::new(), others: HashMap::new(), next: 1, entered: Vec::new() }
+    }
+
+    fn at(&self, number: u64) -> Option<&Frame> {
+        self.list.iter().find(|frame| frame.number == number)
+    }
+
+    fn at_mut(&mut self, number: u64) -> Option<&mut Frame> {
+        self.list.iter_mut().find(|frame| frame.number == number)
+    }
+
+    fn of_element(&self, element: NodeId) -> Option<&Frame> {
+        self.list.iter().find(|frame| frame.element == element)
+    }
+
+    /// Whether the document of this realm waits for one that a frame in it shows.
+    pub fn delays_load(&self, realm: u32) -> bool {
+        self.list.iter().any(|frame| frame.parent == realm && frame.busy)
+    }
+
+    /// The elements of the document of `realm` that are frames.
+    pub fn elements(&self, realm: u32) -> Vec<NodeId> {
+        self.list.iter().filter(|frame| frame.parent == realm).map(|frame| frame.element).collect()
+    }
+
+    /// The realm of the document that an element shows.
+    pub fn realm_in(&self, element: NodeId) -> Option<u32> {
+        self.of_element(element).map(|frame| frame.realm)
+    }
+
+    /// The states of the documents that are not entered.
+    pub fn others(&self) -> &HashMap<u32, Box<Local>> {
+        &self.others
+    }
+
+    pub fn others_mut(&mut self) -> &mut HashMap<u32, Box<Local>> {
+        &mut self.others
+    }
+
+    pub fn is_entered(&self, realm: u32) -> bool {
+        self.entered.contains(&realm)
+    }
+}
+
+impl Window {
+    /// The state of the document whose window's realm is `realm`.
+    pub fn local(&self, realm: u32) -> Option<&Local> {
+        if self.page.realm == realm {
+            return Some(&*self.page);
+        }
+        match self.frames.others.get(&realm) {
+            Some(local) => Some(&**local),
+            None => None,
+        }
+    }
+
+    /// Whether a value is the handler of the Proxies that a window's lists are.
+    pub fn is_handler(&self, value: Value) -> bool {
+        self.page.handler == value || self.frames.others.values().any(|local| local.handler == value)
+    }
+
+    /// The object of a style sheet, whichever document has it.
+    pub fn sheet_object(&self, number: u64) -> Option<js::value::Ref> {
+        if let Some(object) = self.page.styles.object_of(number) {
+            return Some(object);
+        }
+        self.frames.others.values().find_map(|local| local.styles.object_of(number))
+    }
+
+    /// The realm of the window that a document is, or was last, shown in.
+    pub fn realm_of_document(&self, document: NodeId) -> Option<u32> {
+        if self.page.document == document {
+            return Some(self.page.realm);
+        }
+        for (&realm, local) in &self.frames.others {
+            if local.document == document {
+                return Some(realm);
+            }
+        }
+        None
+    }
+
+    /// The realms of the documents that are shown, the page's own first and each before those in it.
+    pub fn shown_realms(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        out.push(0);
+        let mut at: usize = 0;
+        while at < out.len() && at <= MAX_FRAMES {
+            let Some(&parent) = out.get(at) else { break };
+            for frame in &self.frames.list {
+                if frame.parent == parent && !out.contains(&frame.realm) {
+                    out.push(frame.realm);
+                }
+            }
+            at = at.saturating_add(1);
+        }
+        out
+    }
+}
+
+// ---- Entering a document
+
+/// What was entered before.
+#[derive(Clone, Copy)]
+pub struct Before {
+    page: u32,
+    realm: u32,
+}
+
+/// Has the host's functions work on the document of `realm`, and not the engine's: false if nothing is kept of it.
+pub fn swap(host: &mut Window, realm: u32) -> bool {
+    if host.page.realm == realm {
+        return true;
+    }
+    let Some(mut local) = host.frames.others.remove(&realm) else { return false };
+    local.styles.number_after(&host.page.styles);
+    let left = std::mem::replace(&mut host.page, local);
+    host.frames.others.insert(left.realm, left);
+    true
+}
+
+/// Enters the document of `realm`, for its host functions alone: the functions that script calls run in realms of their own.
+#[unconfined]
+pub fn enter_state(agent: &mut Agent<Window>, realm: u32) -> Completion<Before> {
+    let before = Before { page: agent.host.page.realm, realm: agent.realm };
+    if !swap(&mut agent.host, realm) {
+        return Err(Abrupt::Defect);
+    }
+    agent.host.frames.entered.push(before.page);
+    Ok(before)
+}
+
+/// Enters the document of `realm` and its realm. `leave` follows, whatever comes between.
+#[unconfined]
+pub fn enter(agent: &mut Agent<Window>, realm: u32) -> Completion<Before> {
+    let before = enter_state(agent, realm)?;
+    agent.enter_realm(realm)?;
+    Ok(before)
+}
+
+#[unconfined]
+pub fn leave(agent: &mut Agent<Window>, before: Before) -> Completion<()> {
+    agent.host.frames.entered.pop();
+    if !swap(&mut agent.host, before.page) {
+        return Err(Abrupt::Defect);
+    }
+    agent.enter_realm(before.realm)?;
+    Ok(())
+}
+
+/// The realm of the document that a node belongs to: that of the window which shows it, or, for a document of no window, the one it
+/// was made in.
+#[unconfined]
+pub fn home(agent: &Agent<Window>, node: NodeId) -> Option<u32> {
+    let document = agent.host.nodes.dom.node_document(node).ok()?;
+    if let Some(realm) = agent.host.realm_of_document(document) {
+        return Some(realm);
+    }
+    match agent.host.nodes.objects.get(document) {
+        Some(&Some(object)) => agent.object_realm(Value::Object(object)).ok(),
+        _ => None,
+    }
+}
+
+/// The realm whose document a function of the host's works on: that of its `this`, or, without one, of the function.
+#[unconfined]
+pub fn realm_of(agent: &Agent<Window>, this: Value) -> u32 {
+    if agent.host.frames.others.len() == 0 {
+        return agent.host.page.realm;
+    }
+    if let Some((class, handle)) = crate::collections::platform(agent, this) {
+        let known = if Interfaces::inherits(class as usize, I_NODE as usize) { home(agent, handle as usize) } else { None };
+        let realm = match known {
+            Some(realm) => realm,
+            None => agent.object_realm(this).unwrap_or(agent.realm),
+        };
+        if agent.host.local(realm).is_some() {
+            return realm;
+        }
+    }
+    if agent.host.local(agent.realm).is_some() { agent.realm } else { agent.host.page.realm }
+}
+
+/// Forgets the documents of the realms that collections found nothing of.
+#[unconfined]
+pub fn forget_dead(agent: &mut Agent<Window>) {
+    for realm in agent.take_dead_realms() {
+        agent.host.frames.others.remove(&realm);
+    }
+}
+
+// ---- What windows say of each other
+
+/// The frames in the entered document, in the order of their elements.
+#[unconfined]
+fn children(agent: &Agent<Window>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let realm = agent.host.page.realm;
+    if !agent.host.frames.list.iter().any(|frame| frame.parent == realm) {
+        return out;
+    }
+    let elements = agent.host.nodes.dom.descendant_elements(agent.host.page.document).unwrap_or(Vec::new());
+    for element in elements {
+        if let Some(frame) = agent.host.frames.of_element(element) {
+            out.push(frame.number);
+        }
+    }
+    out
+}
+
+/// `window.length`.
+#[unconfined]
+pub fn count(agent: &Agent<Window>) -> u32 {
+    u32::try_from(children(agent).len()).unwrap_or(u32::MAX)
+}
+
+/// The window of the frame at `index` of the entered document's.
+#[unconfined]
+pub fn window_at(agent: &Agent<Window>, index: usize) -> Option<Value> {
+    let number = *children(agent).get(index)?;
+    agent.host.frames.at(number).map(|frame| frame.proxy)
+}
+
+/// The window of the first frame of the entered document's whose name is `wanted` (§7.2.2.3).
+#[unconfined]
+pub fn window_named(agent: &Agent<Window>, wanted: &[u16]) -> Option<Value> {
+    if wanted.len() == 0 {
+        return None;
+    }
+    for number in children(agent) {
+        let frame = agent.host.frames.at(number)?;
+        if agent.host.local(frame.realm).map_or(false, |local| local.name.as_slice() == wanted) {
+            return Some(frame.proxy);
+        }
+    }
+    None
+}
+
+/// `window.parent`: null once the window's document is not shown any more.
+#[unconfined]
+pub fn parent(agent: &Agent<Window>) -> Value {
+    let page = &agent.host.page;
+    if !page.active {
+        return Value::Null;
+    }
+    match page.around {
+        Some((realm, _)) => agent.host.local(realm).map_or(Value::Null, |local| local.this),
+        None => page.this,
+    }
+}
+
+/// `window.top`.
+#[unconfined]
+pub fn top(agent: &Agent<Window>) -> Value {
+    let mut at = agent.host.page.realm;
+    for _ in 0..MAX_DEPTH + 1 {
+        let Some(local) = agent.host.local(at) else { return Value::Null };
+        if !local.active {
+            return Value::Null;
+        }
+        match local.around {
+            Some((realm, _)) => at = realm,
+            None => return local.this,
+        }
+    }
+    Value::Null
+}
+
+/// `window.frameElement`.
+#[unconfined]
+pub fn element(agent: &mut Agent<Window>) -> Completion<Value> {
+    match agent.host.page.around {
+        Some((_, element)) if agent.host.page.active => nodes::object(agent, element),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// An `iframe` element's `contentWindow`.
+#[unconfined]
+pub fn content_window(agent: &Agent<Window>, element: NodeId) -> Value {
+    match agent.host.frames.of_element(element) {
+        Some(frame) => frame.proxy,
+        None => Value::Null,
+    }
+}
+
+/// Its `contentDocument`: null for one that script may not see.
+#[unconfined]
+pub fn content_document(agent: &mut Agent<Window>, element: NodeId) -> Completion<Value> {
+    let document = match agent.host.frames.of_element(element) {
+        Some(frame) => match agent.host.local(frame.realm) {
+            Some(local) if !local.hidden => local.document,
+            _ => return Ok(Value::Null),
+        },
+        None => return Ok(Value::Null),
+    };
+    nodes::object(agent, document)
+}
+
+// ---- The element
+
+/// Gives the document in the frame that an element is another viewport.
+pub fn resize(host: &mut Window, element: NodeId, size: (u32, u32)) {
+    let own = host.page.realm;
+    let Some(realm) = host.frames.realm_in(element) else { return };
+    if host.local(realm).map_or(true, |local| local.viewport == size) {
+        return;
+    }
+    if swap(host, realm) {
+        view::resize(host, size);
+        swap(host, own);
+    }
+}
+
+/// Whether an element shows a document of its own.
+fn is_frame(dom: &Dom, element: NodeId) -> bool {
+    match dom.node(element) {
+        Ok(node) => node.is_html_element(b"iframe"),
+        Err(_) => false,
+    }
+}
+
+/// An element was connected (§4.8.5, "the post-connection steps"): an `iframe` of a shown document gets its window at once.
+#[unconfined]
+pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    if !is_frame(&agent.host.nodes.dom, element) || agent.host.frames.of_element(element).is_some() || !agent.host.page.active
+        || done!(agent, agent.host.nodes.dom.node_document(element)) != agent.host.page.document
+        || !done!(agent, agent.host.nodes.dom.is_connected(element))
+    {
+        return Ok(());
+    }
+    if agent.host.frames.list.len() >= MAX_FRAMES || depth(&agent.host, agent.host.page.realm) >= MAX_DEPTH {
+        agent.host.log_error(b"A frame past the page's limit of frames is not shown");
+        return Ok(());
+    }
+    let document = done!(agent, agent.host.nodes.dom.create_document(true, b"text/html"));
+    done!(agent, fill(&mut agent.host.nodes.dom, document));
+    let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
+    let around = agent.host.page.document;
+    let base = base_url(agent, around)?;
+    let made = local_document(agent, blank, base);
+    let parent = agent.host.page.realm;
+    let named = done!(agent, agent.host.nodes.dom.attribute_value(element, b"name")).unwrap_or(Vec::new());
+    let realm = open_window(agent, document, &made, None, (parent, element), named)?;
+    let proxy = match agent.host.local(realm) {
+        Some(local) => local.this,
+        None => return Err(Abrupt::Defect),
+    };
+    let number = agent.host.frames.next;
+    agent.host.frames.next = number.saturating_add(1);
+    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, busy: false, shown: None });
+    process(agent, element, true, budget)
+}
+
+fn depth(host: &Window, realm: u32) -> usize {
+    let mut at = realm;
+    let mut count: usize = 0;
+    while count <= MAX_DEPTH {
+        match host.local(at).and_then(|local| local.around) {
+            Some((parent, _)) => at = parent,
+            None => break,
+        }
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+/// The empty document's `html`, `head` and `body`.
+fn fill(dom: &mut Dom, document: NodeId) -> Result<NodeId, Exception> {
+    let html = dom.create_element(document, Namespace::Html, None, name::ascii(b"html"))?;
+    dom.append_child(html, document)?;
+    let head = dom.create_element(document, Namespace::Html, None, name::ascii(b"head"))?;
+    dom.append_child(head, html)?;
+    let body = dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?;
+    dom.append_child(body, html)?;
+    Ok(body)
+}
+
+/// An element left its document: the frame it was is gone, and its document with it (§7.3.1.4, "destroy a child navigable").
+#[unconfined]
+pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    let Some(at) = agent.host.frames.list.iter().position(|frame| frame.element == element) else { return Ok(()) };
+    let frame = agent.host.frames.list.remove(at);
+    stop_fetch(agent, frame.fetch)?;
+    discard(agent, frame.realm, budget)?;
+    if agent.host.local(frame.parent).is_some() {
+        let before = enter(agent, frame.parent)?;
+        let went = load_if_done(agent);
+        leave(agent, before)?;
+        went?;
+    }
+    Ok(())
+}
+
+/// An attribute of a frame's element changed.
+#[unconfined]
+pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u16], budget: u32) -> Completion<()> {
+    if !is_frame(&agent.host.nodes.dom, element) {
+        return Ok(());
+    }
+    let Some(frame) = agent.host.frames.of_element(element) else { return Ok(()) };
+    let realm = frame.realm;
+    if name::is(local, b"name") {
+        let given = done!(agent, agent.host.nodes.dom.attribute_value(element, b"name")).unwrap_or(Vec::new());
+        if agent.host.page.realm == realm {
+            agent.host.page.name = given;
+        } else if let Some(inner) = agent.host.frames.others.get_mut(&realm) {
+            inner.name = given;
+        }
+        return Ok(());
+    }
+    if name::is(local, b"srcdoc") {
+        return process(agent, element, false, budget);
+    }
+    if name::is(local, b"src") && done!(agent, agent.host.nodes.dom.attribute_value(element, b"srcdoc")).is_none() {
+        return process(agent, element, false, budget);
+    }
+    Ok(())
+}
+
+/// "Process the iframe attributes" (§4.8.5).
+#[unconfined]
+fn process(agent: &mut Agent<Window>, element: NodeId, initial: bool, budget: u32) -> Completion<()> {
+    let Some(frame) = agent.host.frames.of_element(element) else { return Ok(()) };
+    let (number, realm) = (frame.number, frame.realm);
+    let policy = done!(agent, referrer_policy(&agent.host.nodes.dom, element)).or(agent.host.page.referrer_policy);
+    if let Some(given) = done!(agent, agent.host.nodes.dom.attribute_value(element, b"srcdoc")) {
+        let Ok(url) = url::parse(b"about:srcdoc", None) else { return Err(Abrupt::Defect) };
+        return navigate(agent, number, Wanted { url, post: None, text: Some(given), policy }, budget);
+    }
+    let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
+    let mut target = blank;
+    if let Some(given) = done!(agent, agent.host.nodes.dom.attribute_value(element, b"src")) {
+        if given.len() > 0 {
+            let base = base_url(agent, element)?;
+            if let Ok(parsed) = url::parse(&units::utf8(&given), Some(&base)) {
+                target = parsed;
+            }
+        }
+    }
+    // A document that is in itself is not shown again there.
+    let mut around = Some(agent.host.page.realm);
+    let wanted = target.serialize(false);
+    for _ in 0..MAX_DEPTH + 1 {
+        let Some(at) = around else { break };
+        let Some(local) = agent.host.local(at) else { break };
+        if local.url.serialize(false) == wanted {
+            return Ok(());
+        }
+        around = local.around.map(|(realm, _)| realm);
+    }
+    if initial && target.scheme == b"about" && target.path == b"blank" {
+        // The document that the frame began with is the one: the element has loaded at once.
+        if let Some(inner) = agent.host.frames.others.get_mut(&realm) {
+            inner.url = target.clone();
+            inner.history.set_url(&target);
+        }
+        fire(agent, Target::Node(element), None, b"load", I_EVENT, (false, false), &[], budget)?;
+        return Ok(());
+    }
+    navigate(agent, number, Wanted { url: target, post: None, text: None, policy }, budget)
+}
+
+// ---- Navigation
+
+/// A document of a frame asks to leave for another (§7.4.2): the entered document is the frame's.
+#[unconfined]
+pub fn asked(agent: &mut Agent<Window>, navigation: Navigation, budget: u32) -> Completion<()> {
+    let realm = agent.host.page.realm;
+    let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
+    let number = frame.number;
+    match navigation {
+        Navigation::To { url, replace: _, post, policy } => navigate(agent, number, Wanted { url, post, text: None, policy }, budget),
+        Navigation::Reload => match frame.shown.clone() {
+            Some(shown) => navigate(agent, number, shown, budget),
+            None => Ok(()),
+        },
+        Navigation::Traverse(_) => Ok(()),
+    }
+}
+
+/// Has the frame of this number show another document, which the entered one asks for.
+#[unconfined]
+fn navigate(agent: &mut Agent<Window>, number: u64, wanted: Wanted, budget: u32) -> Completion<()> {
+    let Some(frame) = agent.host.frames.at(number) else { return Ok(()) };
+    let (realm, parent, element) = (frame.realm, frame.parent, frame.element);
+    // Within the document, if only the fragment changes.
+    let within = wanted.url.fragment.is_some() && wanted.text.is_none() && wanted.post.is_none()
+        && agent.host.local(realm).map_or(false, |local| !local.hidden && local.url.serialize(false) == wanted.url.serialize(false));
+    if within && agent.host.page.realm != realm {
+        let before = enter(agent, realm)?;
+        let went = history::navigate(agent, wanted.url, true, wanted.policy, budget);
+        leave(agent, before)?;
+        return went;
+    }
+    let fetch = frame.fetch;
+    stop_fetch(agent, fetch)?;
+    let by = agent.host.page.realm;
+    let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
+    frame.fetch = None;
+    frame.navigation = frame.navigation.saturating_add(1);
+    let navigation = frame.navigation;
+    if wanted.url.scheme == b"javascript" {
+        // The script runs as the frame's own document, later, if the policies of the one that asks let it.
+        let source = wanted.url.serialize(true).get(11..).unwrap_or(b"").to_vec();
+        let written = units::units(&wanted.url.serialize(true));
+        let view = csp::Element { nonce: None, nonceable: false, parser_inserted: false };
+        let verdict = csp::should_block_inline(&agent.host.page.policies, &view, Inline::Navigation, &written);
+        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Navigation), Resource::Inline, &written, None, None);
+        if verdict.blocked {
+            return Ok(());
+        }
+        return later(agent, parent, FrameTask::Script(number, navigation, percent::decode(&source)));
+    }
+    frame.busy = true;
+    frame.shown = Some(wanted.clone());
+    let base = match agent.host.local(parent) {
+        Some(_) => {
+            let document = agent.host.page.document;
+            base_url(agent, document)?
+        }
+        None => return Err(Abrupt::Defect),
+    };
+    if let Some(source) = &wanted.text {
+        let mut made = local_document(agent, wanted.url.clone(), base);
+        made.body = units::utf8(source);
+        made.content_type = Some(b"text/html;charset=utf-8".to_vec());
+        return later(agent, parent, FrameTask::Show(number, navigation, Box::new(made)));
+    }
+    if wanted.url.scheme == b"about" {
+        let made = if wanted.url.path == b"blank" { local_document(agent, wanted.url.clone(), base) } else { refused(agent, &wanted.url) };
+        return later(agent, parent, FrameTask::Show(number, navigation, Box::new(made)));
+    }
+    let sandboxed = done!(agent, is_opaque_sandbox(&agent.host.nodes.dom, element));
+    let page_origin = agent.host.page.origin.clone();
+    let mut request = Request::new(wanted.url.clone(), page_origin.clone());
+    request.mode = Mode::Navigate;
+    request.destination = Destination::Iframe;
+    request.credentials = Credentials::Include;
+    request.referrer = Referrer::Url(agent.host.page.source.clone());
+    request.referrer_policy = wanted.policy;
+    request.blob = net::blob_of_url(&agent.host, &wanted.url);
+    if let Some(post) = &wanted.post {
+        request.method = Method::post();
+        request.headers.append(b"Content-Type", &post.mime);
+        request.body = Some(post.body.clone());
+    }
+    if sandboxed || !Origin::of(&wanted.url).same(&page_origin) {
+        // The policies are asked all the same, so that what they refuse is reported.
+        net::is_refused(agent, request);
+        agent.host.log_error(b"A frame of another origin is blocked");
+        let made = refused(agent, &wanted.url);
+        return later(agent, parent, FrameTask::Show(number, navigation, Box::new(made)));
+    }
+    let id = agent.host.page.net.next_number();
+    if let Some(frame) = agent.host.frames.at_mut(number) {
+        frame.fetch = Some((by, id));
+    }
+    net::begin(agent, request, Goal::Frame { frame: number, navigation })
+}
+
+/// Whether the element's `sandbox` attribute gives its document an opaque origin.
+fn is_opaque_sandbox(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    Ok(match dom.attribute_value(element, b"sandbox")? {
+        Some(given) => !crate::reflect::has_keyword(&given, b"allow-same-origin"),
+        None => false,
+    })
+}
+
+#[unconfined]
+fn stop_fetch(agent: &mut Agent<Window>, fetch: Option<(u32, u64)>) -> Completion<()> {
+    let Some((realm, id)) = fetch else { return Ok(()) };
+    if agent.host.local(realm).is_none() {
+        return Ok(());
+    }
+    let before = enter_state(agent, realm)?;
+    net::terminate(agent, id);
+    leave(agent, before)
+}
+
+/// Queues a task of the frames of the document of `realm`.
+#[unconfined]
+fn later(agent: &mut Agent<Window>, realm: u32, task: FrameTask) -> Completion<()> {
+    let before = enter_state(agent, realm)?;
+    agent.host.page.frame_tasks.push_back(task);
+    let queued = match agent.host.elapsed() {
+        Ok(now) => {
+            agent.host.queue(FRAME_TASK, now);
+            Ok(())
+        }
+        Err(abrupt) => Err(abrupt),
+    };
+    leave(agent, before)?;
+    queued
+}
+
+/// A document of no address of its own, which has the entered one's origin and policies (§7.4.5 "about:blank and about:srcdoc").
+#[unconfined]
+fn local_document(agent: &Agent<Window>, url: Url, base: Url) -> Made {
+    let page = &agent.host.page;
+    Made {
+        url,
+        origin: page.origin.clone(),
+        source: page.source.clone(),
+        about_base: Some(base),
+        policies: page.policies.clone(),
+        referrer: page.source.serialize(false),
+        referrer_policy: page.referrer_policy,
+        status: 200,
+        last_modified: None,
+        content_type: None,
+        body: Vec::new(),
+        hidden: false,
+    }
+}
+
+/// The empty document in the place of one that is not shown.
+#[unconfined]
+fn refused(agent: &Agent<Window>, url: &Url) -> Made {
+    let origin = Origin::opaque();
+    Made {
+        url: url.clone(),
+        source: url.clone(),
+        about_base: None,
+        policies: csp::List { policies: Vec::new(), self_origin: origin.clone() },
+        origin,
+        referrer: Vec::new(),
+        referrer_policy: agent.host.page.referrer_policy,
+        status: 0,
+        last_modified: None,
+        content_type: None,
+        body: Vec::new(),
+        hidden: true,
+    }
+}
+
+/// The policies that a response's headers give its document (Content Security Policy §2.2.2): each header's value is a list.
+pub fn policies_of(headers: &[(Vec<u8>, Vec<u8>)], url: &Url) -> csp::List {
+    let mut out: Vec<csp::Policy> = Vec::new();
+    for (name, value) in headers {
+        let disposition = if name.eq_ignore_ascii_case(b"content-security-policy") {
+            Disposition::Enforce
+        } else if name.eq_ignore_ascii_case(b"content-security-policy-report-only") {
+            Disposition::Report
+        } else {
+            continue;
+        };
+        for one in value.split(|&byte| byte == b',') {
+            let units: Vec<u16> = one.iter().map(|&byte| byte as u16).collect();
+            out.push(csp::parse(&units, Delivery::Header, disposition));
+        }
+    }
+    out.retain(|policy| policy.directives.len() > 0);
+    csp::List { policies: out, self_origin: Origin::of(url) }
+}
+
+/// The response of a frame's navigation came, to the document that asked for it.
+#[unconfined]
+pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response: &Response, referrer: Vec<u8>, budget: u32) -> Completion<()> {
+    let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
+    if frame.navigation != navigation {
+        return Ok(());
+    }
+    frame.fetch = None;
+    let parent = frame.parent;
+    let made = match response.url_list.last() {
+        Some(url) if !response.is_error() => {
+            // A response without a document leaves the frame as it is (§7.4.5 "204 or 205").
+            if response.status == 204 || response.status == 205 {
+                frame.busy = false;
+                let before = enter(agent, parent)?;
+                let went = load_if_done(agent);
+                leave(agent, before)?;
+                return went;
+            }
+            let origin = Origin::of(url);
+            if !origin.same(&agent.host.page.origin) || is_framed_out(&agent.host, parent, response, url) {
+                agent.host.log_error(b"A frame's document is blocked");
+                refused(agent, url)
+            } else {
+                let local = url.scheme == b"blob";
+                Made {
+                    url: url.clone(),
+                    origin,
+                    source: url.clone(),
+                    about_base: None,
+                    policies: if local { agent.host.page.policies.clone() } else { policies_of(&response.headers.headers, url) },
+                    referrer,
+                    referrer_policy: if local { agent.host.page.referrer_policy } else { response.headers.referrer_policy() },
+                    status: response.status,
+                    last_modified: response.headers.get(b"Last-Modified").and_then(|date| transport::cache::http_date(&date)),
+                    content_type: response.headers.get(b"Content-Type"),
+                    body: response.body.clone().unwrap_or(Vec::new()),
+                    hidden: false,
+                }
+            }
+        }
+        _ => {
+            let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
+            refused(agent, &blank)
+        }
+    };
+    let before = enter(agent, parent)?;
+    let shown = show(agent, number, navigation, made, budget);
+    leave(agent, before)?;
+    shown
+}
+
+/// Whether a response says that it is not to be shown in the documents around it (Content Security Policy §6.4.2, HTML §7.4.5
+/// "X-Frame-Options"): those are of its own origin all.
+fn is_framed_out(host: &Window, _parent: u32, response: &Response, url: &Url) -> bool {
+    let policies = policies_of(&response.headers.headers, url);
+    let mut asked = false;
+    for policy in &policies.policies {
+        if policy.disposition != Disposition::Enforce {
+            continue;
+        }
+        if let Some(directive) = policy.directive(b"frame-ancestors") {
+            asked = true;
+            if !csp::url_matches(&host.page.source, &directive.value, &policies.self_origin, 0) {
+                return true;
+            }
+        }
+    }
+    if asked {
+        return false;
+    }
+    match response.headers.get(b"X-Frame-Options") {
+        Some(given) => given.split(|&byte| byte == b',').any(|one| one.trim_ascii().eq_ignore_ascii_case(b"deny")),
+        None => false,
+    }
+}
+
+// ---- Documents
+
+/// Runs the task of the entered document's frames that is next.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    match agent.host.page.frame_tasks.pop_front() {
+        Some(FrameTask::Loaded(number, navigation)) => {
+            let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
+            if frame.navigation != navigation {
+                return Ok(());
+            }
+            frame.busy = false;
+            let element = frame.element;
+            fire(agent, Target::Node(element), None, b"load", I_EVENT, (false, false), &[], budget)?;
+            load_if_done(agent)
+        }
+        Some(FrameTask::Show(number, navigation, made)) => show(agent, number, navigation, *made, budget),
+        Some(FrameTask::Script(number, navigation, source)) => run_script(agent, number, navigation, &source, budget),
+        None => Ok(()),
+    }
+}
+
+/// Runs the script of a `javascript:` URL as the document of a frame: a string that it gives is a document in that one's place
+/// (§7.4.2.3.2).
+#[unconfined]
+fn run_script(agent: &mut Agent<Window>, number: u64, navigation: u64, source: &[u8], budget: u32) -> Completion<()> {
+    let realm = match agent.host.frames.at(number) {
+        Some(frame) if frame.navigation == navigation => frame.realm,
+        _ => return Ok(()),
+    };
+    let before = enter(agent, realm)?;
+    let ran = script_value(agent, source, budget);
+    let made = match ran {
+        Ok(Some(written)) => {
+            let document = agent.host.page.document;
+            match base_url(agent, document) {
+                Ok(base) => {
+                    let page = &agent.host.page;
+                    let mut made = local_document(agent, page.url.clone(), base);
+                    made.about_base = page.about_base.clone();
+                    made.body = units::utf8(&written);
+                    made.content_type = Some(b"text/html;charset=utf-8".to_vec());
+                    Ok(Some(made))
+                }
+                Err(abrupt) => Err(abrupt),
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(abrupt) => Err(abrupt),
+    };
+    leave(agent, before)?;
+    match made? {
+        Some(made) => {
+            if let Some(frame) = agent.host.frames.at_mut(number) {
+                if frame.navigation != navigation {
+                    return Ok(());
+                }
+                frame.busy = true;
+            }
+            show(agent, number, navigation, made, budget)
+        }
+        None => Ok(()),
+    }
+}
+
+#[unconfined]
+fn script_value(agent: &mut Agent<Window>, source: &[u8], budget: u32) -> Completion<Option<Vec<u16>>> {
+    let outcome = match agent.parse_script(source) {
+        Ok(unit) => {
+            agent.host.page.sources.note(unit, Written::file(agent.host.page.url.clone(), false));
+            let global = agent.intrinsic(Intrinsic::GlobalEnvironment);
+            let frame = agent.top_frame(unit, global, global, global)?;
+            agent.run_frame(frame, budget)
+        }
+        Err(abrupt) => Err(abrupt),
+    };
+    match outcome {
+        Ok(value) => match value {
+            Value::String(_) => Ok(Some(text(agent, value, budget)?)),
+            _ => Ok(None),
+        },
+        Err(Abrupt::Throw(error)) => {
+            report(agent, error, budget)?;
+            Ok(None)
+        }
+        Err(limit) => Err(limit),
+    }
+}
+
+/// Shows a document in the frame of this number, in the place of the one that is there. The entered document is the one around it.
+#[unconfined]
+fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, budget: u32) -> Completion<()> {
+    let (old, element, parent, proxy, initial) = match agent.host.frames.at(number) {
+        Some(frame) if frame.navigation == navigation => (frame.realm, frame.element, frame.parent, frame.proxy, frame.initial),
+        _ => return Ok(()),
+    };
+    let is_xml = kind_of(made.content_type.as_deref()) == Content::Xml;
+    let document = if is_xml {
+        match html::xml::parse(&mut agent.host.nodes.dom, &essence_of(made.content_type.as_deref()), &made.body) {
+            Ok(document) => document,
+            Err(_) => done!(agent, agent.host.nodes.dom.create_document(false, b"application/xml")),
+        }
+    } else {
+        let essence = if made.hidden { b"text/html".to_vec() } else { essence_of(made.content_type.as_deref()) };
+        done!(agent, agent.host.nodes.dom.create_document(true, &essence))
+    };
+    let reuses = initial && !made.hidden && agent.host.local(old).map_or(false, |local| local.origin.same(&made.origin));
+    let realm = if reuses {
+        renew(agent, old, document, &made)?;
+        old
+    } else {
+        discard(agent, old, budget)?;
+        // What ran as the old document went may have taken the frame away, or have it go elsewhere.
+        match agent.host.frames.at(number) {
+            Some(frame) if frame.navigation == navigation => {}
+            _ => return Ok(()),
+        }
+        let kept = agent.host.local(old).map_or(Vec::new(), |local| local.name.clone());
+        open_window(agent, document, &made, Some(proxy), (parent, element), kept)?
+    };
+    if let Some(frame) = agent.host.frames.at_mut(number) {
+        frame.realm = realm;
+        frame.initial = false;
+    }
+    agent.host.page.view.changed();
+    let before = enter(agent, realm)?;
+    let given = give(agent, &made);
+    leave(agent, before)?;
+    given
+}
+
+/// How a response is shown (§7.4.5 "loading a document").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Html,
+    Xml,
+    Image,
+    Text,
+}
+
+fn essence_of(content_type: Option<&[u8]>) -> Vec<u8> {
+    let mut headers = List::new();
+    if let Some(given) = content_type {
+        headers.append(b"Content-Type", given);
+    }
+    match extract_mime_type(&headers) {
+        Some(mime) => mime.essence(),
+        None => b"text/html".to_vec(),
+    }
+}
+
+fn kind_of(content_type: Option<&[u8]>) -> Content {
+    let essence = essence_of(content_type);
+    if essence == b"text/html" {
+        Content::Html
+    } else if essence.ends_with(b"+xml") || essence == b"text/xml" || essence == b"application/xml" {
+        Content::Xml
+    } else if essence.starts_with(b"image/") {
+        Content::Image
+    } else {
+        Content::Text
+    }
+}
+
+/// Gives the entered document, which has nothing yet, what came for it.
+#[unconfined]
+fn give(agent: &mut Agent<Window>, made: &Made) -> Completion<()> {
+    let document = agent.host.page.document;
+    match kind_of(made.content_type.as_deref()) {
+        Content::Xml => scripting::given_whole(agent),
+        Content::Html => {
+            let start = made.body.get(..made.body.len().min(1024)).unwrap_or(b"");
+            scripting::open(&mut agent.host, made.content_type.as_deref(), start);
+            if agent.host.page.scripting.refused().is_some() {
+                agent.host.log_error(b"A frame's document is in an encoding that is not UTF-8");
+                done!(agent, fill(&mut agent.host.nodes.dom, document));
+                return scripting::given_whole(agent);
+            }
+            scripting::feed(agent, &made.body)?;
+            scripting::end(agent)
+        }
+        kind => {
+            let body = done!(agent, fill(&mut agent.host.nodes.dom, document));
+            let local: &[u8] = if kind == Content::Image { b"img" } else { b"pre" };
+            let holder = done!(agent, agent.host.nodes.dom.create_element(document, Namespace::Html, None, name::ascii(local)));
+            if kind == Content::Image {
+                let address = units::units(&made.url.serialize(true));
+                done!(agent, agent.host.nodes.dom.set_attribute_value(holder, &name::ascii(b"src"), address));
+            } else {
+                let written = utf8_decode(&made.body);
+                done!(agent, agent.host.nodes.dom.string_replace_all(&written, holder));
+            }
+            done!(agent, agent.host.nodes.dom.append_child(holder, body));
+            crate::node_api::settle(agent, MAX_ACTIVATIONS)?;
+            scripting::given_whole(agent)
+        }
+    }
+}
+
+/// The entered document of a frame has loaded: a task of the one around it says so there.
+#[unconfined]
+pub fn loaded(agent: &mut Agent<Window>) -> Completion<()> {
+    let Some((parent, _)) = agent.host.page.around else { return Ok(()) };
+    let realm = agent.host.page.realm;
+    let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
+    let task = FrameTask::Loaded(frame.number, frame.navigation);
+    if frame.fetch.is_some() { Ok(()) } else { later(agent, parent, task) }
+}
+
+/// Makes a window for `document` in a realm of its own: the realm.
+#[unconfined]
+fn open_window(agent: &mut Agent<Window>, document: NodeId, made: &Made, proxy: Option<Value>, around: (u32, NodeId), named: Vec<u16>)
+    -> Completion<u32>
+{
+    let began = agent.host.elapsed()?;
+    let Some(began_at) = crate::window::time_of_day() else { return Err(Abrupt::Defect) };
+    let secure = agent.host.page.secure && (made.origin.is_potentially_trustworthy() || origin::url_is_potentially_trustworthy(&made.url));
+    let generation = agent.host.generation;
+    let viewport = agent.host.local(around.0).and_then(|local| local.view.content_size(around.1)).unwrap_or(crate::view::FRAME);
+    let realm = agent.create_realm()?;
+    let mut local = Local::new(realm, document, made.url.clone(), made.policies.clone(), secure, (began, began_at), generation);
+    local.around = Some(around);
+    local.name = named;
+    local.viewport = viewport;
+    local.input.fragment_due = made.url.fragment.is_some();
+    describe(&mut local, made);
+    agent.host.frames.others.insert(realm, Box::new(local));
+    let before = enter(agent, realm)?;
+    let installed = Window::install(agent, match proxy {
+        Some(Value::Object(known)) => Some(known),
+        _ => None,
+    });
+    leave(agent, before)?;
+    installed?;
+    Ok(realm)
+}
+
+/// What a document has from how it came.
+fn describe(local: &mut Local, made: &Made) {
+    local.url = made.url.clone();
+    local.origin = made.origin.clone();
+    local.source = made.source.clone();
+    local.about_base = made.about_base.clone();
+    local.policies = made.policies.clone();
+    local.referrer = made.referrer.clone();
+    local.referrer_policy = made.referrer_policy;
+    local.status = made.status;
+    local.last_modified = made.last_modified;
+    local.hidden = made.hidden;
+}
+
+/// Puts a document in the place of the empty one that a frame began with, whose window it takes over (§7.5.1 "initialize the
+/// Document object").
+#[unconfined]
+fn renew(agent: &mut Agent<Window>, realm: u32, document: NodeId, made: &Made) -> Completion<()> {
+    let before = enter(agent, realm)?;
+    let renewed = renew_entered(agent, document, made);
+    leave(agent, before)?;
+    renewed
+}
+
+#[unconfined]
+fn renew_entered(agent: &mut Agent<Window>, document: NodeId, made: &Made) -> Completion<()> {
+    drop_children(agent, MAX_ACTIVATIONS)?;
+    let page = &mut agent.host.page;
+    page.document = document;
+    page.renew();
+    page.input.fragment_due = made.url.fragment.is_some();
+    describe(page, made);
+    page.history.set_url(&made.url);
+    nodes::object(agent, document)?;
+    crate::collections::install_window_names(agent)
+}
+
+/// Takes the frames in the entered document away.
+#[unconfined]
+fn drop_children(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let realm = agent.host.page.realm;
+    for _ in 0..MAX_FRAMES {
+        let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.parent == realm) else { return Ok(()) };
+        let element = frame.element;
+        disconnected(agent, element, budget)?;
+    }
+    Ok(())
+}
+
+/// Unloads the document of `realm` (§7.4.2.4): its events fire, the frames in it go, and nothing of it runs any more.
+#[unconfined]
+fn discard(agent: &mut Agent<Window>, realm: u32, budget: u32) -> Completion<()> {
+    if agent.host.local(realm).map_or(true, |local| !local.active) {
+        return Ok(());
+    }
+    let before = enter(agent, realm)?;
+    let went = unload(agent, budget);
+    agent.host.page.active = false;
+    agent.host.events.drop_page(realm);
+    net::drop_all(agent);
+    agent.retire_realm(realm);
+    leave(agent, before)?;
+    went
+}
+
+#[unconfined]
+fn unload(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let window = Target::Host(agent.host.page.window);
+    let document = Target::Node(agent.host.page.document);
+    if !agent.host.page.unloading {
+        agent.host.page.unloading = true;
+        let persisted = [(PAGE_TRANSITION_EVENT_PERSISTED, Value::Boolean(false))];
+        fire(agent, window, Some(document), b"pagehide", I_PAGE_TRANSITION_EVENT, (true, true), &persisted, budget)?;
+        fire(agent, window, Some(document), b"unload", I_EVENT, (false, false), &[], budget)?;
+    }
+    scripting::abandon(agent)?;
+    drop_children(agent, budget)
+}

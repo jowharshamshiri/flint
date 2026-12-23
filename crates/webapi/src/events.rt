@@ -1,10 +1,11 @@
 //! Events and event targets as scripts see them (DOM Standard §2; HTML §8.1.8): the Event interfaces and their
 //! dictionaries, EventTarget, event handler attributes, and firing an event at a target.
 //!
-//! An event target is a node or an object numbered here: the page's Window is 0 and its Performance 1. A listener's
+//! An event target is a node or an object numbered here, each document's Window and Performance among them. A listener's
 //! callback is numbered by its object's cell, and an event handler's by its place among the page's handlers.
 
 use crate::csp::{self, Inline};
+use crate::frames;
 use crate::interfaces::*;
 use crate::nodes::{self, done, failed, forget_freed};
 use crate::realm::Interfaces;
@@ -24,8 +25,8 @@ use js::realm::Intrinsic;
 use js::value::{Ref, Value, from_i64, from_u32, is_finite};
 use std::vec::Vec;
 
+/// The number of the Window of an agent's first page.
 pub const WINDOW_TARGET: u64 = 0;
-pub const PERFORMANCE_TARGET: u64 = 1;
 
 /// The first callback number of an event handler; those below are cells of the heap.
 const HANDLER_CALLBACK: u64 = 0x1_0000_0000;
@@ -386,13 +387,8 @@ impl Events {
     }
 
     /// The collector's roots: a target holds its listeners' callbacks and its handlers, and an event its targets and
-    /// values. The Window's and the Performance's objects live with the page.
+    /// values.
     pub fn trace(&self, dom: &Dom, objects: &[Option<Ref>], out: &mut Roots) {
-        for number in 0..2 {
-            if let Some(&Some(object)) = self.targets.get(number) {
-                out.values.push(Value::Object(object));
-            }
-        }
         for (target, listeners) in dom.all_listeners() {
             if let Some(object) = self.object_of(objects, *target) {
                 for listener in listeners {
@@ -783,11 +779,12 @@ fn dispatch(agent: &mut Agent<Window>, handle: u64, target: Target, shown: Optio
 /// `dispatch`'s steps, with the event's object rooted.
 #[unconfined]
 fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown: Option<Target>, budget: u32) -> Completion<bool> {
-    // The page's document alone has the Window above it.
+    // A document that a window shows has that Window above it.
     let mut window: Option<Target> = None;
     if let Target::Node(node) = target {
-        if done!(agent, agent.host.nodes.dom.root(node)) == agent.host.page.document {
-            window = Some(Target::Host(WINDOW_TARGET));
+        let root = done!(agent, agent.host.nodes.dom.root(node));
+        if let Some(local) = agent.host.realm_of_document(root).and_then(|realm| agent.host.local(realm)) {
+            window = Some(Target::Host(local.window));
         }
     }
     let started = match agent.host.targets.entry_mut(handle) {
@@ -816,7 +813,7 @@ fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown:
         };
         let outcome = match outcome {
             // What a listener throws is reported, and the next runs.
-            Err(Abrupt::Throw(error)) => report(agent, error, budget),
+            Err(Abrupt::Throw(error)) => report_from(agent, listener.callback, error, budget),
             other => other,
         };
         agent.host.targets.running = outer;
@@ -825,6 +822,24 @@ fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown:
         checkpoint(agent, budget)?;
     }
     Err(Abrupt::Fuel)
+}
+
+/// Reports what a listener threw at the window of the realm that its callback is of (Web IDL §3.12).
+#[unconfined]
+fn report_from(agent: &mut Agent<Window>, callback: u64, error: Value, budget: u32) -> Completion<()> {
+    let function = if callback < HANDLER_CALLBACK {
+        Value::Object((callback % HANDLER_CALLBACK) as u32)
+    } else {
+        agent.host.targets.handlers.get((callback - HANDLER_CALLBACK) as usize).map_or(Value::Null, |handler| handler.value)
+    };
+    let realm = if function.is_object() { agent.function_realm(function).unwrap_or(agent.realm) } else { agent.realm };
+    if agent.host.local(realm).is_none() {
+        return report(agent, error, budget);
+    }
+    let before = frames::enter(agent, realm)?;
+    let reported = report(agent, error, budget);
+    frames::leave(agent, before)?;
+    reported
 }
 
 /// The object of the event's current target.
@@ -866,13 +881,41 @@ fn call_listener(agent: &mut Agent<Window>, callback: Ref, handle: u64, budget: 
     Ok(())
 }
 
+/// The realm of the document that a target belongs to, None if nothing is kept of it.
+#[unconfined]
+fn realm_of_target(agent: &Agent<Window>, target: Target) -> Option<u32> {
+    let realm = match target {
+        Target::Node(node) => frames::home(agent, node)?,
+        Target::Host(number) => match agent.host.targets.targets.get(number as usize) {
+            Some(&Some(object)) => agent.object_realm(Value::Object(object)).ok()?,
+            _ => return None,
+        },
+    };
+    if agent.host.local(realm).is_some() { Some(realm) } else { None }
+}
+
+/// Whether a target is a document's Window.
+fn is_window(host: &Window, target: Target) -> bool {
+    let Target::Host(number) = target else { return false };
+    host.page.window == number || host.frames.others().values().any(|local| local.window == number)
+}
+
 /// The event handler processing algorithm (HTML §8.1.8.1).
 #[unconfined]
 fn call_handler(agent: &mut Agent<Window>, index: usize, handle: u64, budget: u32) -> Completion<()> {
-    let value = compiled(agent, index, budget)?;
     let (target, place) = match agent.host.targets.handlers.get(index) {
         Some(handler) => (handler.target, handler.place),
         None => return Ok(()),
+    };
+    // An attribute's text is compiled in the realm of its element's document.
+    let value = match realm_of_target(agent, target) {
+        Some(realm) => {
+            let before = frames::enter(agent, realm)?;
+            let made = compiled(agent, index, budget);
+            frames::leave(agent, before)?;
+            made?
+        }
+        None => compiled(agent, index, budget)?,
     };
     if !is_callable(&agent.heap, value) {
         return Ok(());
@@ -884,7 +927,7 @@ fn call_handler(agent: &mut Agent<Window>, index: usize, handle: u64, budget: u3
     let event = object(agent, handle)?;
     let this = current_target(agent, handle)?;
     let mut details: Vec<Value> = Vec::new();
-    if kind == HANDLER_ERROR && target == Target::Host(WINDOW_TARGET) {
+    if kind == HANDLER_ERROR && is_window(&agent.host, target) {
         if let Some(entry) = agent.host.targets.entry(handle) {
             if entry.interface == I_ERROR_EVENT {
                 for getter in [ERROR_EVENT_MESSAGE, ERROR_EVENT_FILENAME, ERROR_EVENT_LINENO, ERROR_EVENT_COLNO, ERROR_EVENT_ERROR] {
@@ -990,7 +1033,7 @@ fn handler_target(agent: &Agent<Window>, target: Target, attribute: &[u8]) -> Op
     for &name in &WINDOW_HANDLERS {
         if name == attribute {
             return match agent.host.nodes.dom.node_document(node) {
-                Ok(document) => if document == agent.host.page.document { Some(Target::Host(WINDOW_TARGET)) } else { None },
+                Ok(document) => if document == agent.host.page.document { Some(Target::Host(agent.host.page.window)) } else { None },
                 Err(_) => None,
             };
         }
@@ -1220,7 +1263,7 @@ fn compiled(agent: &mut Agent<Window>, index: usize, budget: u32) -> Completion<
 #[unconfined]
 fn compile(agent: &mut Agent<Window>, handler: &Handler, budget: u32) -> Completion<Value> {
     let Some(&(attribute, kind)) = HANDLERS.get(handler.place as usize) else { return Err(Abrupt::Defect) };
-    let on_window = handler.target == Target::Host(WINDOW_TARGET);
+    let on_window = is_window(&agent.host, handler.target);
     let parameters: &[u8] = if kind == HANDLER_ERROR && on_window { b"event, source, lineno, colno, error" } else { b"event" };
     // The text has to be one function body by itself: the engine's own check of Function's says so.
     let given = agent.ascii(parameters)?;

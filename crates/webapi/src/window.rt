@@ -14,9 +14,10 @@ use crate::csp;
 use crate::cssom;
 use crate::details::{self, TOGGLE_TASK};
 use crate::event_loop::{EventLoop, Handler, Next, relative_time};
-use crate::events::{self, Events, PERFORMANCE_TARGET, WINDOW_TARGET};
+use crate::events::{self, Events};
 use crate::exception;
 use crate::files;
+use crate::frames::{self, FRAME_TASK, Frames};
 use crate::geometry;
 use crate::history::{self, OWN_TASK};
 use crate::input::{self, SELECT_TASK};
@@ -43,10 +44,12 @@ use crate::scripting::{self, PARSE_TASK};
 use crate::sources::{self, Written};
 use crate::storage;
 use crate::things::{self, Things};
+use crate::view;
 use crate::traversal::{self, Traversers};
 use crate::violations::{self, Resource};
 use crate::xhr_api;
 use dom::events::Target;
+use dom::node::NodeId;
 use font::helper::Helper;
 use js::agent::{Abrupt, Agent, Clock, Completion, Host, MAX_ACTIVATIONS, MAX_REJECTIONS, Rejection};
 use js::builtin::Builtin;
@@ -118,6 +121,8 @@ pub enum Step {
 pub struct Window {
     /// The document that the host's functions work on, and its window.
     pub page: Box<Local>,
+    /// The frames in the page, and the state of the documents that the host's functions do not work on now.
+    pub frames: Frames,
     pub events: EventLoop,
     /// The nodes of every document.
     pub nodes: Nodes,
@@ -142,8 +147,6 @@ pub struct Window {
     pub evaluation: Option<Value>,
     /// A microtask checkpoint is being performed.
     checkpointing: bool,
-    /// The rejections that tasks are to tell of: promises that nothing handled, or one that was told of and is handled.
-    pub told: VecDeque<(Vec<Value>, bool)>,
     /// The promises whose rejection the page was told nothing handled, until something does.
     pub outstanding: Vec<Value>,
     /// How many of the engine's rejections `note_handled` has looked at since the last checkpoint.
@@ -156,6 +159,8 @@ pub struct Window {
     pub line: Option<Line>,
     /// The codec helper's client, which measures and draws text and decodes pictures.
     pub fonts: Option<Helper>,
+    /// The realm of the document whose own faces the fonts have now, if any has.
+    pub faced: Option<u32>,
     /// The monotonic clock when the agent's first page began, which its times count from.
     began: Instant,
     messages: Vec<Message>,
@@ -177,7 +182,7 @@ impl Clock for Window {
 }
 
 #[unconfined]
-fn time_of_day() -> Option<i64> {
+pub fn time_of_day() -> Option<i64> {
     let now = SystemTime::checked_now()?;
     match now.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).ok(),
@@ -208,6 +213,7 @@ impl Window {
         // An agent's first realm is 0.
         let mut agent = Agent::new(Window {
             page: Box::new(Local::new(0, document, url, policies, secure, (0, began_at), 0)),
+            frames: Frames::new(),
             events: EventLoop::new(),
             nodes: page_nodes,
             lists: Lists::new(),
@@ -223,13 +229,13 @@ impl Window {
             generation: 0,
             evaluation: None,
             checkpointing: false,
-            told: VecDeque::new(),
             outstanding: Vec::new(),
             seen_rejections: 0,
             compiling_handler: false,
             running: 0,
             line: None,
             fonts: None,
+            faced: None,
             began,
             messages: Vec::new(),
             dropped: 0,
@@ -237,16 +243,6 @@ impl Window {
             quota_names: None,
         })?;
         agent.seed_random(page::seed()?);
-        let interfaces = Interfaces::install(&mut agent, secure)?;
-        agent.use_global_proxy(None)?;
-        let prototype = interfaces.prototype(I_PERFORMANCE);
-        let own = interfaces.own_properties(I_PERFORMANCE);
-        let performance = Interfaces::create(&mut agent, I_PERFORMANCE, PERFORMANCE_TARGET, prototype, &own)?;
-        let (Value::Object(window), Value::Object(clock)) = (agent.global_this(), performance) else { return Err(Abrupt::Defect) };
-        agent.host.targets.set_target(WINDOW_TARGET, window);
-        agent.host.targets.set_target(PERFORMANCE_TARGET, clock);
-        agent.host.page.interfaces = interfaces;
-        agent.host.page.performance = performance;
         let (Value::Symbol(name), Value::Symbol(message)) = (agent.symbol(None, true)?, agent.symbol(None, true)?) else {
             return Err(Abrupt::Defect);
         };
@@ -255,17 +251,38 @@ impl Window {
             return Err(Abrupt::Defect);
         };
         agent.host.quota_names = Some((quota, requested));
-        collections::install(&mut agent)?;
-        page::install(&mut agent)?;
-        history::install(&mut agent)?;
-        resources::install(&mut agent)?;
-        controls::install(&mut agent)?;
-        cssom::install(&mut agent)?;
+        Window::install(&mut agent, None)?;
+        Ok(agent)
+    }
+
+    /// Makes the window of the entered document in the current realm: its interfaces, its own objects and its document's. `proxy` is
+    /// what stood in script for the window before it in its frame, and stands for it from now on.
+    #[unconfined]
+    pub fn install(agent: &mut Agent<Window>, proxy: Option<Ref>) -> Completion<()> {
+        let secure = agent.host.page.secure;
+        let window = agent.host.targets.new_target();
+        let clock = agent.host.targets.new_target();
+        let interfaces = Interfaces::install(agent, secure, window)?;
+        agent.host.page.interfaces = interfaces;
+        let shown = agent.use_global_proxy(proxy)?;
+        agent.host.page.this = Value::Object(shown);
+        agent.host.page.window = window;
+        agent.host.page.clock = clock;
+        agent.host.targets.set_target(window, shown);
+        let performance = Interfaces::own_object(agent, I_PERFORMANCE, clock)?;
+        let Value::Object(watch) = performance else { return Err(Abrupt::Defect) };
+        agent.host.targets.set_target(clock, watch);
+        agent.host.page.performance = performance;
+        collections::install(agent)?;
+        page::install(agent)?;
+        history::install(agent)?;
+        resources::install(agent)?;
+        controls::install(agent)?;
+        cssom::install(agent)?;
         // The document's object, which keeps those of its tree.
         let document = agent.host.page.document;
-        nodes::object(&mut agent, document)?;
-        collections::install_window_names(&mut agent)?;
-        Ok(agent)
+        nodes::object(agent, document)?;
+        collections::install_window_names(agent)
     }
 
     /// Microseconds since the page began, which never go back.
@@ -278,9 +295,33 @@ impl Window {
         }
     }
 
-    /// The XMLHttpRequest whose timeout ends first, and when.
-    fn next_timeout(&self) -> Option<(u64, u64)> {
-        self.page.requests.next_timeout(&self.page.net)
+    /// The XMLHttpRequest whose timeout ends first, with its document's realm, and when.
+    fn first_timeout(&self) -> Option<(u32, u64, u64)> {
+        let mut first: Option<(u32, u64, u64)> = None;
+        for realm in self.shown_realms() {
+            let Some(local) = self.local(realm) else { continue };
+            if let Some((number, ends)) = local.requests.next_timeout(&local.net) {
+                if first.map_or(true, |(_, _, sooner)| ends < sooner) {
+                    first = Some((realm, number, ends));
+                }
+            }
+        }
+        first
+    }
+
+    /// Whether what the styles of a shown document use is still on its way.
+    pub fn awaits_styles(&self) -> bool {
+        self.shown_realms().iter().any(|&realm| self.local(realm).map_or(false, |local| local.resources.awaits_styles()))
+    }
+
+    /// Whether an exchange of a shown document waits for the network, or to be sent.
+    pub fn awaits_network(&self) -> bool {
+        self.shown_realms().iter().any(|&realm| self.local(realm).map_or(false, |local| net::is_waiting(&local.net)))
+    }
+
+    /// Queues a task of the document's.
+    pub fn queue(&mut self, id: u64, now: u64) {
+        self.events.queue(id, self.page.realm, now);
     }
 
     /// Adds a message to the console, cut to `MAX_MESSAGE` code units.
@@ -317,60 +358,33 @@ impl Host for Window {
     fn call(agent: &mut Agent<Window>, id: u32, function: Value, this: Value, arguments: &[Value], new_target: Value,
         budget: u32) -> Completion<Value>
     {
-        note_handled(agent)?;
-        if id == NEW_OPTION {
-            return controls::new_option(agent, arguments, new_target, budget);
+        frames::forget_dead(agent);
+        // A trap's object is its first argument.
+        let subject = if id >= FIRST_TRAP && id <= LAST_TRAP { argument(arguments, 0) } else { this };
+        let realm = frames::realm_of(agent, subject);
+        if realm == agent.host.page.realm {
+            return call_entered(agent, id, function, this, arguments, new_target, budget);
         }
-        if id == NEW_IMAGE {
-            return resources::new_image(agent, arguments, new_target, budget);
-        }
-        if id >= SHARED {
-            return call_shared(agent, id, function, this, arguments, budget);
-        }
-        let Some(&(place, kind, required, flags)) = FUNCTIONS.get((id as usize).wrapping_sub(1)) else { return Err(Abrupt::Defect) };
-        let result = call_member(agent, id, (place, kind, required, flags), this, arguments, new_target, budget);
-        if flags & PROMISE == 0 {
-            return result;
-        }
-        // What an operation that returns a promise throws rejects it (§3.7.7).
-        match result {
-            Err(Abrupt::Throw(error)) => {
-                let promise = agent.new_promise()?;
-                agent.settle(promise, error, true)?;
-                Ok(promise)
-            }
-            other => other,
-        }
+        let before = frames::enter_state(agent, realm)?;
+        let result = call_entered(agent, id, function, this, arguments, new_target, budget);
+        frames::leave(agent, before)?;
+        result
     }
 
     fn trace(&self, out: &mut Roots) {
-        self.page.interfaces.trace(&mut out.values);
+        let mut documents: Vec<NodeId> = Vec::new();
+        self.trace_local(&self.page, &mut documents, out);
+        for (_, local) in self.frames.others() {
+            self.trace_local(local, &mut documents, out);
+        }
         self.events.trace(&mut out.values);
-        self.nodes.trace(&[self.page.document], out);
-        self.lists.trace(&self.nodes.objects, &self.page.styles, out);
-        self.page.styles.trace(&self.nodes.objects, out);
+        self.nodes.trace(&documents, out);
+        self.lists.trace(&self.nodes.objects, self, out);
         self.targets.trace(&self.nodes.dom, &self.nodes.objects, out);
         self.observers.trace(&self.nodes.dom, &self.nodes.objects, out);
         self.traversers.trace(&self.nodes.dom, &self.nodes.objects, out);
         self.things.trace(out);
-        self.page.objects.trace(&mut out.values);
-        self.page.history.trace(&mut out.values);
-        self.page.net.trace(&mut out.values);
-        self.page.scripting.trace(&mut out.values);
-        self.page.resources.trace(&mut out.values);
-        self.page.details.trace(&mut out.values);
-        self.page.input.trace(&mut out.values);
-        self.page.sources.trace(&mut out.values);
         out.values.extend_from_slice(&self.outstanding);
-        for (promises, _) in &self.told {
-            out.values.extend_from_slice(promises);
-        }
-        self.page.modules.trace(&mut out.values);
-        self.page.implementations.trace(&self.nodes.objects, out);
-        self.page.requests.trace(out);
-        out.values.push(self.page.local_storage);
-        out.values.push(self.page.session_storage);
-        out.values.push(self.page.performance);
         if let Some(value) = self.evaluation {
             out.values.push(value);
         }
@@ -383,13 +397,65 @@ impl Host for Window {
     }
 
     /// EnsureCSPDoesNotBlockStringCompilation (Content Security Policy §4.4.1).
-    fn may_compile(&mut self, source: &[u8], place: Option<Place>) -> bool {
+    fn may_compile(&mut self, realm: u32, source: &[u8], place: Option<Place>) -> bool {
         if self.compiling_handler {
             return true;
         }
+        // The policies are those of the realm's own document.
+        let entered = self.page.realm;
+        let moved = frames::swap(self, realm);
         let verdict = csp::should_block_eval(&self.page.policies);
         self.note_eval(&verdict.violations, source, place);
+        if moved {
+            frames::swap(self, entered);
+        }
         !verdict.blocked
+    }
+}
+
+impl Window {
+    /// The roots that a document's state has: they live with it while it is shown or entered, and else with its realm.
+    fn trace_local(&self, local: &Local, documents: &mut Vec<NodeId>, out: &mut Roots) {
+        if local.active || local.realm == self.page.realm || self.frames.is_entered(local.realm) {
+            documents.push(local.document);
+            local.trace(&mut out.values);
+            local.trace_links(&self.nodes, out);
+            return;
+        }
+        let mut kept = Roots::new();
+        local.trace(&mut kept.values);
+        local.trace_links(&self.nodes, &mut kept);
+        out.links.extend_from_slice(&kept.links);
+        out.realms.push((local.realm, kept.values));
+    }
+}
+
+/// Runs a function of the host's on the entered document.
+#[unconfined]
+fn call_entered(agent: &mut Agent<Window>, id: u32, function: Value, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    note_handled(agent)?;
+    if id == NEW_OPTION {
+        return controls::new_option(agent, arguments, new_target, budget);
+    }
+    if id == NEW_IMAGE {
+        return resources::new_image(agent, arguments, new_target, budget);
+    }
+    if id >= SHARED {
+        return call_shared(agent, id, function, this, arguments, budget);
+    }
+    let Some(&(place, kind, required, flags)) = FUNCTIONS.get((id as usize).wrapping_sub(1)) else { return Err(Abrupt::Defect) };
+    let result = call_member(agent, id, (place, kind, required, flags), this, arguments, new_target, budget);
+    if flags & PROMISE == 0 {
+        return result;
+    }
+    // What an operation that returns a promise throws rejects it (§3.7.7).
+    match result {
+        Err(Abrupt::Throw(error)) => {
+            let promise = agent.new_promise()?;
+            agent.settle(promise, error, true)?;
+            Ok(promise)
+        }
+        other => other,
     }
 }
 
@@ -408,7 +474,7 @@ fn call_member(agent: &mut Agent<Window>, id: u32, function: (u8, u8, u8, u8), t
     } else if flags & NO_THIS == 0 && !is_namespace(place) {
         // A global's member called without a this is the global object's.
         if receiver.is_nullish() {
-            receiver = agent.global_this();
+            receiver = agent.host.page.this;
         }
         let implements = match collections::platform(agent, receiver) {
             Some((class, _)) => Interfaces::inherits(class as usize, place as usize),
@@ -438,7 +504,9 @@ fn is_namespace(place: u8) -> bool {
 #[unconfined]
 fn run(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
     match id {
-        WINDOW_WINDOW | WINDOW_SELF | WINDOW_FRAMES | WINDOW_TOP | WINDOW_PARENT => Ok(agent.global_this()),
+        WINDOW_WINDOW | WINDOW_SELF | WINDOW_FRAMES => Ok(agent.host.page.this),
+        WINDOW_TOP => Ok(frames::top(agent)),
+        WINDOW_PARENT => Ok(frames::parent(agent)),
         WINDOW_DOCUMENT => {
             let document = agent.host.page.document;
             nodes::object(agent, document)
@@ -457,7 +525,8 @@ fn run(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new
         }
         WINDOW_REQUEST_ANIMATION_FRAME => {
             let callback = function_argument(agent, argument(arguments, 0))?;
-            match agent.host.events.request_frame(callback) {
+            let page = agent.host.page.realm;
+            match agent.host.events.request_frame(page, callback) {
                 Ok(handle) => Ok(Value::Number(from_u32(handle))),
                 Err(_) => Err(exception::quota_exceeded(agent, b"The page has no animation frame handle left")),
             }
@@ -617,7 +686,7 @@ fn call_shared(agent: &mut Agent<Window>, id: u32, function: Value, this: Value,
     }
     let Ok(index) = usize::try_from(index) else { return Err(Abrupt::Defect) };
     let Some(&(name, _, place, forward, flags)) = MEMBERS.get(index) else { return Err(Abrupt::Defect) };
-    let receiver = if this.is_nullish() { agent.global_this() } else { this };
+    let receiver = if this.is_nullish() { agent.host.page.this } else { this };
     let implements = match collections::platform(agent, receiver) {
         Some((class, _)) => implements_member(class, index),
         None => false,
@@ -719,7 +788,7 @@ fn set_timer(agent: &mut Agent<Window>, arguments: &[Value], repeat: bool, budge
     if let Value::String(source) = callback {
         let bytes = agent.utf8_of(source)?;
         let place = agent.place();
-        if !agent.host.may_compile(&bytes, place) {
+        if !agent.host.may_compile(agent.host.page.realm, &bytes, place) {
             agent.host.log_error(b"The page's Content Security Policy blocks a timer whose handler is a string");
             return Ok(Value::Number(from_u32(0)));
         }
@@ -729,7 +798,7 @@ fn set_timer(agent: &mut Agent<Window>, arguments: &[Value], repeat: bool, budge
         rest.push(value);
     }
     let now = agent.host.elapsed()?;
-    match agent.host.events.set_timer(Handler { callback, arguments: rest, script: agent.active_referrer() }, timeout, repeat, now) {
+    match agent.host.events.set_timer(agent.host.page.realm, Handler { callback, arguments: rest, script: agent.active_referrer() }, timeout, repeat, now) {
         Ok(handle) => Ok(Value::Number(from_i64(handle as i64))),
         Err(_) => Err(exception::quota_exceeded(agent, b"The page has 256 pending timers, the most it may have")),
     }
@@ -760,7 +829,7 @@ pub fn queue_function(agent: &mut Agent<Window>, id: u32, captured: &[Value]) ->
 /// Invokes a callback function with the Window as its this, and reports what it throws (Web IDL §3.12, "report").
 #[unconfined]
 fn invoke(agent: &mut Agent<Window>, callback: Value, arguments: &[Value], budget: u32) -> Completion<()> {
-    let this = agent.global_this();
+    let this = agent.host.page.this;
     match agent.call(callback, this, arguments, budget) {
         Ok(_) => Ok(()),
         Err(Abrupt::Throw(error)) => report(agent, error, budget),
@@ -810,7 +879,7 @@ fn fire_error(agent: &mut Agent<Window>, error: Value, budget: u32) -> Completio
         (ERROR_EVENT_LINENO, Value::Number(from_u32(if muted { 0 } else { line }))),
         (ERROR_EVENT_COLNO, Value::Number(from_u32(if muted { 0 } else { column }))),
     ];
-    let fired = events::fire(agent, Target::Host(WINDOW_TARGET), None, b"error", I_ERROR_EVENT, (false, true), &values, budget);
+    let fired = events::fire(agent, Target::Host(agent.host.page.window), None, b"error", I_ERROR_EVENT, (false, true), &values, budget);
     agent.roots.truncate(base);
     fired
 }
@@ -927,9 +996,9 @@ fn note_handled(agent: &mut Agent<Window>) -> Completion<()> {
         let known = agent.host.outstanding.len();
         agent.host.outstanding.retain(|other| *other != promise);
         if agent.host.outstanding.len() < known {
-            agent.host.told.push_back((vec![promise], true));
+            agent.host.page.told.push_back((vec![promise], true));
             let now = agent.host.elapsed()?;
-            agent.host.events.queue(REJECTION_TASK, now);
+            agent.host.queue(REJECTION_TASK, now);
         }
     }
     agent.host.seen_rejections = agent.rejections.len();
@@ -950,9 +1019,9 @@ fn note_rejections(agent: &mut Agent<Window>) -> Completion<()> {
         }
     }
     if unhandled.len() > 0 {
-        agent.host.told.push_back((unhandled, false));
+        agent.host.page.told.push_back((unhandled, false));
         let now = agent.host.elapsed()?;
-        agent.host.events.queue(REJECTION_TASK, now);
+        agent.host.queue(REJECTION_TASK, now);
     }
     Ok(())
 }
@@ -961,7 +1030,7 @@ fn note_rejections(agent: &mut Agent<Window>) -> Completion<()> {
 /// console unless a listener canceled it; or a rejectionhandled event for one that is handled after that.
 #[unconfined]
 fn tell_rejections(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
-    let Some((promises, is_handled)) = agent.host.told.pop_front() else { return Err(Abrupt::Defect) };
+    let Some((promises, is_handled)) = agent.host.page.told.pop_front() else { return Err(Abrupt::Defect) };
     let base = agent.roots.len();
     agent.roots.extend_from_slice(&promises);
     let told = tell_each(agent, &promises, is_handled, budget);
@@ -971,7 +1040,7 @@ fn tell_rejections(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
 
 #[unconfined]
 fn tell_each(agent: &mut Agent<Window>, promises: &[Value], is_handled: bool, budget: u32) -> Completion<()> {
-    let window = Target::Host(WINDOW_TARGET);
+    let window = Target::Host(agent.host.page.window);
     for &promise in promises {
         if is_handled {
             let reason = agent.rejection_reason(promise);
@@ -1017,114 +1086,190 @@ pub fn step(agent: &mut Agent<Window>) -> Completion<Step> {
         agent.begin_task();
         finish_task(agent, Ok(()))?;
     }
-    if agent.host.page.styles.replacements.len() > 0 {
-        agent.begin_task();
-        let outcome = cssom::replace_next(agent);
-        finish_task(agent, outcome)?;
-        return Ok(Step::Again);
-    }
-    if agent.host.page.violations.len() > 0 {
-        agent.begin_task();
-        let outcome = violations::report_first(agent, MAX_ACTIVATIONS);
-        finish_task(agent, outcome)?;
-        return Ok(Step::Again);
-    }
-    if cssom::wants_frame(&agent.host.page.styles) {
-        agent.host.events.want_frame();
+    let shown = agent.host.shown_realms();
+    for &realm in &shown {
+        let before = frames::enter(agent, realm)?;
+        let stepped = step_waiting(agent);
+        frames::leave(agent, before)?;
+        if stepped? {
+            return Ok(Step::Again);
+        }
     }
     let now = agent.host.elapsed()?;
-    let timeout = agent.host.next_timeout();
-    if let Some((number, ends)) = timeout {
+    let timeout = agent.host.first_timeout();
+    if let Some((realm, number, ends)) = timeout {
         if ends <= now {
+            let before = frames::enter(agent, realm)?;
             agent.begin_task();
             let outcome = xhr_api::time_out(agent, number, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
+            let finished = finish_task(agent, outcome);
+            frames::leave(agent, before)?;
+            finished?;
             return Ok(Step::Again);
         }
     }
     match agent.host.events.next(now) {
-        Next::Task(OWN_TASK) => {
+        Next::Task(id, realm) => {
+            // One that is none of the page's own is its host's.
+            if id < OWN_TASK {
+                return Ok(Step::Task(id));
+            }
+            let before = frames::enter(agent, realm)?;
             agent.begin_task();
-            let outcome = history::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
+            let outcome = run_task(agent, id);
+            let finished = finish_task(agent, outcome);
+            frames::leave(agent, before)?;
+            finished?;
             Ok(Step::Again)
         }
-        Next::Task(FETCH_TASK) => {
-            agent.begin_task();
-            let outcome = net::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(ELEMENT_TASK) => {
-            agent.begin_task();
-            let outcome = resources::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(TOGGLE_TASK) => {
-            agent.begin_task();
-            let outcome = details::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(SELECT_TASK) => {
-            agent.begin_task();
-            let outcome = input::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(REJECTION_TASK) => {
-            agent.begin_task();
-            let outcome = tell_rejections(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(PARSE_TASK) => {
-            agent.begin_task();
-            let outcome = scripting::run_task(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            Ok(Step::Again)
-        }
-        Next::Task(id) => Ok(Step::Task(id)),
         Next::Wait(until) => {
             let first = match timeout {
-                Some((_, ends)) => if ends < until { ends } else { until },
+                Some((_, _, ends)) => if ends < until { ends } else { until },
                 None => until,
             };
             Ok(Step::Wait(first.saturating_sub(now)))
         }
         Next::Idle => match timeout {
-            Some((_, ends)) => Ok(Step::Wait(ends.saturating_sub(now))),
+            Some((_, _, ends)) => Ok(Step::Wait(ends.saturating_sub(now))),
             None => Ok(Step::Idle),
         },
-        Next::Timer(handle) => {
+        Next::Timer(handle, realm) => {
             let Some(handler) = agent.host.events.start_timer(handle) else { return Err(Abrupt::Defect) };
+            let before = frames::enter(agent, realm)?;
             // A handler that clears its own timer still runs to its end: its values are arguments of the call.
             agent.begin_task();
             agent.roots.push(handler.callback);
             agent.roots.extend_from_slice(&handler.arguments);
             let outcome = run_handler(agent, &handler);
             let finished = finish_task(agent, outcome);
+            frames::leave(agent, before)?;
             let after = agent.host.elapsed()?;
             agent.host.events.finish_timer(handle, after);
             finished?;
             Ok(Step::Again)
         }
         Next::Frame => {
-            let time = agent.host.script_time(now);
             let handles = agent.host.events.begin_frame(now);
-            agent.begin_task();
-            let outcome = geometry::run_steps(agent, MAX_ACTIVATIONS);
-            finish_task(agent, outcome)?;
-            for &handle in &handles {
+            for &realm in &shown {
+                // What an earlier one's events ran may have taken the document away.
+                if agent.host.local(realm).map_or(true, |local| !local.active) {
+                    continue;
+                }
+                let before = frames::enter(agent, realm)?;
+                agent.begin_task();
+                let outcome = geometry::run_steps(agent, MAX_ACTIVATIONS);
+                let finished = finish_task(agent, outcome);
+                frames::leave(agent, before)?;
+                finished?;
+            }
+            for &(handle, realm) in &handles {
                 let Some(callback) = agent.host.events.take_frame(handle) else { continue };
+                let before = frames::enter(agent, realm)?;
+                let time = agent.host.script_time(now);
                 agent.begin_task();
                 let outcome = invoke(agent, callback, &[time], MAX_ACTIVATIONS);
-                finish_task(agent, outcome)?;
+                let finished = finish_task(agent, outcome);
+                frames::leave(agent, before)?;
+                finished?;
             }
             Ok(Step::Again)
         }
     }
+}
+
+/// Runs what the entered document has to do before any task: whether there was anything.
+#[unconfined]
+fn step_waiting(agent: &mut Agent<Window>) -> Completion<bool> {
+    if agent.host.page.styles.replacements.len() > 0 {
+        agent.begin_task();
+        let outcome = cssom::replace_next(agent);
+        finish_task(agent, outcome)?;
+        return Ok(true);
+    }
+    if agent.host.page.violations.len() > 0 {
+        agent.begin_task();
+        let outcome = violations::report_first(agent, MAX_ACTIVATIONS);
+        finish_task(agent, outcome)?;
+        return Ok(true);
+    }
+    if cssom::wants_frame(&agent.host.page.styles) {
+        agent.host.events.want_frame();
+    }
+    Ok(false)
+}
+
+/// Runs a task of the entered document's.
+#[unconfined]
+fn run_task(agent: &mut Agent<Window>, id: u64) -> Completion<()> {
+    match id {
+        OWN_TASK => history::run_task(agent, MAX_ACTIVATIONS),
+        FETCH_TASK => net::run_task(agent, MAX_ACTIVATIONS),
+        ELEMENT_TASK => resources::run_task(agent, MAX_ACTIVATIONS),
+        TOGGLE_TASK => details::run_task(agent, MAX_ACTIVATIONS),
+        SELECT_TASK => input::run_task(agent, MAX_ACTIVATIONS),
+        REJECTION_TASK => tell_rejections(agent, MAX_ACTIVATIONS),
+        PARSE_TASK => scripting::run_task(agent, MAX_ACTIVATIONS),
+        FRAME_TASK => frames::run_task(agent, MAX_ACTIVATIONS),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// Takes everything that the line has brought for any shown document, waiting for nothing.
+#[unconfined]
+pub fn catch_up(agent: &mut Agent<Window>) -> Completion<()> {
+    for realm in agent.host.shown_realms() {
+        let before = frames::enter(agent, realm)?;
+        let caught = net::catch_up(agent);
+        frames::leave(agent, before)?;
+        caught?;
+    }
+    Ok(())
+}
+
+/// Makes the exchanges of the shown documents, waiting for the network for at most `longest` milliseconds.
+#[unconfined]
+fn drive(agent: &mut Agent<Window>, longest: u64) -> Completion<()> {
+    let mut wait = longest;
+    for realm in agent.host.shown_realms() {
+        if !agent.host.local(realm).map_or(false, |local| net::is_waiting(&local.net)) {
+            continue;
+        }
+        let before = frames::enter(agent, realm)?;
+        let driven = net::drive(agent, wait);
+        frames::leave(agent, before)?;
+        driven?;
+        // What came may be another's: the rest only take what is here.
+        wait = 0;
+    }
+    Ok(())
+}
+
+/// Shows each document's fonts and pictures that came, asks for what the styles use, and goes to what a new document's URL names:
+/// whether anything was asked for, or can be sent.
+#[unconfined]
+pub fn refresh(agent: &mut Agent<Window>, asks: bool) -> Completion<bool> {
+    let mut more = false;
+    for realm in agent.host.shown_realms() {
+        let before = frames::enter(agent, realm)?;
+        let refreshed = refresh_entered(agent, asks);
+        frames::leave(agent, before)?;
+        more = refreshed? || more;
+    }
+    Ok(more)
+}
+
+#[unconfined]
+fn refresh_entered(agent: &mut Agent<Window>, asks: bool) -> Completion<bool> {
+    if asks {
+        // An exchange that ended has left its place to one that waits.
+        return Ok(resources::load_styles(agent)? || net::can_send(&agent.host));
+    }
+    view::take_loaded(agent)?;
+    if agent.host.page.input.fragment_due && agent.host.page.scripting.is_content_loaded() {
+        agent.host.page.input.fragment_due = false;
+        input::show_fragment(agent)?;
+    }
+    Ok(false)
 }
 
 /// One turn of the page for a host that gave it a line: a step of its event loop, and the page's exchanges with the network.
@@ -1134,12 +1279,12 @@ pub fn step(agent: &mut Agent<Window>) -> Completion<Step> {
 pub fn turn(agent: &mut Agent<Window>, longest: u64) -> Completion<Step> {
     // What came while a task ran was in time, though its request's timeout has passed since: it is taken first.
     let now = agent.host.elapsed()?;
-    let is_late = match agent.host.next_timeout() {
-        Some((_, ends)) => ends <= now,
+    let is_late = match agent.host.first_timeout() {
+        Some((_, _, ends)) => ends <= now,
         None => false,
     };
-    if is_late && net::is_waiting(&agent.host.page.net) {
-        net::catch_up(agent)?;
+    if is_late && agent.host.awaits_network() {
+        catch_up(agent)?;
     }
     let step = step(agent)?;
     let wait = match step {
@@ -1148,10 +1293,10 @@ pub fn turn(agent: &mut Agent<Window>, longest: u64) -> Completion<Step> {
         Step::Wait(micros) => (micros / 1000).saturating_add(1),
         Step::Idle => longest,
     };
-    if !net::is_waiting(&agent.host.page.net) {
+    if !agent.host.awaits_network() {
         return Ok(step);
     }
-    net::drive(agent, if wait < longest { wait } else { longest })?;
+    drive(agent, if wait < longest { wait } else { longest })?;
     Ok(match step {
         Step::Task(id) => Step::Task(id),
         _ => Step::Again,
