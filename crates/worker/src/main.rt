@@ -14,8 +14,10 @@ mod command;
 mod page;
 
 use page::Page;
+use session::storage::Area;
 use std::os::linux;
 use std::vec::Vec;
+use webapi::storage::Write;
 use wire::errors::Code;
 use wire::frame::{self, Frames};
 use wire::ipc::{self, FrameKind};
@@ -187,6 +189,54 @@ fn send(id: u64, generation: u64, answer: Answer) -> bool {
     }
 }
 
+/// Tells the supervisor what the page wrote to its session's storage and cookies; false if it cannot be told.
+#[unconfined]
+fn send_writes(page: &mut Page, next: &mut u64) -> bool {
+    let (origin, writes) = page.take_writes();
+    for write in writes {
+        let mut payload = Text::new();
+        payload.raw(b"{\"origin\":");
+        payload.string(&origin);
+        payload.raw(b",\"op\":");
+        match &write {
+            Write::Set(area, key, value) => {
+                push_area(&mut payload, *area, b"set");
+                push_bytes(&mut payload, b"key", key);
+                push_bytes(&mut payload, b"value", value);
+            }
+            Write::Remove(area, key) => {
+                push_area(&mut payload, *area, b"remove");
+                push_bytes(&mut payload, b"key", key);
+            }
+            Write::Clear(area) => push_area(&mut payload, *area, b"clear"),
+            Write::Cookie(header) => {
+                payload.raw(b"\"cookie\"");
+                push_bytes(&mut payload, b"value", header);
+            }
+        }
+        payload.raw(b"}");
+        let Some(framed) = ipc::framed(FrameKind::StorageWrite, *next, page.generation, &payload.bytes) else { return false };
+        *next = next.saturating_add(1);
+        if !write_all(&framed) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_area(out: &mut Text, area: Area, op: &[u8]) {
+    out.string(op);
+    out.raw(if area == Area::Local { b",\"storage\":\"local\"" } else { b",\"storage\":\"session\"" });
+}
+
+fn push_bytes(out: &mut Text, name: &[u8], bytes: &[u8]) {
+    out.raw(b",");
+    out.key(name);
+    out.raw(b"\"");
+    transport::base64::push(&mut out.bytes, bytes);
+    out.raw(b"\"");
+}
+
 /// How long the page may be left to itself when it has nothing to do, in milliseconds.
 const IDLE_MS: u32 = 60_000;
 
@@ -197,6 +247,7 @@ fn main() -> u8 {
     // The request that waits for the page.
     let mut waiting: Option<ipc::Frame> = None;
     let mut generation: Option<u64> = None;
+    let mut next_write: u64 = 1;
     let mut buffer = [0u8; 65536];
     loop {
         // One request at a time: the supervisor sends the next once it has the answer.
@@ -220,6 +271,10 @@ fn main() -> u8 {
         }
         if let Some(frame) = waiting.take() {
             let answer = if is_self_test(&frame) { Answer::Done(self_test()) } else { command::answer(&mut page, &frame) };
+            // What the page wrote comes before the answer to what made it write.
+            if !send_writes(&mut page, &mut next_write) {
+                return 1;
+            }
             match answer {
                 Answer::Unknown => return 2,
                 Answer::Later => waiting = Some(frame),
@@ -233,6 +288,9 @@ fn main() -> u8 {
         }
         // The page takes a step; what it then waits for is another request, the network, or its own time.
         let pause = page.step(IDLE_MS);
+        if !send_writes(&mut page, &mut next_write) {
+            return 1;
+        }
         let (asked, _) = wait_either(INPUT, NETWORK_REPLIES, pause);
         if !asked {
             continue;

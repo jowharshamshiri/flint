@@ -57,10 +57,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Flint:
-    def __init__(self, launcher, origin, folder, timeout=5000):
+    def __init__(self, launcher, origins, folder, timeout=5000):
         config = os.path.join(folder, "flint.json")
         with open(config, "w", encoding="utf-8") as out:
-            json.dump({"version": 1, "allowOrigins": [origin], "timeoutMs": timeout}, out)
+            json.dump({"version": 1, "allowOrigins": origins, "timeoutMs": timeout}, out)
         self.process = subprocess.Popen([launcher, "run", "--config", config], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={})
         self.ready = json.loads(self.process.stdout.readline())
@@ -191,14 +191,19 @@ def commands(flint, origin):
     check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a script without an end is stopped", answer)
 
 
+def launcher_of(given):
+    """The launcher that an argument names, or the folder that holds it."""
+    path = os.path.abspath(given)
+    return os.path.join(path, "flint") if os.path.isdir(path) else path
+
+
 def main():
-    launcher = os.path.abspath(sys.argv[1])
-    launcher = os.path.join(launcher, "flint") if os.path.isdir(launcher) else launcher
+    launcher = launcher_of(sys.argv[1])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
-        flint = Flint(launcher, origin, folder)
+        flint = Flint(launcher, [origin], folder)
         commands(flint, origin)
         check(flint.close() == 0, "close ends flint with 0")
     server.shutdown()

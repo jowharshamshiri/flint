@@ -18,10 +18,13 @@ use policy::host::Host;
 use policy::url::{self, Url};
 use session::cookie::Context;
 use session::site;
+use session::storage::{Area, Storage};
+use session::whole;
 use std::vec::Vec;
 use transport::exchange::{self, Fetch, Header};
 use transport::route::{self, Route};
 use wire::errors::Code;
+use wire::json::Kind;
 use wire::ipc::{self, Asked, Event, Frame, FrameKind, Role, Violation};
 use wire::text::Text;
 
@@ -76,7 +79,7 @@ impl Awaited {
                 }
                 self.done = eof;
             }
-            Event::Fatal { code: _ } => {}
+            Event::Fatal { code: _ } | Event::Write => {}
         }
         Ok(())
     }
@@ -108,6 +111,8 @@ struct Relay {
 pub struct Hub {
     pub launcher: Launcher,
     pub broker: Broker,
+    /// The origins' storage: each page works on a copy of its own origin's, and says what it writes.
+    pub storage: Storage,
     pub worker: Option<Child>,
     /// None after one broke, until `restart_network`.
     pub network: Option<Child>,
@@ -158,6 +163,7 @@ impl Hub {
         Hub {
             launcher,
             broker,
+            storage: Storage::new(),
             worker: None,
             network: Some(network),
             codec: None,
@@ -277,11 +283,60 @@ impl Hub {
         let id = match event {
             Event::Reply { id, .. } | Event::Chunk { id, .. } => id,
             Event::Fatal { code: _ } => return Err((Who::Worker, Broken::Ended)),
+            Event::Write => return if self.write(&frame) { Ok(()) } else { Err(violation(Violation::Malformed)) },
         };
         match self.command.as_mut() {
             Some(command) if command.id == id => command.take(frame, event).map_err(violation),
             _ => Err(violation(Violation::Id)),
         }
+    }
+
+    /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of
+    /// the protocol's, or that the session has no room for, which the page's own copy would have refused.
+    #[unconfined]
+    fn write(&mut self, frame: &Frame) -> bool {
+        let document = &frame.document;
+        let text = |name: &[u8]| -> Option<&[u8]> {
+            let node = document.node(document.member(frame.payload, name)?)?;
+            if node.kind == Kind::String { Some(document.text_of(node.span)) } else { None }
+        };
+        let bytes = |name: &[u8]| -> Option<Vec<u8>> { transport::base64::decode(text(name)?) };
+        let count = match document.node(frame.payload) {
+            Some(node) => node.count,
+            None => return false,
+        };
+        let Some(page) = self.page.clone() else { return false };
+        let (Some(op), Some(origin)) = (text(b"op"), page.origin()) else { return false };
+        // The page speaks for its own document alone.
+        if text(b"origin") != Some(origin.as_slice()) {
+            return false;
+        }
+        if op == b"cookie" {
+            let Some(header) = bytes(b"value") else { return false };
+            let script = Context { http: false, same_site: true, top_level: true, safe_method: true };
+            // The jar decides, as it does for a response: one that it refuses is ignored.
+            let _ = self.broker.jar.set(&page, &header, os::now_s(), script);
+            return count == 3;
+        }
+        let area = match text(b"storage") {
+            Some(b"local") => Area::Local,
+            Some(b"session") => Area::Session,
+            _ => return false,
+        };
+        if op == b"clear" {
+            self.storage.clear(&origin, area);
+            return count == 3;
+        }
+        let Some(key) = bytes(b"key") else { return false };
+        if op == b"remove" {
+            self.storage.remove(&origin, area, &key);
+            return count == 4;
+        }
+        let Some(value) = bytes(b"value") else { return false };
+        if op != b"set" || count != 5 || whole::units_of(&key).is_none() || whole::units_of(&value).is_none() {
+            return false;
+        }
+        self.storage.set(&origin, area, &key, &value).is_ok()
     }
 
     /// Asks the worker something and waits for the whole answer, its page going on meanwhile.
@@ -478,7 +533,7 @@ impl Hub {
         let (id, ok, last) = match event {
             Event::Reply { id, ok, streamed } => (id, ok, !streamed),
             Event::Chunk { id, eof, .. } => (id, true, eof),
-            Event::Fatal { code: _ } => return Err((Who::Network, Broken::Ended)),
+            Event::Fatal { code: _ } | Event::Write => return Err((Who::Network, Broken::Ended)),
         };
         if let Some(own) = self.own.as_mut() {
             if own.id == id {
@@ -683,7 +738,7 @@ impl Hub {
         let (number, last) = match event {
             Event::Reply { id, streamed, .. } => (id, !streamed),
             Event::Chunk { id, eof, .. } => (id, eof),
-            Event::Fatal { code: _ } => return Err((Who::Codec, Broken::Ended)),
+            Event::Fatal { code: _ } | Event::Write => return Err((Who::Codec, Broken::Ended)),
         };
         let mut page: Option<u64> = None;
         for &(job, asked) in &self.jobs {
@@ -754,7 +809,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);

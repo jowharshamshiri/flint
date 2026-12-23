@@ -55,7 +55,6 @@ pub struct Session {
     hub: Hub,
     /// The trust roots' bytes, for a network helper started again after one broke (§8.1: read only at startup).
     ca_bundle: Vec<u8>,
-    storage: Storage,
     history: History,
     document: Option<Committed>,
     next_generation: u64,
@@ -329,6 +328,44 @@ enum Move {
 /// The most bytes of a document in one frame for the worker.
 const FEED_BYTES: usize = 512 * 1024;
 
+/// The requests that give a page an area of its origin's storage; none where it holds nothing.
+fn stored_parts(storage: &Storage, origin: &[u8], area: Area) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for entry in &storage.origins {
+        if entry.area != area || entry.origin.as_slice() != origin {
+            continue;
+        }
+        let mut part = Text::new();
+        let mut open = false;
+        for item in &entry.items {
+            if open && part.bytes.len() > PART_BYTES {
+                part.raw(b"],\"eof\":false}}");
+                out.push(std::mem::replace(&mut part.bytes, Vec::new()));
+                open = false;
+            }
+            if open {
+                part.raw(b",");
+            } else {
+                part.raw(if area == Area::Local { b"{\"store\":{\"storage\":\"local\",\"entries\":[" } else { b"{\"store\":{\"storage\":\"session\",\"entries\":[" });
+                open = true;
+            }
+            part.raw(b"[\"");
+            transport::base64::push(&mut part.bytes, &item.key);
+            part.raw(b"\",\"");
+            transport::base64::push(&mut part.bytes, &item.value);
+            part.raw(b"\"]");
+        }
+        if open {
+            part.raw(b"],\"eof\":true}}");
+            out.push(part.bytes);
+        }
+    }
+    out
+}
+
+/// How many bytes a request with storage has before the next begins: an item more is at most 7 MiB.
+const PART_BYTES: usize = 1024 * 1024;
+
 /// Gives a fresh worker its document, and waits until it has loaded as far as `wait` says.
 #[unconfined]
 fn give_document(hub: &mut Hub, fetched: &Fetched, wait: &[u8], deadline: u64) -> Asked {
@@ -343,10 +380,36 @@ fn give_document(hub: &mut Hub, fetched: &Fetched, wait: &[u8], deadline: u64) -
     open.raw(b",\"start\":\"");
     let start = if fetched.body.len() < 1024 { fetched.body.len() } else { 1024 };
     transport::base64::push(&mut open.bytes, &fetched.body[..start]);
-    open.raw(b"\"}}");
+    open.raw(b"\",\"cookies\":[");
+    let mut first = true;
+    for cookie in &hub.broker.jar.copy_for(&fetched.url).cookies {
+        if !first {
+            open.raw(b",");
+        }
+        first = false;
+        snapshot::push_cookie(&mut open, cookie);
+    }
+    open.raw(b"],\"stored\":");
+    let origin = fetched.url.origin().unwrap_or(Vec::new());
+    let mut own: usize = 0;
+    for entry in &hub.storage.origins {
+        if entry.origin == origin {
+            own = own.saturating_add(entry.size);
+        }
+    }
+    open.number(hub.storage.total.saturating_sub(own) as u64);
+    open.raw(b"}}");
     match ask(hub, &open.bytes, 0, deadline) {
         Asked::Done(_) => {}
         other => return other,
+    }
+    for area in [Area::Local, Area::Session] {
+        for part in stored_parts(&hub.storage, &origin, area) {
+            match ask(hub, &part, 0, deadline) {
+                Asked::Done(_) => {}
+                other => return other,
+            }
+        }
     }
     let mut rest = fetched.body.as_slice();
     loop {
@@ -477,7 +540,7 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
 fn export_state(session: &Session) -> Vec<u8> {
     let mut result: Vec<u8> = Vec::new();
     result.extend_from_slice(b"{\"snapshot\":");
-    result.extend_from_slice(snapshot::export(&session.hub.broker.jar, &session.storage).as_slice());
+    result.extend_from_slice(snapshot::export(&session.hub.broker.jar, &session.hub.storage).as_slice());
     result.extend_from_slice(b"}");
     result
 }
@@ -492,7 +555,7 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
     let Some(node) = request.document.member(request.params, b"snapshot") else {
         return answer(envelope::failure(Some(id), Code::InvalidRequest, b"importState needs a snapshot"));
     };
-    let session_size = session.storage.area_size(Area::Session);
+    let session_size = session.hub.storage.area_size(Area::Session);
     let imported = snapshot::import(
         &request.document,
         &request.source,
@@ -505,13 +568,13 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
         Ok((jar, local)) => {
             session.hub.broker.jar = jar;
             let mut storage = local;
-            for entry in session.storage.origins.as_slice() {
+            for entry in session.hub.storage.origins.as_slice() {
                 if entry.area == Area::Session {
                     storage.origins.push(entry.clone());
                     storage.total = storage.total.saturating_add(entry.size);
                 }
             }
-            session.storage = storage;
+            session.hub.storage = storage;
             answer(envelope::success(id, b"{}"))
         }
         Err(problem) => {
@@ -808,7 +871,14 @@ fn handle(session: &mut Session, request: Request) -> Handled {
             }
         }
         Method::Back | Method::Forward | Method::Reload => revisit(session, id, request.method),
-        Method::ExportState => answer(envelope::success(id, &export_state(session))),
+        Method::ExportState => {
+            let response = envelope::success(id, &export_state(session));
+            // A line has at most 16 MiB (§8.2), which the snapshot of many small entries may pass.
+            if response.len() > envelope::MAX_LINE {
+                return answer(envelope::failure(Some(id), Code::ResourceLimit, b"the snapshot is longer than a line may be"));
+            }
+            answer(response)
+        }
         Method::ImportState => import_state(session, &request),
         Method::Screenshot => screenshot(session, &request),
         Method::Query | Method::QueryAll | Method::Text | Method::Attribute | Method::Rect => page_command(session, &request, None),
@@ -865,7 +935,6 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         timeout_ms: config.timeout_ms,
         hub,
         ca_bundle,
-        storage: Storage::new(),
         history: History::new(),
         document: None,
         next_generation: IDLE_GENERATION + 1,
