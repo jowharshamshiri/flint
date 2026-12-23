@@ -5,7 +5,7 @@
 use crate::clone;
 use crate::events;
 use crate::exception;
-use crate::frames;
+use crate::frames::{self, Wanted};
 use crate::input;
 use crate::interfaces::*;
 use crate::realm::Interfaces;
@@ -72,6 +72,21 @@ enum Task {
 struct Entry {
     url: Url,
     state: Value,
+    /// The state's JSON, None for one that JSON does not hold.
+    json: Option<Vec<u8>>,
+    /// Which of the document's own changes made it: an entry that a frame made has the number of the one before it.
+    own: u64,
+    /// What the frames in the page showed (§7.4.1.1, "nested histories").
+    places: Vec<(u64, Place)>,
+}
+
+/// What a frame shows at an entry of the page's history.
+#[derive(Clone, Drop)]
+pub struct Place {
+    pub wanted: Wanted,
+    /// The number of the document: two entries of one differ in no more than its URL's fragment or its state.
+    pub document: u64,
+    pub state: Value,
 }
 
 /// The page's history: its document's entries, and the objects that show them.
@@ -83,6 +98,8 @@ pub struct History {
     before: usize,
     after: usize,
     manual: bool,
+    /// The number of the document's own changes.
+    own: u64,
     tasks: VecDeque<Task>,
     navigations: Vec<Navigation>,
     /// What the page's host has not been told.
@@ -95,13 +112,14 @@ impl History {
     /// The history of a document at `url`, its entry between the session's others.
     pub fn new(url: &Url, before: usize, after: usize) -> History {
         let mut entries: Vec<Entry> = Vec::new();
-        entries.push(Entry { url: url.clone(), state: Value::Null });
+        entries.push(Entry { url: url.clone(), state: Value::Null, json: Some(b"null".to_vec()), own: 0, places: Vec::new() });
         History {
             entries,
             index: 0,
             before,
             after,
             manual: false,
+            own: 0,
             tasks: VecDeque::new(),
             navigations: Vec::new(),
             changes: Vec::new(),
@@ -150,10 +168,43 @@ impl History {
 
     /// Gives the document's current entry another URL.
     pub fn set_url(&mut self, url: &Url) {
+        self.set_current(url, Value::Null);
+    }
+
+    /// Gives the document's current entry another URL and state.
+    pub fn set_current(&mut self, url: &Url, state: Value) {
         if let Some(entry) = self.entries.get_mut(self.index) {
             entry.url = url.clone();
-            entry.state = Value::Null;
+            entry.state = state;
         }
+    }
+
+    /// Notes what the frames show at the current entry.
+    pub fn note_places(&mut self, places: Vec<(u64, Place)>) {
+        if let Some(entry) = self.entries.get_mut(self.index) {
+            entry.places = places;
+        }
+    }
+
+    /// Adds an entry that a frame made: the page's document stays as it is.
+    pub fn add_step(&mut self, places: Vec<(u64, Place)>) {
+        let Some(current) = self.entries.get(self.index) else { return };
+        let mut entry = current.clone();
+        entry.places = places;
+        let (url, json) = (entry.url.clone(), entry.json.clone());
+        self.add(entry, false);
+        self.changes.push(Change::Entry { url, state: json, replace: false });
+    }
+
+    /// An entry of a change of the document's own, at which the frames show what they do now.
+    fn change(&mut self, url: Url, state: Value, json: Option<Vec<u8>>, replace: bool) {
+        self.own = self.own.saturating_add(1);
+        let places = match self.entries.get(self.index) {
+            Some(entry) => entry.places.clone(),
+            None => Vec::new(),
+        };
+        self.changes.push(Change::Entry { url: url.clone(), state: json.clone(), replace });
+        self.add(Entry { url, state, json, own: self.own, places }, replace);
     }
 
     /// Says how many entries the session has before the document's and after it.
@@ -183,6 +234,9 @@ impl History {
         out.push(self.object);
         for entry in &self.entries {
             out.push(entry.state);
+            for (_, place) in &entry.places {
+                out.push(place.state);
+            }
         }
     }
 }
@@ -259,8 +313,11 @@ pub fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, policy: Polic
         }
         return Ok(());
     }
-    agent.host.page.history.add(Entry { url: to.clone(), state: Value::Null }, replace || same);
-    agent.host.page.history.changes.push(Change::Entry { url: to.clone(), state: None, replace: replace || same });
+    if agent.host.page.around.is_some() {
+        frames::stepped(agent, &to, Value::Null, replace || same)?;
+    } else {
+        agent.host.page.history.change(to.clone(), Value::Null, None, replace || same);
+    }
     agent.host.page.url = to.clone();
     fire_popstate(agent, budget)?;
     input::show_fragment(agent)?;
@@ -340,10 +397,28 @@ pub fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completio
         agent.host.page.history.navigate(Navigation::Traverse(delta));
         return Ok(());
     }
+    frames::note_places(agent)?;
+    let left = agent.host.page.history.entries.get(agent.host.page.history.index).map(|entry| entry.own);
     agent.host.page.history.index = within;
     agent.host.page.history.changes.push(Change::Moved(delta));
     let Some(entry) = agent.host.page.history.entries.get(within) else { return Err(Abrupt::Defect) };
-    let url = entry.url.clone();
+    let (url, places) = (entry.url.clone(), entry.places.clone());
+    if left == Some(entry.own) {
+        // Frames alone are elsewhere there.
+        return frames::go_to(agent, &places, budget);
+    }
+    let old = std::mem::replace(&mut agent.host.page.url, url.clone());
+    fire_popstate(agent, budget)?;
+    if old.fragment != url.fragment {
+        hash_change(agent, &old.serialize(true), &url.serialize(true), budget)?;
+    }
+    frames::go_to(agent, &places, budget)
+}
+
+/// Shows a frame's document as another entry has it, which differs in its fragment or its state alone.
+#[unconfined]
+pub fn go_within(agent: &mut Agent<Window>, url: &Url, state: Value, budget: u32) -> Completion<()> {
+    agent.host.page.history.set_current(url, state);
     let old = std::mem::replace(&mut agent.host.page.url, url.clone());
     fire_popstate(agent, budget)?;
     if old.fragment != url.fragment {
@@ -392,8 +467,12 @@ fn set_state(agent: &mut Agent<Window>, arguments: &[Value], replace: bool, budg
         Err(limit) => Err(limit),
     };
     agent.roots.truncate(base);
-    agent.host.page.history.changes.push(Change::Entry { url: to.clone(), state: json?, replace });
-    agent.host.page.history.add(Entry { url: to.clone(), state }, replace);
+    let json = json?;
+    if agent.host.page.around.is_some() {
+        frames::stepped(agent, &to, state, replace)?;
+    } else {
+        agent.host.page.history.change(to.clone(), state, json, replace);
+    }
     agent.host.page.url = to;
     Ok(Value::Undefined)
 }
@@ -408,7 +487,11 @@ fn insecure(agent: &mut Agent<Window>) -> Abrupt {
 fn history_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
     let first = argument(arguments, 0);
     match id {
-        HISTORY_LENGTH => Ok(Value::Number(from_u64(agent.host.page.history.length() as u64))),
+        HISTORY_LENGTH => {
+            // The page and the frames in it have one history.
+            let length = agent.host.local(0).map_or(1, |page| page.history.length());
+            Ok(Value::Number(from_u64(length as u64)))
+        }
         HISTORY_STATE => Ok(agent.host.page.history.state()),
         HISTORY_SCROLL_RESTORATION => agent.ascii(if agent.host.page.history.manual { b"manual" } else { b"auto" }),
         SET_HISTORY_SCROLL_RESTORATION => {
@@ -432,7 +515,10 @@ fn history_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budge
             if id == HISTORY_GO && delta == 0 {
                 go(agent, Navigation::Reload, budget)?;
             } else {
-                queue(agent, Task::Traverse(delta))?;
+                let before = frames::enter(agent, 0)?;
+                let queued = queue(agent, Task::Traverse(delta));
+                frames::leave(agent, before)?;
+                queued?;
             }
             Ok(Value::Undefined)
         }

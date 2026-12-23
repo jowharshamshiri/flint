@@ -15,7 +15,7 @@ use crate::csp::{self, Delivery, Disposition, Inline};
 use crate::events::{self, fire};
 use crate::fetch::{Mode, Referrer, Request, Response};
 use crate::headers::{List, extract_mime_type};
-use crate::history::{self, Navigation, Post};
+use crate::history::{self, Navigation, Place, Post};
 use crate::interfaces::{I_EVENT, I_NODE, I_PAGE_TRANSITION_EVENT, PAGE_TRANSITION_EVENT_PERSISTED};
 use crate::local::Local;
 use crate::net::{self, Goal};
@@ -52,12 +52,14 @@ const MAX_DEPTH: usize = 16;
 
 /// What a frame is to show.
 #[derive(Clone, Drop)]
-struct Wanted {
+pub struct Wanted {
     url: Url,
     post: Option<Post>,
     /// The text of a `srcdoc` attribute.
     text: Option<Vec<u16>>,
     policy: Policy,
+    /// It takes the place of what the frame shows in the page's history.
+    replace: bool,
 }
 
 /// A frame: an element that shows a document of its own.
@@ -78,8 +80,9 @@ struct Frame {
     fetch: Option<(u32, u64)>,
     /// The document around it waits for its load.
     busy: bool,
-    /// What it shows, for a reload.
-    shown: Option<Wanted>,
+    /// What it shows, and what it goes to, which it shows once that has come.
+    place: Place,
+    coming: Option<Place>,
 }
 
 /// The page's frames, and the state of every document but the one that is entered.
@@ -88,6 +91,8 @@ pub struct Frames {
     list: Vec<Frame>,
     others: HashMap<u32, Box<Local>>,
     next: u64,
+    /// The number of the next document that a frame shows.
+    documents: u64,
     /// The realms whose documents were entered, outermost first: what is entered is kept until it is left.
     entered: Vec<u32>,
 }
@@ -123,7 +128,24 @@ pub struct Made {
 
 impl Frames {
     pub fn new() -> Frames {
-        Frames { list: Vec::new(), others: HashMap::new(), next: 1, entered: Vec::new() }
+        Frames { list: Vec::new(), others: HashMap::new(), next: 1, documents: 1, entered: Vec::new() }
+    }
+
+    fn new_document(&mut self) -> u64 {
+        let number = self.documents;
+        self.documents = number.saturating_add(1);
+        number
+    }
+
+    /// The values that the frames keep.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for frame in &self.list {
+            out.push(frame.proxy);
+            out.push(frame.place.state);
+            if let Some(place) = &frame.coming {
+                out.push(place.state);
+            }
+        }
     }
 
     fn at(&self, number: u64) -> Option<&Frame> {
@@ -473,7 +495,9 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Com
     };
     let number = agent.host.frames.next;
     agent.host.frames.next = number.saturating_add(1);
-    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, busy: false, shown: None });
+    let Ok(first) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
+    let place = Place { wanted: Wanted { url: first, post: None, text: None, policy: Policy::Empty, replace: true }, document: agent.host.frames.new_document(), state: Value::Null };
+    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, busy: false, place, coming: None });
     process(agent, element, true, budget)
 }
 
@@ -551,7 +575,7 @@ fn process(agent: &mut Agent<Window>, element: NodeId, initial: bool, budget: u3
     let policy = done!(agent, referrer_policy(&agent.host.nodes.dom, element)).or(agent.host.page.referrer_policy);
     if let Some(given) = done!(agent, agent.host.nodes.dom.attribute_value(element, b"srcdoc")) {
         let Ok(url) = url::parse(b"about:srcdoc", None) else { return Err(Abrupt::Defect) };
-        return navigate(agent, number, Wanted { url, post: None, text: Some(given), policy }, budget);
+        return navigate(agent, number, Wanted { url, post: None, text: Some(given), policy, replace: false }, budget);
     }
     let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
     let mut target = blank;
@@ -583,7 +607,7 @@ fn process(agent: &mut Agent<Window>, element: NodeId, initial: bool, budget: u3
         fire(agent, Target::Node(element), None, b"load", I_EVENT, (false, false), &[], budget)?;
         return Ok(());
     }
-    navigate(agent, number, Wanted { url: target, post: None, text: None, policy }, budget)
+    navigate(agent, number, Wanted { url: target, post: None, text: None, policy, replace: false }, budget)
 }
 
 // ---- Navigation
@@ -595,18 +619,33 @@ pub fn asked(agent: &mut Agent<Window>, navigation: Navigation, budget: u32) -> 
     let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
     let number = frame.number;
     match navigation {
-        Navigation::To { url, replace: _, post, policy } => navigate(agent, number, Wanted { url, post, text: None, policy }, budget),
-        Navigation::Reload => match frame.shown.clone() {
-            Some(shown) => navigate(agent, number, shown, budget),
-            None => Ok(()),
-        },
+        Navigation::To { url, replace, post, policy } => navigate(agent, number, Wanted { url, post, text: None, policy, replace }, budget),
+        Navigation::Reload => {
+            let mut again = frame.place.clone();
+            again.wanted.url = agent.host.page.url.clone();
+            again.wanted.replace = true;
+            go(agent, number, again, budget)
+        }
         Navigation::Traverse(_) => Ok(()),
     }
 }
 
 /// Has the frame of this number show another document, which the entered one asks for.
 #[unconfined]
-fn navigate(agent: &mut Agent<Window>, number: u64, wanted: Wanted, budget: u32) -> Completion<()> {
+fn navigate(agent: &mut Agent<Window>, number: u64, given: Wanted, budget: u32) -> Completion<()> {
+    let mut wanted = given;
+    // Before the document around it has loaded, and while the frame has only what it began with, no entry is made (§7.4.2.2).
+    let Some(frame) = agent.host.frames.at(number) else { return Ok(()) };
+    let settled = agent.host.local(frame.parent).map_or(false, |local| local.scripting.is_loaded());
+    wanted.replace = wanted.replace || frame.initial || !settled || wanted.url.serialize(true) == frame.place.wanted.url.serialize(true);
+    let place = Place { wanted, document: agent.host.frames.new_document(), state: Value::Null };
+    go(agent, number, place, budget)
+}
+
+/// Has the frame of this number show what `place` says.
+#[unconfined]
+fn go(agent: &mut Agent<Window>, number: u64, place: Place, budget: u32) -> Completion<()> {
+    let wanted = place.wanted.clone();
     let Some(frame) = agent.host.frames.at(number) else { return Ok(()) };
     let (realm, parent, element) = (frame.realm, frame.parent, frame.element);
     // Within the document, if only the fragment changes.
@@ -614,7 +653,7 @@ fn navigate(agent: &mut Agent<Window>, number: u64, wanted: Wanted, budget: u32)
         && agent.host.local(realm).map_or(false, |local| !local.hidden && local.url.serialize(false) == wanted.url.serialize(false));
     if within && agent.host.page.realm != realm {
         let before = enter(agent, realm)?;
-        let went = history::navigate(agent, wanted.url, true, wanted.policy, budget);
+        let went = history::navigate(agent, wanted.url, wanted.replace, wanted.policy, budget);
         leave(agent, before)?;
         return went;
     }
@@ -638,7 +677,7 @@ fn navigate(agent: &mut Agent<Window>, number: u64, wanted: Wanted, budget: u32)
         return later(agent, parent, FrameTask::Script(number, navigation, percent::decode(&source)));
     }
     frame.busy = true;
-    frame.shown = Some(wanted.clone());
+    frame.coming = Some(place);
     let base = match agent.host.local(parent) {
         Some(_) => {
             let document = agent.host.page.document;
@@ -682,6 +721,92 @@ fn navigate(agent: &mut Agent<Window>, number: u64, wanted: Wanted, budget: u32)
         frame.fetch = Some((by, id));
     }
     net::begin(agent, request, Goal::Frame { frame: number, navigation })
+}
+
+// ---- The page's history
+
+/// What each frame of the page shows.
+fn places(host: &Window) -> Vec<(u64, Place)> {
+    host.frames.list.iter().map(|frame| (frame.number, frame.place.clone())).collect()
+}
+
+/// Notes what the frames show at the current entry of the page's history.
+#[unconfined]
+pub fn note_places(agent: &mut Agent<Window>) -> Completion<()> {
+    let shown = places(&agent.host);
+    let before = enter_state(agent, 0)?;
+    agent.host.page.history.note_places(shown);
+    leave(agent, before)
+}
+
+/// A frame shows `place` now: a new entry of the page's history says so, or the current one.
+#[unconfined]
+fn record(agent: &mut Agent<Window>, number: u64, place: Place) -> Completion<()> {
+    let replace = place.wanted.replace;
+    note_places(agent)?;
+    if let Some(frame) = agent.host.frames.at_mut(number) {
+        frame.place = place;
+    }
+    if replace {
+        return note_places(agent);
+    }
+    let shown = places(&agent.host);
+    let before = enter_state(agent, 0)?;
+    agent.host.page.history.add_step(shown);
+    leave(agent, before)
+}
+
+/// The document of `place`, which came, is the one that the window of `realm` shows.
+#[unconfined]
+fn arrive(agent: &mut Agent<Window>, number: u64, realm: u32, place: Place) -> Completion<()> {
+    let before = enter_state(agent, realm)?;
+    if place.state != Value::Null {
+        let url = agent.host.page.url.clone();
+        agent.host.page.history.set_current(&url, place.state);
+    }
+    leave(agent, before)?;
+    record(agent, number, place)
+}
+
+/// The entered document of a frame has another URL or state, and is the same document.
+#[unconfined]
+pub fn stepped(agent: &mut Agent<Window>, url: &Url, state: Value, replace: bool) -> Completion<()> {
+    agent.host.page.history.set_current(url, state);
+    let realm = agent.host.page.realm;
+    let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
+    let mut place = frame.place.clone();
+    let number = frame.number;
+    place.wanted.url = url.clone();
+    place.wanted.replace = replace;
+    place.state = state;
+    record(agent, number, place)
+}
+
+/// Has each frame show what it did at an entry of the page's history (§7.4.3), where that is another than it shows.
+#[unconfined]
+pub fn go_to(agent: &mut Agent<Window>, places: &[(u64, Place)], budget: u32) -> Completion<()> {
+    for (number, place) in places {
+        let Some(frame) = agent.host.frames.at(*number) else { continue };
+        let (realm, shown) = (frame.realm, frame.place.clone());
+        let mut place = place.clone();
+        place.wanted.replace = true;
+        if shown.document != place.document {
+            go(agent, *number, place, budget)?;
+            continue;
+        }
+        if shown.wanted.url.serialize(true) == place.wanted.url.serialize(true) && shown.state == place.state {
+            continue;
+        }
+        let (url, state) = (place.wanted.url.clone(), place.state);
+        if let Some(frame) = agent.host.frames.at_mut(*number) {
+            frame.place = place;
+        }
+        let before = enter(agent, realm)?;
+        let went = history::go_within(agent, &url, state, budget);
+        leave(agent, before)?;
+        went?;
+    }
+    Ok(())
 }
 
 /// Whether the element's `sandbox` attribute gives its document an opaque origin.
@@ -976,9 +1101,17 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
         let kept = agent.host.local(old).map_or(Vec::new(), |local| local.name.clone());
         open_window(agent, document, &made, Some(proxy), (parent, element), kept)?
     };
-    if let Some(frame) = agent.host.frames.at_mut(number) {
-        frame.realm = realm;
-        frame.initial = false;
+    let coming = match agent.host.frames.at_mut(number) {
+        Some(frame) => {
+            frame.realm = realm;
+            frame.initial = false;
+            frame.coming.take()
+        }
+        None => None,
+    };
+    // A document that a script wrote stands where the one before it did.
+    if let Some(place) = coming {
+        arrive(agent, number, realm, place)?;
     }
     agent.host.page.view.changed();
     let before = enter(agent, realm)?;
