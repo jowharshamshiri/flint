@@ -681,7 +681,7 @@ page's scripts. It keeps 118 interfaces:
   `KeyboardEvent`, `InputEvent` (without `dataTransfer` and target ranges), `SubmitEvent` and `FormDataEvent`.
 - Forms (F12): `HTMLFormElement`, `HTMLInputElement`, `HTMLTextAreaElement`, `HTMLSelectElement`, `HTMLOptionElement`,
   `HTMLOptGroupElement`, `HTMLButtonElement`, `HTMLLabelElement`, `HTMLFieldSetElement`, `HTMLLegendElement`, `ValidityState`,
-  `HTMLFormControlsCollection`, `HTMLOptionsCollection` and `RadioNodeList`. An `input` whose type F12 does not name (`date`,
+  `HTMLFormControlsCollection`, `HTMLOptionsCollection` and `RadioNodeList`, and the `Option` constructor. An `input` whose type F12 does not name (`date`,
   `range`, `color`, `file` and the like) is a text field, as the HTML Standard says of a type that is not implemented, but for
   `tel`, `url`, `image`, `reset` and `button`, which Flint has.
 - Geometry and scrolling (CSSOM View): `getBoundingClientRect`, `getClientRects`, the `client`, `offset` and `scroll` members,

@@ -29,6 +29,7 @@ two</textarea><input id=ro readonly value=fixed><input id=off disabled><input id
 <select id=ms multiple size=3><option id=o1>x<option id=o2 selected>y<option>z</select></form>
 <script>log('c', 'click', 'input', 'change'); log('r2', 'input', 'change'); log('s', 'input', 'change'); log('ms', 'change');
 window.stop = 0; $('c').addEventListener('click', e => { if (stop) { seen.push($('c').checked); e.preventDefault(); } });</script>""",
+    "/focus": HEAD + LOG + "<input id=a><input id=b autofocus accesskey=k><div id=i inert><button id=in>in</button></div>",
     "/valid": HEAD + LOG + """<form id=f action=/sent><input id=u name=u required><input id=e type=email name=e><input id=w name=w pattern="[a-z]{3}">
 <input id=n type=number name=n min=2 max=8 step=2 value=5><input id=url type=url><input id=len minlength=3><input type=checkbox id=c required>
 <select id=s required><option value="">pick<option>one</select><button id=go>Go</button></form>
@@ -142,8 +143,21 @@ def boxes(page):
               "a reset form is as its attributes say")
     page.same("() => [$('c').labels[0].id, $('l2').control.id, $('f').length, $('f').elements[0].id, $('c').form === $('f'), document.forms[0] === $('f')]",
               ["l", "r2", 6, "c", True, True], "labels, controls and forms know each other")
+    page.same("() => [$('f').s === $('s'), $('f')[0] === $('c'), 'g' in $('f'), $('f').g.length, $('s')[1].value, $('f') instanceof HTMLFormElement, "
+              "Object.keys($('f')).length, Object.prototype.toString.call($('f'))]", [True, True, True, 3, "G", True, 6, "[object HTMLFormElement]"],
+              "a form has its controls as properties, and a select its options")
+    page.same("() => { $('s')[4] = new Option('new', 'N', false, true); const r = [$('s').length, $('s').value]; $('s')[4] = null; r.push($('s').length); return r; }",
+              [5, "N", 4], "an option is put at an index, and taken away by null")
     page.same("() => { const o = document.createElement('option'); o.text = ' a  b '; $('s').add(o, 0); return [$('s').length, $('s').options[0].value, o.index, $('s').type]; }",
               [5, "a b", 0, "select-one"], "a select takes another option")
+
+
+def attributes(page):
+    page.flint.ask("navigate", url=page.origin + "/focus")
+    page.same("() => new Promise(r => requestAnimationFrame(() => r([document.activeElement.id, $('b').autofocus, $('b').accessKey])))", ["b", True, "k"],
+              "autofocus gives the focus")
+    check(page.click("#in") == "NOT_INTERACTABLE", "what is inert is NOT_INTERACTABLE")
+    page.same("() => { $('in').focus(); return [document.activeElement.id, $('i').inert]; }", ["b", True], "and takes no focus")
 
 
 def valid(page):
@@ -232,7 +246,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [editing, boxes, valid, submission, looks]:
+    for part in [editing, boxes, attributes, valid, submission, looks]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:
