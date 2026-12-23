@@ -124,9 +124,19 @@ const p = $('port'), from = i => [$(i).offsetTop, $(i).offsetLeft], before = [fr
 const after = [from('low'), from('stuck'), from('still'), getComputedStyle($('stuck')).top]; p.remove(); $('still').remove(); scrollTo(0, 0); return [before, after]; }""",
          [[[45, 5], [305, 5], [7, 0]], [[45, 5], [360, 50], [7, 0], "10px"]],
          "offsetTop and offsetLeft are of the place with nothing scrolled, and of where a sticky box is seen")
+    same("""() => { document.body.insertAdjacentHTML('beforeend', '<div id=back style="direction: rtl; width: 100px; height: 50px; overflow: auto; padding: 0 5px"><div id=wide style="width: 300px; height: 10px"></div></div>');
+const b = $('back'), at = x => { b.scrollLeft = x; return b.scrollLeft; }, r = [b.scrollWidth, at(50), at(-60), $('wide').offsetLeft, at(-1000), rect('wide')[0] - rect('back')[0]]; b.remove(); return r; }""",
+         [310, 0, -60, -205, -210, 5], "a box that runs right to left scrolls to the left of where it starts, and to its padding there")
+    same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=held style="position: sticky; top: 10px; display: block; height: 20px">');
+scrollTo(0, 500); $('held').focus(); const still = scrollY; $('held').scrollIntoView(); const start = scrollY; $('held').remove(); scrollTo(0, 0); return [still, start]; }""",
+         [500, 510], "a sticky box is scrolled to from where it is seen, no farther than it must")
     same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=line style="width: 50px" value="' + 'abcdefghij'.repeat(5) + '"><textarea id=area rows=2 cols=8>' + 'word '.repeat(20) + '</textarea>'); const l = $('line');
 l.scrollLeft = 10; const some = l.scrollLeft; l.scrollBy({ left: 5 }); const more = l.scrollLeft; l.scrollLeft = 1e6; const most = l.scrollLeft; l.scrollLeft = 0; l.focus(); l.setSelectionRange(0, 0); return [some, more, most > 200]; }""",
          [10, 15, True], "a text control scrolls its text")
+    same("""() => { document.body.insertAdjacentHTML('afterbegin', '<div id=flat style="width: 0; overflow: scroll"><div style="width: 100px"></div></div>'); const r = $('flat').scrollWidth; $('flat').remove(); return r; }""",
+         100, "a box without a height counts in what is scrolled across")
+    same("""() => { document.body.insertAdjacentHTML('afterbegin', '<p id=both style="font: 40px/1 monospace"><input value=x><textarea>x</textarea></p>'); const r = [...$('both').children].map(c => { c.style.cssText = 'height: 10px; padding: 5px; font: inherit; box-sizing: content-box'; return c.scrollHeight; }); $('both').remove(); return r; }""",
+         [20, 50], "an input does not scroll down, and a textarea does, to its padding")
     flint.ask("key", key="End")
     same("() => { const l = $('line'), end = l.scrollLeft; l.scrollLeft = 1e6; return [end > 200, l.scrollLeft - end < 3]; }", [True, True], "a key that moves the insertion point scrolls to it")
     flint.ask("key", key="Home")
