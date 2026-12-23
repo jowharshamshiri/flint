@@ -688,7 +688,7 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 142 cases give one to
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 153 cases give one to
 script alone, where that rule does not look: each is named by its id, with the property. In 12 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
@@ -696,6 +696,7 @@ aside. That a property is not supported is no reason by itself; the reason is th
 |---|---|---|
 | `overflow-clip-margin` | F10 overflow | A property of its own in CSS Overflow 3, not part of the overflow shorthand: how far past its box overflow: clip lets content paint. F10 asks for clipping and scrolling, which work without it. |
 | `overlay` | F10 positioned boxes | Whether an element is in the top layer (CSS Positioned Layout 4), which the profile leaves out. |
+| `frame-sizing` | F10 sizes; F14 | A frame as large as its document (CSS Sizing 4), with `requestResize()`, by which that asks for it. F10 sizes a frame as any replaced element. |
 | `white-space-collapse`, `text-wrap-mode`, `white-space-trim` | F10 text wrap | Parts of `white-space` in CSS Text 4 alone. The css crate takes `white-space` from CSS Text 3, where it is one property, and which gives all the wrapping and collapsing that F10 needs. |
 | `text-wrap`, `text-wrap-style` | F10 text wrap | How lines are balanced or evened (CSS Text 4), not whether text wraps, which white-space says. |
 | `wrap-inside` | F10 text wrap | Whether a line may break inside a box (CSS Text 4), which `white-space` says for its text. |
