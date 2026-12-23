@@ -722,8 +722,8 @@ breaks where blocks, `br` and rows are, and tabs between cells. Text that `::fir
 them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
-`setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer` and
-`runScripts` options, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+`setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
 `matchMedia`, `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
