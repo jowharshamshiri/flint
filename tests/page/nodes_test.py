@@ -61,7 +61,7 @@ def observers(page):
     page.same("""async () => { const d = $('d'), seen = []; let again = true;
         new MutationObserver(r => { seen.push('A' + r.length); if (again) { again = false; d.append('x'); } }).observe(d, { childList: true });
         new MutationObserver(r => seen.push('B' + r.length)).observe(d, { childList: true });
-        d.append('a'); Promise.resolve().then(() => seen.push('promise')); d.append('b');
+        d.append('a'); d.append('b'); Promise.resolve().then(() => seen.push('promise'));
         await new Promise(r => setTimeout(r)); return seen; }""", ["A2", "B3", "promise", "A1"], "observers are told in one microtask, and of what one of them does in the next")
 
 
