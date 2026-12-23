@@ -244,11 +244,25 @@ def looks(page):
     check(dark("#s") > 20, "a drop-down box shows its choice")
 
 
+def sizes(page):
+    """A control's width and height are auto, and its natural size is what that comes to; only then does it stretch or shrink."""
+    page.flint.ask("navigate", url=page.origin + "/edit")
+    page.run("""() => { document.body.style.cssText = 'margin: 0; font: 20px/30px monospace'; document.body.innerHTML = `<style>input, textarea, select, button { font: inherit; margin: 0; padding: 0; border: 0; box-sizing: border-box }
+.f { display: flex; width: 300px; height: 50px } .g { display: grid; width: 300px }</style><input id=a size=5><input id=b type=checkbox><textarea id=c rows=3 cols=4></textarea><select id=d size=3><option>x</select>
+<div class=f><input id=e type=radio><div style="width: 600px; flex: none"></div></div><div class=g><input id=f></div><div style="width: 300px"><button id=g style="display: block">xx</button></div>
+<div style="position: relative; width: 300px; height: 60px"><input id=h style="position: absolute; inset: 5px"></div><input id=i value=abc style="width: max-content"><button id=j style="display: table-cell">x</button><span id=zero>0</span>`; }""")
+    ch = page.run("() => zero.getBoundingClientRect().width")
+    page.same("() => Object.fromEntries([...'abcdefghij'].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return [i, [Math.round(r.width), Math.round(r.height)]]; }))",
+              {"a": [round(5 * ch), 30], "b": [13, 13], "c": [round(4 * ch), 90], "d": [round(ch), 90], "e": [13, 50], "f": [300, 30], "g": [round(2 * ch), 30],
+               "h": [290, 50], "i": [round(3 * ch), 30], "j": [round(ch), 30]}, "controls have their natural sizes, stretch, and shrink no further")
+    page.same("() => getComputedStyle(document.getElementById('j')).display", "table-cell", "and their computed display is as it was given")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [editing, boxes, attributes, valid, submission, looks]:
+    for part in [editing, boxes, attributes, valid, submission, looks, sizes]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:
