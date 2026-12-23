@@ -31,6 +31,17 @@ The build leaves the runtime in `bazel-bin/runtime/flint/`, whose `flint` runs `
 `run --config PATH`. [docs/interfaces.md](docs/interfaces.md) describes the commands, the configuration's schema and
 which requests the build answers.
 
+## Example
+
+[examples/greeting.py](examples/greeting.py) opens a page, fills in its form, waits for the answer and takes a picture. It
+needs Python's standard library only, and starts the page's server, [examples/fixture.py](examples/fixture.py), itself:
+
+```sh
+python3 examples/greeting.py bazel-bin/runtime/flint/flint
+```
+
+It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the picture in the current folder.
+
 ## Documentation
 
 | Document | What it holds |

@@ -1,6 +1,6 @@
 #!/bin/bash
-# Makes the TLS fixtures of flint's tests (§12 S03: an isolated fixture CA, used by tests and nowhere else). They are
-# committed, as tests run with no network and no OpenSSL tool; run this again only to replace them:
+# Makes the TLS fixtures of flint's tests and of its example, examples/ (§12 S03: an isolated fixture CA, used by these and
+# nowhere else). They are committed, as tests run with no network and no OpenSSL tool; run this again only to replace them:
 #   tests/fixtures/tls/make.sh
 # with an OpenSSL command-line tool on PATH. Every key here is a test fixture's and protects nothing.
 #

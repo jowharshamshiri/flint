@@ -7,12 +7,14 @@ The pages are served by this driver on loopback. FLINT is the launcher of a flin
 
 import base64
 import http.server
+import os
 import sys
 import tempfile
 import threading
 
-from commands_test import FAILURES, Flint, check, launcher_of
-from images_test import pixels
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from images_test import pixels  # noqa: E402
 
 PAGE = """<!doctype html><title>Scroll</title><style>
 body { margin: 0 } div { box-sizing: border-box }

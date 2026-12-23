@@ -8,13 +8,15 @@ flint_runtime folder.
 
 import base64
 import http.server
+import os
 import struct
 import sys
 import tempfile
 import threading
 import zlib
 
-from commands_test import FAILURES, Flint, check, launcher_of
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 
 NS = "xmlns='http://www.w3.org/2000/svg'"
 RED, GREEN, BLUE, WHITE = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)

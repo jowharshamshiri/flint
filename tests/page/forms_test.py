@@ -8,13 +8,15 @@ The pages are served by this driver on loopback, which also tells what a form se
 import base64
 import http.server
 import json
+import os
 import sys
 import tempfile
 import threading
 
-from commands_test import FAILURES, Flint, check, launcher_of
-from images_test import pixels
-from input_test import Page
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from images_test import pixels  # noqa: E402
+from input_test import Page  # noqa: E402
 
 HEAD = "<!doctype html><title>Form</title><style>body{margin:0}</style>"
 LOG = """<script>window.seen = []; const $ = id => document.getElementById(id);

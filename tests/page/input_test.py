@@ -6,12 +6,14 @@ The pages are served by this driver on loopback. FLINT is the launcher of a flin
 """
 
 import http.server
+import os
 import sys
 import tempfile
 import threading
 import time
 
-from commands_test import FAILURES, Flint, check, launcher_of
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 
 PAGES = {
     "/": """<!doctype html><title>Input</title><style>

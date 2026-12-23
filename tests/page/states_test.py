@@ -1,0 +1,319 @@
+"""The session's states, and that every command ends in time, through `flint run` (docs/specification.md §7, §8.2).
+
+    states_test.py FLINT
+
+Each method is asked in each state, and what it answers and the state it leaves are checked. Then each command is made to hang, by
+a server that does not answer, by a script without an end, and by a page worker, codec helper or network helper that is stopped
+(SIGSTOP), and has to end by its timeout + 250 ms. The pages are served by this driver on loopback. FLINT is the launcher of a
+flint_runtime folder.
+"""
+
+import http.server
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+
+PAGE = """<!doctype html><title>Page</title><style>body{margin:0}</style><input id=field value=v><p id=p>text</p>
+<a id=drop href=/drop>drop</a> <a id=never href=/never>never</a> <button id=loop onclick="for (;;) {}">loop</button><input id=loops>
+<script>document.getElementById('loops').addEventListener('keydown', () => { for (;;) {} });
+document.getElementById('loops').addEventListener('beforeinput', () => { for (;;) {} });</script>"""
+PAGES = {
+    "/": PAGE,
+    "/one": PAGE,
+    "/two": PAGE,
+    "/fragile": PAGE,
+    "/loop": "<!doctype html><script>for (;;) {}</script>",
+    "/jobs": "<!doctype html><script>(function again() { Promise.resolve().then(again); })()</script>",
+    "/image": "<!doctype html><img src=/never>",
+    "/part": None,
+}
+RELEASED = threading.Event()
+BROKEN = threading.Event()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/drop" or self.path == "/fragile" and BROKEN.is_set():
+            self.close_connection = True
+            return
+        if self.path == "/slow":
+            time.sleep(0.4)
+        if self.path == "/never":
+            RELEASED.wait()
+            return
+        body = PAGES.get(self.path, PAGE)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body) if body else 100000))
+        self.end_headers()
+        if body is None:
+            self.wfile.write(b"<p>part")
+            self.wfile.flush()
+            RELEASED.wait()
+            return
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class Session:
+    """A session of its own, brought into a state."""
+
+    def __init__(self, launcher, origin, state, timeout=5000):
+        self.folder = tempfile.TemporaryDirectory()
+        self.origin = origin
+        self.flint = Flint(launcher, [origin], self.folder.name, timeout)
+        if state == "Ready":
+            for path in ["/one", "/", "/two"]:
+                self.go(path)
+            self.flint.ask("back")
+        elif state == "Failed":
+            self.go("/")
+            self.go("/drop")
+
+    def go(self, path):
+        return self.flint.ask("navigate", url=self.origin + path)
+
+    def state(self):
+        return self.flint.ask("info")["state"]
+
+    def node(self, selector):
+        found = self.flint.ask("query", selector=selector)
+        return found["node"] if isinstance(found, dict) else {"generation": "1", "nodeId": "1"}
+
+    def child(self, name):
+        rows = subprocess.run(["ps", "-o", "pid=,comm=", "--ppid", str(self.flint.process.pid)], capture_output=True, text=True).stdout.split("\n")
+        return next(int(row.split()[0]) for row in rows if row.split()[1:] == [name[:15]])
+
+    def end(self):
+        self.flint.process.stdin.close()
+        status = self.flint.process.wait(timeout=10)
+        self.folder.cleanup()
+        return status
+
+
+def requests(session):
+    """Every method of the protocol, with parameters that it takes."""
+    node = session.node("#field")
+    return {
+        "info": {}, "navigate": {"url": session.origin + "/one"}, "back": {}, "forward": {}, "reload": {}, "viewport": {"width": 640, "height": 480},
+        "query": {"selector": "p"}, "queryAll": {"selector": "p"}, "text": {"node": node}, "attribute": {"node": node, "name": "id"},
+        "rect": {"node": node}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "scroll": {"x": 0, "y": 0},
+        "evaluate": {"source": "() => 1"}, "wait": {"selector": "p", "state": "attached"}, "screenshot": {}, "console": {}, "exportState": {},
+        "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "close": {},
+    }
+
+
+def table(launcher, origin):
+    methods = list(requests(Session(launcher, origin, "Idle")))
+    for state in ["Idle", "Failed", "Ready"]:
+        for method in methods:
+            session = Session(launcher, origin, state)
+            assert session.state() == state, state
+            if state == "Ready" and method == "type":
+                session.flint.ask("click", node=session.node("#field"))
+            answer = session.flint.ask(method, **requests(session)[method])
+            if method == "close":
+                check(answer == {} and session.flint.process.wait(timeout=10) == 0, f"{state}: close is answered, and ends flint", answer)
+                session.folder.cleanup()
+                continue
+            after = session.state()
+            wanted, then = dict, state
+            if state != "Ready":
+                if method in ("back", "forward"):
+                    wanted = "NO_HISTORY"
+                elif method == "navigate":
+                    then = "Ready"
+                elif method not in ("info", "viewport", "exportState", "importState"):
+                    wanted = "NO_DOCUMENT"
+            elif method == "importState":
+                wanted = "INVALID_REQUEST"
+            good = isinstance(answer, dict) if wanted is dict else answer == wanted
+            check(good and after == then, f"{state}: {method} is {'answered' if wanted is dict else wanted}, then {then}", (str(answer)[:100], after))
+            session.end()
+
+
+def transitions(launcher, origin):
+    for state in ["Idle", "Failed", "Ready"]:
+        session = Session(launcher, origin, state)
+        before = session.flint.ask("info")
+        denied = session.flint.ask("navigate", url="https://not-allowed.example/")
+        check(denied == "POLICY_DENIED" and session.flint.ask("info") == before, f"{state}: a navigation that is refused changes nothing", denied)
+        check(session.flint.ask("navigate", url="nothing") == "INVALID_REQUEST" and session.flint.ask("info") == before, f"{state}: nor one to no URL")
+        failed = session.go("/drop")
+        info = session.flint.ask("info")
+        check(failed == "NETWORK_ERROR" and (info["state"], info["url"], info["generation"]) == ("Failed", None, None),
+              f"{state}: a navigation that fails leaves Failed, with no document", (failed, info))
+        check(session.go("/")["status"] == 200 and session.state() == "Ready", "from which one that succeeds leaves Ready")
+        session.end()
+
+    # Loading: what the host sends meanwhile is read once the outstanding command has its answer.
+    for state in ["Idle", "Failed", "Ready"]:
+        session = Session(launcher, origin, state)
+        lines = [{"id": "a", "method": "navigate", "params": {"url": origin + "/slow"}}, {"id": "b", "method": "info", "params": {}},
+                 {"id": "c", "method": "navigate", "params": {"url": origin + "/drop"}}, {"id": "d", "method": "info", "params": {}},
+                 {"id": "e", "method": "close", "params": {}}, {"id": "f", "method": "info", "params": {}}]
+        session.flint.process.stdin.write("".join(json.dumps(line) + "\n" for line in lines).encode())
+        session.flint.process.stdin.flush()
+        answers = [json.loads(line) for line in session.flint.process.stdout]
+        check([(a["id"], a["ok"]) for a in answers] == [("a", True), ("b", True), ("c", False), ("d", True), ("e", True)]
+              and [answers[1]["result"]["state"], answers[3]["result"]["state"]] == ["Ready", "Failed"],
+              f"{state}: commands are served one at a time, and none after close", answers)
+        check(session.end() == 0, "and flint ends with 0")
+
+    for what, act in [("a link", lambda s: s.flint.ask("click", node=s.node("#drop"))),
+                      ("a script", lambda s: s.flint.ask("evaluate", source="() => { location.href = '/drop'; }"))]:
+        session = Session(launcher, origin, "Ready")
+        answer = act(session)
+        check(answer == "NETWORK_ERROR" and session.state() == "Failed", f"Ready: {what} to where the network fails leaves Failed", answer)
+        session.end()
+    for method in ["reload", "back", "forward"]:
+        session = Session(launcher, origin, "Ready")
+        for path in {"reload": ["/fragile"], "back": ["/fragile", "/"], "forward": ["/", "/fragile"]}[method]:
+            session.go(path)
+        if method == "forward":
+            session.flint.ask("back")
+        BROKEN.set()
+        answer = session.flint.ask(method)
+        BROKEN.clear()
+        check(answer == "NETWORK_ERROR" and session.state() == "Failed", f"Ready: {method} that fails leaves Failed", answer)
+        session.end()
+
+    session = Session(launcher, origin, "Ready")
+    threading.Timer(0.3, os.kill, [session.child("flint-worker"), signal.SIGKILL]).start()
+    answer = session.flint.ask("evaluate", source="() => new Promise(() => {})")
+    check(answer == "PROCESS_CRASH" and session.state() == "Failed", "Ready: a page worker that crashes leaves Failed", answer)
+    check(session.go("/")["status"] == 200 and session.state() == "Ready", "and a navigation has a new one")
+    os.kill(session.child("flint-worker"), signal.SIGKILL)
+    until = time.monotonic() + 3
+    while session.state() != "Failed" and time.monotonic() < until:
+        time.sleep(0.02)
+    check(session.state() == "Failed", "as one that crashes between commands does")
+    session.end()
+
+
+TIMEOUT = 1000
+
+
+def in_time(session, what, expected, method, limit=TIMEOUT, then="Failed", **params):
+    began = time.monotonic()
+    answer = session.flint.ask(method, **params)
+    took = (time.monotonic() - began) * 1000
+    after = session.state()
+    check(answer in expected and took <= limit + 250 and after == then, f"{what} ends in time: {' or '.join(expected)}, then {then}",
+          (str(answer)[:100], round(took), after))
+
+
+def watchdog(launcher, origin):
+    def ready():
+        return Session(launcher, origin, "Ready", TIMEOUT)
+
+    # A child that is stopped does nothing any more: only the supervisor ends the command.
+    methods = [m for m in requests(Session(launcher, origin, "Idle")) if m not in ("info", "navigate", "exportState", "importState", "close", "back", "forward", "reload")]
+    for method in methods:
+        session = ready()
+        params = requests(session)[method]
+        os.kill(session.child("flint-worker"), signal.SIGSTOP)
+        in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, **params)
+        check(session.go("/")["status"] == 200, "and a navigation goes on")
+        session.end()
+    session = ready()
+    os.kill(session.child("flint-worker"), signal.SIGSTOP)
+    in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, selector="p", state="attached", timeoutMs=300)
+    session.end()
+    for method, then in [("info", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
+        session = ready()
+        params = requests(session)[method]
+        os.kill(session.child("flint-worker"), signal.SIGSTOP)
+        began = time.monotonic()
+        answer = session.flint.ask(method, **params)
+        took = (time.monotonic() - began) * 1000
+        good = answer == "INVALID_REQUEST" if method == "importState" else isinstance(answer, dict)
+        check(good and took <= TIMEOUT + 250 and session.state() == then, f"{method} needs no answer of the page that is there", (str(answer)[:100], took))
+        session.end()
+    session = ready()
+    os.kill(session.child("flint-worker"), signal.SIGSTOP)
+    began = time.monotonic()
+    check(session.flint.close() == 0 and time.monotonic() - began < 2, "close ends a page worker that is stopped")
+    session.folder.cleanup()
+
+    session = ready()
+    session.flint.ask("screenshot")
+    os.kill(session.child("flint-codec"), signal.SIGSTOP)
+    in_time(session, "screenshot of a codec helper that is stopped", ["TIMEOUT"], "screenshot")
+    session.end()
+    for state in ["Idle", "Ready", "Failed"]:
+        session = Session(launcher, origin, state, TIMEOUT)
+        os.kill(session.child("flint-network"), signal.SIGSTOP)
+        in_time(session, f"{state}: navigate of a network helper that is stopped", ["TIMEOUT"], "navigate", url=origin + "/")
+        check(session.go("/")["status"] == 200, "and the next has a new one")
+        session.end()
+
+    # A server that does not answer, and scripts without an end.
+    for path, expected in [("/never", ["TIMEOUT"]), ("/part", ["TIMEOUT"]), ("/image", ["TIMEOUT"]), ("/jobs", ["TIMEOUT", "RESOURCE_LIMIT"])]:
+        for state in ["Idle", "Ready", "Failed"]:
+            session = Session(launcher, origin, state, TIMEOUT)
+            in_time(session, f"{state}: navigate to {path}", expected, "navigate", url=origin + path)
+            session.end()
+    session = ready()
+    in_time(session, "click on a link to a server that does not answer", ["TIMEOUT"], "click", node=session.node("#never"))
+    session.end()
+    session = ready()
+    in_time(session, "click whose handler has no end", ["TIMEOUT", "RESOURCE_LIMIT"], "click", node=session.node("#loop"))
+    session.end()
+    for method, params in [("key", {"key": "Home"}), ("type", {"text": "x"})]:
+        session = ready()
+        session.flint.ask("click", node=session.node("#loops"))
+        in_time(session, f"{method} whose handler has no end", ["TIMEOUT", "RESOURCE_LIMIT"], method, **params)
+        session.end()
+    for what, source in [("a promise that never settles", "() => new Promise(() => {})"), ("a function without an end", "() => { for (;;) {} }"),
+                         ("promise jobs without an end", "() => new Promise(() => { (function again() { Promise.resolve().then(again); })() })"),
+                         ("a navigation without an answer", "() => { location.href = '/never'; }"),
+                         ("a regular expression that backtracks", "() => /^(a+)+$/.test('a'.repeat(60) + 'b')"),
+                         ("a sort without an end", "() => [1, 2, 3].sort(() => { for (;;) {} })")]:
+        session = ready()
+        in_time(session, "evaluate of " + what, ["TIMEOUT", "RESOURCE_LIMIT"], "evaluate", source=source)
+        session.end()
+    session = ready()
+    in_time(session, "wait for what never comes", ["TIMEOUT"], "wait", then="Ready", selector="#none", state="attached")
+    session.end()
+
+    # A task of the page's own that has no end is stopped and told in the console (F06), and the page goes on.
+    session = ready()
+    arrived = session.go("/loop")
+    session.flint.ask("evaluate", source="() => { setTimeout(() => { for (;;) {} }, 50); }")
+    time.sleep(0.1)
+    in_time(session, "wait beside a timer that has no end", ["TIMEOUT"], "wait", limit=500, then="Ready", selector="#none", state="attached", timeoutMs=500)
+    told = [e["message"] for e in session.flint.ask("console")["entries"] if e["severity"] == "error"]
+    check(isinstance(arrived, dict) and told == [f"A {what} ran past the page's limit of steps and was stopped" for what in ("script", "task")], "a page's script and timer without an end are stopped, and told", (arrived, told))
+    session.end()
+
+
+def main():
+    launcher = launcher_of(sys.argv[1])
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in [table, transitions, watchdog]:
+        try:
+            part(launcher, origin)
+        except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:
+            check(False, f"{part.__name__} went to its end", repr(error))
+    RELEASED.set()
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
