@@ -75,19 +75,31 @@ which this is.
 
 What a valid request gets depends on the session's state (`crates/supervisor/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
-`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). `click`, `type`, `key` and `scroll` answer
-`UNSUPPORTED` in Ready until input is part of the build.
+`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). `type` answers `UNSUPPORTED` in Ready until form
+controls are part of the build.
 
 ### Reading a page
 
 | Method | Answers | and an error |
 |---|---|---|
 | `query`, `queryAll` | the handle of the first match or null; every match in document order | `INVALID_SELECTOR`; over 1000 matches `RESOURCE_LIMIT` |
-| `text`, `attribute`, `rect` | the textContent; the value or null; the rectangle around the element's boxes through its transforms, or null without a box | `STALE_NODE` for a node of a retired document, or one that is gone |
+| `text`, `attribute`, `rect` | the textContent; the value or null; the rectangle around the element's boxes in the viewport, through its transforms, or null without a box | `STALE_NODE` for a node of a retired document, or one that is gone |
 | `wait` | the first match once it is attached, visible or hidden (null where nothing matches `hidden`) | `INVALID_SELECTOR`; `TIMEOUT` by `timeoutMs`, which leaves the page as it is |
 | `evaluate` | the function's value, awaited if it is a promise. As JSON.stringify writes it: an undefined member is left out, an undefined element is null, and `toJSON` is called | `JS_EXCEPTION` with what was thrown, or for a source that is no function; `SERIALIZATION` for a function, symbol, BigInt, cycle or number that is not finite; over 1 MiB `RESOURCE_LIMIT`. A script that runs past a limit, or a promise that is not settled by the timeout, ends the page (Failed) |
 | `console` | the session's last 128 entries, those of its earlier documents among them | |
 | `screenshot` | the viewport, or with `fullPage` the page from its top | a page over 1920 × 4096, or a PNG over 11 MiB, `RESOURCE_LIMIT` |
+
+### Acting on a page
+
+| Method | Does | and an error |
+|---|---|---|
+| `click` | scrolls the element into view, moves the pointer to its center, presses and releases, with the pointer, mouse, focus and `click` events of a user's click, and activates what a click there activates: a link, or a `summary` | `NOT_INTERACTABLE` for an element that is hidden, has no box, is disabled, or is covered by another at its center; `STALE_NODE` |
+| `key` | fires `keydown`, `keypress` for Enter, and `keyup` at the focused element, or the body, and does what the key does unless `keydown` was canceled: Tab moves the focus, Enter activates, the arrows, Home and End scroll the page | |
+| `scroll` | scrolls the page, as far as there is content, and answers where it is | |
+
+A command that makes the page navigate is answered once the new document has loaded, or with what the navigation failed with. One
+page is all there is, so a link goes there whatever its `target` names, and one with `download` nowhere. A page that navigates
+between commands is followed too; `info` tells where it is, and the console what refused it.
 
 ### Navigation and state
 
@@ -95,8 +107,11 @@ Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a doc
 (`crates/supervisor/src/broker.rt`), following up to 10 redirects. Once all of the document has arrived it goes to a fresh
 worker, a new generation; it is committed, with a history entry and Ready, once the page has loaded as far as `wait` says.
 `load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
-policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. `back` and `forward` reload the history
-entry before or after (`NO_HISTORY` at either end), and `reload` the current one, each as a new generation.
+policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. `back` and `forward` go to the history
+entry before or after (`NO_HISTORY` at either end), and `reload` loads the current one again. An entry of the page's own document, as
+`pushState` and fragments make, keeps the document and its generation; any other is loaded again as a new one, with the state
+that the entry has and scrolled as it was, unless the page restores that itself. A page that asks for another document as it
+loads is followed, at most 20 times for a command.
 
 | A navigation | is answered | and the session |
 |---|---|---|
@@ -153,11 +168,13 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | Payload | Reply result |
 |---|---|
 | `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` | `{"width":W,"height":H}` |
-| `{"open":{"url","status","headers","start","cookies","stored"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store |
+| `{"open":{"url","status","headers","start","cookies","stored","before","after","state"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, and `state` is the JSON of the state that its entry has, or null |
 | `{"store":{"storage","entries","eof"}}` | `{}`: more of the origin's localStorage or sessionStorage, before the document |
 | `{"feed":{"bytes","eof"}}` | `{}`: more of the document |
 | `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far |
-| `{"command":{"method","params"}}` for a method that reads the page | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
+| `{"command":{"method","params"}}` for a method of §8.2's that the page answers | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
+| `{"command":{"method":"traverse","params":{"back":BOOL}}}` | `{}`: the page goes to the entry of its own document before or after the current one |
+| `{"command":{"method":"restore","params":{"x":N,"y":N}}}` | `{}`: the page is scrolled there, in 1/64 of a CSS pixel, unless its `scrollRestoration` is `manual` |
 | `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","socket","openRoot"}`, each a system call's answer |
 
 The supervisor sends a viewport command when a worker starts, so the worker knows its surface before the ready line. The page's
@@ -166,6 +183,16 @@ event loop runs between requests and while one waits.
 The page works on a copy of its origin's storage and its host's cookies, and the worker tells each write of its scripts in a
 `storageWrite` frame before it answers the request that made them write. The supervisor applies it to the document's own origin,
 so a later document, a request and `exportState` have it. An HttpOnly cookie is in the copy without its value.
+
+What the page tells of its history, or asks of the session, are `request` frames of the worker's, which have no reply and also come
+before the answer to what caused them. One of another origin than the document's, or none of these, ends the worker.
+
+| Payload | Means |
+|---|---|
+| `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel |
+| `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
+| `{"moved":{"delta":N}}` | the page went to another entry of its document |
+| `{"navigate":{"url","replace"}}`, `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
 
 ### A page's requests and jobs
 
@@ -288,7 +315,7 @@ Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:
 | `cookie` | `Jar {new, from_parts, set(url, header, now, context) -> Outcome, header(url, now, context), purge}`, `Cookie`, `Context {http, same_site, top_level, safe_method}`, `Outcome {Stored, Ignored, Full}`, `SameSite`, `parse_date`; `MAX_COOKIES` (300), `MAX_NAME_VALUE` (4096), `MAX_AGE` (400 days) |
 | `site` | `suffix_labels`, `is_public_suffix`, `registrable`, `site`, `same_site` over the frozen Public Suffix List (`suffixes.rt`, generated by `tables/generate.py`) |
 | `storage` | `Storage {get, set, remove, clear, fill, length, key, area_size, clear_area}`, `Area {Local, Session}`, `Refusal`; `ORIGIN_QUOTA` (5 MiB), `TOTAL_QUOTA` (16 MiB) |
-| `history` | `History {push, replace, back, forward, current, scroll}`, `Entry`; `MAX_ENTRIES` (100) |
+| `history` | `History {push, replace, back, forward, at, current, scroll}`, `Entry`, with the generation of the document that it is of; `MAX_ENTRIES` (100) |
 | `snapshot` | `export(jar, storage) -> Vec<u8>`; `import(document, source, node, allowed, session_size, now) -> Result<(Jar, Storage), Problem>` |
 
 Tests: `//crates/session:session_test`, `//crates/session:suffix_tables_test`; through `flint run`,
@@ -504,7 +531,8 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `files` | `member`, `blob_of(agent, value)`, `blob_object`, `entry_value(agent, handle, index, budget)`, `fulfilled(agent, value)`: Blob, File, FormData and blob URLs as scripts see them |
 | `geometry` | `member`: the geometry and scrolling members of CSSOM View, and DOMRect; `scroll(agent, element, to, by)`, `into_view`, `run_steps` (the `resize`, `scroll` and `scrollend` events of a frame), `element_at(host, x, y)`, `bounding_rect`, `mouse_place` |
 | `headers` | `List {new, contains, get, get_decode_split, append, delete, set, combine, sort_and_combine}`, `decode_split`, `normalize`, `is_name`, `is_value`, `extract_mime_type`, `extract_token_list -> Extracted`, `extract_seconds`, `parse_range`; the method rules (`is_cors_safelisted_method`, `is_forbidden_method`, `normalize_method`); and the guards (`is_forbidden_request_header`, `is_forbidden_response_header_name`, `is_cors_safelisted_request_header`, `cors_unsafe_request_header_names`, `is_no_cors_safelisted_request_header`, `is_cors_safelisted_response_header_name` and the rest); `Headers {new(Guard), append, delete, get, get_set_cookie, has, set, pairs}` with `Guard` and `Thrown`: Fetch's header lists (§2.2.2) and Headers objects (§5.1) |
-| `history` | `History {new(url, before, after), take_navigations -> Vec<Navigation>}`, `Navigation` (`To {url, replace}`, `Reload`, `Traverse(delta)`), `member`, `run_task`, `OWN_TASK`: location and history: what keeps the document is done here (fragments, pushState, going back, with popstate and hashchange), and what leaves it is given to the page's host (HTML §7.2, §7.4) |
+| `history` | `History {new(url, before, after), set_place, take_changes -> Vec<Change>, take_navigations -> Vec<Navigation>}`, `navigate`, `traverse`, `restore_state`, `Navigation` (`To {url, replace}`, `Reload`, `Traverse(delta)`), `member`, `run_task`, `OWN_TASK`: location and history: what keeps the document is done here (fragments, pushState, going back, with popstate and hashchange), and what leaves it is given to the page's host (HTML §7.2, §7.4) |
+| `input` | `click(agent, element)`, `press(agent, key)`: the operator's pointer and keyboard; `Input`, `state(host)`: what has the pointer and the focus, for selectors; `activated_by`, `activate`: what a click activates and what that does; `show_fragment`; `member`: `focus`, `blur`, `click`, `tabIndex`, `activeElement` |
 | `html_api` | `Implementations`, `without_node`, `of_node`: what Document, DOMImplementation and HTML's elements add to the node tree's members |
 | `hyperlink` | `member(agent, id, element, arguments, budget)`: the parts of the URL of an `a` or `area` element (HTML §4.6.3) |
 | `importmap` | `parse(units, base) -> Result<ImportMap, Error>`, `empty`, `merge(old, new, resolved)`, `resolve(map, base, specifier, resolved) -> Result<Url, Error>`, `resolve_url_like`, `integrity`, `Resolution`: import maps (HTML §8.1.5.3) |
