@@ -303,7 +303,7 @@ cases, the lifecycle's signals, and isolation).
 
 ## The `automation` crate
 
-Commands as data (§6, §8.2), over `wire` alone: it reads no pipe and no clock. The supervisor and the worker both write and read
+`crates/automation` is `#![total]` and [proved](trust-register.md#what-proved-means): commands as data (§6, §8.2), over `wire` alone. It reads no pipe and no clock. The supervisor and the worker both write and read
 their messages with it, so each text has one definition.
 
 | Module | Gives |
