@@ -14,6 +14,8 @@ click, keys and simple pointer and key actions, this does with Flint's commands.
 
     WPT_ONLY   runs only the cases whose id starts with one of these prefixes, separated by spaces: for development, and never a
                pass of the gate
+    WPT_LIST   a file of case ids, a line each: runs only those, likewise
+    WPT_LIMIT  the most seconds that a case has, for development
     WPT_JOBS   how many cases run at a time (2)
     WPT_OUT    a file for the whole report, as JSON; beside it, the same name with .lines has each verdict as it comes, a line each
 """
@@ -309,6 +311,11 @@ def main(argv):
     only = os.environ.get("WPT_ONLY", "").split()
     if only:
         cases = [case for case in cases if case["id"].startswith(tuple(only))]
+    if os.environ.get("WPT_LIST"):
+        with open(os.environ["WPT_LIST"], encoding="utf-8") as source:
+            only = source.read().split()
+        cases = [case for case in cases if case["id"] in set(only)]
+    longest = float(os.environ.get("WPT_LIMIT", "60"))
     if not cases:
         sys.exit("no case was chosen")
     folder = tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
@@ -337,7 +344,7 @@ def main(argv):
             raise
 
     def run(case):
-        began, session, limit = time.monotonic(), None, LIMIT[is_long(root, case["id"])]
+        began, session, limit = time.monotonic(), None, min(longest, LIMIT[is_long(root, case["id"])])
         console = []
         try:
             url = gate.url(case["id"], item, server.ports)
@@ -401,7 +408,7 @@ def main(argv):
         print(f"FAIL {verdict['id']}: {harness['status']} {(harness['message'] or '')[:200]}")
         for failure in verdict["failures"][:20]:
             print(f"     {failure['status']} {failure['name']}: {(failure['message'] or '')[:200]}")
-    print(f"{passed} of {len(verdicts)} cases pass" + (" (a selection, not the gate)" if only else ""))
+    print(f"{passed} of {len(verdicts)} cases pass" + (" (a selection, not the gate)" if only or longest < 60 else ""))
     shutil.rmtree(folder)
     sys.exit(0 if passed == len(verdicts) else 1)
 

@@ -9,6 +9,7 @@
 
 use crate::collections::{self, List};
 use crate::exception;
+use crate::geometry;
 use crate::input;
 use crate::interfaces::*;
 use crate::nodes::{self, done, node_of};
@@ -21,11 +22,13 @@ use crate::window::{Window, text};
 use css::computed::{self, NoLayout, Style};
 use css::decl::Block;
 use css::document::{Computer, style_attribute};
+use css::media::MediaList;
 use css::parse::Stream;
 use css::props::{self, Specified};
-use css::selector::PseudoElement;
+use css::selector::{self, PseudoElement};
 use css::sheet::{self, Rule, Sheet};
 use css::shorthand::SHORTHANDS;
+use css::supports;
 use css::text::{self as csstext, Num, Text};
 use css::token::Kind;
 use css::values::Cv;
@@ -763,7 +766,12 @@ fn value_of(agent: &mut Agent<Window>, of: Declarations, property: &[u32]) -> Co
             pay(agent)?;
             let wanted = if props::is_custom(property) { property.to_vec() } else { csstext::lowercase(property) };
             match done!(agent, computed_style(&mut agent.host, element, pseudo)) {
-                Some(style) => computed::resolved_by_name(&style, &wanted, &NoLayout),
+                Some(style) => if pseudo.is_none() && computed::may_be_used(&wanted) {
+                    let used = geometry::used_values(agent, element)?;
+                    computed::resolved_by_name(&style, &wanted, &used)
+                } else {
+                    computed::resolved_by_name(&style, &wanted, &NoLayout)
+                },
                 None => Vec::new(),
             }
         }
@@ -1043,13 +1051,16 @@ fn adopt_steps(agent: &mut Agent<Window>, document: NodeId, given: Value, budget
     Ok(Value::Undefined)
 }
 
-/// The interface of a rule. The profile gives one of their own to style and `@import` rules, and CSSGroupingRule to those that
-/// hold others.
+/// The interface of a rule: CSSRule itself for those that the profile gives none of their own.
 fn interface_of(rule: &Rule) -> u8 {
     match rule {
         Rule::Style { .. } => I_CSS_STYLE_RULE,
         Rule::Import { .. } => I_CSS_IMPORT_RULE,
-        Rule::Media { .. } | Rule::Supports { .. } | Rule::LayerBlock { .. } => I_CSS_GROUPING_RULE,
+        Rule::Media { .. } => I_CSS_MEDIA_RULE,
+        Rule::Supports { .. } => I_CSS_SUPPORTS_RULE,
+        Rule::LayerBlock { .. } => I_CSS_LAYER_BLOCK_RULE,
+        Rule::LayerStatement { .. } => I_CSS_LAYER_STATEMENT_RULE,
+        Rule::Namespace { .. } => I_CSS_NAMESPACE_RULE,
         _ => I_CSS_RULE,
     }
 }
@@ -1213,6 +1224,7 @@ fn sheet_member(agent: &mut Agent<Window>, id: u32, number: u64, arguments: &[Va
                 None => Ok(Value::Null),
             }
         }
+        STYLE_SHEET_MEDIA => collections::list(agent, List::Media(number, None)),
         STYLE_SHEET_DISABLED => Ok(Value::Boolean(disabled)),
         SET_STYLE_SHEET_DISABLED => {
             let given = js::convert::to_boolean(&agent.heap, argument(arguments, 0));
@@ -1271,6 +1283,42 @@ fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arg
             }
             _ => Err(Abrupt::Defect),
         },
+        CSS_IMPORT_RULE_MEDIA | CSS_MEDIA_RULE_MEDIA => collections::list(agent, List::Media(number, Some(rule))),
+        CSS_IMPORT_RULE_LAYER_NAME | CSS_IMPORT_RULE_SUPPORTS_TEXT | CSS_LAYER_BLOCK_RULE_NAME | CSS_NAMESPACE_RULE_NAMESPACE_URI
+        | CSS_NAMESPACE_RULE_PREFIX | CSS_CONDITION_RULE_CONDITION_TEXT => {
+            let written: Option<Text> = match (id, kept) {
+                (CSS_IMPORT_RULE_LAYER_NAME, Rule::Import { layer, .. }) => layer.clone().map(|name| name.unwrap_or(Vec::new())),
+                (CSS_IMPORT_RULE_SUPPORTS_TEXT, Rule::Import { supports, .. }) => supports.as_ref().map(|condition| condition.0.clone()),
+                (CSS_LAYER_BLOCK_RULE_NAME, Rule::LayerBlock { name, .. }) => Some(name.clone().unwrap_or(Vec::new())),
+                (CSS_NAMESPACE_RULE_NAMESPACE_URI, Rule::Namespace { url, .. }) => Some(url.clone()),
+                (CSS_NAMESPACE_RULE_PREFIX, Rule::Namespace { prefix, .. }) => Some(prefix.clone().unwrap_or(Vec::new())),
+                (CSS_CONDITION_RULE_CONDITION_TEXT, Rule::Media { media, .. }) => Some(media.serialize()),
+                (CSS_CONDITION_RULE_CONDITION_TEXT, Rule::Supports { condition, .. }) => Some(condition.clone()),
+                _ => return Err(Abrupt::Defect),
+            };
+            match written {
+                Some(written) => agent.string(&csstext::to_dom(&written)),
+                None => Ok(Value::Null),
+            }
+        }
+        CSS_LAYER_STATEMENT_RULE_NAME_LIST => {
+            let Rule::LayerStatement { names } = kept else { return Err(Abrupt::Defect) };
+            let written: Vec<Vec<u16>> = names.iter().map(|name| csstext::to_dom(name)).collect();
+            let base = agent.roots.len();
+            for name in &written {
+                let value = agent.string(name)?;
+                agent.roots.push(value);
+            }
+            let values: Vec<Value> = agent.roots[base..].to_vec();
+            let list = frozen(agent, &values, budget);
+            agent.roots.truncate(base);
+            list
+        }
+        CSS_MEDIA_RULE_MATCHES | CSS_SUPPORTS_RULE_MATCHES => match kept {
+            Rule::Media { media, .. } => Ok(Value::Boolean(media.matches(&resources::environment(&agent.host)))),
+            Rule::Supports { matches, .. } => Ok(Value::Boolean(*matches)),
+            _ => Err(Abrupt::Defect),
+        },
         CSS_IMPORT_RULE_STYLE_SHEET => match entry.imports.get(&rule).copied() {
             Some(imported) => sheet_object(agent, imported),
             None => Ok(Value::Null),
@@ -1293,11 +1341,111 @@ fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arg
     }
 }
 
+/// The functions of the CSS namespace: `escape` (CSSOM §8.1) and `supports` (CSS Conditional 3 §6), of a property and a value or of a
+/// condition.
+#[unconfined]
+fn namespace_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let first = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
+    if id == CSS_ESCAPE {
+        let mut out: Text = Vec::new();
+        selector::write_ident(&mut out, &first);
+        return agent.string(&csstext::to_dom(&out));
+    }
+    if arguments.len() < 2 {
+        return Ok(Value::Boolean(supports::supports_condition(&first)));
+    }
+    let value = csstext::from_dom(&text(agent, argument(arguments, 1), budget)?);
+    let property = if props::is_custom(&first) { first } else { csstext::lowercase(&first) };
+    Ok(Value::Boolean(supports::supports_property(&property, &value)))
+}
+
+/// The media queries of a sheet, or of a rule of it.
+fn media_of(styles: &Styles, number: u64, rule: Option<usize>) -> Option<&MediaList> {
+    let sheet = &styles.get(number)?.sheet;
+    match rule {
+        None => Some(&sheet.media),
+        Some(rule) => match sheet.rules.get(rule)? {
+            Rule::Media { media, .. } | Rule::Import { media, .. } => Some(media),
+            _ => None,
+        },
+    }
+}
+
+/// The queries of a MediaList, each as it is written.
+pub fn media_items(agent: &Agent<Window>, number: u64, rule: Option<usize>) -> Vec<Vec<u16>> {
+    match media_of(&agent.host.styles, number, rule) {
+        Some(media) => media.items().iter().map(|query| csstext::to_dom(query)).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Puts other queries in place of a sheet's or a rule's.
+fn put_media(styles: &mut Styles, number: u64, rule: Option<usize>, given: MediaList) {
+    let Some(entry) = styles.sheets.get_mut(&number) else { return };
+    match rule {
+        None => entry.sheet.media = given,
+        Some(rule) => if let Some(Rule::Media { media, .. } | Rule::Import { media, .. }) = entry.sheet.rules.get_mut(rule) {
+            *media = given;
+        },
+    }
+    styles.sheets_changed = true;
+}
+
+/// The members of MediaList but its items (CSSOM §4.4).
+#[unconfined]
+pub fn media_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: Option<usize>, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let kept: Vec<Text> = match media_of(&agent.host.styles, number, rule) {
+        Some(media) => if id == MEDIA_LIST_MEDIA_TEXT || id == MEDIA_LIST_TO_STRING {
+            let written = media.serialize();
+            return agent.string(&csstext::to_dom(&written));
+        } else {
+            media.items()
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    if id == SET_MEDIA_LIST_MEDIA_TEXT {
+        let given = nullable(agent, argument(arguments, 0), budget)?;
+        put_media(&mut agent.host.styles, number, rule, MediaList::parse_text(&given));
+        return Ok(Value::Undefined);
+    }
+    let given = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
+    let parsed = MediaList::parse_text(&given).items();
+    // What is no one media query changes nothing.
+    if parsed.len() != 1 {
+        return Ok(Value::Undefined);
+    }
+    let there = kept.contains(&parsed[0]);
+    let mut queries: Vec<Text> = kept;
+    if id == MEDIA_LIST_APPEND_MEDIUM {
+        if there {
+            return Ok(Value::Undefined);
+        }
+        queries.push(parsed[0].clone());
+    } else {
+        if !there {
+            return Err(exception::throw(agent, b"NotFoundError", b"The list has no such media query"));
+        }
+        queries.retain(|query| *query != parsed[0]);
+    }
+    let mut written: Text = Vec::new();
+    for query in &queries {
+        if written.len() > 0 {
+            csstext::push_ascii(&mut written, b", ");
+        }
+        written.extend_from_slice(query);
+    }
+    put_media(&mut agent.host.styles, number, rule, MediaList::parse_text(&written));
+    Ok(Value::Undefined)
+}
+
 /// The members of a sheet or a rule; None if `this` is neither.
 #[unconfined]
 pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
     if id == WINDOW_GET_COMPUTED_STYLE {
         return Ok(Some(get_computed_style(agent, arguments, budget)?));
+    }
+    if id == CSS_ESCAPE || id == CSS_SUPPORTS {
+        return Ok(Some(namespace_member(agent, id, arguments, budget)?));
     }
     let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
     if !is_styles(class) {

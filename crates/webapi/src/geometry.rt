@@ -11,6 +11,9 @@ use crate::nodes::{done, object};
 use crate::things::{self, Thing};
 use crate::view::{self, Rendered};
 use crate::window::{Window, text};
+use css::computed::Used;
+use css::props;
+use css::text::Num;
 use dom::events::Target;
 use dom::name;
 use dom::node::NodeId;
@@ -22,7 +25,9 @@ use js::object::Kind;
 use js::property::Property;
 use js::realm::Intrinsic;
 use js::value::{Value, from_i64, is_finite};
+use layout::block::positioned_cb;
 use layout::geom::Rect;
+use layout::scroll::is_scroll_container;
 use layout::style::{Display, Position};
 use layout::tree::{Content, Tree};
 use std::vec::Vec;
@@ -79,6 +84,112 @@ pub fn box_of(tree: &Tree, element: NodeId) -> Option<usize> {
         id = id.saturating_add(1);
     }
     None
+}
+
+/// The used values of an element's box, in CSS pixels, for the properties that resolve to them (CSSOM §9).
+#[derive(Drop)]
+pub struct Shown {
+    values: Vec<(usize, Num)>,
+}
+
+impl Used for Shown {
+    fn used(&self, id: usize) -> Option<Num> {
+        for &(property, value) in &self.values {
+            if property == id {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
+const SIDES: [&[u8]; 4] = [b"top", b"right", b"bottom", b"left"];
+
+/// The used values of the box that an element makes; none for one that makes no box.
+#[unconfined]
+pub fn used_values(agent: &mut Agent<Window>, element: NodeId) -> Completion<Shown> {
+    let mut shown = Shown { values: Vec::new() };
+    if !laid_out(agent)? {
+        return Ok(shown);
+    }
+    let Some(rendered) = agent.host.view.rendered() else { return Ok(shown) };
+    let Some(id) = box_of(&rendered.tree, element) else { return Ok(shown) };
+    let (Some(found), Some(geometry)) = (rendered.tree.get(id), rendered.layout.geometry.get(id)) else { return Ok(shown) };
+    let mut put = |name: &[u8], units: i32| shown.values.push((props::id_of(name), Num::ratio(units as i64, UNITS)));
+    // The width and height do not apply to an inline box that nothing replaces (CSS 2 §10.2).
+    if geometry.placed && !matches!(found.style.display, Display::Inline) {
+        let sized = if found.style.border_box_sizing { geometry.border_box } else { geometry.content_box() };
+        put(b"width", sized.x1.saturating_sub(sized.x0));
+        put(b"height", sized.y1.saturating_sub(sized.y0));
+    }
+    for (side, name) in SIDES.iter().enumerate() {
+        let mut margin = b"margin-".to_vec();
+        margin.extend_from_slice(name);
+        put(&margin, geometry.margin[side]);
+        let mut padding = b"padding-".to_vec();
+        padding.extend_from_slice(name);
+        put(&padding, geometry.padding[side]);
+    }
+    let inset = &found.style.inset;
+    let size = |rect: Rect| (rect.x1.saturating_sub(rect.x0), rect.y1.saturating_sub(rect.y0));
+    match found.style.position {
+        Position::Static => {}
+        Position::Relative | Position::Sticky => {
+            // Percentages are of the containing block's content box, or of what a sticky box is held in.
+            let sticky = matches!(found.style.position, Position::Sticky);
+            let mut around = rendered.tree.parent_of(id);
+            for _ in 0..rendered.tree.boxes.len() {
+                let Some(outer) = around.and_then(|outer| rendered.tree.get(outer)) else { break };
+                let holds = if sticky { is_scroll_container(&outer.style) } else { !matches!(outer.style.display, Display::Inline) };
+                if holds {
+                    break;
+                }
+                around = around.and_then(|outer| rendered.tree.parent_of(outer));
+            }
+            let (width, height) = match around.and_then(|outer| rendered.layout.geometry.get(outer)) {
+                Some(outer) => size(if sticky { outer.padding_box() } else { outer.content_box() }),
+                None => size(rendered.layout.viewport),
+            };
+            let height = match around.and_then(|outer| rendered.tree.get(outer)) {
+                // A percentage of a height that comes from the content is auto (CSS 2 §9.3.2).
+                Some(outer) if !sticky && outer.style.height.is_auto() => None,
+                _ => Some(height),
+            };
+            for (side, name) in SIDES.iter().enumerate() {
+                let basis = if side % 2 == 0 { height } else { Some(width) };
+                match (inset[side].resolve(basis), inset[(side + 2) % 4].resolve(basis)) {
+                    (Some(own), _) => put(name, own),
+                    (None, Some(other)) if !sticky => put(name, other.saturating_neg()),
+                    (None, None) if !sticky => put(name, 0),
+                    _ => {}
+                }
+            }
+        }
+        Position::Absolute | Position::Fixed => if geometry.placed {
+            let port = match positioned_cb(&rendered.tree, id).and_then(|outer| rendered.layout.geometry.get(outer)) {
+                Some(outer) => outer.padding_box(),
+                None => if matches!(found.style.position, Position::Fixed) {
+                    rendered.layout.viewport
+                } else {
+                    let (width, height) = size(rendered.layout.viewport);
+                    Rect { x0: 0, y0: 0, x1: width, y1: height }
+                },
+            };
+            let (width, height) = size(port);
+            let own = geometry.border_box;
+            let margin = &geometry.margin;
+            let away = [
+                own.y0.saturating_sub(margin[0]).saturating_sub(port.y0),
+                port.x1.saturating_sub(own.x1.saturating_add(margin[1])),
+                port.y1.saturating_sub(own.y1.saturating_add(margin[2])),
+                own.x0.saturating_sub(margin[3]).saturating_sub(port.x0),
+            ];
+            for (side, name) in SIDES.iter().enumerate() {
+                put(name, inset[side].resolve(Some(if side % 2 == 0 { height } else { width })).unwrap_or(away[side]));
+            }
+        },
+    }
+    Ok(shown)
 }
 
 /// Whether an element is the page's document element, which stands for the viewport (the body does in quirks mode).
@@ -476,29 +587,41 @@ pub fn run_steps(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
 
 // ---- The element at a point
 
-/// The topmost element at a point of the viewport, in layout units; None outside it, or where there is only the canvas.
+/// The elements at a point of the viewport, in layout units, the topmost first: each that made a box there, or that is around one
+/// for text and for what is generated.
 #[unconfined]
-pub fn element_at(host: &mut Window, x: i32, y: i32) -> Option<NodeId> {
+fn elements_at(host: &mut Window, x: i32, y: i32) -> Vec<NodeId> {
     let (dx, dy) = host.view.position();
-    let id = host.view.hit(x.saturating_add(dx), y.saturating_add(dy))?;
-    let rendered = host.view.rendered()?;
-    // The element that made the box, or the one around it for text and for what is generated.
-    let mut at = Some(id);
-    for _ in 0..rendered.tree.boxes.len() {
-        let found = rendered.tree.get(at?)?;
-        if let Some(node) = found.node {
-            if host.nodes.dom.node(node).ok()?.is_element() {
-                return Some(node);
+    let mut out: Vec<NodeId> = Vec::new();
+    let boxes = host.view.hits(x.saturating_add(dx), y.saturating_add(dy));
+    let Some(rendered) = host.view.rendered() else { return out };
+    for &id in boxes.iter().rev() {
+        let mut at = Some(id);
+        for _ in 0..rendered.tree.boxes.len() {
+            let Some(found) = at.and_then(|id| rendered.tree.get(id)) else { break };
+            if let Some(node) = found.node {
+                if host.nodes.dom.node(node).map_or(false, |kept| kept.is_element()) {
+                    if !out.contains(&node) {
+                        out.push(node);
+                    }
+                    break;
+                }
             }
+            at = found.parent;
         }
-        at = found.parent;
     }
-    None
+    out
 }
 
-/// `elementFromPoint` (§5).
+/// The topmost element at a point of the viewport, in layout units.
 #[unconfined]
-fn element_from_point(agent: &mut Agent<Window>, document: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+pub fn element_at(host: &mut Window, x: i32, y: i32) -> Option<NodeId> {
+    elements_at(host, x, y).first().copied()
+}
+
+/// `elementFromPoint` and `elementsFromPoint` (§5).
+#[unconfined]
+fn from_point(agent: &mut Agent<Window>, document: NodeId, all: bool, arguments: &[Value], budget: u32) -> Completion<Value> {
     let mut point: [i32; 2] = [0; 2];
     for (place, &given) in point.iter_mut().zip(arguments) {
         let number = agent.to_number(given, budget)?;
@@ -509,17 +632,32 @@ fn element_from_point(agent: &mut Agent<Window>, document: NodeId, arguments: &[
     }
     let (width, height) = agent.host.viewport;
     let inside = point[0] >= 0 && point[1] >= 0 && point[0] as i64 <= width as i64 * UNITS && point[1] as i64 <= height as i64 * UNITS;
-    if document != agent.host.nodes.document || !inside || !laid_out(agent)? {
-        return Ok(Value::Null);
+    let mut found: Vec<NodeId> = Vec::new();
+    if document == agent.host.nodes.document && inside && laid_out(agent)? {
+        found = elements_at(&mut agent.host, point[0], point[1]);
+        // The document's element is behind all else.
+        if let Some(root) = done!(agent, agent.host.nodes.dom.document_element(document)) {
+            if found.last() != Some(&root) {
+                found.retain(|&element| element != root);
+                found.push(root);
+            }
+        }
     }
-    let found = match element_at(&mut agent.host, point[0], point[1]) {
-        Some(element) => Some(element),
-        None => done!(agent, agent.host.nodes.dom.document_element(document)),
-    };
-    match found {
-        Some(element) => object(agent, element),
-        None => Ok(Value::Null),
+    if !all {
+        return match found.first() {
+            Some(&element) => object(agent, element),
+            None => Ok(Value::Null),
+        };
     }
+    let base = agent.roots.len();
+    for &element in &found {
+        let made = object(agent, element)?;
+        agent.roots.push(made);
+    }
+    let values: Vec<Value> = agent.roots[base..].to_vec();
+    let list = agent.create_array_from_list(&values, budget);
+    agent.roots.truncate(base);
+    list
 }
 
 /// Where a mouse event is on the page, or in its target's padding box (§7): `at` is where it is in the viewport.
@@ -768,8 +906,8 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
         return Ok(Some(value));
     }
     let Some(node) = crate::nodes::node_of(agent, this) else { return Ok(None) };
-    if id == DOCUMENT_ELEMENT_FROM_POINT {
-        return Ok(Some(element_from_point(agent, node, arguments, budget)?));
+    if id == DOCUMENT_ELEMENT_FROM_POINT || id == DOCUMENT_ELEMENTS_FROM_POINT {
+        return Ok(Some(from_point(agent, node, id == DOCUMENT_ELEMENTS_FROM_POINT, arguments, budget)?));
     }
     if id == DOCUMENT_SCROLLING_ELEMENT {
         laid_out(agent)?;

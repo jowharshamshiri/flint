@@ -1,0 +1,97 @@
+"""What script reads of styles and of rendered text, through `flint run` (CSSOM §9 "resolved values", CSS Conditional 3, HTML §3.2.7).
+
+    style_test.py FLINT
+
+The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import http.server
+import os
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from input_test import Page  # noqa: E402
+
+PAGES = {
+    "/used": """<!doctype html><style>
+body { margin: 0; width: 800px } #a { width: 50%; height: auto; padding: 5% 10px; margin: 0 auto; border: 3px solid }
+#b { box-sizing: border-box; width: 25%; padding: 10px; height: 60px } #in { width: 10px; margin: 1px 2px }
+#rel { position: relative; top: 10%; left: 25%; height: 200px } #rel2 { position: relative; bottom: 7px }
+#abs { position: absolute; width: 100px; height: 20px; right: 10px; top: 25% } #fix { position: fixed; bottom: 5px; right: 0; width: 10px; height: 10px }
+#sticky { position: sticky; top: 10% } #none { display: none; width: 50%; margin-left: 10% } #still { top: 10% } #tr { width: 40px; transform: scale(2) }
+</style><div id=a><i id=in>text</i></div><div id=b></div><div id=rel><div id=abs></div></div><div id=rel2>r</div><div id=fix></div><div id=sticky></div>
+<div id=none></div><div id=still>s</div><div id=tr>t</div>
+<script>const $ = id => document.getElementById(id); const of = (id, ...names) => names.map(n => getComputedStyle($(id))[n]);</script>""",
+    "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
+@media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
+<script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = PAGES.get(self.path, "").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def used(page):
+    page.flint.ask("navigate", url=page.origin + "/used")
+    page.same("() => of('a', 'width', 'height', 'paddingTop', 'paddingLeft', 'marginLeft', 'marginRight', 'margin')",
+              ["400px", page.run("() => ($('a').getBoundingClientRect().height - 86) + 'px'"), "40px", "10px", "187px", "187px", "0px 187px"],
+              "a box has its used size, padding and margins")
+    page.same("() => of('b', 'width', 'height', 'inlineSize')", ["200px", "60px", "200px"], "a border-box one that of its border box")
+    page.same("() => of('in', 'width', 'height', 'marginLeft')", ["10px", "auto", "2px"], "an inline box, which has no width, tells what is computed")
+    page.same("() => of('rel', 'top', 'left', 'bottom', 'right')", ["0px", "200px", "0px", "-200px"], "a relative box's insets are how far it is moved")
+    page.same("() => of('rel2', 'top', 'bottom', 'left')", ["-7px", "7px", "0px"], "  whichever is given")
+    page.same("() => of('abs', 'top', 'right', 'bottom', 'left')", ["50px", "10px", "130px", "690px"], "an absolute box's how far it is from its container")
+    page.same("() => of('fix', 'top', 'right', 'bottom', 'left')", ["705px", "0px", "5px", "1270px"], "a fixed one's from the viewport")
+    page.same("() => of('sticky', 'top', 'bottom')", ["72px", "auto"], "a sticky one's are what they are of its scroller")
+    page.same("() => of('none', 'width', 'marginLeft')", ["50%", "10%"], "what is not rendered has computed values")
+    page.same("() => of('still', 'top', 'left')", ["10%", "auto"], "as the insets of what is not positioned")
+    page.same("() => of('tr', 'width')", ["40px"], "and a transform changes none")
+    page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
+
+
+def rules(page):
+    page.flint.ask("navigate", url=page.origin + "/rules")
+    page.same("() => [...rules].map(r => r.constructor.name)", ["CSSNamespaceRule", "CSSLayerStatementRule", "CSSMediaRule", "CSSSupportsRule", "CSSLayerBlockRule"],
+              "rules have their interfaces")
+    page.same("() => [rules[1].nameList, rules[0].prefix, rules[0].namespaceURI, rules[4].name]", [["one", "two.three"], "svg", "http://www.w3.org/2000/svg", "four"], "and their members")
+    page.same("() => [rules[2].conditionText, rules[2].matches, rules[3].conditionText, rules[3].matches]", ["(min-width: 100px)", True, "(color: red)", True], "conditions tell whether they hold")
+    page.same("() => { const m = rules[2].media; m.appendMedium('print'); m.mediaText = m.mediaText + ', tv'; m.deleteMedium('print'); return [m === rules[2].media, m.length, m[1], m.item(9), String(m)]; }",
+              [True, 2, "tv", None, "(min-width: 100px), tv"], "media queries are script's to change")
+    page.same("() => { try { rules[2].media.deleteMedium('print'); } catch (e) { return e.name; } }", "NotFoundError", "but not to take away twice")
+    page.same("() => { rules[2].media.mediaText = 'print'; const a = document.createElement('a'); document.documentElement.append(a); return getComputedStyle(a).color; }", "rgb(0, 0, 0)", "and count")
+    page.same("() => [CSS.supports('color', 'red'), CSS.supports('color', 'nope'), CSS.supports('(color: red) and (not (color: nope))'), CSS.supports('color: red'), CSS.escape('1a b')]",
+              [True, False, True, True, "\\31 a\\ b"], "CSS.supports and CSS.escape")
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+        for part in [used, rules]:
+            try:
+                part(Page(flint, origin))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+        check(flint.close() == 0, "flint ends with 0")
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
