@@ -53,6 +53,9 @@ def state(page):
               "what it takes is kept, what it does not is ignored, and save and restore keep it all")
     page.same("""() => { $('c').width = 0; c.lineWidth = 3; c.save(); c.lineWidth = 5; c.fillStyle = '#f00'; const set = c.lineWidth; c.restore(); const back = [c.lineWidth, c.fillStyle]; c.restore();
         fresh(); return [set, back]; }""", [5, [3, "#000000"]], "and so they do for a canvas without a pixel")
+    page.same("""() => { fresh(); const set = given => { c.font = '20px serif'; c.font = given; return c.font; }; const root = document.documentElement.style; root.fontSize = '5px'; $('c').style.fontSize = '20px';
+        const found = [set('2rem serif'), set('2em serif'), set('var(--x, 10px serif)'), set('attr(data-x type(*), 10px serif)')]; root.fontSize = $('c').style.fontSize = ''; return found; }""",
+              ["10px serif", "40px serif", "20px serif", "20px serif"], "a font's lengths are of the element's font or the root's, and a variable is no font")
     page.same("() => { $('c').style.color = 'rgb(1, 2, 3)'; c.fillStyle = 'currentcolor'; return c.fillStyle; }", "#010203", "currentcolor is the element's own")
     page.same("() => { c.fillRect(0, 0, 9, 9); c.scale(2, 2); $('c').height = 50; c.fillRect(0, 0, 1, 1); return [at(0, 0), at(1, 1), $('c').width, c.fillStyle]; }",
               ["0,0,0,255", "0,0,0,0", 100, "#000000"], "setting a size, the same one too, begins anew")
@@ -80,6 +83,11 @@ def paths(page):
 
 
 def text(page):
+    page.same("""() => { fresh(); c.font = '40px sans-serif'; const near = (a, b) => Math.abs(a - b) < 0.1; const of = base => { c.textBaseline = base; return c.measureText('x'); };
+        const [m, top, middle, bottom] = ['alphabetic', 'top', 'middle', 'bottom'].map(of);
+        return [near(m.emHeightAscent + m.emHeightDescent, 40), near(m.emHeightAscent / 40, m.fontBoundingBoxAscent / (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent)), m.alphabeticBaseline, m.hangingBaseline > 20,
+                near(m.ideographicBaseline, -m.fontBoundingBoxDescent), near(top.emHeightAscent, 0), near(top.alphabeticBaseline, -m.emHeightAscent), near(middle.emHeightAscent, 20), near(bottom.emHeightDescent, 0)]; }""",
+              [True, True, 0, True, True, True, True, True, True], "text's metrics have the em square and the baselines")
     page.same("""() => { fresh(); c.font = '20px sans-serif'; const m = c.measureText('Hello'), twice = c.measureText('HelloHello'); c.fillText('Hello', 5, 30);
         const drawn = c.getImageData(0, 0, 100, 50); let x0 = 99, x1 = 0, y1 = 0; for (let y = 0; y < 50; y++) for (let x = 0; x < 100; x++) if (drawn.data[(y * 100 + x) * 4 + 3] > 40) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
         return [m instanceof TextMetrics, m.width > 35 && m.width < 60, Math.abs(twice.width - 2 * m.width) < 1, x0 >= 5 && x0 <= 9, x1 > 5 + m.width - 5 && x1 <= 5 + m.width + 1, y1 >= 28 && y1 <= 30, m.fontBoundingBoxAscent > 10, c.measureText('').width]; }""",
