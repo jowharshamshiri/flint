@@ -1,10 +1,10 @@
 //! Events (DOM Standard, "Events"): event listener lists, and dispatch with its path, phases and flags.
 //!
 //! An event target is a node or one of the host's objects (Window, XMLHttpRequest and the like), which the host
-//! names by a number. Listener callbacks are the host's too, named by a number; dispatch calls them through
-//! `Host`, which gets the store mutably for each call, so a listener may change the tree as it runs. "Get the
-//! parent", activation behavior and the legacy activation steps are also the host's: the HTML Standard defines
-//! them for Window and its elements.
+//! names by a number. Listener callbacks are the host's too, named by a number. `Dispatch` gives the listeners to call
+//! one at a time, and the host calls each before it asks for the next, so a listener may change the tree, the
+//! listeners and the event as it runs. Activation behavior is the host's, which reads the event's path for it: the HTML
+//! Standard defines it for its elements.
 //!
 //! Each listener has an id. A dispatch takes a snapshot of a target's listener ids ("a clone of the event
 //! listener list"); a listener removed meanwhile is no longer in the list, which is its "removed" flag.
@@ -124,23 +124,6 @@ impl Event {
         }
         out
     }
-}
-
-/// What dispatch needs of the host.
-pub trait Host {
-    /// "Get the parent" of a host object for the event (for a Window, null; nodes are the store's own).
-    fn parent_of_host_object(&mut self, dom: &Dom, object: u64, event: &Event) -> Option<Target>;
-    /// "Get the parent" of a document for the event: its Window, unless the event is a load event.
-    fn parent_of_document(&mut self, dom: &Dom, document: NodeId, event: &Event) -> Option<Target>;
-    fn has_activation_behavior(&self, dom: &Dom, target: Target) -> bool;
-    fn legacy_pre_activation(&mut self, dom: &mut Dom, target: Target);
-    fn legacy_canceled_activation(&mut self, dom: &mut Dom, target: Target);
-    fn activation_behavior(&mut self, dom: &mut Dom, target: Target, event: &mut Event);
-    /// Whether a listener of `callback` may run for `current` (its global and the target's are fully active).
-    fn may_run(&self, dom: &Dom, callback: u64, current: Target) -> bool;
-    /// Calls the listener's callback ("call a user object's operation" handleEvent). An exception it throws is
-    /// the host's to report; the store's own failures come back as Err.
-    fn call(&mut self, dom: &mut Dom, callback: u64, event: &mut Event) -> Result<(), Exception>;
 }
 
 /// The listeners of every target that has some.
@@ -332,183 +315,185 @@ impl Dom {
         None
     }
 
-    /// The parent of `target` in the event path ("get the parent").
-    fn event_parent<H: Host>(&self, host: &mut H, target: Target, event: &Event) -> Result<Option<Target>, Exception> {
-        match target {
-            Target::Host(object) => Ok(host.parent_of_host_object(self, object, event)),
-            Target::Node(n) => {
-                let node = self.node(n)?;
-                if node.is_document() {
-                    return Ok(host.parent_of_document(self, n, event));
-                }
-                Ok(node.parent.map(Target::Node))
-            }
+    /// The listeners of every target that has some, whose callbacks the host keeps.
+    pub fn all_listeners(&self) -> &Vec<(Target, Vec<Listener>)> {
+        &self.listeners.lists
+    }
+
+    /// "Get the parent" of `target` for the event: a node's parent, a document's `window` unless the event is a load
+    /// event, and none for an object of the host's.
+    fn event_parent(&self, window: Option<Target>, target: Target, event: &Event) -> Result<Option<Target>, Exception> {
+        let Target::Node(n) = target else { return Ok(None) };
+        let node = self.node(n)?;
+        if node.is_document() {
+            return Ok(if name::is(&event.event_type, b"load") { None } else { window });
         }
+        Ok(node.parent.map(Target::Node))
     }
 }
 
-/// "Dispatch" `event` to `target`. Returns false if the event was canceled.
-pub fn dispatch<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, target: Target, legacy_target_override: bool)
-    -> Result<bool, Exception>
-{
-    if event.dispatching || !event.initialized {
-        return Err(Exception::InvalidState);
-    }
-    event.dispatching = true;
-    let target_override = if legacy_target_override {
-        match target {
-            Target::Host(object) => match host.parent_of_host_object(dom, object, event) {
-                Some(t) => t,
-                None => target,
-            },
-            Target::Node(_) => target,
+/// A dispatch of an event as it runs ("dispatch", "invoke" and "inner invoke").
+#[derive(Drop)]
+pub struct Dispatch {
+    /// The next item of the path to invoke, of its capturing pass and then its bubbling one.
+    position: usize,
+    /// The target whose listeners are being called.
+    current: Target,
+    /// Whether they are called for the capturing pass.
+    capturing: bool,
+    /// The ids of its listeners when it was invoked, and which is next.
+    snapshot: Vec<u64>,
+    at: usize,
+    /// Whether one of them was of the event's type.
+    found: bool,
+    /// The event's own type while its legacy one is tried.
+    original: Option<DomString>,
+}
+
+impl Dispatch {
+    /// Starts to dispatch `event` to `target`: its path is made, which the host may read for activation behavior.
+    /// `window` is the parent of the page's document, and `shown` the target that script sees in place of `target`
+    /// ("legacy target override flag"), if it is another.
+    pub fn start(dom: &Dom, event: &mut Event, target: Target, window: Option<Target>, shown: Option<Target>) -> Result<Dispatch, Exception> {
+        if event.dispatching || !event.initialized {
+            return Err(Exception::InvalidState);
         }
-    } else {
-        target
-    };
-    let mut activation_target: Option<Target> = None;
-    let related_target = event.related_target;
-    event.path = Vec::new();
-    event.path.push(PathItem { invocation_target: target, shadow_adjusted_target: Some(target_override), related_target });
-    let is_activation_event = event.is_mouse_event && name::is(&event.event_type, b"click");
-    if is_activation_event && host.has_activation_behavior(dom, target) {
-        activation_target = Some(target);
-    }
-    // Without shadow trees, every parent (a Window, or a node, whose root is the target's) is appended with no
-    // shadow-adjusted target, and becomes the activation target only for a bubbling event.
-    let mut parent = dom.event_parent(host, target, event)?;
-    let mut fuel = MAX_DEPTH + 4;
-    while let Some(p) = parent {
-        if fuel == 0 {
+        let related_target = event.related_target;
+        let seen = match shown {
+            Some(other) => other,
+            None => target,
+        };
+        let mut path: Vec<PathItem> = Vec::new();
+        path.push(PathItem { invocation_target: target, shadow_adjusted_target: Some(seen), related_target });
+        // Without shadow trees, every parent is appended with no shadow-adjusted target.
+        let mut parent = dom.event_parent(window, target, event)?;
+        for _ in 0..MAX_DEPTH + 4 {
+            let Some(p) = parent else { break };
+            path.push(PathItem { invocation_target: p, shadow_adjusted_target: None, related_target });
+            parent = dom.event_parent(window, p, event)?;
+        }
+        if parent.is_some() {
             return Err(Exception::Corrupt);
         }
-        fuel -= 1;
-        if is_activation_event && event.bubbles && activation_target.is_none() && host.has_activation_behavior(dom, p) {
-            activation_target = Some(p);
-        }
-        event.path.push(PathItem { invocation_target: p, shadow_adjusted_target: None, related_target });
-        parent = dom.event_parent(host, p, event)?;
+        event.dispatching = true;
+        event.path = path;
+        event.target = Some(seen);
+        Ok(Dispatch {
+            position: 0,
+            current: target,
+            capturing: true,
+            snapshot: Vec::new(),
+            at: 0,
+            found: false,
+            original: None,
+        })
     }
-    if let Some(a) = activation_target {
-        host.legacy_pre_activation(dom, a);
-    }
-    // Capturing: the path from the outside in; then bubbling: from the inside out.
-    let count = event.path.len();
-    let mut i = count;
-    while i > 0 {
-        i -= 1;
-        let adjusted = match event.path.get(i) {
-            Some(item) => item.shadow_adjusted_target.is_some(),
-            None => return Err(Exception::Corrupt),
-        };
-        event.event_phase = if adjusted { AT_TARGET } else { CAPTURING_PHASE };
-        invoke(dom, host, event, i, true)?;
-    }
-    let mut j = 0;
-    while j < count {
-        let adjusted = match event.path.get(j) {
-            Some(item) => item.shadow_adjusted_target.is_some(),
-            None => return Err(Exception::Corrupt),
-        };
-        if adjusted {
-            event.event_phase = AT_TARGET;
-            invoke(dom, host, event, j, false)?;
-        } else if event.bubbles {
-            event.event_phase = BUBBLING_PHASE;
-            invoke(dom, host, event, j, false)?;
-        }
-        j += 1;
-    }
-    event.event_phase = NONE;
-    event.current_target = None;
-    event.path = Vec::new();
-    event.dispatching = false;
-    event.stop_propagation = false;
-    event.stop_immediate_propagation = false;
-    if let Some(a) = activation_target {
-        if !event.canceled {
-            host.activation_behavior(dom, a, event);
-        } else {
-            host.legacy_canceled_activation(dom, a);
-        }
-    }
-    Ok(!event.canceled)
-}
 
-/// "Invoke" the listeners of path item `index` for the capturing phase (`capturing`) or the bubbling one.
-fn invoke<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, index: usize, capturing: bool) -> Result<(), Exception> {
-    // The target is that of the nearest item at or before this one that has a shadow-adjusted target.
-    let mut target: Option<Target> = None;
-    let mut t = index;
-    loop {
-        let Some(item) = event.path.get(t) else { return Err(Exception::Corrupt) };
-        if item.shadow_adjusted_target.is_some() {
-            target = item.shadow_adjusted_target;
-            break;
-        }
-        if t == 0 {
-            break;
-        }
-        t -= 1;
-    }
-    let Some(item) = event.path.get(index) else { return Err(Exception::Corrupt) };
-    let related = item.related_target;
-    let current = item.invocation_target;
-    event.target = target;
-    event.related_target = related;
-    if event.stop_propagation {
-        return Ok(());
-    }
-    event.current_target = Some(current);
-    let mut snapshot: Vec<u64> = Vec::new();
-    if let Some(list) = dom.listener_list(current) {
-        for l in list {
-            snapshot.push(l.id);
-        }
-    }
-    let found = inner_invoke(dom, host, event, current, &snapshot, capturing)?;
-    if !found && event.is_trusted {
-        if let Some(legacy) = legacy_type(&event.event_type) {
-            let original = name::copy(&event.event_type);
-            event.event_type = name::ascii(legacy);
-            inner_invoke(dom, host, event, current, &snapshot, capturing)?;
-            event.event_type = original;
-        }
-    }
-    Ok(())
-}
-
-/// "Inner invoke".
-fn inner_invoke<H: Host>(dom: &mut Dom, host: &mut H, event: &mut Event, current: Target, snapshot: &[u64], capturing: bool)
-    -> Result<bool, Exception>
-{
-    let mut found = false;
-    for &id in snapshot {
-        let Some(listener) = dom.listener(current, id) else { continue };
-        if !same(&event.event_type, &listener.event_type) {
-            continue;
-        }
-        found = true;
-        if capturing && !listener.capture {
-            continue;
-        }
-        if !capturing && listener.capture {
-            continue;
-        }
-        if listener.once {
-            dom.remove_listener_by_id(current, id);
-        }
-        if !host.may_run(dom, listener.callback, current) {
-            continue;
-        }
-        if listener.passive {
-            event.in_passive_listener = true;
-        }
-        host.call(dom, listener.callback, event)?;
+    /// The next listener to call, its phase and current target set on the event; None once the dispatch has ended.
+    /// The host calls it before it asks again. A listener that is `once` is removed already.
+    pub fn next(&mut self, dom: &mut Dom, event: &mut Event) -> Option<Listener> {
         event.in_passive_listener = false;
-        if event.stop_immediate_propagation {
-            break;
+        // The path's items, for each of the two passes.
+        let steps = event.path.len().saturating_mul(2);
+        for _ in 0..steps.saturating_mul(2).saturating_add(2) {
+            if let Some(listener) = self.next_of_current(dom, event) {
+                event.in_passive_listener = listener.passive;
+                return Some(listener);
+            }
+            if self.try_legacy_type(event) {
+                continue;
+            }
+            if !self.invoke_next(dom, event) {
+                break;
+            }
         }
+        // The dispatch has ended.
+        event.event_phase = NONE;
+        event.current_target = None;
+        event.path = Vec::new();
+        event.dispatching = false;
+        event.stop_propagation = false;
+        event.stop_immediate_propagation = false;
+        None
     }
-    Ok(found)
+
+    /// The next listener of the current target ("inner invoke").
+    fn next_of_current(&mut self, dom: &mut Dom, event: &Event) -> Option<Listener> {
+        if event.stop_immediate_propagation {
+            self.at = self.snapshot.len();
+        }
+        for index in self.at..self.snapshot.len() {
+            self.at = index.saturating_add(1);
+            let Some(&id) = self.snapshot.get(index) else { continue };
+            let Some(listener) = dom.listener(self.current, id) else { continue };
+            if !same(&event.event_type, &listener.event_type) {
+                continue;
+            }
+            self.found = true;
+            if listener.capture != self.capturing {
+                continue;
+            }
+            if listener.once {
+                dom.remove_listener_by_id(self.current, id);
+            }
+            return Some(listener);
+        }
+        None
+    }
+
+    /// Goes through the current target's listeners once more for the event's legacy type, if it is trusted and none
+    /// was of its own; then the event has its own type again.
+    fn try_legacy_type(&mut self, event: &mut Event) -> bool {
+        if let Some(original) = self.original.take() {
+            event.event_type = original;
+            return false;
+        }
+        if self.found || !event.is_trusted || self.snapshot.len() == 0 {
+            return false;
+        }
+        let Some(legacy) = legacy_type(&event.event_type) else { return false };
+        self.original = Some(name::copy(&event.event_type));
+        event.event_type = name::ascii(legacy);
+        self.at = 0;
+        true
+    }
+
+    /// Goes to the next item of the path that is invoked ("invoke"): capturing from the outside in, then bubbling from the
+    /// inside out. False at the end of the path.
+    fn invoke_next(&mut self, dom: &Dom, event: &mut Event) -> bool {
+        let count = event.path.len();
+        self.snapshot = Vec::new();
+        self.at = 0;
+        self.found = false;
+        for position in self.position..count.saturating_mul(2) {
+            self.position = position.saturating_add(1);
+            if event.stop_propagation {
+                return false;
+            }
+            let capturing = position < count;
+            let index = if capturing { count - 1 - position } else { position - count };
+            let Some(item) = event.path.get(index) else { return false };
+            let at_target = item.shadow_adjusted_target.is_some();
+            if !capturing && !at_target && !event.bubbles {
+                continue;
+            }
+            self.current = item.invocation_target;
+            self.capturing = capturing;
+            event.event_phase = if at_target {
+                AT_TARGET
+            } else if capturing {
+                CAPTURING_PHASE
+            } else {
+                BUBBLING_PHASE
+            };
+            event.current_target = Some(self.current);
+            if let Some(list) = dom.listener_list(self.current) {
+                for listener in list {
+                    self.snapshot.push(listener.id);
+                }
+            }
+            return true;
+        }
+        false
+    }
 }

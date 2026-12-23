@@ -37,9 +37,13 @@ pub struct Parser {
     pub tree: TreeBuilder,
     script_nesting: u32,
     stopped: bool,
+    /// Whether document.open made the parser (HTML §8.4.1), so that document.close may end its input.
+    script_created: bool,
     /// The label of the encoding that a meta element declared, if one did (the host decides whether the
     /// document can go on: only UTF-8 is supported).
     pub declared_encoding: Option<Vec<u32>>,
+    /// The line and the column, from 1, at which the text of the `script` or `style` element read last starts.
+    pub text_place: (u32, u32),
 }
 
 /// Code points of a DOMString: surrogate pairs joined, lone surrogates kept as they are.
@@ -73,8 +77,33 @@ impl Parser {
             tree,
             script_nesting: 0,
             stopped: false,
+            script_created: false,
             declared_encoding: None,
+            text_place: (1, 1),
         }
+    }
+
+    /// A script-created parser for `document` (HTML §8.4.1, the document open steps): its input empty and open, with
+    /// the insertion point at its end, so that document.write adds to it.
+    pub fn script_created(document: NodeId, scripting: bool) -> Parser {
+        let mut parser = Parser::for_document(document, scripting);
+        parser.input.set_insertion_point_here();
+        parser.script_created = true;
+        parser
+    }
+
+    pub fn is_script_created(&self) -> bool {
+        self.script_created
+    }
+
+    /// document.close (HTML §8.4.2): an explicit EOF at the end of a script-created parser's input. The host then
+    /// runs the parser, unless a parsing-blocking script is pending.
+    pub fn close_script_created(&mut self) -> Result<(), Exception> {
+        if !self.script_created {
+            return Err(Exception::InvalidState);
+        }
+        self.input.close();
+        Ok(())
     }
 
     /// Appends bytes of the document.
@@ -187,7 +216,14 @@ impl Parser {
 
     fn after(&mut self, dom: &mut Dom, flow: Flow) -> Result<Option<Yield>, Exception> {
         if let Some(state) = self.tree.tokenizer_state.take() {
+            if state == State::ScriptData || state == State::Rawtext {
+                self.tree.text_begins = true;
+            }
             self.tokenizer.state = state;
+        }
+        if self.tree.text_begins {
+            self.tree.text_begins = false;
+            self.text_place = self.input.line_and_column();
         }
         match flow {
             Flow::Done | Flow::Reprocess => Ok(None),
@@ -205,6 +241,17 @@ impl Parser {
                 Ok(Some(Yield::Script(script)))
             }
         }
+    }
+
+    /// The host runs a script now that the parser waited for: the insertion point is where the parser stopped. It then
+    /// calls `script_done`.
+    pub fn begin_script(&mut self) -> Result<(), Exception> {
+        if self.script_nesting == u32::MAX {
+            return Err(Exception::Corrupt);
+        }
+        self.input.save_and_set_insertion_point();
+        self.script_nesting += 1;
+        Ok(())
     }
 
     /// The host has prepared the script element that the parser yielded (and run it, if it did).
@@ -255,6 +302,8 @@ impl Parser {
         if self.declared_encoding.is_some() {
             return;
         }
+        let mut content: Option<&[u32]> = None;
+        let mut says_type = false;
         for a in &tag.attributes {
             if crate::tree::tag_is(&a.name, b"charset") {
                 let mut label: Vec<u32> = Vec::new();
@@ -262,8 +311,92 @@ impl Parser {
                 self.declared_encoding = Some(label);
                 return;
             }
+            if crate::tree::tag_is(&a.name, b"content") {
+                content = Some(&a.value);
+            }
+            if crate::tree::tag_is(&a.name, b"http-equiv") {
+                let mut lower: Vec<u32> = Vec::new();
+                for &c in &a.value {
+                    lower.push(if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c });
+                }
+                says_type = crate::tree::tag_is(&lower, b"content-type");
+            }
+        }
+        if says_type {
+            if let Some(content) = content {
+                self.declared_encoding = encoding_of_content(content);
+            }
         }
     }
+}
+
+/// Where `encoding_of_content` is in its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charset {
+    /// It has read this many letters of `charset`.
+    Name(usize),
+    BeforeEquals,
+    BeforeValue,
+    Quoted(u32),
+    Unquoted,
+}
+
+/// "Extract a character encoding from a meta element" (the HTML Standard, §2.4.5): the label that the text of a `content`
+/// attribute gives after `charset=`.
+fn encoding_of_content(content: &[u32]) -> Option<Vec<u32>> {
+    let name = b"charset";
+    let mut label: Vec<u32> = Vec::new();
+    let mut at = Charset::Name(0);
+    for &c in content {
+        let is_space = c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20;
+        let lower = if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c };
+        at = match at {
+            Charset::Name(read) => {
+                let matches = match name.get(read) {
+                    Some(&wanted) => lower == wanted as u32,
+                    None => false,
+                };
+                if matches && read == 6 {
+                    Charset::BeforeEquals
+                } else if matches && read < 6 {
+                    Charset::Name(read + 1)
+                } else {
+                    // No other letter of the word is its first.
+                    Charset::Name(if lower == 0x63 { 1 } else { 0 })
+                }
+            }
+            Charset::BeforeEquals => if c == 0x3D {
+                Charset::BeforeValue
+            } else if is_space {
+                Charset::BeforeEquals
+            } else {
+                Charset::Name(if lower == 0x63 { 1 } else { 0 })
+            },
+            Charset::BeforeValue => if is_space {
+                Charset::BeforeValue
+            } else if c == 0x22 || c == 0x27 {
+                Charset::Quoted(c)
+            } else {
+                label.push(c);
+                Charset::Unquoted
+            },
+            Charset::Quoted(quote) => {
+                if c == quote {
+                    return Some(label);
+                }
+                label.push(c);
+                at
+            }
+            Charset::Unquoted => {
+                if is_space || c == 0x3B {
+                    return Some(label);
+                }
+                label.push(c);
+                at
+            }
+        };
+    }
+    if at == Charset::Unquoted { Some(label) } else { None }
 }
 
 /// The parser context element of a fragment parse whose target is `target`: the target if it is an element, the
@@ -356,5 +489,8 @@ pub fn parse_fragment(dom: &mut Dom, elements: &mut Elements, target: NodeId, te
         }
     }
     dom.adopt(fragment, target_document)?;
+    // The document that the parser built in is no part of the result, and nothing else has it.
+    elements.process(dom, &[])?;
+    dom.release_whole(temp)?;
     Ok(fragment)
 }

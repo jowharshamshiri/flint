@@ -3,11 +3,11 @@
 //! randomized property test of the tree's invariants (acyclic, consistent links, one owner document, depth).
 
 use crate::api::NodeOrString;
-use crate::events::{self, Event, Host, Target};
+use crate::events::{self, Dispatch, Event, Target};
 use crate::name::{self, DomString, Namespace};
-use crate::node::{Dom, Exception, Kind, NodeId, MAX_DEPTH};
+use crate::node::{Dom, Exception, Kind, NodeId, StyleAttribute, MAX_DEPTH};
 use crate::observe::{Init, RecordKind};
-use crate::traversal::{self, Filter, FilterResult, Traversed, Walker, SHOW_ALL};
+use crate::traversal::{FilterResult, Motion, Step, Walk, Walker, SHOW_ALL};
 use std::vec::Vec;
 
 fn s(text: &[u8]) -> DomString {
@@ -113,6 +113,13 @@ fn invalid_mutations_throw_the_standard_exceptions() {
     assert!(dom.append_child(e2, f).is_ok());
     assert!(dom.append_child(f, d2).err() == Some(Exception::HierarchyRequest));
     assert!(children(&dom, f) == [e1, e2]);
+    // A template's contents go to the document that adopts them, and stay the template's.
+    let template = element(&mut dom, d2, b"template");
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    assert!(dom.append_child(e2, contents).is_ok());
+    assert!(dom.adopt_node(contents, d).ok() == Some(contents));
+    assert!(dom.node(contents).ok().unwrap().document == d && dom.node(e2).ok().unwrap().document == d && dom.node(template).ok().unwrap().document == d2);
+    assert!(dom.append_child(template, contents).err() == Some(Exception::HierarchyRequest));
     // Documents cannot be adopted; a stale id is refused.
     assert!(dom.adopt_node(d2, d).err() == Some(Exception::NotSupported));
     assert!(dom.append_child(1_000_000, b).err() == Some(Exception::Stale));
@@ -317,31 +324,21 @@ struct Recorder {
     cancel_at: u64,
 }
 
-impl Host for Recorder {
-    fn parent_of_host_object(&mut self, _dom: &Dom, _object: u64, _event: &Event) -> Option<Target> {
-        None
-    }
-    fn parent_of_document(&mut self, _dom: &Dom, _document: NodeId, _event: &Event) -> Option<Target> {
-        Some(Target::Host(7))
-    }
-    fn has_activation_behavior(&self, _dom: &Dom, _target: Target) -> bool {
-        false
-    }
-    fn legacy_pre_activation(&mut self, _dom: &mut Dom, _target: Target) {}
-    fn legacy_canceled_activation(&mut self, _dom: &mut Dom, _target: Target) {}
-    fn activation_behavior(&mut self, _dom: &mut Dom, _target: Target, _event: &mut Event) {}
-    fn may_run(&self, _dom: &Dom, _callback: u64, _current: Target) -> bool {
-        true
-    }
-    fn call(&mut self, _dom: &mut Dom, callback: u64, event: &mut Event) -> Result<(), Exception> {
-        self.calls.push((callback, event.event_phase, event.current_target));
-        if callback == self.stop_at {
-            event.stop_propagation = true;
+impl Recorder {
+    /// Dispatches the event as a host does, each listener recorded in place of being called: whether it was not canceled.
+    fn dispatch(&mut self, dom: &mut Dom, event: &mut Event, target: Target) -> Result<bool, Exception> {
+        let mut dispatch = Dispatch::start(dom, event, target, Some(Target::Host(7)), None)?;
+        for _ in 0..100 {
+            let Some(listener) = dispatch.next(dom, event) else { return Ok(!event.canceled) };
+            self.calls.push((listener.callback, event.event_phase, event.current_target));
+            if listener.callback == self.stop_at {
+                event.stop_propagation = true;
+            }
+            if listener.callback == self.cancel_at {
+                event.set_canceled();
+            }
         }
-        if callback == self.cancel_at {
-            event.set_canceled();
-        }
-        Ok(())
+        Err(Exception::Corrupt)
     }
 }
 
@@ -363,7 +360,7 @@ fn event_dispatch_order_and_flags() {
     assert!(dom.add_event_listener(Target::Node(b), click.clone(), 5, false, None, false, None).ok().unwrap().is_none());
     let mut host = Recorder { calls: Vec::new(), stop_at: 0, cancel_at: 3 };
     let mut event = Event::new(click.clone(), true, true, false, 0.0);
-    let not_canceled = events::dispatch(&mut dom, &mut host, &mut event, Target::Node(x), false).ok().unwrap();
+    let not_canceled = host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap();
     assert!(!not_canceled);
     // At the target, its capturing listeners run in the capturing pass, before its others.
     let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
@@ -375,34 +372,51 @@ fn event_dispatch_order_and_flags() {
     // The once listener (4) is gone; stopPropagation at the target ends the dispatch after the target.
     let mut host = Recorder { calls: Vec::new(), stop_at: 3, cancel_at: 0 };
     let mut event = Event::new(click.clone(), true, true, false, 0.0);
-    assert!(events::dispatch(&mut dom, &mut host, &mut event, Target::Node(x), false).ok().unwrap());
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap());
     let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
     assert!(order == [1, 2, 3]);
     // A non-bubbling event skips the bubbling phase; dispatching a dispatching event is refused.
     let mut host = Recorder { calls: Vec::new(), stop_at: 0, cancel_at: 0 };
     let mut event = Event::new(click.clone(), false, false, false, 0.0);
-    assert!(events::dispatch(&mut dom, &mut host, &mut event, Target::Node(x), false).ok().unwrap());
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap());
     let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
     assert!(order == [1, 2, 3]);
     event.dispatching = true;
-    assert!(events::dispatch(&mut dom, &mut host, &mut event, Target::Node(x), false).err() == Some(Exception::InvalidState));
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).err() == Some(Exception::InvalidState));
 }
 
-/// A filter that rejects elements named `rejected`.
-#[derive(Drop)]
-struct Rejecting {
-    rejected: DomString,
-}
-
-impl Filter for Rejecting {
-    fn accept(&mut self, dom: &mut Dom, node: NodeId) -> Result<Option<FilterResult>, Exception> {
-        Ok(Some(match dom.node(node)?.element() {
-            Some(e) if name::is_same(&e.local, &self.rejected) => FilterResult::Reject,
-            _ => FilterResult::Accept,
-        }))
+/// The answer for `node` of a filter that rejects `x` elements and skips `s` ones.
+#[partial]
+fn answer(dom: &Dom, node: NodeId) -> FilterResult {
+    match dom.node(node).ok().unwrap().element() {
+        Some(e) if name::is(&e.local, b"x") => FilterResult::Reject,
+        Some(e) if name::is(&e.local, b"s") => FilterResult::Skip,
+        _ => FilterResult::Accept,
     }
-    fn present(&self) -> bool {
-        true
+}
+
+/// Runs a TreeWalker's method as a host does.
+#[partial]
+fn walk(dom: &Dom, walker: &mut Walker, motion: Motion) -> Option<NodeId> {
+    let (mut walk, mut step) = Walk::start(dom, walker, motion).ok().unwrap();
+    for _ in 0..1000 {
+        match step {
+            Step::Done(found) => return found,
+            Step::Filter(node) => step = walk.next(dom, walker, answer(dom, node)).ok().unwrap(),
+        }
+    }
+    panic!("the walk ends")
+}
+
+/// Runs a NodeIterator's method as a host does, with no filter.
+#[partial]
+fn iterate(dom: &mut Dom, iterator: usize, next: bool) -> Option<NodeId> {
+    match dom.iterate(iterator, next, None).ok().unwrap() {
+        Step::Done(found) => found,
+        Step::Filter(node) => match dom.iterate(iterator, next, Some((node, FilterResult::Accept))).ok().unwrap() {
+            Step::Done(found) => found,
+            Step::Filter(_) => panic!("an accepted node ends the traversal"),
+        },
     }
 }
 
@@ -421,25 +435,21 @@ fn traversal_follows_removals() {
     assert!(dom.append_child(inner, x).is_ok());
     assert!(dom.append_child(c, b).is_ok());
     let it = dom.create_node_iterator(b, SHOW_ALL).ok().unwrap();
-    let mut none = Rejecting { rejected: s(b"none") };
-    assert!(dom.traverse_iterator(it, true, &mut none).ok().unwrap() == Traversed::Node(Some(b)));
-    assert!(dom.traverse_iterator(it, true, &mut none).ok().unwrap() == Traversed::Node(Some(a)));
-    assert!(dom.traverse_iterator(it, true, &mut none).ok().unwrap() == Traversed::Node(Some(x)));
+    assert!(iterate(&mut dom, it, true) == Some(b));
+    assert!(iterate(&mut dom, it, true) == Some(a));
+    assert!(iterate(&mut dom, it, true) == Some(x));
     // Removing the reference node moves the reference back to its previous sibling.
     assert!(dom.pre_remove(x, b).is_ok());
     let (_, reference, _) = dom.node_iterator_state(it).ok().unwrap();
     assert!(reference.node == a && !reference.before);
-    assert!(dom.traverse_iterator(it, true, &mut none).ok().unwrap() == Traversed::Node(Some(c)));
+    assert!(iterate(&mut dom, it, true) == Some(c));
     // A TreeWalker skips the subtree of a rejected node.
     assert!(dom.append_child(x, b).is_ok());
-    let mut walker = Walker { root: b, current: b, what_to_show: SHOW_ALL, active: false };
-    let mut reject_x = Rejecting { rejected: s(b"x") };
+    let mut walker = Walker { root: b, current: b, what_to_show: SHOW_ALL };
     let mut seen: Vec<NodeId> = Vec::new();
-    loop {
-        match traversal::walker_next(&mut dom, &mut walker, &mut reject_x).ok().unwrap() {
-            Traversed::Node(Some(n)) => seen.push(n),
-            _ => break,
-        }
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut walker, Motion::NextNode) else { break };
+        seen.push(n);
     }
     assert!(seen == [a, c]);
 }
@@ -594,4 +604,137 @@ fn processing_instruction_attributes_follow_the_pseudo_attribute_rules() {
     assert!(dom.pi_attribute_names(pi).ok().unwrap() == [s(b"z")]);
     let copy = dom.clone_node(pi, None, false).ok().unwrap();
     assert!(dom.pi_get_attribute(copy, &s(b"z")).ok().unwrap() == Some(s(b"9")));
+}
+
+#[test]
+#[partial]
+fn a_released_tree_takes_its_attrs_and_template_contents_and_leaves_what_others_use() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let kept = element(&mut dom, d, b"template");
+    let before = dom.live();
+    let top = element(&mut dom, d, b"div");
+    let template = element(&mut dom, d, b"template");
+    assert!(dom.append_child(template, top).is_ok());
+    assert!(dom.set_attribute(template, &name::ascii(b"id"), name::ascii(b"x")).is_ok());
+    let attr = dom.get_attribute_node(template, &name::ascii(b"id")).ok().unwrap().unwrap();
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    let inner = element(&mut dom, d, b"b");
+    assert!(dom.append_child(inner, contents).is_ok());
+    // An Attr and a template's contents are held by the tree of their element.
+    assert!(dom.holder(attr).ok() == Some(top) && dom.holder(inner).ok() == Some(top) && dom.holder(kept).ok() == Some(kept));
+    // The document that owns templates' contents stays while another template needs it.
+    let owner = dom.node(contents).ok().unwrap().document;
+    assert!(dom.release_tree(owner).is_ok() && dom.node(owner).is_ok());
+    assert!(dom.release_tree(top).is_ok());
+    for &gone in &[top, template, attr, contents, inner] {
+        assert!(dom.node(gone).is_err());
+    }
+    assert!(dom.live() == before && dom.node(kept).is_ok() && dom.node(d).is_ok());
+    assert!(dom.release_tree(top).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn a_dispatch_follows_what_its_listeners_change() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let kind = s(b"animationend");
+    for callback in 1..4 {
+        assert!(dom.add_event_listener(Target::Node(b), kind.clone(), callback, false, Some(callback == 1), false, None).is_ok());
+    }
+    let mut event = Event::new(kind.clone(), true, true, false, 0.0);
+    let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(b), None, None).ok().unwrap();
+    // While an event is dispatched it cannot be dispatched again.
+    assert!(Dispatch::start(&dom, &mut event, Target::Node(b), None, None).err() == Some(Exception::InvalidState));
+    assert!(dispatch.next(&mut dom, &mut event).unwrap().callback == 1);
+    // A passive listener cancels nothing; one that is removed is not called, nor one that is added.
+    event.set_canceled();
+    assert!(!event.canceled);
+    dom.remove_event_listener(Target::Node(b), &kind, 2, false);
+    assert!(dom.add_event_listener(Target::Node(b), kind.clone(), 9, false, None, false, None).is_ok());
+    assert!(dispatch.next(&mut dom, &mut event).unwrap().callback == 3);
+    event.set_canceled();
+    assert!(event.canceled);
+    event.stop_immediate_propagation = true;
+    event.stop_propagation = true;
+    assert!(dispatch.next(&mut dom, &mut event).is_none());
+    assert!(!event.dispatching && !event.stop_propagation && event.event_phase == events::NONE);
+    // A trusted event that no listener of its type hears is tried by its legacy type, and has its own again after.
+    assert!(dom.add_event_listener(Target::Node(d), s(b"webkitAnimationEnd"), 5, false, None, false, None).is_ok());
+    let mut trusted = Event::new(kind.clone(), true, false, false, 0.0);
+    trusted.is_trusted = true;
+    let mut dispatch = Dispatch::start(&dom, &mut trusted, Target::Node(d), None, None).ok().unwrap();
+    assert!(dispatch.next(&mut dom, &mut trusted).unwrap().callback == 5 && trusted.event_type == s(b"webkitAnimationEnd"));
+    assert!(dispatch.next(&mut dom, &mut trusted).is_none() && trusted.event_type == kind);
+}
+
+#[test]
+#[partial]
+fn a_walker_sees_through_skipped_nodes_and_never_into_rejected_ones() {
+    // root(a, s(b, c), x(d), e(f))
+    let mut dom = Dom::new();
+    let doc = html_document(&mut dom);
+    let root = body(&dom, doc);
+    let a = element(&mut dom, doc, b"a");
+    let skipped = element(&mut dom, doc, b"s");
+    let b = element(&mut dom, doc, b"b");
+    let c = element(&mut dom, doc, b"c");
+    let rejected = element(&mut dom, doc, b"x");
+    let d = element(&mut dom, doc, b"d");
+    let e = element(&mut dom, doc, b"e");
+    let f = element(&mut dom, doc, b"f");
+    for &(child, parent) in &[(a, root), (skipped, root), (b, skipped), (c, skipped), (rejected, root), (d, rejected), (e, root), (f, e)] {
+        assert!(dom.append_child(child, parent).is_ok());
+    }
+    let mut w = Walker { root, current: root, what_to_show: SHOW_ALL };
+    assert!(walk(&dom, &mut w, Motion::ParentNode).is_none() && walk(&dom, &mut w, Motion::NextSibling).is_none());
+    assert!(walk(&dom, &mut w, Motion::FirstChild) == Some(a));
+    // The children of a skipped node stand in its place, among its siblings.
+    assert!(walk(&dom, &mut w, Motion::NextSibling) == Some(b) && walk(&dom, &mut w, Motion::NextSibling) == Some(c));
+    assert!(walk(&dom, &mut w, Motion::NextSibling) == Some(e) && walk(&dom, &mut w, Motion::NextSibling).is_none());
+    assert!(walk(&dom, &mut w, Motion::PreviousSibling) == Some(c) && walk(&dom, &mut w, Motion::ParentNode) == Some(root));
+    assert!(walk(&dom, &mut w, Motion::LastChild) == Some(e) && walk(&dom, &mut w, Motion::LastChild) == Some(f));
+    // Backwards, a node comes after its descendants.
+    let mut back: Vec<NodeId> = Vec::new();
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut w, Motion::PreviousNode) else { break };
+        back.push(n);
+    }
+    assert!(back == [e, c, b, a, root]);
+    let mut forth: Vec<NodeId> = Vec::new();
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut w, Motion::NextNode) else { break };
+        forth.push(n);
+    }
+    assert!(forth == [a, b, c, e, f]);
+    // A filter that removes the node it accepts still gives that node, and the iterator goes on from where it was.
+    let it = dom.create_node_iterator(skipped, SHOW_ALL).ok().unwrap();
+    assert!(iterate(&mut dom, it, true) == Some(skipped));
+    assert!(dom.iterate(it, true, None).ok() == Some(Step::Filter(b)));
+    assert!(dom.pre_remove(b, skipped).is_ok());
+    assert!(dom.iterate(it, true, Some((b, FilterResult::Accept))).ok() == Some(Step::Done(Some(b))));
+    assert!(iterate(&mut dom, it, true) == Some(c));
+    // An iterator goes both ways over the same nodes.
+    let it = dom.create_node_iterator(e, SHOW_ALL).ok().unwrap();
+    assert!(iterate(&mut dom, it, true) == Some(e) && iterate(&mut dom, it, true) == Some(f) && iterate(&mut dom, it, true).is_none());
+    assert!(iterate(&mut dom, it, false) == Some(f) && iterate(&mut dom, it, false) == Some(e) && iterate(&mut dom, it, false).is_none());
+}
+
+#[test]
+#[partial]
+fn what_was_said_of_a_style_attribute_is_of_its_value() {
+    let mut dom = Dom::new();
+    let doc = html_document(&mut dom);
+    let e = element(&mut dom, doc, b"p");
+    let state = |dom: &Dom, n: NodeId| dom.element(n).ok().unwrap().style;
+    assert!(state(&dom, e) == StyleAttribute::Unchecked);
+    assert!(dom.set_attribute_value(e, &name::ascii(b"style"), name::ascii(b"a")).is_ok() && dom.set_style_attribute(e, StyleAttribute::Blocked).is_ok());
+    // Another attribute changes nothing, and a clone has the attribute as it is.
+    assert!(dom.set_attribute_value(e, &name::ascii(b"id"), name::ascii(b"b")).is_ok() && state(&dom, e) == StyleAttribute::Blocked);
+    let copy = dom.clone_node(e, None, true).ok().unwrap();
+    assert!(state(&dom, copy) == StyleAttribute::Blocked);
+    assert!(dom.set_attribute_value(e, &name::ascii(b"style"), name::ascii(b"c")).is_ok() && state(&dom, e) == StyleAttribute::Unchecked);
+    assert!(state(&dom, copy) == StyleAttribute::Blocked);
 }
