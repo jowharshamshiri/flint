@@ -17,12 +17,12 @@
 //! Heap. Allocation past the 128 MiB budget stops the task with `Abrupt::Heap`. The agent collects only at
 //! safepoints between ops, keeping a headroom under the budget so that a collection comes before it is reached,
 //! and at the first safepoint of a task that starts near it. At a safepoint every live value is reachable from
-//! its roots: the frames, the units, the realm, the jobs, the modules and the loads the host has not finished, and
-//! `roots`, where a builtin keeps what it holds across a call into user code.
+//! its roots: the frames, the units, the realm, the jobs, the modules, the loads the host has not finished, what
+//! the host keeps, and `roots`, where a builtin keeps what it holds across a call into user code.
 
 use crate::atom::{Atom, Atoms, Key};
 use crate::env::Environment;
-use crate::heap::{Cell, Heap, Refusal, Symbol};
+use crate::heap::{Cell, Heap, Refusal, Roots, Symbol};
 use crate::module::{Load, LoadRequest, ModuleRecord, Payload, Referrer};
 use crate::object::{Kind, Object};
 use crate::value::{Ref, Value};
@@ -155,32 +155,39 @@ impl Frame {
 
 /// The host's clock, which Date reads at each call for the time now (§21.4.3.1 Date.now, §21.4.2.1 the Date
 /// constructor; F06: real time). The engine reads no clock of its own: a host that runs pages gives a real one, and
-/// a unit test a `FixedClock`.
+/// a unit test a fixed one.
 pub trait Clock: Drop {
     /// The time now in milliseconds since the epoch (§21.4.1.1's time value, which may lie past what Date can hold;
     /// Date clips it), or `None` if the host cannot read its clock.
     fn now(&mut self) -> Option<i64>;
 }
 
-/// A clock that always reads the same time, for unit tests.
-#[derive(Drop)]
-pub struct FixedClock {
-    pub milliseconds: i64,
+/// The program that runs the engine: its clock, its own functions and the values it keeps. The engine holds no host
+/// function of its own (docs/specification.md §6): a page's bindings, Test262's `$262` and a unit test's helpers are
+/// each their host's.
+pub trait Host: Clock {
+    /// Calls the host's function `id` (`Builtin::Host`, `Builtin::HostConstructor`), as [[Call]], or as [[Construct]]
+    /// when `new_target` is an object. `function` is the function object, whose captured values `captured` reads, and
+    /// `budget` the activations left for what the host calls back into the agent.
+    fn call(agent: &mut Agent<Self>, id: u32, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>;
+
+    /// Appends every value the host keeps: those that live whatever reaches them (its timers' callbacks), and those
+    /// that live while an object of its own does (a node's listeners, the other nodes of its tree).
+    fn trace(&self, out: &mut Roots);
+
+    /// HostEnsureCanCompileStrings (§19.2.1.2): whether eval, or Function and the constructors like it, may compile
+    /// `source`, the UTF-8 text of the whole script or function, for the code at `place`. The engine throws an EvalError if not.
+    fn may_compile(&mut self, source: &[u8], place: Option<crate::place::Place>) -> bool;
 }
 
-impl Clock for FixedClock {
-    fn now(&mut self) -> Option<i64> {
-        Some(self.milliseconds)
-    }
-}
-
 #[derive(Drop)]
-pub struct Agent<C: Clock> {
+pub struct Agent<H: Host> {
     pub heap: Heap,
     pub atoms: Atoms,
     pub units: Vec<Loaded>,
     /// Each realm's intrinsics, by `Intrinsic` (§9.3): its global object and environment among them. The agent's
-    /// first realm is 0; $262.createRealm adds others.
+    /// first realm is 0; `create_realm` adds others.
     pub realms: Vec<Vec<Value>>,
     /// The current realm: the running execution context's (§9.4.1), which is the realm of the function running.
     pub realm: u32,
@@ -202,17 +209,36 @@ pub struct Agent<C: Clock> {
     /// The loads the host has not yet taken.
     pub requests: Vec<LoadRequest>,
     pub next_load: u64,
+    /// The promises that were rejected with nothing to handle it, and those handled since (HostPromiseRejectionTracker,
+    /// §27.2.1.9), in order, until the host takes them; at most `MAX_REJECTIONS`.
+    pub rejections: Vec<Rejection>,
+    /// What was thrown last in this task and where, while it may still leave the code that runs (`thrown_at`).
+    pub thrown: Option<(Value, crate::place::Place)>,
+    /// The script or module that the running job is of.
+    pub job_script: crate::module::Referrer,
+    /// The byte offset at which the last source text that did not parse was refused.
+    pub refused_at: u32,
     /// The modules that have become async so far (IncrementModuleAsyncEvaluationCount).
     pub async_count: u64,
     /// The GlobalSymbolRegistry (§20.4.2.2): each key string and its symbol.
     pub symbol_registry: Vec<(Ref, Ref)>,
     /// Math.random's generator.
     pub random: js_math::Random,
-    /// The host's clock, which Date reads at each call for the time now.
-    pub clock: C,
-    /// What the Test262 host's `print` was given, for the host to take.
-    pub printed: Vec<Vec<u16>>,
+    /// The program that runs the engine: its clock, which Date reads at each call, its functions and the values it
+    /// keeps.
+    pub host: H,
 }
+
+/// What HostPromiseRejectionTracker is told: a promise was rejected while nothing handled it, or one that was is handled now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// The promise, and the script that was running.
+    Unhandled(Value, Referrer),
+    Handled(Value, Referrer),
+}
+
+/// The most rejections kept for a host that has not taken them; the later ones are lost to it.
+pub const MAX_REJECTIONS: usize = 10_000;
 
 /// A job of the queue (§27.2.2): a promise reaction with its argument, or the resolution of a promise by a
 /// thenable with its `then`.
@@ -222,39 +248,50 @@ pub enum Job {
     Thenable(Value, Value, Value),
 }
 
-impl<C: Clock> Agent<C> {
+impl<H: Host> Agent<H> {
     /// Starts a task: an entry point of the engine that runs code (`evaluate_script`, `run_jobs`, `finish_load`,
     /// `run_module`). It has the whole fuel, and no roots that a task stopped by a limit left behind (no builtin
     /// runs between tasks). A heap within its headroom of the budget is collected at the task's first safepoint:
     /// what the last task let go of may be what makes room.
-    pub fn begin_task(&mut self) {
+    pub fn begin_task(&mut self)
+        total_if { ⊤ }
+    {
         self.fuel = FUEL;
         self.instructions = 0;
         self.roots.clear();
+        self.thrown = None;
         self.heap.collect_at_next_safepoint_if_near_budget();
     }
 
     /// Charges for a builtin's work on `units` code units of text, scanned or written: a step for each full
     /// `UNITS_PER_STEP` of them (docs/interfaces.md). Work on text shorter than that is paid by the call's step.
-    pub fn charge_text(&mut self, units: u64) -> Completion<()> {
+    pub fn charge_text(&mut self, units: u64) -> Completion<()>
+        total_if { ⊤ }
+    {
         self.charge(units / UNITS_PER_STEP)
     }
 
     /// Charges for `count` instructions of the regexp matcher: a step for each `INSTRUCTIONS_PER_STEP` of them, the
     /// rest carried to the task's next matcher work (docs/interfaces.md).
-    pub fn charge_instructions(&mut self, count: u64) -> Completion<()> {
+    pub fn charge_instructions(&mut self, count: u64) -> Completion<()>
+        total_if { ⊤ }
+    {
         let total = self.instructions.saturating_add(count);
         self.instructions = total % INSTRUCTIONS_PER_STEP;
         self.charge(total / INSTRUCTIONS_PER_STEP)
     }
 
     /// The matcher instructions the fuel left can pay for, the carried ones taken out.
-    pub fn instructions_left(&self) -> u64 {
+    pub fn instructions_left(&self) -> u64
+        total_if { ⊤ }
+    {
         self.fuel.saturating_mul(INSTRUCTIONS_PER_STEP).saturating_sub(self.instructions)
     }
 
     /// Charges `steps` of fuel.
-    pub fn charge(&mut self, steps: u64) -> Completion<()> {
+    pub fn charge(&mut self, steps: u64) -> Completion<()>
+        total_if { ⊤ }
+    {
         if self.fuel < steps {
             self.fuel = 0;
             return Err(Abrupt::Fuel);
@@ -264,7 +301,9 @@ impl<C: Clock> Agent<C> {
     }
 
     /// Allocates a cell, collecting no garbage (collection happens at safepoints).
-    pub fn alloc(&mut self, cell: Cell) -> Completion<Ref> {
+    pub fn alloc(&mut self, cell: Cell) -> Completion<Ref>
+        total_if { ⊤ }
+    {
         match self.heap.alloc(cell) {
             Ok(r) => Ok(r),
             Err(Refusal::HeapLimit) => Err(Abrupt::Heap),
@@ -272,20 +311,26 @@ impl<C: Clock> Agent<C> {
     }
 
     /// Counts the bytes a cell grew by.
-    pub fn grew(&mut self, bytes: usize) -> Completion<()> {
+    pub fn grew(&mut self, bytes: usize) -> Completion<()>
+        total_if { ⊤ }
+    {
         match self.heap.grow(bytes) {
             Ok(()) => Ok(()),
             Err(Refusal::HeapLimit) => Err(Abrupt::Heap),
         }
     }
 
-    pub fn string(&mut self, units: &[u16]) -> Completion<Value> {
+    pub fn string(&mut self, units: &[u16]) -> Completion<Value>
+        total_if { ⊤ }
+    {
         let mut copy: Vec<u16> = Vec::new();
         copy.extend_from_slice(units);
         Ok(Value::String(self.alloc(Cell::String(copy))?))
     }
 
-    pub fn ascii(&mut self, word: &[u8]) -> Completion<Value> {
+    pub fn ascii(&mut self, word: &[u8]) -> Completion<Value>
+        total_if { ⊤ }
+    {
         let mut units: Vec<u16> = Vec::new();
         for &byte in word {
             units.push(byte as u16);
@@ -293,20 +338,28 @@ impl<C: Clock> Agent<C> {
         Ok(Value::String(self.alloc(Cell::String(units))?))
     }
 
-    pub fn symbol(&mut self, description: Option<Ref>, private: bool) -> Completion<Value> {
+    pub fn symbol(&mut self, description: Option<Ref>, private: bool) -> Completion<Value>
+        total_if { ⊤ }
+    {
         Ok(Value::Symbol(self.alloc(Cell::Symbol(Symbol { description, private }))?))
     }
 
-    pub fn object(&mut self, kind: Kind, prototype: Value) -> Completion<Ref> {
+    pub fn object(&mut self, kind: Kind, prototype: Value) -> Completion<Ref>
+        total_if { ⊤ }
+    {
         self.alloc(Cell::Object(Object::new(kind, prototype, self.realm)))
     }
 
-    pub fn environment(&mut self, environment: Environment) -> Completion<Value> {
+    pub fn environment(&mut self, environment: Environment) -> Completion<Value>
+        total_if { ⊤ }
+    {
         Ok(Value::Environment(self.alloc(Cell::Environment(environment))?))
     }
 
     /// The key of an ASCII name, interning it.
-    pub fn key(&mut self, word: &[u8]) -> Completion<Key> {
+    pub fn key(&mut self, word: &[u8]) -> Completion<Key>
+        total_if { ⊤ }
+    {
         match self.atoms.ascii(word) {
             Some(key) => Ok(key),
             None => Err(Abrupt::Heap),
@@ -314,7 +367,9 @@ impl<C: Clock> Agent<C> {
     }
 
     /// The key that a string value names, interning it.
-    pub fn key_of_string(&mut self, r: Ref) -> Completion<Key> {
+    pub fn key_of_string(&mut self, r: Ref) -> Completion<Key>
+        total_if { ⊤ }
+    {
         let mut units: Vec<u16> = Vec::new();
         match self.heap.string(r) {
             Some(text) => units.extend_from_slice(text),
@@ -326,63 +381,77 @@ impl<C: Clock> Agent<C> {
         }
     }
 
-    /// Every root of the heap: the units' strings, the intrinsics, the frames, and the builtins' roots.
-    pub fn trace_roots(&self) -> Vec<Value> {
-        let mut roots: Vec<Value> = Vec::new();
+    /// Every root of the heap: the units' strings, the intrinsics, the frames, the builtins' roots, and
+    /// what the host keeps.
+    pub fn trace_roots(&self) -> Roots
+        total_if { (host out : _) → H-Host.trace-total_if this-call host out }
+    {
+        let mut roots = Roots::new();
         for loaded in &self.units {
             for string in &loaded.strings {
                 if let Some(r) = string {
-                    roots.push(Value::String(*r));
+                    roots.values.push(Value::String(*r));
                 }
             }
         }
         for intrinsics in &self.realms {
-            roots.extend_from_slice(intrinsics);
+            roots.values.extend_from_slice(intrinsics);
         }
         for frame in &self.frames {
-            frame.trace(&mut roots);
+            frame.trace(&mut roots.values);
         }
-        roots.extend_from_slice(&self.roots);
+        roots.values.extend_from_slice(&self.roots);
+        if let Some((value, _)) = self.thrown {
+            roots.values.push(value);
+        }
+        for rejection in &self.rejections {
+            match *rejection {
+                Rejection::Unhandled(promise, _) | Rejection::Handled(promise, _) => roots.values.push(promise),
+            }
+        }
         for loaded in &self.units {
             for template in &loaded.templates {
                 if let Some(r) = template {
-                    roots.push(Value::Object(*r));
+                    roots.values.push(Value::Object(*r));
                 }
             }
         }
         for job in &self.jobs {
             match *job {
                 Job::Reaction(reaction, argument) => {
-                    roots.push(reaction.promise);
-                    roots.push(reaction.resolve);
-                    roots.push(reaction.reject);
-                    roots.push(reaction.handler);
-                    roots.push(argument);
+                    roots.values.push(reaction.promise);
+                    roots.values.push(reaction.resolve);
+                    roots.values.push(reaction.reject);
+                    roots.values.push(reaction.handler);
+                    roots.values.push(argument);
                 }
                 Job::Thenable(promise, thenable, then) => {
-                    roots.push(promise);
-                    roots.push(thenable);
-                    roots.push(then);
+                    roots.values.push(promise);
+                    roots.values.push(thenable);
+                    roots.values.push(then);
                 }
             }
         }
         for module in &self.modules {
-            module.trace(&mut roots);
+            module.trace(&mut roots.values);
         }
         for &(key, symbol) in &self.symbol_registry {
-            roots.push(Value::String(key));
-            roots.push(Value::Symbol(symbol));
+            roots.values.push(Value::String(key));
+            roots.values.push(Value::Symbol(symbol));
         }
         for (_, load) in &self.loads {
             match load.payload {
-                Payload::Graph(value) | Payload::Dynamic(value) => roots.push(value),
+                Payload::Graph(value) | Payload::Dynamic(value) => roots.values.push(value),
             }
         }
+        self.host.trace(&mut roots);
         roots
     }
 
     /// Collects garbage if the heap asks for it: a safepoint, where everything live is reachable from the roots.
-    pub fn safepoint(&mut self) {
+    pub fn safepoint(&mut self)
+        total_if { (host out : _) → H-Host.trace-total_if this-call host out }
+    {
         if self.heap.wants_collection() {
             let roots = self.trace_roots();
             self.heap.collect(&roots);

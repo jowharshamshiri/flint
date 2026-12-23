@@ -3,12 +3,13 @@
 //! able to run the next task; malformed source fails cleanly; cyclic garbage is collected; and the activation
 //! limit is exact at every depth around it.
 
-use crate::agent::{Abrupt, MAX_ACTIVATIONS};
+use crate::agent::{Abrupt, Agent, MAX_ACTIVATIONS};
 use crate::atom::index_text;
 use crate::heap::HEAP_LIMIT;
+use crate::place::line_and_column;
 use crate::realm::Intrinsic;
-use crate::testing::{agent, is_error, is_text, number, run, value};
-use crate::value::Value;
+use crate::testing::{TestHost, agent, install_helpers, is_error, is_text, number, run, value};
+use crate::value::{Ref, Value};
 use std::vec::Vec;
 
 #[test]
@@ -293,10 +294,161 @@ fn a_deep_chain_of_weak_map_entries_survives_a_collection_whole() {
     // §24.3: an entry's value is live while its key is. A chain of entries, each key the value of the one before,
     // stays whole while its head is live; the collector reaches it in linear work.
     let mut a = agent();
-    assert!(a.install_test262_host().is_ok());
+    install_helpers(&mut a);
     assert!(value(&mut a, b"var m = new WeakMap(), head = {}; \
         for (var key = head, i = 0; i < 50000; i++, key = m.get(key)) m.set(key, {}); \
-        m.set({}, { dropped: true }); $262.gc(); \
+        m.set({}, { dropped: true }); gc(); \
         var n = 0; for (key = head; key !== undefined; key = m.get(key)) n++; n === 50001")
         == Value::Boolean(true));
+}
+
+#[test]
+#[partial]
+fn a_hosts_functions_run_with_what_they_were_called_with_and_call_back_within_the_activation_limit() {
+    let mut a = agent();
+    install_helpers(&mut a);
+    // The host's function calls its argument with its own `this` and the value it closes over.
+    assert!(value(&mut a, b"callBack.call('x', function (n) { 'use strict'; return this + n; }) === 'x5'") == Value::Boolean(true));
+    // What the callback throws passes through the host.
+    assert!(value(&mut a, b"var t; try { callBack(function () { throw 3; }); } catch (e) { t = e; } t === 3") == Value::Boolean(true));
+    // Script and host that call each other without end run out of activations, which script can catch.
+    assert!(value(&mut a, b"var depth = 0; function again() { depth++; callBack(again); } \
+        var r; try { again(); } catch (e) { r = e instanceof RangeError; } r && depth > 100 && depth < 1024") == Value::Boolean(true));
+    // Only a constructor constructs; its objects take new.target's prototype, and are ordinary to the engine.
+    assert!(value(&mut a, b"var n; try { new callBack(function () {}); } catch (e) { n = e instanceof TypeError; } \
+        var c; try { Pair(); } catch (e) { c = e instanceof TypeError; } \
+        Pair.prototype = { kind: 'pair' }; class Sub extends Pair { get sub() { return true; } } \
+        var p = new Pair(); p.own = 1; \
+        n && c && p.kind === 'pair' && p.own === 1 && new Sub().sub && Object.prototype.toString.call(p) === '[object Object]'")
+        == Value::Boolean(true));
+    let Value::Object(p) = value(&mut a, b"p") else { panic!("an object") };
+    assert!(a.platform_object(Value::Object(p)) == Some((7, 40)));
+    assert!(a.platform_object(Value::Null).is_none());
+    let plain = value(&mut a, b"({})");
+    assert!(a.platform_object(plain).is_none());
+}
+
+#[test]
+#[partial]
+fn a_host_that_denies_compiling_strings_makes_eval_and_function_throw_an_eval_error() {
+    let mut a = agent();
+    // Each way to compile a string, run as code that counts the EvalErrors.
+    let source: &[u8] = b"function denied(f) { try { f(); return 0; } catch (e) { return e instanceof EvalError ? 1 : 100; } } \
+        var ran = 0, ways = [() => eval('ran++'), () => (0, eval)('ran++'), () => new Function('ran++')(), () => Function('ran++')(), \
+            () => { (function* () {}).constructor('ran++')().next(); }, () => { (async function () {}).constructor('ran++')(); }, \
+            () => { (async function* () {}).constructor('ran++')().next(); }]; \
+        var count = 0; for (var way of ways) count += denied(way); count";
+    assert!(value(&mut a, source) == number(0));
+    assert!(value(&mut a, b"ran") == number(7));
+    a.host.compiles = false;
+    assert!(value(&mut a, source) == number(7));
+    assert!(value(&mut a, b"ran") == number(0));
+    // The host is asked before the text is parsed, and only of strings.
+    assert!(value(&mut a, b"denied(() => eval('((')) === 1 && denied(() => new Function('((')) === 1 && eval(5) === 5")
+        == Value::Boolean(true));
+}
+
+/// The object that a script evaluates to.
+#[partial]
+fn object_of(a: &mut Agent<TestHost>, source: &[u8]) -> Ref {
+    match value(a, source) {
+        Value::Object(o) => o,
+        _ => panic!("an object"),
+    }
+}
+
+#[test]
+#[partial]
+fn a_link_of_the_host_keeps_a_value_while_its_object_lives_and_no_longer() {
+    let mut a = agent();
+    install_helpers(&mut a);
+    // Three platform objects in a ring of links, as the nodes of a tree are, and a plain value that hangs on one.
+    value(&mut a, b"var one = new Pair(), two = new Pair(), three = new Pair(), hung = { hung: true };");
+    let one = object_of(&mut a, b"one");
+    let two = object_of(&mut a, b"two");
+    let three = object_of(&mut a, b"three");
+    let hung = object_of(&mut a, b"hung");
+    a.host.links = vec![(one, Value::Object(two)), (two, Value::Object(three)), (three, Value::Object(one)), (three, Value::Object(hung))];
+    // Script holds one of the ring, which holds the rest.
+    value(&mut a, b"one = three = hung = null; gc();");
+    assert!(a.heap.object(one).is_some() && a.heap.object(three).is_some() && a.heap.object(hung).is_some());
+    assert!(a.heap.take_freed().len() == 0);
+    // Once it holds none, the ring goes whole, and the host is told of its platform objects.
+    value(&mut a, b"two = null; gc();");
+    a.host.links = Vec::new();
+    assert!(a.heap.object(one).is_none() && a.heap.object(two).is_none() && a.heap.object(three).is_none());
+    assert!(a.heap.take_freed() == vec![(7, 40), (7, 40), (7, 40)] && a.heap.take_freed().len() == 0);
+}
+
+#[test]
+#[partial]
+fn a_collection_while_a_job_runs_keeps_what_the_job_settles() {
+    // Each callback makes several times the garbage that starts a collection, and the queue holds its job no more.
+    let mut a = agent();
+    value(&mut a, b"var got = []; function junk(v) { for (var i = 0; i < 400000; i++) { var t = { i: i }; } return v; } \
+        Promise.resolve('then').then(junk).then(v => got.push(v)); Promise.reject('catch').catch(junk).then(v => got.push(v)); \
+        Promise.resolve('throw').then(v => { throw junk(v); }).catch(v => got.push(v)); \
+        Promise.resolve({ then(resolve) { resolve(junk('thenable')); } }).then(v => got.push(v)); \
+        Promise.resolve({ then() { throw junk('thrown'); } }).catch(v => got.push(v)); \
+        (async () => { await null; junk(); got.push(await junk('await')); })();");
+    assert!(value(&mut a, b"['then', 'catch', 'throw', 'thenable', 'thrown', 'await'].every(v => got.includes(v)) && got.length === 6") == Value::Boolean(true));
+}
+
+/// The line and column at which the script's exception was thrown.
+#[partial]
+fn thrown_place(a: &mut Agent<TestHost>, source: &[u8]) -> Option<(u32, u32)> {
+    let ran = match a.parse_script(source) {
+        Ok(unit) => a.evaluate_script(unit).map(|_| ()),
+        Err(abrupt) => Err(abrupt),
+    };
+    let Err(Abrupt::Throw(error)) = ran else { panic!("the script throws") };
+    let place = a.thrown_at(error)?;
+    let text = match place.unit {
+        Some(unit) => a.units.get(unit as usize)?.source.clone(),
+        None => source.to_vec(),
+    };
+    Some(line_and_column(&text, place.at))
+}
+
+#[test]
+#[partial]
+fn an_exception_says_where_it_was_thrown() {
+    let mut a = agent();
+    assert!(thrown_place(&mut a, b"var x = 1;\n  missing;") == Some((2, 3)));
+    assert!(thrown_place(&mut a, b"1;\r\nvar o = {};\ro.a\n  .b\n  .c()") == Some((4, 4)));
+    assert!(thrown_place(&mut a, b"'\xf0\x9f\x98\x80\xe2\x80\xa8';  throw 1") == Some((2, 5)));
+    assert!(thrown_place(&mut a, b"function f() {\n  throw new Error('f')\n}\nf()") == Some((2, 3)));
+    // An error that is caught and thrown again is where it began; an eval's is at its call.
+    assert!(thrown_place(&mut a, b"try {\n null.x } catch (e) {\n throw e }") == Some((2, 7)));
+    assert!(thrown_place(&mut a, b"\n eval('\\n\\n missing')") == Some((2, 2)) && thrown_place(&mut a, b"\n eval('1 +')") == Some((2, 2)));
+    // A text that does not parse says where.
+    assert!(thrown_place(&mut a, b"1;\n var 5") == Some((2, 6)));
+}
+
+#[test]
+#[partial]
+fn an_error_names_what_cannot_be_called_or_read() {
+    let mut a = agent();
+    value(&mut a, b"var o = { p: {} }; function said(f) { try { f() } catch (e) { return e.name + ': ' + e.message } } 1");
+    for (source, wanted) in [
+        (b"said(() => o.p.q())".as_slice(), b"TypeError: o.p.q is not a function".as_slice()),
+        (b"said(() => o.q(1, [2]))", b"TypeError: o.q is not a function"),
+        (b"said(() => new o.p.Q(1))", b"TypeError: o.p.Q is not a constructor"),
+        (b"said(() => o.p.q.r)", b"TypeError: o.p.q is undefined"),
+        (b"said(() => o.q.r())", b"TypeError: o.q is undefined"),
+        (b"said(() => { var n = null; n.r })", b"TypeError: n is null"),
+        (b"said(() => o.toString().q())", b"TypeError: (intermediate value).q is not a function"),
+        (b"said(() => o['q']())", b"TypeError: Value is not a function"),
+        (b"said(() => o.p[1]())", b"TypeError: Value is not a function"),
+        (b"said(() => { var u; (1, u)() })", b"TypeError: Value is not a function"),
+        (b"said(() => { var f = () => 1; f(o)(2) })", b"TypeError: Value is not a function"),
+        (b"said(() => { var u; return u(o) })", b"TypeError: u is not a function"),
+        (b"said(() => [].map(5))", b"TypeError: map callback is not a function"),
+    ] {
+        let mut test: Vec<u8> = source.to_vec();
+        test.extend_from_slice(b" === '");
+        test.extend_from_slice(wanted);
+        test.push(b'\'');
+        assert!(value(&mut a, &test) == Value::Boolean(true));
+    }
 }

@@ -32,10 +32,30 @@ pub struct Symbol {
 pub enum Cell {
     Free,
     String(Vec<u16>),
+    /// Text that strings share: each is its first units, so that a string made by adding to another copies only what is added.
+    Buffer(Vec<u16>),
+    /// A string: the first `length` units of the buffer.
+    Shared { buffer: Ref, length: usize },
     Symbol(Symbol),
     Object(Object),
     Environment(Environment),
     BigInt(js_bigint::BigInt),
+}
+
+/// What a collection starts from.
+#[derive(Drop)]
+pub struct Roots {
+    /// The values that live whatever reaches them.
+    pub values: Vec<Value>,
+    /// Each value that lives while the cell beside it does: how a host keeps what belongs to an object of its own
+    /// without keeping the object.
+    pub links: Vec<(Ref, Value)>,
+}
+
+impl Roots {
+    pub fn new() -> Roots {
+        Roots { values: Vec::new(), links: Vec::new() }
+    }
 }
 
 /// Why an allocation was refused.
@@ -54,13 +74,16 @@ pub struct Heap {
     pub bytes: usize,
     /// The bytes at which the agent collects at its next safepoint.
     pub threshold: usize,
+    /// The class and handle of each platform object that a collection freed, until the host takes them.
+    pub freed: Vec<(u32, u64)>,
 }
 
 /// The bytes a cell takes, as the budget counts them.
 pub fn cell_bytes(cell: &Cell) -> usize {
     match cell {
         Cell::Free => 16,
-        Cell::String(units) => units.len().saturating_mul(2).saturating_add(48),
+        Cell::String(units) | Cell::Buffer(units) => units.len().saturating_mul(2).saturating_add(48),
+        Cell::Shared { .. } => 48,
         Cell::Symbol(_) => 48,
         Cell::Object(object) => object.bytes(),
         Cell::Environment(environment) => environment.bytes(),
@@ -70,7 +93,7 @@ pub fn cell_bytes(cell: &Cell) -> usize {
 
 impl Heap {
     pub fn new() -> Heap {
-        Heap { cells: Vec::new(), free: Vec::new(), bytes: 0, threshold: MIN_THRESHOLD }
+        Heap { cells: Vec::new(), free: Vec::new(), bytes: 0, threshold: MIN_THRESHOLD, freed: Vec::new() }
     }
 
     /// Adds a cell, counting its bytes. Refuses once the budget is passed: the agent then collects and, if that
@@ -119,8 +142,47 @@ impl Heap {
     pub fn string(&self, r: Ref) -> Option<&[u16]> {
         match self.cells.get(r as usize) {
             Some(Cell::String(units)) => Some(units),
+            Some(Cell::Shared { buffer, length }) => match self.cells.get(*buffer as usize) {
+                Some(Cell::Buffer(units)) => units.get(..*length),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// The buffer that the string is the whole of, which more may be added to without a string of it changing.
+    fn whole_buffer(&self, r: Ref) -> Option<Ref> {
+        match self.cells.get(r as usize) {
+            Some(Cell::Shared { buffer, length }) => match self.cells.get(*buffer as usize) {
+                Some(Cell::Buffer(units)) => if units.len() == *length { Some(*buffer) } else { None },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The string `first` followed by `more`, of `length` units in all, in a buffer: the one that `first` is the whole of, or a new
+    /// one. None if `first` is no string.
+    pub fn joined(&mut self, first: Ref, more: &[u16], length: usize) -> Result<Option<Ref>, Refusal> {
+        let buffer = match self.whole_buffer(first) {
+            Some(buffer) => {
+                self.grow(more.len().saturating_mul(2))?;
+                if let Some(Cell::Buffer(units)) = self.cells.get_mut(buffer as usize) {
+                    units.extend_from_slice(more);
+                }
+                buffer
+            }
+            None => {
+                let mut units: Vec<u16> = Vec::new();
+                match self.string(first) {
+                    Some(text) => units.extend_from_slice(text),
+                    None => return Ok(None),
+                }
+                units.extend_from_slice(more);
+                self.alloc(Cell::Buffer(units))?
+            }
+        };
+        Ok(Some(self.alloc(Cell::Shared { buffer, length })?))
     }
 
     pub fn symbol(&self, r: Ref) -> Option<Symbol> {
@@ -174,6 +236,7 @@ impl Heap {
                         children.push(Value::String(description));
                     }
                 }
+                Some(Cell::Shared { buffer, .. }) => children.push(Value::String(*buffer)),
                 Some(Cell::Object(object)) => object.trace(&mut children),
                 Some(Cell::Environment(environment)) => environment.trace(&mut children),
                 _ => {}
@@ -195,23 +258,33 @@ impl Heap {
         self.bytes >= self.threshold
     }
 
+    /// Takes the platform objects that collections freed since it was last asked. Their cells may be in use again, so a
+    /// host forgets its references to them before it reads any.
+    pub fn take_freed(&mut self) -> Vec<(u32, u64)> {
+        std::mem::replace(&mut self.freed, Vec::new())
+    }
+
     /// Collects every cell that `roots` do not reach: marks from them with a worklist, then frees the rest and
     /// recounts the bytes of what is live. The next collection comes when the heap has doubled, but `HEADROOM`
     /// before the budget; once what is live leaves less than twice that, halfway from it to the budget.
-    pub fn collect(&mut self, roots: &[Value]) {
+    pub fn collect(&mut self, roots: &Roots) {
         let count = self.cells.len();
         let mut marks: Vec<bool> = Vec::new();
         marks.resize(count, false);
         // A cell is marked when it is pushed, so each enters the worklist once and the work is at most `count`.
         let mut work: Vec<Ref> = Vec::new();
         let mut visited: Vec<Ref> = Vec::new();
-        mark_all(roots, &mut marks, &mut work);
+        mark_all(&roots.values, &mut marks, &mut work);
         self.drain(&mut marks, &mut work, &mut visited);
         // Ephemerons (§24.3, §24.4): a weak collection's value is reachable once its key is. Each reached cell is
         // looked at once, in the order it was reached: a weak collection files the values of its entries whose keys
         // are not yet reached under those keys, and marks the others' values; a cell reached later marks the values
-        // filed under it. Each entry is filed and released at most once, so the work is linear in the heap.
+        // filed under it. The host's links are filed before any cell is looked at. Each entry is filed and released at
+        // most once, so the work is linear in the heap and the links.
         let mut waiting: HashMap<Ref, Vec<Value>> = HashMap::new();
+        for link in &roots.links {
+            file(&mut waiting, link.0, link.1);
+        }
         let mut seen: usize = 0;
         while seen < visited.len() && seen < count {
             let Some(&r) = visited.get(seen) else { break };
@@ -228,14 +301,7 @@ impl Heap {
                                 if is_marked(&marks, *key) {
                                     reached.push(*value);
                                 } else if let Some(k) = key.cell() {
-                                    match waiting.get_mut(&k) {
-                                        Some(values) => values.push(*value),
-                                        None => {
-                                            let mut values: Vec<Value> = Vec::new();
-                                            values.push(*value);
-                                            waiting.insert(k, values);
-                                        }
-                                    }
+                                    file(&mut waiting, k, *value);
                                 }
                             }
                         }
@@ -291,6 +357,11 @@ impl Heap {
                 if marked {
                     live = live.saturating_add(cell_bytes(cell));
                 } else {
+                    if let Cell::Object(object) = cell {
+                        if let Kind::Platform { class, handle } = &object.kind {
+                            self.freed.push((*class, *handle));
+                        }
+                    }
                     *cell = Cell::Free;
                     live = live.saturating_add(16);
                     if let Some(r) = reference(at) {
@@ -309,6 +380,18 @@ impl Heap {
             live.saturating_add(room / 2)
         };
         self.threshold = if doubled < MIN_THRESHOLD { MIN_THRESHOLD } else if doubled > ceiling { ceiling } else { doubled };
+    }
+}
+
+/// Files `value` under the cell `key`, to be marked once `key` is reached.
+fn file(waiting: &mut HashMap<Ref, Vec<Value>>, key: Ref, value: Value) {
+    match waiting.get_mut(&key) {
+        Some(values) => values.push(value),
+        None => {
+            let mut values: Vec<Value> = Vec::new();
+            values.push(value);
+            waiting.insert(key, values);
+        }
     }
 }
 

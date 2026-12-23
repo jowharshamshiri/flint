@@ -1,22 +1,106 @@
 //! What the end-to-end tests share: an agent, running scripts, reading values, and a host that serves modules
 //! from a list of files.
 
-use crate::agent::{Agent, Completion, FixedClock};
+use crate::agent::{Agent, Clock, Completion, Host};
+use crate::builtin::Builtin;
+use crate::heap::Roots;
 use crate::object::{Kind, PromiseState};
 use crate::realm::{ErrorKind, Intrinsic};
-use crate::value::{Value, from_u64};
+use crate::value::{Ref, Value, from_u64};
 use std::vec::Vec;
+
+/// The unit tests' host: a clock that always reads the same time, the functions of `install_helpers`, and its answer on
+/// compiling strings.
+#[derive(Drop)]
+pub struct TestHost {
+    pub milliseconds: i64,
+    /// What it keeps alive while an object is.
+    pub links: Vec<(Ref, Value)>,
+    /// Whether eval and Function may compile strings.
+    pub compiles: bool,
+}
+
+impl Clock for TestHost {
+    fn now(&mut self) -> Option<i64> {
+        Some(self.milliseconds)
+    }
+}
+
+const CREATE_REALM: u32 = 0;
+const DETACH: u32 = 1;
+const GC: u32 = 2;
+const HELD: u32 = 3;
+const PAIR: u32 = 4;
+
+impl Host for TestHost {
+    #[partial]
+    fn call(agent: &mut Agent<TestHost>, id: u32, function: Value, this: Value, arguments: &[Value], new_target: Value,
+        budget: u32) -> Completion<Value>
+    {
+        let first = crate::builtins::argument(arguments, 0);
+        if id == CREATE_REALM {
+            let realm = agent.create_realm()?;
+            Ok(agent.realm_intrinsic(realm, Intrinsic::GlobalObject))
+        } else if id == DETACH {
+            let Value::Object(buffer) = first else { panic!("detach takes an ArrayBuffer") };
+            agent.detach_array_buffer(buffer)?;
+            Ok(Value::Undefined)
+        } else if id == GC {
+            let roots = agent.trace_roots();
+            agent.heap.collect(&roots);
+            Ok(Value::Undefined)
+        } else if id == HELD {
+            // Calls its argument with its own `this`, from the host back into script.
+            let captured = agent.captured(function)?;
+            agent.call(first, this, &captured, budget)
+        } else if id == PAIR {
+            // A platform object of class 7, made by `new Pair(handle)` alone.
+            if new_target == Value::Undefined {
+                return Err(agent.type_error(b"Pair needs new"));
+            }
+            let prototype = agent.prototype_from_constructor(new_target, Intrinsic::ObjectPrototype, budget)?;
+            Ok(Value::Object(agent.object(Kind::Platform { class: 7, handle: 40 }, prototype)?))
+        } else {
+            panic!("an unknown host function")
+        }
+    }
+
+    fn trace(&self, out: &mut Roots) {
+        out.links.extend_from_slice(&self.links);
+    }
+
+    fn may_compile(&mut self, _source: &[u8], _place: Option<crate::place::Place>) -> bool {
+        self.compiles
+    }
+}
+
+/// Defines the helpers as globals: `createRealm()`, which gives the new realm's global object, `detach(buffer)`,
+/// `gc()`, `callBack(f)`, which calls `f` with its own `this` and the value 5, and the constructor `Pair`.
+#[partial]
+pub fn install_helpers(agent: &mut Agent<TestHost>) {
+    let helpers: [(&[u8], Builtin, u32); 5] = [
+        (b"createRealm", Builtin::Host(CREATE_REALM), 0),
+        (b"detach", Builtin::Host(DETACH), 1),
+        (b"gc", Builtin::Host(GC), 0),
+        (b"callBack", Builtin::Host(HELD), 1),
+        (b"Pair", Builtin::HostConstructor(PAIR), 0),
+    ];
+    for &(name, builtin, length) in &helpers {
+        let Ok(function) = agent.builtin_function(builtin, &[Value::Number(from_u64(5))], length, name) else { panic!("a function") };
+        assert!(agent.install_global(name, function).is_ok());
+    }
+}
 
 /// An agent whose clock reads the epoch.
 #[partial]
-pub fn agent() -> Agent<FixedClock> {
+pub fn agent() -> Agent<TestHost> {
     agent_at(0)
 }
 
 /// An agent whose clock always reads `milliseconds` since the epoch.
 #[partial]
-pub fn agent_at(milliseconds: i64) -> Agent<FixedClock> {
-    match Agent::new(FixedClock { milliseconds }) {
+pub fn agent_at(milliseconds: i64) -> Agent<TestHost> {
+    match Agent::new(TestHost { milliseconds, links: Vec::new(), compiles: true }) {
         Ok(agent) => agent,
         Err(_) => panic!("an agent"),
     }
@@ -24,14 +108,14 @@ pub fn agent_at(milliseconds: i64) -> Agent<FixedClock> {
 
 /// Parses and evaluates a script as one task.
 #[partial]
-pub fn run(agent: &mut Agent<FixedClock>, source: &[u8]) -> Completion<Value> {
+pub fn run(agent: &mut Agent<TestHost>, source: &[u8]) -> Completion<Value> {
     let unit = agent.parse_script(source)?;
     agent.evaluate_script(unit)
 }
 
 /// The completion value of a script that completes normally.
 #[partial]
-pub fn value(agent: &mut Agent<FixedClock>, source: &[u8]) -> Value {
+pub fn value(agent: &mut Agent<TestHost>, source: &[u8]) -> Value {
     match run(agent, source) {
         Ok(value) => value,
         Err(_) => panic!("the script completes normally"),
@@ -44,7 +128,7 @@ pub fn number(n: u64) -> Value {
 
 /// Whether a value is the string of the ASCII `text`.
 #[partial]
-pub fn is_text(agent: &Agent<FixedClock>, value: Value, text: &[u8]) -> bool {
+pub fn is_text(agent: &Agent<TestHost>, value: Value, text: &[u8]) -> bool {
     let Value::String(r) = value else { return false };
     let Some(units) = agent.heap.string(r) else { return false };
     let mut expected: Vec<u16> = Vec::new();
@@ -56,7 +140,7 @@ pub fn is_text(agent: &Agent<FixedClock>, value: Value, text: &[u8]) -> bool {
 
 /// Whether a value is an error object whose prototype is the intrinsic `prototype`.
 #[partial]
-pub fn is_error(agent: &Agent<FixedClock>, value: Value, prototype: Intrinsic) -> bool {
+pub fn is_error(agent: &Agent<TestHost>, value: Value, prototype: Intrinsic) -> bool {
     let Value::Object(r) = value else { return false };
     match agent.heap.object(r) {
         Some(object) => match object.kind {
@@ -69,7 +153,7 @@ pub fn is_error(agent: &Agent<FixedClock>, value: Value, prototype: Intrinsic) -
 
 /// A promise's state and result.
 #[partial]
-pub fn promise(agent: &Agent<FixedClock>, value: Value) -> (PromiseState, Value) {
+pub fn promise(agent: &Agent<TestHost>, value: Value) -> (PromiseState, Value) {
     let Value::Object(r) = value else { panic!("a promise") };
     match agent.heap.object(r) {
         Some(object) => match &object.kind {
@@ -83,26 +167,26 @@ pub fn promise(agent: &Agent<FixedClock>, value: Value) -> (PromiseState, Value)
 /// A host whose modules are its files, (specifier, source) pairs: it parses each file once, the first time a
 /// specifier names it, and fails the load of any other specifier with a TypeError.
 #[derive(Drop)]
-pub struct Host {
+pub struct ModuleHost {
     pub files: Vec<(Vec<u8>, Vec<u8>)>,
     pub parsed: Vec<(usize, u32)>,
     /// How many loads it has answered.
     pub loads: u32,
 }
 
-impl Host {
+impl ModuleHost {
     #[partial]
-    pub fn new(files: &[(&[u8], &[u8])]) -> Host {
+    pub fn new(files: &[(&[u8], &[u8])]) -> ModuleHost {
         let mut owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for &(name, source) in files {
             owned.push((name.to_vec(), source.to_vec()));
         }
-        Host { files: owned, parsed: Vec::new(), loads: 0 }
+        ModuleHost { files: owned, parsed: Vec::new(), loads: 0 }
     }
 
     /// The module of a file, parsed once.
     #[partial]
-    pub fn module(&mut self, agent: &mut Agent<FixedClock>, specifier: &[u16]) -> Completion<u32> {
+    pub fn module(&mut self, agent: &mut Agent<TestHost>, specifier: &[u16]) -> Completion<u32> {
         let mut i = 0;
         while i < self.files.len() {
             let Some((name, source)) = self.files.get(i) else { panic!("a file") };
@@ -128,7 +212,7 @@ impl Host {
 
     /// Answers every load the agent asks for and runs the jobs, until it asks for none.
     #[partial]
-    pub fn serve(&mut self, agent: &mut Agent<FixedClock>) {
+    pub fn serve(&mut self, agent: &mut Agent<TestHost>) {
         let mut rounds = 0;
         while rounds < 1000 {
             rounds += 1;
@@ -143,6 +227,7 @@ impl Host {
                 continue;
             }
             for request in &requests {
+                agent.begin_task();
                 let result = self.module(agent, &request.request.specifier);
                 self.loads = self.loads.saturating_add(1);
                 if agent.finish_load(request.id, result).is_err() {
@@ -155,7 +240,7 @@ impl Host {
 
     /// Runs the file `name` as the host's module: the state and result of its promise once nothing is left to do.
     #[partial]
-    pub fn run_module(&mut self, agent: &mut Agent<FixedClock>, name: &[u8]) -> (PromiseState, Value) {
+    pub fn run_module(&mut self, agent: &mut Agent<TestHost>, name: &[u8]) -> (PromiseState, Value) {
         let mut specifier: Vec<u16> = Vec::new();
         for &byte in name {
             specifier.push(byte as u16);

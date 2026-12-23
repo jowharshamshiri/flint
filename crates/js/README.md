@@ -43,9 +43,12 @@ localeCompare come from `js_string`; RegExp's matching from `js_regexp`, whose s
 arithmetic, forms and parser from `js_date`; Number's conversions from `js_bigint`; and Math's functions from
 `js_math`.
 
-`host262` is not a family of the realm: it is Test262's host-defined `print` and `$262` (`createRealm`,
-`detachArrayBuffer`, `evalScript`, `gc`, `global`), which only a Test262 runner installs, with
-`install_test262_host`.
+The engine has no host function of its own. A program that runs it implements `Host` (`src/agent.rt`): its clock,
+`call`, which runs the functions it makes with `Builtin::Host(id)` and `Builtin::HostConstructor(id)`, `trace`,
+which gives the collector the values it keeps, and `may_compile`, which says whether eval and Function may compile a
+string (HostEnsureCanCompileStrings). Its objects are `Kind::Platform`, a class and a handle, which
+`platform_object` reads. Test262's `print` and `$262` are its runner's (`tests/test262/src/host262.rt`); the unit
+tests' helpers are `src/testing.rt`'s.
 
 A builtin runs in its own realm: `call` and `construct` make the builtin's realm current while it runs, so
 `self.intrinsic(...)` and the errors it throws are its realm's. A prototype a constructor falls back to comes from
