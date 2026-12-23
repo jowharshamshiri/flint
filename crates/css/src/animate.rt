@@ -12,6 +12,7 @@ use crate::computed::{self, Style, Viewport};
 use crate::decl::Name;
 use crate::mix;
 use crate::props::{self, Specified};
+use crate::selector::PseudoElement;
 use crate::sheet::Rule;
 use crate::shorthand;
 use crate::space::{self, ONE};
@@ -933,10 +934,14 @@ pub struct Playing {
     transitions: Vec<(Transition, i64)>,
 }
 
+/// What animations and transitions play on: an element, or a pseudo-element of it.
+pub type Player = (NodeId, Option<PseudoElement>);
+
 /// An event of an element's animation or transition.
 #[derive(Clone, Drop)]
 pub struct Told {
     pub node: NodeId,
+    pub pseudo: Option<PseudoElement>,
     /// Whether it is a transition's, which is of the property `name`, and not an animation's of that name.
     pub transition: bool,
     pub name: Text,
@@ -951,10 +956,10 @@ pub struct Told {
 pub struct Motion {
     /// The timeline's time, in seconds (fixed point).
     pub time: i64,
-    playing: HashMap<NodeId, Playing>,
+    playing: HashMap<Player, Playing>,
     /// The styles that elements had before anything played on them, for those that transitions start from. None are kept while
     /// nothing says `transition`.
-    before: HashMap<NodeId, Style>,
+    before: HashMap<Player, Style>,
     pub transitional: bool,
     /// What was canceled since the last events were told.
     canceled: Vec<Told>,
@@ -981,6 +986,15 @@ fn items_of(style: &Style, name: &[u8]) -> usize {
     count
 }
 
+/// An element's own events come before those of its `::before`, and these before its `::after`'s.
+fn pseudo_order(pseudo: Option<PseudoElement>) -> u8 {
+    match pseudo {
+        None => 0,
+        Some(PseudoElement::Before) => 1,
+        Some(_) => 2,
+    }
+}
+
 /// Whether two computed values are one: they are written alike.
 fn is_same(a: &Value, b: &Value) -> bool {
     text::same(&a.serialize(), &b.serialize())
@@ -998,14 +1012,14 @@ impl Motion {
     }
 
     /// What plays on an element.
-    pub fn of(&self, node: NodeId) -> Option<&Playing> {
+    pub fn of(&self, node: Player) -> Option<&Playing> {
         self.playing.get(&node)
     }
 
     /// Notes the style that an element had before anything played on it.
     pub fn start_from(&mut self, node: NodeId, style: Style) {
         if !style.is_hidden() {
-            self.before.insert(node, style);
+            self.before.insert((node, None), style);
         }
     }
 
@@ -1029,24 +1043,24 @@ impl Motion {
     }
 
     /// Notes that an animation stopped before its end (CSS Animations 1 §4.2, `animationcancel`): one that was told to have started.
-    fn cancel_animation(&mut self, node: NodeId, animation: &Animation) {
+    fn cancel_animation(&mut self, node: Player, animation: &Animation) {
         if animation.told.map_or(false, |told| told.0 < 2) {
             let elapsed = self.time.saturating_sub(animation.start).saturating_sub(animation.timing.delay).max(0);
-            self.canceled.push(Told { node, transition: false, name: animation.name.clone(), which: 3, elapsed });
+            self.canceled.push(Told { node: node.0, pseudo: node.1, transition: false, name: animation.name.clone(), which: 3, elapsed });
         }
     }
 
     /// Notes that a transition stopped before its end (CSS Transitions 1 §6, `transitioncancel`): one that was told to run, until `told`.
-    fn cancel_transition(&mut self, node: NodeId, transition: &Transition, told: i64) {
+    fn cancel_transition(&mut self, node: Player, transition: &Transition, told: i64) {
         if told >= transition.start {
             let elapsed = self.time.saturating_sub(transition.start).saturating_sub(transition.delay).max(0);
-            self.canceled.push(Told { node, transition: true, name: text::ascii(props::name(transition.property)), which: 3, elapsed });
+            self.canceled.push(Told { node: node.0, pseudo: node.1, transition: true, name: text::ascii(props::name(transition.property)), which: 3, elapsed });
         }
     }
 
-    /// The elements on which something plays.
-    pub fn playing_nodes(&self) -> Vec<NodeId> {
-        let mut out: Vec<NodeId> = Vec::new();
+    /// The elements and pseudo-elements on which something plays.
+    pub fn players(&self) -> Vec<Player> {
+        let mut out: Vec<Player> = Vec::new();
         for (&node, _) in &self.playing {
             out.push(node);
         }
@@ -1055,25 +1069,29 @@ impl Motion {
 
     /// Forgets an element: it is gone from the document, which cancels what plays on it.
     pub fn forget(&mut self, node: NodeId) {
-        if let Some(playing) = self.playing.remove(&node) {
-            for animation in &playing.animations {
-                self.cancel_animation(node, animation);
+        for player in [(node, None), (node, Some(PseudoElement::Before)), (node, Some(PseudoElement::After))] {
+            if let Some(playing) = self.playing.remove(&player) {
+                for animation in &playing.animations {
+                    self.cancel_animation(player, animation);
+                }
+                for (transition, told) in &playing.transitions {
+                    self.cancel_transition(player, transition, *told);
+                }
             }
-            for (transition, told) in &playing.transitions {
-                self.cancel_transition(node, transition, *told);
-            }
+            self.before.remove(&player);
         }
-        self.before.remove(&node);
     }
 
     /// The elements that something is kept of.
     pub fn nodes(&self) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
-        for (&node, _) in &self.playing {
-            out.push(node);
+        for (&(node, _), _) in &self.playing {
+            if !out.contains(&node) {
+                out.push(node);
+            }
         }
-        for (&node, _) in &self.before {
-            if !self.playing.contains_key(&node) {
+        for (&(node, pseudo), _) in &self.before {
+            if pseudo.is_none() && !out.contains(&node) {
                 out.push(node);
             }
         }
@@ -1082,7 +1100,7 @@ impl Motion {
 
     /// Starts and ends what an element's new style says: `known` tells which names have keyframes.
     /// `hidden`: the element or one around it is not displayed.
-    pub fn play<F: Fn(&[u32]) -> bool>(&mut self, node: NodeId, style: &Style, hidden: bool, known: &F) {
+    pub fn play<F: Fn(&[u32]) -> bool>(&mut self, node: Player, style: &Style, hidden: bool, known: &F) {
         let mut playing = self.playing.remove(&node).unwrap_or(Playing { animations: Vec::new(), transitions: Vec::new() });
         let mut animations: Vec<Animation> = Vec::new();
         for i in 0..items_of(style, b"animation-name").min(MAX_ANIMATIONS) {
@@ -1136,7 +1154,7 @@ impl Motion {
                 let (events, told) = events_after(&animation.timing, animation.told.unwrap_or((0, 0)), time.saturating_sub(since));
                 for (which, elapsed) in events {
                     let at = since.saturating_add(animation.timing.delay).saturating_add(elapsed);
-                    due.push((at, Told { node, transition: false, name: animation.name.clone(), which, elapsed }));
+                    due.push((at, Told { node: node.0, pseudo: node.1, transition: false, name: animation.name.clone(), which, elapsed }));
                 }
                 animation.told = Some(told);
             }
@@ -1145,7 +1163,7 @@ impl Motion {
                 let mut ended = false;
                 for (which, elapsed) in transition.events(told, time) {
                     let at = if which == 0 { transition.start } else { transition.start.saturating_add(transition.delay).saturating_add(elapsed) };
-                    due.push((at, Told { node, transition: true, name: text::ascii(props::name(transition.property)), which, elapsed }));
+                    due.push((at, Told { node: node.0, pseudo: node.1, transition: true, name: text::ascii(props::name(transition.property)), which, elapsed }));
                     ended = which == 2;
                 }
                 if !ended {
@@ -1155,7 +1173,7 @@ impl Motion {
             playing.transitions = left;
         }
         self.time = time;
-        due.sort_by_key(|event| (event.0, event.1.node, event.1.which));
+        due.sort_by_key(|event| (event.0, event.1.node, pseudo_order(event.1.pseudo), event.1.which));
         let mut all = std::mem::replace(&mut self.canceled, Vec::new());
         for (_, event) in due {
             all.push(event);

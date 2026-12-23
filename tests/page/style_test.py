@@ -122,6 +122,11 @@ def motion(page):
         e.addEventListener(type, x => { seen.push([type, x.elapsedTime]); if (seen.length < 3) e.style.animationDelay = delay; });
         e.style.animation = 'go 100s 2'; for (let i = 0; i < 200 && seen.length < 3; i++) await new Promise(r => setTimeout(r, 5)); return seen; }""",
               [["animationstart", 0], ["animationiteration", 100], ["animationend", 200]], "a delay that changes moves an animation that plays")
+    page.same("""async () => { const e = document.body.appendChild(document.createElement('p')), seen = []; document.head.insertAdjacentHTML('beforeend', '<style>.q::before { content: "q"; opacity: 1; transition: opacity 60ms steps(1, jump-both) } .q.r::before { opacity: 0 } .q::after { content: "a"; animation: go 100s } .q.s::after { content: none }</style>');
+        e.className = 'q'; for (const type of ['transitionend', 'animationstart', 'animationcancel']) e.addEventListener(type, x => seen.push([type, x.pseudoElement])); getComputedStyle(e, '::before').opacity;
+        const until = n => new Promise(r => { const look = () => seen.length >= n ? r() : setTimeout(look, 5); look(); }); await until(1);
+        e.classList.add('r'); getComputedStyle(e, '::before').opacity; await new Promise(r => setTimeout(r, 20)); const middle = getComputedStyle(e, '::before').opacity, own = getComputedStyle(e).opacity; await until(2); e.classList.add('s'); await until(3);
+        return [middle, own, getComputedStyle(e, '::before').opacity, seen]; }""", ["0.5", "1", "0", [["animationstart", "::after"], ["transitionend", "::before"], ["animationcancel", "::after"]]], "what ::before and ::after have plays too")
     page.same("() => { const e = new AnimationEvent('x', { animationName: 'n', elapsedTime: 1.5 }); return [e.animationName, e.elapsedTime, e.pseudoElement]; }", ["n", 1.5, ""], "script makes the events")
 
 
