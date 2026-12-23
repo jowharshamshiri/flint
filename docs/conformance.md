@@ -237,6 +237,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Seven cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `cssom-view` (`matchMedia`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
 | `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
 | `javascript-urls` | F14: no javascript: top-level navigation | A link of the page to a `javascript:` URL |
 | `embedded-objects` | F14's frames | The obsolete `frame` element, which shows no document |
