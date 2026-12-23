@@ -4,6 +4,34 @@ What flint's proofs cover, and what they trust without proof (docs/specification
 trust report"). Each entry names where the trust lies and how it is checked instead. A release may add no entry that
 this register does not hold.
 
+## What "proved" means
+
+A crate or program that flint's documents call proved is one whose Bazel build ends only once AnTT has checked a proof of these
+claims about its code, as the compiler has it before it writes machine code:
+
+- Safety: no undefined behaviour. Every index and every contract that a caller has to meet (`requires`) is shown to
+  hold.
+- No panic: no function marked `#![total]` or `#![never_panics]`, by itself or by its crate, panics. An arithmetic
+  overflow, a failed `unwrap` or an index out of bounds would be a panic.
+- An end: a function of a `#![total]` crate also returns, but for those marked `#[partial]`, or `#[unconfined]` for the
+  calls they wait on. `crates/supervisor` and `crates/worker` serve until they are told to stop, and are `#![never_panics]` alone.
+- Limited system calls: a crate with `specs/Allows.antt` makes no system call but those the file allows. For all but
+  `crates/webapi` that is the allocator's alone.
+- Its contracts: whatever a function's `ensures` states holds when it returns.
+
+Nearly every `ensures` in flint bounds a result: a number's range, an index within its list, a length kept. Three
+crates state what some of their functions compute:
+
+| Crate | What its contracts state |
+|---|---|
+| `crates/wire` | `src/frame.rt`: a frame's 4-byte header is its length in big-endian order, and reading one gives that length, or nothing for 0 or over 16 MiB |
+| `crates/js/string` | `src/utf16.rt`: `is_well_formed` and `to_well_formed` give what `specs/Lib.antt` defines from ECMA-262 §6.1.4.2 and §22.1.3.32 |
+| `crates/font` | `src/linebreak.rt`: there is one line-break opportunity for each character, and none before the first |
+
+So a proved crate is not shown to follow the standard that it implements. That a URL parses as the URL Standard says,
+that a style sheet cascades or that a script computes the right value rests on tests: each crate's `#[test]` functions, and the
+conformance cases of docs/conformance.md. The proofs rest in turn on what the rest of this register lists.
+
 ## The toolchain
 
 | Trusted | Where | Checked by |

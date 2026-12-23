@@ -8,7 +8,7 @@ once per checkout; every later build uses that compiler.
 ## Before you start
 
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
-and QuickRust (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
+and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
 test children) are built with `deps.lock`'s C toolchain, `c-toolchain`, which the run acquires with the other locked

@@ -40,7 +40,8 @@ Schoolbook multiplication makes products near `MAX_BITS` slow: a script can spen
 
 ## Proof and tests
 
-The crate is `#![total]` and builds proved. `#[test]` functions check each operator's sign and carry cases, division
+The crate is `#![total]` and builds
+[proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check each operator's sign and carry cases, division
 by long divisors (with Knuth's add-back step), shifts across limbs, the conversions at their edges (2^53, 2^64, the
 largest and smallest doubles, subnormals, halfway cases), and the formatting of values whose shortest form and exact
 form differ, in radix 10 and others; each was shown to fail on a bug planted in the code it covers.

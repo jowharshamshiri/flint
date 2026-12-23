@@ -28,7 +28,8 @@ the arithmetic and text. Strings are UTF-16 code units (`Vec<u16>`).
 
 ## Proof and tests
 
-The crate is `#![total]` and builds proved. `#[test]` functions check the arithmetic at the edges (the time value
+The crate is `#![total]` and builds
+[proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the arithmetic at the edges (the time value
 range's ends, the ends of the `i64`s, leap years and centuries, negative years and year 0, months out of range such
 as 12, 13, 144, -1 and ±2^64, fractional and infinite arguments, Test262's evaluation-order cases), each format
 against the examples of the clauses and of Test262, and parsing of every accepted form, of each produced form, and

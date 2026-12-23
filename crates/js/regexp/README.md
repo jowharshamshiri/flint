@@ -50,7 +50,8 @@ data and sequences, CaseFolding, SpecialCasing), with an `sh_test` that regenera
 
 ## Proof and tests
 
-The crate is `#![total]` and builds proved. The matcher keeps its backtracking on an explicit stack, not by
+The crate is `#![total]` and builds
+[proved](../../../docs/trust-register.md#what-proved-means). The matcher keeps its backtracking on an explicit stack, not by
 recursion through function pointers, and its loops end by the step budget. The parser's recursion lowers a depth
 budget. `#[test]` functions cover each construct above with expected captures, and each was shown to fail on a bug
 planted in the code it covers.

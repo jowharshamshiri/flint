@@ -1,18 +1,18 @@
 # Process model and wire interfaces
 
-Reference for Flint's interfaces: the processes and how they start,
-the protocols between them, the `wire` crate that every other crate uses to read and write them, and the network
-broker and browser state of `policy`, `transport` and `session`. The schemas in `schemas/` are the normative form of
-each message; this page says where each is produced and checked.
+Reference for Flint's interfaces: the processes and how they start, the protocols between them, the `wire` crate that
+every other crate uses to read and write them, and the network broker and browser state of `policy`, `transport` and
+`session`. The schemas in `schemas/` are the normative form of each message; this page says where each is produced and
+checked.
 
 ## Processes
 
 | Executable | Language | Runs as | Started by |
 |---|---|---|---|
 | `flint` | C (`native/launcher`) | the operator's process | the operator |
-| `libexec/flint-supervisor` | proved Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
+| `libexec/flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
 | `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
-| `libexec/flint-worker` | proved Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
+| `libexec/flint-worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
 | `libexec/flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
 `flint` finds the others beside it, and its data in `resources/`: the CA bundle and the bundled fonts in
@@ -207,7 +207,7 @@ cases, the lifecycle's signals, and isolation).
 
 ## The `policy` crate
 
-`crates/policy` is `#![total]` and proved: URLs and origins, and which requests are allowed (F01, F14, §12 S02).
+`crates/policy` is `#![total]` and [proved](trust-register.md#what-proved-means): URLs and origins, and which requests are allowed (F01, F14, §12 S02).
 
 | Module | Public interface |
 |---|---|
@@ -224,7 +224,7 @@ urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
 ## The `transport` crate
 
-`crates/transport` is `#![total]` and proved: the requests the supervisor sends the network helper, what its replies
+`crates/transport` is `#![total]` and [proved](trust-register.md#what-proved-means): the requests the supervisor sends the network helper, what its replies
 mean, and where requests may connect.
 
 | Module | Public interface |
@@ -238,7 +238,7 @@ Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:
 
 ## The `session` crate
 
-`crates/session` is `#![total]` and proved: the browser state that the supervisor owns (F13).
+`crates/session` is `#![total]` and [proved](trust-register.md#what-proved-means): the browser state that the supervisor owns (F13).
 
 | Module | Public interface |
 |---|---|
@@ -253,7 +253,7 @@ Tests: `//crates/session:session_test`, `//crates/session:suffix_tables_test`; t
 
 ## The `dom` crate
 
-`crates/dom` is `#![total]` and proved: the DOM Standard's node tree (F04, §6's DOM contract). Nodes live in one
+`crates/dom` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM Standard's node tree (F04, §6's DOM contract). Nodes live in one
 store, `Dom`, and are named by `NodeId`; an id from outside is checked on every use, and one that names no node, or
 a released one, gives `Exception::Stale`. Every operation returns its result or the standard's exception
 (`HierarchyRequest`, `NotFound`, `InvalidCharacter`, `Namespace`, `NotSupported`, `InvalidState`, `IndexSize`,
@@ -285,7 +285,7 @@ acyclic with one owner document per node).
 
 ## The `html` crate
 
-`crates/html` is `#![total]` and proved: incremental UTF-8 bytes and EOF become a document tree, with the parser's
+`crates/html` is `#![total]` and [proved](trust-register.md#what-proved-means): incremental UTF-8 bytes and EOF become a document tree, with the parser's
 actions in order (F03, §6's HTML contract). It builds the tree in a `dom::node::Dom`.
 
 | Module | Public interface |
@@ -312,7 +312,7 @@ serialization, template patching and the depth limit), `//crates/html:entity_tab
 
 ## The `css` crate
 
-`crates/css` is `#![total]` and proved: the DOM, its style sheets and the viewport become the computed style of each
+`crates/css` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM, its style sheets and the viewport become the computed style of each
 element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree of a `dom::node::Dom`. Numbers are
 exact fixed-point values in millionths (`text::Num`), since CSSOM serializes at most six decimals; there is no
 floating point in the crate.
@@ -364,7 +364,7 @@ runs the frozen CSS manifest's css-values pages as WPT's parsing and computed-va
 
 ## The JavaScript engine's crates
 
-The engine of F05 is a set of crates under `crates/js`, each `#![total]` and proved. Source text flows through them
+The engine of F05 is a set of crates under `crates/js`, each `#![total]` and [proved](trust-register.md#what-proved-means). Source text flows through them
 in this order: `js_lexer` and `js_parser` make a syntax tree with the grammar's early errors; `js_compiler` analyses
 its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
 The leaf crates never call user code: `js_number` (digits to doubles), `js_unicode` (identifier properties),
@@ -430,7 +430,7 @@ point, fit. §11's wall-clock deadline stays authoritative over the fuel.
 
 ## The `webapi` crate
 
-`crates/webapi` is `#![total]` and proved: the bindings of the DOM, fetch, timers and storage to a page's
+`crates/webapi` is `#![total]` and [proved](trust-register.md#what-proved-means): the bindings of the DOM, fetch, timers and storage to a page's
 JavaScript realm (F06–F08, F14). `Window` is the engine's host in a page: its functions are unconfined, since they read
 the monotonic clock and the time of day, and every call of them ends, script they call back into running on the
 activations that are left (`proofs/Invariants/Window.antt`).
@@ -520,7 +520,7 @@ says it loads at (`//tests/webapi:gate_test`).
 
 ## The `layout` crate
 
-`crates/layout` is `#![total]` and proved: the DOM, its computed styles and the fonts become a box tree and its
+`crates/layout` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM, its computed styles and the fonts become a box tree and its
 geometry (F10, §6's layout contract). Coordinates are integers in layout units, 1/64 of a CSS pixel (a device pixel
 at the profile's device pixel ratio of 1), and every coordinate layout makes is clamped to ±2^28 units
 (`geom::LIMIT`), so its arithmetic never overflows.
@@ -592,7 +592,7 @@ compare their pixels (docs/conformance.md), and `//tests/goldens:golden_test` (b
 
 ## The `paint` crate
 
-`crates/paint` is `#![total]` and proved: a laid-out page becomes a display list, and a display list becomes
+`crates/paint` is `#![total]` and [proved](trust-register.md#what-proved-means): a laid-out page becomes a display list, and a display list becomes
 premultiplied RGBA8 pixels (F11, §6's paint contract). No floating point is used; colors composite as 8-bit
 premultiplied source-over, exact to the byte.
 
@@ -643,7 +643,7 @@ what `generate.py` draws.
 ## The `font` crate
 
 `crates/font` gives layout and paint their fonts and text (F10, F11): `layout::text::Fonts` over the codec and font
-helper, and UAX #14's line-break opportunities. It is a proved build, so a proved crate can depend on it: no function
+helper, and UAX #14's line-break opportunities. It is a [proved](trust-register.md#what-proved-means) build, so a proved crate can depend on it: no function
 of it panics, whatever the helper answers, and every function ends but those that wait for the helper, whose reads
 and writes may block. A caller of those is `#[unconfined]` and not `#[total]`.
 

@@ -26,7 +26,8 @@ engine's version; docs/trust-register.md records why.
 
 ## Proof and tests
 
-The crate is `#![total]` and builds proved. `is_well_formed` and `to_well_formed` are proved to equal
+The crate is `#![total]` and builds
+[proved](../../../docs/trust-register.md#what-proved-means). `is_well_formed` and `to_well_formed` are proved to equal
 `specs/Lib.antt`'s `well_formed` and `well_formed_units`, which read the code units by CodePointAt as §6.1.4.2 and
 §22.1.3.32 do; the other operations are proved safe and terminating. `#[test]` functions cover each mapping kind (simple, SpecialCasing's
 expansions such as ß and İ, Final_Sigma in and out of context), each normalization form on composed, decomposed,

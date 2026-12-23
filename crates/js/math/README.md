@@ -31,6 +31,7 @@ notices of fdlibm and musl are at the head of each ported file and in `licenses/
 
 ## Proof and tests
 
-The crate is `#![total]` and builds proved. `#[test]` functions check the special values of each clause, exact
+The crate is `#![total]` and builds
+[proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the special values of each clause, exact
 results such as `exp(0)`, `cos(0)` and `pow` of exact powers, and known values within one ulp, and each was shown to
 fail on a bug planted in the code it covers.
