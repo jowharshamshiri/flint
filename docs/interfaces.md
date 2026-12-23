@@ -124,7 +124,8 @@ A document may fail after its scripts began to run: its body breaks off (`NETWOR
 it does not come in time (`TIMEOUT`). The session is Failed then, as after any navigation that fails, with no page and no entry for it in the
 history; its requests are given up. What its scripts stored and the cookies that it set stay in the session, and what it sent was sent.
 
-`load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
+`load` also waits for the images and fonts that the page's styles use as it loads, and not for those that they come to use later, as script
+changes them. One that fails holds nothing up; one that does not come in time is the navigation's `TIMEOUT`. A document in an encoding other than UTF-8, or whose
 policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. What a document is, its Content-Type says
 (`crates/webapi/src/loading.rt`; its first bytes, by MIME Sniffing's rules, if it has none): HTML goes to the parser; JSON, scripts, style
 sheets and other text are shown as text in a `pre`, and an image by an `img`, and nothing in them runs, whatever markup they hold. Any

@@ -58,21 +58,32 @@ def png(color):
 FILES["/late.png"] = ("image/png", png(GREEN))
 FILES["/late"] = ("text/html", """<!doctype html><style>@font-face{font-family:late;src:url(late.ttf)}
 body{margin:0;font:40px late} div{width:40px;height:20px;background:url(late.png)}</style><p style="margin:0"><span>iiii</span></p><div></div>""")
+# After the load event script changes what the styles use without an end.
+FILES["/later"] = ("text/html", """<!doctype html><div id=d style="width:40px;height:20px"></div><script>let n = 0;
+const next = () => { d.style.backgroundImage = 'url(late.png?' + n++ + ')'; }; onload = () => { next(); setInterval(next, 20); };</script>""")
+FILES["/gone"] = ("text/html", "<!doctype html><style>@font-face{font-family:g;src:url(gone.ttf)} p{font:20px g;background:url(gone.png)}</style><p>x</p>")
+FILES["/held"] = ("text/html", "<!doctype html><style>@font-face{font-family:h;src:url(held.ttf)} p{font:20px h}</style><p>x</p>")
 ASKED = []
+HELD = threading.Event()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         ASKED.append(self.path)
-        kind, body = FILES.get(self.path, ("text/plain", ""))
+        kind, body = FILES.get(self.path.split("?")[0], ("text/plain", ""))
         body = body if isinstance(body, bytes) else body.encode()
         if self.path.startswith("/late."):
             time.sleep(0.3)
+        if self.path == "/held.ttf":
+            HELD.wait(20)
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The page had gone before its late file came.
 
     def log_message(self, *args):
         pass
@@ -113,6 +124,24 @@ def late(flint, origin):
     time.sleep(0.6)
     check(flint.ask("screenshot")["base64"] == seen, "a page is drawn with the font and the picture that came last")
     check(flint.ask("evaluate", source=wide, args=[]) == width, "and measured with them", width)
+    began = time.monotonic()
+    answer = flint.ask("navigate", url=origin + "/later")
+    took = time.monotonic() - began
+    check(isinstance(answer, dict) and took < 0.25, "what script has the styles use after the load event is not waited for", (answer, took))
+    answer = flint.ask("navigate", url=origin + "/gone")
+    check(isinstance(answer, dict), "a font and a picture that are not there do not hold it", answer)
+
+
+def held(folder, origin):
+    """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
+    flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
+    began = time.monotonic()
+    answer = flint.ask("navigate", url=origin + "/held")
+    took = time.monotonic() - began
+    state = flint.ask("info")["state"]
+    check((answer, state) == ("TIMEOUT", "Failed") and 1 <= took < 1.5, "a font that never comes ends navigate by its deadline", (answer, state, took))
+    HELD.set()
+    flint.close()
 
 
 def main():
@@ -142,6 +171,7 @@ def main():
         check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
         late(flint, origin)
         flint.close()
+        held(folder, origin)
     server.shutdown()
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
