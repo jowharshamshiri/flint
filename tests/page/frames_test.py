@@ -52,6 +52,9 @@ for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => go
     "/framed-out": INNER,
     "/checked": CHECKED,
     "/unchecked": CHECKED,
+    "/late.js": "top.tell(new URL(document.currentScript.src).search, 'ran')",
+    "/late.mjs": "top.tell(new URL(import.meta.url).search, 'ran')",
+    "/late.css": "p { top: 8px }",
     "/set.js": "window.ran = (window.ran || 0) + 1;",
     "/set.css": "p { top: 7px }",
     "/ancestors": INNER,
@@ -85,14 +88,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if path.startswith("/late"):
+            time.sleep(0.4)
         body = PAGES.get(path)
         self.send_response(200 if body else 404)
-        self.send_header("Content-Type", {".js": "text/javascript", ".css": "text/css"}.get(os.path.splitext(path)[1], "text/html; charset=utf-8"))
+        self.send_header("Content-Type", {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css"}.get(os.path.splitext(path)[1], "text/html; charset=utf-8"))
         for name, value in HEADERS.get(path, []):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body or "")))
         self.end_headers()
-        self.wfile.write((body or "").encode())
+        try:
+            self.wfile.write((body or "").encode())
+        except ConnectionError:
+            pass  # A document that is gone asks no more.
 
     def log_message(self, *args):
         pass
@@ -306,6 +314,40 @@ def cycles(page):
               " document.body.prepend(at[1]); return [...seen, [0, 1, 2].map(i => frames[i].name)]; }", [[True, True, True], "f3", ["f1", "f3", "f2"]], "a window's frames are in the order that they were inserted in, not moved")
 
 
+def unrendered(page):
+    """A frame that is not rendered gives no computed style (CSSOM §7.2)."""
+    page.frame("<iframe srcdoc='<body><p>x</p><iframe srcdoc=y></iframe>'>")
+    page.same("""() => { const w = f.contentWindow, p = w.document.querySelector('p'), deep = w.frames[0], seen = [], of = (from, e) => { const s = from.getComputedStyle(e); return [s.length > 0, s.color, s.item(0) !== '']; }, all = () => seen.push(of(window, p), of(w, p), of(window, deep.document.body)), live = getComputedStyle(p);
+        all(); f.parentNode.style.display = 'none'; all(); seen.push(live.color); f.parentNode.style.display = ''; w.frameElement.contentDocument.querySelector('iframe').style.display = 'none'; seen.push(of(window, p)[0], of(window, deep.document.body)[0], live.color); return seen; }""",
+              [[True, "rgb(0, 0, 0)", True]] * 3 + [[False, "", False]] * 3 + ["", True, False, "rgb(0, 0, 0)"], "a frame gives computed styles while it is rendered, and so are the frames around it")
+    page.same("() => [Object.getPrototypeOf(CSS) === Object.prototype, Object.getPrototypeOf(Object.getPrototypeOf(console)) === Object.prototype]", [True, True], "CSS inherits from Object.prototype, and console from an object between")
+
+
+def moved_scripts(page):
+    """A script that is moved to another document runs in neither (HTML §4.12.1.1, "prepare the script element" and "execute the script element"): moved
+    before it is prepared, its parser's document is not its own; moved after that and before it runs, the document that it was prepared in is not."""
+    page.go("/empty")
+    seen = page.run("""async () => { const told = {}, wait = ms => new Promise(r => setTimeout(r, ms)), done = [];
+        window.tell = (which, what) => told[which].push(what);
+        const once = async (type, external, when, to) => { const which = '?' + [type, external ? 'external' : 'inline', when, to].join('-'); told[which] = [];
+            let into = document.implementation.createHTMLDocument('');
+            if (to === 'frame') { const f = document.body.appendChild(document.createElement('iframe')); f.srcdoc = '<p>there'; await new Promise(r => { f.onload = r; }); into = f.contentDocument; }
+            const move = from => into.body.append(from.getElementById('s')), says = `top.tell('${which}', `, kind = type === 'module' ? ' type=module' : '';
+            const source = document.createElement('iframe'); source.move = move;
+            source.srcdoc = `<!doctype html><body><link rel=stylesheet href="/late.css${which}"><div id=s>` + (when === 'before' ? '<script type=text/plain></script>' : '')
+                + `<script${kind}${external ? ` src="/late.${type === 'module' ? 'mjs' : 'js'}${which}"` : ''} onload="${says}'load')" onerror="${says}'error')">${external ? '' : says + "'ran')"}</script></div>`;
+            if (when === 'before') source.srcdoc = source.srcdoc.replace('<link', '<x').replace('<script type=text/plain></script>', '<script>frameElement.move(document)</script>');
+            document.body.append(source); await wait(150); const there = source.contentDocument.getElementById('s'); if (when === 'after') move(source.contentDocument);
+            await wait(900); told[which].push(when === 'never' ? !!there : into.getElementById('s') !== null); };
+        for (const type of ['classic', 'module']) for (const external of [false, true]) { done.push(once(type, external, 'never', 'made')); for (const when of ['before', 'after']) for (const to of ['frame', 'made']) done.push(once(type, external, when, to)); }
+        await Promise.all(done); return told; }""")
+    check(isinstance(seen, dict) and len(seen) == 20, "each script was moved, or left", seen)
+    for which, told in (seen if isinstance(seen, dict) else {}).items():
+        _, place, when, _ = which[1:].split("-")
+        wanted = ["ran", "load", True] if when == "never" and place == "external" else ["ran", True] if when == "never" else [True]
+        check(told == wanted, f"a script {which[1:]} {'runs where it is' if when == 'never' else 'runs in neither document, and no event tells of it'}", told)
+
+
 def policies(page):
     for path, wanted in [("/checked", [1, "auto", 3]), ("/unchecked", [3, "7px", 0])]:
         page.go(path)
@@ -354,7 +396,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, cycles, policies, targets, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:
