@@ -98,14 +98,20 @@ Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a doc
 | `scroll` | scrolls the page, as far as there is content, and answers where it is | |
 
 A command that makes the page navigate is answered once the new document has loaded, or with what the navigation failed with. One
-page is all there is, so a link goes there whatever its `target` names, and one with `download` nowhere. A page that navigates
-between commands is followed too; `info` tells where it is, and the console what refused it.
+page is all there is, so a link goes there whatever its `target` names, and one with `download` nowhere.
+
+A navigation that a page starts by itself, by a timer or a request's answer, settles by itself. Until its document has arrived,
+commands have the page that is there, and a later navigation of the page's or of the caller's takes its place. Its document is
+committed once a worker has it, and is still loading then. `info` tells where the session is, and the console what the navigation
+came to if it failed. A `wait` goes on through it: in the page that is there, and then in the document that comes. One that ends by
+its time leaves the page and the navigation as they are; one whose page's navigation fails ends in that failure, as no page is left.
 
 ### Navigation and state
 
 `navigate` takes an absolute URL (`INVALID_REQUEST` otherwise) and fetches it through the network broker
 (`crates/supervisor/src/broker.rt`), following up to 10 redirects. Once all of the document has arrived it goes to a fresh
-worker, a new generation; it is committed, with a history entry and Ready, once the page has loaded as far as `wait` says.
+worker, a new generation; it is committed, with a history entry and Ready, once the worker has it, and the command is answered once
+the page has loaded as far as `wait` says.
 `load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
 policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. `back` and `forward` go to the history
 entry before or after (`NO_HISTORY` at either end), and `reload` loads the current one again. An entry of the page's own document, as
@@ -168,14 +174,15 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | Payload | Reply result |
 |---|---|
 | `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` | `{"width":W,"height":H}` |
-| `{"open":{"url","status","headers","start","cookies","stored","before","after","state"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, and `state` is the JSON of the state that its entry has, or null |
+| `{"open":{"url","status","headers","start","cookies","stored","before","after","state","scroll"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, `state` is the JSON of the state that its entry has, or null, and `scroll` how far that was scrolled, in 1/64 of a CSS pixel: the page is scrolled there once it has loaded, unless its `scrollRestoration` is `manual` |
 | `{"store":{"storage","entries","eof"}}` | `{}`: more of the origin's localStorage or sessionStorage, before the document |
 | `{"feed":{"bytes","eof"}}` | `{}`: more of the document |
 | `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far |
 | `{"command":{"method","params"}}` for a method of §8.2's that the page answers | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
 | `{"command":{"method":"traverse","params":{"back":BOOL}}}` | `{}`: the page goes to the entry of its own document before or after the current one |
-| `{"command":{"method":"restore","params":{"x":N,"y":N}}}` | `{}`: the page is scrolled there, in 1/64 of a CSS pixel, unless its `scrollRestoration` is `manual` |
 | `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","socket","openRoot"}`, each a system call's answer |
+
+A `cancel` frame gives up the request that waits, which is then answered with a failure; one that crossed the answer is ignored.
 
 The supervisor sends a viewport command when a worker starts, so the worker knows its surface before the ready line. The page's
 event loop runs between requests and while one waits.

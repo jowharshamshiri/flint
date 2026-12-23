@@ -1,0 +1,169 @@
+"""Navigations that a page starts between commands, or during a wait, through `flint run` (docs/specification.md §7, §8.2).
+
+    settle_test.py FLINT
+
+They settle by themselves: commands go on with the page that is there until the next has come, and a wait goes on in that one.
+The pages are served by this driver on loopback, which also tells what was asked of it. FLINT is the launcher of a flint_runtime
+folder.
+"""
+
+import http.server
+import os
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from input_test import Page  # noqa: E402
+
+START = "<!doctype html><title>Start</title><p id=start>start</p><script>%s</script>"
+PAGES = {
+    "/plain": START % "",
+    "/soon": START % "setTimeout(() => { location.href = '/next'; }, 200);",
+    "/slowly": START % "setTimeout(() => { location.href = '/slow'; }, 50);",
+    "/twice": START % "setTimeout(() => { location.href = '/slow?first'; }, 50); setTimeout(() => { location.href = '/next'; }, 200);",
+    "/denied": START % """setTimeout(() => { location.href = 'https://not-allowed.example/'; }, 50);
+setTimeout(() => { document.body.append(Object.assign(document.createElement('p'), {id: 'later'})); }, 300);""",
+    "/failing": START % "setTimeout(() => { location.href = '/drop'; }, 100);",
+    "/posting": "<!doctype html><form method=post action=/slow><input name=a value=1></form><script>setTimeout(() => { document.forms[0].submit(); }, 50);</script>",
+    "/next": "<!doctype html><title>Next</title><p id=next>next</p><script>setTimeout(() => { document.title = 'Later'; }, 50)</script>",
+    "/slow": "<!doctype html><title>Slow</title><p id=next>slow</p>",
+    "/waiting": START % "setTimeout(() => { location.href = '/unloaded'; }, 50);",
+    "/unloaded": "<!doctype html><p id=next>unloaded</p><img src=/never>",
+    "/tall": "<!doctype html><body style='height: 5000px'><p id=tall>tall</p>",
+    "/returning": START % "setTimeout(() => { history.back(); }, 100);",
+}
+SENT = []
+RELEASED = threading.Event()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path != "/favicon.ico":
+            SENT.append((self.command, self.path))
+        if path == "/drop":
+            self.close_connection = True
+            return
+        if path == "/never":
+            RELEASED.wait()
+            return
+        if path == "/slow":
+            time.sleep(0.8)
+        body = PAGES.get(path, "").encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            pass  # A navigation that another took the place of.
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.do_GET()
+
+    def log_message(self, *args):
+        pass
+
+
+def timed(flint, method, **params):
+    began = time.monotonic()
+    return flint.ask(method, **params), time.monotonic() - began
+
+
+def waits(page):
+    flint = page.flint
+    first = flint.ask("navigate", url=page.origin + "/soon")
+    found = flint.ask("wait", selector="#next", state="visible", timeoutMs=3000)
+    check(isinstance(found, dict) and int(found["node"]["generation"]) == int(first["generation"]) + 1, "a wait goes on in the document that comes", found)
+    check(page.url() == "/next" and isinstance(flint.ask("text", node=found["node"]), dict), "whose node it gives", page.url())
+
+    flint.ask("navigate", url=page.origin + "/denied")
+    found = flint.ask("wait", selector="#later", state="attached", timeoutMs=3000)
+    check(isinstance(found, dict) and page.url() == "/denied", "a navigation that is refused leaves a wait where it is", found)
+    told = flint.ask("console")["entries"]
+    check(len(told) == 1 and told[0]["severity"] == "error", "and the console tells", told)
+
+    flint.ask("navigate", url=page.origin + "/failing")
+    answer, took = timed(flint, "wait", selector="#next", state="attached", timeoutMs=3000)
+    check(answer == "NETWORK_ERROR" and took < 1 and flint.ask("info")["state"] == "Failed", "one that fails ends the wait, as there is no page", (answer, took))
+
+    flint.ask("navigate", url=page.origin + "/waiting")
+    answer, took = timed(flint, "wait", selector="#next", state="visible", timeoutMs=3000)
+    check(isinstance(answer, dict) and took < 1.5, "a wait does not need the document's load", (answer, took))
+
+
+def meanwhile(page):
+    flint = page.flint
+    first = flint.ask("navigate", url=page.origin + "/slowly")
+    SENT.clear()
+    answer, took = timed(flint, "wait", selector="#next", state="attached", timeoutMs=300)
+    check(answer == "TIMEOUT" and 0.3 <= took <= 0.55, "a short wait ends by its own time, though the page navigates", (answer, took))
+    info, took = timed(flint, "info")
+    check((info["state"], info["url"], info["generation"]) == ("Ready", page.origin + "/slowly", first["generation"]) and took < 0.1,
+          "and leaves the page, of which info tells at once", (info, took))
+    page.same("() => document.title", "Start", "script runs in it")
+    check(flint.ask("text", node=page.node("#start")) == {"text": "start"}, "and commands read it")
+    answer, took = timed(flint, "wait", selector="#next", state="attached", timeoutMs=3000)
+    check(isinstance(answer, dict) and took < 1, "the next wait has the document that comes", (answer, took))
+    check(SENT == [("GET", "/slow")], "which was asked for once", SENT)
+
+    flint.ask("navigate", url=page.origin + "/posting")
+    SENT.clear()
+    for _ in range(4):
+        flint.ask("wait", selector="#next", state="attached", timeoutMs=100)
+    check(isinstance(flint.ask("wait", selector="#next", state="attached"), dict) and SENT == [("POST", "/slow")], "a form is sent once, however many wait", SENT)
+
+    flint.ask("navigate", url=page.origin + "/twice")
+    flint.ask("wait", selector="#next", state="attached")
+    check(page.url() == "/next", "a page's later navigation takes the place of its earlier", page.url())
+    time.sleep(0.9)
+    check(page.url() == "/next", "which never comes", page.url())
+
+    flint.ask("navigate", url=page.origin + "/slowly")
+    time.sleep(0.2)
+    there, took = timed(flint, "navigate", url=page.origin + "/plain")
+    check(there["url"] == page.origin + "/plain" and took < 0.6, "and so does the caller's", (there, took))
+    time.sleep(0.9)
+    check(page.url() == "/plain", "for good", page.url())
+
+
+def returning(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/tall")
+    flint.ask("scroll", x=0, y=1234)
+    flint.ask("navigate", url=page.origin + "/returning")
+    found = flint.ask("wait", selector="#tall", state="attached")
+    check(isinstance(found, dict), "a wait follows the page back", found)
+    until = time.monotonic() + 2
+    while page.run("() => scrollY") != 1234 and time.monotonic() < until:
+        time.sleep(0.02)
+    page.same("() => [scrollY, history.length]", [1234, 2], "to an entry that is scrolled as it was")
+    check(flint.ask("forward")["url"].endswith("/returning"), "and that the history is at")
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in [waits, meanwhile, returning]:
+        with tempfile.TemporaryDirectory() as folder:
+            flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+            try:
+                part(Page(flint, origin))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+            check(flint.close() == 0, f"{part.__name__}: flint ends with 0")
+    RELEASED.set()
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

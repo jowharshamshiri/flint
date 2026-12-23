@@ -7,12 +7,13 @@
 //! timeoutMs; a child that breaks the internal protocol, crashes or misses the deadline is ended through the
 //! launcher, the command fails with PROCESS_CRASH or TIMEOUT, and the session is Failed.
 //!
-//! A navigation goes through the broker (broker.rt). Its document is committed once all of it has arrived: a new
-//! generation, with a fresh worker, and a history entry. A navigation that policy refuses changes nothing; one
+//! A navigation goes through the broker (broker.rt). Its document is committed once all of it has arrived and a fresh worker, a new
+//! generation, has it: it then has a history entry. A command that navigates waits for it, and for its load. One that a page
+//! starts by itself goes on between commands and beside them, which have the page that is there until the next one's worker starts. A navigation that policy refuses changes nothing; one
 //! whose exchange fails leaves the session Failed, with no document. The cookie jar, origin storage and history
 //! are the supervisor's (§4, D07), and snapshots export and import the jar and localStorage (§7).
 
-use crate::broker::{Broker, Failure, Fetched};
+use crate::broker::{Broker, Failure, Fetched, Trip};
 use crate::child::{Broken, Launcher};
 use crate::hub::{self, Awaited, Hub, News, Who};
 use crate::os::{self, Read};
@@ -60,6 +61,8 @@ pub struct Session {
     history: History,
     document: Option<Committed>,
     next_generation: u64,
+    /// The navigation that is under way.
+    travel: Option<Travel>,
     /// The console's last entries, and the number of the next.
     console: VecDeque<ConsoleEntry>,
     next_sequence: u64,
@@ -181,10 +184,14 @@ enum Asked {
 /// Asks the worker something until the deadline: its answer, whose bytes are at most `max_body`.
 #[unconfined]
 fn ask(hub: &mut Hub, payload: &[u8], max_body: usize, deadline: u64) -> Asked {
-    let answer = match hub.ask_worker(payload, max_body, deadline) {
-        Ok(answer) => answer,
-        Err((who, broken)) => return Asked::Broke(who, broken),
-    };
+    match hub.ask_worker(payload, max_body, deadline) {
+        Ok(answer) => judged(answer),
+        Err((who, broken)) => Asked::Broke(who, broken),
+    }
+}
+
+/// What the worker's whole answer says.
+fn judged(answer: Awaited) -> Asked {
     let refused = match (&answer.reply, answer.failed) {
         (_, Some(code)) => Some((code, b"the page's answer was cut short".to_vec())),
         (Some(frame), None) => refusal(frame),
@@ -219,8 +226,16 @@ fn retire(session: &mut Session, broken: Broken) -> bool {
     message.raw(b"the page worker was ended: ");
     message.raw(broken.message());
     os::line(os::STDERR, &envelope::diagnostic(Diagnostic::ChildTerminated, b"", &message.bytes));
+    fail_session(session)
+}
+
+/// The session has no document any more, and no navigation under way: it is Failed. False if the launcher could not end the worker.
+#[unconfined]
+fn fail_session(session: &mut Session) -> bool {
     session.state = State::Failed;
     session.document = None;
+    session.travel = None;
+    session.hub.drop_own();
     session.hub.end_worker()
 }
 
@@ -368,9 +383,8 @@ fn stored_parts(storage: &Storage, origin: &[u8], area: Area) -> Vec<Vec<u8>> {
 /// How many bytes a request with storage has before the next begins: an item more is at most 7 MiB.
 const PART_BYTES: usize = 1024 * 1024;
 
-/// Gives a fresh worker its document, and waits until it has loaded as far as `wait` says.
-#[unconfined]
-fn give_document(hub: &mut Hub, fetched: &Fetched, place: &Place, wait: &[u8], deadline: u64) -> Asked {
+/// The request that makes a fresh worker's page: the document's response, and its place in the history.
+fn open_request(hub: &Hub, fetched: &Fetched, place: &Place) -> Vec<u8> {
     let mut open = Text::new();
     open.raw(b"{\"open\":{\"url\":");
     open.string(fetched.url.serialize(true).as_slice());
@@ -409,41 +423,60 @@ fn give_document(hub: &mut Hub, fetched: &Fetched, place: &Place, wait: &[u8], d
         Some(json) => open.string(json),
         None => open.raw(b"null"),
     }
-    open.raw(b"}}");
-    match ask(hub, &open.bytes, 0, deadline) {
-        Asked::Done(_) => {}
-        other => return other,
+    open.raw(b",\"scroll\":{\"x\":");
+    open.number(place.scroll.0 as u64);
+    open.raw(b",\"y\":");
+    open.number(place.scroll.1 as u64);
+    open.raw(b"}}}");
+    open.bytes
+}
+
+/// The document of a navigation, on its way to its worker.
+#[derive(Drop)]
+struct Delivery {
+    generation: u64,
+    fetched: Fetched,
+    place: Place,
+    /// The requests before the document's bytes: the surface's size, the response and the origin's storage.
+    first: VecDeque<Vec<u8>>,
+    /// The worker is to confirm its surface.
+    sizing: bool,
+    /// How many of the document's bytes the worker was given; all, once `fed`.
+    given: usize,
+    fed: bool,
+}
+
+/// The next request that a delivery makes of its worker; None once it has made all.
+fn next_part(delivery: &mut Delivery) -> Option<Vec<u8>> {
+    if let Some(part) = delivery.first.pop_front() {
+        return Some(part);
     }
-    for area in [Area::Local, Area::Session] {
-        for part in stored_parts(&hub.storage, &origin, area) {
-            match ask(hub, &part, 0, deadline) {
-                Asked::Done(_) => {}
-                other => return other,
-            }
-        }
+    if delivery.fed {
+        return None;
     }
-    let mut rest = fetched.body.as_slice();
-    loop {
-        let length = if rest.len() < FEED_BYTES { rest.len() } else { FEED_BYTES };
-        let (part, after) = rest.split_at(length);
-        rest = after;
-        let mut feed: Vec<u8> = Vec::new();
-        feed.extend_from_slice(b"{\"feed\":{\"bytes\":\"");
-        transport::base64::push(&mut feed, part);
-        feed.extend_from_slice(if rest.len() == 0 { b"\",\"eof\":true}}" } else { b"\",\"eof\":false}}" });
-        match ask(hub, &feed, 0, deadline) {
-            Asked::Done(_) => {}
-            other => return other,
-        }
-        if rest.len() == 0 {
-            break;
-        }
-    }
-    let mut load = Text::new();
-    load.raw(b"{\"load\":{\"wait\":");
-    load.string(wait);
-    load.raw(b"}}");
-    ask(hub, &load.bytes, 0, deadline)
+    let (_, rest) = delivery.fetched.body.split_at(delivery.given.min(delivery.fetched.body.len()));
+    let length = if rest.len() < FEED_BYTES { rest.len() } else { FEED_BYTES };
+    delivery.given = delivery.given.saturating_add(length);
+    delivery.fed = length == rest.len();
+    let mut feed: Vec<u8> = Vec::new();
+    feed.extend_from_slice(b"{\"feed\":{\"bytes\":\"");
+    transport::base64::push(&mut feed, &rest[..length]);
+    feed.extend_from_slice(if delivery.fed { b"\",\"eof\":true}}" } else { b"\",\"eof\":false}}" });
+    Some(feed)
+}
+
+/// A navigation that is under way: its request goes through its redirects while the last page is still there, and then its
+/// document is delivered to a worker of its own.
+#[derive(Drop)]
+struct Travel {
+    trip: Trip,
+    delivery: Option<Delivery>,
+    step: Move,
+    /// The entry that it goes to, for a move through history.
+    target: Option<usize>,
+    /// A page asked for it, whose later one takes its place.
+    by_page: bool,
+    deadline: u64,
 }
 
 /// Where a document's entry is in the session's history: how many entries are before it and after it, the state that it has, and how
@@ -479,39 +512,121 @@ fn lost(session: &mut Session, who: Who, broken: Broken) -> Astray {
     astray(code, message, fatal)
 }
 
-/// Navigates to `url` and commits its document, whose entry goes where `step` says. `previous` is the history index to go
-/// back to if the navigation fails: a move through history sets the new one first. `by` is the URL of the page that asks for it,
-/// None for the caller, and `post` the body that its form sends, with its type.
+/// A navigation came to nothing: what of the session is left.
 #[unconfined]
-fn go(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Option<Url>, wait: &'static [u8], step: Move, previous: Option<usize>, deadline: u64)
+fn failed(session: &mut Session, failure: Failure) -> Astray {
+    match failure {
+        // Nothing was sent: nothing changes.
+        Failure::Denied(message) => Astray { code: Code::PolicyDenied, message: message.to_vec(), denied: true, fatal: false },
+        Failure::Failed(code, message) => {
+            let fatal = !fail_session(session);
+            astray(code, message, fatal)
+        }
+        Failure::Broken(broken) => {
+            let ended = fail_session(session);
+            let fatal = !restart_network(session) || !ended;
+            let (code, message) = broken_code(Who::Network, broken);
+            astray(code, message, fatal)
+        }
+    }
+}
+
+/// Starts a navigation to `url`, in place of any other: its document's entry goes where `step` says, or is the one at `target`. `by`
+/// is the URL of the page that asks for it, None for the caller, and `post` the body that its form sends, with its type.
+#[unconfined]
+fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Option<Url>, step: Move, target: Option<usize>, deadline: u64)
     -> Result<(), Astray>
 {
-    let fetched = match session.hub.navigate(url, by.as_ref(), post, deadline) {
-        Ok(fetched) => fetched,
-        Err(failure) => {
-            if let Some(index) = previous {
-                session.history.index = index;
-            }
-            return Err(match failure {
-                // Nothing was sent: nothing changes.
-                Failure::Denied(message) => Astray { code: Code::PolicyDenied, message: message.to_vec(), denied: true, fatal: false },
-                Failure::Failed(code, message) => {
-                    session.state = State::Failed;
-                    session.document = None;
-                    astray(code, message, false)
-                }
-                Failure::Broken(broken) => {
-                    session.state = State::Failed;
-                    session.document = None;
-                    let fatal = !restart_network(session);
-                    let (code, message) = broken_code(Who::Network, broken);
-                    astray(code, message, fatal)
-                }
+    if let Err(denial) = session.hub.broker.allow.authorize(&url) {
+        return Err(failed(session, Failure::Denied(denial.message())));
+    }
+    session.hub.drop_own();
+    let trip = Trip::new(url, by.as_ref(), post, deadline);
+    session.travel = Some(Travel { trip, delivery: None, step, target, by_page: by.is_some(), deadline });
+    Ok(())
+}
+
+/// Whether a document is on its way to its worker: there is no page until it is there.
+fn is_delivering(session: &Session) -> bool {
+    match &session.travel {
+        Some(travel) => travel.delivery.is_some(),
+        None => false,
+    }
+}
+
+/// Takes the navigation that is under way as far as it goes without waiting: true once there is none, its document being the
+/// session's.
+#[unconfined]
+fn advance(session: &mut Session) -> Result<bool, Astray> {
+    loop {
+        let Some(mut travel) = session.travel.take() else { return Ok(true) };
+        if os::remaining(travel.deadline) == 0 {
+            return Err(if travel.delivery.is_some() {
+                lost(session, Who::Worker, Broken::Timeout)
+            } else {
+                failed(session, Failure::Broken(Broken::Timeout))
             });
         }
-    };
+        let Some(delivery) = travel.delivery.as_mut() else {
+            match session.hub.proceed(&mut travel.trip) {
+                Ok(None) => {
+                    session.travel = Some(travel);
+                    return Ok(false);
+                }
+                Ok(Some(fetched)) => {
+                    travel.delivery = Some(deliver(session, fetched, travel.step, travel.target, travel.deadline)?);
+                    session.travel = Some(travel);
+                }
+                Err(failure) => return Err(failed(session, failure)),
+            }
+            continue;
+        };
+        let Some(answer) = session.hub.answered() else {
+            session.travel = Some(travel);
+            return Ok(false);
+        };
+        match judged(answer) {
+            Asked::Done(answer) => if delivery.sizing {
+                delivery.sizing = false;
+                let confirmed = match &answer.reply {
+                    Some(frame) => confirms(frame, session.viewport),
+                    None => false,
+                };
+                if !confirmed {
+                    return Err(lost(session, Who::Worker, Broken::Violation(Violation::Malformed)));
+                }
+            },
+            // The document is not one that the page shows: it has failed, as one that was not fetched.
+            Asked::Refused(code, message) => {
+                let fatal = !retire(session, Broken::Refused);
+                return Err(astray(code, &message, fatal));
+            }
+            Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
+        }
+        match next_part(delivery) {
+            Some(part) => {
+                if let Err((who, broken)) = session.hub.begin(&part, 0) {
+                    return Err(lost(session, who, broken));
+                }
+                session.travel = Some(travel);
+            }
+            None => {
+                commit(session, travel.step, travel.target, delivery);
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Ends the page and starts a worker for the document that was fetched, which is asked for the first part of its delivery.
+#[unconfined]
+fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<usize>, deadline: u64) -> Result<Delivery, Astray> {
     // What the last document wrote stays in the console; a page that does not say is about to end anyway.
-    let _ = drain_console(session, os::now_ms().saturating_add(DRAIN_MS).min(deadline));
+    let drained = os::now_ms().saturating_add(DRAIN_MS).min(deadline);
+    session.hub.give_up(drained);
+    let _ = drain_console(session, drained);
+    // Where it was scrolled is told by now; where it wants to go counts no more.
+    let _ = absorb(session);
     // The document's own generation, with a worker of its own.
     let generation = session.next_generation;
     session.next_generation = session.next_generation.saturating_add(1);
@@ -522,51 +637,109 @@ fn go(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Opt
         let (code, message) = broken_code(Who::Worker, broken);
         return Err(astray(code, message, broken == Broken::Refused));
     }
-    match resize(&mut session.hub, session.viewport, deadline) {
-        Asked::Done(_) => {}
-        Asked::Refused(..) => return Err(lost(session, Who::Worker, Broken::Violation(Violation::Malformed))),
-        Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
-    }
     let count = session.history.entries.len();
-    let place = match (step, session.history.current()) {
+    let at = target.unwrap_or(session.history.index);
+    let place = match (step, session.history.entries.get(at)) {
         (Move::Replace, Some(entry)) => Place {
-            before: session.history.index,
-            after: count.saturating_sub(session.history.index).saturating_sub(1),
-            state: if previous.is_some() { entry.state.clone() } else { None },
-            scroll: if previous.is_some() { entry.scroll } else { (0, 0) },
+            before: at,
+            after: count.saturating_sub(at).saturating_sub(1),
+            state: if target.is_some() { entry.state.clone() } else { None },
+            scroll: if target.is_some() { entry.scroll } else { (0, 0) },
         },
-        (Move::Push, Some(_)) => Place { before: session.history.index.saturating_add(1).min(MAX_ENTRIES - 1), after: 0, state: None, scroll: (0, 0) },
+        (Move::Push, Some(_)) => Place { before: at.saturating_add(1).min(MAX_ENTRIES - 1), after: 0, state: None, scroll: (0, 0) },
         (_, None) => Place { before: 0, after: 0, state: None, scroll: (0, 0) },
     };
-    match give_document(&mut session.hub, &fetched, &place, wait, deadline) {
-        Asked::Done(_) => {}
-        // The document is not one that the page shows: it has failed, as one that was not fetched.
-        Asked::Refused(code, message) => {
-            let fatal = !retire(session, Broken::Refused);
-            return Err(astray(code, &message, fatal));
+    let mut first: VecDeque<Vec<u8>> = VecDeque::new();
+    first.push_back(open_request(&session.hub, &fetched, &place));
+    let origin = fetched.url.origin().unwrap_or(Vec::new());
+    for area in [Area::Local, Area::Session] {
+        for part in stored_parts(&session.hub.storage, &origin, area) {
+            first.push_back(part);
         }
-        Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
     }
-    let committed = fetched.url.serialize(true);
-    let entry = Entry { url: committed.clone(), state: place.state.clone(), scroll: place.scroll, generation };
+    if let Err((who, broken)) = session.hub.begin(&viewport_command(session.viewport), 0) {
+        return Err(lost(session, who, broken));
+    }
+    Ok(Delivery { generation, fetched, place, first, sizing: true, given: 0, fed: false })
+}
+
+/// The document that was delivered is the session's.
+fn commit(session: &mut Session, step: Move, target: Option<usize>, delivery: &Delivery) {
+    let url = delivery.fetched.url.serialize(true);
+    let entry = Entry { url: url.clone(), state: delivery.place.state.clone(), scroll: delivery.place.scroll, generation: delivery.generation };
+    if let Some(index) = target {
+        session.history.index = index;
+    }
     match step {
         Move::Push => session.history.push(entry),
         Move::Replace => session.history.replace(entry),
     }
-    session.document = Some(Committed { generation, url: committed, status: fetched.status });
+    session.document = Some(Committed { generation: delivery.generation, url, status: delivery.fetched.status });
     session.state = State::Ready;
-    if place.scroll != (0, 0) {
-        let mut restore = Text::new();
-        restore.raw(b"{\"command\":{\"method\":\"restore\",\"params\":{\"x\":");
-        restore.number(place.scroll.0 as u64);
-        restore.raw(b",\"y\":");
-        restore.number(place.scroll.1 as u64);
-        restore.raw(b"}}}");
-        if let Asked::Broke(who, broken) = ask(&mut session.hub, &restore.bytes, 0, deadline) {
-            return Err(lost(session, who, broken));
+}
+
+/// Waits until the navigation that is under way has come to its document.
+#[unconfined]
+fn arrive(session: &mut Session) -> Result<(), Astray> {
+    while !advance(session)? {
+        let deadline = match &session.travel {
+            Some(travel) => travel.deadline,
+            None => return Ok(()),
+        };
+        if let Err((who, broken)) = session.hub.round(false, deadline) {
+            unsettled(session, who, broken)?;
+        }
+        // A page may think better of where it goes, while it is there.
+        if !is_delivering(session) {
+            let by_page = match &session.travel {
+                Some(travel) => travel.by_page,
+                None => false,
+            };
+            match absorb(session) {
+                Some(wanted) if by_page => {
+                    let _ = set_off(session, wanted, deadline)?;
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
+}
+
+/// A process broke while a navigation is under way: the error if that ends it.
+#[unconfined]
+fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astray> {
+    match (who, is_delivering(session)) {
+        (Who::Network, false) => {
+            session.travel = None;
+            Err(failed(session, Failure::Broken(broken)))
+        }
+        // The page's own requests fail with it.
+        (Who::Network, true) => {
+            session.hub.lose_network();
+            Ok(())
+        }
+        (_, true) => Err(lost(session, who, broken)),
+        // The page that is left ends sooner.
+        (_, false) => if session.hub.end_worker() { Ok(()) } else { Err(astray(Code::Internal, b"the launcher could not end a child", true)) },
+    }
+}
+
+/// Waits until the session's document has loaded as far as `wait` says.
+#[unconfined]
+fn loaded(session: &mut Session, wait: &[u8], deadline: u64) -> Result<(), Astray> {
+    let mut load = Text::new();
+    load.raw(b"{\"load\":{\"wait\":");
+    load.string(wait);
+    load.raw(b"}}");
+    match ask(&mut session.hub, &load.bytes, 0, deadline) {
+        Asked::Done(_) => Ok(()),
+        Asked::Refused(code, message) => {
+            let fatal = !retire(session, Broken::Refused);
+            Err(astray(code, &message, fatal))
+        }
+        Asked::Broke(who, broken) => Err(lost(session, who, broken)),
+    }
 }
 
 /// Where a page asked to go.
@@ -585,6 +758,11 @@ fn absorb(session: &mut Session) -> Option<Wanted> {
         match news {
             News::Scrolled(x, y) => session.history.scroll((x, y)),
             News::Entry { url, state, replace } => {
+                // The entries are others now: a move among them that is under way is over.
+                if session.travel.as_ref().is_some_and(|travel| travel.target.is_some() && travel.delivery.is_none()) {
+                    session.travel = None;
+                    session.hub.drop_own();
+                }
                 document.url = url.serialize(true);
                 let entry = Entry { url: document.url.clone(), state, scroll: (0, 0), generation: document.generation };
                 if replace { session.history.replace(entry) } else { session.history.push(entry) }
@@ -610,37 +788,52 @@ fn absorb(session: &mut Session) -> Option<Wanted> {
 /// How many navigations that pages ask for one after another a command follows.
 const MAX_FOLLOWED: usize = 20;
 
+/// Starts the navigation that the page asked for; false if it is to an entry that there is not.
+#[unconfined]
+fn set_off(session: &mut Session, wanted: Wanted, deadline: u64) -> Result<bool, Astray> {
+    match wanted {
+        Wanted::To(url, replace, post) => {
+            let by = session.hub.page.clone();
+            depart(session, url, post, by, if replace { Move::Replace } else { Move::Push }, None, deadline)?;
+        }
+        Wanted::Reload => revisit_entry(session, 0, true, deadline)?,
+        Wanted::Traverse(delta) => {
+            if session.history.at(delta).is_none() {
+                return Ok(false);
+            }
+            revisit_entry(session, delta, true, deadline)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Follows the navigations that the page asked for, each to its document's load, until a page asks for none.
 #[unconfined]
 fn follow(session: &mut Session, deadline: u64) -> Result<(), Astray> {
     for _ in 0..MAX_FOLLOWED {
         let Some(wanted) = absorb(session) else { return Ok(()) };
-        match wanted {
-            Wanted::To(url, replace, post) => {
-                let by = session.hub.page.clone();
-                go(session, url, post, by, b"load", if replace { Move::Replace } else { Move::Push }, None, deadline)?;
-            }
-            Wanted::Reload => move_to(session, 0, deadline)?,
-            Wanted::Traverse(delta) => if session.history.at(delta).is_some() {
-                move_to(session, delta, deadline)?;
-            },
+        if set_off(session, wanted, deadline)? {
+            arrive(session)?;
+            loaded(session, b"load", deadline)?;
         }
     }
     Ok(())
 }
 
-/// Loads the document of the entry `delta` from the current one, which there is, again.
+/// Starts to load the document of the entry `delta` from the current one, which there is, again.
 #[unconfined]
-fn move_to(session: &mut Session, delta: i32, deadline: u64) -> Result<(), Astray> {
-    let previous = session.history.index;
+fn revisit_entry(session: &mut Session, delta: i32, by_page: bool, deadline: u64) -> Result<(), Astray> {
     let Some((place, target)) = session.history.at(delta).map(|(place, entry)| (place, entry.url.clone())) else {
         return Err(astray(Code::NoHistory, b"there is no history entry to go to", false));
     };
     let Ok(url) = url::parse(target.as_slice(), None) else {
         return Err(astray(Code::Internal, b"a history entry's URL did not parse", false));
     };
-    session.history.index = place;
-    go(session, url, None, None, b"load", Move::Replace, Some(previous), deadline)
+    depart(session, url, None, None, Move::Replace, Some(place), deadline)?;
+    if let Some(travel) = session.travel.as_mut() {
+        travel.by_page = by_page;
+    }
+    Ok(())
 }
 
 /// The answer to a command that navigates: {url, generation, status} of the document that the session has now.
@@ -660,14 +853,29 @@ fn arrived(session: &Session, id: &[u8], gone: Result<(), Astray>) -> Handled {
     answer(envelope::success(id, &result.bytes))
 }
 
+/// Goes to a URL that the caller gave, and on to where its page goes.
+#[unconfined]
+fn visit(session: &mut Session, url: Url, wait: &[u8], deadline: u64) -> Result<(), Astray> {
+    depart(session, url, None, None, Move::Push, None, deadline)?;
+    arrive(session)?;
+    loaded(session, wait, deadline)?;
+    follow(session, deadline)
+}
+
+/// Goes to an entry of the history whose document is another, and on to where its page goes.
+#[unconfined]
+fn return_to(session: &mut Session, delta: i32, deadline: u64) -> Result<(), Astray> {
+    revisit_entry(session, delta, false, deadline)?;
+    arrive(session)?;
+    loaded(session, b"load", deadline)?;
+    follow(session, deadline)
+}
+
 /// Navigates to a URL that the caller gave.
 #[unconfined]
 fn navigate(session: &mut Session, id: &[u8], url: Url, wait: &'static [u8]) -> Handled {
     let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-    let gone = match go(session, url, None, None, wait, Move::Push, None, deadline) {
-        Ok(()) => follow(session, deadline),
-        Err(astray) => Err(astray),
-    };
+    let gone = visit(session, url, wait, deadline);
     arrived(session, id, gone)
 }
 
@@ -699,7 +907,7 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
             b"{\"command\":{\"method\":\"traverse\",\"params\":{\"back\":false}}}"
         };
         match ask(&mut session.hub, traverse, 0, deadline) {
-            Asked::Done(_) => Ok(()),
+            Asked::Done(_) => follow(session, deadline),
             Asked::Refused(code, message) => {
                 let fatal = !retire(session, Broken::Refused);
                 Err(astray(code, &message, fatal))
@@ -707,24 +915,34 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
             Asked::Broke(who, broken) => Err(lost(session, who, broken)),
         }
     } else {
-        move_to(session, delta, deadline)
-    };
-    let gone = match gone {
-        Ok(()) => follow(session, deadline),
-        Err(astray) => Err(astray),
+        return_to(session, delta, deadline)
     };
     arrived(session, id, gone)
 }
 
-/// Follows a navigation that a page asked for between commands (§8.2): what became of it is told by `info` and the console.
+/// Goes on with what a page asked for by itself (§8.2), as far as that goes without waiting: what became of it is told by `info`
+/// and the console. False if the supervisor cannot go on.
 #[unconfined]
-fn follow_page(session: &mut Session) -> bool {
-    let generation = match &session.document {
-        Some(document) => document.generation,
-        None => return true,
-    };
-    let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-    let Err(astray) = follow(session, deadline) else { return true };
+fn drift(session: &mut Session) -> bool {
+    if !is_delivering(session) {
+        if let Some(wanted) = absorb(session) {
+            let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+            if let Err(astray) = set_off(session, wanted, deadline) {
+                if !tell_astray(session, astray) {
+                    return false;
+                }
+            }
+        }
+    }
+    match advance(session) {
+        Ok(_) => true,
+        Err(astray) => tell_astray(session, astray),
+    }
+}
+
+/// Tells in the console what a page's own navigation came to. False if the supervisor cannot go on.
+fn tell_astray(session: &mut Session, astray: Astray) -> bool {
+    let generation = session.next_generation.saturating_sub(1);
     note(session, generation, b"error", astray.message);
     !astray.fatal
 }
@@ -842,15 +1060,9 @@ fn is_current(session: &Session, request: &Request) -> bool {
     }
 }
 
-/// A command that the page answers: its parameters go as the caller wrote them, which `envelope::parse` has checked. `wait`
-/// is the time that a wait has, which its end by leaves the page as it is.
-#[unconfined]
-fn page_command(session: &mut Session, request: &Request, wait: Option<u64>) -> Handled {
-    let id = &request.id;
-    let began = os::now_ms();
-    if !is_current(session, request) {
-        return answer(envelope::failure(Some(id), Code::StaleNode, b"the node belongs to a retired document"));
-    }
+/// The worker's request for a command that the page answers: its parameters go as the caller wrote them, which `envelope::parse`
+/// has checked. `time` is what a wait has left.
+fn page_request(request: &Request, time: Option<u64>) -> Vec<u8> {
     let mut payload = Text::new();
     payload.raw(b"{\"command\":{\"method\":");
     payload.string(request.method.name());
@@ -869,21 +1081,33 @@ fn page_command(session: &mut Session, request: &Request, wait: Option<u64>) -> 
         payload.raw(b",\"args\":");
         payload.raw(&written(request, b"args").unwrap_or(b"[]".to_vec()));
     }
-    if let Some(time) = wait {
+    if let Some(time) = time {
         payload.raw(b",\"timeoutMs\":");
         payload.number(time);
     }
     payload.raw(b"}}}");
-    let deadline = match wait {
-        Some(time) => began.saturating_add(time).saturating_add(WAIT_GRACE_MS),
-        None => began.saturating_add(session.timeout_ms as u64),
-    };
-    match ask(&mut session.hub, &payload.bytes, 0, deadline) {
+    payload.bytes
+}
+
+/// The answer to a command whose navigation came to nothing.
+fn failure_of(id: &[u8], astray: Astray) -> Handled {
+    Handled { response: envelope::failure(Some(id), astray.code, &astray.message), close: false, fatal: astray.fatal }
+}
+
+/// Passes on what the page answered to a command; `acts` says that what it made the page go to is waited for (§8.2), until
+/// `deadline`.
+#[unconfined]
+fn page_answer(session: &mut Session, request: &Request, asked: Asked, acts: bool, deadline: u64) -> Handled {
+    let id = &request.id;
+    match asked {
         Asked::Done(answered) => match result_text(&answered, result_members(request.method)) {
-            // What the command made the page go to is waited for (§8.2), by the same deadline.
-            Some(result) => match follow(session, began.saturating_add(session.timeout_ms as u64)) {
-                Ok(()) => answer(envelope::success(id, &result)),
-                Err(astray) => Handled { response: envelope::failure(Some(id), astray.code, &astray.message), close: false, fatal: astray.fatal },
+            Some(result) => if acts {
+                match follow(session, deadline) {
+                    Ok(()) => answer(envelope::success(id, &result)),
+                    Err(astray) => failure_of(id, astray),
+                }
+            } else {
+                answer(envelope::success(id, &result))
             },
             None => broke(session, id, Who::Worker, Broken::Violation(Violation::Malformed)),
         },
@@ -894,6 +1118,89 @@ fn page_command(session: &mut Session, request: &Request, wait: Option<u64>) -> 
             Handled { response: envelope::failure(Some(id), code, &message), close: false, fatal }
         }
         Asked::Broke(who, broken) => broke(session, id, who, broken),
+    }
+}
+
+/// A command that the page answers.
+#[unconfined]
+fn page_command(session: &mut Session, request: &Request) -> Handled {
+    let id = &request.id;
+    let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+    if !is_current(session, request) {
+        return answer(envelope::failure(Some(id), Code::StaleNode, b"the node belongs to a retired document"));
+    }
+    let acts = match request.method {
+        Method::Click | Method::Type | Method::Key | Method::Evaluate | Method::Scroll => true,
+        _ => false,
+    };
+    let asked = ask(&mut session.hub, &page_request(request, None), 0, deadline);
+    page_answer(session, request, asked, acts, deadline)
+}
+
+/// A wait of `time` milliseconds: its page may go to another document meanwhile, in which it goes on. Its end by its time leaves the
+/// page as it is, and a navigation on its way.
+#[unconfined]
+fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled {
+    let id = &request.id;
+    let ends = os::now_ms().saturating_add(time);
+    let answer_by = ends.saturating_add(WAIT_GRACE_MS);
+    // The page that is there was asked, and has not answered.
+    let mut asked = false;
+    loop {
+        if !is_delivering(session) {
+            if !asked {
+                if let Err((who, broken)) = session.hub.begin(&page_request(request, Some(os::remaining(ends) as u64)), 0) {
+                    return broke(session, id, who, broken);
+                }
+                asked = true;
+            } else if let Some(answered) = session.hub.answered() {
+                return page_answer(session, request, judged(answered), false, answer_by);
+            }
+        }
+        let until = if asked { answer_by } else { ends };
+        if os::remaining(until) == 0 {
+            if asked {
+                return broke(session, id, Who::Worker, Broken::Timeout);
+            }
+            return answer(envelope::failure(Some(id), Code::Timeout, b"the element did not come to the state in time"));
+        }
+        if let Err((who, broken)) = session.hub.round(false, until) {
+            if who == Who::Network && session.travel.is_none() {
+                session.hub.lose_network();
+            } else if asked && who != Who::Network {
+                return broke(session, id, who, broken);
+            } else if let Err(astray) = unsettled(session, who, broken) {
+                return failure_of(id, astray);
+            }
+        }
+        let generation = session.next_generation;
+        let went = if is_delivering(session) {
+            Ok(true)
+        } else {
+            match absorb(session) {
+                Some(wanted) => {
+                    let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+                    set_off(session, wanted, deadline)
+                }
+                None => Ok(true),
+            }
+        };
+        let went = match went {
+            Ok(_) => advance(session),
+            Err(astray) => Err(astray),
+        };
+        match went {
+            Ok(_) => {}
+            Err(astray) => if astray.denied {
+                let _ = tell_astray(session, astray);
+            } else {
+                return failure_of(id, astray);
+            },
+        }
+        // Another document's worker was started: the wait asks that one.
+        if session.next_generation != generation {
+            asked = false;
+        }
     }
 }
 
@@ -1021,9 +1328,27 @@ fn screenshot(session: &mut Session, request: &Request) -> Handled {
     answer(envelope::success(id, &result.bytes))
 }
 
+/// The time that a wait has.
+fn wait_time(session: &Session, request: &Request) -> u64 {
+    if request.document.member(request.params, b"timeoutMs").is_some() { integer_param(request, b"timeoutMs") } else { session.timeout_ms as u64 }
+}
+
 #[unconfined]
 fn handle(session: &mut Session, request: Request) -> Handled {
     let id = &request.id;
+    if is_delivering(session) {
+        // There is no page for a command until the document that is on its way has come.
+        if request.method == Method::Wait {
+            return wait_command(session, &request, wait_time(session, &request));
+        }
+        if request.method != Method::Close {
+            if let Err(astray) = arrive(session) {
+                if !tell_astray(session, astray) {
+                    return Handled { response: envelope::failure(Some(id), Code::Internal, b"a child could not be ended"), close: false, fatal: true };
+                }
+            }
+        }
+    }
     match state::admit(session.state, request.method) {
         Admission::Refuse(code) => {
             let message: &[u8] = match code {
@@ -1084,12 +1409,12 @@ fn handle(session: &mut Session, request: Request) -> Handled {
         }
         Method::ImportState => import_state(session, &request),
         Method::Screenshot => screenshot(session, &request),
-        Method::Query | Method::QueryAll | Method::Text | Method::Attribute | Method::Rect => page_command(session, &request, None),
+        Method::Query | Method::QueryAll | Method::Text | Method::Attribute | Method::Rect => page_command(session, &request),
         Method::Wait => {
-            let time = if request.document.member(request.params, b"timeoutMs").is_some() { integer_param(&request, b"timeoutMs") } else { session.timeout_ms as u64 };
-            page_command(session, &request, Some(time))
+            let time = wait_time(session, &request);
+            wait_command(session, &request, time)
         }
-        Method::Evaluate | Method::Scroll | Method::Click | Method::Type | Method::Key => page_command(session, &request, None),
+        Method::Evaluate | Method::Scroll | Method::Click | Method::Type | Method::Key => page_command(session, &request),
         Method::Console => console(session, id),
     }
 }
@@ -1139,6 +1464,7 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         history: History::new(),
         document: None,
         next_generation: IDLE_GENERATION + 1,
+        travel: None,
         console: VecDeque::new(),
         next_sequence: 1,
     })
@@ -1179,11 +1505,29 @@ fn serve(mut session: Session) -> u8 {
     let mut recent = Recent::new();
     let mut buffer = [0u8; 65536];
     loop {
-        // The page goes on between commands: its requests are passed on, and anything it breaks ends it at once.
-        let ready = match session.hub.round(true, os::now_ms().saturating_add(60_000)) {
+        // The page goes on between commands, and so does what it asked for: its requests are passed on, and anything it breaks ends it
+        // at once.
+        if !drift(&mut session) {
+            let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"a child could not be ended or started again");
+            return shut_down(session, status);
+        }
+        let mut until = os::now_ms().saturating_add(60_000);
+        if let Some(travel) = &session.travel {
+            until = until.min(travel.deadline);
+        }
+        let ready = match session.hub.round(true, until) {
             Ok(ready) => ready,
             Err((who, broken)) => {
-                let went_on = if who == Who::Network { restart_network(&mut session) } else { retire(&mut session, broken) };
+                let went_on = if who != Who::Network {
+                    retire(&mut session, broken)
+                } else if session.travel.is_some() {
+                    match unsettled(&mut session, who, broken) {
+                        Ok(()) => true,
+                        Err(astray) => tell_astray(&mut session, astray),
+                    }
+                } else {
+                    restart_network(&mut session)
+                };
                 if !went_on {
                     let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"a child could not be ended or started again");
                     return shut_down(session, status);
@@ -1191,11 +1535,6 @@ fn serve(mut session: Session) -> u8 {
                 false
             }
         };
-        // A page's script may have asked for another document.
-        if session.hub.news.len() > 0 && !follow_page(&mut session) {
-            let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"the launcher could not end a child");
-            return shut_down(session, status);
-        }
         if !ready {
             continue;
         }

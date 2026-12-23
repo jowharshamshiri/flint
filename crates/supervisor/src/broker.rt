@@ -7,6 +7,7 @@
 use crate::child::Broken;
 use crate::hub::{Awaited, Hub};
 use crate::os;
+use policy::address::Address;
 use policy::allow::Allowlist;
 use policy::host::Host;
 use policy::url::{self, Url};
@@ -68,151 +69,191 @@ fn owned(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-impl Hub {
-    /// The addresses that `url`'s host may be reached at: the literal address itself, or every address that
-    /// resolving the domain gives, each one permitted (§12 S02).
-    #[unconfined]
-    fn addresses(&mut self, url: &Url, deadline: u64) -> Result<Vec<Vec<u8>>, Failure> {
-        let Some(host) = &url.host else { return Err(Failure::Denied(b"the URL has no host")) };
-        let found = match route::route(url) {
-            Some(Route::Literal(address)) => {
-                let mut one = Vec::new();
-                one.push(address);
-                one
-            }
-            Some(Route::Resolve(name)) => if let Some(known) = self.known(&name) {
-                known
-            } else {
-                let reply = match self.ask_network(&exchange::resolve_payload(name.as_slice()), 0, deadline) {
-                    Ok(Awaited { reply: Some(reply), .. }) => reply,
-                    Ok(_) => return Err(Failure::Broken(Broken::Violation(Violation::Malformed))),
-                    Err(broken) => return Err(Failure::Broken(broken)),
-                };
-                if let Some(code) = exchange::failure(&reply) {
-                    return Err(Failure::Failed(code, b"the host's name did not resolve"));
-                }
-                match exchange::resolved(&reply) {
-                    Some(addresses) => {
-                        self.learn(&name, &addresses);
-                        addresses
-                    }
-                    None => return Err(Failure::Broken(Broken::Violation(Violation::Malformed))),
-                }
-            }
-            None => return Err(Failure::Denied(b"the URL's host is not one the network can reach")),
+/// How far a navigation's request is.
+#[derive(Drop)]
+enum Leg {
+    /// Nothing was asked for its URL yet.
+    Start,
+    /// Its host's name is being resolved.
+    Resolving(Vec<u8>),
+    /// It was sent, at this time, with cookies as this context has them.
+    Fetching(Context, u64),
+}
+
+/// A top-level navigation on its way to a document, through its redirects: a GET, or a POST of a form's body.
+#[derive(Drop)]
+pub struct Trip {
+    current: Url,
+    method: Method,
+    /// The body that a form sends, with its type.
+    post: Option<(Vec<u8>, Vec<u8>)>,
+    /// The origin that a POST names (Fetch §3.2): none to tell once a redirect took it to another and on.
+    own: Option<Vec<u8>>,
+    redirects: u8,
+    /// The caller starts a navigation as a user would. One that a page starts, or a redirect, from another site makes the
+    /// rest of the chain cross-site, for SameSite cookies.
+    same_site: bool,
+    deadline: u64,
+    leg: Leg,
+}
+
+impl Trip {
+    /// A navigation to `url` by the caller, or by the page at `by`.
+    pub fn new(url: Url, by: Option<&Url>, post: Option<(Vec<u8>, Vec<u8>)>, deadline: u64) -> Trip {
+        let method = if post.is_some() { Method::post() } else { Method::get() };
+        let (own, same_site) = match by {
+            Some(page) => (page.origin(), site::same_site(page, &url)),
+            None => (None, true),
         };
-        match route::permitted(host, found.as_slice()) {
-            Some(texts) => Ok(texts),
-            None => Err(Failure::Denied(match host {
-                Host::Domain(_) => b"the host resolves to an address that is not public (private, loopback or link-local)",
-                _ => b"the address is link-local, unspecified or multicast",
-            })),
+        Trip { current: url, method, post, own, redirects: 0, same_site, deadline, leg: Leg::Start }
+    }
+}
+
+impl Hub {
+    /// Takes a navigation as far as it goes without waiting: its document once that is here, None while the network helper is
+    /// asked for something.
+    #[unconfined]
+    pub fn proceed(&mut self, trip: &mut Trip) -> Result<Option<Fetched>, Failure> {
+        loop {
+            match std::mem::replace(&mut trip.leg, Leg::Start) {
+                Leg::Start => {
+                    if let Err(denial) = self.broker.allow.authorize(&trip.current) {
+                        return Err(Failure::Denied(denial.message()));
+                    }
+                    match route::route(&trip.current) {
+                        Some(Route::Literal(address)) => {
+                            let mut one = Vec::new();
+                            one.push(address);
+                            self.send_trip(trip, &one)?;
+                        }
+                        Some(Route::Resolve(name)) => match self.known(&name) {
+                            Some(known) => self.send_trip(trip, &known)?,
+                            None => {
+                                self.begin_own(&exchange::resolve_payload(name.as_slice()), 0).map_err(Failure::Broken)?;
+                                trip.leg = Leg::Resolving(name);
+                                return Ok(None);
+                            }
+                        },
+                        None => return Err(Failure::Denied(b"the URL's host is not one the network can reach")),
+                    }
+                }
+                Leg::Resolving(name) => {
+                    let Some(answered) = self.own_answer().map_err(Failure::Broken)? else {
+                        trip.leg = Leg::Resolving(name);
+                        return Ok(None);
+                    };
+                    let Some(reply) = &answered.reply else { return Err(Failure::Broken(Broken::Violation(Violation::Malformed))) };
+                    if let Some(code) = exchange::failure(reply) {
+                        return Err(Failure::Failed(code, b"the host's name did not resolve"));
+                    }
+                    let Some(found) = exchange::resolved(reply) else { return Err(Failure::Broken(Broken::Violation(Violation::Malformed))) };
+                    self.learn(&name, &found);
+                    self.send_trip(trip, &found)?;
+                }
+                Leg::Fetching(context, sent) => {
+                    let Some(answered) = self.own_answer().map_err(Failure::Broken)? else {
+                        trip.leg = Leg::Fetching(context, sent);
+                        return Ok(None);
+                    };
+                    if let Some(fetched) = self.trip_answer(trip, answered, context, sent)? {
+                        return Ok(Some(fetched));
+                    }
+                }
+            }
         }
     }
 
-    /// Fetches a document for a top-level navigation, following redirects: by the caller, or by the page at `by`. It is a GET, or
-    /// with `post` a POST of a form's body, given with its type.
+    /// Sends the request for the URL that a navigation is at, to the addresses found for its host: each has to be permitted
+    /// (§12 S02).
     #[unconfined]
-    pub fn navigate(&mut self, url: Url, by: Option<&Url>, post: Option<(Vec<u8>, Vec<u8>)>, deadline: u64) -> Result<Fetched, Failure> {
-        let mut current = url;
-        let mut method = if post.is_some() { Method::post() } else { Method::get() };
-        // The origin that a POST names (Fetch §3.2): none to tell once a redirect took it to another and on.
-        let mut own = match by {
-            Some(page) => page.origin(),
-            None => None,
+    fn send_trip(&mut self, trip: &mut Trip, found: &[Address]) -> Result<(), Failure> {
+        let Some(host) = &trip.current.host else { return Err(Failure::Denied(b"the URL has no host")) };
+        let Some(addresses) = route::permitted(host, found) else {
+            return Err(Failure::Denied(match host {
+                Host::Domain(_) => b"the host resolves to an address that is not public (private, loopback or link-local)",
+                _ => b"the address is link-local, unspecified or multicast",
+            }));
         };
-        let mut redirects: u8 = 0;
-        // The caller starts a navigation as a user would. One that a page starts, or a redirect, from another site makes the
-        // rest of the chain cross-site, for SameSite cookies.
-        let mut chain_same_site = match by {
-            Some(page) => site::same_site(page, &current),
-            None => true,
-        };
-        loop {
-            if let Err(denial) = self.broker.allow.authorize(&current) {
-                return Err(Failure::Denied(denial.message()));
-            }
-            let addresses = self.addresses(&current, deadline)?;
-            let now = os::now_s();
-            let context = Context { http: true, same_site: chain_same_site, top_level: true, safe_method: method.is_safe() };
-            let mut headers: Vec<Header> = Vec::new();
-            headers.push(Header { name: owned(b"User-Agent"), value: owned(exchange::USER_AGENT) });
-            headers.push(Header { name: owned(b"Accept"), value: owned(ACCEPT_DOCUMENT) });
-            let cookies = self.broker.jar.header(&current, now, context);
-            if cookies.len() > 0 {
-                headers.push(Header { name: owned(b"Cookie"), value: cookies });
-            }
-            let mut body: Vec<u8> = Vec::new();
-            if let (Some((mime, given)), true) = (&post, method.is(b"POST")) {
-                headers.push(Header { name: owned(b"Content-Type"), value: mime.clone() });
-                headers.push(Header { name: owned(b"Origin"), value: own.clone().unwrap_or(owned(b"null")) });
-                body = given.clone();
-            }
-            let Some(source_origin) = current.origin() else { return Err(Failure::Denied(b"the URL has no origin")) };
-            let fetch = Fetch {
-                source_origin,
-                url: current.serialize(false),
-                method: method.clone(),
-                headers,
-                body,
-                destination: Destination::Document,
-                redirect_count: redirects,
-                deadline_ms: deadline,
-                addresses,
-                max_body: exchange::MAX_BODY_BYTES,
-                credentials: false,
-            };
-            let payload = exchange::fetch_payload(&fetch);
-            let streamed = match self.ask_network(&payload, exchange::MAX_BODY_BYTES as usize, deadline) {
-                Ok(streamed) => streamed,
-                Err(broken) => return Err(Failure::Broken(broken)),
-            };
-            let Some(reply) = &streamed.reply else { return Err(Failure::Broken(Broken::Violation(Violation::Malformed))) };
-            if let Some(code) = exchange::failure(reply) {
-                return Err(Failure::Failed(code, b"the request failed"));
-            }
-            let response = match exchange::response(reply) {
-                Ok(response) => response,
-                Err(exchange::Unbelievable::Headers) => {
-                    return Err(Failure::Failed(Code::ResourceLimit, b"the response's headers exceed 64 KiB"));
-                }
-                Err(exchange::Unbelievable::Malformed) => {
-                    return Err(Failure::Broken(Broken::Violation(Violation::Malformed)));
-                }
-            };
-            if let Some(code) = streamed.failed {
-                return Err(Failure::Failed(code, b"the response's body did not arrive whole"));
-            }
-            // Its cookies are stored even if it redirects.
-            for header in response.headers.as_slice() {
-                if route::same_name(header.name.as_slice(), b"set-cookie") {
-                    let _ = self.broker.jar.set(&current, header.value.as_slice(), now, context);
-                }
-            }
-            let location = route::header(response.headers.as_slice(), b"location");
-            let Some(target) = location else {
-                return Ok(Fetched { url: current, status: response.status, headers: response.headers, body: streamed.body });
-            };
-            if !route::is_redirect(response.status) {
-                return Ok(Fetched { url: current, status: response.status, headers: response.headers, body: streamed.body });
-            }
-            if redirects >= route::MAX_REDIRECTS {
-                return Err(Failure::Failed(Code::NetworkError, b"the navigation was redirected more than 10 times"));
-            }
-            let mut next = match url::parse(target, Some(&current)) {
-                Ok(next) => next,
-                Err(_) => return Err(Failure::Failed(Code::NetworkError, b"a redirect's Location is not a URL")),
-            };
-            if next.fragment.is_none() {
-                next.fragment = current.fragment.clone();
-            }
-            chain_same_site = chain_same_site && site::same_site(&current, &next);
-            if own != current.origin() && current.origin() != next.origin() {
-                own = None;
-            }
-            method = route::redirect_method(response.status, method);
-            redirects += 1;
-            current = next;
+        let now = os::now_s();
+        let context = Context { http: true, same_site: trip.same_site, top_level: true, safe_method: trip.method.is_safe() };
+        let mut headers: Vec<Header> = Vec::new();
+        headers.push(Header { name: owned(b"User-Agent"), value: owned(exchange::USER_AGENT) });
+        headers.push(Header { name: owned(b"Accept"), value: owned(ACCEPT_DOCUMENT) });
+        let cookies = self.broker.jar.header(&trip.current, now, context);
+        if cookies.len() > 0 {
+            headers.push(Header { name: owned(b"Cookie"), value: cookies });
         }
+        let mut body: Vec<u8> = Vec::new();
+        if let (Some((mime, given)), true) = (&trip.post, trip.method.is(b"POST")) {
+            headers.push(Header { name: owned(b"Content-Type"), value: mime.clone() });
+            headers.push(Header { name: owned(b"Origin"), value: trip.own.clone().unwrap_or(owned(b"null")) });
+            body = given.clone();
+        }
+        let Some(source_origin) = trip.current.origin() else { return Err(Failure::Denied(b"the URL has no origin")) };
+        let fetch = Fetch {
+            source_origin,
+            url: trip.current.serialize(false),
+            method: trip.method.clone(),
+            headers,
+            body,
+            destination: Destination::Document,
+            redirect_count: trip.redirects,
+            deadline_ms: trip.deadline,
+            addresses,
+            max_body: exchange::MAX_BODY_BYTES,
+            credentials: false,
+        };
+        self.begin_own(&exchange::fetch_payload(&fetch), exchange::MAX_BODY_BYTES as usize).map_err(Failure::Broken)?;
+        trip.leg = Leg::Fetching(context, now);
+        Ok(())
+    }
+
+    /// What a navigation's request was answered with: its document, or none for a redirect, which the navigation is then at.
+    #[unconfined]
+    fn trip_answer(&mut self, trip: &mut Trip, answered: Awaited, context: Context, sent: u64) -> Result<Option<Fetched>, Failure> {
+        let Some(reply) = &answered.reply else { return Err(Failure::Broken(Broken::Violation(Violation::Malformed))) };
+        if let Some(code) = exchange::failure(reply) {
+            return Err(Failure::Failed(code, b"the request failed"));
+        }
+        let response = match exchange::response(reply) {
+            Ok(response) => response,
+            Err(exchange::Unbelievable::Headers) => {
+                return Err(Failure::Failed(Code::ResourceLimit, b"the response's headers exceed 64 KiB"));
+            }
+            Err(exchange::Unbelievable::Malformed) => {
+                return Err(Failure::Broken(Broken::Violation(Violation::Malformed)));
+            }
+        };
+        if let Some(code) = answered.failed {
+            return Err(Failure::Failed(code, b"the response's body did not arrive whole"));
+        }
+        // Its cookies are stored even if it redirects.
+        for header in response.headers.as_slice() {
+            if route::same_name(header.name.as_slice(), b"set-cookie") {
+                let _ = self.broker.jar.set(&trip.current, header.value.as_slice(), sent, context);
+            }
+        }
+        let target = match route::header(response.headers.as_slice(), b"location") {
+            Some(target) if route::is_redirect(response.status) => target,
+            _ => return Ok(Some(Fetched { url: trip.current.clone(), status: response.status, headers: response.headers, body: answered.body })),
+        };
+        if trip.redirects >= route::MAX_REDIRECTS {
+            return Err(Failure::Failed(Code::NetworkError, b"the navigation was redirected more than 10 times"));
+        }
+        let mut next = match url::parse(target, Some(&trip.current)) {
+            Ok(next) => next,
+            Err(_) => return Err(Failure::Failed(Code::NetworkError, b"a redirect's Location is not a URL")),
+        };
+        if next.fragment.is_none() {
+            next.fragment = trip.current.fragment.clone();
+        }
+        trip.same_site = trip.same_site && site::same_site(&trip.current, &next);
+        if trip.own != trip.current.origin() && trip.current.origin() != next.origin() {
+            trip.own = None;
+        }
+        trip.method = route::redirect_method(response.status, trip.method.clone());
+        trip.redirects += 1;
+        trip.current = next;
+        Ok(None)
     }
 }
