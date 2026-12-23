@@ -443,7 +443,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `values-outside-profile`, by script | F10: calc/min/max/clamp | Eleven more cases that give `calc-size()` or `interpolate-size` to script alone, where the `values` rule does not look, each named by its id. In five others the subtests that name `calc-size()` are set aside |
 | `workers` | §2 Excluded: service, shared and dedicated workers | The two pages that run in a dedicated worker (`.any.worker.html`), both of `html/canvas/element/manual/` |
 | `web-animations` | F07: APIs outside profile absent | 66 cases that call `Element.animate` or `getAnimations`, or read `document.timeline`, themselves or by a helper, each named by its id with what it calls. The CSS animations and transitions of §9 are in the profile; most of these cases show one, and only wait for it through this API |
-| `font-loading` | F07: APIs outside profile absent | 290 cases that wait for `document.fonts` or make a `FontFace` (CSS Font Loading), each named by its id: most only wait so before they measure a grid or text. In one other case the subtests that make a `FontFace` are set aside |
+| `font-loading` | F07: APIs outside profile absent | 306 cases that wait for `document.fonts` or make a `FontFace` (CSS Font Loading), each named by its id: most only wait so before they measure a grid or text. The pages of 16 of them, `css-grid/abspos/positioned-grid-descendants-001` to `-016`, do not name it: their script `support/positioned-grid-descendants.js` waits for it before the first subtest. In one other case the subtests that make a `FontFace` are set aside |
 
 The cases a frozen standard contradicts:
 
