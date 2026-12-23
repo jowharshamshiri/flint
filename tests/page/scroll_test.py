@@ -174,13 +174,31 @@ const g = document.body.lastElementChild, r = [g.scrollWidth, g.scrollHeight]; g
     check(seen == [[320, 420], [320, 420]], "an empty part of a grid is scrolled to", seen)
 
 
+def locals_(flint, origin):
+    """A local background is painted in all that a box scrolls, and scrolls with it (CSS Backgrounds 3 §3.5)."""
+    flint.ask("navigate", url=origin + "/")
+    # 40px of padding around 300px of content in a port of 100px: red but for 10px of green at the content's top and blue at its end.
+    flint.ask("evaluate", source="""() => { document.body.innerHTML = `<div id=b style="box-sizing: content-box; width: 20px; height: 20px; padding: 40px; border: 10px solid black; overflow: hidden;
+background: linear-gradient(lime 10px, red 10px, red 290px, blue 290px) local content-box"><div style="height: 300px"></div></div>`; }""")
+
+    def colors(top):
+        flint.ask("evaluate", source="top => { document.getElementById('b').scrollTop = top; }", args=[top])
+        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        return ["".join("%x" % (v // 17) for v in rows[y][60 * 4:60 * 4 + 3]) for y in (12, 45, 52, 65, 108)]
+
+    white = "fff"
+    seen = [colors(0), colors(30), colors(280)]
+    check(seen == [[white, white, "0f0", "f00", "f00"], [white, "f00", "f00", "f00", "f00"], ["f00", "f00", "f00", "00f", white]],
+          "a local background scrolls, with the padding around it", seen)
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [scrolling, tables, grids]:
+        for part in [scrolling, tables, grids, locals_]:
             part(flint, origin)
         flint.close()
     server.shutdown()
