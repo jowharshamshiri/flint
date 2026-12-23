@@ -96,6 +96,15 @@ def judging(gate, rules_path, bindings_path, root):
     check(not v["passed"] and v["out_of_profile"] == ["uses a worker"], "a case with no subtest in the profile fails")
     check(not gate.judge(plain, ok, [], absent)["passed"], "and so does one that ran none")
     check(gate.judge(dict(plain, type="crashtest"), ok, [], absent)["passed"], "but for a crashtest, which has none")
+    # What such a case says is what happened: only subtests that are all out of the profile say that none is in it.
+    for harness, message in [
+        (ok, "the harness ended without a subtest"),
+        ({"status": "TIMEOUT", "message": None}, "the harness did not end, and reported no subtest"),
+        ({"status": "ERROR", "message": "TypeError: x is undefined"}, "an exception before the first subtest: TypeError: x is undefined"),
+        ({"status": "CRASH", "message": "flint ended with 1"}, "the page ended before it reported a subtest: flint ended with 1"),
+    ]:
+        check([f["message"] for f in gate.judge(workers, harness, [], absent)["failures"]] == [message], message)
+    check([f["message"] for f in v["failures"]] == ["no subtest of the case is in the profile"], "none in the profile")
     v = gate.judge(workers, ok, [subtest("mentions", "FAIL", "assert_equals: Worker is not defined until later")], absent)
     check(not v["passed"] and v["out_of_profile"] == [] and len(v["failures"]) == 1,
           "a real failure that mentions an excluded name in passing is a failure")

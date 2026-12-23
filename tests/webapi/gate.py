@@ -107,6 +107,15 @@ def set_aside_timeout(case, harness, subtests):
         and all(set_aside(case, name) for name in unended)
 
 
+# Why a page reported no subtest, by its harness's status.
+_WITHOUT_SUBTESTS = {
+    "OK": "the harness ended without a subtest",
+    "TIMEOUT": "the harness did not end, and reported no subtest",
+    "ERROR": "an exception before the first subtest",
+    "CRASH": "the page ended before it reported a subtest",
+}
+
+
 def judge(case, harness, subtests, absent):
     """A case's verdict, as wptrunner reads a testharness result: the harness's status must be OK, and every subtest
     must pass, but for a partial case's subtests whose failure is the engine's error for one of its exclusions'
@@ -132,8 +141,11 @@ def judge(case, harness, subtests, absent):
         if name not in ran:
             failures.append({"name": name, "status": "NOTRUN", "message": "the manifest requires this subtest"})
     # A case none of whose subtests is in the profile checks nothing, and the manifest should leave it out.
+    # One that reported no subtest says nothing of the profile: its failure is what happened instead.
     if not passes and not failures and case.get("type", "testharness") == "testharness":
-        failures.append({"name": "", "status": "NOTRUN", "message": "no subtest of the case is in the profile"})
+        failures.append({"name": "", "status": "NOTRUN", "message": "no subtest of the case is in the profile" if out_of_profile
+                         else _WITHOUT_SUBTESTS.get(harness["status"], "the harness ended with " + harness["status"])
+                         + (": " + harness["message"] if harness.get("message") else "")})
     sound = harness["status"] == "OK" or absent_harness_error(case, harness, names, constructors) \
         or set_aside_timeout(case, harness, subtests)
     passed = sound and not failures

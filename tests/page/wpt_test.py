@@ -52,16 +52,19 @@ add_completion_callback((tests, status) => {
   });
 });
 """
-# What the page asks of its driver: each entry waits in __flint_asked until __flint_answer settles it.
+# What the page asks of its driver: each entry waits in __flint_asked until __flint_answer settles it. A frame asks through its top
+# window, where the driver looks, and says which document it asks for.
 VENDOR = """
 (() => {
   const asked = window.__flint_asked = [], waiting = new Map();
   let last = 0;
-  const ask = (what, element, given) => new Promise((resolve, reject) => {
+  const own = (what, element, given) => new Promise((resolve, reject) => {
     const id = ++last;
     waiting.set(id, [resolve, reject]);
     asked.push({ id, what, element, given });
   });
+  window.__flint_ask = own;
+  const ask = window.top.__flint_ask || own;
   window.__flint_answer = (id, error, value) => {
     const [resolve, reject] = waiting.get(id);
     waiting.delete(id);
@@ -75,7 +78,7 @@ VENDOR = """
   internal.in_automation = true;
   internal.click = element => ask("click", element, null);
   internal.send_keys = (element, keys) => ask("keys", element, keys);
-  internal.get_all_cookies = () => ask("cookies", null, null);
+  internal.get_all_cookies = () => ask("cookies", null, { host: location.hostname, path: location.pathname, secure: isSecureContext });
   internal.get_named_cookie = async name => {
     const found = (await internal.get_all_cookies()).find(cookie => cookie.name === name);
     if (!found) throw new Error("no such cookie");
@@ -230,9 +233,8 @@ class Session:
         self.process.stdout.close()
 
 
-def cookies_of(session):
-    """The cookies that the page's document has (WebDriver, "serialized cookie"; RFC 6265 §5.1.3 and §5.1.4 say which match)."""
-    at = session.need("evaluate", source="() => ({ host: location.hostname, path: location.pathname, secure: isSecureContext })")["value"]
+def cookies_of(session, at):
+    """The cookies of the document at `at` (WebDriver, "serialized cookie"; RFC 6265 §5.1.3 and §5.1.4 say which match)."""
     found = []
     for cookie in session.need("exportState")["snapshot"]["cookies"]:
         host = at["host"] == cookie["domain"] or (not cookie["hostOnly"] and at["host"].endswith("." + cookie["domain"]))
@@ -266,7 +268,7 @@ def serve_request(session, asked):
     if asked["what"] in ("cookies", "log"):
         value = None
         if asked["what"] == "cookies":
-            value = cookies_of(session)
+            value = cookies_of(session, asked["given"])
         elif session.heard is None:
             session.heard = max([int(entry["sequence"]) for entry in session.need("console")["entries"]], default=-1)
         session.need("evaluate", source="(id, value) => __flint_answer(id, null, value)", args=[asked["id"], value])
