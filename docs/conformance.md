@@ -207,6 +207,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `encodings` | F03: encoding UTF-8 only | Decoding, sniffing or inheriting other encodings |
 | `document-open` | F03: document.write for active synchronous parser scripts only | `document.open`, and writes into a document with no active parser, including the `html5lib_write` wrappers |
 | `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
 | `custom-elements` | the same | CustomElementRegistry and reactions |
@@ -591,7 +592,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-5,814 cases: 2,085 included (1,368 at `webapi`, 717 at `page`), 3,729 excluded; 355 included cases are partial.
+5,814 cases: 1,923 included (1,368 at `webapi`, 555 at `page`), 3,891 excluded; 281 included cases are partial.
 
 ### Where a case runs
 
@@ -744,6 +745,8 @@ scripts make none).
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
 | `structured-clone` | F07: APIs outside profile absent | structuredClone, postMessage, MessageChannel, MessageEvent, and pages whose every subtest is reported by a message |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writing into a document that no parser reads |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
+| `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
 | `javascript-urls` | F14: no file:// or javascript: top-level navigation | Navigating the page itself to a `javascript:` URL, by `location` or a link |
 | `range` | F04, F07: APIs outside profile absent | Range and Selection (`document.createRange`) |
 | `filesystem-urls` | F07: APIs outside profile absent | Scripts at a `filesystem:` URL, which no standard has |
