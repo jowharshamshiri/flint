@@ -80,10 +80,12 @@ def used(page):
         .map(v => { t.style.transform = v; return getComputedStyle(t).transform; }); }""",
               ["matrix(2, 0, 0, 2, 0, 0)", "none", "matrix(0, 1, -1, 0, 20, 10)", "matrix(1, 0, 1, 1, 7, 4)", "matrix(0.5, 0, 0, 0.5, 1.5, 0)"], "a computed transform is one matrix")
     page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
+    page.same("""() => { const s = document.createElement('p').style; s.webkitFlexGrow = 2; const r = [s.WebkitFlexGrow, s['-webkit-flex-grow'], s.flexGrow]; s.WebkitOrder = 3; return [...r, s.cssText]; }""",
+              ["2", "2", "2", "flex-grow: 2; order: 3;"], "a -webkit- name of a flexbox property is an attribute in each of its three forms, of the property itself")
     page.same("() => { $('abs').style.cssText = 'left: 20.7px; margin-top: 1.23px; width: 33.3px; height: 12.5%'; return of('abs', 'left', 'marginTop', 'width', 'height'); }",
               ["20.7px", "1.23px", "33.3px", "25px"], "and a length that is used as it was given is told as it was given")
     page.same("""() => { const d = document.createElement('div'); document.body.append(d); d.innerHTML = '<p style="grid-column: -7; margin: 0">x</p>';
-d.style.cssText = 'display: grid; width: 400px; grid-template-columns: [a] 50% [b] repeat(auto-fit, [c] 60px) [d e] 1fr [\\\\31 st]; grid-auto-columns: 20px; grid-auto-rows: 30px';
+d.style.cssText = 'display: grid; width: 400px; grid-template-columns: [a] 50% [b] repeat(auto-fit, [c] 60px) [d e] minmax(50px, 1fr) [\\\\31 st]; grid-auto-columns: 20px; grid-auto-rows: 30px';
 const s = getComputedStyle(d), r = [s.gridTemplateColumns, s.gridTemplateRows]; d.style.gridTemplateColumns = 'none'; d.style.gridAutoColumns = 'auto'; d.textContent = ''; r.push(s.gridTemplateColumns);
 d.style.gridTemplateColumns = 'repeat(2, 1fr)'; d.style.display = 'none'; r.push(s.gridTemplateColumns); d.remove(); return r; }""",
               ["20px [a] 200px [b c] 0px [c] 0px [c] 0px [d e] 180px [\\31 st]", "30px", "none", "repeat(2, 1fr)"],
