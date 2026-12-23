@@ -1,0 +1,131 @@
+//! What a response is shown as (HTML §7.4.5, "loading a document"): its Content-Type decides, or its first bytes where it has none
+//! (MIME Sniffing §7.1). An HTML document alone goes to the HTML parser as it is written: the text of another type is text, whatever
+//! markup is in it.
+
+use crate::body::utf8_decode;
+use crate::headers::{self, List, extract_mime_type};
+use crate::mime::MimeType;
+use crate::nodes::{self, done};
+use crate::text as units;
+use crate::window::Window;
+use dom::name::{self, Namespace};
+use dom::node::{Dom, Exception, NodeId};
+use js::agent::{Agent, Completion, MAX_ACTIVATIONS};
+use policy::url::Url;
+use std::vec::Vec;
+
+/// What a document is made of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Html,
+    /// Text in a `pre` element.
+    Text,
+    /// An image in an `img` element.
+    Image,
+    Xml,
+    /// What Flint shows no document for.
+    Other,
+}
+
+/// How many bytes tell what a response without a type is, at most (MIME Sniffing §5.2, "resource header").
+const HEADER_BYTES: usize = 1445;
+
+/// The markup that says HTML at the start of a response without a type, each before a space or a `>`.
+const HTML_STARTS: [&[u8]; 16] = [b"<!doctype html", b"<html", b"<head", b"<script", b"<iframe", b"<h1", b"<div", b"<font", b"<table", b"<a", b"<style",
+    b"<title", b"<b", b"<body", b"<br", b"<p"];
+
+fn of_mime(mime: &MimeType) -> Kind {
+    let essence = mime.essence();
+    if essence == b"text/html" {
+        Kind::Html
+    } else if essence.ends_with(b"+xml") || essence == b"text/xml" || essence == b"application/xml" {
+        Kind::Xml
+    } else if essence.starts_with(b"image/") {
+        Kind::Image
+    } else if essence.starts_with(b"text/") || mime.is_json() || mime.is_javascript() {
+        Kind::Text
+    } else {
+        Kind::Other
+    }
+}
+
+/// What a document is and the type that it has, by the headers of its response and the first of its bytes.
+pub fn kind_of(given: &List, start: &[u8]) -> (Kind, Vec<u8>) {
+    if let Some(mime) = extract_mime_type(given) {
+        return (of_mime(&mime), mime.essence());
+    }
+    let nosniff = match given.get_decode_split(b"X-Content-Type-Options") {
+        Some(values) => values.first().map_or(false, |first| headers::same(first, b"nosniff")),
+        None => false,
+    };
+    let (kind, essence) = identify(start.get(..start.len().min(HEADER_BYTES)).unwrap_or(b""), !nosniff);
+    (kind, essence.to_vec())
+}
+
+/// What the first bytes of a response without a type say that it is (MIME Sniffing §7.1), markup only where it may be `scriptable`.
+fn identify(start: &[u8], scriptable: bool) -> (Kind, &'static [u8]) {
+    let marked = start.starts_with(b"\xfe\xff") || start.starts_with(b"\xff\xfe") || start.starts_with(b"\xef\xbb\xbf");
+    if scriptable {
+        let blank = start.iter().take_while(|&&byte| is_blank(byte)).count();
+        let text = start.get(blank..).unwrap_or(b"");
+        for wanted in HTML_STARTS {
+            let (Some(found), Some(&next)) = (text.get(..wanted.len()), text.get(wanted.len())) else { continue };
+            if found.eq_ignore_ascii_case(wanted) && (next == b' ' || next == b'>') {
+                return (Kind::Html, b"text/html");
+            }
+        }
+        if text.starts_with(b"<!--") {
+            return (Kind::Html, b"text/html");
+        }
+        if text.starts_with(b"<?xml") {
+            return (Kind::Xml, b"text/xml");
+        }
+    }
+    if marked {
+        return (Kind::Text, b"text/plain");
+    }
+    if start.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return (Kind::Image, b"image/png");
+    }
+    if start.starts_with(b"\xff\xd8\xff") {
+        return (Kind::Image, b"image/jpeg");
+    }
+    // A byte that no text has (§3, "binary data byte").
+    if start.iter().any(|&byte| byte <= 0x08 || byte == 0x0b || (byte >= 0x0e && byte <= 0x1a) || (byte >= 0x1c && byte <= 0x1f)) {
+        return (Kind::Other, b"application/octet-stream");
+    }
+    (Kind::Text, b"text/plain")
+}
+
+fn is_blank(byte: u8) -> bool {
+    byte == b'\t' || byte == b'\n' || byte == 0x0c || byte == b'\r' || byte == b' '
+}
+
+/// The empty document's `html`, `head` and `body`.
+pub fn fill(dom: &mut Dom, document: NodeId) -> Result<NodeId, Exception> {
+    let html = dom.create_element(document, Namespace::Html, None, name::ascii(b"html"))?;
+    dom.append_child(html, document)?;
+    let head = dom.create_element(document, Namespace::Html, None, name::ascii(b"head"))?;
+    dom.append_child(head, html)?;
+    let body = dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?;
+    dom.append_child(body, html)?;
+    Ok(body)
+}
+
+/// Makes the tree of the entered document of an image or of a text, which has nothing yet.
+#[unconfined]
+pub fn build(agent: &mut Agent<Window>, kind: Kind, url: &Url, bytes: &[u8]) -> Completion<()> {
+    let document = agent.host.page.document;
+    let body = done!(agent, fill(&mut agent.host.nodes.dom, document));
+    let local: &[u8] = if kind == Kind::Image { b"img" } else { b"pre" };
+    let holder = done!(agent, agent.host.nodes.dom.create_element(document, Namespace::Html, None, name::ascii(local)));
+    if kind == Kind::Image {
+        let address = units::units(&url.serialize(true));
+        done!(agent, agent.host.nodes.dom.set_attribute_value(holder, &name::ascii(b"src"), address));
+    } else {
+        let written = utf8_decode(bytes);
+        done!(agent, agent.host.nodes.dom.string_replace_all(&written, holder));
+    }
+    done!(agent, agent.host.nodes.dom.append_child(holder, body));
+    crate::node_api::settle(agent, MAX_ACTIVATIONS)
+}

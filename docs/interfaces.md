@@ -113,7 +113,10 @@ its time leaves the page and the navigation as they are; one whose page's naviga
 worker, a new generation; it is committed, with a history entry and Ready, once the worker has it, and the command is answered once
 the page has loaded as far as `wait` says.
 `load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
-policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. `back` and `forward` go to the history
+policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. What a document is, its Content-Type says
+(`crates/webapi/src/loading.rt`; its first bytes, by MIME Sniffing's rules, if it has none): HTML goes to the parser; JSON, scripts, style
+sheets and other text are shown as text in a `pre`, and an image by an `img`, and nothing in them runs, whatever markup they hold. Any
+other type, XML among them, is `UNSUPPORTED` too: the profile's documents are HTML (specification §2). `back` and `forward` go to the history
 entry before or after (`NO_HISTORY` at either end), and `reload` loads the current one again. An entry of the page's own document, as
 `pushState` and fragments make, keeps the document and its generation; any other is loaded again as a new one, with the state
 that the entry has and scrolled as it was, unless the page restores that itself. A page that asks for another document as it
@@ -571,6 +574,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `importmap` | `parse(units, base) -> Result<ImportMap, Error>`, `empty`, `merge(old, new, resolved)`, `resolve(map, base, specifier, resolved) -> Result<Url, Error>`, `resolve_url_like`, `integrity`, `Resolution`: import maps (HTML §8.1.5.3) |
 | `interfaces` | `INTERFACES`, `MEMBERS`, `FUNCTIONS` and the tables and constants beside them: the page's Web IDL interfaces, which `tables/generate.py` writes from the profile |
 | `json` | `parse(units) -> Option<Document>`, `Document {nodes, node, member}`, `Node {kind, string, keys, children}`: JSON parsed to an Infra value as JSON.parse reads it |
+| `loading` | `Kind {Html, Text, Image, Xml, Other}`; `kind_of(headers, start) -> (Kind, type)`: what a response is shown as (HTML §7.4.5), by its Content-Type or its first bytes (MIME Sniffing §7.1); `build`: the tree of a text or an image document; `fill` |
 | `line` | `Line {new(requests, replies, generation, hosts), trust(bundle, deadline), start(fetch) -> id, pump(deadline), take(id) -> Option<Ended>, head(id), take_bytes(id), abandon(id), which cancels it, abandon_all, exchange(fetch) -> Ended, has_room, address(name), patience}`, `Ended`, `Failure` (`Timeout`, `Network`, `Refused(code)`), `now_ms`, `PATIENCE` (30 s), `MAX_OPEN` (8): the page's exchanges with the network over a pair of descriptors that its host gives it, in `wire`'s frames with `transport`'s payloads. Several are open at once, and script may wait for one until its deadline (a synchronous XMLHttpRequest). `hosts` are the names the page may reach, each with its subdomains, and their addresses |
 | `markup` | `member(agent, id, node, arguments, budget)`, `parse_unsafe`: querySelector, querySelectorAll, closest and matches over `css`'s selectors, and innerHTML, outerHTML, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe over `html`'s fragment parser (DOM §4.2.6, HTML §8.5) |
 | `mime` | `parse(units) -> Option<MimeType>`, `parse_bytes(bytes)`, `MimeType {kind, subtype, parameters, essence, parameter, serialize, is_javascript, is_json}`, `is_javascript_essence_match`, `is_token`: the MIME Sniffing Standard's MIME types (§4) |

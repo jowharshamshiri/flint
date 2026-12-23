@@ -9,15 +9,14 @@
 //! among them, is not fetched, or, where only a redirect leads to it, not shown: the frame has an empty document in its place,
 //! which script does not see.
 
-use crate::body::utf8_decode;
 use crate::cors::Credentials;
 use crate::crossing;
 use crate::csp::{self, Delivery, Disposition, Inline};
 use crate::events::{self, fire};
 use crate::fetch::{Mode, Referrer, Request, Response};
-use crate::headers::{List, extract_mime_type};
 use crate::history::{self, Navigation, Place, Post};
 use crate::interfaces::{I_EVENT, I_NODE, I_PAGE_TRANSITION_EVENT, PAGE_TRANSITION_EVENT_PERSISTED};
+use crate::loading::{self, Kind, fill};
 use crate::local::Local;
 use crate::net::{self, Goal};
 use crate::nodes::{self, done};
@@ -141,6 +140,9 @@ pub struct Made {
     status: u16,
     last_modified: Option<u64>,
     content_type: Option<Vec<u8>>,
+    /// What it is, and the type that it has.
+    kind: Kind,
+    essence: Vec<u8>,
     body: Vec<u8>,
     /// Script may not see it: it is another origin's, or no document came.
     hidden: bool,
@@ -643,17 +645,6 @@ fn depth(host: &Window, realm: u32) -> usize {
     count
 }
 
-/// The empty document's `html`, `head` and `body`.
-fn fill(dom: &mut Dom, document: NodeId) -> Result<NodeId, Exception> {
-    let html = dom.create_element(document, Namespace::Html, None, name::ascii(b"html"))?;
-    dom.append_child(html, document)?;
-    let head = dom.create_element(document, Namespace::Html, None, name::ascii(b"head"))?;
-    dom.append_child(head, html)?;
-    let body = dom.create_element(document, Namespace::Html, None, name::ascii(b"body"))?;
-    dom.append_child(body, html)?;
-    Ok(body)
-}
-
 /// An element left its document: the frame it was is gone, and its document with it (§7.3.1.4, "destroy a child navigable").
 #[unconfined]
 pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
@@ -1003,6 +994,8 @@ fn local_document(agent: &Agent<Window>, url: Url, base: Url) -> Made {
         status: 200,
         last_modified: None,
         content_type: None,
+        kind: Kind::Html,
+        essence: b"text/html".to_vec(),
         body: Vec::new(),
         hidden: false,
     }
@@ -1024,6 +1017,8 @@ fn refused(agent: &Agent<Window>, url: &Url) -> Made {
         status: 0,
         last_modified: None,
         content_type: None,
+        kind: Kind::Html,
+        essence: b"text/html".to_vec(),
         body: Vec::new(),
         hidden: true,
     }
@@ -1083,6 +1078,8 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response
                 refused(agent, url)
             } else {
                 let local = url.scheme == b"blob";
+                let body = response.body.clone().unwrap_or(Vec::new());
+                let (kind, essence) = loading::kind_of(&response.headers, &body);
                 Made {
                     url: url.clone(),
                     origin,
@@ -1095,7 +1092,9 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response
                     status: response.status,
                     last_modified: response.headers.get(b"Last-Modified").and_then(|date| transport::cache::http_date(&date)),
                     content_type: response.headers.get(b"Content-Type"),
-                    body: response.body.clone().unwrap_or(Vec::new()),
+                    kind,
+                    essence,
+                    body,
                     hidden: false,
                 }
             }
@@ -1250,15 +1249,14 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
         Some(frame) if frame.navigation == navigation => (frame.realm, frame.element, frame.parent, frame.proxy, frame.initial),
         _ => return Ok(()),
     };
-    let is_xml = kind_of(made.content_type.as_deref()) == Content::Xml;
+    let is_xml = made.kind == Kind::Xml;
     let document = if is_xml {
-        match html::xml::parse(&mut agent.host.nodes.dom, &essence_of(made.content_type.as_deref()), &made.body) {
+        match html::xml::parse(&mut agent.host.nodes.dom, &made.essence, &made.body) {
             Ok(document) => document,
-            Err(_) => done!(agent, agent.host.nodes.dom.create_document(false, &essence_of(made.content_type.as_deref()))),
+            Err(_) => done!(agent, agent.host.nodes.dom.create_document(false, &made.essence)),
         }
     } else {
-        let essence = if made.hidden { b"text/html".to_vec() } else { essence_of(made.content_type.as_deref()) };
-        done!(agent, agent.host.nodes.dom.create_document(true, &essence))
+        done!(agent, agent.host.nodes.dom.create_document(true, &made.essence))
     };
     let reuses = initial && !made.hidden && agent.host.local(old).map_or(false, |local| local.origin.same(&made.origin));
     let realm = if reuses {
@@ -1293,72 +1291,24 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
     given
 }
 
-/// How a response is shown (§7.4.5 "loading a document").
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Content {
-    Html,
-    Xml,
-    Image,
-    Text,
-}
-
-fn essence_of(content_type: Option<&[u8]>) -> Vec<u8> {
-    let mut headers = List::new();
-    if let Some(given) = content_type {
-        headers.append(b"Content-Type", given);
-    }
-    match extract_mime_type(&headers) {
-        Some(mime) => mime.essence(),
-        None => b"text/html".to_vec(),
-    }
-}
-
-fn kind_of(content_type: Option<&[u8]>) -> Content {
-    let essence = essence_of(content_type);
-    if essence == b"text/html" {
-        Content::Html
-    } else if essence.ends_with(b"+xml") || essence == b"text/xml" || essence == b"application/xml" {
-        Content::Xml
-    } else if essence.starts_with(b"image/") {
-        Content::Image
-    } else {
-        Content::Text
-    }
-}
-
 /// Gives the entered document, which has nothing yet, what came for it.
 #[unconfined]
 fn give(agent: &mut Agent<Window>, made: &Made) -> Completion<()> {
     let document = agent.host.page.document;
-    match kind_of(made.content_type.as_deref()) {
-        Content::Xml => scripting::given_whole(agent),
-        Content::Html => {
-            let start = made.body.get(..made.body.len().min(1024)).unwrap_or(b"");
-            scripting::open(&mut agent.host, made.content_type.as_deref(), start);
-            if agent.host.page.scripting.refused().is_some() {
-                agent.host.log_error(b"A frame's document is in an encoding that is not UTF-8");
-                done!(agent, fill(&mut agent.host.nodes.dom, document));
-                return scripting::given_whole(agent);
-            }
-            scripting::feed(agent, &made.body)?;
-            scripting::end(agent)
-        }
-        kind => {
-            let body = done!(agent, fill(&mut agent.host.nodes.dom, document));
-            let local: &[u8] = if kind == Content::Image { b"img" } else { b"pre" };
-            let holder = done!(agent, agent.host.nodes.dom.create_element(document, Namespace::Html, None, name::ascii(local)));
-            if kind == Content::Image {
-                let address = units::units(&made.url.serialize(true));
-                done!(agent, agent.host.nodes.dom.set_attribute_value(holder, &name::ascii(b"src"), address));
-            } else {
-                let written = utf8_decode(&made.body);
-                done!(agent, agent.host.nodes.dom.string_replace_all(&written, holder));
-            }
-            done!(agent, agent.host.nodes.dom.append_child(holder, body));
-            crate::node_api::settle(agent, MAX_ACTIVATIONS)?;
-            scripting::given_whole(agent)
-        }
+    if made.kind == Kind::Xml {
+        return scripting::given_whole(agent);
     }
+    // What has no document of its own is shown as text: a frame has no download.
+    let kind = if made.kind == Kind::Other { Kind::Text } else { made.kind };
+    let start = made.body.get(..made.body.len().min(1024)).unwrap_or(b"");
+    scripting::open(&mut agent.host, kind, made.content_type.as_deref(), start);
+    if agent.host.page.scripting.refused().is_some() {
+        agent.host.log_error(b"A frame's document is in an encoding that is not UTF-8");
+        done!(agent, fill(&mut agent.host.nodes.dom, document));
+        return scripting::given_whole(agent);
+    }
+    scripting::feed(agent, &made.body)?;
+    scripting::end(agent)
 }
 
 /// The entered document of a frame has loaded: a task of the one around it says so there.
