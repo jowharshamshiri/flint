@@ -181,7 +181,37 @@ pub(crate) fn legacy(c: &Color) -> bool {
 pub fn mix_colors(a: &Color, b: &Color, p: i64) -> Color {
     let s = if legacy(a) && legacy(b) { Space::Srgb } else { Space::Oklab };
     let (x, y) = mix::pair(mix::mixable(a, s), mix::mixable(b, s), s, mix::Hue::Shorter);
-    mix::to_color(&mix::between(&x, &y, p, s), s)
+    let mut m = mix::between(&x, &y, p, s);
+    // What goes past the ends comes back into the ranges of the space (CSS Values 4 §3.1): an alpha from 0 to 1, of which the premultiplied
+    // components are taken again, and a lightness in the same.
+    let alpha = m.alpha.max(0).min(ONE);
+    if alpha != m.alpha {
+        for c in m.c.iter_mut() {
+            *c = space::mul(*c, m.alpha);
+            if alpha > 0 {
+                *c = space::div(*c, alpha);
+            }
+        }
+        m.alpha = alpha;
+    }
+    if matches!(s, Space::Oklab) {
+        m.c[0] = m.c[0].max(0).min(ONE);
+    }
+    mix::to_color(&m, s)
+}
+
+/// Value `v` of an element whose color is `current` with its colors as they are used: `currentcolor` stands for one that there is something
+/// between.
+fn settled(v: &Value, current: &Color) -> Value {
+    let mut out = v.clone();
+    for c in out.parts.iter_mut() {
+        if let Cv::Color(color) = c {
+            if color.current || color.source.is_some() {
+                *color = color.resolve(current);
+            }
+        }
+    }
+    out
 }
 
 /// Whether a function is a gradient, of any kind.
@@ -194,9 +224,7 @@ fn is_gradient(name: &Text) -> bool {
 fn component(x: &Cv, y: &Cv, p: i64) -> Option<Cv> {
     match (x, y) {
         (Cv::Number { n: a, integer }, Cv::Number { n: b, .. }) => {
-            let n = lerp_num(*a, *b, p);
-            // An integer between two is the nearest, and the greater one of two as near (CSS Values 4 §5.2).
-            Some(Cv::Number { n: if *integer { Num::of_int(n.micros.saturating_add(text::SCALE / 2).div_euclid(text::SCALE)) } else { n }, integer: *integer })
+            Some(Cv::Number { n: lerp_num(*a, *b, p), integer: *integer })
         }
         (Cv::Dimension(a, u), Cv::Dimension(b, w)) => {
             if *u as u8 != *w as u8 {
@@ -232,12 +260,37 @@ pub fn interpolate(property: usize, a: &Value, b: &Value, p: i64) -> Value {
             *n = Num::of_micros(n.micros.max(0).min(text::SCALE));
         }
     }
+    // Of a property that takes an <integer>, one between two is the nearest, and the greater one of two as near (CSS Values 4 §5.2).
+    if props::takes_integer(property) {
+        for c in out.parts.iter_mut() {
+            if let Cv::Number { n, .. } = c {
+                *n = Num::of_int(n.micros.saturating_add(text::SCALE / 2).div_euclid(text::SCALE));
+            }
+        }
+    }
+    // One scale for both axes is written once (CSS Transforms 2 §5).
+    if property == props::id_of(b"scale") && out.parts.len() == 2 {
+        if let (Some(Cv::Number { n: x, .. }), Some(Cv::Number { n: y, .. })) = (out.parts.first(), out.parts.get(1)) {
+            if *x == *y {
+                out.parts.pop();
+            }
+        }
+    }
     out
 }
 
 /// `interpolate`, before what the property makes of the value.
 fn between(property: usize, a: &Value, b: &Value, p: i64) -> Value {
     let discrete = if p < ONE / 2 { a.clone() } else { b.clone() };
+    if property == props::id_of(b"transform") {
+        return crate::transforms::mix(a, b, p).unwrap_or(discrete);
+    }
+    if property == props::id_of(b"transform-origin") || property == props::id_of(b"translate") {
+        // `none` is no translation.
+        let zero = Value::one(Cv::Dimension(Num::ZERO, Unit::Px));
+        let of = |v: &Value| if v.is_keyword(b"none") { zero.clone() } else { v.clone() };
+        return crate::transforms::mix_lengths(&of(a), &of(b), p).unwrap_or(discrete);
+    }
     if a.calc.len() > 0 || b.calc.len() > 0 {
         // A math function left for its basis interpolates as one: (1 − p) · a + p · b.
         if let Some(v) = calc_mix(a, b, p) {
@@ -788,6 +841,9 @@ pub fn apply(style: Style, reverted: Option<&Style>, styles: &Styles, collected:
             if !has_end {
                 insert_frame(&mut list, Frame { offset: ONE, value: underlying.clone(), easing: None });
             }
+            for frame in list.iter_mut() {
+                frame.value = settled(&frame.value, &out.color);
+            }
             let v = at_progress(id, &list, progress, &easing, s.backwards);
             if id < out.values.len() {
                 out.values[id] = v;
@@ -909,6 +965,8 @@ pub struct Transition {
     pub property: usize,
     pub from: Value,
     pub to: Value,
+    /// `to` with its colors as they are used, which the property's values on the way are taken from.
+    pub end: Value,
     pub start: i64,
     pub duration: i64,
     pub delay: i64,
@@ -926,7 +984,7 @@ impl Transition {
             return self.to.clone();
         }
         let p = ease(&self.easing, 0, space::div(local, self.duration), false);
-        interpolate(self.property, &self.from, &self.to, p)
+        interpolate(self.property, &self.from, &self.end, p)
     }
 
     /// The events between two times (CSS Transitions 1 §6): 0 transitionrun, 1 transitionstart, 2 transitionend,
@@ -1287,7 +1345,7 @@ fn transit(running: &mut Vec<(Transition, i64)>, before: &Style, after: &Style, 
         // Another end: it turns back, or elsewhere, from where it is.
         let now = transition.value_at(time);
         if let (Some(entry), Some(to)) = (wanted.iter().find(|entry| entry.0 == id).copied(), after.values.get(id)) {
-            if has_between(id, &now, to) {
+            if has_between(id, &now, &settled(to, &after.color)) {
                 kept.push((begin(after, id, entry.1, now, to.clone(), time), time.saturating_sub(1)));
             }
         }
@@ -1295,8 +1353,9 @@ fn transit(running: &mut Vec<(Transition, i64)>, before: &Style, after: &Style, 
     }
     for (id, i) in wanted {
         let (Some(from), Some(to)) = (before.values.get(id), after.values.get(id)) else { continue };
-        if !is_same(from, to) && has_between(id, from, to) {
-            kept.push((begin(after, id, i, from.clone(), to.clone(), time), time.saturating_sub(1)));
+        let from = settled(from, &before.color);
+        if !is_same(&from, to) && has_between(id, &from, &settled(to, &after.color)) {
+            kept.push((begin(after, id, i, from, to.clone(), time), time.saturating_sub(1)));
         }
     }
     *running = kept;
@@ -1306,6 +1365,7 @@ fn begin(style: &Style, property: usize, i: usize, from: Value, to: Value, start
     Transition {
         property,
         from,
+        end: settled(&to, &style.color),
         to,
         start,
         duration: seconds(&item(style, b"transition-duration", i), 0).max(0),

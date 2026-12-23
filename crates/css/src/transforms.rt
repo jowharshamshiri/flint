@@ -1,0 +1,406 @@
+//! Lists of two-dimensional transform functions between two others (CSS Transforms 1, "Interpolation of Transforms"), and
+//! <length-percentage>s between two others.
+//!
+//! Numbers are fixed point, `space::ONE` to one: lengths in pixels, angles in degrees.
+
+use crate::calc::{Calc, CalcType};
+use crate::space::{self, ONE};
+use crate::text::{self, Num, Text};
+use crate::values::{self, Cv, Dimension, Range, Unit, Value};
+use std::vec::Vec;
+
+/// A <length-percentage>: its pixels and its percentage, each if it has one.
+#[derive(Clone, Copy)]
+struct Length {
+    px: Option<i64>,
+    percent: Option<i64>,
+}
+
+/// One argument of a transform function.
+#[derive(Clone, Copy)]
+enum Argument {
+    Number(i64),
+    Angle(i64),
+    Length(Length),
+}
+
+/// One transform function.
+#[derive(Clone, Drop)]
+struct Step {
+    name: Text,
+    arguments: Vec<Argument>,
+}
+
+/// A 2D matrix: a, b, c, d, e and f of matrix().
+type Matrix = [i64; 6];
+
+const IDENTITY: Matrix = [ONE, 0, 0, ONE, 0, 0];
+
+fn lerp(a: i64, b: i64, p: i64) -> i64 {
+    a.saturating_add(space::mul(b.saturating_sub(a), p))
+}
+
+/// The <length-percentage> that component `c` of `v` is; None for one with a function that waits for its basis.
+fn length_of(v: &Value, c: &Cv) -> Option<Length> {
+    match c {
+        Cv::Dimension(n, u) => match values::dimension_of(*u) {
+            Dimension::Length if *u as u8 == Unit::Px as u8 => Some(Length { px: Some(space::of_num(*n)), percent: None }),
+            _ => None,
+        },
+        Cv::Percentage(n) => Some(Length { px: None, percent: Some(space::of_num(*n)) }),
+        Cv::Calc { root, .. } => {
+            let Some(Calc::Sum(terms)) = v.calc.get(*root) else { return None };
+            let mut out = Length { px: None, percent: None };
+            for &term in terms.iter() {
+                match v.calc.get(term) {
+                    Some(Calc::Leaf { n, percent: true, .. }) => out.percent = Some(space::of_num(*n)),
+                    Some(Calc::Leaf { n, unit: Some(u), .. }) if *u as u8 == Unit::Px as u8 => out.px = Some(space::of_num(*n)),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn mix_length(a: Length, b: Length, p: i64) -> Length {
+    let side = |x: Option<i64>, y: Option<i64>| if x.is_none() && y.is_none() { None } else { Some(lerp(x.unwrap_or(0), y.unwrap_or(0), p)) };
+    Length { px: side(a.px, b.px), percent: side(a.percent, b.percent) }
+}
+
+/// Writes a length onto `out`: calc(<percentage> + <px>) if it has both.
+fn put_length(out: &mut Value, l: Length, range: Range) {
+    match (l.px, l.percent) {
+        (Some(px), Some(percent)) => {
+            let base = out.calc.len();
+            out.calc.push(Calc::Leaf { n: space::to_num(percent), unit: None, percent: true });
+            out.calc.push(Calc::Leaf { n: space::to_num(px), unit: Some(Unit::Px), percent: false });
+            out.calc.push(Calc::Sum([base, base + 1].to_vec()));
+            out.parts.push(Cv::Calc { root: base + 2, ty: CalcType::LengthPercentage, range });
+        }
+        (None, Some(percent)) => out.parts.push(Cv::Percentage(space::to_num(percent))),
+        (px, None) => out.parts.push(Cv::Dimension(space::to_num(px.unwrap_or(0)), Unit::Px)),
+    }
+}
+
+/// Values of <length-percentage>s, `transform-origin`'s and `translate`'s, a fraction `p` of the way from `a` to `b`, what one of them
+/// has more than the other from or to 0; None for any other values.
+pub fn mix_lengths(a: &Value, b: &Value, p: i64) -> Option<Value> {
+    let mut out = Value::new();
+    let nothing = Length { px: Some(0), percent: None };
+    for i in 0..a.parts.len().max(b.parts.len()) {
+        let of = |v: &Value| match v.parts.get(i) {
+            Some(c) => length_of(v, c),
+            None => Some(nothing),
+        };
+        put_length(&mut out, mix_length(of(a)?, of(b)?, p), Range::All);
+    }
+    Some(out)
+}
+
+/// The lengths of a computed `transform-origin` in a box of `size`, in pixels, the third only where it is not 0; None where they wait for
+/// their basis in a min(), max() or clamp().
+pub fn used_origin(v: &Value, size: (Num, Num)) -> Option<Value> {
+    let mut out = Value::new();
+    for (i, c) in v.parts.iter().enumerate() {
+        let l = length_of(v, c)?;
+        let basis = space::of_num(if i == 0 { size.0 } else { size.1 });
+        let px = l.px.unwrap_or(0).saturating_add(space::mul(basis, l.percent.unwrap_or(0) / 100));
+        if i < 2 || px != 0 {
+            put_length(&mut out, Length { px: Some(px), percent: None }, Range::All);
+        }
+    }
+    Some(out)
+}
+
+/// The functions of a computed transform list; none of `none`. None for a value that is no such list, or has a length that waits for its
+/// basis in a min(), max() or clamp().
+fn steps_of(v: &Value) -> Option<Vec<Step>> {
+    let mut out: Vec<Step> = Vec::new();
+    if v.is_keyword(b"none") {
+        return Some(out);
+    }
+    let mut i: usize = 0;
+    while i < v.parts.len() {
+        let Cv::Function { name, len } = &v.parts[i] else { return None };
+        let end = i.saturating_add(1).saturating_add(*len).min(v.parts.len());
+        let moves = text::starts_ignoring_case(name, b"translate");
+        let mut arguments: Vec<Argument> = Vec::new();
+        for c in v.parts[i + 1..end].iter() {
+            arguments.push(match c {
+                Cv::Comma => continue,
+                Cv::Number { n, .. } => Argument::Number(space::of_num(*n)),
+                Cv::Percentage(n) if !moves => Argument::Number(space::of_num(*n) / 100),
+                Cv::Dimension(n, u) if matches!(values::dimension_of(*u), Dimension::Angle) => {
+                    Argument::Angle(space::of_num(n.mul(values::canonical_factor(*u).unwrap_or(Num::of_int(1)))))
+                }
+                other => Argument::Length(length_of(v, other)?),
+            });
+        }
+        out.push(Step { name: name.clone(), arguments });
+        i = end;
+    }
+    Some(out)
+}
+
+const NO_LENGTH: Argument = Argument::Length(Length { px: Some(0), percent: None });
+
+/// The function that leaves everything where it is, with the arguments that `step` has.
+fn identity_of(step: &Step) -> Step {
+    let mut arguments: Vec<Argument> = Vec::new();
+    let scales = text::starts_ignoring_case(&step.name, b"scale");
+    for (i, argument) in step.arguments.iter().enumerate() {
+        arguments.push(match argument {
+            Argument::Number(_) => Argument::Number(if scales || i == 0 || i == 3 { ONE } else { 0 }),
+            Argument::Angle(_) => Argument::Angle(0),
+            Argument::Length(l) => Argument::Length(Length { px: l.px.map(|_| 0), percent: l.percent.map(|_| 0) }),
+        });
+    }
+    Step { name: step.name.clone(), arguments }
+}
+
+/// A function as its primitive, of two arguments: translate() or scale() for those derived from it, and skew() with both its angles.
+fn primitive(step: &Step) -> Option<Step> {
+    let is = |name: &[u8]| text::is_ignoring_case(&step.name, name);
+    let first = *step.arguments.first()?;
+    let second = step.arguments.get(1).copied();
+    let (name, arguments): (&[u8], [Argument; 2]) = if is(b"translate") || is(b"translatex") {
+        (b"translate", [first, second.unwrap_or(NO_LENGTH)])
+    } else if is(b"translatey") {
+        (b"translate", [NO_LENGTH, first])
+    } else if is(b"scale") {
+        (b"scale", [first, second.unwrap_or(first)])
+    } else if is(b"scalex") {
+        (b"scale", [first, Argument::Number(ONE)])
+    } else if is(b"scaley") {
+        (b"scale", [Argument::Number(ONE), first])
+    } else if is(b"skew") {
+        (b"skew", [first, second.unwrap_or(Argument::Angle(0))])
+    } else {
+        return None;
+    };
+    Some(Step { name: text::ascii(name), arguments: arguments.to_vec() })
+}
+
+/// The function between two of one name, or of one primitive; None for others.
+fn between(a: &Step, b: &Step, p: i64) -> Option<Step> {
+    if text::same(&a.name, &b.name) && text::is_ignoring_case(&a.name, b"matrix") {
+        return Some(of_matrix(mix_matrices(matrix_of(a)?, matrix_of(b)?, p)?));
+    }
+    if !text::same(&a.name, &b.name) || a.arguments.len() != b.arguments.len() {
+        let (x, y) = (primitive(a)?, primitive(b)?);
+        return if text::same(&x.name, &y.name) { between(&x, &y, p) } else { None };
+    }
+    let mut arguments: Vec<Argument> = Vec::new();
+    for (x, y) in a.arguments.iter().zip(b.arguments.iter()) {
+        arguments.push(match (*x, *y) {
+            (Argument::Number(x), Argument::Number(y)) => Argument::Number(lerp(x, y, p)),
+            (Argument::Angle(x), Argument::Angle(y)) => Argument::Angle(lerp(x, y, p)),
+            (Argument::Length(x), Argument::Length(y)) => Argument::Length(mix_length(x, y, p)),
+            _ => return None,
+        });
+    }
+    Some(Step { name: a.name.clone(), arguments })
+}
+
+/// The matrix of a function; None where it has a percentage of the box.
+fn matrix_of(step: &Step) -> Option<Matrix> {
+    let number = |i: usize| match step.arguments.get(i) {
+        Some(Argument::Number(n)) => Some(*n),
+        _ => None,
+    };
+    let angle = |i: usize| match step.arguments.get(i) {
+        Some(Argument::Angle(n)) => *n,
+        _ => 0,
+    };
+    let is = |name: &[u8]| text::is_ignoring_case(&step.name, name);
+    let tangent = |degrees: i64| {
+        let (s, c) = space::sin_cos(degrees);
+        space::div(s, c)
+    };
+    if is(b"matrix") {
+        return Some([number(0)?, number(1)?, number(2)?, number(3)?, number(4)?, number(5)?]);
+    }
+    if is(b"rotate") {
+        let (s, c) = space::sin_cos(angle(0));
+        return Some([c, s, s.saturating_neg(), c, 0, 0]);
+    }
+    if is(b"skewx") {
+        return Some([ONE, 0, tangent(angle(0)), ONE, 0, 0]);
+    }
+    if is(b"skewy") {
+        return Some([ONE, tangent(angle(0)), 0, ONE, 0, 0]);
+    }
+    if is(b"skew") {
+        return Some([ONE, tangent(angle(1)), tangent(angle(0)), ONE, 0, 0]);
+    }
+    let whole = primitive(step)?;
+    let (x, y) = (*whole.arguments.first()?, *whole.arguments.get(1)?);
+    match (x, y) {
+        (Argument::Number(x), Argument::Number(y)) => Some([x, 0, 0, y, 0, 0]),
+        (Argument::Length(Length { px: x, percent: None }), Argument::Length(Length { px: y, percent: None })) => {
+            Some([ONE, 0, 0, ONE, x.unwrap_or(0), y.unwrap_or(0)])
+        }
+        _ => None,
+    }
+}
+
+/// `m` after `n`: what `n` makes of a point goes through `m`.
+fn product(m: &Matrix, n: &Matrix) -> Matrix {
+    let sum = |a: i64, b: i64, c: i64, d: i64| space::mul(a, b).saturating_add(space::mul(c, d));
+    [
+        sum(m[0], n[0], m[2], n[1]),
+        sum(m[1], n[0], m[3], n[1]),
+        sum(m[0], n[2], m[2], n[3]),
+        sum(m[1], n[2], m[3], n[3]),
+        sum(m[0], n[4], m[2], n[5]).saturating_add(m[4]),
+        sum(m[1], n[4], m[3], n[5]).saturating_add(m[5]),
+    ]
+}
+
+/// A matrix taken apart ("Decomposing a 2D matrix").
+#[derive(Clone, Copy)]
+struct Parts {
+    translate: [i64; 2],
+    scale: [i64; 2],
+    angle: i64,
+    rest: [i64; 4],
+}
+
+/// The parts of a matrix; None for one that has no inverse.
+fn parts_of(m: &Matrix) -> Option<Parts> {
+    let mut r = [m[0], m[1], m[2], m[3]];
+    let determinant = space::mul(r[0], r[3]).saturating_sub(space::mul(r[1], r[2]));
+    if determinant == 0 {
+        return None;
+    }
+    let long = |x: i64, y: i64| space::sqrt(space::mul(x, x).saturating_add(space::mul(y, y)));
+    let mut scale = [long(r[0], r[1]), long(r[2], r[3])];
+    if determinant < 0 {
+        // One axis is turned over: that of the lesser dot product with its unit vector.
+        let turned = if r[0] < r[3] { 0 } else { 1 };
+        scale[turned] = scale[turned].saturating_neg();
+    }
+    for k in 0..2 {
+        if scale[k] != 0 {
+            r[2 * k] = space::div(r[2 * k], scale[k]);
+            r[2 * k + 1] = space::div(r[2 * k + 1], scale[k]);
+        }
+    }
+    let mut angle = space::atan2(r[1], r[0]);
+    if angle > 180 * ONE {
+        angle = angle.saturating_sub(360 * ONE);
+    }
+    if angle != 0 {
+        let (sn, cs) = (r[1].saturating_neg(), r[0]);
+        let sum = |a: i64, b: i64, c: i64, d: i64| space::mul(a, b).saturating_add(space::mul(c, d));
+        r = [
+            sum(cs, r[0], sn, r[2]),
+            sum(cs, r[1], sn, r[3]),
+            sum(sn.saturating_neg(), r[0], cs, r[2]),
+            sum(sn.saturating_neg(), r[1], cs, r[3]),
+        ];
+    }
+    Some(Parts { translate: [m[4], m[5]], scale, angle, rest: r })
+}
+
+/// The matrix a fraction `p` of the way between two; None if one has no inverse.
+fn mix_matrices(a: Matrix, b: Matrix, p: i64) -> Option<Matrix> {
+    let (mut a, mut b) = (parts_of(&a)?, parts_of(&b)?);
+    // One turned over in x and the other in y are both turned half around instead.
+    if (a.scale[0] < 0 && b.scale[1] < 0) || (a.scale[1] < 0 && b.scale[0] < 0) {
+        a.scale = [a.scale[0].saturating_neg(), a.scale[1].saturating_neg()];
+        a.angle = a.angle.saturating_add(if a.angle < 0 { 180 * ONE } else { -180 * ONE });
+    }
+    // The short way around.
+    if a.angle == 0 {
+        a.angle = 360 * ONE;
+    }
+    if b.angle == 0 {
+        b.angle = 360 * ONE;
+    }
+    if a.angle.saturating_sub(b.angle).saturating_abs() > 180 * ONE {
+        if a.angle > b.angle {
+            a.angle = a.angle.saturating_sub(360 * ONE);
+        } else {
+            b.angle = b.angle.saturating_sub(360 * ONE);
+        }
+    }
+    let two = |x: [i64; 2], y: [i64; 2]| [lerp(x[0], y[0], p), lerp(x[1], y[1], p)];
+    let (translate, scale) = (two(a.translate, b.translate), two(a.scale, b.scale));
+    let mut rest: [i64; 4] = [0; 4];
+    for k in 0..4 {
+        rest[k] = lerp(a.rest[k], b.rest[k], p);
+    }
+    // The translation, then the rotation, then the rest and the scales.
+    let (s, c) = space::sin_cos(lerp(a.angle, b.angle, p));
+    let turned = product(&[c, s, s.saturating_neg(), c, 0, 0], &[rest[0], rest[1], rest[2], rest[3], 0, 0]);
+    Some([
+        space::mul(turned[0], scale[0]),
+        space::mul(turned[1], scale[0]),
+        space::mul(turned[2], scale[1]),
+        space::mul(turned[3], scale[1]),
+        translate[0],
+        translate[1],
+    ])
+}
+
+fn of_matrix(m: Matrix) -> Step {
+    Step { name: text::ascii(b"matrix"), arguments: m.iter().map(|n| Argument::Number(*n)).collect() }
+}
+
+/// The matrix of all of `steps` together.
+fn together(steps: &[Step]) -> Option<Matrix> {
+    let mut m = IDENTITY;
+    for step in steps.iter() {
+        m = product(&m, &matrix_of(step)?);
+    }
+    Some(m)
+}
+
+/// The transform list a fraction `p` of the way from `a` to `b`, computed values both: the shorter list goes on with the identity of what the
+/// longer one has there, functions of one primitive are interpolated pair by pair, and from the first pair that is not the rest of each list
+/// is one matrix. None where they are to change at once: where a matrix has no inverse, or would need the size of the box.
+pub fn mix(a: &Value, b: &Value, p: i64) -> Option<Value> {
+    let (mut x, mut y) = (steps_of(a)?, steps_of(b)?);
+    if x.len() == 0 && y.len() == 0 {
+        return Some(a.clone());
+    }
+    while x.len() < y.len() {
+        let next = identity_of(y.get(x.len())?);
+        x.push(next);
+    }
+    while y.len() < x.len() {
+        let next = identity_of(x.get(y.len())?);
+        y.push(next);
+    }
+    let mut steps: Vec<Step> = Vec::new();
+    for i in 0..x.len() {
+        match between(&x[i], &y[i], p) {
+            Some(step) => steps.push(step),
+            None => {
+                steps.push(of_matrix(mix_matrices(together(&x[i..])?, together(&y[i..])?, p)?));
+                break;
+            }
+        }
+    }
+    let mut out = Value::new();
+    for step in steps.iter() {
+        let at = out.parts.len();
+        out.parts.push(Cv::Function { name: step.name.clone(), len: 0 });
+        for (i, argument) in step.arguments.iter().enumerate() {
+            if i > 0 {
+                out.parts.push(Cv::Comma);
+            }
+            match *argument {
+                Argument::Number(n) => out.parts.push(Cv::Number { n: space::to_num(n), integer: false }),
+                Argument::Angle(n) => out.parts.push(Cv::Dimension(space::to_num(n), Unit::Deg)),
+                Argument::Length(l) => put_length(&mut out, l, Range::All),
+            }
+        }
+        let len = out.parts.len().saturating_sub(at).saturating_sub(1);
+        out.parts[at] = Cv::Function { name: step.name.clone(), len };
+    }
+    Some(out)
+}

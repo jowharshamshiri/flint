@@ -218,13 +218,54 @@ def alternate(page):
               ["1px", "2px"], "a meta default-style names the sheets that count from then on")
 
 
+def between(page):
+    """Colors on their way from one to another, by the full number: premultiplied, in sRGB (CSS Color 4 §12.3), and within their ranges."""
+    page.flint.ask("navigate", url=page.origin + "/")
+    start, end = (10, 20, 30, 0.4), (200, 100, 50, 0.9)
+
+    def bezier(y1, y2, x):
+        """The progress at time x of cubic-bezier(0.5, y1, 0.5, y2)."""
+        low, high = 0.0, 1.0
+        for _ in range(60):
+            u = (low + high) / 2
+            low, high = (u, high) if 1.5 * u * (1 - u) ** 2 + 1.5 * u * u * (1 - u) + u ** 3 < x else (low, u)
+        return 3 * u * (1 - u) ** 2 * y1 + 3 * u * u * (1 - u) * y2 + u ** 3
+
+    def mixed(p):
+        alpha = start[3] + (end[3] - start[3]) * p
+        shown = min(max(alpha, 0), 1)
+        return [min(max((a * start[3] * (1 - p) + b * end[3] * p) / (shown or 1), 0), 255) for a, b in zip(start[:3], end[:3])] + [shown]
+
+    page.run("""() => { document.body.innerHTML = '<style>@keyframes k { from { background-color: rgba(10, 20, 30, 0.4) } to { background-color: rgba(200, 100, 50, 0.9) } }</style><p id=a></p>'; }""")
+    # The second goes so far that the alpha passes 0 and 1.
+    curves = {"linear": None, "cubic-bezier(0.5, -1, 0.5, 2)": (-1, 2), "cubic-bezier(0.5, -4, 0.5, 5)": (-4, 5)}
+    ease, far = list(curves)[1:]
+    seen = []
+    for easing, at in [("linear", 0.1), ("linear", 0.37), ("linear", 0.8), (ease, 0.15), (ease, 0.85), (ease, 0.5), (far, 0.15), (far, 0.85)]:
+        p = at if curves[easing] is None else bezier(*curves[easing], at)
+        seen.append(p)
+        for property, way in [("color", "transition"), ("background-color", "transition"), ("background-color", "animation")]:
+            # So long that what passes meanwhile is nothing.
+            text = page.flint.ask("evaluate", args=[property, way, easing, at], source="""(property, way, easing, at) => { const a = document.getElementById('a'), long = 1e7; a.style.cssText = '';
+if (way === 'animation') a.style.animation = `k ${long}s ${-at * long}s ${easing} paused`;
+else { a.style.setProperty(property, 'rgba(10, 20, 30, 0.4)'); getComputedStyle(a)[property]; a.style.transition = `${property} ${long}s ${-at * long}s ${easing}`; a.style.setProperty(property, 'rgba(200, 100, 50, 0.9)'); }
+return getComputedStyle(a).getPropertyValue(property); }""")["value"]
+            got = [float(n) for n in text[text.index("(") + 1:-1].split(",")]
+            wanted = mixed(p)
+            got += [1.0] * (4 - len(got))
+            check(all(abs(g - w) < 2e-4 for g, w in zip(got, wanted)), f"{way} of {property}, {easing} at {at}: {p:.4f} of the way", [text, wanted])
+    check(min(seen) < 0 and max(seen) > 1, "  before the start and past the end as well", seen)
+    page.same("""() => { const a = document.getElementById('a'); a.style.cssText = 'color: rgb(0, 100, 0); background-color: currentcolor'; getComputedStyle(a).color;
+a.style.transition = 'background-color 1e7s -5e6s linear'; a.style.backgroundColor = 'rgb(0, 200, 0)'; return getComputedStyle(a).backgroundColor; }""", "rgb(0, 150, 0)", "currentcolor is the color there")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many]:
+        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many, between]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
