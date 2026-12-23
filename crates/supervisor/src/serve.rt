@@ -12,8 +12,9 @@
 //! whose exchange fails leaves the session Failed, with no document. The cookie jar, origin storage and history
 //! are the supervisor's (§4, D07), and snapshots export and import the jar and localStorage (§7).
 
-use crate::broker::{self, Broker, Failure};
-use crate::child::{self, Broken, Child, Launcher};
+use crate::broker::{Broker, Failure, Fetched};
+use crate::child::{Broken, Launcher};
+use crate::hub::{self, Awaited, Hub, Who};
 use crate::os::{self, Read};
 use crate::state::{self, Admission, State};
 use crate::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
@@ -22,10 +23,11 @@ use session::history::{Entry, History};
 use session::snapshot;
 use session::storage::{Area, Storage};
 use std::vec::Vec;
+use transport::exchange;
 use wire::config::{self, Config, Viewport};
 use wire::envelope::{self, Lines, Method, Recent, Request};
 use wire::errors::{Code, Diagnostic};
-use wire::ipc::Role;
+use wire::ipc::Violation;
 use wire::json::Kind;
 use wire::text::{self, Text};
 
@@ -47,9 +49,7 @@ pub struct Session {
     state: State,
     viewport: Viewport,
     timeout_ms: u32,
-    launcher: Launcher,
-    worker: Option<Child>,
-    broker: Broker,
+    hub: Hub,
     /// The trust roots' bytes, for a network helper started again after one broke (§8.1: read only at startup).
     ca_bundle: Vec<u8>,
     storage: Storage,
@@ -118,14 +118,14 @@ fn viewport_command(viewport: Viewport) -> Vec<u8> {
     payload.bytes
 }
 
-/// The integer member `name` of object `object` in a frame, from 1 to 1920.
+/// The integer member `name` of object `object` in a frame, from 1 to 4096.
 fn dimension(frame: &wire::ipc::Frame, object: usize, name: &[u8]) -> Option<u64> {
     let document = &frame.document;
     let node = document.node(document.member(object, name)?)?;
     if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
         return None;
     }
-    text::integer(&frame.source[node.span.start..node.span.end], 1, 1920)
+    text::integer(&frame.source[node.span.start..node.span.end], 1, 4096)
 }
 
 /// Whether a reply frame succeeded with a result of exactly {width, height} of `viewport`.
@@ -156,28 +156,43 @@ fn refusal(frame: &wire::ipc::Frame) -> Option<Code> {
 }
 
 /// What became of a command that needed the worker.
+#[derive(Drop)]
 enum Asked {
-    Done,
+    Done(Awaited),
     Refused(Code),
-    Broke(Broken),
+    Broke(Who, Broken),
+}
+
+/// Asks the worker something until the deadline: its answer, whose bytes are at most `max_body`.
+#[unconfined]
+fn ask(hub: &mut Hub, payload: &[u8], max_body: usize, deadline: u64) -> Asked {
+    let answer = match hub.ask_worker(payload, max_body, deadline) {
+        Ok(answer) => answer,
+        Err((who, broken)) => return Asked::Broke(who, broken),
+    };
+    let refused = match (&answer.reply, answer.failed) {
+        (_, Some(code)) => Some(code),
+        (Some(frame), None) => refusal(frame),
+        (None, None) => None,
+    };
+    match refused {
+        Some(code) => Asked::Refused(code),
+        None => Asked::Done(answer),
+    }
 }
 
 /// Resizes the worker's surface.
 #[unconfined]
-fn resize(worker: &mut Child, viewport: Viewport, timeout_ms: u32) -> Asked {
-    let deadline = os::now_ms().saturating_add(timeout_ms as u64);
-    match worker.request(&viewport_command(viewport), deadline) {
-        Ok(frame) => {
-            if confirms(&frame, viewport) {
-                Asked::Done
-            } else {
-                match refusal(&frame) {
-                    Some(code) => Asked::Refused(code),
-                    None => Asked::Broke(Broken::Violation(wire::ipc::Violation::Malformed)),
-                }
-            }
+fn resize(hub: &mut Hub, viewport: Viewport, deadline: u64) -> Asked {
+    match ask(hub, &viewport_command(viewport), 0, deadline) {
+        Asked::Done(answer) => {
+            let confirmed = match &answer.reply {
+                Some(frame) => confirms(frame, viewport),
+                None => false,
+            };
+            if confirmed { Asked::Done(answer) } else { Asked::Broke(Who::Worker, Broken::Violation(Violation::Malformed)) }
         }
-        Err(broken) => Asked::Broke(broken),
+        other => other,
     }
 }
 
@@ -191,10 +206,15 @@ fn retire(session: &mut Session, broken: Broken) -> bool {
     os::line(os::STDERR, &envelope::diagnostic(Diagnostic::ChildTerminated, b"", &message.bytes));
     session.state = State::Failed;
     session.document = None;
-    match session.worker.take() {
-        Some(worker) => child::terminate(&mut session.launcher, worker).is_ok(),
-        None => true,
-    }
+    session.hub.end_worker()
+}
+
+/// Answers a command whose worker, or codec helper, broke: the worker is ended.
+#[unconfined]
+fn broke(session: &mut Session, id: &[u8], who: Who, broken: Broken) -> Handled {
+    let fatal = !retire(session, broken);
+    let (code, message) = broken_code(who, broken);
+    Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
 }
 
 /// The value of a request's integer parameter, which `envelope::parse` has checked.
@@ -262,18 +282,12 @@ fn answer(response: Vec<u8>) -> Handled {
     Handled { response, close: false, fatal: false }
 }
 
-/// Which child broke, for the error's message.
-#[derive(Clone, Copy)]
-enum Who {
-    Worker,
-    Network,
-}
-
 fn broken_code(who: Who, broken: Broken) -> (Code, &'static [u8]) {
     match (who, broken) {
         (Who::Worker, Broken::Timeout) => (Code::Timeout, b"the page worker missed the deadline and was ended"),
         (Who::Worker, Broken::Violation(_)) => (Code::ProcessCrash, b"the page worker broke the internal protocol and was ended"),
         (Who::Worker, _) => (Code::ProcessCrash, b"the page worker crashed"),
+        (Who::Codec, _) => (Code::ProcessCrash, b"the page's codec helper broke and the page was ended"),
         (Who::Network, Broken::Timeout) => (Code::Timeout, b"the network helper missed the deadline and was started again"),
         (Who::Network, Broken::Violation(_)) => {
             (Code::ProcessCrash, b"the network helper broke the internal protocol and was started again")
@@ -286,7 +300,7 @@ fn broken_code(who: Who, broken: Broken) -> (Code, &'static [u8]) {
 #[unconfined]
 fn restart_network(session: &mut Session) -> bool {
     let deadline = os::now_ms().saturating_add(START_MS);
-    session.broker.restart(&mut session.launcher, session.ca_bundle.as_slice(), deadline)
+    session.hub.restart_network(session.ca_bundle.as_slice(), deadline)
 }
 
 /// How a navigation moves through history once its document is committed.
@@ -298,12 +312,58 @@ enum Move {
     Replace,
 }
 
+/// The most bytes of a document in one frame for the worker.
+const FEED_BYTES: usize = 512 * 1024;
+
+/// Gives a fresh worker its document, and waits until it has loaded as far as `wait` says.
+#[unconfined]
+fn give_document(hub: &mut Hub, fetched: &Fetched, wait: &[u8], deadline: u64) -> Asked {
+    let mut open = Text::new();
+    open.raw(b"{\"open\":{\"url\":");
+    open.string(fetched.url.serialize(true).as_slice());
+    open.raw(b",\"status\":");
+    open.number(fetched.status as u64);
+    open.raw(b",\"headers\":");
+    exchange::push_pairs(&mut open, &fetched.headers);
+    // What a document's first bytes say of its encoding decides before any of it is parsed.
+    open.raw(b",\"start\":\"");
+    let start = if fetched.body.len() < 1024 { fetched.body.len() } else { 1024 };
+    transport::base64::push(&mut open.bytes, &fetched.body[..start]);
+    open.raw(b"\"}}");
+    match ask(hub, &open.bytes, 0, deadline) {
+        Asked::Done(_) => {}
+        other => return other,
+    }
+    let mut rest = fetched.body.as_slice();
+    loop {
+        let length = if rest.len() < FEED_BYTES { rest.len() } else { FEED_BYTES };
+        let (part, after) = rest.split_at(length);
+        rest = after;
+        let mut feed: Vec<u8> = Vec::new();
+        feed.extend_from_slice(b"{\"feed\":{\"bytes\":\"");
+        transport::base64::push(&mut feed, part);
+        feed.extend_from_slice(if rest.len() == 0 { b"\",\"eof\":true}}" } else { b"\",\"eof\":false}}" });
+        match ask(hub, &feed, 0, deadline) {
+            Asked::Done(_) => {}
+            other => return other,
+        }
+        if rest.len() == 0 {
+            break;
+        }
+    }
+    let mut load = Text::new();
+    load.raw(b"{\"load\":{\"wait\":");
+    load.string(wait);
+    load.raw(b"}}");
+    ask(hub, &load.bytes, 0, deadline)
+}
+
 /// Navigates to `url`, commits its document, and answers {url, generation, status}. `previous` is the history
 /// index to go back to if the navigation fails (back and forward move it first).
 #[unconfined]
-fn navigate(session: &mut Session, id: &[u8], url: Url, step: Move, previous: Option<usize>) -> Handled {
+fn navigate(session: &mut Session, id: &[u8], url: Url, wait: &'static [u8], step: Move, previous: Option<usize>) -> Handled {
     let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-    let fetched = match session.broker.navigate(url, deadline) {
+    let fetched = match session.hub.navigate(url, deadline) {
         Ok(fetched) => fetched,
         Err(failure) => {
             if let Some(index) = previous {
@@ -330,43 +390,26 @@ fn navigate(session: &mut Session, id: &[u8], url: Url, step: Move, previous: Op
     // The document's own generation, with a worker of its own.
     let generation = session.next_generation;
     session.next_generation = session.next_generation.saturating_add(1);
-    if let Some(old) = session.worker.take() {
-        if child::terminate(&mut session.launcher, old).is_err() {
-            return Handled {
-                response: envelope::failure(Some(id), Code::Internal, b"the launcher could not end the last page worker"),
-                close: false,
-                fatal: true,
-            };
-        }
+    session.state = State::Loading;
+    session.document = None;
+    if let Err(broken) = session.hub.start_worker(generation, Some(fetched.url.clone())) {
+        session.state = State::Failed;
+        let (code, message) = broken_code(Who::Worker, broken);
+        return Handled { response: envelope::failure(Some(id), code, message), close: false, fatal: broken == Broken::Refused };
     }
-    let mut worker = match child::spawn(&mut session.launcher, generation, Role::Worker) {
-        Ok(worker) => worker,
-        Err(broken) => {
-            session.state = State::Failed;
-            session.document = None;
-            let (code, message) = broken_code(Who::Worker, broken);
-            return answer(envelope::failure(Some(id), code, message));
-        }
-    };
-    let surface = resize(&mut worker, session.viewport, session.timeout_ms);
-    if let Some(stray) = session.worker.replace(worker) {
-        let _ = child::terminate(&mut session.launcher, stray);
+    match resize(&mut session.hub, session.viewport, deadline) {
+        Asked::Done(_) => {}
+        Asked::Refused(_) => return broke(session, id, Who::Worker, Broken::Violation(Violation::Malformed)),
+        Asked::Broke(who, broken) => return broke(session, id, who, broken),
     }
-    match surface {
-        Asked::Done => {}
-        Asked::Refused(_) => {
-            let fatal = !retire(session, Broken::Violation(wire::ipc::Violation::Malformed));
-            return Handled {
-                response: envelope::failure(Some(id), Code::ProcessCrash, b"the new page worker refused its surface"),
-                close: false,
-                fatal,
-            };
+    match give_document(&mut session.hub, &fetched, wait, deadline) {
+        Asked::Done(_) => {}
+        // The document is not one that the page shows: it has failed, as one that was not fetched.
+        Asked::Refused(code) => {
+            let fatal = !retire(session, Broken::Refused);
+            return Handled { response: envelope::failure(Some(id), code, b"the page could not take the document"), close: false, fatal };
         }
-        Asked::Broke(broken) => {
-            let fatal = !retire(session, broken);
-            let (code, message) = broken_code(Who::Worker, broken);
-            return Handled { response: envelope::failure(Some(id), code, message), close: false, fatal };
-        }
+        Asked::Broke(who, broken) => return broke(session, id, who, broken),
     }
     let committed = fetched.url.serialize(true);
     let entry = Entry { url: committed.clone(), state: None, scroll_x: 0.0, scroll_y: 0.0 };
@@ -411,14 +454,14 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
         session.history.index = previous;
         return answer(envelope::failure(Some(id), Code::Internal, b"a history entry's URL did not parse"));
     };
-    navigate(session, id, url, Move::Replace, Some(previous))
+    navigate(session, id, url, b"load", Move::Replace, Some(previous))
 }
 
 /// The snapshot of the cookie jar and localStorage.
 fn export_state(session: &Session) -> Vec<u8> {
     let mut result: Vec<u8> = Vec::new();
     result.extend_from_slice(b"{\"snapshot\":");
-    result.extend_from_slice(snapshot::export(&session.broker.jar, &session.storage).as_slice());
+    result.extend_from_slice(snapshot::export(&session.hub.broker.jar, &session.storage).as_slice());
     result.extend_from_slice(b"}");
     result
 }
@@ -438,13 +481,13 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
         &request.document,
         &request.source,
         node,
-        session.broker.allowed.as_slice(),
+        session.hub.broker.allowed.as_slice(),
         session_size,
         os::now_s(),
     );
     match imported {
         Ok((jar, local)) => {
-            session.broker.jar = jar;
+            session.hub.broker.jar = jar;
             let mut storage = local;
             for entry in session.storage.origins.as_slice() {
                 if entry.area == Area::Session {
@@ -463,6 +506,51 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
             answer(envelope::failure(Some(id), Code::InvalidRequest, message.as_slice()))
         }
     }
+}
+
+/// The most bytes of a screenshot's PNG (§8.2).
+const MAX_PNG_BYTES: usize = 11 * 1024 * 1024;
+
+/// The page's pixels as a PNG: {mime, width, height, base64}.
+#[unconfined]
+fn screenshot(session: &mut Session, request: &Request) -> Handled {
+    let id = &request.id;
+    let whole = match request.document.member(request.params, b"fullPage") {
+        Some(at) => match request.document.node(at) {
+            Some(node) => node.kind == Kind::True,
+            None => false,
+        },
+        None => false,
+    };
+    let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+    let mut command = Text::new();
+    command.raw(b"{\"command\":{\"method\":\"screenshot\",\"params\":{\"fullPage\":");
+    command.boolean(whole);
+    command.raw(b"}}}");
+    let answered = match ask(&mut session.hub, &command.bytes, MAX_PNG_BYTES, deadline) {
+        Asked::Done(answered) => answered,
+        Asked::Refused(code) => return answer(envelope::failure(Some(id), code, b"the page has no picture within the limits")),
+        Asked::Broke(who, broken) => return broke(session, id, who, broken),
+    };
+    let size = match &answered.reply {
+        Some(frame) => match frame.document.member(frame.payload, b"result") {
+            Some(result) => (dimension(frame, result, b"width"), dimension(frame, result, b"height")),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    let (Some(width), Some(height)) = size else {
+        return broke(session, id, Who::Worker, Broken::Violation(Violation::Malformed));
+    };
+    let mut result = Text::new();
+    result.raw(b"{\"mime\":\"image/png\",\"width\":");
+    result.number(width);
+    result.raw(b",\"height\":");
+    result.number(height);
+    result.raw(b",\"base64\":\"");
+    transport::base64::push(&mut result.bytes, &answered.body);
+    result.raw(b"\"}");
+    answer(envelope::success(id, &result.bytes))
 }
 
 #[unconfined]
@@ -490,67 +578,46 @@ fn handle(session: &mut Session, request: Request) -> Handled {
                 width: integer_param(&request, b"width") as u32,
                 height: integer_param(&request, b"height") as u32,
             };
-            let asked = match session.worker.as_mut() {
-                Some(worker) => resize(worker, wanted, session.timeout_ms),
-                None => Asked::Done,
-            };
-            match asked {
-                Asked::Done => {
-                    session.viewport = wanted;
-                    let mut result = Text::new();
-                    result.raw(b"{\"width\":");
-                    result.number(wanted.width as u64);
-                    result.raw(b",\"height\":");
-                    result.number(wanted.height as u64);
-                    result.raw(b"}");
-                    answer(envelope::success(id, &result.bytes))
-                }
-                Asked::Refused(code) => answer(envelope::failure(Some(id), code, b"the page worker refused the viewport")),
-                Asked::Broke(broken) => {
-                    let fatal = !retire(session, broken);
-                    let (code, message) = broken_code(Who::Worker, broken);
-                    Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
+            let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+            if session.hub.worker.is_some() {
+                match resize(&mut session.hub, wanted, deadline) {
+                    Asked::Done(_) => {}
+                    Asked::Refused(code) => return answer(envelope::failure(Some(id), code, b"the page worker refused the viewport")),
+                    Asked::Broke(who, broken) => return broke(session, id, who, broken),
                 }
             }
+            session.viewport = wanted;
+            let mut result = Text::new();
+            result.raw(b"{\"width\":");
+            result.number(wanted.width as u64);
+            result.raw(b",\"height\":");
+            result.number(wanted.height as u64);
+            result.raw(b"}");
+            answer(envelope::success(id, &result.bytes))
         }
         Method::Navigate => {
             let text = string_param(&request, b"url");
             match url::parse(text, None) {
-                Ok(target) => navigate(session, id, target, Move::Push, None),
+                Ok(target) => {
+                    let wait: &'static [u8] = if string_param(&request, b"wait") == b"domcontentloaded" { b"domcontentloaded" } else { b"load" };
+                    navigate(session, id, target, wait, Move::Push, None)
+                }
                 Err(_) => answer(envelope::failure(Some(id), Code::InvalidRequest, b"url is not an absolute URL")),
             }
         }
         Method::Back | Method::Forward | Method::Reload => revisit(session, id, request.method),
         Method::ExportState => answer(envelope::success(id, &export_state(session))),
         Method::ImportState => import_state(session, &request),
+        Method::Screenshot => screenshot(session, &request),
         // The document's own methods need the page's DOM, layout and script.
-        _ => answer(envelope::failure(Some(id), Code::Unsupported, b"this build has no DOM, layout or script yet")),
+        _ => answer(envelope::failure(Some(id), Code::Unsupported, b"this build does not answer this method yet")),
     }
 }
 
 /// Ends the children and returns `status`; 4 if the launcher could not end one.
 #[unconfined]
 fn shut_down(session: Session, status: u8) -> u8 {
-    let Session {
-        id: _,
-        state: _,
-        viewport: _,
-        timeout_ms: _,
-        mut launcher,
-        worker,
-        broker,
-        ca_bundle: _,
-        storage: _,
-        history: _,
-        document: _,
-        next_generation: _,
-    } = session;
-    let worker_ended = match worker {
-        Some(worker) => child::terminate(&mut launcher, worker).is_ok(),
-        None => true,
-    };
-    let network_ended = broker.stop(&mut launcher);
-    if worker_ended && network_ended { status } else { EXIT_FATAL }
+    if session.hub.stop() { status } else { EXIT_FATAL }
 }
 
 /// Starts a session from a validated configuration: the network helper, the worker, its surface.
@@ -565,22 +632,20 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         allowed.push(origin.text.clone());
     }
     let deadline = os::now_ms().saturating_add(START_MS);
-    let broker = match broker::start(&mut launcher, allowed, ca_bundle.as_slice(), deadline) {
-        Ok(broker) => broker,
+    let network = match hub::start_network(&mut launcher, ca_bundle.as_slice(), deadline) {
+        Ok(network) => network,
         Err(broken) => return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message())),
     };
-    let mut worker = match child::spawn(&mut launcher, IDLE_GENERATION, Role::Worker) {
-        Ok(worker) => worker,
-        Err(broken) => {
-            let _ = broker.stop(&mut launcher);
-            return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message()));
-        }
-    };
-    match resize(&mut worker, config.viewport, config.timeout_ms) {
-        Asked::Done => {}
+    let mut hub = Hub::new(launcher, Broker::new(allowed), network);
+    if let Err(broken) = hub.start_worker(IDLE_GENERATION, None) {
+        let _ = hub.stop();
+        return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message()));
+    }
+    let deadline = os::now_ms().saturating_add(config.timeout_ms as u64);
+    match resize(&mut hub, config.viewport, deadline) {
+        Asked::Done(_) => {}
         _ => {
-            let _ = child::terminate(&mut launcher, worker);
-            let _ = broker.stop(&mut launcher);
+            let _ = hub.stop();
             return Err(fail(EXIT_STARTUP, Diagnostic::Startup, b"", b"the page worker did not take its surface"));
         }
     }
@@ -589,9 +654,7 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         state: State::Idle,
         viewport: config.viewport,
         timeout_ms: config.timeout_ms,
-        launcher,
-        worker: Some(worker),
-        broker,
+        hub,
         ca_bundle,
         storage: Storage::new(),
         history: History::new(),
@@ -635,24 +698,19 @@ fn serve(mut session: Session) -> u8 {
     let mut recent = Recent::new();
     let mut buffer = [0u8; 65536];
     loop {
-        // The worker's output is watched too, so that anything it sends unasked is checked at once.
-        let (input_ready, output_ready) = match session.worker.as_ref() {
-            Some(worker) => os::poll_two(os::STDIN, os::POLLIN, worker.output_fd(), os::POLLIN, 60_000),
-            None => (os::poll_one(os::STDIN, os::POLLIN, 60_000), 0),
-        };
-        if output_ready != 0 {
-            let checked = match session.worker.as_mut() {
-                Some(worker) => worker.unasked(),
-                None => Ok(()),
-            };
-            if let Err(broken) = checked {
-                if !retire(&mut session, broken) {
-                    let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"the launcher could not end a child");
+        // The page goes on between commands: its requests are passed on, and anything it breaks ends it at once.
+        let ready = match session.hub.round(true, os::now_ms().saturating_add(60_000)) {
+            Ok(ready) => ready,
+            Err((who, broken)) => {
+                let went_on = if who == Who::Network { restart_network(&mut session) } else { retire(&mut session, broken) };
+                if !went_on {
+                    let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"a child could not be ended or started again");
                     return shut_down(session, status);
                 }
+                false
             }
-        }
-        if input_ready == 0 {
+        };
+        if !ready {
             continue;
         }
         let count = match os::read(os::STDIN, &mut buffer) {

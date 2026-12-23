@@ -1,8 +1,8 @@
 //! Loads a page of the WPT snapshot as Flint renders it: its HTML, its style sheets in document order with their
 //! imports, layout and paint.
 
-use font::helper::{Descriptors, FaceStyle, Helper, NORMAL};
-use layout::text::{Feature, DEFAULT_OBLIQUE, MOST_OBLIQUE};
+use font::face::{self, Source};
+use font::helper::Helper;
 use css::cascade;
 use css::document::{self, Computer};
 use css::sheet::{Origin, Rule, Sheet};
@@ -14,6 +14,7 @@ use layout::block;
 use layout::tree;
 use paint::build;
 use paint::display;
+use paint::orientation::{big_endian, orientation, oriented};
 use paint::shade::Image;
 use paint::surface::Surface;
 use policy::url::{self, Url};
@@ -80,398 +81,24 @@ fn read(root: &[u8], u: &Url) -> Option<Vec<u8>> {
     std::fs::read(as_str).ok()
 }
 
-/// A CSS string at `at` of `t` (as css serializes one: double quotes, backslash escapes): its value and the
-/// index after it.
-fn css_string(t: &[u32], at: usize) -> Option<(Text, usize)> {
-    if at >= t.len() || t[at] != 0x22 {
-        return None;
-    }
-    let mut out: Text = Vec::new();
-    let mut i = at + 1;
-    while i < t.len() {
-        let c = t[i];
-        if c == 0x22 {
-            return Some((out, i + 1));
-        }
-        if c == 0x5c {
-            // An escape: hex digits and one space, or the next character itself.
-            let mut value: u32 = 0;
-            let mut digits = 0;
-            let mut j = i + 1;
-            while j < t.len() && digits < 6 && text::is_hex_digit(t[j]) {
-                value = value * 16 + text::hex_value(t[j]);
-                digits += 1;
-                j += 1;
-            }
-            if digits > 0 {
-                if j < t.len() && t[j] == 0x20 {
-                    j += 1;
-                }
-                out.push(value);
-                i = j;
-                continue;
-            }
-            if i + 1 < t.len() {
-                out.push(t[i + 1]);
-            }
-            i += 2;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    None
-}
-
-/// The value of descriptor `name` of an @font-face rule.
-fn descriptor_of<'a>(descriptors: &'a [(Text, Text)], name: &[u8]) -> Option<&'a Text> {
-    let mut i = 0;
-    while i < descriptors.len() {
-        if text::is(&descriptors[i].0, name) {
-            return Some(&descriptors[i].1);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The space-separated words of a descriptor's value as css serializes it.
-fn words(v: &[u32]) -> Vec<Text> {
-    let mut out: Vec<Text> = Vec::new();
-    let mut start = 0;
-    while start < v.len() {
-        let mut end = start;
-        while end < v.len() && v[end] != 0x20 {
-            end += 1;
-        }
-        if end > start {
-            out.push(text::copy(&v[start..end]));
-        }
-        start = end + 1;
-    }
-    out
-}
-
-/// A descriptor range of one or two values (CSS Fonts 4 §4.4: one value is both ends, and a decreasing range is
-/// swapped); None for any other count.
-fn range_of(ends: &[i32]) -> Option<(i32, i32)> {
-    if ends.len() == 1 {
-        return Some((ends[0], ends[0]));
-    }
-    if ends.len() == 2 {
-        return Some(if ends[0] <= ends[1] { (ends[0], ends[1]) } else { (ends[1], ends[0]) });
-    }
-    None
-}
-
-/// The weights an @font-face rule's `font-weight` gives, both ends of its range; None for `auto`, the
-/// descriptor's initial value (CSS Fonts 4 §4.4), as without one.
-fn face_weight(value: Option<&Text>) -> Option<(i32, i32)> {
-    let v = value?;
-    let mut ends: Vec<i32> = Vec::new();
-    for w in words(v).iter() {
-        if text::is_ignoring_case(w, b"auto") {
-            return None;
-        }
-        if text::is_ignoring_case(w, b"normal") {
-            ends.push(400);
-        } else if text::is_ignoring_case(w, b"bold") {
-            ends.push(700);
-        } else {
-            // A number from 1 to 1000: its whole part.
-            let mut weight: i32 = 0;
-            let mut i = 0;
-            while i < w.len() && text::is_ascii_digit(w[i]) && weight < 10000 {
-                weight = weight * 10 + (w[i] - 0x30) as i32;
-                i += 1;
-            }
-            ends.push(weight);
-        }
-    }
-    range_of(&ends)
-}
-
-/// The style an @font-face rule's `font-style` gives: italic, or oblique at the angles of its range (14deg without
-/// an angle, one angle both ends, a decreasing range swapped), normal being oblique 0deg; None for `auto`, the
-/// descriptor's initial value (CSS Fonts 4 §4.3), as without one.
-fn face_style(value: Option<&Text>) -> Option<FaceStyle> {
-    let v = value?;
-    let w = words(v);
-    let first = w.first()?;
-    if text::is_ignoring_case(first, b"auto") {
-        return None;
-    }
-    if text::is_ignoring_case(first, b"italic") {
-        return Some(FaceStyle::Italic);
-    }
-    if !text::is_ignoring_case(first, b"oblique") {
-        return Some(NORMAL);
-    }
-    let mut ends: Vec<i32> = Vec::new();
-    let mut k = 1;
-    while k < w.len() {
-        if let Some(a) = angle_of(&w[k]) {
-            ends.push(a);
-        }
-        k += 1;
-    }
-    if ends.len() == 0 {
-        ends.push(DEFAULT_OBLIQUE);
-    }
-    let (low, high) = range_of(&ends)?;
-    Some(FaceStyle::Oblique(low, high))
-}
-
-/// An angle as css serializes it (an optional sign, digits, an optional fraction, and deg, grad, rad or turn), in
-/// thousandths of a degree within -90deg to 90deg; None for any other text.
-fn angle_of(w: &[u32]) -> Option<i32> {
-    let mut i = 0;
-    let negative = w.len() > 0 && w[0] == 0x2d;
-    if negative {
-        i = 1;
-    }
-    let digits = i;
-    // The number in millionths.
-    let mut n: i64 = 0;
-    while i < w.len() && text::is_ascii_digit(w[i]) {
-        n = n.saturating_mul(10).saturating_add((w[i] - 0x30) as i64 * 1_000_000);
-        i += 1;
-    }
-    let mut scale: i64 = 1_000_000;
-    if i < w.len() && w[i] == 0x2e {
-        i += 1;
-        while i < w.len() && text::is_ascii_digit(w[i]) {
-            scale /= 10;
-            n = n.saturating_add((w[i] - 0x30) as i64 * scale);
-            i += 1;
-        }
-    }
-    if i == digits {
-        return None;
-    }
-    let unit = &w[i..];
-    // Thousandths of a degree from millionths of the unit.
-    let thousandths = if text::is_ignoring_case(unit, b"deg") {
-        n / 1000
-    } else if text::is_ignoring_case(unit, b"grad") {
-        n * 9 / 10000
-    } else if text::is_ignoring_case(unit, b"rad") {
-        n / 1000 * 57295780 / 1_000_000
-    } else if text::is_ignoring_case(unit, b"turn") {
-        n * 360 / 1000
-    } else {
-        return None;
-    };
-    let signed = if negative { -thousandths } else { thousandths };
-    let most = MOST_OBLIQUE as i64;
-    Some((if signed > most { most } else if signed < -most { -most } else { signed }) as i32)
-}
-
-/// The features of an @font-face rule's `font-feature-settings` as css serializes it: `normal`, or each tag as a
-/// quoted string, with its value after it where that is not 1, separated by ", ".
-fn feature_list(v: &[u32]) -> Vec<Feature> {
-    let mut out: Vec<Feature> = Vec::new();
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] != 0x22 {
-            i += 1;
-            continue;
-        }
-        // A tag is four characters from U+20 to U+7E; css escapes a quote or backslash in it with a backslash.
-        let mut tag = [0u8; 4];
-        let mut n = 0;
-        i += 1;
-        while i < v.len() && v[i] != 0x22 && n < 4 {
-            if v[i] == 0x5c && i + 1 < v.len() {
-                i += 1;
-            }
-            tag[n] = if v[i] < 0x80 { v[i] as u8 } else { b'?' };
-            n += 1;
-            i += 1;
-        }
-        while i < v.len() && v[i] != 0x22 {
-            i += 1;
-        }
-        i += 1;
-        let mut value: u32 = 1;
-        if i + 1 < v.len() && v[i] == 0x20 && text::is_ascii_digit(v[i + 1]) {
-            i += 1;
-            value = 0;
-            while i < v.len() && text::is_ascii_digit(v[i]) {
-                value = value.saturating_mul(10).saturating_add(v[i] - 0x30);
-                i += 1;
-            }
-        }
-        if n == 4 {
-            out.push(Feature { tag, value });
-        }
-    }
-    out
-}
-
-/// The widths an @font-face rule's `font-width` (or its alias `font-stretch`) gives, both ends of its range, in
-/// tenths of a percent: each a percentage or a keyword's (CSS Fonts 4 §2.3); None for `auto`, the descriptor's
-/// initial value (§4.4), as without one.
-fn face_width(value: Option<&Text>) -> Option<(i32, i32)> {
-    let v = value?;
-    let names: [&[u8]; 9] = [b"normal", b"ultra-condensed", b"extra-condensed", b"condensed", b"semi-condensed", b"semi-expanded", b"expanded", b"extra-expanded", b"ultra-expanded"];
-    let widths: [i32; 9] = [1000, 500, 625, 750, 875, 1125, 1250, 1500, 2000];
-    let mut ends: Vec<i32> = Vec::new();
-    for w in words(v).iter() {
-        if text::is_ignoring_case(w, b"auto") {
-            return None;
-        }
-        if let Some(m) = millionths(w) {
-            ends.push((m / 1000) as i32);
-            continue;
-        }
-        let mut i = 0;
-        while i < names.len() {
-            if text::is_ignoring_case(w, names[i]) {
-                ends.push(widths[i]);
-            }
-            i += 1;
-        }
-    }
-    range_of(&ends)
-}
-
-/// A metrics override as css serializes it (CSS Fonts 4 §4.11): None for `normal` or none, else the percentage in
-/// millionths of the font size.
-fn override_of(value: Option<&Text>) -> Option<i64> {
-    match value {
-        Some(v) => if text::is_ignoring_case(v, b"normal") { None } else { millionths(v) },
-        None => None,
-    }
-}
-
-/// A non-negative percentage as css serializes it (digits, an optional fraction, `%`) in millionths: 100% is
-/// WHOLE. None for any other text; past MOST, MOST.
-fn millionths(v: &[u32]) -> Option<i64> {
-    let mut whole: i64 = 0;
-    let mut i = 0;
-    while i < v.len() && text::is_ascii_digit(v[i]) {
-        whole = whole.saturating_mul(10).saturating_add((v[i] - 0x30) as i64);
-        i += 1;
-    }
-    let mut fraction: i64 = 0;
-    let mut scale: i64 = font::helper::WHOLE / 100;
-    if i < v.len() && v[i] == 0x2e {
-        i += 1;
-        while i < v.len() && text::is_ascii_digit(v[i]) {
-            scale /= 10;
-            fraction = fraction.saturating_add((v[i] - 0x30) as i64 * scale);
-            i += 1;
-        }
-    }
-    if i == 0 || i + 1 != v.len() || v[i] != 0x25 {
-        return None;
-    }
-    let m = whole.saturating_mul(font::helper::WHOLE / 100).saturating_add(fraction);
-    Some(if m > font::helper::MOST { font::helper::MOST } else { m })
-}
-
-/// The ranges of a unicode-range descriptor as css serializes it: `U+HEX` or `U+HEX-HEX`, separated by ", ".
-fn unicode_ranges(value: &[u32]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    let mut i = 0;
-    while i < value.len() {
-        while i < value.len() && (value[i] == 0x20 || value[i] == 0x2c || value[i] == 0x55 || value[i] == 0x2b) {
-            i += 1;
-        }
-        let mut low: u32 = 0;
-        let mut digits = 0;
-        while i < value.len() && digits < 8 && text::is_hex_digit(value[i]) {
-            low = low * 16 + text::hex_value(value[i]);
-            digits += 1;
-            i += 1;
-        }
-        if digits == 0 {
-            break;
-        }
-        let mut high = low;
-        if i < value.len() && value[i] == 0x2d {
-            i += 1;
-            high = 0;
-            digits = 0;
-            while i < value.len() && digits < 8 && text::is_hex_digit(value[i]) {
-                high = high * 16 + text::hex_value(value[i]);
-                digits += 1;
-                i += 1;
-            }
-        }
-        out.push((low, high));
-    }
-    out
-}
-
 /// Adds the face of an @font-face rule of `descriptors` to `fonts`, from the first of its sources that loads: a
 /// url() resolved against `base` and read from the snapshot, or a local() font that is installed.
 #[unconfined]
 fn font_face(root: &[u8], fonts: &mut Helper, descriptors: &[(Text, Text)], base: &Url) {
-    let Some(family_text) = descriptor_of(descriptors, b"font-family") else { return };
-    let Some((family, _)) = css_string(family_text, 0) else { return };
-    let Some(src) = descriptor_of(descriptors, b"src") else { return };
-    let style = face_style(descriptor_of(descriptors, b"font-style"));
-    let ranges = match descriptor_of(descriptors, b"unicode-range") {
-        Some(r) => unicode_ranges(r),
-        None => Vec::new(),
-    };
-    let mut face = Descriptors::new(400, NORMAL, ranges);
-    face.style = style;
-    face.weight = face_weight(descriptor_of(descriptors, b"font-weight"));
-    face.width = match descriptor_of(descriptors, b"font-width") {
-        Some(w) => face_width(Some(w)),
-        None => face_width(descriptor_of(descriptors, b"font-stretch")),
-    };
-    face.features = match descriptor_of(descriptors, b"font-feature-settings") {
-        Some(v) => feature_list(v),
-        None => Vec::new(),
-    };
-    face.ascent_override = override_of(descriptor_of(descriptors, b"ascent-override"));
-    face.descent_override = override_of(descriptor_of(descriptors, b"descent-override"));
-    face.line_gap_override = override_of(descriptor_of(descriptors, b"line-gap-override"));
-    face.size_adjust = match descriptor_of(descriptors, b"size-adjust") {
-        Some(v) => match millionths(v) {
-            Some(m) => m,
-            None => return,
-        },
-        None => font::helper::WHOLE,
-    };
-    let mut at = 0;
-    while at < src.len() {
-        while at < src.len() && (src[at] == 0x20 || src[at] == 0x2c) {
-            at += 1;
-        }
-        if text::starts_ignoring_case(&src[at..], b"url(") {
-            let Some((href, next)) = css_string(src, at + 4) else { break };
-            at = next + 1;
-            // An optional format(): fonts the helper cannot read are skipped, as a browser skips them.
-            let mut supported = true;
-            if text::starts_ignoring_case(&src[at..], b" format(") {
-                if let Some((format, after)) = css_string(src, at + 8) {
-                    supported = text::is_ignoring_case(&format, b"truetype") ||
-                        text::is_ignoring_case(&format, b"opentype") || text::is_ignoring_case(&format, b"woff") ||
-                        text::is_ignoring_case(&format, b"woff2");
-                    at = after + 1;
-                }
-            }
-            if !supported {
-                continue;
-            }
-            let Ok(u) = url::parse(&utf8(&href), Some(base)) else { continue };
-            let Some(bytes) = read(root, &u) else { continue };
-            if fonts.add_face(&family, &face, &bytes).is_ok() {
-                break;
-            }
-        } else if text::starts_ignoring_case(&src[at..], b"local(") {
-            let Some((name, next)) = css_string(src, at + 6) else { break };
-            at = next + 1;
-            if fonts.alias_face(&name, &family, &face) {
-                break;
-            }
-        } else {
-            break;
+    let Some(rule) = face::read(descriptors) else { return };
+    for source in &rule.sources {
+        let added = match source {
+            Source::Url(href) => match url::parse(&utf8(href), Some(base)) {
+                Ok(u) => match read(root, &u) {
+                    Some(bytes) => fonts.add_face(&rule.family, &rule.descriptors, &bytes).is_ok(),
+                    None => false,
+                },
+                Err(_) => false,
+            },
+            Source::Local(name) => fonts.alias_face(name, &rule.family, &rule.descriptors),
+        };
+        if added {
+            return;
         }
     }
 }
@@ -554,86 +181,6 @@ struct PageImages<'a> {
     requested: Vec<Requested>,
 }
 
-/// A big-endian number of `n` bytes at `at`.
-fn big_endian(b: &[u8], at: usize, n: usize) -> Option<u32> {
-    let mut v: u32 = 0;
-    let mut k = 0;
-    while k < n {
-        v = (v << 8) | (*b.get(at + k)? as u32);
-        k += 1;
-    }
-    Some(v)
-}
-
-/// The orientation (1 to 8) an EXIF block (a TIFF header and its first IFD) gives, 1 if it gives none.
-fn exif_orientation(t: &[u8]) -> u8 {
-    if t.len() < 8 {
-        return 1;
-    }
-    let little = &t[..2] == b"II";
-    let read = |at: usize, n: usize| -> Option<u32> {
-        let mut v: u32 = 0;
-        let mut k = 0;
-        while k < n {
-            let byte = *t.get(at + if little { n - 1 - k } else { k })? as u32;
-            v = (v << 8) | byte;
-            k += 1;
-        }
-        Some(v)
-    };
-    let Some(ifd) = read(4, 4) else { return 1 };
-    let Some(count) = read(ifd as usize, 2) else { return 1 };
-    let mut e = 0;
-    while e < count as usize {
-        let at = ifd as usize + 2 + e * 12;
-        if read(at, 2) == Some(0x0112) {
-            return match read(at + 8, 2) {
-                Some(o) if o >= 1 && o <= 8 => o as u8,
-                _ => 1,
-            };
-        }
-        e += 1;
-    }
-    1
-}
-
-/// A PNG's orientation: its eXIf chunk's, if it comes before the image data (CSS Images 3 §5.1: later metadata is
-/// ignored).
-fn png_orientation(b: &[u8]) -> u8 {
-    let mut at = 8;
-    while at + 12 <= b.len() {
-        let Some(length) = big_endian(b, at, 4) else { return 1 };
-        let kind = &b[at + 4..at + 8];
-        if kind == b"IDAT" {
-            return 1;
-        }
-        let end = at + 12 + length as usize;
-        if kind == b"eXIf" && end <= b.len() {
-            return exif_orientation(&b[at + 8..at + 8 + length as usize]);
-        }
-        at = end;
-    }
-    1
-}
-
-/// A JPEG's orientation: its APP1 Exif segment's.
-fn jpeg_orientation(b: &[u8]) -> u8 {
-    let mut at = 2;
-    while at + 4 <= b.len() && b[at] == 0xFF {
-        let marker = b[at + 1];
-        let Some(length) = big_endian(b, at + 2, 2) else { return 1 };
-        let end = at + 2 + length as usize;
-        if marker == 0xE1 && end <= b.len() && at + 10 <= b.len() && &b[at + 4..at + 10] == b"Exif\0\0" {
-            return exif_orientation(&b[at + 10..end]);
-        }
-        if marker == 0xDA {
-            return 1;
-        }
-        at = end;
-    }
-    1
-}
-
 /// A PNG's or JPEG's type, natural size (after its orientation) and orientation, from its header.
 fn sniff(b: &[u8]) -> Option<(&'static [u8], i32, i32, u8)> {
     let (mime, w, h, o) = sniff_stored(b)?;
@@ -648,7 +195,7 @@ fn sniff_stored(b: &[u8]) -> Option<(&'static [u8], i32, i32, u8)> {
         if w == 0 || h == 0 || w > 65535 || h > 65535 {
             return None;
         }
-        return Some((b"image/png", w as i32, h as i32, png_orientation(b)));
+        return Some((b"image/png", w as i32, h as i32, orientation(b)));
     }
     if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 {
         // The first start-of-frame marker (SOF0 to SOF15, but DHT, JPG and DAC) holds the height and width.
@@ -668,7 +215,7 @@ fn sniff_stored(b: &[u8]) -> Option<(&'static [u8], i32, i32, u8)> {
                 if w == 0 || h == 0 {
                     return None;
                 }
-                return Some((b"image/jpeg", w as i32, h as i32, jpeg_orientation(b)));
+                return Some((b"image/jpeg", w as i32, h as i32, orientation(b)));
             }
             at += 2 + length;
         }
@@ -704,40 +251,6 @@ impl<'a> tree::Images for PageImages<'a> {
         self.requested.push(Requested { url: key, found });
         answer
     }
-}
-
-/// An image turned and flipped as EXIF orientation `o` says (TIFF 6.0's Orientation: 2 mirrored, 3 turned half,
-/// 4 flipped, 5 transposed, 6 turned a quarter clockwise, 7 transversed, 8 turned a quarter counterclockwise).
-fn oriented(img: &Image, o: u8) -> Image {
-    if o <= 1 || o > 8 {
-        return img.clone();
-    }
-    let (w, h) = (img.width, img.height);
-    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
-    let mut data: Vec<u8> = Vec::new();
-    data.resize(ow * oh * 4, 0);
-    let mut y = 0;
-    while y < oh {
-        let mut x = 0;
-        while x < ow {
-            // The stored pixel that shows at (x, y).
-            let (sx, sy) = match o {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (y, h - 1 - x),
-                7 => (w - 1 - y, h - 1 - x),
-                _ => (w - 1 - y, x),
-            };
-            let from = (sy * w + sx) * 4;
-            let to = (y * ow + x) * 4;
-            data[to..to + 4].copy_from_slice(&img.data[from..from + 4]);
-            x += 1;
-        }
-        y += 1;
-    }
-    Image { width: ow, height: oh, data }
 }
 
 impl<'a> PageImages<'a> {

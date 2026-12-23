@@ -1,19 +1,26 @@
 //! flint's page worker (docs/specification.md §4, §7, §8.3): the sandboxed process that owns the page. The launcher
-//! starts it isolated, with the supervisor's frames on standard input and its own on standard output.
+//! starts it isolated, with the supervisor's frames on standard input and its own on standard output, and with its lines to
+//! the network helper (descriptors 3 and 4) and the codec helper (5 and 6), both by way of the supervisor.
 //!
-//! It serves requests one at a time. `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` sets the
-//! size of its surface; `{"selfTest":{}}` reports what it sees of its isolation. A frame that is not a request
-//! from the supervisor of its own generation, or a request that it does not know, ends it with status 2: the
-//! supervisor sees its channel end. It ends with 0 when its input ends between frames.
+//! It serves one request at a time (`schemas/ipc-v1.json`, "Worker requests"), and its page's event loop runs between requests
+//! and while one waits. A frame that is not a request from the supervisor of its own generation, or a request that it
+//! does not know, ends it with status 2: the supervisor sees its channel end. It ends with 0 when its input ends between
+//! frames.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
+mod command;
+mod page;
+
+use page::Page;
 use std::os::linux;
 use std::vec::Vec;
+use wire::errors::Code;
 use wire::frame::{self, Frames};
 use wire::ipc::{self, FrameKind};
 use wire::json::Kind;
+use wire::pipe::wait_either;
 use wire::text::{self, Text};
 
 const INPUT: u32 = 0;
@@ -22,13 +29,6 @@ const EINTR: isize = -4;
 const AF_INET: u32 = 2;
 const SOCK_STREAM: u32 = 1;
 const PR_GET_NO_NEW_PRIVS: u32 = 39;
-
-/// The surface that the page is laid out and painted on.
-#[derive(Clone, Copy)]
-struct Surface {
-    width: u32,
-    height: u32,
-}
 
 #[unconfined]
 fn write_all(bytes: &[u8]) -> bool {
@@ -63,6 +63,15 @@ fn reply(id: u64, generation: u64, payload: &[u8]) -> bool {
     }
 }
 
+/// The lines to the helpers: where the worker writes and where it reads.
+pub const NETWORK_REQUESTS: u32 = 3;
+pub const NETWORK_REPLIES: u32 = 4;
+pub const CODEC_JOBS: u32 = 5;
+pub const CODEC_REPLIES: u32 = 6;
+
+/// The most bytes of a stream's chunk.
+const CHUNK_BYTES: usize = 512 * 1024;
+
 /// What the worker sees of its isolation.
 #[unconfined]
 fn self_test() -> Vec<u8> {
@@ -77,7 +86,7 @@ fn self_test() -> Vec<u8> {
         (b"socket", socket),
         (b"openRoot", open_root),
     ];
-    result.raw(b"{\"ok\":true,\"streamed\":false,\"result\":{");
+    result.raw(b"{");
     let mut first = true;
     for (name, value) in fields {
         if !first {
@@ -92,12 +101,12 @@ fn self_test() -> Vec<u8> {
             result.number(value as u64);
         }
     }
-    result.raw(b"}}");
+    result.raw(b"}");
     result.bytes
 }
 
 /// The integer member `name` of `object`, from `low` to `high`.
-fn integer(frame: &ipc::Frame, object: usize, name: &[u8], low: u32, high: u32) -> Option<u32> {
+pub fn integer(frame: &ipc::Frame, object: usize, name: &[u8], low: u32, high: u32) -> Option<u32> {
     let document = &frame.document;
     let node = document.node(document.member(object, name)?)?;
     if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
@@ -105,29 +114,6 @@ fn integer(frame: &ipc::Frame, object: usize, name: &[u8], low: u32, high: u32) 
     }
     let value = text::integer(&frame.source[node.span.start..node.span.end], low as u64, high as u64)?;
     Some(value as u32)
-}
-
-/// The surface that a viewport command asks for, if the request is exactly one.
-fn viewport(frame: &ipc::Frame) -> Option<Surface> {
-    let document = &frame.document;
-    let p = frame.payload;
-    if document.unknown_member(p, &[b"command"]).is_some() {
-        return None;
-    }
-    let command = document.member(p, b"command")?;
-    if document.unknown_member(command, &[b"method", b"params"]).is_some() {
-        return None;
-    }
-    if !document.is_string(document.member(command, b"method")?, b"viewport") {
-        return None;
-    }
-    let params = document.member(command, b"params")?;
-    if document.unknown_member(params, &[b"width", b"height"]).is_some() {
-        return None;
-    }
-    let width = integer(frame, params, b"width", 1, 1920)?;
-    let height = integer(frame, params, b"height", 1, 1080)?;
-    Some(Surface { width, height })
 }
 
 /// Whether the request is exactly `{"selfTest":{}}`.
@@ -141,62 +127,128 @@ fn is_self_test(frame: &ipc::Frame) -> bool {
     }
 }
 
-/// Serves one request; false if it breaks the protocol, after which the worker ends.
+/// What a request came to.
+#[derive(Drop)]
+pub enum Answer {
+    /// The result's JSON text.
+    Done(Vec<u8>),
+    /// The result, and the bytes that follow it as chunks.
+    Streamed(Vec<u8>, Vec<u8>),
+    Refused(Code, &'static [u8]),
+    /// The page is to come further first: it is asked again after each of the page's steps.
+    Later,
+    /// It is no request of the protocol.
+    Unknown,
+}
+
+/// Sends an answer; false if it cannot be sent.
 #[unconfined]
-fn serve(frame: ipc::Frame, generation: &mut Option<u64>, surface: &mut Surface) -> bool {
-    if frame.kind != FrameKind::Request {
-        return false;
-    }
-    // The first request fixes the worker's generation; every later frame must carry it.
-    match *generation {
-        Some(own) => {
-            if own != frame.generation {
+fn send(id: u64, generation: u64, answer: Answer) -> bool {
+    match answer {
+        Answer::Done(result) => {
+            let mut payload: Vec<u8> = Vec::new();
+            payload.extend_from_slice(b"{\"ok\":true,\"streamed\":false,\"result\":");
+            payload.extend_from_slice(&result);
+            payload.push(b'}');
+            reply(id, generation, &payload)
+        }
+        Answer::Refused(code, message) => reply(id, generation, &ipc::failure_payload(code, message)),
+        Answer::Streamed(result, bytes) => {
+            let mut payload: Vec<u8> = Vec::new();
+            payload.extend_from_slice(b"{\"ok\":true,\"streamed\":true,\"result\":");
+            payload.extend_from_slice(&result);
+            payload.push(b'}');
+            if !reply(id, generation, &payload) {
                 return false;
             }
+            let mut rest = bytes.as_slice();
+            let mut sequence: u64 = 0;
+            loop {
+                let length = if rest.len() < CHUNK_BYTES { rest.len() } else { CHUNK_BYTES };
+                let (part, after) = rest.split_at(length);
+                rest = after;
+                let mut chunk = Text::new();
+                chunk.raw(b"{\"sequence\":");
+                chunk.counter(sequence);
+                chunk.raw(b",\"bytes\":\"");
+                transport::base64::push(&mut chunk.bytes, part);
+                chunk.raw(if rest.len() == 0 { b"\",\"eof\":true}" } else { b"\",\"eof\":false}" });
+                let Some(framed) = ipc::framed(FrameKind::Chunk, id, generation, &chunk.bytes) else { return false };
+                if !write_all(&framed) {
+                    return false;
+                }
+                if rest.len() == 0 {
+                    return true;
+                }
+                sequence = sequence.saturating_add(1);
+            }
         }
-        None => *generation = Some(frame.generation),
+        Answer::Later | Answer::Unknown => false,
     }
-    if let Some(wanted) = viewport(&frame) {
-        *surface = wanted;
-        let mut payload = Text::new();
-        payload.raw(b"{\"ok\":true,\"streamed\":false,\"result\":{\"width\":");
-        payload.number(surface.width as u64);
-        payload.raw(b",\"height\":");
-        payload.number(surface.height as u64);
-        payload.raw(b"}}");
-        return reply(frame.id, frame.generation, &payload.bytes);
-    }
-    if is_self_test(&frame) {
-        return reply(frame.id, frame.generation, &self_test());
-    }
-    false
 }
+
+/// How long the page may be left to itself when it has nothing to do, in milliseconds.
+const IDLE_MS: u32 = 60_000;
 
 #[unconfined]
 fn main() -> u8 {
     let mut frames = Frames::new();
+    let mut page = Page::new();
+    // The request that waits for the page.
+    let mut waiting: Option<ipc::Frame> = None;
     let mut generation: Option<u64> = None;
-    let mut surface = Surface { width: 1280, height: 720 };
     let mut buffer = [0u8; 65536];
     loop {
+        // One request at a time: the supervisor sends the next once it has the answer.
+        while waiting.is_none() {
+            let Some(body) = frames.next() else { break };
+            let Ok(frame) = ipc::parse(body) else { return 2 };
+            if frame.kind != FrameKind::Request {
+                return 2;
+            }
+            // The first request fixes the worker's generation; every later frame must carry it.
+            match generation {
+                Some(own) => if own != frame.generation {
+                    return 2;
+                },
+                None => {
+                    generation = Some(frame.generation);
+                    page.generation = frame.generation;
+                }
+            }
+            waiting = Some(frame);
+        }
+        if let Some(frame) = waiting.take() {
+            let answer = if is_self_test(&frame) { Answer::Done(self_test()) } else { command::answer(&mut page, &frame) };
+            match answer {
+                Answer::Unknown => return 2,
+                Answer::Later => waiting = Some(frame),
+                other => {
+                    if !send(frame.id, frame.generation, other) {
+                        return 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        // The page takes a step; what it then waits for is another request, the network, or its own time.
+        let pause = page.step(IDLE_MS);
+        let (asked, _) = wait_either(INPUT, NETWORK_REPLIES, pause);
+        if !asked {
+            continue;
+        }
         let got = linux::read(INPUT, &mut buffer);
         if got == EINTR {
             continue;
         }
         if got == 0 {
-            return if frames.between() { 0 } else { 2 };
+            return if frames.between() && waiting.is_none() { 0 } else { 2 };
         }
         if got < 0 || got as usize > buffer.len() {
             return 1;
         }
         if !frames.push(&buffer[..got as usize]) {
             return 2;
-        }
-        while let Some(body) = frames.next() {
-            let Ok(frame) = ipc::parse(body) else { return 2 };
-            if !serve(frame, &mut generation, &mut surface) {
-                return 2;
-            }
         }
     }
 }

@@ -1,0 +1,174 @@
+//! The supervisor's requests of the worker (schemas/ipc-v1.json, "Worker requests"), each checked whole before it is acted on.
+
+use crate::page::{Head, Page};
+use crate::{Answer, integer};
+use policy::url;
+use std::vec::Vec;
+use transport::exchange;
+use webapi::view::{self, Unshown};
+use wire::errors::Code;
+use wire::ipc::Frame;
+use wire::json::Kind;
+use wire::text::Text;
+
+/// The most bytes of a screenshot's PNG (§8.2).
+const MAX_PNG_BYTES: usize = 11 * 1024 * 1024;
+
+/// How many of a document's first bytes may say its encoding (HTML §13.2.3.2).
+const START_BYTES: usize = 1024;
+
+/// The one member of the request's payload, if it is `name` and an object of exactly these members.
+fn body(frame: &Frame, object: usize, members: &[&[u8]]) -> Option<usize> {
+    let node = frame.document.node(object)?;
+    if node.kind != Kind::Object || node.count != members.len() || frame.document.unknown_member(object, members).is_some() {
+        return None;
+    }
+    Some(object)
+}
+
+fn string(frame: &Frame, object: usize, name: &[u8]) -> Option<Vec<u8>> {
+    let node = frame.document.node(frame.document.member(object, name)?)?;
+    if node.kind != Kind::String {
+        return None;
+    }
+    Some(frame.document.text_of(node.span).to_vec())
+}
+
+fn boolean(frame: &Frame, object: usize, name: &[u8]) -> Option<bool> {
+    match frame.document.node(frame.document.member(object, name)?)?.kind {
+        Kind::True => Some(true),
+        Kind::False => Some(false),
+        _ => None,
+    }
+}
+
+fn done() -> Answer {
+    Answer::Done(b"{}".to_vec())
+}
+
+/// Answers a request.
+#[unconfined]
+pub fn answer(page: &mut Page, frame: &Frame) -> Answer {
+    let found = if let Some(at) = frame.document.member(frame.payload, b"command") {
+        command(page, frame, at)
+    } else if let Some(at) = frame.document.member(frame.payload, b"open") {
+        open(page, frame, at)
+    } else if let Some(at) = frame.document.member(frame.payload, b"feed") {
+        feed(page, frame, at)
+    } else if let Some(at) = frame.document.member(frame.payload, b"load") {
+        load(page, frame, at)
+    } else {
+        None
+    };
+    let single = match frame.document.node(frame.payload) {
+        Some(node) => node.count == 1,
+        None => false,
+    };
+    match found {
+        Some(answer) if single => answer,
+        _ => Answer::Unknown,
+    }
+}
+
+/// `{"open":{"url","status","headers","start"}}`: the page of a document whose response this is.
+#[unconfined]
+fn open(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
+    let object = body(frame, at, &[b"url", b"status", b"headers", b"start"])?;
+    let url = url::parse(&string(frame, object, b"url")?, None).ok()?;
+    let status = integer(frame, object, b"status", 0, 999)? as u16;
+    let headers = exchange::pairs(&frame.document, frame.document.member(object, b"headers")?).ok()?;
+    let start = transport::base64::decode(&string(frame, object, b"start")?)?;
+    if page.agent.is_some() || page.ended.is_some() || start.len() > START_BYTES {
+        return None;
+    }
+    Some(match page.open(&Head { url, status, headers }, &start) {
+        Ok(()) => done(),
+        Err(code) => Answer::Refused(code, b"the page cannot show the document"),
+    })
+}
+
+/// `{"feed":{"bytes","eof"}}`: more of the document.
+#[unconfined]
+fn feed(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
+    let object = body(frame, at, &[b"bytes", b"eof"])?;
+    let bytes = transport::base64::decode(&string(frame, object, b"bytes")?)?;
+    let eof = boolean(frame, object, b"eof")?;
+    Some(match page.feed(&bytes, eof) {
+        Ok(()) => done(),
+        Err(code) => Answer::Refused(code, b"the page ended"),
+    })
+}
+
+/// `{"load":{"wait"}}`: answered once the document has loaded so far: `domcontentloaded`, or `load`, which what its styles
+/// show has come by too.
+fn load(page: &Page, frame: &Frame, at: usize) -> Option<Answer> {
+    let object = body(frame, at, &[b"wait"])?;
+    let wait = string(frame, object, b"wait")?;
+    let whole = wait == b"load";
+    if !whole && wait != b"domcontentloaded" {
+        return None;
+    }
+    let Some(agent) = &page.agent else {
+        return Some(Answer::Refused(page.ended.unwrap_or(Code::NoDocument), b"the page ended"));
+    };
+    let host = &agent.host;
+    if host.scripting.refused().is_some() {
+        return Some(Answer::Refused(Code::Unsupported, b"the document is in an encoding other than UTF-8"));
+    }
+    let come = if whole { host.scripting.is_loaded() && !host.resources.awaits_styles() } else { host.scripting.is_content_loaded() };
+    Some(if come { done() } else { Answer::Later })
+}
+
+/// `{"command":{"method","params"}}`: a command of §8.2's.
+#[unconfined]
+fn command(page: &mut Page, frame: &Frame, at: usize) -> Option<Answer> {
+    let object = body(frame, at, &[b"method", b"params"])?;
+    let method = string(frame, object, b"method")?;
+    let params = frame.document.member(object, b"params")?;
+    if method == b"viewport" {
+        let params = body(frame, params, &[b"width", b"height"])?;
+        let size = (integer(frame, params, b"width", 1, 1920)?, integer(frame, params, b"height", 1, 1080)?);
+        page.viewport = size;
+        if let Some(agent) = &mut page.agent {
+            view::resize(&mut agent.host, size);
+        }
+        return Some(Answer::Done(size_text(size.0 as u64, size.1 as u64)));
+    }
+    if method == b"screenshot" {
+        let params = body(frame, params, &[b"fullPage"])?;
+        let whole = boolean(frame, params, b"fullPage")?;
+        return Some(screenshot(page, whole));
+    }
+    None
+}
+
+fn size_text(width: u64, height: u64) -> Vec<u8> {
+    let mut result = Text::new();
+    result.raw(b"{\"width\":");
+    result.number(width);
+    result.raw(b",\"height\":");
+    result.number(height);
+    result.raw(b"}");
+    result.bytes
+}
+
+/// The page's pixels as a PNG.
+#[unconfined]
+fn screenshot(page: &mut Page, whole: bool) -> Answer {
+    let Some(agent) = &mut page.agent else { return Answer::Refused(page.ended.unwrap_or(Code::NoDocument), b"there is no page") };
+    let surface = match view::picture(&mut agent.host, whole) {
+        Ok(surface) => surface,
+        Err(Unshown::TooLarge) => return Answer::Refused(Code::ResourceLimit, b"the page is larger than a picture may be"),
+        Err(Unshown::Fonts) => return Answer::Refused(Code::ProcessCrash, b"the codec helper failed"),
+        Err(Unshown::Defect) => return Answer::Refused(Code::Internal, b"the page could not be laid out"),
+    };
+    let Some(fonts) = &mut agent.host.view.fonts else { return Answer::Refused(Code::Internal, b"the page has no codec") };
+    match fonts.encode_png(surface.width(), surface.height(), surface.data()) {
+        Ok(png) => if png.len() > MAX_PNG_BYTES {
+            Answer::Refused(Code::ResourceLimit, b"the PNG is over 11 MiB")
+        } else {
+            Answer::Streamed(size_text(surface.width() as u64, surface.height() as u64), png)
+        },
+        Err(_) => Answer::Refused(Code::ProcessCrash, b"the picture could not be encoded"),
+    }
+}

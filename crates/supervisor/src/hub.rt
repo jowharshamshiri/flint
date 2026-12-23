@@ -1,0 +1,742 @@
+//! The supervisor's processes and what passes between them (docs/specification.md §4, §8.3): the page worker, the network
+//! helper and the codec helper, whose frames it reads and writes in one loop, so that a page's requests go on while a command
+//! waits, and between commands.
+//!
+//! The page asks for each of its requests here and connects to nothing itself. Each is authorized like a navigation's
+//! (`broker`): its URL by the allowlist, before anything is sent for it, and its host's addresses; it carries the session's
+//! cookies where the page says that credentials go with it, and its response's go into the jar. Its codec jobs go to a codec
+//! helper of its own generation, which ends with the worker.
+//!
+//! Every frame is checked before it is acted on or passed on. What a process that does not read has not taken waits in its
+//! queue, and once `MAX_BACKLOG` waits there, what fills the queue is not read.
+
+use crate::broker::{Broker, NETWORK_GENERATION};
+use crate::child::{self, Broken, CODEC_GENERATION, Child, Launcher, PageLine};
+use crate::os;
+use policy::url::{self, Url};
+use session::cookie::Context;
+use session::site;
+use std::vec::Vec;
+use transport::exchange::{self, Fetch, Header};
+use transport::route::{self, Route};
+use wire::errors::Code;
+use wire::ipc::{self, Asked, Event, Frame, FrameKind, Role, Violation};
+use wire::text::Text;
+
+/// How many bytes may wait for a process that does not read before what fills its queue is no longer read.
+const MAX_BACKLOG: usize = 4 * 1024 * 1024;
+
+/// Which process broke.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Worker,
+    Network,
+    Codec,
+}
+
+/// What a request of the supervisor's own has brought so far.
+#[derive(Drop)]
+pub struct Awaited {
+    id: u64,
+    pub reply: Option<Frame>,
+    /// The bytes of its chunks, at most `max_body`.
+    pub body: Vec<u8>,
+    max_body: usize,
+    /// The code that its stream ended in.
+    pub failed: Option<Code>,
+    pub done: bool,
+}
+
+impl Awaited {
+    fn new(id: u64, max_body: usize) -> Awaited {
+        Awaited { id, reply: None, body: Vec::new(), max_body, failed: None, done: false }
+    }
+
+    /// Takes a frame whose event is this request's.
+    fn take(&mut self, frame: Frame, event: Event) -> Result<(), Violation> {
+        match event {
+            Event::Reply { id: _, ok: _, streamed } => {
+                self.reply = Some(frame);
+                self.done = !streamed;
+            }
+            Event::Chunk { id: _, length: _, eof, failed } => {
+                let Some(bytes) = exchange::chunk_bytes(&frame) else { return Err(Violation::Malformed) };
+                if self.body.len().saturating_add(bytes.len()) > self.max_body {
+                    return Err(Violation::Budget);
+                }
+                self.body.extend_from_slice(&bytes);
+                if failed {
+                    self.failed = exchange::failure(&frame);
+                }
+                self.done = eof;
+            }
+            Event::Fatal { code: _ } => {}
+        }
+        Ok(())
+    }
+}
+
+/// How far a request of the page's is.
+#[derive(Drop)]
+enum Stage {
+    /// Its host's name is being resolved: the fetch waits for the addresses.
+    Resolving(Fetch),
+    /// It was sent; once the response's head was passed on, how many chunks of its body were.
+    Fetching(Option<u64>),
+}
+
+/// A request of the page's that the network helper works on.
+#[derive(Drop)]
+struct Relay {
+    /// Its id on the page's line, and that of the network helper's request.
+    page: u64,
+    network: u64,
+    url: Url,
+    context: Context,
+    credentials: bool,
+    stage: Stage,
+    /// The page gave it up, or is gone: what comes of it is dropped.
+    dropped: bool,
+}
+
+pub struct Hub {
+    pub launcher: Launcher,
+    pub broker: Broker,
+    pub worker: Option<Child>,
+    /// None after one broke, until `restart_network`.
+    pub network: Option<Child>,
+    codec: Option<Child>,
+    /// The URL of the worker's document.
+    pub page: Option<Url>,
+    relays: Vec<Relay>,
+    /// The page's codec jobs, each by the codec helper's id and the page's.
+    jobs: Vec<(u64, u64)>,
+    /// The supervisor's own requests of the network helper and of the worker.
+    own: Option<Awaited>,
+    command: Option<Awaited>,
+}
+
+/// The codec helper's jobs that a page may ask for: all but the self-test.
+const PAGE_JOBS: [&[u8]; 11] = [b"decodeImage", b"encodePng", b"loadFont", b"unloadFont", b"fontMetrics", b"fontFeatures",
+    b"fontAxes", b"covers", b"shapeText", b"rasterGlyph", b"bidiLevels"];
+
+/// What a descriptor that is watched is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watched {
+    Input,
+    Read(Side),
+    Write(Side),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Worker,
+    PageNetwork,
+    PageCodec,
+    Network,
+    Codec,
+}
+
+fn who(side: Side) -> Who {
+    match side {
+        Side::Worker | Side::PageNetwork | Side::PageCodec => Who::Worker,
+        Side::Network => Who::Network,
+        Side::Codec => Who::Codec,
+    }
+}
+
+impl Hub {
+    pub fn new(launcher: Launcher, broker: Broker, network: Child) -> Hub {
+        Hub {
+            launcher,
+            broker,
+            worker: None,
+            network: Some(network),
+            codec: None,
+            page: None,
+            relays: Vec::new(),
+            jobs: Vec::new(),
+            own: None,
+            command: None,
+        }
+    }
+
+    fn port(&mut self, side: Side) -> Option<&mut child::Port> {
+        match side {
+            Side::Worker => Some(&mut self.worker.as_mut()?.port),
+            Side::PageNetwork => Some(&mut self.worker.as_mut()?.lines.as_mut()?.0.port),
+            Side::PageCodec => Some(&mut self.worker.as_mut()?.lines.as_mut()?.1.port),
+            Side::Network => Some(&mut self.network.as_mut()?.port),
+            Side::Codec => Some(&mut self.codec.as_mut()?.port),
+        }
+    }
+
+    fn backlog(&mut self, side: Side) -> usize {
+        match self.port(side) {
+            Some(port) => port.backlog(),
+            None => 0,
+        }
+    }
+
+    /// One round: waits until `deadline` for a process that says something or takes what waits for it, and passes on
+    /// what came. `input` watches standard input too: true once it can be read.
+    #[unconfined]
+    pub fn round(&mut self, input: bool, deadline: u64) -> Result<bool, (Who, Broken)> {
+        let mut watched: Vec<(u32, u16)> = Vec::new();
+        let mut purposes: Vec<Watched> = Vec::new();
+        if input {
+            watched.push((os::STDIN, os::POLLIN));
+            purposes.push(Watched::Input);
+        }
+        // Each side with the one that what it says is passed on to.
+        let sides = [(Side::Worker, Side::Worker), (Side::PageNetwork, Side::Network), (Side::PageCodec, Side::Codec),
+            (Side::Network, Side::PageNetwork), (Side::Codec, Side::PageCodec)];
+        for (side, other) in sides {
+            // A navigation waits for no page that does not read.
+            let held = side != other && self.own.is_none() && self.backlog(other) > MAX_BACKLOG;
+            let Some(port) = self.port(side) else { continue };
+            if !held {
+                watched.push((port.reads(), os::POLLIN));
+                purposes.push(Watched::Read(side));
+            }
+            if port.backlog() > 0 {
+                watched.push((port.writes(), os::POLLOUT));
+                purposes.push(Watched::Write(side));
+            }
+        }
+        let ready = os::poll_all(&watched, os::remaining(deadline));
+        let mut readable = false;
+        let mut at: usize = 0;
+        for &revents in &ready {
+            let Some(&purpose) = purposes.get(at) else { break };
+            at = at.saturating_add(1);
+            if revents == 0 {
+                continue;
+            }
+            match purpose {
+                Watched::Input => readable = true,
+                Watched::Write(side) => {
+                    if let Some(port) = self.port(side) {
+                        if !port.flush() {
+                            return Err((who(side), Broken::Ended));
+                        }
+                    }
+                }
+                Watched::Read(side) => self.hear(side)?,
+            }
+        }
+        Ok(readable)
+    }
+
+    /// Reads what a side says, and acts on each of its frames.
+    #[unconfined]
+    fn hear(&mut self, side: Side) -> Result<(), (Who, Broken)> {
+        match self.port(side) {
+            Some(port) => if let Err(broken) = port.fill() {
+                return Err((who(side), broken));
+            },
+            None => return Ok(()),
+        }
+        loop {
+            let next = match self.port(side) {
+                Some(port) => port.next(),
+                None => return Ok(()),
+            };
+            let frame = match next {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(()),
+                Err(broken) => return Err((who(side), broken)),
+            };
+            let acted = match side {
+                Side::Worker => self.worker_says(frame),
+                Side::PageNetwork => self.page_asks(&frame),
+                Side::PageCodec => self.page_job(&frame),
+                Side::Network => self.network_says(frame),
+                Side::Codec => self.codec_says(&frame),
+            };
+            acted?;
+        }
+    }
+
+    // ---- The worker's answers
+
+    #[unconfined]
+    fn worker_says(&mut self, frame: Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| (Who::Worker, Broken::Violation(violation));
+        let Some(worker) = self.worker.as_mut() else { return Ok(()) };
+        let event = worker.channel.receive(&frame).map_err(violation)?;
+        let id = match event {
+            Event::Reply { id, .. } | Event::Chunk { id, .. } => id,
+            Event::Fatal { code: _ } => return Err((Who::Worker, Broken::Ended)),
+        };
+        match self.command.as_mut() {
+            Some(command) if command.id == id => command.take(frame, event).map_err(violation),
+            _ => Err(violation(Violation::Id)),
+        }
+    }
+
+    /// Asks the worker something and waits for the whole answer, its page going on meanwhile.
+    #[unconfined]
+    pub fn ask_worker(&mut self, payload: &[u8], max_body: usize, deadline: u64) -> Result<Awaited, (Who, Broken)> {
+        let Some(worker) = self.worker.as_mut() else { return Err((Who::Worker, Broken::Ended)) };
+        let id = match worker.ask(payload) {
+            Ok(id) => id,
+            Err(broken) => return Err((Who::Worker, broken)),
+        };
+        self.command = Some(Awaited::new(id, max_body));
+        loop {
+            if let Some(command) = self.command.take() {
+                if command.done {
+                    return Ok(command);
+                }
+                self.command = Some(command);
+            }
+            if os::remaining(deadline) == 0 {
+                self.command = None;
+                return Err((Who::Worker, Broken::Timeout));
+            }
+            if let Err((side, broken)) = self.round(false, deadline) {
+                if side == Who::Network {
+                    // The page's own requests fail with it; the page goes on.
+                    self.lose_network();
+                    continue;
+                }
+                self.command = None;
+                return Err((side, broken));
+            }
+        }
+    }
+
+    // ---- The page's requests
+
+    /// The page's line to the network helper.
+    fn line(&mut self) -> Option<&mut PageLine> {
+        Some(&mut self.worker.as_mut()?.lines.as_mut()?.0)
+    }
+
+    /// Gives the page a frame of a request of its own; the last one closes it.
+    #[unconfined]
+    fn tell(&mut self, kind: FrameKind, id: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
+        let Some(line) = self.line() else { return Ok(()) };
+        let Some(framed) = line.served.frame(kind, id, payload) else { return Err((Who::Network, Broken::Violation(Violation::Length))) };
+        if last {
+            line.served.close(id);
+        }
+        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
+    }
+
+    #[unconfined]
+    fn refuse(&mut self, id: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
+        self.tell(FrameKind::Reply, id, &ipc::failure_payload(code, message), true)
+    }
+
+    /// A frame of the page's on its line to the network helper.
+    #[unconfined]
+    fn page_asks(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
+        let asked = match self.line() {
+            Some(line) => match line.served.receive(frame) {
+                Ok(asked) => asked,
+                Err(broke) => return violation(broke),
+            },
+            None => return Ok(()),
+        };
+        let id = match asked {
+            Asked::Request(id) => id,
+            Asked::Cancel(id) => return self.cancel(id),
+        };
+        let Some(fetch) = exchange::asked(frame) else { return violation(Violation::Malformed) };
+        let Some(page) = self.page.clone() else { return violation(Violation::Kind) };
+        // The page speaks for its own document alone.
+        match page.origin() {
+            Some(origin) if origin == fetch.source_origin => {}
+            _ => return violation(Violation::Malformed),
+        }
+        let Ok(target) = url::parse(&fetch.url, None) else { return violation(Violation::Malformed) };
+        if let Err(denial) = self.broker.allow.authorize_subresource(&page, &target) {
+            return self.refuse(id, Code::PolicyDenied, denial.message());
+        }
+        let context = Context { http: true, same_site: site::same_site(&page, &target), top_level: false, safe_method: fetch.method.is_safe() };
+        let credentials = fetch.credentials;
+        let (payload, stage) = match route::route(&target) {
+            Some(Route::Literal(address)) => {
+                let permitted = match &target.host {
+                    Some(host) => route::permitted(host, &[address]),
+                    None => None,
+                };
+                let Some(addresses) = permitted else { return self.refuse(id, Code::PolicyDenied, b"the address is not one a request may reach") };
+                (self.fetch_of(fetch, &target, addresses, context), Stage::Fetching(None))
+            }
+            Some(Route::Resolve(name)) => (exchange::resolve_payload(&name), Stage::Resolving(fetch)),
+            None => return self.refuse(id, Code::PolicyDenied, b"the URL's host is not one the network can reach"),
+        };
+        let Some(network) = self.network.as_mut() else { return self.refuse(id, Code::NetworkError, b"the network helper is gone") };
+        match network.ask(&payload) {
+            Ok(number) => {
+                self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage, dropped: false });
+                Ok(())
+            }
+            Err(Broken::Violation(Violation::Id)) => self.refuse(id, Code::ResourceLimit, b"too many requests are open"),
+            Err(broken) => Err((Who::Network, broken)),
+        }
+    }
+
+    /// The network helper's request for a fetch of the page's: with the session's cookies, never the page's own word for them.
+    #[unconfined]
+    fn fetch_of(&mut self, fetch: Fetch, target: &Url, addresses: Vec<Vec<u8>>, context: Context) -> Vec<u8> {
+        let mut asked = fetch;
+        asked.headers.retain(|header| !route::same_name(&header.name, b"cookie"));
+        asked.addresses = addresses;
+        if asked.credentials {
+            let cookies = self.broker.jar.header(target, os::now_s(), context);
+            if cookies.len() > 0 {
+                asked.headers.push(Header { name: b"Cookie".to_vec(), value: cookies });
+            }
+        }
+        exchange::fetch_payload(&asked)
+    }
+
+    /// The page gave a request up. The network helper ends one that was sent, whose last frame the page is still given; the last
+    /// frame of one that had ended crossed the page's word.
+    #[unconfined]
+    fn cancel(&mut self, id: u64) -> Result<(), (Who, Broken)> {
+        let mut resolving = false;
+        let mut number: Option<u64> = None;
+        for relay in &mut self.relays {
+            if relay.page == id && !relay.dropped {
+                match relay.stage {
+                    Stage::Resolving(_) => {
+                        relay.dropped = true;
+                        resolving = true;
+                    }
+                    Stage::Fetching(_) => number = Some(relay.network),
+                }
+            }
+        }
+        if resolving {
+            return self.refuse(id, Code::NetworkError, b"the page gave the request up");
+        }
+        let (Some(number), Some(network)) = (number, self.network.as_mut()) else { return Ok(()) };
+        match network.channel.cancel(number) {
+            Some(framed) => if network.port.send(&framed) { Ok(()) } else { Err((Who::Network, Broken::Ended)) },
+            None => Ok(()),
+        }
+    }
+
+    /// Gives up everything that the page asked for: it is about to be replaced, or is gone.
+    #[unconfined]
+    pub fn drop_page(&mut self) {
+        for relay in &mut self.relays {
+            if relay.dropped {
+                continue;
+            }
+            relay.dropped = true;
+            if let Some(network) = self.network.as_mut() {
+                if let Some(framed) = network.channel.cancel(relay.network) {
+                    let _ = network.port.send(&framed);
+                }
+            }
+        }
+    }
+
+    // ---- The network helper's answers
+
+    #[unconfined]
+    fn network_says(&mut self, frame: Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| (Who::Network, Broken::Violation(violation));
+        let Some(network) = self.network.as_mut() else { return Ok(()) };
+        let event = network.channel.receive(&frame).map_err(violation)?;
+        let (id, ok, last) = match event {
+            Event::Reply { id, ok, streamed } => (id, ok, !streamed),
+            Event::Chunk { id, eof, .. } => (id, true, eof),
+            Event::Fatal { code: _ } => return Err((Who::Network, Broken::Ended)),
+        };
+        if let Some(own) = self.own.as_mut() {
+            if own.id == id {
+                return own.take(frame, event).map_err(violation);
+            }
+        }
+        let mut place: Option<usize> = None;
+        let mut at: usize = 0;
+        for relay in &self.relays {
+            if relay.network == id {
+                place = Some(at);
+            }
+            at = at.saturating_add(1);
+        }
+        // A request of the supervisor's own that it no longer waits for is nobody's.
+        let Some(place) = place else { return Ok(()) };
+        if place >= self.relays.len() {
+            return Ok(());
+        }
+        let relay = self.relays.remove(place);
+        if relay.dropped {
+            if !last {
+                self.relays.push(relay);
+            }
+            return Ok(());
+        }
+        let Relay { page, network: number, url: target, context, credentials, stage, dropped: _ } = relay;
+        let fetch = match stage {
+            Stage::Resolving(fetch) => fetch,
+            Stage::Fetching(chunks) => {
+                if frame.kind == FrameKind::Reply && ok {
+                    match exchange::response(&frame) {
+                        Ok(response) => if credentials {
+                            for header in &response.headers {
+                                if route::same_name(&header.name, b"set-cookie") {
+                                    let _ = self.broker.jar.set(&target, &header.value, os::now_s(), context);
+                                }
+                            }
+                        },
+                        Err(exchange::Unbelievable::Headers) => {}
+                        Err(exchange::Unbelievable::Malformed) => return Err(violation(Violation::Malformed)),
+                    }
+                }
+                if !last {
+                    let passed = match chunks {
+                        Some(count) => count.saturating_add(1),
+                        None => 0,
+                    };
+                    self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), dropped: false });
+                }
+                return self.tell(frame.kind, page, ipc::payload_text(&frame), last);
+            }
+        };
+        if !ok {
+            return self.tell(FrameKind::Reply, page, ipc::payload_text(&frame), true);
+        }
+        let Some(found) = exchange::resolved(&frame) else { return Err(violation(Violation::Malformed)) };
+        let permitted = match &target.host {
+            Some(host) => route::permitted(host, &found),
+            None => None,
+        };
+        let Some(addresses) = permitted else { return self.refuse(page, Code::PolicyDenied, b"the host resolves to an address that is not public") };
+        let payload = self.fetch_of(fetch, &target, addresses, context);
+        let Some(network) = self.network.as_mut() else { return Ok(()) };
+        match network.ask(&payload) {
+            Ok(number) => {
+                self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(None), dropped: false });
+                Ok(())
+            }
+            Err(Broken::Violation(Violation::Id)) => self.refuse(page, Code::ResourceLimit, b"too many requests are open"),
+            Err(broken) => Err((Who::Network, broken)),
+        }
+    }
+
+    /// The network helper broke: every request of the page's has failed, and there is none until one is started again.
+    #[unconfined]
+    pub fn lose_network(&mut self) {
+        if let Some(network) = self.network.take() {
+            let _ = child::terminate(&mut self.launcher, network);
+        }
+        let relays = std::mem::replace(&mut self.relays, Vec::new());
+        for relay in relays {
+            if !relay.dropped {
+                // A page that is gone meanwhile hears nothing.
+                let _ = match relay.stage {
+                    Stage::Fetching(Some(chunks)) => self.tell(FrameKind::Chunk, relay.page, &cut_short(chunks), true),
+                    _ => self.refuse(relay.page, Code::NetworkError, b"the network helper broke"),
+                };
+            }
+        }
+    }
+
+    /// Makes a request of the supervisor's own of the network helper and waits for all of its answer. A page that breaks
+    /// meanwhile is ended.
+    #[unconfined]
+    pub fn ask_network(&mut self, payload: &[u8], max_body: usize, deadline: u64) -> Result<Awaited, Broken> {
+        let Some(network) = self.network.as_mut() else { return Err(Broken::Ended) };
+        let id = network.ask(payload)?;
+        self.own = Some(Awaited::new(id, max_body));
+        loop {
+            if let Some(own) = self.own.take() {
+                if own.done {
+                    return Ok(own);
+                }
+                self.own = Some(own);
+            }
+            if os::remaining(deadline) == 0 {
+                self.own = None;
+                return Err(Broken::Timeout);
+            }
+            if let Err((side, broken)) = self.round(false, deadline) {
+                if side == Who::Network {
+                    self.own = None;
+                    return Err(broken);
+                }
+                self.end_worker();
+            }
+        }
+    }
+
+    // ---- The page's codec jobs
+
+    #[unconfined]
+    fn page_job(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
+        let asked = match self.worker.as_mut().and_then(|worker| worker.lines.as_mut()) {
+            Some(lines) => match lines.1.served.receive(frame) {
+                Ok(asked) => asked,
+                Err(broke) => return violation(broke),
+            },
+            None => return Ok(()),
+        };
+        // A job is over before the page could give it up.
+        let Asked::Request(id) = asked else { return violation(Violation::Kind) };
+        let count = match frame.document.node(frame.payload) {
+            Some(node) => node.count,
+            None => 0,
+        };
+        if count != 1 || frame.document.unknown_member(frame.payload, &PAGE_JOBS).is_some() {
+            return violation(Violation::Malformed);
+        }
+        if self.codec.is_none() {
+            match child::spawn(&mut self.launcher, CODEC_GENERATION, Role::Codec) {
+                Ok(codec) => put(&mut self.launcher, &mut self.codec, codec),
+                Err(broken) => return Err((Who::Codec, broken)),
+            }
+        }
+        let Some(codec) = self.codec.as_mut() else { return Ok(()) };
+        match codec.ask(ipc::payload_text(frame)) {
+            Ok(number) => {
+                self.jobs.push((number, id));
+                Ok(())
+            }
+            Err(broken) => Err((Who::Codec, broken)),
+        }
+    }
+
+    #[unconfined]
+    fn codec_says(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let Some(codec) = self.codec.as_mut() else { return Ok(()) };
+        let event = match codec.channel.receive(frame) {
+            Ok(event) => event,
+            Err(violation) => return Err((Who::Codec, Broken::Violation(violation))),
+        };
+        let (number, last) = match event {
+            Event::Reply { id, streamed, .. } => (id, !streamed),
+            Event::Chunk { id, eof, .. } => (id, eof),
+            Event::Fatal { code: _ } => return Err((Who::Codec, Broken::Ended)),
+        };
+        let mut page: Option<u64> = None;
+        for &(job, asked) in &self.jobs {
+            if job == number {
+                page = Some(asked);
+            }
+        }
+        let Some(page) = page else { return Err((Who::Codec, Broken::Violation(Violation::Id))) };
+        if last {
+            self.jobs.retain(|job| job.0 != number);
+        }
+        let Some(lines) = self.worker.as_mut().and_then(|worker| worker.lines.as_mut()) else { return Ok(()) };
+        let line = &mut lines.1;
+        let Some(framed) = line.served.frame(frame.kind, page, ipc::payload_text(frame)) else {
+            return Err((Who::Codec, Broken::Violation(Violation::Length)));
+        };
+        if last {
+            line.served.close(page);
+        }
+        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
+    }
+
+    // ---- Starting and ending
+
+    /// Ends the worker with its codec helper, and gives up what it asked for. False if the launcher could not end one,
+    /// after which the supervisor cannot go on.
+    #[unconfined]
+    pub fn end_worker(&mut self) -> bool {
+        self.drop_page();
+        self.jobs = Vec::new();
+        self.command = None;
+        self.page = None;
+        let mut ended = true;
+        if let Some(worker) = self.worker.take() {
+            ended = child::terminate(&mut self.launcher, worker).is_ok();
+        }
+        if let Some(codec) = self.codec.take() {
+            ended = child::terminate(&mut self.launcher, codec).is_ok() && ended;
+        }
+        ended
+    }
+
+    /// Starts a worker for `generation`, whose document is at `page`, in place of any other.
+    #[unconfined]
+    pub fn start_worker(&mut self, generation: u64, page: Option<Url>) -> Result<(), Broken> {
+        if !self.end_worker() {
+            return Err(Broken::Refused);
+        }
+        let worker = child::spawn(&mut self.launcher, generation, Role::Worker)?;
+        put(&mut self.launcher, &mut self.worker, worker);
+        self.page = page;
+        Ok(())
+    }
+
+    /// Starts the network helper again, after the last one broke: the jar and the allowlist stay.
+    #[unconfined]
+    pub fn restart_network(&mut self, ca_bundle: &[u8], deadline: u64) -> bool {
+        self.lose_network();
+        match start_network(&mut self.launcher, ca_bundle, deadline) {
+            Ok(network) => {
+                put(&mut self.launcher, &mut self.network, network);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Ends every process; false if the launcher could not end one.
+    #[unconfined]
+    pub fn stop(self) -> bool {
+        let Hub { mut launcher, broker: _, worker, network, codec, page: _, relays: _, jobs: _, own: _, command: _ } = self;
+        let worker = end(&mut launcher, worker);
+        let codec = end(&mut launcher, codec);
+        let network = end(&mut launcher, network);
+        worker && codec && network
+    }
+}
+
+/// Ends a process, if there is one: false if the launcher could not.
+#[unconfined]
+fn end(launcher: &mut Launcher, child: Option<Child>) -> bool {
+    match child {
+        Some(child) => child::terminate(launcher, child).is_ok(),
+        None => true,
+    }
+}
+
+/// Puts a process in its place, which is empty; were one there, it would be ended.
+#[unconfined]
+fn put(launcher: &mut Launcher, place: &mut Option<Child>, child: Child) {
+    let stray = place.replace(child);
+    let _ = end(launcher, stray);
+}
+
+/// Starts a network helper and gives it its trust roots.
+#[unconfined]
+pub fn start_network(launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -> Result<Child, Broken> {
+    let mut network = child::spawn(launcher, NETWORK_GENERATION, Role::Network)?;
+    let reply = match network.request(&exchange::trust_payload(ca_bundle), deadline) {
+        Ok(reply) => reply,
+        Err(broken) => {
+            let _ = child::terminate(launcher, network);
+            return Err(broken);
+        }
+    };
+    if exchange::failure(&reply).is_some() {
+        let _ = child::terminate(launcher, network);
+        return Err(Broken::Refused);
+    }
+    Ok(network)
+}
+
+/// The payload of a chunk that ends a body in an error, after `chunks` others.
+fn cut_short(chunks: u64) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"sequence\":");
+    out.counter(chunks);
+    out.raw(b",\"bytes\":\"\",\"eof\":true,\"error\":{\"code\":");
+    out.string(Code::NetworkError.name());
+    out.raw(b",\"message\":\"the network helper broke\"}}");
+    out.bytes
+}

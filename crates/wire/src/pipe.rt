@@ -1,0 +1,183 @@
+//! Frames over a pair of descriptors, one written and one read, by a deadline.
+//!
+//! Nothing here waits without an end: each wait is a `poll` that ends by the deadline, and the reads and writes answer at once
+//! (`RWF_NOWAIT`).
+
+use crate::frame::Frames;
+use crate::ipc::{self, Frame};
+use std::io::{self, Errno, IoSlice, IoSliceMut};
+use std::os::linux;
+use std::vec::Vec;
+
+/// `RWF_NOWAIT`, and the offset of a call at the descriptor's own place.
+const NOWAIT: u32 = 8;
+const AT_CURSOR: usize = usize::MAX;
+
+const EINTR: u16 = 4;
+const EAGAIN: u16 = 11;
+const POLLIN: u8 = 1;
+const POLLOUT: u8 = 4;
+const CLOCK_MONOTONIC: u32 = 1;
+
+/// The most reads or writes of one frame, each of at least a byte or after a wait.
+const MAX_ROUNDS: u32 = 1 << 24;
+
+/// The longest single wait, in milliseconds.
+const MAX_WAIT: u64 = 1_000_000;
+
+/// Why a frame was not written or read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The deadline passed.
+    Timeout,
+    /// The other side ended, or sent what is no frame.
+    Broken,
+}
+
+/// A process's side of the two descriptors.
+#[derive(Drop)]
+pub struct Pipe {
+    /// Where frames are written, and where they are read.
+    output: u32,
+    input: u32,
+    frames: Frames,
+    /// A frame was cut short, or what was read was no frame: what follows on the descriptors means nothing.
+    broken: bool,
+}
+
+/// The monotonic clock in milliseconds, which deadlines are given in.
+#[unconfined]
+pub fn now_ms() -> Option<u64> {
+    let mut time = [0u8; 16];
+    if linux::read_clock(CLOCK_MONOTONIC, &mut time) != 0 {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = time;
+    let seconds = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let nanoseconds = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
+    Some(seconds.saturating_mul(1000).saturating_add(nanoseconds / 1_000_000))
+}
+
+/// Waits for `events` of the descriptor until the deadline at the latest; a wait may end early.
+#[unconfined]
+fn wait(file: u32, events: u8, deadline: u64) -> Result<(), Failure> {
+    let Some(now) = now_ms() else { return Err(Failure::Broken) };
+    if now >= deadline {
+        return Err(Failure::Timeout);
+    }
+    let left = deadline.saturating_sub(now);
+    let milliseconds = (if left < MAX_WAIT { left } else { MAX_WAIT }) as u32;
+    let [a, b, c, d] = file.to_le_bytes();
+    let mut entry = [a, b, c, d, events, 0, 0, 0];
+    let answer = linux::wait_ready(&mut entry, 1, milliseconds);
+    if answer < 0 && answer != -(EINTR as isize) { Err(Failure::Broken) } else { Ok(()) }
+}
+
+/// Waits until one of two descriptors can be read, or the time is over: which of them can, or has ended. A wait may end early.
+#[unconfined]
+pub fn wait_either(first: u32, second: u32, milliseconds: u32) -> (bool, bool) {
+    let [a, b, c, d] = first.to_le_bytes();
+    let [e, f, g, h] = second.to_le_bytes();
+    let mut entries = [a, b, c, d, POLLIN, 0, 0, 0, e, f, g, h, POLLIN, 0, 0, 0];
+    let bounded = if (milliseconds as u64) < MAX_WAIT { milliseconds } else { MAX_WAIT as u32 };
+    if linux::wait_ready(&mut entries, 2, bounded) <= 0 {
+        return (false, false);
+    }
+    let [_, _, _, _, _, _, i, j, _, _, _, _, _, _, k, l] = entries;
+    (i != 0 || j != 0, k != 0 || l != 0)
+}
+
+impl Pipe {
+    pub fn new(output: u32, input: u32) -> Pipe {
+        Pipe { output, input, frames: Frames::new(), broken: false }
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// The descriptor that frames are read from.
+    pub fn input(&self) -> u32 {
+        self.input
+    }
+
+    /// Writes a whole frame (`frame::frame`'s bytes).
+    #[unconfined]
+    pub fn write(&mut self, bytes: &[u8], deadline: u64) -> Result<(), Failure> {
+        if self.broken {
+            return Err(Failure::Broken);
+        }
+        let mut at: usize = 0;
+        for _ in 0..MAX_ROUNDS {
+            let Some(rest) = bytes.get(at..) else { break };
+            if rest.len() == 0 {
+                return Ok(());
+            }
+            let failure = match io::write_ready(self.output, &[IoSlice::new(rest)], AT_CURSOR, NOWAIT) {
+                Ok(0) => Failure::Broken,
+                Ok(count) => {
+                    at = at.saturating_add(count);
+                    continue;
+                }
+                Err(Errno(code)) => if code == EAGAIN || code == EINTR {
+                    match wait(self.output, POLLOUT, deadline) {
+                        Ok(()) => continue,
+                        Err(failure) => failure,
+                    }
+                } else {
+                    Failure::Broken
+                },
+            };
+            self.broken = at > 0 || failure == Failure::Broken;
+            return Err(failure);
+        }
+        self.broken = true;
+        Err(Failure::Broken)
+    }
+
+    /// The next frame.
+    #[unconfined]
+    pub fn read(&mut self, deadline: u64) -> Result<Frame, Failure> {
+        if self.broken {
+            return Err(Failure::Broken);
+        }
+        let read = self.read_frame(deadline);
+        if let Err(Failure::Broken) = &read {
+            self.broken = true;
+        }
+        read
+    }
+
+    #[unconfined]
+    fn read_frame(&mut self, deadline: u64) -> Result<Frame, Failure> {
+        for _ in 0..MAX_ROUNDS {
+            if let Some(body) = self.frames.next() {
+                return match ipc::parse(body) {
+                    Ok(frame) => Ok(frame),
+                    Err(_) => Err(Failure::Broken),
+                };
+            }
+            let mut buffer = [0u8; 65536];
+            let got = {
+                let mut into = [IoSliceMut::new(&mut buffer)];
+                io::read_ready(self.input, &mut into, AT_CURSOR, NOWAIT)
+            };
+            match got {
+                Ok(0) => return Err(Failure::Broken),
+                Ok(count) => {
+                    let Some(bytes) = buffer.get(..count) else { return Err(Failure::Broken) };
+                    if !self.frames.push(bytes) {
+                        return Err(Failure::Broken);
+                    }
+                }
+                Err(Errno(code)) => {
+                    if code != EAGAIN && code != EINTR {
+                        return Err(Failure::Broken);
+                    }
+                    wait(self.input, POLLIN, deadline)?;
+                }
+            }
+        }
+        Err(Failure::Broken)
+    }
+}

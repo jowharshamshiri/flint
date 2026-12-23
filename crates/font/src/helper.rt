@@ -12,14 +12,17 @@ use crate::linebreak;
 use css::text::{self, Text};
 use layout::text::{Break, FaceId, Feature, FontStyle, Fonts, Glyph, GlyphMask, Metrics, Request, WordBreak};
 use std::collections::BTreeMap;
-use std::os::linux;
 use std::vec::Vec;
-use wire::frame::Frames;
-use wire::ipc::{self, Channel, Event, Frame, Role};
+use wire::ipc::{Channel, Event, Frame, Role};
 use wire::json::{Document, Kind};
+use wire::pipe::{Pipe, now_ms};
 use wire::text::Text as Json;
 
-const EINTR: isize = -4;
+/// How long the helper may take for one job, in milliseconds, its chunks included.
+const PATIENCE_MS: u64 = 30_000;
+
+/// The most chunks of one stream, empty ones among them.
+const MAX_CHUNKS: u32 = 1 << 16;
 
 /// The largest size the helper takes (ipc-v1.json, fontSize): 4096 px. A larger size's metrics and shaping are
 /// those of this size, scaled, as an unhinted outline's are; its glyphs are not rasterized.
@@ -183,10 +186,10 @@ impl Descriptors {
 /// The fonts of one document or test page, through one codec helper.
 #[derive(Drop)]
 pub struct Helper {
-    jobs: u32,
-    replies: u32,
+    pipe: Pipe,
+    /// When the job that was written last is given up, by the monotonic clock in milliseconds.
+    deadline: u64,
     channel: Channel,
-    frames: Frames,
     faces: Vec<Face>,
     metrics: Vec<(usize, i32, Metrics)>,
     masks: BTreeMap<MaskKey, Option<GlyphMask>>,
@@ -556,10 +559,9 @@ impl Helper {
             i += 1;
         }
         Helper {
-            jobs,
-            replies,
+            pipe: Pipe::new(jobs, replies),
+            deadline: 0,
             channel: Channel::new(Role::Codec, 0),
-            frames: Frames::new(),
             faces,
             metrics: Vec::new(),
             masks: BTreeMap::new(),
@@ -586,53 +588,27 @@ impl Helper {
         }
     }
 
-    #[partial]
-    #[never_panics]
+    /// Writes a job's frame: false if the helper takes no more.
     #[unconfined]
-    fn write_all(&self, bytes: &[u8]) -> bool {
-        let mut rest = bytes;
-        while rest.len() > 0 {
-            let written = linux::write(self.jobs, rest);
-            if written == EINTR {
-                continue;
-            }
-            if written <= 0 || written as usize > rest.len() {
-                return false;
-            }
-            rest = rest.split_at(written as usize).1;
-        }
-        true
+    fn write_all(&mut self, bytes: &[u8]) -> bool
+        ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
+    {
+        let Some(now) = now_ms() else { return false };
+        self.deadline = now.saturating_add(PATIENCE_MS);
+        self.pipe.write(bytes, self.deadline).is_ok()
     }
 
-    /// The next whole frame from the helper, checked against the envelope; None if its output ends or breaks it.
-    #[partial]
-    #[never_panics]
+    /// The next whole frame from the helper, checked against the envelope; None if its output ends or breaks it, or the job
+    /// that was written last takes longer than `PATIENCE_MS`.
     #[unconfined]
     fn next_frame(&mut self) -> Option<Frame>
         ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
     {
-        loop {
-            if let Some(body) = self.frames.next() {
-                return ipc::parse(body).ok();
-            }
-            let mut buffer = [0u8; 65536];
-            let got = linux::read(self.replies, &mut buffer);
-            if got == EINTR {
-                continue;
-            }
-            if got <= 0 || got as usize > buffer.len() {
-                return None;
-            }
-            if !self.frames.push(&buffer[..got as usize]) {
-                return None;
-            }
-        }
+        self.pipe.read(self.deadline).ok()
     }
 
     /// Sends a job and waits for its reply: the reply's frame and the node of its result's member `name`, or None
     /// with `error` set to the code of a failed job. A protocol failure sets `failure` and gives None.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn job(&mut self, payload: &[u8], name: &[u8], error: &mut Option<Vec<u8>>) -> Option<(Frame, usize)>
         ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
@@ -695,8 +671,6 @@ impl Helper {
     }
 
     /// As `job`, where any failed job is a failure of the helper.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn job_or_fail(&mut self, payload: &[u8], name: &[u8]) -> Option<(Frame, usize)>
         ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
@@ -715,8 +689,6 @@ impl Helper {
     /// Sends a job whose reply streams its result's bytes (ipc-v1.json's streamed renderReply): the reply's frame,
     /// the node of its result's member `name`, and the bytes, at most `limit` of them. Err with the helper's error
     /// code if the job fails, or a message if the helper broke, which `failure` then says too.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn stream_job(&mut self, payload: &[u8], name: &[u8], limit: usize) -> Result<(Frame, usize, Vec<u8>), Vec<u8>> {
         if self.failure.is_some() {
@@ -769,7 +741,7 @@ impl Helper {
             }
         };
         let mut bytes: Vec<u8> = Vec::new();
-        loop {
+        for _ in 0..MAX_CHUNKS {
             let Some(chunk) = self.next_frame() else {
                 self.fail(b"the codec helper ended in the middle of a stream");
                 return Err(ascii_bytes(b"the codec helper broke"));
@@ -804,7 +776,7 @@ impl Helper {
                     }
                     bytes.extend_from_slice(&part);
                     if eof {
-                        break;
+                        return Ok((frame, member, bytes));
                     }
                 }
                 _ => {
@@ -813,14 +785,13 @@ impl Helper {
                 }
             }
         }
-        Ok((frame, member, bytes))
+        self.fail(b"the codec helper streamed without an end");
+        Err(ascii_bytes(b"the codec helper broke"))
     }
 
     /// Decodes a PNG (`image/png`) or JPEG (`image/jpeg`) image: its width, height and premultiplied RGBA8 pixels,
     /// row by row. Err with the helper's error code if the bytes do not decode or are over its limits, or a message
     /// if the helper broke, which `failure` then says too.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     pub fn decode_image(&mut self, mime: &[u8], bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Vec<u8>> {
         let mut payload = Json::new();
@@ -848,8 +819,6 @@ impl Helper {
 
     /// Encodes premultiplied RGBA8 pixels, `width × height` row by row, as a PNG (at most 1920 × 4096, the helper's
     /// limit). Err as `decode_image`.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     pub fn encode_png(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
         let mut payload = Json::new();
@@ -869,8 +838,6 @@ impl Helper {
 
     /// Adds a face from a TrueType, OpenType, WOFF or WOFF2 font's bytes, for `family` as `descriptors` say, as
     /// a page's @font-face rule does: Err with the helper's error code if it cannot read the font, or if it broke.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     pub fn add_face(&mut self, family: &[u32], descriptors: &Descriptors, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
         let mut payload = Json::new();
@@ -919,8 +886,6 @@ impl Helper {
     }
 
     /// Adds a face as `add_face` does, as an installed font: one that every page has, as a browser's system fonts.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     pub fn install_face(&mut self, family: &[u32], descriptors: &Descriptors, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
         if self.faces.len() != self.installed {
@@ -963,8 +928,6 @@ impl Helper {
 
     /// Ends a page: the faces it added are unloaded from the helper and forgotten, so that the next page sees only
     /// the bundled and installed fonts.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     pub fn end_page(&mut self) {
         if self.faces.len() == self.installed {
@@ -1023,8 +986,6 @@ impl Helper {
     }
 
     /// Whether face `face` has a glyph for `c`, asking the helper once per code point and face.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn covers(&mut self, face: usize, c: u32) -> bool {
         if face >= self.faces.len() || c > 0x10ffff {
@@ -1099,8 +1060,6 @@ impl Helper {
     /// that draws it whole as its canonically equivalent character (CSS Fonts 4 §5.4, step 1); in `first`, the first
     /// candidate, if it has none yet; and in `best`, the first face that has the longest start of `cluster` and the
     /// length of that start, if it is longer than `best`'s.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn covering(&mut self, candidates: &[usize], cluster: &[u32], equivalent: bool, first: &mut Option<usize>, best: &mut (usize, usize)) -> Option<usize> {
         let mut k = 0;
@@ -1129,8 +1088,6 @@ impl Helper {
 
     /// Whether face `face` draws `cluster`, a base and its marks, with no .notdef glyph: HarfBuzz composes a cluster
     /// whose marks the face lacks into the canonically equivalent character that it has.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn draws_whole(&mut self, face: usize, cluster: &[u32]) -> bool {
         if face >= self.faces.len() {
@@ -1173,8 +1130,6 @@ impl Helper {
     }
 
     /// The metrics of `face`'s font at `size`, as the helper gives them.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn font_metrics(&mut self, face: FaceId, size: i32) -> Metrics {
         if size > MAX_SIZE {
@@ -1256,8 +1211,6 @@ impl Helper {
     }
 
     /// The glyphs of `text` in `face`'s font at `size`, as the helper shapes them.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn font_shape(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
         if size > MAX_SIZE {
@@ -1356,8 +1309,6 @@ impl Helper {
     }
 
     /// The coverage of glyph `id` of `face`'s font at `size`, as the helper rasterizes it.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn font_glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
         let index = face.0 as usize;
@@ -1452,8 +1403,6 @@ impl Helper {
     }
 
     /// Whether face `face`'s font has variation axis `tag`, by its fvar table, which the helper is asked for once.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn has_axis(&mut self, face: usize, tag: [u8; 4]) -> bool
         ensures { length self.new.faces ≡ length self.old.faces }
@@ -1492,8 +1441,6 @@ impl Helper {
     /// descriptor range, and at the style matching found the face at (ital 1 for italic, slnt the oblique angle's
     /// opposite, never both), made once for those values; else `face` itself. A descriptor that is auto clamps
     /// nothing. The helper clamps the values again to the font's own ranges.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn instance(&mut self, face: usize, request: &Request) -> usize
         ensures { result < 4294967296 }
@@ -1593,8 +1540,6 @@ impl Helper {
 
     /// The face, of those matching finds (not an instance), that select draws a cluster's start with, and that
     /// start's length.
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn select_face(&mut self, request: &Request, cluster: &[u32]) -> (usize, usize) {
         // CSS Fonts 4 §5.4. Step 1: each family of the list, for a face that has the whole cluster or draws it as
@@ -1674,24 +1619,18 @@ impl Helper {
 }
 
 impl Fonts for Helper {
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn select(&mut self, request: &Request, cluster: &[u32]) -> (FaceId, usize) {
         let (face, length) = self.select_face(request, cluster);
         (FaceId(self.instance(face, request) as u32), length)
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn first_available(&mut self, request: &Request) -> FaceId {
         let face = self.first_available_face(request);
         FaceId(self.instance(face, request) as u32)
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn has_feature(&mut self, face: FaceId, tag: [u8; 4]) -> bool {
         let index = self.base(face.0 as usize);
@@ -1724,8 +1663,6 @@ impl Fonts for Helper {
         }
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn metrics(&mut self, face: FaceId, size: i32) -> Metrics {
         // size-adjust scales the font's metrics, and the overrides are parts of the adjusted size (CSS Fonts 5
@@ -1748,8 +1685,6 @@ impl Fonts for Helper {
         m
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn shape(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
         let used = self.adjusted(face, size);
@@ -1771,8 +1706,6 @@ impl Fonts for Helper {
         self.font_shape(face, used, text, before, after, rtl, script, &all, language)
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn glyph(&mut self, face: FaceId, size: i32, id: u32, x_fraction: i32) -> Option<GlyphMask> {
         let used = self.adjusted(face, size);
@@ -1804,8 +1737,6 @@ impl Fonts for Helper {
         out
     }
 
-    #[partial]
-    #[never_panics]
     #[unconfined]
     fn levels(&mut self, text: &[u32], rtl: bool) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();

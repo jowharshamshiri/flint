@@ -1,0 +1,295 @@
+//! The page as it is shown (docs/specification.md F10, F11): its boxes laid out in the viewport with its fonts and pictures,
+//! worked out when something asks for them, and its pixels.
+//!
+//! The page's host gives the codec helper's client (`fonts`); without it a page has no boxes, and its styles are measured
+//! without fonts. The helper's client waits for no job without an end (`wire::pipe`), so script that asks for a box waits no
+//! longer either.
+
+use crate::cssom;
+use crate::reflect::base;
+use crate::resources::{self, Decode};
+use crate::text as units;
+use crate::window::Window;
+use css::cascade;
+use css::computed::{FontMetrics, FontQuery};
+use css::sheet::Rule;
+use css::text::{self as csstext, Num};
+use dom::node::{Exception, NodeId};
+use font::face::{self, FaceRule, Source};
+use font::helper::Helper;
+use js::agent::{Agent, Completion};
+use layout::block;
+use layout::frag::Layout;
+use layout::text::CssMetrics;
+use layout::tree::{self, Tree, TreeError};
+use paint::build;
+use paint::display;
+use paint::orientation::{orientation, oriented};
+use paint::shade::Image;
+use paint::surface::Surface;
+use policy::url::{self, Url};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The page's boxes and where they are.
+#[derive(Drop)]
+pub struct Rendered {
+    pub tree: Tree,
+    pub layout: Layout,
+    /// The pictures the boxes show, by the numbers that the tree has for them.
+    shown: Vec<Vec<u8>>,
+    /// What they were made from: the count of the styles' changes and of the view's own.
+    styles: u64,
+    own: u64,
+}
+
+/// Why the page has no pixels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unshown {
+    /// It has more boxes than layout takes, or the picture is larger than a surface may be.
+    TooLarge,
+    /// The codec helper failed, or the page's host gave none.
+    Fonts,
+    /// A defect of the engine.
+    Defect,
+}
+
+#[derive(Drop)]
+pub struct View {
+    pub fonts: Option<Helper>,
+    /// The pictures that were decoded, each by its URL without a fragment.
+    pictures: HashMap<Vec<u8>, Image>,
+    /// The fonts that came, each by its URL.
+    files: HashMap<Vec<u8>, Vec<u8>>,
+    /// Counts what changed here: a picture or a font that came, or the viewport's size.
+    changes: u64,
+    /// The count of the sheets' changes and of the fonts that came when the faces were read.
+    faces: Option<(u64, usize)>,
+    rendered: Option<Rendered>,
+}
+
+impl View {
+    pub fn new() -> View {
+        View { fonts: None, pictures: HashMap::new(), files: HashMap::new(), changes: 0, faces: None, rendered: None }
+    }
+
+    /// The page's boxes as they were last worked out.
+    pub fn rendered(&self) -> Option<&Rendered> {
+        self.rendered.as_ref()
+    }
+
+    /// Notes that something which the boxes come from changed.
+    pub fn changed(&mut self) {
+        self.changes = self.changes.saturating_add(1);
+    }
+}
+
+/// The fonts' metrics as styles are computed with them: none for a page whose host gave no fonts.
+#[derive(Drop)]
+pub struct Measures<'a> {
+    pub fonts: Option<&'a mut Helper>,
+}
+
+impl<'a> FontMetrics for Measures<'a> {
+    fn ex_ch(&mut self, font: &FontQuery) -> Option<(Num, Num)> {
+        match &mut self.fonts {
+            Some(fonts) => CssMetrics { fonts: &mut **fonts }.ex_ch(font),
+            None => None,
+        }
+    }
+}
+
+/// The pictures of the page as its box tree asks for them.
+#[derive(Drop)]
+struct Shown<'a> {
+    pictures: &'a HashMap<Vec<u8>, Image>,
+    /// The images of its `img` elements, which choose among their sources.
+    images: &'a HashMap<NodeId, resources::Image>,
+    base: &'a Url,
+    urls: Vec<Vec<u8>>,
+}
+
+impl<'a> Shown<'a> {
+    fn number(&mut self, key: Vec<u8>) -> Option<(usize, i32, i32)> {
+        let picture = self.pictures.get(&key)?;
+        let (width, height) = (i32::try_from(picture.width).ok()?, i32::try_from(picture.height).ok()?);
+        let mut at: usize = 0;
+        for known in &self.urls {
+            if *known == key {
+                return Some((at, width, height));
+            }
+            at = at.saturating_add(1);
+        }
+        self.urls.push(key);
+        Some((at, width, height))
+    }
+}
+
+/// The key of the picture at a URL: the URL without its fragment.
+fn key_of(given: &[u8], base: Option<&Url>) -> Option<Vec<u8>> {
+    match url::parse(given, base) {
+        Ok(found) => Some(found.serialize(false)),
+        Err(_) => None,
+    }
+}
+
+impl<'a> tree::Images for Shown<'a> {
+    fn image(&mut self, element: NodeId, url: &[u32]) -> Option<(usize, i32, i32)> {
+        if let Some(key) = key_of(&units::utf8(&csstext::to_dom(url)), Some(self.base)) {
+            if let Some(found) = self.number(key) {
+                return Some(found);
+            }
+        }
+        // An `img` element may have chosen another of its sources than the box tree does.
+        let chosen = key_of(&units::utf8(&self.images.get(&element)?.url), None)?;
+        self.number(chosen)
+    }
+}
+
+/// Reads the page's `@font-face` rules again if they changed or a font came: the faces whose font has come are the fonts' from
+/// then on, and every style is computed again with them.
+#[unconfined]
+fn read_faces(host: &mut Window) -> Result<(), Exception> {
+    let now = (host.styles.sheet_changes, host.view.files.len());
+    if host.view.faces == Some(now) {
+        return Ok(());
+    }
+    host.view.faces = Some(now);
+    let mut rules: Vec<FaceRule> = Vec::new();
+    if let Some(computer) = &host.styles.computer {
+        for (source, rule) in &computer.styles.collect().font_faces {
+            let Some(sheet) = computer.styles.sheet_of(*source) else { continue };
+            let Some(Rule::FontFace { descriptors }) = sheet.rules.get(*rule) else { continue };
+            if let Some(read) = face::read(descriptors) {
+                rules.push(read);
+            }
+        }
+    }
+    let Some(fonts) = &mut host.view.fonts else { return Ok(()) };
+    fonts.end_page();
+    for rule in &rules {
+        for source in &rule.sources {
+            let added = match source {
+                // The page's sheets have their URLs whole (`cssom`).
+                Source::Url(written) => match host.view.files.get(&units::utf8(&csstext::to_dom(written))) {
+                    Some(bytes) => fonts.add_face(&rule.family, &rule.descriptors, bytes).is_ok(),
+                    None => false,
+                },
+                Source::Local(name) => fonts.alias_face(name, &rule.family, &rule.descriptors),
+            };
+            if added {
+                break;
+            }
+        }
+    }
+    if let Some(computer) = &mut host.styles.computer {
+        computer.invalidate();
+    }
+    host.view.changed();
+    Ok(())
+}
+
+/// Gives the page another viewport.
+pub fn resize(host: &mut Window, viewport: (u32, u32)) {
+    if host.viewport != viewport {
+        host.viewport = viewport;
+        host.styles.forget_computed();
+        host.view.changed();
+    }
+}
+
+/// Brings the page's boxes up to date.
+#[unconfined]
+pub fn update(host: &mut Window) -> Result<(), Unshown> {
+    if cssom::refresh(host).is_err() || read_faces(host).is_err() {
+        return Err(Unshown::Defect);
+    }
+    let (styles, own) = (host.styles.changes, host.view.changes);
+    if let Some(rendered) = &host.view.rendered {
+        if rendered.styles == styles && rendered.own == own {
+            return Ok(());
+        }
+    }
+    let document = host.nodes.document;
+    let Ok(base) = base(&host.nodes.dom, document, &host.url, &host.policies) else { return Err(Unshown::Defect) };
+    let (Some(computer), Some(fonts)) = (&mut host.styles.computer, &mut host.view.fonts) else { return Err(Unshown::Fonts) };
+    let mut shown = Shown { pictures: &host.view.pictures, images: &host.resources.images, base: &base, urls: Vec::new() };
+    let built = tree::build(&host.nodes.dom, document, computer, &mut shown, &mut CssMetrics { fonts: &mut *fonts });
+    let tree = match built {
+        Ok(tree) => tree,
+        Err(TreeError::TooLarge) => return Err(Unshown::TooLarge),
+        Err(TreeError::Dom(_)) => return Err(Unshown::Defect),
+    };
+    let (width, height) = host.viewport;
+    let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else { return Err(Unshown::TooLarge) };
+    let layout = block::layout(&tree, fonts, width, height);
+    if fonts.failure().is_some() {
+        return Err(Unshown::Fonts);
+    }
+    host.view.rendered = Some(Rendered { tree, layout, shown: shown.urls, styles, own });
+    Ok(())
+}
+
+/// The page's pixels: of its viewport, or of the whole page from its top.
+#[unconfined]
+pub fn picture(host: &mut Window, whole: bool) -> Result<Surface, Unshown> {
+    update(host)?;
+    let (width, height) = (host.viewport.0 as usize, host.viewport.1 as usize);
+    let (Some(rendered), Some(fonts)) = (&host.view.rendered, &mut host.view.fonts) else { return Err(Unshown::Fonts) };
+    let mut images: Vec<Image> = Vec::new();
+    for key in &rendered.shown {
+        match host.view.pictures.get(key) {
+            Some(image) => images.push(image.clone()),
+            None => return Err(Unshown::Defect),
+        }
+    }
+    let (list, canvas) = build::display_list(&rendered.tree, &rendered.layout, fonts, images);
+    if fonts.failure().is_some() {
+        return Err(Unshown::Fonts);
+    }
+    let page = rendered.layout.page;
+    let size = if whole { (pixels(page.x1), pixels(page.y1)) } else { (width, height) };
+    let Ok(mut surface) = Surface::new(size.0, size.1) else { return Err(Unshown::TooLarge) };
+    surface.clear(canvas);
+    match display::render(&list, &mut surface, 0, 0) {
+        Ok(()) => Ok(surface),
+        Err(_) => Err(Unshown::Defect),
+    }
+}
+
+/// How many device pixels a length in layout units reaches into.
+fn pixels(length: i32) -> usize {
+    if length <= 0 { 0 } else { (length as usize).saturating_add(63) / 64 }
+}
+
+/// Decodes a picture that came and gives the page its size.
+#[unconfined]
+pub fn decode(agent: &mut Agent<Window>, job: &Decode) -> Completion<()> {
+    let mut size: Option<(u32, u32)> = None;
+    if let Some(fonts) = &mut agent.host.view.fonts {
+        if let Ok((width, height, data)) = fonts.decode_image(job.mime, &job.bytes) {
+            let image = oriented(&Image { width, height, data }, orientation(&job.bytes));
+            size = match (u32::try_from(image.width), u32::try_from(image.height)) {
+                (Ok(width), Ok(height)) => Some((width, height)),
+                _ => None,
+            };
+            if let Some(key) = agent.host.resources.url_of(job.number).and_then(|url| key_of(&url, None)) {
+                agent.host.view.pictures.insert(key, image);
+                agent.host.view.changed();
+            }
+        }
+    }
+    resources::decoded(agent, job.number, size)
+}
+
+/// Takes the fonts that came, and decodes the pictures that did: the page's host calls this between the page's tasks.
+#[unconfined]
+pub fn take_loaded(agent: &mut Agent<Window>) -> Completion<()> {
+    for (url, bytes) in agent.host.resources.take_fonts() {
+        agent.host.view.files.insert(url, bytes);
+    }
+    for job in agent.host.resources.take_decodes() {
+        decode(agent, &job)?;
+    }
+    Ok(())
+}

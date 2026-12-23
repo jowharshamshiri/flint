@@ -1,0 +1,179 @@
+//! The worker's page: its document's agent, made when the supervisor gives the document, and one step of it at a time.
+
+use crate::{CODEC_JOBS, CODEC_REPLIES, NETWORK_REPLIES, NETWORK_REQUESTS};
+use font::helper::Helper;
+use js::agent::{Abrupt, Agent, Completion};
+use policy::url::Url;
+use std::vec::Vec;
+use transport::exchange::Header;
+use transport::route;
+use webapi::csp::{self, Delivery, Disposition};
+use webapi::headers::List;
+use webapi::line::Line;
+use webapi::net::{self, Net};
+use webapi::origin::{self, Origin};
+use webapi::referrer;
+use webapi::resources;
+use webapi::scripting;
+use webapi::storage;
+use webapi::view;
+use webapi::window::{Step, VIEWPORT, Window, step};
+use wire::errors::Code;
+
+/// How long the page may be left while it waits for the network, in milliseconds: an exchange that takes too long is given
+/// up.
+const NETWORK_MS: u32 = 1_000;
+
+/// The response that a document comes with.
+#[derive(Drop)]
+pub struct Head {
+    pub url: Url,
+    pub status: u16,
+    pub headers: Vec<Header>,
+}
+
+#[derive(Drop)]
+pub struct Page {
+    pub generation: u64,
+    pub viewport: (u32, u32),
+    pub agent: Option<Agent<Window>>,
+    /// Why the page ended, once it has: a limit that stopped it, or a defect.
+    pub ended: Option<Code>,
+}
+
+/// The policies that the headers give the document (Content Security Policy §2.2.2): each header's value is a list.
+fn policies(head: &Head) -> csp::List {
+    let mut out: Vec<csp::Policy> = Vec::new();
+    for header in &head.headers {
+        let disposition = if header.name.eq_ignore_ascii_case(b"content-security-policy") {
+            Disposition::Enforce
+        } else if header.name.eq_ignore_ascii_case(b"content-security-policy-report-only") {
+            Disposition::Report
+        } else {
+            continue;
+        };
+        for one in header.value.split(|&byte| byte == b',') {
+            let units: Vec<u16> = one.iter().map(|&byte| byte as u16).collect();
+            out.push(csp::parse(&units, Delivery::Header, disposition));
+        }
+    }
+    out.retain(|policy| policy.directives.len() > 0);
+    csp::List { policies: out, self_origin: Origin::of(&head.url) }
+}
+
+fn code_of(abrupt: Abrupt) -> Code {
+    match abrupt {
+        Abrupt::Fuel | Abrupt::Heap => Code::ResourceLimit,
+        Abrupt::Throw(_) | Abrupt::Defect => Code::Internal,
+    }
+}
+
+/// The agent of a document, before any of its bytes.
+#[unconfined]
+fn agent_of(head: &Head, given: csp::List, generation: u64, viewport: (u32, u32), start: &[u8]) -> Completion<Agent<Window>> {
+    let secure = origin::url_is_potentially_trustworthy(&head.url);
+    let mut agent = Window::page(head.url.clone(), given, secure)?;
+    let host = &mut agent.host;
+    host.status = head.status;
+    host.generation = generation;
+    host.viewport = viewport;
+    host.net = Net::new(generation);
+    host.line = Some(Line::to_broker(NETWORK_REQUESTS, NETWORK_REPLIES, generation));
+    host.view.fonts = Some(Helper::new(CODEC_JOBS, CODEC_REPLIES));
+    scripting::open(host, route::header(&head.headers, b"Content-Type"), start);
+    let mut headers = List::new();
+    let mut cookies: Vec<Vec<u8>> = Vec::new();
+    for header in &head.headers {
+        headers.append(&header.name, &header.value);
+        if header.name.eq_ignore_ascii_case(b"set-cookie") {
+            cookies.push(header.value.clone());
+        }
+    }
+    host.referrer_policy = referrer::of_headers(&headers);
+    host.last_modified = match route::header(&head.headers, b"Last-Modified") {
+        Some(date) => transport::cache::http_date(date),
+        None => None,
+    };
+    storage::document_cookies(&mut agent, &cookies)?;
+    Ok(agent)
+}
+
+impl Page {
+    pub fn new() -> Page {
+        Page { generation: 0, viewport: VIEWPORT, agent: None, ended: None }
+    }
+
+    /// Ends the page.
+    fn end(&mut self, abrupt: Abrupt) -> Code {
+        let code = code_of(abrupt);
+        self.agent = None;
+        self.ended = Some(code);
+        code
+    }
+
+    /// Makes the page of a document: `start` is the first of its bytes, which may say its encoding. The code says why a
+    /// document is none that the page shows.
+    #[unconfined]
+    pub fn open(&mut self, head: &Head, start: &[u8]) -> Result<(), Code> {
+        let given = policies(head);
+        for policy in &given.policies {
+            if csp::unimplemented(policy).is_some() {
+                return Err(Code::Unsupported);
+            }
+        }
+        match agent_of(head, given, self.generation, self.viewport, start) {
+            Ok(agent) => {
+                self.agent = Some(agent);
+                Ok(())
+            }
+            Err(abrupt) => Err(self.end(abrupt)),
+        }
+    }
+
+    /// Gives the page more of its document.
+    #[unconfined]
+    pub fn feed(&mut self, bytes: &[u8], eof: bool) -> Result<(), Code> {
+        let Some(agent) = &mut self.agent else { return Err(self.ended.unwrap_or(Code::NoDocument)) };
+        let fed = match scripting::feed(agent, bytes) {
+            Ok(()) => if eof { scripting::end(agent) } else { Ok(()) },
+            Err(abrupt) => Err(abrupt),
+        };
+        match fed {
+            Ok(()) => Ok(()),
+            Err(abrupt) => Err(self.end(abrupt)),
+        }
+    }
+
+    /// A step of the page's: how long it may be left alone after it, at most `longest` milliseconds.
+    #[unconfined]
+    pub fn step(&mut self, longest: u32) -> u32 {
+        let Some(agent) = &mut self.agent else { return longest };
+        match step_of(agent, longest) {
+            Ok(pause) => pause,
+            Err(abrupt) => {
+                self.end(abrupt);
+                longest
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn step_of(agent: &mut Agent<Window>, longest: u32) -> Completion<u32> {
+    if net::is_waiting(&agent.host.net) {
+        net::catch_up(agent)?;
+    }
+    view::take_loaded(agent)?;
+    let pause = match step(agent)? {
+        Step::Again | Step::Task(_) => return Ok(0),
+        // Rounded up, so that a timer is due when the wait ends.
+        Step::Wait(micros) => u32::try_from((micros / 1000).saturating_add(1)).unwrap_or(longest),
+        Step::Idle => longest,
+    };
+    // Where the page would be shown, what its styles use is fetched.
+    if resources::load_styles(agent)? {
+        return Ok(0);
+    }
+    let most = if net::is_waiting(&agent.host.net) && longest > NETWORK_MS { NETWORK_MS } else { longest };
+    Ok(if pause < most { pause } else { most })
+}

@@ -2,11 +2,10 @@
 //! ipc-v1.json). The launcher starts and ends them; the supervisor talks to each over its two FIFOs and checks
 //! every frame that it reads with `wire::ipc::Channel` before acting on it.
 
-use crate::os::{self, Fd, Read};
+use crate::os::{self, Fd, Read, Written};
 use std::vec::Vec;
 use wire::frame::Frames;
-use wire::errors::Code;
-use wire::ipc::{self, Channel, Control, Event, Frame, Role, Violation};
+use wire::ipc::{self, Channel, Control, Event, Frame, Role, Served, Violation};
 use wire::text::Text;
 
 /// How long the launcher may take to answer a control request.
@@ -98,14 +97,123 @@ impl Launcher {
     }
 }
 
+/// The supervisor's ends of a pair of FIFOs. What it writes waits in a queue while the other side does not read, so that no
+/// process that stopped reading stops the supervisor.
+pub struct Port {
+    input: Fd,
+    output: Fd,
+    frames: Frames,
+    queue: Vec<u8>,
+    /// How much of the queue was written.
+    sent: usize,
+    /// The descriptors are the launcher's gift for the whole run: they stay open for the next worker.
+    lent: bool,
+}
+
+impl Port {
+    /// Opens the FIFOs of `generation`.
+    #[unconfined]
+    fn open(generation: u64) -> Option<Port> {
+        let output = os::open_fifo(&fifo_name(generation, b"out"), false)?;
+        let Some(input) = os::open_fifo(&fifo_name(generation, b"in"), true) else {
+            os::close(output);
+            return None;
+        };
+        Some(Port { input, output, frames: Frames::new(), queue: Vec::new(), sent: 0, lent: false })
+    }
+
+    /// One of the worker's lines, which the launcher made: it is empty for each worker.
+    fn lent(reads: u32, writes: u32) -> Port {
+        Port { input: Fd { number: writes }, output: Fd { number: reads }, frames: Frames::new(), queue: Vec::new(), sent: 0, lent: true }
+    }
+
+    #[unconfined]
+    fn close(self) {
+        let Port { input, output, frames: _, queue: _, sent: _, lent } = self;
+        if lent {
+            let Fd { number: _ } = input;
+            let Fd { number: _ } = output;
+            return;
+        }
+        os::close(input);
+        os::close(output);
+    }
+
+    /// The descriptor to read from, and the one to write to.
+    pub fn reads(&self) -> u32 {
+        self.output.number
+    }
+
+    pub fn writes(&self) -> u32 {
+        self.input.number
+    }
+
+    /// How many bytes wait to be written.
+    pub fn backlog(&self) -> usize {
+        self.queue.len().saturating_sub(self.sent)
+    }
+
+    /// Writes a frame, or what the other side has room for: the rest waits for `flush`. False once the other side is gone.
+    #[unconfined]
+    pub fn send(&mut self, framed: &[u8]) -> bool {
+        self.queue.extend_from_slice(framed);
+        self.flush()
+    }
+
+    /// Writes what waits, as far as there is room.
+    #[unconfined]
+    pub fn flush(&mut self) -> bool {
+        while self.sent < self.queue.len() {
+            match os::write_some(self.input.number, &self.queue[self.sent..]) {
+                Written::Bytes(count) => self.sent = self.sent.saturating_add(count),
+                Written::Full => return true,
+                Written::Gone => return false,
+            }
+        }
+        self.queue = Vec::new();
+        self.sent = 0;
+        true
+    }
+
+    /// Reads what is there, once the descriptor is ready.
+    #[unconfined]
+    pub fn fill(&mut self) -> Result<(), Broken> {
+        let mut buffer = [0u8; 65536];
+        match os::read(self.output.number, &mut buffer) {
+            Read::Bytes(count) => {
+                if self.frames.push(&buffer[..count]) { Ok(()) } else { Err(Broken::Violation(Violation::Length)) }
+            }
+            Read::Nothing => Ok(()),
+            Read::End | Read::Failed => Err(Broken::Ended),
+        }
+    }
+
+    /// The next frame of those read.
+    pub fn next(&mut self) -> Result<Option<Frame>, Broken> {
+        match self.frames.next() {
+            Some(body) => match ipc::parse(body) {
+                Ok(frame) => Ok(Some(frame)),
+                Err(violation) => Err(Broken::Violation(violation)),
+            },
+            None => Ok(None),
+        }
+    }
+}
+
+/// A page worker's line to a helper by way of the supervisor.
+pub struct PageLine {
+    pub port: Port,
+    pub served: Served,
+}
+
 /// A child (a page worker, the network helper or the codec helper): its generation, its FIFOs and its channel's
 /// state.
 pub struct Child {
     pub generation: u64,
-    input: Fd,
-    output: Fd,
-    channel: Channel,
-    frames: Frames,
+    pub port: Port,
+    pub channel: Channel,
+    /// A page worker's lines to the network helper and to the codec helper.
+    pub lines: Option<(PageLine, PageLine)>,
 }
 
 fn fifo_name(generation: u64, end: &[u8]) -> Vec<u8> {
@@ -126,133 +234,78 @@ pub const CODEC_GENERATION: u64 = u64::MAX - 1;
 pub fn spawn(launcher: &mut Launcher, generation: u64, role: Role) -> Result<Child, Broken> {
     launcher.control(generation, Control::Spawn(role))?;
     // On a failure the launcher still holds the generation: end it.
-    let Some(output) = os::open_fifo(&fifo_name(generation, b"out"), false) else {
+    let Some(port) = Port::open(generation) else {
         let _ = launcher.control(generation, Control::Terminate);
         return Err(Broken::Ended);
     };
-    let Some(input) = os::open_fifo(&fifo_name(generation, b"in"), true) else {
-        os::close(output);
-        let _ = launcher.control(generation, Control::Terminate);
-        return Err(Broken::Ended);
+    let lines = if role == Role::Worker {
+        Some((
+            PageLine { port: Port::lent(os::PAGE_REQUESTS, os::PAGE_REPLIES), served: Served::new(Role::Network, generation) },
+            // The codec helper's frames have no generation: a page's client of it is the same as any other's.
+            PageLine { port: Port::lent(os::PAGE_JOBS, os::PAGE_JOB_REPLIES), served: Served::new(Role::Codec, 0) },
+        ))
+    } else {
+        None
     };
+    let channel_generation = if role == Role::Worker { generation } else { 0 };
+    let child = Child { generation, port, channel: Channel::new(role, channel_generation), lines };
     if let Err(broken) = launcher.control(generation, Control::Attached) {
-        os::close(output);
-        os::close(input);
-        let _ = launcher.control(generation, Control::Terminate);
+        let _ = terminate(launcher, child);
         return Err(broken);
     }
-    let channel_generation = if role == Role::Worker { generation } else { 0 };
-    Ok(Child {
-        generation,
-        input,
-        output,
-        channel: Channel::new(role, channel_generation),
-        frames: Frames::new(),
-    })
+    Ok(child)
 }
 
 /// Ends a child: the launcher kills and reaps it, and its FIFOs are closed.
 #[unconfined]
 pub fn terminate(launcher: &mut Launcher, child: Child) -> Result<(), Broken> {
-    let Child { generation, input, output, channel: _, frames: _ } = child;
-    os::close(input);
-    os::close(output);
+    let Child { generation, port, channel: _, lines } = child;
+    port.close();
+    if let Some((network, codec)) = lines {
+        let PageLine { port: network, served: _ } = network;
+        let PageLine { port: codec, served: _ } = codec;
+        network.close();
+        codec.close();
+    }
     launcher.control(generation, Control::Terminate)
 }
 
-/// What a request with a streamed reply came to: its reply's frame, the chunks' decoded bytes, and the code that
-/// its last chunk ended the stream with, if it ended in an error.
-#[derive(Drop)]
-pub struct Streamed {
-    pub reply: Frame,
-    pub body: Vec<u8>,
-    pub failed: Option<Code>,
-}
-
 impl Child {
-    /// The descriptor to watch for frames that the child sends unasked.
-    pub fn output_fd(&self) -> u32 {
-        self.output.number
+    /// Sends a request with `payload` (an object's JSON text): its id.
+    #[unconfined]
+    pub fn ask(&mut self, payload: &[u8]) -> Result<u64, Broken> {
+        let Some((id, framed)) = self.channel.request(payload) else { return Err(Broken::Violation(Violation::Id)) };
+        if self.port.send(&framed) { Ok(id) } else { Err(Broken::Ended) }
     }
 
-    /// Sends a request with `payload` (an object's JSON text) and waits until the deadline for its reply, and for
-    /// the chunks of a streamed one. Every frame that arrives meanwhile is checked; the reply's frame is returned.
+    /// Sends a request and waits until the deadline for its reply, which is not streamed, with no other request open: as a
+    /// helper starts, and in the self-test.
     #[unconfined]
     pub fn request(&mut self, payload: &[u8], deadline: u64) -> Result<Frame, Broken> {
-        let streamed = self.exchange(payload, deadline, 0)?;
-        Ok(streamed.reply)
-    }
-
-    /// As `request`, keeping up to `max_body` decoded bytes of the chunks; a stream longer than that breaks the
-    /// protocol, as the child was told the limit.
-    #[unconfined]
-    pub fn exchange(&mut self, payload: &[u8], deadline: u64, max_body: usize) -> Result<Streamed, Broken> {
-        let Some((id, framed)) = self.channel.request(payload) else { return Err(Broken::Violation(Violation::Id)) };
-        if !os::write_all(self.input.number, &framed, deadline) {
-            return if os::remaining(deadline) == 0 { Err(Broken::Timeout) } else { Err(Broken::Ended) };
-        }
-        let mut reply: Option<Frame> = None;
-        let mut body: Vec<u8> = Vec::new();
+        let id = self.ask(payload)?;
         loop {
-            let frame = next_frame(self.output.number, &mut self.frames, deadline)?;
-            match self.channel.receive(&frame) {
-                Ok(Event::Reply { id: replied, ok: _, streamed }) => {
-                    if replied != id || reply.is_some() {
-                        return Err(Broken::Violation(Violation::Id));
+            if let Some(frame) = self.port.next()? {
+                return match self.channel.receive(&frame) {
+                    Ok(Event::Reply { id: replied, ok: _, streamed: false }) => {
+                        if replied == id { Ok(frame) } else { Err(Broken::Violation(Violation::Id)) }
                     }
-                    if !streamed {
-                        return Ok(Streamed { reply: frame, body, failed: None });
-                    }
-                    reply = Some(frame);
-                }
-                Ok(Event::Chunk { id: chunked, length: _, eof, failed }) => {
-                    if chunked != id {
-                        return Err(Broken::Violation(Violation::Id));
-                    }
-                    let Some(bytes) = transport::exchange::chunk_bytes(&frame) else {
-                        return Err(Broken::Violation(Violation::Malformed));
-                    };
-                    if body.len().saturating_add(bytes.len()) > max_body {
-                        return Err(Broken::Violation(Violation::Budget));
-                    }
-                    body.extend_from_slice(&bytes);
-                    if eof {
-                        let failed = if failed { transport::exchange::failure(&frame) } else { None };
-                        return match reply {
-                            Some(frame) => Ok(Streamed { reply: frame, body, failed }),
-                            None => Err(Broken::Violation(Violation::Id)),
-                        };
-                    }
-                }
-                Ok(Event::Fatal { code: _ }) => return Err(Broken::Ended),
-                Err(violation) => return Err(Broken::Violation(violation)),
+                    Ok(Event::Fatal { code: _ }) => Err(Broken::Ended),
+                    Ok(_) => Err(Broken::Violation(Violation::Id)),
+                    Err(violation) => Err(Broken::Violation(violation)),
+                };
             }
-        }
-    }
-
-    /// Checks what the child sent unasked, when its output is ready and no request is open. Anything it sends
-    /// then is a violation, a fatal report, or the end of its channel; Ok if there was nothing whole to read.
-    #[unconfined]
-    pub fn unasked(&mut self) -> Result<(), Broken> {
-        let mut buffer = [0u8; 65536];
-        match os::read(self.output.number, &mut buffer) {
-            Read::Bytes(count) => {
-                if !self.frames.push(&buffer[..count]) {
-                    return Err(Broken::Violation(Violation::Length));
-                }
+            let left = os::remaining(deadline);
+            let writing = if self.port.backlog() > 0 { os::POLLOUT } else { 0 };
+            let (readable, writable) = os::poll_two(self.port.reads(), os::POLLIN, self.port.writes(), writing, left);
+            if readable == 0 && writable == 0 {
+                return Err(Broken::Timeout);
             }
-            Read::Nothing => {}
-            Read::End | Read::Failed => return Err(Broken::Ended),
-        }
-        let Some(body) = self.frames.next() else { return Ok(()) };
-        let frame = match ipc::parse(body) {
-            Ok(frame) => frame,
-            Err(violation) => return Err(Broken::Violation(violation)),
-        };
-        match self.channel.receive(&frame) {
-            Ok(Event::Fatal { code: _ }) => Err(Broken::Ended),
-            Ok(_) => Err(Broken::Violation(Violation::Id)),
-            Err(violation) => Err(Broken::Violation(violation)),
+            if writable != 0 && !self.port.flush() {
+                return Err(Broken::Ended);
+            }
+            if readable != 0 {
+                self.port.fill()?;
+            }
         }
     }
 }

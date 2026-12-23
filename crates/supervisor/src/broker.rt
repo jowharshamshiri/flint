@@ -4,7 +4,8 @@
 //! others; its cookies come from the jar and its response's go into it; and each redirect is authorized again
 //! before it is requested, at most ten in a chain. The helper decides nothing, and every reply of it is checked.
 
-use crate::child::{self, Broken, Child, Launcher};
+use crate::child::Broken;
+use crate::hub::{Awaited, Hub};
 use crate::os;
 use policy::allow::Allowlist;
 use policy::host::Host;
@@ -15,7 +16,7 @@ use std::vec::Vec;
 use transport::exchange::{self, Destination, Fetch, Header, Method};
 use transport::route::{self, Route};
 use wire::errors::Code;
-use wire::ipc::{Role, Violation};
+use wire::ipc::Violation;
 
 /// The network helper's generation, for the launcher's names: no document ever has it.
 pub const NETWORK_GENERATION: u64 = u64::MAX;
@@ -38,45 +39,27 @@ pub enum Failure {
 pub struct Fetched {
     pub url: Url,
     pub status: u16,
+    pub headers: Vec<Header>,
     pub body: Vec<u8>,
 }
 
+/// What decides about requests: the allowlist and the cookie jar.
+#[derive(Drop)]
 pub struct Broker {
-    /// The network helper; none after it broke, until `restart`.
-    network: Option<Child>,
-    allow: Allowlist,
+    pub allow: Allowlist,
     /// The allowed origins, serialized, as snapshots check them.
     pub allowed: Vec<Vec<u8>>,
     pub jar: Jar,
 }
 
-/// Starts a network helper and gives it its trust roots.
-#[unconfined]
-fn helper(launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -> Result<Child, Broken> {
-    let mut network = child::spawn(launcher, NETWORK_GENERATION, Role::Network)?;
-    let reply = match network.request(&exchange::trust_payload(ca_bundle), deadline) {
-        Ok(reply) => reply,
-        Err(broken) => {
-            let _ = child::terminate(launcher, network);
-            return Err(broken);
+impl Broker {
+    pub fn new(allowed: Vec<Vec<u8>>) -> Broker {
+        let mut allow = Allowlist::new();
+        for origin in allowed.as_slice() {
+            allow.add(origin.as_slice());
         }
-    };
-    if exchange::failure(&reply).is_some() {
-        let _ = child::terminate(launcher, network);
-        return Err(Broken::Refused);
+        Broker { allow, allowed, jar: Jar::new() }
     }
-    Ok(network)
-}
-
-/// Starts the broker: its network helper, and an allowlist of `allowed`.
-#[unconfined]
-pub fn start(launcher: &mut Launcher, allowed: Vec<Vec<u8>>, ca_bundle: &[u8], deadline: u64) -> Result<Broker, Broken> {
-    let network = helper(launcher, ca_bundle, deadline)?;
-    let mut allow = Allowlist::new();
-    for origin in allowed.as_slice() {
-        allow.add(origin.as_slice());
-    }
-    Ok(Broker { network: Some(network), allow, allowed, jar: Jar::new() })
 }
 
 fn owned(bytes: &[u8]) -> Vec<u8> {
@@ -85,46 +68,7 @@ fn owned(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-impl Broker {
-    /// Ends the network helper.
-    #[unconfined]
-    pub fn stop(self, launcher: &mut Launcher) -> bool {
-        let Broker { network, allow: _, allowed: _, jar: _ } = self;
-        match network {
-            Some(network) => child::terminate(launcher, network).is_ok(),
-            None => true,
-        }
-    }
-
-    /// Ends the network helper, if it is still there, and starts another, which takes the trust roots again. The
-    /// jar and the allowlist stay.
-    #[unconfined]
-    pub fn restart(&mut self, launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -> bool {
-        if let Some(old) = self.network.take() {
-            if child::terminate(launcher, old).is_err() {
-                return false;
-            }
-        }
-        match helper(launcher, ca_bundle, deadline) {
-            Ok(network) => {
-                // `take` above left none; were one there, it would be ended too.
-                if let Some(stray) = self.network.replace(network) {
-                    let _ = child::terminate(launcher, stray);
-                }
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// The network helper. A request that breaks the helper's protocol takes it away (the caller restarts it).
-    fn helper(&mut self) -> Result<&mut Child, Failure> {
-        match self.network.as_mut() {
-            Some(network) => Ok(network),
-            None => Err(Failure::Broken(Broken::Ended)),
-        }
-    }
-
+impl Hub {
     /// The addresses that `url`'s host may be reached at: the literal address itself, or every address that
     /// resolving the domain gives, each one permitted (§12 S02).
     #[unconfined]
@@ -137,8 +81,9 @@ impl Broker {
                 one
             }
             Some(Route::Resolve(name)) => {
-                let reply = match self.helper()?.request(&exchange::resolve_payload(name.as_slice()), deadline) {
-                    Ok(reply) => reply,
+                let reply = match self.ask_network(&exchange::resolve_payload(name.as_slice()), 0, deadline) {
+                    Ok(Awaited { reply: Some(reply), .. }) => reply,
+                    Ok(_) => return Err(Failure::Broken(Broken::Violation(Violation::Malformed))),
                     Err(broken) => return Err(Failure::Broken(broken)),
                 };
                 if let Some(code) = exchange::failure(&reply) {
@@ -170,7 +115,7 @@ impl Broker {
         // chain cross-site, for SameSite cookies.
         let mut chain_same_site = true;
         loop {
-            if let Err(denial) = self.allow.authorize(&current) {
+            if let Err(denial) = self.broker.allow.authorize(&current) {
                 return Err(Failure::Denied(denial.message()));
             }
             let addresses = self.addresses(&current, deadline)?;
@@ -179,7 +124,7 @@ impl Broker {
             let mut headers: Vec<Header> = Vec::new();
             headers.push(Header { name: owned(b"User-Agent"), value: owned(exchange::USER_AGENT) });
             headers.push(Header { name: owned(b"Accept"), value: owned(ACCEPT_DOCUMENT) });
-            let cookies = self.jar.header(&current, now, context);
+            let cookies = self.broker.jar.header(&current, now, context);
             if cookies.len() > 0 {
                 headers.push(Header { name: owned(b"Cookie"), value: cookies });
             }
@@ -195,16 +140,18 @@ impl Broker {
                 deadline_ms: deadline,
                 addresses,
                 max_body: exchange::MAX_BODY_BYTES,
+                credentials: false,
             };
             let payload = exchange::fetch_payload(&fetch);
-            let streamed = match self.helper()?.exchange(&payload, deadline, exchange::MAX_BODY_BYTES as usize) {
+            let streamed = match self.ask_network(&payload, exchange::MAX_BODY_BYTES as usize, deadline) {
                 Ok(streamed) => streamed,
                 Err(broken) => return Err(Failure::Broken(broken)),
             };
-            if let Some(code) = exchange::failure(&streamed.reply) {
+            let Some(reply) = &streamed.reply else { return Err(Failure::Broken(Broken::Violation(Violation::Malformed))) };
+            if let Some(code) = exchange::failure(reply) {
                 return Err(Failure::Failed(code, b"the request failed"));
             }
-            let response = match exchange::response(&streamed.reply) {
+            let response = match exchange::response(reply) {
                 Ok(response) => response,
                 Err(exchange::Unbelievable::Headers) => {
                     return Err(Failure::Failed(Code::ResourceLimit, b"the response's headers exceed 64 KiB"));
@@ -219,15 +166,15 @@ impl Broker {
             // Its cookies are stored even if it redirects.
             for header in response.headers.as_slice() {
                 if route::same_name(header.name.as_slice(), b"set-cookie") {
-                    let _ = self.jar.set(&current, header.value.as_slice(), now, context);
+                    let _ = self.broker.jar.set(&current, header.value.as_slice(), now, context);
                 }
             }
             let location = route::header(response.headers.as_slice(), b"location");
             let Some(target) = location else {
-                return Ok(Fetched { url: current, status: response.status, body: streamed.body });
+                return Ok(Fetched { url: current, status: response.status, headers: response.headers, body: streamed.body });
             };
             if !route::is_redirect(response.status) {
-                return Ok(Fetched { url: current, status: response.status, body: streamed.body });
+                return Ok(Fetched { url: current, status: response.status, headers: response.headers, body: streamed.body });
             }
             if redirects >= route::MAX_REDIRECTS {
                 return Err(Failure::Failed(Code::NetworkError, b"the navigation was redirected more than 10 times"));
