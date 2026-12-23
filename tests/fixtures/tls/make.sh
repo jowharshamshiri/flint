@@ -7,6 +7,7 @@
 #   ca.pem, ca.key               the fixture CA, which tests give flint as its caBundle
 #   server.pem, server.key       127.0.0.1, ::1 and localhost, signed by the CA
 #   wrong-host.pem, .key         wrong-host.invalid only, signed by the CA: a host mismatch for 127.0.0.1
+#   sites.pem, sites.key         two sites by name, and the names under the first (tests/page/samesite_test.py), signed by the CA
 #   untrusted.pem, .key          127.0.0.1, ::1 and localhost, self-signed: a chain flint does not trust
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -23,6 +24,7 @@ leaf() {
 }
 leaf server 127.0.0.1 "IP:127.0.0.1,IP:::1,DNS:localhost"
 leaf wrong-host wrong-host.invalid "DNS:wrong-host.invalid"
+leaf sites web-platform.test "DNS:web-platform.test,DNS:*.web-platform.test,DNS:not-web-platform.test"
 openssl req -x509 "${ec[@]}" -keyout untrusted.key -out untrusted.pem -days "$days" -subj "/CN=127.0.0.1" \
   -addext "subjectAltName=IP:127.0.0.1,IP:::1,DNS:localhost" -addext "basicConstraints=CA:FALSE"
 rm -f ca.srl

@@ -213,7 +213,7 @@ its kind, its generation, and an id that is one more than the last. The supervis
 
 | The page asks | The supervisor |
 |---|---|
-| for a fetch, `{"fetch":{...},"credentials":BOOL}` with no addresses | ends the worker unless `sourceOrigin` is its document's; refuses a URL that the allowlist or S02 does not permit (`POLICY_DENIED`); resolves the host, whose addresses it uses again for 60 s and checks each time; takes out any `Cookie` header and, with credentials, puts in the session's cookies; and passes on the answer, whose `Set-Cookie` it stores |
+| for a fetch, `{"fetch":{...},"credentials":BOOL,"crossed":BOOL}` with no addresses | ends the worker unless `sourceOrigin` is its document's; refuses a URL that the allowlist or S02 does not permit (`POLICY_DENIED`); resolves the host, whose addresses it uses again for 60 s and checks each time; takes out any `Cookie` header and, with credentials, puts in the session's cookies, those of a cross-site request alone where `crossed` says that a redirect to it came by way of another site; and passes on the answer, whose `Set-Cookie` it stores |
 | to cancel a fetch | tells the network helper, whose last frame of it still goes to the page |
 | for a codec job, any but `selfTest` | passes it to a codec helper of the page's own, which it starts for the first job and ends with the worker |
 

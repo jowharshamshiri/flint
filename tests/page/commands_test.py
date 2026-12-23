@@ -57,10 +57,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Flint:
-    def __init__(self, launcher, origins, folder, timeout=5000):
+    def __init__(self, launcher, origins, folder, timeout=5000, more=None):
         config = os.path.join(folder, "flint.json")
         with open(config, "w", encoding="utf-8") as out:
-            json.dump({"version": 1, "allowOrigins": origins, "timeoutMs": timeout}, out)
+            json.dump({"version": 1, "allowOrigins": origins, "timeoutMs": timeout, **(more or {})}, out)
         self.process = subprocess.Popen([launcher, "run", "--config", config], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={})
         self.ready = json.loads(self.process.stdout.readline())
