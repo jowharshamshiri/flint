@@ -108,6 +108,11 @@ def motion(page):
                                        ["t", "transitionend", "width", 200, True, "TransitionEvent"]]], "a transition goes from the old value to the new, and tells")
     page.same("""async () => { $('a').className = 'on'; const o = getComputedStyle($('a')).opacity; await ends('animationend'); return [o, getComputedStyle($('a')).opacity, seen.splice(0).map(e => e.slice(0, 4))]; }""",
               ["0", "0.5", [["a", "animationstart", "go", 0], ["a", "animationend", "go", 150]]], "an animation starts with its keyframes, and ends")
+    page.same("""async () => { const a = $('b'), rest = ms => new Promise(done => setTimeout(done, ms)), width = () => Math.round(parseFloat(getComputedStyle(a).width));
+        document.styleSheets[0].insertRule('@keyframes wide { from { width: 100px } to { width: 1100px } }', 0); a.style.animation = 'wide 1s -500ms linear paused'; const held = [width()]; await rest(80); held.push(width());
+        a.style.animationPlayState = 'running'; await rest(120); a.style.animationPlayState = 'paused'; const on = width(); await rest(80); const still = width() === on;
+        a.style.animationPlayState = 'running'; await ends('animationend'); a.style.animation = ''; document.styleSheets[0].deleteRule(0); return [held, on > 650 && on < 1000, still, seen.splice(0).map(e => e[1])]; }""",
+              [[600, 600], True, True, ["animationstart", "animationend"]], "a paused animation holds, and goes on from there")
     page.same("""async () => { $('b').className = 'on'; await ends('animationend'); return seen.splice(0).map(e => e.slice(1, 4)); }""",
               [["animationstart", "twice", 0], ["animationiteration", "twice", 60], ["animationend", "twice", 120]], "each iteration is told of")
     page.same("""async () => { $('n').style.display = 'none'; getComputedStyle($('n')).width; $('n').style.display = ''; $('n').style.width = '90px'; const w = getComputedStyle($('n')).width;
