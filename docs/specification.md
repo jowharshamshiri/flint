@@ -130,6 +130,8 @@ flint/
   MODULE.bazel                 # pinned Rattle module/toolchain integration
   BUILD.bazel
   deps.lock                    # source/revision, digest, license, build flags
+  THIRD-PARTY-NOTICES.md       # outside code and data that files here derive from
+  licenses/                    # their license texts
   toolchain/rattle/            # vendored upstream + reviewed patch history
   crates/
     wire/                      # JSON, framing, value schemas, error enums

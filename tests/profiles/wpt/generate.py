@@ -1270,6 +1270,7 @@ def generate(wpt, rules, rules_name, rules_dir):
         "profile": rules["profile"],
         "suite": rules["suite"],
         "commit": rules["commit"],
+        "notice": "Derived from web-platform-tests (BSD-3-Clause): licenses/web-platform-tests.txt.",
         "generated_by": "tests/profiles/wpt/generate.py from tests/profiles/wpt/" + rules_name,
         "scope": rules["scope"],
         "gates": gates,

@@ -278,6 +278,8 @@ def main(unicode_data_file, special_casing_file, derived_core, normalization):
     classes_by_range = class_ranges(classes)
 
     print(
+        "// Derived from the Unicode Character Database (Unicode-3.0): licenses/unicode.txt.\n"
+        "\n"
         "//! Unicode 17.0.0 data of the JavaScript engine's String case mapping and normalization, written by\n"
         "//! crates/js/string/tables/generate.py from deps.lock's unicode17-* files: do not edit.\n"
         "//! //crates/js/string:tables_test checks that it is what they generate.\n"

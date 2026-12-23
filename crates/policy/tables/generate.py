@@ -167,6 +167,8 @@ def main():
     property_runs = ranges(packed)
     combining_runs = ranges(combining)
 
+    print("// Derived from the Unicode Character Database (Unicode-3.0): licenses/unicode.txt.")
+    print("")
     print("//! Unicode 18.0.0 data for UTS #46 (crates/policy/src/idna.rt), written by crates/policy/tables/generate.py")
     print("//! from deps.lock's unicode-* files: do not edit. //crates/policy:unicode_tables_test checks that it is")
     print("//! what they generate.")

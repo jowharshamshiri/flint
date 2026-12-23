@@ -63,6 +63,12 @@ def main():
         raise SystemExit(f"the list needs {len(chunks)} chunks of names; raise CHUNKS here and in site.rt")
     while len(chunks) < CHUNKS:
         chunks.append([])
+    print("// Derived from the Public Suffix List (MPL-2.0): licenses/public-suffix-list.txt.")
+    print("//")
+    print("// This Source Code Form is subject to the terms of the Mozilla Public")
+    print("// License, v. 2.0. If a copy of the MPL was not distributed with this")
+    print("// file, You can obtain one at https://mozilla.org/MPL/2.0/.")
+    print("")
     print("//! The Public Suffix List's rules (deps.lock: public-suffix-list), written by crates/session/tables/generate.py:")
     print("//! do not edit. //crates/session:suffix_tables_test checks that it is what the locked list generates.")
     print("//!")

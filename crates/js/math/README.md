@@ -26,7 +26,8 @@ keeps it, kept to less than one unit in the last place, on integer operations ov
 `MaybeNan` doubles, whose operations have no precondition. log2 and log10 are msun's, which add the exponent in extra
 precision so that log2(2^k) = k and log10(10^k) = k. Beyond 2^20·π/2, an angle is reduced by π/2 exactly on
 integers, from 192 bits of 2/π, where fdlibm's `__kernel_rem_pio2` works in 24-bit chunks of doubles. Special
-values follow ECMA-262's clauses first, ahead of the algorithm.
+values follow ECMA-262's clauses first, ahead of the algorithm. The product by a power of two is musl's `scalbn`. The
+notices of fdlibm and musl are at the head of each ported file and in `licenses/`.
 
 ## Proof and tests
 

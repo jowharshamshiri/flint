@@ -102,6 +102,8 @@ def main(unicode_data, derived_core):
         classes[code] = bits
     starts, values = ranges(classes)
     print(
+        "// Derived from the Unicode Character Database (Unicode-3.0): licenses/unicode.txt.\n"
+        "\n"
         "//! Unicode 17.0.0 data of the JavaScript engine, written by crates/js/unicode/tables/generate.py from\n"
         "//! deps.lock's unicode17-* files: do not edit. //crates/js/unicode:tables_test checks that it is what they\n"
         "//! generate.\n"

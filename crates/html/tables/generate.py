@@ -60,6 +60,9 @@ def main(path):
     starts.append(at)
     longest = max(len(n) for n, _ in found)
     out = [
+        "// Derived from web-platform-tests (BSD-3-Clause): licenses/web-platform-tests.txt.",
+        "// Derived from the WHATWG standards (BSD-3-Clause): licenses/whatwg.txt.",
+        "",
         "//! The named character references of the HTML Standard, written by crates/html/tables/generate.py from",
         "//! deps.lock's WPT snapshot (html/syntax/parsing/named-character-references-data.js): do not edit.",
         "//! //crates/html:entity_tables_test checks that it is what that file generates.",

@@ -128,6 +128,8 @@ def main():
             packed.append(value)
 
     out = sys.stdout
+    out.write("// Derived from the Unicode Character Database (Unicode-3.0): licenses/unicode.txt.\n")
+    out.write("\n")
     out.write("//! Unicode 18.0.0's line breaking properties (UAX #14), written by crates/font/tables/generate.py from\n")
     out.write("//! deps.lock's unicode-line-break, unicode-east-asian-width, unicode-emoji-data and unicode-data files: do\n")
     out.write("//! not edit. //crates/font:unicode_tables_test checks that it is what they generate.\n")
