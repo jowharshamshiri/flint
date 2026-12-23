@@ -13,7 +13,8 @@
 //
 //   selfTest {}                                   → selfTest, what the helper sees of its isolation (--self-test)
 //   decodeImage {mime, bytes}                     → image, a PNG or JPEG as premultiplied sRGB RGBA8, streamed
-//   encodePng {width, height, bytes}              → png, premultiplied RGBA8 as a PNG, streamed
+//   encodePng {width, height, bytes}              → rows, while rows of the picture are to come in jobs after it, then png,
+//                                                   premultiplied RGBA8 as a PNG, streamed
 //   loadFont {bytes}                              → font, a TrueType, OpenType or WOFF2 font's fontId
 //   unloadFont {fontId}                           → font, forgetting a loaded font
 //   fontMetrics {fontId, size, variations}        → metrics, the font's metrics at a size
@@ -666,14 +667,22 @@ static void png_to_memory(png_structp png, png_bytep data, size_t count) {
 
 static void png_flush_nothing(png_structp png) { (void)png; }
 
-static void serve_encode_png(uint64_t id, const struct json *job) {
-  static const char *const names[] = {"width", "height", "bytes", NULL};
-  only(job, names, "encodePng");
-  uint64_t width = natural(job, "width", 1, 1920), height = natural(job, "height", 1, 4096);
-  size_t length;
-  unsigned char *pixels = bytes_of(job, "bytes", (size_t)(width * height * 4), &length);
-  if (pixels == NULL || length != width * height * 4) malformed("encodePng's bytes are not width × height × 4");
-  // PNG takes straight alpha; an opaque pixel is the same either way.
+// The picture that encodePng is being given, its rows in jobs one after another: libpng writes each as it comes. None while png is NULL.
+static struct {
+  png_structp png;
+  png_infop info;
+  struct png_sink sink;
+  uint64_t width, height, given;
+} picture;
+
+static void drop_picture(void) {
+  png_destroy_write_struct(&picture.png, &picture.info);
+  free(picture.sink.bytes);
+  memset(&picture, 0, sizeof picture);
+}
+
+// PNG takes straight alpha; an opaque pixel is the same either way.
+static void straighten(unsigned char *pixels, size_t length) {
   for (size_t i = 0; i < length; i += 4) {
     unsigned a = pixels[i + 3];
     if (a == 255) continue;
@@ -683,45 +692,63 @@ static void serve_encode_png(uint64_t id, const struct json *job) {
       pixels[i + (size_t)c] = a == 0 ? 0 : (uint8_t)((v * 255 + a / 2) / a);
     }
   }
-  // One pass, at zlib's fastest level with the Sub filter: page content is flat, and the PNG stays lossless.
-  // The sink changes after setjmp, so it lives on the heap behind a pointer that does not.
-  struct png_sink *volatile sink = calloc(1, sizeof(struct png_sink));
-  if (sink == NULL) quit(4, "out of memory");
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_quiet);
-  if (png == NULL) quit(4, "out of memory");
-  png_infop info = png_create_info_struct(png);
-  if (info == NULL) quit(4, "out of memory");
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_write_struct(&png, &info);
+}
+
+static void serve_encode_png(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"width", "height", "bytes", NULL};
+  only(job, names, "encodePng");
+  uint64_t width = natural(job, "width", 1, 1920), height = natural(job, "height", 1, 4096);
+  if (picture.png != NULL && (width != picture.width || height != picture.height)) malformed("encodePng's rows are of another picture");
+  size_t length;
+  unsigned char *volatile pixels = bytes_of(job, "bytes", (size_t)((height - picture.given) * width * 4), &length);
+  if (pixels == NULL || length == 0 || length % (width * 4) != 0) malformed("encodePng's bytes are not rows that the picture has left");
+  straighten(pixels, length);
+  bool begins = picture.png == NULL;
+  if (begins) {
+    picture.width = width;
+    picture.height = height;
+    picture.png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_quiet);
+    if (picture.png == NULL) quit(4, "out of memory");
+    picture.info = png_create_info_struct(picture.png);
+    if (picture.info == NULL) quit(4, "out of memory");
+  }
+  if (setjmp(png_jmpbuf(picture.png))) {
+    drop_picture();
     free(pixels);
-    free(sink->bytes);
-    free(sink);
     send_error(id, "INTERNAL", "libpng could not encode the image");
     return;
   }
-  png_set_write_fn(png, sink, png_to_memory, png_flush_nothing);
-  png_set_compression_level(png, 1);
-  png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
-  png_set_IHDR(png, info, (png_uint_32)width, (png_uint_32)height, 8, PNG_COLOR_TYPE_RGB_ALPHA, PNG_INTERLACE_NONE,
-               PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
-  png_write_info(png, info);
-  for (uint64_t y = 0; y < height; y++) png_write_row(png, pixels + (size_t)(y * width * 4));
-  png_write_end(png, info);
-  png_destroy_write_struct(&png, &info);
+  if (begins) {
+    // One pass, at zlib's fastest level with the Sub filter: page content is flat, and the PNG stays lossless.
+    png_set_write_fn(picture.png, &picture.sink, png_to_memory, png_flush_nothing);
+    png_set_compression_level(picture.png, 1);
+    png_set_filter(picture.png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
+    png_set_IHDR(picture.png, picture.info, (png_uint_32)width, (png_uint_32)height, 8, PNG_COLOR_TYPE_RGB_ALPHA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+    png_write_info(picture.png, picture.info);
+  }
+  for (size_t at = 0; at < length; at += (size_t)width * 4) png_write_row(picture.png, pixels + at);
+  picture.given += length / (width * 4);
+  bool whole = picture.given == height;
+  if (whole) png_write_end(picture.png, picture.info);
   free(pixels);
-  if (sink->over) {
-    free(sink->bytes);
-    free(sink);
+  struct text r = {0};
+  if (!whole) {
+    puts_text(&r, "\"rows\":{}");
+    send_result(id, false, &r);
+    free(r.bytes);
+    return;
+  }
+  if (picture.sink.over) {
+    drop_picture();
     send_error(id, "RESOURCE_LIMIT", "the PNG would be more than 32 MiB");
     return;
   }
-  struct text r = {0};
   puts_text(&r, "\"png\":{}");
   send_result(id, true, &r);
   free(r.bytes);
-  send_chunks(id, sink->bytes, sink->length);
-  free(sink->bytes);
-  free(sink);
+  send_chunks(id, picture.sink.bytes, picture.sink.length);
+  drop_picture();
 }
 
 // ---------------------------------------------------------------------------------------------------------------

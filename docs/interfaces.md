@@ -251,7 +251,7 @@ and bold), and loaded fonts take the next ids.
 |---|---|
 | `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","openPasswd","openWrite","socket","exec","fonts"}` |
 | `{"decodeImage":{"mime","bytes"}}` (PNG or JPEG) | `image`: `{"width","height","stride"}`, streamed: premultiplied RGBA8 |
-| `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `png`: `{}`, streamed: the PNG, lossless, written in one pass at zlib's fastest level with the Sub filter; `RESOURCE_LIMIT` past 32 MiB |
+| `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `rows`: `{}`, while rows of the picture are to come: `bytes` is its next whole rows, and one that does not fit a frame comes in several jobs. With the last, `png`: `{}`, streamed: the PNG, lossless, written at zlib's fastest level with the Sub filter; `RESOURCE_LIMIT` past 32 MiB |
 | `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
 | `{"unloadFont":{"fontId"}}` | `font`: `{"fontId"}` |
 | `{"fontMetrics":{"fontId","size","variations"}}` | `metrics`: ascent, descent, line gap, x-height, cap height, the advances of "0" and " ", underline and strikeout position and thickness |

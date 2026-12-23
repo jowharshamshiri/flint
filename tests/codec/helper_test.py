@@ -388,6 +388,12 @@ def main():
     width, height, back = png_rgba(encoded)
     check((width, height) == (1280, 720) and premultiplied(back) == noise,
           "encodePng 1280x720 noise: its pixels, premultiplied, are the input")
+    # A picture whose rows come in several jobs is the one that comes in one; the next begins anew.
+    row = 1280 * 4
+    parts = [noise[:row], noise[row:500 * row], noise[500 * row:]]
+    answers = [helper.job({"encodePng": {"width": 1280, "height": 720, "bytes": b64(part)}}) for part in parts]
+    check([list(result) for result, _ in answers] == [["rows"], ["rows"], ["png"]] and answers[2][1] == encoded, "encodePng of rows in three jobs: the same PNG")
+    check(helper.job({"encodePng": {"width": 1280, "height": 720, "bytes": b64(noise)}})[1] == encoded, "encodePng after it: the same again")
 
     # Fonts. Ahem, loaded from TrueType: every glyph is a square of 1 em, ascent 0.8 em, descent 0.2 em.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/Ahem.ttf"))}})
@@ -583,8 +589,8 @@ def main():
     # closing quote among them. The feature tag below is four characters, a quote, a backslash, "a" and a backslash.
     helper = Helper(helper_path, fonts)
     helper.send_raw(b'{"v":1,"kind":"renderJob","id":"\\u0031","generation":"0","payload":{"shapeText":'
-                    b'{"fontId":"0","size":1024,"codePoints":[65],"direction":"ltr","language":"e\\u006e",'
-                    b'"features":[{"tag":"\\"\\\\a\\\\","value":1}]}}}')
+                    b'{"fontId":"0","size":1024,"codePoints":[65],"before":[],"after":[],"direction":"ltr","script":"Lat\\u006e","language":"e\\u006e",'
+                    b'"features":[{"tag":"\\"\\\\a\\\\","value":1}],"variations":[]}}}')
     reply = helper.frame()
     check(reply is not None and reply["id"] == "1" and reply["payload"].get("ok") is True and
           len(reply["payload"]["result"].get("glyphs", [])) == 1, "escaped strings in a frame read as their characters")
@@ -597,6 +603,15 @@ def main():
         helper = Helper(helper_path, fonts)
         helper.send("renderJob", {"encodePng": {"width": 2, "height": 1, "bytes": text}})
         check(helper.frame() is None and helper.process.wait(timeout=10) == 2, f"job bytes with {what} end the helper")
+    # So do rows that are none of the picture's.
+    for jobs, what in [([(2, 2, 4)], "half a row"), ([(2, 2, 24)], "more rows than the picture has"), ([(2, 2, 8), (1, 2, 4)], "rows of another picture"),
+                       ([(2, 2, 8), (2, 2, 16)], "more rows than are left"), ([(2, 2, 0)], "no row")]:
+        helper = Helper(helper_path, fonts)
+        for width, height, length in jobs[:-1]:
+            check("rows" in helper.job({"encodePng": {"width": width, "height": height, "bytes": b64(bytes(length))}})[0], "encodePng takes a first row")
+        width, height, length = jobs[-1]
+        helper.send("renderJob", {"encodePng": {"width": width, "height": height, "bytes": b64(bytes(length))}})
+        check(helper.frame() is None and helper.process.wait(timeout=10) == 2, f"encodePng of {what} ends the helper")
     helper = Helper(helper_path, fonts)
     _, encoded = helper.job({"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}})
     check(png_rgba(encoded)[2] == bytes(8), "canonical job bytes ending in padding decode")
