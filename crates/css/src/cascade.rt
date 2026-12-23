@@ -532,6 +532,90 @@ pub struct Cascaded {
     /// For each longhand, whether an `!important` declaration won it, which an animation does not override (CSS
     /// Cascade 5 §6.2: important declarations sort above the animation origin).
     pub important: Vec<bool>,
+    /// What the values that may turn into a rollback once their variables are substituted roll back to.
+    pub rollbacks: Vec<(Name, Rollback)>,
+    /// The custom properties that an `!important` declaration won.
+    pub important_customs: Vec<Text>,
+    /// The custom properties that an animation gives a value, None for the guaranteed-invalid one.
+    pub animated: Vec<(Text, Option<Substituted>)>,
+}
+
+/// What a value rolls back to by `revert`, `revert-layer` and `revert-rule`, for one of which only its substitution may stand
+/// (CSS Variables 1 §3.1): each with its own rollbacks, where it needs them.
+#[derive(Clone, Drop)]
+pub struct Rollback {
+    to: Vec<(Specified, Option<Rollback>)>,
+}
+
+impl Rollback {
+    /// The value for a rollback keyword, and what that one rolls back to.
+    pub fn by(&self, keyword: Wide) -> Option<&(Specified, Option<Rollback>)> {
+        self.to.get(match keyword {
+            Wide::Revert => 0,
+            Wide::RevertLayer => 1,
+            Wide::RevertRule => 2,
+            _ => return None,
+        })
+    }
+}
+
+/// How many values one after another may each roll back once substituted.
+const MAX_ROLLBACKS: usize = 4;
+
+/// Whether a value with variables has a word that may roll it back.
+fn may_roll_back(value: &Specified) -> bool {
+    let Specified::Pending { text: written, .. } = value else { return false };
+    let s = Stream::new(written);
+    s.toks.iter().any(|t| t.kind == Kind::Ident && (text::is_ignoring_case(&t.value, b"revert") || text::is_ignoring_case(&t.value, b"revert-layer")
+        || text::is_ignoring_case(&t.value, b"revert-rule")))
+}
+
+/// The keyword that a substituted value rolls back by, if it is one alone.
+pub fn rollback_word(value: &[u32]) -> Option<Wide> {
+    let s = Stream::new(value);
+    match props::wide_keyword(&s, 0, s.len()) {
+        Some(word) => match word {
+            Wide::Revert | Wide::RevertLayer | Wide::RevertRule => Some(word),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// What a cascade has rolled back past: origins (revert), layers of an origin (revert-layer), and rules (revert-rule).
+#[derive(Clone, Drop)]
+struct Skipped {
+    author: bool,
+    all: bool,
+    layers: Vec<(u8, usize, bool)>,
+    entries: Vec<Option<usize>>,
+}
+
+impl Skipped {
+    /// Rolls back past a candidate.
+    fn past(&mut self, cand: &Candidate, keyword: Wide) {
+        let layer = (origin_key(cand), cand.layer, cand.attached);
+        match keyword {
+            Wide::Revert => {
+                if cand.origin == Origin::UserAgent {
+                    self.all = true;
+                } else {
+                    self.author = true;
+                }
+            }
+            Wide::RevertRule if cand.from == From::Rule => self.entries.push(cand.entry),
+            _ => self.layers.push(layer),
+        }
+    }
+
+    fn has(&self, cand: &Candidate) -> bool {
+        self.all || (self.author && cand.origin == Origin::Author) || self.layers.contains(&(origin_key(cand), cand.layer, cand.attached))
+            || (cand.from == From::Rule && self.entries.contains(&cand.entry))
+    }
+}
+
+fn origin_key(cand: &Candidate) -> u8 {
+    if cand.origin == Origin::Author { if cand.hint { 1 } else { 2 } } else { 0 }
 }
 
 /// What the cascade needs about one element besides its rules.
@@ -661,7 +745,7 @@ impl Styles {
         }
         sort(&mut candidates);
         // For each property, the winner is the last candidate that sets it and is not rolled back.
-        let mut out = Cascaded { longhands: Vec::new(), customs: Vec::new(), important: Vec::new() };
+        let mut out = Cascaded { longhands: Vec::new(), customs: Vec::new(), important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new() };
         let mut id: usize = 0;
         while id < props::COUNT {
             out.longhands.push(None);
@@ -687,7 +771,10 @@ impl Styles {
                         None => *raw,
                     };
                     if target < out.longhands.len() && out.longhands[target].is_none() {
-                        let v = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        let (v, back) = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        if let Some(back) = back {
+                            out.rollbacks.push((Name::Long(target), back));
+                        }
                         out.longhands[target] = Some(v);
                         if let Some(slot) = out.important.get_mut(target) {
                             *slot = d.important;
@@ -703,7 +790,13 @@ impl Styles {
                     }
                     if !known {
                         seen_custom.push(text::copy(n));
-                        let v = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        let (v, back) = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        if let Some(back) = back {
+                            out.rollbacks.push((d.name.clone(), back));
+                        }
+                        if d.important {
+                            out.important_customs.push(text::copy(n));
+                        }
                         out.customs.push((text::copy(n), v));
                     }
                 }
@@ -726,17 +819,19 @@ impl Styles {
     }
 
     /// The value property `name` cascades to when candidate `start` is the first to set it, rolling back
-    /// through `revert`, `revert-layer` and `revert-rule`.
-    fn resolve(&self, collected: &Collected, el: &Element, candidates: &[Candidate], start: usize, name: &Name) -> Result<Specified, Exception> {
-        // Excluded: origins (revert), layers of an origin (revert-layer), and rules (revert-rule).
-        let mut skip_author = false;
-        let mut skip_all = false;
-        let mut skip_layers: Vec<(u8, usize, bool)> = Vec::new();
-        let mut skip_entries: Vec<Option<usize>> = Vec::new();
-        let mut c = if start < candidates.len() { start + 1 } else { candidates.len() };
-        let mut fuel = candidates.len().saturating_add(1);
-        while c > 0 && fuel > 0 {
-            fuel -= 1;
+    /// through `revert`, `revert-layer` and `revert-rule`, and what it rolls back to if its substitution says so.
+    fn resolve(&self, collected: &Collected, el: &Element, candidates: &[Candidate], start: usize, name: &Name) -> Result<(Specified, Option<Rollback>), Exception> {
+        let first = if start < candidates.len() { start + 1 } else { candidates.len() };
+        let skipped = Skipped { author: false, all: false, layers: Vec::new(), entries: Vec::new() };
+        self.resolve_past(collected, el, candidates, first, name, skipped, MAX_ROLLBACKS)
+    }
+
+    /// `resolve` among the first `end` candidates, past what was skipped, its value to roll back at most `depth` times.
+    fn resolve_past(&self, collected: &Collected, el: &Element, candidates: &[Candidate], end: usize, name: &Name, mut skipped: Skipped, depth: usize)
+        -> Result<(Specified, Option<Rollback>), Exception>
+    {
+        let mut c = end;
+        while c > 0 {
             c -= 1;
             let cand = match candidates.get(c) {
                 Some(x) => x,
@@ -746,48 +841,29 @@ impl Styles {
                 Some(d) => d,
                 None => continue,
             };
-            if !same_target(&d.name, name, el.rtl) {
-                continue;
-            }
-            if skip_all || (skip_author && cand.origin == Origin::Author) {
-                continue;
-            }
-            let origin_key: u8 = if cand.origin == Origin::Author { if cand.hint { 1 } else { 2 } } else { 0 };
-            let mut skipped = false;
-            for (o, l, attached) in skip_layers.iter() {
-                if *o == origin_key && *l == cand.layer && *attached == cand.attached {
-                    skipped = true;
-                }
-            }
-            for e in skip_entries.iter() {
-                if cand.from == From::Rule && *e == cand.entry {
-                    skipped = true;
-                }
-            }
-            if skipped {
+            if !same_target(&d.name, name, el.rtl) || skipped.has(cand) {
                 continue;
             }
             match &d.value {
-                Specified::Wide(Wide::Revert) => {
-                    if cand.origin == Origin::UserAgent {
-                        skip_all = true;
-                    } else {
-                        skip_author = true;
+                Specified::Wide(Wide::Revert) => skipped.past(cand, Wide::Revert),
+                Specified::Wide(Wide::RevertLayer) => skipped.past(cand, Wide::RevertLayer),
+                Specified::Wide(Wide::RevertRule) => skipped.past(cand, Wide::RevertRule),
+                v => {
+                    if depth == 0 || !may_roll_back(v) {
+                        return Ok((v.clone(), None));
                     }
-                }
-                Specified::Wide(Wide::RevertLayer) => skip_layers.push((origin_key, cand.layer, cand.attached)),
-                Specified::Wide(Wide::RevertRule) => {
-                    if cand.from == From::Rule {
-                        skip_entries.push(cand.entry);
-                    } else {
-                        skip_layers.push((origin_key, cand.layer, cand.attached));
+                    let mut to: Vec<(Specified, Option<Rollback>)> = Vec::new();
+                    for keyword in [Wide::Revert, Wide::RevertLayer, Wide::RevertRule] {
+                        let mut further = skipped.clone();
+                        further.past(cand, keyword);
+                        to.push(self.resolve_past(collected, el, candidates, c, name, further, depth - 1)?);
                     }
+                    return Ok((v.clone(), Some(Rollback { to })));
                 }
-                v => return Ok(v.clone()),
             }
         }
         // Rolled back past every declaration: the property is unset.
-        Ok(Specified::Wide(Wide::Unset))
+        Ok((Specified::Wide(Wide::Unset), None))
     }
 }
 
@@ -868,6 +944,22 @@ const MAX_VAR_DEPTH: usize = 32;
 /// supports is invalid at computed-value time).
 const MAX_SUBSTITUTED: usize = 1048576;
 
+/// A custom property's computed value.
+#[derive(Clone, Drop)]
+pub struct Custom {
+    pub name: Text,
+    pub value: Text,
+    /// An attribute's text had a part in it: it makes no URL (CSS Values 5, "attr()-tainted").
+    pub tainted: bool,
+}
+
+/// What substitution makes of a value.
+#[derive(Clone, Drop)]
+pub struct Substituted {
+    pub text: Text,
+    pub tainted: bool,
+}
+
 /// The computed custom properties of an element: inherited ones overridden by its own, with var() substituted;
 /// one whose substitution fails, or that is on a cycle of references, is the guaranteed-invalid value (absent
 /// here), and a var() of it takes its fallback (CSS Variables 1, "Resolving Dependency Cycles").
@@ -875,17 +967,18 @@ const MAX_SUBSTITUTED: usize = 1048576;
 /// Own values are resolved in dependency order, pass by pass: a value is substituted once none of the values it
 /// refers to is still waiting. When a pass resolves nothing, the waiting values that lie on a cycle become
 /// invalid, which lets the others go on.
-pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs: &Attributes) -> Vec<(Text, Text)> {
+pub fn compute_customs(cascaded: &Cascaded, parent: &[Custom], attrs: &Attributes) -> Vec<Custom> {
+    let (own, rollbacks) = (&cascaded.customs, &cascaded.rollbacks);
     // Each name: its state. Waiting values hold their text; done ones their value, None for guaranteed-invalid.
     let mut names: Vec<Text> = Vec::new();
     let mut waiting: Vec<Option<Text>> = Vec::new();
-    let mut done: Vec<Option<Text>> = Vec::new();
+    let mut done: Vec<Option<Substituted>> = Vec::new();
     // Each name: the namespace prefixes of the style sheet its waiting value was declared in, for attr().
     let mut spaces: Vec<Namespaces> = Vec::new();
-    for (n, v) in parent.iter() {
-        names.push(text::copy(n));
+    for above in parent.iter() {
+        names.push(text::copy(&above.name));
         waiting.push(None);
-        done.push(Some(text::copy(v)));
+        done.push(Some(Substituted { text: text::copy(&above.value), tainted: above.tainted }));
         spaces.push(Namespaces::none());
     }
     for (n, v) in own.iter() {
@@ -893,7 +986,7 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
             Specified::Pending { ns, .. } => ns.clone(),
             _ => Namespaces::none(),
         };
-        let (wait, value): (Option<Text>, Option<Text>) = match v {
+        let (wait, value): (Option<Text>, Option<Substituted>) = match v {
             Specified::Pending { text: t, .. } => (Some(text::copy(t)), None),
             Specified::Wide(Wide::Initial) => (None, None),
             Specified::Wide(_) => (None, lookup_inherited(parent, n)),
@@ -907,10 +1000,7 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
                     Some(t) => Some(text::copy(t)),
                     None => None,
                 };
-                done[k] = match &value {
-                    Some(t) => Some(text::copy(t)),
-                    None => None,
-                };
+                done[k] = value.clone();
                 if let Some(sp) = spaces.get_mut(k) {
                     *sp = space.clone();
                 }
@@ -925,8 +1015,27 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
             spaces.push(space);
         }
     }
+    for (n, v) in &cascaded.animated {
+        match names.iter().position(|known| text::same(known, n)) {
+            Some(k) => {
+                waiting[k] = None;
+                done[k] = v.clone();
+            }
+            None => {
+                names.push(text::copy(n));
+                waiting.push(None);
+                done.push(v.clone());
+                spaces.push(Namespaces::none());
+            }
+        }
+    }
     let count = names.len();
-    let mut passes = count.saturating_add(1);
+    // What each value rolls back to if its substitution says so.
+    let mut backs: Vec<Option<Rollback>> = Vec::new();
+    for name in &names {
+        backs.push(rollbacks.iter().find(|(of, _)| matches!(of, Name::Custom(n) if text::same(n, name))).map(|(_, back)| back.clone()));
+    }
+    let mut passes = count.saturating_mul(MAX_ROLLBACKS + 1).saturating_add(1);
     while passes > 0 {
         passes -= 1;
         let mut any_waiting = false;
@@ -941,37 +1050,39 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
                 }
             };
             any_waiting = true;
-            let refs = references(&text_k);
-            let mut blocked = false;
-            let mut ri: usize = 0;
-            while ri < refs.len() {
-                let r = &refs[ri];
-                ri += 1;
-                let mut j: usize = 0;
-                while j < count && j < waiting.len() {
-                    if j != k && waiting[j].is_some() && text::same(&names[j], r) {
-                        blocked = true;
-                    }
-                    if j == k && text::same(&names[j], r) {
-                        // A value that refers to itself is a cycle of one.
-                        blocked = true;
-                    }
-                    j += 1;
-                }
-            }
-            if !blocked {
-                let known = known_values(&names, &waiting, &done);
-                let none = Namespaces::none();
-                let space = match spaces.get(k) {
-                    Some(sp) => sp,
-                    None => &none,
-                };
+            let known = known_values(&names, &waiting, &done);
+            let none = Namespaces::none();
+            let space = match spaces.get(k) {
+                Some(sp) => sp,
+                None => &none,
+            };
+            let waits = Waits { names: &names, waiting: &waiting, known: &known, ns: space, attrs };
+            if waits.of(&text_k).len() == 0 {
                 let substituted = substitute(&text_k, &known, space, attrs);
+                if let Some((value, further)) = substituted.as_ref().and_then(|v| rollback_word(&v.text)).and_then(|word| backs.get(k)?.as_ref()?.by(word)).cloned() {
+                    // It rolled back: the value under it takes its place.
+                    progress = true;
+                    waiting[k] = None;
+                    done[k] = match &value {
+                        Specified::Pending { text: t, ns, .. } => {
+                            waiting[k] = Some(text::copy(t));
+                            if let Some(sp) = spaces.get_mut(k) {
+                                *sp = ns.clone();
+                            }
+                            None
+                        }
+                        Specified::Wide(Wide::Initial) | Specified::Value(_) => None,
+                        Specified::Wide(_) => lookup_inherited(parent, &names[k]),
+                    };
+                    backs[k] = further;
+                    k += 1;
+                    continue;
+                }
                 // A value that substitutes to a CSS-wide keyword acts as that keyword (CSS Variables 2 §3.2):
                 // initial makes it guaranteed-invalid, the others take the parent's value.
                 done[k] = match &substituted {
                     Some(v) => {
-                        let t = text::trim(v);
+                        let t = text::trim(&v.text);
                         if text::is_ignoring_case(&t, b"initial") {
                             None
                         } else if text::is_ignoring_case(&t, b"inherit") || text::is_ignoring_case(&t, b"unset")
@@ -996,10 +1107,13 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
         if !progress {
             // The waiting values on a cycle are invalid.
             let mut on_cycle: Vec<bool> = Vec::new();
+            let known = known_values(&names, &waiting, &done);
+            let none = Namespaces::none();
+            let waits = Waits { names: &names, waiting: &waiting, known: &known, ns: &none, attrs };
             let mut c: usize = 0;
             while c < count {
                 let is_waiting = c < waiting.len() && waiting[c].is_some();
-                on_cycle.push(is_waiting && reaches_itself(c, &names, &waiting));
+                on_cycle.push(is_waiting && waits.reaches_itself(c));
                 c += 1;
             }
             let mut marked = false;
@@ -1017,134 +1131,150 @@ pub fn compute_customs(own: &[(Text, Specified)], parent: &[(Text, Text)], attrs
             }
         }
     }
-    let mut out: Vec<(Text, Text)> = Vec::new();
-    let mut k: usize = 0;
-    while k < count && k < done.len() && k < waiting.len() {
-        if waiting[k].is_none() {
-            match &done[k] {
-                Some(v) => out.push((text::copy(&names[k]), text::copy(v))),
-                None => {}
-            }
-        }
-        k += 1;
-    }
-    out
+    known_values(&names, &waiting, &done)
 }
 
-fn lookup_inherited(parent: &[(Text, Text)], name: &[u32]) -> Option<Text> {
-    for (n, v) in parent.iter() {
-        if text::same(n, name) {
-            return Some(text::copy(v));
-        }
-    }
-    None
+fn lookup_inherited(parent: &[Custom], name: &[u32]) -> Option<Substituted> {
+    custom_value(parent, name).map(|found| Substituted { text: text::copy(&found.value), tainted: found.tainted })
 }
 
 /// The values resolved so far, by name.
-fn known_values(names: &[Text], waiting: &[Option<Text>], done: &[Option<Text>]) -> Vec<(Text, Text)> {
-    let mut out: Vec<(Text, Text)> = Vec::new();
-    let mut k: usize = 0;
-    while k < names.len() && k < waiting.len() && k < done.len() {
-        if waiting[k].is_none() {
-            match &done[k] {
-                Some(v) => out.push((text::copy(&names[k]), text::copy(v))),
-                None => {}
-            }
+fn known_values(names: &[Text], waiting: &[Option<Text>], done: &[Option<Substituted>]) -> Vec<Custom> {
+    let mut out: Vec<Custom> = Vec::new();
+    for ((name, waits), value) in names.iter().zip(waiting.iter()).zip(done.iter()) {
+        if let (None, Some(value)) = (waits, value) {
+            out.push(Custom { name: text::copy(name), value: text::copy(&value.text), tainted: value.tainted });
         }
-        k += 1;
     }
     out
 }
 
-/// Whether waiting value `start` refers, through waiting values, back to itself.
-fn reaches_itself(start: usize, names: &[Text], waiting: &[Option<Text>]) -> bool {
-    let count = names.len();
-    let mut seen: Vec<bool> = Vec::new();
-    let mut c: usize = 0;
-    while c < count {
-        seen.push(false);
-        c += 1;
+/// The custom properties of an element while some still wait for others.
+#[derive(Clone, Copy)]
+struct Waits<'a> {
+    names: &'a [Text],
+    waiting: &'a [Option<Text>],
+    /// The values resolved so far.
+    known: &'a [Custom],
+    ns: &'a Namespaces,
+    attrs: &'a Attributes,
+}
+
+impl<'a> Waits<'a> {
+    fn is_waiting(&self, name: &[u32]) -> bool {
+        self.names.iter().zip(self.waiting.iter()).any(|(known, value)| value.is_some() && text::same(known, name))
     }
-    let mut stack: Vec<usize> = Vec::new();
-    stack.push(start);
-    let mut fuel = count.saturating_mul(count).saturating_add(1);
-    while let Some(node) = stack.pop() {
-        if fuel == 0 {
-            return false;
+
+    /// The custom properties that wait which a value's substitution looks up: each that a var() names, what its name comes from
+    /// before it, and a fallback's only where it is used and nothing before it waits (CSS Values 5, "arbitrary substitution").
+    fn of(&self, value: &[u32]) -> Vec<Text> {
+        let s = Stream::new(value);
+        let mut out: Vec<Text> = Vec::new();
+        self.within(&s, 0, s.len(), &mut out, MAX_VAR_DEPTH);
+        out
+    }
+
+    fn within(&self, s: &Stream, start: usize, end: usize, out: &mut Vec<Text>, depth: usize) {
+        if depth == 0 {
+            return;
         }
-        fuel -= 1;
-        let t = match waiting.get(node) {
-            Some(Some(t)) => text::copy(t),
-            _ => continue,
-        };
-        for r in references(&t).iter() {
-            let mut j: usize = 0;
-            while j < count && j < seen.len() {
-                if text::same(&names[j], r) && j < waiting.len() && waiting[j].is_some() {
-                    if j == start {
-                        return true;
-                    }
-                    if !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
-                    }
+        let mut i = start;
+        while i < end && i < s.len() {
+            let t = &s.toks[i];
+            i += 1;
+            if t.kind != Kind::Function || !t.is_function(b"var") {
+                continue;
+            }
+            let (a, b) = s.inside(i - 1, end);
+            i = s.next(i - 1).max(i);
+            let Some(parts) = var_parts(s, a, b) else { continue };
+            let before = out.len();
+            self.within(s, parts.name.0, parts.name.1, out, depth - 1);
+            if out.len() > before {
+                continue;
+            }
+            let (name, _) = var_name(s, &parts, self.known, self.ns, self.attrs, depth);
+            if let Some(name) = name {
+                if self.is_waiting(&name) {
+                    out.push(name);
+                    continue;
                 }
-                j += 1;
+                if custom_value(self.known, &name).is_some() {
+                    continue;
+                }
+            }
+            if let (Some((fa, fb)), 0) = (parts.fallback, out.len()) {
+                self.within(s, fa, fb, out, depth - 1);
             }
         }
     }
-    false
+
+    /// Whether waiting value `start` refers, through waiting values, back to itself.
+    fn reaches_itself(&self, start: usize) -> bool {
+        let mut seen: Vec<bool> = vec![false; self.names.len()];
+        let mut stack: Vec<usize> = vec![start];
+        while let Some(node) = stack.pop() {
+            let Some(Some(value)) = self.waiting.get(node) else { continue };
+            for name in &self.of(value) {
+                let Some(next) = self.names.iter().position(|known| text::same(known, name)) else { continue };
+                if next == start {
+                    return true;
+                }
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    }
 }
 
-/// The custom property names that the var() functions of `value` name, fallbacks included.
-fn references(value: &[u32]) -> Vec<Text> {
-    let s = Stream::new(value);
-    let mut out: Vec<Text> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len() {
-        let t = &s.toks[i];
-        if t.kind == Kind::Function && t.is_function(b"var") {
-            let n = s.len();
-            let (a, b) = s.inside(i, n);
-            match var_parts(&s, a, b) {
-                Some((x, _, _)) => match s.tok(x) {
-                    Some(name) => out.push(text::copy(&name.value)),
-                    None => {}
-                },
-                None => {}
-            }
+/// The custom property that a var() names, once what its name comes from is substituted, None for no <custom-property-name>; and
+/// whether an attribute had a part in it.
+fn var_name(s: &Stream, parts: &VarParts, customs: &[Custom], ns: &Namespaces, attrs: &Attributes, depth: usize) -> (Option<Text>, bool) {
+    let (a, b) = parts.name;
+    let first = s.skip_ws(a, b);
+    if let Some(t) = s.tok(first) {
+        if t.kind == Kind::Ident {
+            // The name as its token holds it, escapes decoded (`--\30` is `--0`). `--` alone names no custom property.
+            return (if props::is_custom(&t.value) && s.is_blank(first.saturating_add(1), b) { Some(text::copy(&t.value)) } else { None }, false);
         }
-        i += 1;
     }
-    out
+    let mut made = Substituted { text: Vec::new(), tainted: false };
+    if !substitute_range(s, a, b, &mut made, customs, ns, attrs, depth.saturating_sub(1)) {
+        return (None, made.tainted);
+    }
+    let name = Stream::new(&made.text);
+    let first = name.skip_ws(0, name.len());
+    let found = match name.tok(first) {
+        Some(t) if t.kind == Kind::Ident && props::is_custom(&t.value) && name.is_blank(first.saturating_add(1), name.len()) => Some(text::copy(&t.value)),
+        _ => None,
+    };
+    (found, made.tainted)
 }
 
 /// Substitutes var() in a value: the value's text with every var() replaced by its custom property's value in
 /// `customs` or its fallback; None if a var() names a guaranteed-invalid custom property and has no fallback
 /// (a property's declaration is then invalid at computed-value time).
-pub fn substitute(value: &[u32], customs: &[(Text, Text)], ns: &Namespaces, attrs: &Attributes) -> Option<Text> {
+pub fn substitute(value: &[u32], customs: &[Custom], ns: &Namespaces, attrs: &Attributes) -> Option<Substituted> {
     let s = Stream::new(value);
     let n = s.len();
-    let mut out: Text = Vec::new();
-    if !substitute_range(&s, 0, n, &mut out, customs, ns, attrs, MAX_VAR_DEPTH) || out.len() > MAX_SUBSTITUTED {
+    let mut out = Substituted { text: Vec::new(), tainted: false };
+    if !substitute_range(&s, 0, n, &mut out, customs, ns, attrs, MAX_VAR_DEPTH) || out.text.len() > MAX_SUBSTITUTED {
         return None;
     }
     Some(out)
 }
 
 /// The value of custom property `name` in `customs`.
-fn custom_value<'a>(customs: &'a [(Text, Text)], name: &[u32]) -> Option<&'a Text> {
-    for (cn, cv) in customs.iter() {
-        if text::same(cn, name) {
-            return Some(cv);
-        }
-    }
-    None
+pub fn custom_value<'a>(customs: &'a [Custom], name: &[u32]) -> Option<&'a Custom> {
+    customs.iter().find(|known| text::same(&known.name, name))
 }
 
 /// Copies `start..end` of `s` into `out` with each var() substituted from `customs`, nested blocks at most `depth`
 /// deep; false if substitution fails.
-fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, customs: &[(Text, Text)], ns: &Namespaces, attrs: &Attributes, depth: usize) -> bool {
+fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Substituted, customs: &[Custom], ns: &Namespaces, attrs: &Attributes, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
@@ -1159,28 +1289,29 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
         let t = &s.toks[i];
         if t.kind == Kind::Function && t.is_function(b"var") {
             // The text before this var().
-            push_text(out, &segment(s, copied_to, t.start));
+            push_text(&mut out.text, &segment(s, copied_to, t.start));
             let after = s.next(i);
             let (a, b) = s.inside(i, end);
-            // var( <name> [, <fallback>]? ), the name possibly in a {}-block.
-            let (name_start, name_end, fallback) = match var_parts(s, a, b) {
+            // var( <name> [, <fallback>]? ), each possibly in a {}-block.
+            let parts = match var_parts(s, a, b) {
                 Some(x) => x,
                 None => return false,
             };
-            // The name as its token holds it, escapes decoded (`--\30` is `--0`).
-            let name = match s.tok(name_start) {
-                Some(t) => text::copy(&t.value),
-                None => return false,
-            };
-            match custom_value(customs, &name) {
-                Some(v) => push_text(out, v),
-                None => match fallback {
+            let (name, tainted) = var_name(s, &parts, customs, ns, attrs, depth);
+            out.tainted = out.tainted || tainted;
+            match name.as_ref().and_then(|name| custom_value(customs, name)) {
+                Some(found) => {
+                    out.tainted = out.tainted || found.tainted;
+                    push_text(&mut out.text, &found.value);
+                }
+                None => match parts.fallback {
                     Some((fa, fb)) => {
-                        let mut f: Text = Vec::new();
+                        let mut f = Substituted { text: Vec::new(), tainted: false };
                         if !substitute_range(s, fa, fb, &mut f, customs, ns, attrs, depth - 1) {
                             return false;
                         }
-                        push_text(out, &text::trim(&f));
+                        out.tainted = out.tainted || f.tainted;
+                    push_text(&mut out.text, &text::trim(&f.text));
                     }
                     None => return false,
                 },
@@ -1191,17 +1322,21 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
         }
         if t.kind == Kind::Function && t.is_function(b"attr") {
             // The text before this attr(), then what it is replaced with (CSS Values 5, "Attribute References").
-            push_text(out, &segment(s, copied_to, t.start));
+            push_text(&mut out.text, &segment(s, copied_to, t.start));
             let after = s.next(i);
             let (a, b) = s.inside(i, end);
             match attr::replacement(s, a, b, ns, attrs) {
-                Replacement::Text(v) => push_text(out, &v),
+                Replacement::Text(v) => {
+                    out.tainted = true;
+                    push_text(&mut out.text, &v);
+                }
                 Replacement::Fallback(fa, fb) => {
-                    let mut f: Text = Vec::new();
+                    let mut f = Substituted { text: Vec::new(), tainted: false };
                     if !substitute_range(s, fa, fb, &mut f, customs, ns, attrs, depth - 1) {
                         return false;
                     }
-                    push_text(out, &text::trim(&f));
+                    out.tainted = out.tainted || f.tainted;
+                    push_text(&mut out.text, &text::trim(&f.text));
                 }
                 Replacement::Invalid => return false,
             }
@@ -1222,7 +1357,7 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
             }
             if has {
                 // Up to and including the opening token.
-                push_text(out, &segment(s, copied_to, t.end));
+                push_text(&mut out.text, &segment(s, copied_to, t.end));
                 let (a, b) = s.inside(i, end);
                 if !substitute_range(s, a, b, out, customs, ns, attrs, depth - 1) {
                     return false;
@@ -1230,7 +1365,7 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
                 // The closing token, if there is one.
                 if b < s.len() && b < n {
                     let close = &s.toks[b];
-                    push_text(out, &segment(s, close.start, close.end));
+                    push_text(&mut out.text, &segment(s, close.start, close.end));
                 }
                 copied_to = if n < s.len() { s.toks[n].start } else if n > 0 && n - 1 < s.len() { s.toks[n - 1].end } else { s.source.len() };
                 i = n;
@@ -1241,7 +1376,7 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Text, custom
     }
     // The text after the last var().
     let stop = if end < s.len() { s.toks[end].start } else if end > 0 && end - 1 < s.len() { s.toks[end - 1].end } else { s.source.len() };
-    push_text(out, &segment(s, copied_to, stop));
+    push_text(&mut out.text, &segment(s, copied_to, stop));
     true
 }
 
@@ -1279,7 +1414,14 @@ fn joins(a: u32, b: u32) -> bool {
 
 /// The parts of var()'s arguments `a..b`: the name's range and the fallback's range, if there is one. A
 /// {}-block as a whole argument stands for its contents (CSS Values 5, "commas in function arguments").
-fn var_parts(s: &Stream, a: usize, b: usize) -> Option<(usize, usize, Option<(usize, usize)>)> {
+#[derive(Clone, Copy)]
+struct VarParts {
+    name: (usize, usize),
+    fallback: Option<(usize, usize)>,
+}
+
+/// As it says, for arguments that have both parts as they may be.
+fn var_parts(s: &Stream, a: usize, b: usize) -> Option<VarParts> {
     let pieces = s.split_commas(a, b);
     if pieces.len() == 0 {
         return None;
@@ -1289,17 +1431,9 @@ fn var_parts(s: &Stream, a: usize, b: usize) -> Option<(usize, usize, Option<(us
     if s.is_blank(name_start, name_end) {
         return None;
     }
-    // The name must be one dashed ident once braces are removed.
-    let i = s.skip_ws(name_start, name_end);
-    let t = s.tok(i)?;
-    // `--` alone is no <custom-property-name>: it names no custom property, so its fallback is used.
-    let reserved = t.kind == Kind::Ident && text::is(&t.value, b"--");
-    if t.kind != Kind::Ident || !(props::is_custom(&t.value) || reserved) || !s.is_blank(i.saturating_add(1), name_end) {
-        // A name that is not a <custom-property-name> fails at computed-value time.
-        return None;
-    }
+    let name = (name_start, name_end);
     if pieces.len() == 1 {
-        return Some((i, i.saturating_add(1), None));
+        return Some(VarParts { name, fallback: None });
     }
     // The fallback is everything after the first comma (commas included), or a {}-block's contents.
     let fb_start = pieces[1].0;
@@ -1316,7 +1450,7 @@ fn var_parts(s: &Stream, a: usize, b: usize) -> Option<(usize, usize, Option<(us
         }
         (fb_start, b)
     };
-    Some((i, i.saturating_add(1), Some(fallback)))
+    Some(VarParts { name, fallback: Some(fallback) })
 }
 
 /// A range that is one {}-block, as its contents; any range without a top-level {}-block, as itself; None for a
