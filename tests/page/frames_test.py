@@ -42,6 +42,11 @@ for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => go
     "/typed": """<!doctype html><title>Typed</title><body style="margin: 0"><iframe id=f src="/only"
  style="position: absolute; left: 0; top: 0; width: 200px; height: 100px; border: 0"></iframe>""",
     "/only": """<!doctype html><body style="margin: 0"><textarea id=text style="width: 200px; height: 100px; border: 0"></textarea>""",
+    "/steps": "<!doctype html><title>Steps</title><script>window.before = history.length;</script><iframe id=f></iframe>",
+    "/links": "<!doctype html><title>links</title><a id=l href=/two>x</a><script>onload = () => l.click()</script>",
+    "/moves": "<!doctype html><title>moves</title><script>onload = () => { location = '/two' }</script>",
+    "/form": """<!doctype html><title>Form</title><meta http-equiv=Content-Security-Policy content="form-action 'self'"><script>window.said = []; addEventListener('securitypolicyviolation', e => said.push([e.effectiveDirective, e.blockedURI]))</script>
+<iframe name=t id=f></iframe><form target=t method=post><input name=a value=b></form>""",
     "/self": "<!doctype html><title>Self</title><iframe id=f src=/self></iframe>",
     "/empty": "<!doctype html><title>Empty</title><body>",
     "/framed-out": INNER,
@@ -64,6 +69,10 @@ SEEN = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.do_GET()
+
     def do_GET(self):
         SEEN.append((self.server.server_port, self.path, self.headers.get("Referer")))
         path = self.path.split("?")[0]
@@ -156,6 +165,11 @@ def history(page):
     page.run("() => { seen.length = 0; history.go(-2) }")
     page.later("() => [f.contentWindow.location.href.split('/').pop(), seen]", ["one", [["pop", None], "hash"]],
                "a frame's own entries are gone back over within its document")
+    for path, more, what in [("/links", 1, "a link that a document follows as it loads leaves an entry behind"),
+                             ("/moves", 0, "a location that is set then does not")]:
+        page.go("/steps")
+        page.run("path => { document.getElementById('f').src = path }", path)
+        page.later("() => [document.getElementById('f').contentDocument.title, history.length - before]", ["two", more], what)
 
 
 def painting(page):
@@ -235,6 +249,16 @@ def blocked(page):
     page.same("() => [f.contentDocument, said]", [None, [["frame-src", page.origin + "/inner"]]], "frame-src keeps a frame out, and says so")
 
 
+def forms(page):
+    page.go("/form")
+    send = """to => new Promise(r => { const f = document.getElementById('f'), form = document.forms[0]; said.length = 0; f.onload = () => setTimeout(() => r([f.contentDocument && f.contentDocument.title, said]), 20); form.action = to; form.submit(); })"""
+    away = f"/away?to={page.other}/inner"
+    seen = page.run(send, away)
+    check(seen == [None, [["form-action", page.origin + away]]], "a form that is redirected where form-action does not let it is blocked, and that is told", seen)
+    seen = page.run(send, "/away?to=/inner")
+    check(seen == ["Inner", []], "and one that is redirected where it does goes there", seen)
+
+
 def policies(page):
     for path, wanted in [("/checked", [1, "auto", 3]), ("/unchecked", [3, "7px", 0])]:
         page.go(path)
@@ -283,7 +307,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, policies, targets, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, forms, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:

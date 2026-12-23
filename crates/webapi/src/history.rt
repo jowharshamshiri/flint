@@ -45,8 +45,8 @@ pub struct Post {
 #[derive(Clone, Drop)]
 pub enum Navigation {
     /// To a URL, whose entry replaces the current one or comes after it.
-    /// `policy` says what it tells of the page.
-    To { url: Url, replace: bool, post: Option<Post>, policy: Policy },
+    /// `policy` says what it tells of the page. A form's submission may go only where the page's `form-action` lets it.
+    To { url: Url, replace: bool, form: bool, post: Option<Post>, policy: Policy },
     Reload,
     /// To the entry this many from the current one, which is of another document.
     Traverse(i32),
@@ -64,7 +64,9 @@ pub enum Change {
 /// A task of the page's own.
 #[derive(Clone, Drop)]
 enum Task {
-    Traverse(i32),
+    /// To the session's entry at this place, which was found when the page asked: what the page does to its history meanwhile
+    /// comes before (HTML §7.4.1.3, "synchronous navigation steps").
+    Traverse(usize),
     HashChange { old: Vec<u8>, new: Vec<u8> },
 }
 
@@ -157,8 +159,26 @@ impl History {
             } else if self.entries.len() > 0 {
                 self.entries.remove(0);
             }
+            for task in self.tasks.iter_mut() {
+                if let Task::Traverse(to) = task {
+                    *to = to.saturating_sub(1);
+                }
+            }
         }
         self.index = self.entries.len().saturating_sub(1);
+    }
+
+    /// The place of the entry `delta` from where the page is once it has gone where it was told to: None past either end.
+    fn destination(&self, delta: i32) -> Option<usize> {
+        let mut from = self.before.saturating_add(self.index);
+        for task in &self.tasks {
+            if let Task::Traverse(to) = task {
+                from = *to;
+            }
+        }
+        let distance = delta.unsigned_abs() as usize;
+        let to = if delta < 0 { from.checked_sub(distance)? } else { from.saturating_add(distance) };
+        if to < self.length() { Some(to) } else { None }
     }
 
     /// The navigations asked for since the host last took them.
@@ -315,7 +335,7 @@ pub fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, policy: Polic
     if to.fragment.is_none() || !same_document(&to, &current) {
         // A script URL navigates a page nowhere (docs/specification.md §9 F14), and runs in a frame.
         if to.scheme != b"javascript" || agent.host.page.around.is_some() {
-            return go(agent, Navigation::To { url: to, replace: replace || same, post: None, policy }, budget);
+            return go(agent, Navigation::To { url: to, replace: replace || same, form: false, post: None, policy }, budget);
         }
         return Ok(());
     }
@@ -335,7 +355,7 @@ pub fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, policy: Polic
 
 /// Navigates to where a form goes (§4.10.22.3, "plan to navigate"), which is never within the document.
 pub fn submit(agent: &mut Agent<Window>, to: Url, replace: bool, post: Option<Post>, policy: Policy, budget: u32) -> Completion<()> {
-    go(agent, Navigation::To { url: to, replace, post, policy }, budget)
+    go(agent, Navigation::To { url: to, replace, form: true, post, policy }, budget)
 }
 
 /// Leaves the entered document: the page's own is its host's to replace, and a frame's its frame's.
@@ -360,7 +380,7 @@ fn fire_popstate(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
 #[unconfined]
 pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
     match agent.host.page.history.tasks.pop_front() {
-        Some(Task::Traverse(delta)) => traverse(agent, delta, budget),
+        Some(Task::Traverse(to)) => traverse_to(agent, to, budget),
         Some(Task::HashChange { old, new }) => hash_change(agent, &old, &new, budget),
         None => Err(Abrupt::Defect),
     }
@@ -380,20 +400,22 @@ fn hash_change(agent: &mut Agent<Window>, old: &[u8], new: &[u8], budget: u32) -
 /// Goes `delta` entries forward or back (§7.4.3), nowhere past either end.
 #[unconfined]
 pub fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completion<()> {
+    match agent.host.page.history.destination(delta) {
+        Some(to) => traverse_to(agent, to, budget),
+        None => Ok(()),
+    }
+}
+
+/// Goes to the session's entry at this place, if it is another than the page is at and still there.
+#[unconfined]
+fn traverse_to(agent: &mut Agent<Window>, to: usize, budget: u32) -> Completion<()> {
     let history = &agent.host.page.history;
     let place = history.before.saturating_add(history.index);
-    let distance = delta.unsigned_abs() as usize;
-    let to = if delta < 0 {
-        match place.checked_sub(distance) {
-            Some(to) => to,
-            None => return Ok(()),
-        }
-    } else {
-        place.saturating_add(distance)
-    };
-    if to >= history.length() {
+    if to == place || to >= history.length() {
         return Ok(());
     }
+    // Places are below MAX_ENTRIES.
+    let delta = to as i32 - place as i32;
     // The entries of other documents are the host's.
     let within = match to.checked_sub(history.before) {
         Some(within) => within,
@@ -525,7 +547,10 @@ fn history_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budge
                 go(agent, Navigation::Reload, budget)?;
             } else {
                 let before = frames::enter(agent, 0)?;
-                let queued = queue(agent, Task::Traverse(delta));
+                let queued = match agent.host.page.history.destination(delta) {
+                    Some(to) => queue(agent, Task::Traverse(to)),
+                    None => Ok(()),
+                };
                 frames::leave(agent, before)?;
                 queued?;
             }
@@ -578,11 +603,13 @@ fn location_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budg
     }
     let given = units::utf8(&text(agent, argument(arguments, 0), budget)?);
     let policy = agent.host.page.referrer_policy;
+    // Before its document has loaded, a location takes the entry's place (§7.2.4 "Location-object navigate").
+    let replace = id == LOCATION_REPLACE || !agent.host.page.scripting.is_loaded();
     match id {
         SET_LOCATION_HREF | LOCATION_ASSIGN | LOCATION_REPLACE => {
             let base = entry_base(agent)?;
             match url::parse(&given, Some(&base)) {
-                Ok(to) => navigate(agent, to, id == LOCATION_REPLACE, policy, budget)?,
+                Ok(to) => navigate(agent, to, replace, policy, budget)?,
                 Err(_) => return Err(exception::throw(agent, b"SyntaxError", b"The URL does not parse")),
             }
             return Ok(Value::Undefined);
@@ -598,12 +625,14 @@ fn location_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budg
             written.extend_from_slice(&given);
             let Ok(to) = url::parse(&written, Some(&current)) else { return Err(Abrupt::Defect) };
             if to.fragment.clone().unwrap_or(Vec::new()) != before.unwrap_or(Vec::new()) {
-                navigate(agent, to, false, policy, budget)?;
+                navigate(agent, to, replace, policy, budget)?;
             }
             return Ok(Value::Undefined);
         }
         SET_LOCATION_PROTOCOL => {
-            current.set_protocol(&given);
+            if !current.set_protocol(&given) {
+                return Err(exception::throw(agent, b"SyntaxError", b"The protocol is not a scheme"));
+            }
             if current.scheme != b"http" && current.scheme != b"https" {
                 return Ok(Value::Undefined);
             }
@@ -615,7 +644,7 @@ fn location_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budg
         SET_LOCATION_SEARCH => current.set_search(&given),
         _ => return Err(Abrupt::Defect),
     }
-    navigate(agent, current, false, policy, budget)?;
+    navigate(agent, current, replace, policy, budget)?;
     Ok(Value::Undefined)
 }
 

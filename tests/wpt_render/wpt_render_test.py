@@ -172,7 +172,7 @@ def run_reftest(runner, sourcefile, root, test_url, references, cache, viewport)
             b = "/common/blank.html"
         stats, error = runner.compare(path_of(a), path_of(b), viewport)
         if error is not None:
-            return False, "%s: %s" % (b if a == test_url else a, error)
+            return False, "%s against %s: %s" % (a, b, error)
         _, fuzzy = node(sourcefile, root, a, cache)
         ok = equal(stats, fuzzy_for(fuzzy, a, b, relation))
         is_pass = ok if relation == "==" else not ok

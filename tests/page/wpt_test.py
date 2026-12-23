@@ -371,7 +371,7 @@ class Pictures:
                 if page not in self.known:
                     self.known[page] = self.load(page, viewport)
         except Gone as error:
-            return None, str(error)
+            return None, "%s: %s" % (page, error)
         one, other = self.known[a], self.known[b]
         if one == other:
             return (0, 0), None
