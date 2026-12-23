@@ -1,0 +1,258 @@
+//! Kind 3: loads a page as a browser does, with its scripts, and gives what it says once it is done.
+//!
+//! The request is the page's URL, the name of a property of its global object, and a limit in milliseconds (4 bytes). The
+//! page is done once that property is a string (or, with an empty name, once its load event fired), or the limit passes. The answer is 1; whether it was done (1 byte); the
+//! string; the page's console, as a count and then for each message whether it is an error (1 byte) and its text; and
+//! whether the page's load event fired (1 byte). It is 0 and why, if the document could not be loaded, or the page ended.
+
+use crate::codec::Codec;
+use crate::network::Network;
+use js::agent::{Abrupt, Agent};
+use js::value::Value;
+use policy::url::{self, Url};
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+use transport::exchange::{self, Destination, Fetch, Header, Method};
+use transport::route;
+use webapi::csp::{self, Delivery, Disposition};
+use webapi::headers::List;
+use webapi::line::now_ms;
+use webapi::referrer;
+use webapi::origin::{self, Origin};
+use webapi::resources;
+use webapi::scripting;
+use webapi::storage;
+use webapi::window::{Step, Window, turn};
+
+const MAX_REDIRECTS: u8 = 20;
+
+/// How long one exchange of the document's may take, and the longest that the page is waited for at once, in milliseconds.
+const EXCHANGE_MS: u64 = 30_000;
+const TURN_MS: u64 = 20;
+
+/// The document's response: its URL, status, headers and body.
+#[derive(Drop)]
+struct Document {
+    url: Url,
+    status: u16,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+}
+
+/// Navigates to `target` with GET, following redirects.
+#[unconfined]
+fn navigate(net: &mut Network, target: &[u8]) -> Result<Document, Vec<u8>> {
+    let mut current = match url::parse(target, None) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(b"the URL does not parse".to_vec()),
+    };
+    for redirect_count in 0..MAX_REDIRECTS {
+        let addresses = net.addresses(&current)?;
+        let (Some(source_origin), Some(now)) = (current.origin(), now_ms()) else { return Err(b"the URL has no origin".to_vec()) };
+        let mut headers: Vec<Header> = Vec::new();
+        headers.push(Header { name: b"User-Agent".to_vec(), value: exchange::USER_AGENT.to_vec() });
+        headers.push(Header { name: b"Accept".to_vec(), value: b"text/html,*/*;q=0.8".to_vec() });
+        let fetched = net.fetch(&Fetch {
+            source_origin,
+            url: current.serialize(false),
+            method: Method::get(),
+            headers,
+            body: Vec::new(),
+            destination: Destination::Document,
+            redirect_count,
+            deadline_ms: now.saturating_add(EXCHANGE_MS),
+            addresses,
+            max_body: exchange::MAX_BODY_BYTES,
+        })?;
+        let status = fetched.response.status;
+        if route::is_redirect(status) {
+            let Some(location) = route::header(&fetched.response.headers, b"Location") else { return Err(b"a redirect without a Location".to_vec()) };
+            let mut next = match url::parse(location, Some(&current)) {
+                Ok(next) => next,
+                Err(_) => return Err(b"the Location does not parse".to_vec()),
+            };
+            if next.fragment.is_none() {
+                next.fragment = current.fragment.clone();
+            }
+            current = next;
+            continue;
+        }
+        return Ok(Document { url: current, status, headers: fetched.response.headers, body: fetched.body });
+    }
+    Err(b"too many redirects".to_vec())
+}
+
+/// The policies that the headers give the document (Content Security Policy §2.2.2): each header's value is a list.
+fn policies(document: &Document) -> csp::List {
+    let mut out: Vec<csp::Policy> = Vec::new();
+    for header in &document.headers {
+        let disposition = if header.name.eq_ignore_ascii_case(b"content-security-policy") {
+            Disposition::Enforce
+        } else if header.name.eq_ignore_ascii_case(b"content-security-policy-report-only") {
+            Disposition::Report
+        } else {
+            continue;
+        };
+        let mut one: Vec<u16> = Vec::new();
+        for &byte in &header.value {
+            if byte == b',' {
+                out.push(csp::parse(&one, Delivery::Header, disposition));
+                one = Vec::new();
+            } else {
+                one.push(byte as u16);
+            }
+        }
+        out.push(csp::parse(&one, Delivery::Header, disposition));
+    }
+    out.retain(|policy| policy.directives.len() > 0);
+    csp::List { policies: out, self_origin: Origin::of(&document.url) }
+}
+
+fn ended(abrupt: Abrupt) -> Vec<u8> {
+    match abrupt {
+        Abrupt::Throw(_) => b"the page ended: an exception left its script".to_vec(),
+        Abrupt::Fuel => b"the page ended: out of steps".to_vec(),
+        Abrupt::Heap => b"the page ended: out of memory".to_vec(),
+        Abrupt::Defect => b"the page ended: a defect of the engine or its host".to_vec(),
+    }
+}
+
+/// The property of the page's global object, if it is a string.
+#[unconfined]
+fn said(agent: &mut Agent<Window>, property: &[u8]) -> Result<Option<Vec<u16>>, Abrupt> {
+    let Value::Object(global) = agent.global_this() else { return Err(Abrupt::Defect) };
+    let key = agent.key(property)?;
+    match agent.get_own_property(global, key, 1)? {
+        Some(own) => match own.slot {
+            js::property::Slot::Data(Value::String(s), _) => Ok(Some(agent.text_units(s)?)),
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Runs the page until it has said its string or the time is over.
+#[unconfined]
+fn run(agent: &mut Agent<Window>, codec: &mut Codec, body: &[u8], property: &[u8], until: u64) -> Result<Option<Vec<u16>>, Abrupt> {
+    scripting::feed(agent, body)?;
+    scripting::end(agent)?;
+    loop {
+        for job in agent.host.resources.take_decodes() {
+            match codec.size(&job) {
+                Ok(size) => resources::decoded(agent, job.number, size)?,
+                Err(message) => {
+                    agent.host.log_error(message);
+                    return Err(Abrupt::Defect);
+                }
+            }
+        }
+        let mut idle = false;
+        match turn(agent, TURN_MS)? {
+            Step::Again | Step::Task(_) => {}
+            Step::Wait(micros) => {
+                resources::load_styles(agent)?;
+                thread::sleep(Duration::from_micros(if micros < TURN_MS * 1000 { micros } else { TURN_MS * 1000 }))
+            }
+            Step::Idle => {
+                resources::load_styles(agent)?;
+                idle = !agent.host.net.is_busy();
+            }
+        }
+        if agent.host.scripting.refused().is_some() {
+            return Ok(None);
+        }
+        if property.len() == 0 && agent.host.scripting.is_loaded() {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(string) = said(agent, property)? {
+            return Ok(Some(string));
+        }
+        // Nothing is due and nothing is on its way, so nothing will ever happen on this page.
+        if idle && !agent.host.resources.has_decodes() {
+            return Ok(None);
+        }
+        match now_ms() {
+            Some(now) => if now >= until { return Ok(None) },
+            None => return Err(Abrupt::Defect),
+        }
+    }
+}
+
+/// Answers a request of kind 3.
+#[unconfined]
+pub fn load(net: &mut Network, codec: &mut Codec, target: &[u8], property: &[u8], limit: u32) -> Vec<u8> {
+    let document = match navigate(net, target) {
+        Ok(document) => document,
+        Err(message) => return crate::failed(&message),
+    };
+    let secure = origin::url_is_potentially_trustworthy(&document.url);
+    let given = policies(&document);
+    for policy in &given.policies {
+        if let Some(name) = csp::unimplemented(policy) {
+            let mut message = b"the document's policy has a directive that is not implemented: ".to_vec();
+            message.extend_from_slice(&name);
+            return crate::failed(&message);
+        }
+    }
+    let mut agent = match Window::page(document.url.clone(), given, secure) {
+        Ok(agent) => agent,
+        Err(abrupt) => return crate::failed(&ended(abrupt)),
+    };
+    agent.host.status = document.status;
+    scripting::open(&mut agent.host, route::header(&document.headers, b"Content-Type"), &document.body);
+    let mut headers = List::new();
+    for header in &document.headers {
+        headers.append(&header.name, &header.value);
+    }
+    agent.host.referrer_policy = referrer::of_headers(&headers);
+    let mut cookies: Vec<Vec<u8>> = Vec::new();
+    for header in &document.headers {
+        if header.name.eq_ignore_ascii_case(b"set-cookie") {
+            cookies.push(header.value.clone());
+        }
+    }
+    if let Err(abrupt) = storage::document_cookies(&mut agent, &cookies) {
+        return crate::failed(&ended(abrupt));
+    }
+    agent.host.last_modified = match route::header(&document.headers, b"Last-Modified") {
+        Some(date) => transport::cache::http_date(date),
+        None => None,
+    };
+    agent.host.line = net.line.take();
+    let Some(began) = now_ms() else { return crate::failed(b"the clock cannot be read") };
+    let ran = run(&mut agent, codec, &document.body, property, began.saturating_add(limit as u64));
+    // The next page has the line to itself: what this one still asked for is dropped as it comes.
+    net.line = agent.host.line.take();
+    if let Some(line) = &mut net.line {
+        line.abandon_all();
+    }
+    let (messages, _) = agent.host.take_messages();
+    if let Some(name) = agent.host.scripting.refused() {
+        let mut message = b"the document is in an encoding that is not supported: ".to_vec();
+        message.extend_from_slice(name);
+        return crate::failed(&message);
+    }
+    let string = match ran {
+        Ok(string) => string,
+        Err(abrupt) => {
+            let mut message = ended(abrupt);
+            for given in &messages {
+                message.extend_from_slice(b"\n");
+                message.extend_from_slice(&webapi::text::utf8(&given.text));
+            }
+            return crate::failed(&message);
+        }
+    };
+    let mut out: Vec<u8> = Vec::new();
+    out.push(1);
+    out.push(if string.is_some() { 1 } else { 0 });
+    crate::push_string(&mut out, &webapi::text::utf8(&string.unwrap_or(Vec::new())));
+    crate::push_u32(&mut out, messages.len() as u32);
+    for given in &messages {
+        out.push(if given.error { 1 } else { 0 });
+        crate::push_string(&mut out, &webapi::text::utf8(&given.text));
+    }
+    out.push(if agent.host.scripting.is_loaded() { 1 } else { 0 });
+    out
+}

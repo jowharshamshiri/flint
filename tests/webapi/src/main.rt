@@ -1,0 +1,238 @@
+//! The webapi runner (docs/conformance.md): runs WPT's pages for the event loop, Web APIs, scripts and security
+//! against WPT's own test server, for tests/webapi/webapi_test.py, which starts the server and the network helper.
+//!
+//! The first argument is the PEM file of the test server's certificate authority, which the network helper is
+//! given as its only trust roots. Each request is one frame of wire::frame on standard input, and each answer one
+//! frame on standard output: a kind byte, then strings, each a 4-byte big-endian length and its bytes.
+//!
+//! Kind 0 fetches one URL with GET through the network helper, as one exchange (no redirect followed). Its answer
+//! is 1, the status (4 bytes), the response's URL, the number of headers (4 bytes), each header's name and value,
+//! and the body; or 0 and why it failed: the helper's error code, or why the runner refused the URL.
+//!
+//! Kind 1 fetches as a page does, through webapi's fetch machine (src/fetching.rt says how it is asked and what it
+//! answers), and kind 2 starts a new page: a new generation, an empty memory cache and preflight cache. Its answer
+//! is 1.
+//!
+//! Kind 3 loads a page with its scripts and gives what it says (src/loading.rt).
+//!
+//! The network helper is native/network, which the driver starts: the runner writes its requests to descriptor 3
+//! and reads its frames from descriptor 4 (src/network.rt says how its names resolve). The codec helper, native/codec, is
+//! at descriptors 5 and 6 likewise (src/codec.rt).
+
+#![targets("x86_64-linux")]
+
+mod codec;
+mod fetching;
+mod loading;
+mod network;
+
+use codec::Codec;
+use fetching::Page;
+use network::Network;
+use policy::url;
+use std::os::linux;
+use std::vec::Vec;
+use transport::exchange::{self, Destination, Fetch, Header, Method};
+use wire::frame::{self, Frames};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const ERROR: u32 = 2;
+const REQUESTS: u32 = 3;
+const REPLIES: u32 = 4;
+const EINTR: isize = -4;
+const CLOCK_MONOTONIC: u32 = 1;
+
+/// How long one exchange may take, in milliseconds.
+const EXCHANGE_MS: u64 = 30_000;
+
+/// The most bytes of a CA file.
+const MAX_CA_BYTES: u64 = 1 << 20;
+
+
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let written = linux::write(OUTPUT, rest);
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 || written as usize > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(written as usize).1;
+    }
+    true
+}
+
+/// Milliseconds of the monotonic clock, which the helper's deadlines count in.
+#[unconfined]
+fn now_ms() -> u64 {
+    let mut time = [0u8; 16];
+    if linux::clock_gettime(CLOCK_MONOTONIC, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let nanos = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000)
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 {
+        return None;
+    }
+    Some(((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | b[at + 3] as u32)
+}
+
+fn string_at(b: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+    let n = u32_at(b, at)? as usize;
+    let start = at + 4;
+    if n > b.len() - start {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&b[start..start + n]);
+    Some((out, start + n))
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_string(out: &mut Vec<u8>, s: &[u8]) {
+    push_u32(out, s.len() as u32);
+    out.extend_from_slice(s);
+}
+
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn failed(message: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0);
+    out.extend_from_slice(message);
+    out
+}
+
+/// Kind 0: one GET exchange of `target`.
+#[unconfined]
+fn fetch(net: &mut Network, target: &[u8]) -> Vec<u8> {
+    let current = match url::parse(target, None) {
+        Ok(parsed) => parsed,
+        Err(_) => return failed(b"the URL does not parse"),
+    };
+    let addresses = match net.addresses(&current) {
+        Ok(addresses) => addresses,
+        Err(message) => return failed(&message),
+    };
+    let Some(source_origin) = current.origin() else { return failed(b"the URL has no origin") };
+    let mut headers: Vec<Header> = Vec::new();
+    headers.push(Header { name: owned(b"User-Agent"), value: owned(exchange::USER_AGENT) });
+    let request = Fetch {
+        source_origin,
+        url: current.serialize(false),
+        method: Method::get(),
+        headers,
+        body: Vec::new(),
+        destination: Destination::Fetch,
+        redirect_count: 0,
+        deadline_ms: now_ms().saturating_add(EXCHANGE_MS),
+        addresses,
+        max_body: exchange::MAX_BODY_BYTES,
+    };
+    match net.fetch(&request) {
+        Ok(fetched) => {
+            let mut out: Vec<u8> = Vec::new();
+            out.push(1);
+            push_u32(&mut out, fetched.response.status as u32);
+            push_string(&mut out, &fetched.response.url);
+            push_u32(&mut out, fetched.response.headers.len() as u32);
+            for header in fetched.response.headers.as_slice() {
+                push_string(&mut out, &header.name);
+                push_string(&mut out, &header.value);
+            }
+            push_string(&mut out, &fetched.body);
+            out
+        }
+        Err(message) => failed(&message),
+    }
+}
+
+#[unconfined]
+fn answer(net: &mut Network, codec: &mut Codec, page: &mut Page, body: &[u8]) -> Option<Vec<u8>> {
+    let kind = *body.first()?;
+    if kind == 0 {
+        let (target, _) = string_at(body, 1)?;
+        return Some(fetch(net, &target));
+    }
+    if kind == 1 {
+        return Some(fetching::fetch_page(net, page, body));
+    }
+    if kind == 3 {
+        let (target, at) = string_at(body, 1)?;
+        let (property, at) = string_at(body, at)?;
+        let limit = u32_at(body, at)?;
+        return Some(loading::load(net, codec, &target, &property, limit));
+    }
+    if kind == 2 {
+        page.next();
+        return Some([1u8].to_vec());
+    }
+    None
+}
+
+/// Says on standard error why the runner cannot start, and gives the status for it.
+#[unconfined]
+fn refuse(message: &[u8]) -> u8 {
+    let mut line: Vec<u8> = Vec::new();
+    line.extend_from_slice(b"webapi_cases: ");
+    line.extend_from_slice(message);
+    line.push(b'\n');
+    let _ = linux::write(ERROR, line.as_slice());
+    2
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let Some(ca_path) = args.next() else { return refuse(b"usage: webapi_cases CA") };
+    let Ok(ca) = std::fs::read(ca_path.as_str()) else { return refuse(b"the CA file cannot be read") };
+    if ca.len() as u64 > MAX_CA_BYTES {
+        return refuse(b"the CA file is over 1 MiB");
+    }
+    let mut net = Network::new(REQUESTS, REPLIES);
+    if let Err(message) = net.trust(&ca) {
+        return refuse(&message);
+    }
+    let mut page = Page::new();
+    let mut codec = Codec::new();
+    let mut frames = Frames::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let got = linux::read(INPUT, &mut buffer);
+        if got == EINTR {
+            continue;
+        }
+        if got == 0 {
+            return if frames.between() { 0 } else { 2 };
+        }
+        if got < 0 || got as usize > buffer.len() {
+            return 1;
+        }
+        if !frames.push(&buffer[..got as usize]) {
+            return 2;
+        }
+        while let Some(body) = frames.next() {
+            let Some(reply) = answer(&mut net, &mut codec, &mut page, body.as_slice()) else { return 2 };
+            let Some(framed) = frame::frame(reply.as_slice()) else { return 2 };
+            if !write_all(framed.as_slice()) {
+                return 1;
+            }
+        }
+    }
+}

@@ -17,6 +17,7 @@ rules file under `tests/profiles/`; a test fails if the committed manifest is no
 | `html-dom.json` | HTML parsing and DOM core (F03, F04) | `//tests/profiles/wpt:html_dom_manifest_test` |
 | `css.json` | CSS parsing, selectors and cascade (F09) | `//tests/profiles/wpt:css_manifest_test` |
 | `layout-paint.json` | Layout and rendering (F10, F11) | `//tests/profiles/wpt:layout_paint_manifest_test` |
+| `webapi.json` | The event loop, Web APIs, scripts and security (F06, F07, F08, F14) | `//tests/profiles/wpt:webapi_manifest_test` |
 
 WPT's own manifest code (`tools/manifest/sourcefile.py` of the snapshot) decides which files are tests, their type
 (testharness, reftest, crashtest, print-reftest, manual, visual) and their ids, variants included, so a case id is
@@ -31,6 +32,8 @@ the id WPT's runner reports.
 | `status` | `included` or `excluded` |
 | `exclusion` | For an excluded case, the named exclusion of the first rule that matches it (see Rules) |
 | `partial` | For an included case, the exclusions whose `content` pattern its source matches. Its subtests that use those features are out of profile: they are reported apart and never counted as passes. Every other subtest must pass. A reftest or crashtest, which has no subtests, is excluded by the first such exclusion instead, unless it is one of the rules file's `script_apis` (an absent script API a page merely touches, such as reading `offsetTop` to flush layout, does not decide it). |
+| `set_aside` | For an included case, the subtests that its exclusions take out whatever they say: for each exclusion, their `names`, or the pattern (`subtests`) their names match. They are reported apart and never counted. |
+| `required` | For a page of WPT's security-features tool some of whose scenarios are set aside, the subtests of the others: each must have run. |
 | `run` | For an included case, the gate that runs it: the first of the rules file's `gates` that takes it |
 | `subtests` | For a page that a data runner checks, its subtests by name, as WPT's harness names them |
 
@@ -71,6 +74,26 @@ for it. `css_properties_test` checks those lists against
 Strings and `url()` arguments do not count. The rule's exclusion says which kind of value it is: CSS Grid 2 and
 3's track and display keywords are `values-outside-profile`, and anchor positioning's `anchor-center` is
 `properties-outside-profile`.
+
+A rule with `loads` matches a case that WPT's security-features tool made, when what each of its scenarios runs matches
+the pattern: the entries of the tool's helper (`common/security-features/resources/common.sub.js`) for the kind of
+subresource and for each context it is loaded from, the helper's functions they call, and the script the test server
+answers with, unless the scenario expects the request to be blocked, as that script then never runs. When only some
+scenarios match, the case stays in: their subtests are in its `set_aside`, and the others' in `required`.
+
+A rule with `declared_encoding` matches a case whose own page declares an encoding other than UTF-8: by its byte order
+mark, else its Content-Type header, else its first `meta` that gives one.
+
+A rule with `needs` and `id` matches the cases, read one by one, whose every subtest needs what the profile leaves out,
+or whose set-up stops at it. `needs` is the code they run to need it, and generation fails if one of them does not run it.
+
+A rules file that says `follow_scripts` (webapi.rules.json) has its gates and `content` patterns read what a page runs
+instead of its own text alone: its text, what the snapshot's scripts that it loads run at their top level, and those of
+their functions and values that these name, and theirs in turn. A helper's function, or a method of its classes, that opens a frame counts for
+the pages that reach it, not for every page that loads the helper.
+
+The rules file's `set_aside` names subtests of included cases that an exclusion takes out, by what they ask for (a label
+or a charset in their name, or the names themselves), never by how they come out.
 
 A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
 `deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
@@ -544,6 +567,233 @@ written against them hold:
 |---|---|---|
 | The absolute-size keywords for the generic family monospace alone | CSS Fonts 4 §2.5, "Absolute Size Keyword Mapping Table": the user agent may fine-tune the keywords' sizes for different fonts | medium is 13px, and xx-small to xxx-large 9, 10, 12, 13, 16, 20, 26 and 39px, as Firefox and Chrome size them; a size in em or a percentage of a size that comes from a keyword follows it, and a family list naming any other family keeps the 16px sizes |
 | The color schemes Flint supports | CSS Color Adjustment 1 §2.1: a user agent supports the schemes it chooses; an element's used scheme is the first of its `color-scheme` that is supported, else light | light only, the scheme its media environment prefers: `light-dark()` is its first color whatever `color-scheme` asks |
+
+## WPT: the event loop, Web APIs, scripts and security
+
+Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-security-policy/`, `cookies/`, `cors/`,
+`encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/` and `origin/`, `html/semantics/scripting-1/`,
+the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
+`timers/` folders of `html/webappapis/`, `import-maps/`, `mimesniff/`, `mixed-content/`, `subresource-integrity/`,
+`url/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
+`referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
+the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
+`referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
+`Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. Navigations, `a`,
+`area`, `iframe` and `rel=noreferrer` are the page worker's.
+
+5,814 cases: 2,085 included (1,368 at `webapi`, 717 at `page`), 3,729 excluded; 355 included cases are partial.
+
+### Where a case runs
+
+- `page` first: a case whose pages embed or open another document (a frame, `object` or `embed`, `window.open`),
+  submit a form, use a form control, or drive input through testdriver; and four cases of
+  `html/semantics/scripting-1` in which one step is a click or the attributes of focus and input (`autofocus`, `inert`,
+  `accesskey`, `tabindex`), one that makes FormData of a form, and one that decodes an SVG image; and ten more that
+  need a second document, a `select` element, a mouse event, scrolling or Canvas 2D. Frames, controls, forms, input, scrolling and what
+  script draws are the page worker's.
+- `webapi`: every other testharness case or crashtest. A reftest compares pictures, which the page worker's gate makes, so
+  it is `page`'s. `tests/webapi` loads each page with the webapi crate's
+  bindings, scheduling and checks, from WPT's server through the real network helper under transport's and
+  policy's rules.
+
+The server is test configuration only (`tests/webapi/webapi_test.py`, `wptserve.py`): the snapshot's own wptserve,
+run by deps.lock's Python with only the packages the snapshot vendors, serves the snapshot on loopback at ports the
+driver picks (HTTP, HTTPS and HTTP/2, which the frozen manifest's `.h2.` cases load from as wptrunner loads them), under WPT's names (`web-platform.test`, `not-web-platform.test` and their subdomains) and WPT's test
+certificate, whose authority is the helper's only trust root. The runner resolves those names to `127.0.0.1` and
+refuses every other name, so a run sends no DNS query and reaches nothing off the machine. The server is changed in
+one way: it ends each TLS connection with a closure alert (close_notify). It delimits bodies of unknown length by
+closing the connection, and closes TLS without the alert, while RFC 9112 §9.8, which the network helper follows
+(docs/trust-register.md, "The network helper"), says:
+
+> When encountering an incomplete close, a client SHOULD treat as completed all requests for which it has received
+> either
+>
+> 1. as much data as specified in the Content-Length header field or
+> 2. the terminal zero-length chunk (when Transfer-Encoding of chunked is used).
+>
+> A response that has neither chunked transfer coding nor Content-Length is complete only if a valid closure alert
+> has been received. Treating an incomplete message as complete could expose implementations to attack.
+
+Every process the driver starts is
+sealed from GitHub logins (the D-Bus session bus disabled, a `gh` with no login first on `PATH`, empty tokens, a
+`gh` configuration folder of the run's own).
+
+### Rulings
+
+- CSP: `securitypolicyviolation` events are in the profile, as how CSP Level 3 enforcement reports to the
+  document. Delivering reports over the network (`report-uri`, `report-to`, the Reporting API) is not.
+- Encodings: TextDecoder and TextEncoder are UTF-8 only (F03, "Encoding UTF-8 only"); any other label is a
+  RangeError. A case whose own page declares another encoding is excluded, as is one whose every subtest needs one; where
+  some subtests are UTF-8, the others are set aside.
+- An enforced policy that names `sandbox`, `require-trusted-types-for` or `trusted-types` refuses the document: these
+  directives change what may run and Flint does not implement them (F08).
+- Dynamic markup insertion: `document.write`, `writeln`, `open` and `close` are in the profile, through the HTML
+  parser's script-inserted input (the insertion point, and the parser pausing and resuming as the HTML Standard's
+  "dynamic markup insertion" says). The frozen manifest runs the 35 cases that use them at `webapi`, and script ordering
+  in `html/semantics/scripting-1` depends on them.
+
+### Judging a case
+
+A case passes as wptrunner reads a testharness result (`tests/webapi/gate.py`'s `judge`): the harness's status is OK,
+and every subtest passes, but for a partial case's subtests that are out of profile. Those are reported by name, case
+by case, in the gate's output, and are never counted as passes. A subtest is out of profile only when it does not
+pass and its message is, exactly and as a whole, the engine's error for an absent name of one of that case's
+exclusions (`absent` in webapi.rules.json):
+
+- the bare message a step's exception leaves, or testharness's
+  `promise_test: Unhandled rejection with value: object "<Error>: <message>"`, whose `<Error>` must fit the form;
+- one of the forms `<name> is not defined` (a ReferenceError), `<expression> is not a function`,
+  `<expression> is not a constructor` or `<expression> is undefined` (TypeErrors), an expression being identifiers
+  joined by dots and its name the last of them;
+- the name one of the exclusion's `names`, as a whole identifier, or, for a `constructors` entry, the whole
+  expression with `is not a constructor` (`File is not a constructor`, for File's constructor, but not `File is not
+  defined`).
+
+Two things more come from the manifest. A subtest it sets aside is out of profile whether it passes or not. And a
+subtest it requires must have run: on a page with such subtests an uncaught error in one of the forms above for an absent name of its exclusions, after
+which testharness.js reports the harness as ERROR and goes on, does not fail the case, since the required subtests show
+that it did go on. Nor does a timeout of the harness there, when each subtest that did not end is one the manifest sets aside.
+
+A case passes only if one of its subtests is in the profile: one that checks nothing fails the gate, and the manifest leaves it out
+under the exclusion that takes its subtests.
+
+No absent name is anything the profile keeps (`//tests/webapi:gate_test` checks it against the bindings' model), so a
+real failure of Flint's can never be one. A passing subtest always counts, and any other failure is a failure. The
+engine's TypeErrors name the expression they reached once the bindings land; until they do, those forms match nothing
+and such subtests count as failures. `//tests/webapi:gate_test` holds the named cases: an out-of-profile failure, a
+real failure that mentions an excluded name in passing, a pass, and each form.
+
+### The interfaces scripts see
+
+F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
+(`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
+page's scripts. It keeps 93 interfaces:
+
+- DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
+  `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
+  `Text`, `Comment`, `ProcessingInstruction`), its collections (`NodeList`, `HTMLCollection`, `DOMTokenList`),
+  `MutationObserver` and `MutationRecord`, `NodeIterator`, `TreeWalker` and `NodeFilter`.
+- HTML: `HTMLElement` and the simple element interfaces (`html`, `head`, `title`, `base`, `link`, `meta`, `style`,
+  `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, unknown elements, and `script`), `DOMStringMap`, `Window`,
+  `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
+  `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
+- SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
+  An SVG `script` element runs as one of HTML does.
+- CSSOM: the style sheets, their rules and the declarations of a rule, a `style` attribute and `getComputedStyle`.
+- `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the no-ancestor members
+  (`top`, `parent`, `frames`, `length`, `opener`, `frameElement`), timers, animation frames, `queueMicrotask`,
+  `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
+- The rest: `console`, `Performance` (`now`, `timeOrigin`, `toJSON`), `Crypto` (without `subtle`), `URL`,
+  `URLSearchParams`, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, `Headers`, `Request`, `Response`,
+  `XMLHttpRequest` and its event targets, `ProgressEvent`, `DOMException` and `QuotaExceededError`.
+
+`innerText` gives an element's descendant text, as the HTML Standard says of an element that is not being rendered: no
+element has a box before the page worker lays the page out. Setting it needs none.
+
+Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
+`setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer` and
+`runScripts` options, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, layout geometry
+(`getBoundingClientRect` and the rest), `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+`matchMedia`, `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
+`document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
+scripts make none), and forms, which are the page worker's (FormData takes no form).
+
+### Exclusions
+
+| Name | Contract | Cases it removes |
+|---|---|---|
+| `tentative` | §3 D09: conformance scope is fixed at contract baseline | Cases WPT marks tentative |
+| `workers` | §2 Excluded: service/shared/dedicated workers | Worker globals, and pages that start a worker or a worklet, their own way or through the security-features helper |
+| `xml-documents` | §2: supported documents are UTF-8 HTML | XML documents, and responses read as XML documents |
+| `encodings` | F03: encoding UTF-8 only | Decoding, encoding or sniffing an encoding other than UTF-8 |
+| `cross-origin-documents` | §2 Excluded; F14 | Embedding or opening a document of another origin (cross-origin fetches stay in, under F14) |
+| `streams` | F07: Headers/Request/Response, Fetch | ReadableStream, WritableStream, TransformStream, and bodies read or sent as streams |
+| `abort` | F04, F07: APIs outside profile absent | AbortController, AbortSignal |
+| `file-reading` | F07: Blob | File's constructor, FileReader, FileReaderSync, FileList |
+| `web-crypto-subtle` | F07: crypto.getRandomValues and randomUUID | SubtleCrypto and CryptoKey |
+| `csp-outside-profile` | F08's list of directives | Directives F08 does not name, and CSP reports over the network |
+| `fetch-outside-profile` | F07, F14 | Fetch metadata, ORB/CORB/CORP, fetchLater, keepalive, priority, compression dictionaries, connection pooling, local network access, stale-while-revalidate, media Range requests, redirect-navigate |
+| `transports-outside-profile` | F07: APIs outside profile absent | WebSocket, EventSource, WebTransport, sendBeacon |
+| `media-elements` | §2 Excluded: audio/video playback | Audio and video |
+| `web-assembly` | §2 Excluded | WebAssembly |
+| `shadow-dom` | F04, F07: APIs outside profile absent | ShadowRoot, attachShadow, declarative shadow roots, slots |
+| `custom-elements` | F04, F07: APIs outside profile absent | CustomElementRegistry and custom element reactions |
+| `domparser-xmlserializer` | F04, F07: APIs outside profile absent | DOMParser and XMLSerializer |
+| `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
+| `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
+| `structured-clone` | F07: APIs outside profile absent | structuredClone, postMessage, MessageChannel, MessageEvent, and pages whose every subtest is reported by a message |
+| `document-open` | F03: document.write for active synchronous parser scripts only | Writing into a document that no parser reads |
+| `javascript-urls` | F14: no file:// or javascript: top-level navigation | Navigating the page itself to a `javascript:` URL, by `location` or a link |
+| `range` | F04, F07: APIs outside profile absent | Range and Selection (`document.createRange`) |
+| `filesystem-urls` | F07: APIs outside profile absent | Scripts at a `filesystem:` URL, which no standard has |
+| `resource-timing` | F06: performance.now; F07: APIs outside profile absent | The performance timeline (`performance.getEntriesByName`), `performance.timing` and `performance.navigation` |
+| `sanitizer` | F04, F07: APIs outside profile absent | The Sanitizer API, `setHTML` and the `sanitizer` option of the unsafe methods |
+| `contradicts-the-standard` | §14: correcting objectively erroneous inclusion | Cases and subtests that expect what the frozen standard, or their own page, rules out: below |
+| `content-codings` | F02: chunked/gzip responses | Bodies in br or zstd: one in a coding that is not supported is given as it came |
+| `over-budget` | §11: JS heap 128 MiB, decoded resource 16 MiB each, 10 million steps a task | An array of ten million elements, a body of 27 MB once decoded, and a test of 1.7 million assertions in one task |
+| `origin-interface` | F07: APIs outside profile absent | The Origin interface |
+| `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
+| `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
+| `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
+| `image-formats` | §5: libpng, libjpeg-turbo | A case that waits for GIF images to load |
+| `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
+| `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
+
+`contradicts-the-standard` sets aside three subtests of
+`/content-security-policy/style-src/inline-style-allowed-while-cloning-objects.sub.html`, whose policy is
+`style-src 'self'`:
+
+- Subtests 19 and 20, which the page leaves unnamed, expect the computed background of `ops`, and of its clone, to be that
+  of `violetOps`. The policy blocks the `style` attribute that gives `ops` its background, and script gives `violetOps`
+  the same one, which the policy allows. The page itself asserts that `ops.style.background` and the clone's are empty.
+- "non-HTML namespace" expects `getAttribute("style")` of an `svg` element to be empty as its attribute is blocked. The HTML
+  Standard says of a blocked attribute only that "the style rules defined in the attribute's value must not be applied to
+  the element": the attribute keeps its text. What the subtest goes on to check, that a style which script sets on
+  an `svg` element is its clone's too, the webapi crate's own tests hold.
+
+It sets aside ten subtests of `/html/semantics/scripting-1/the-script-element/text-module/ignore-content-type.any.html`,
+whose Content-Type has a character past U+00FF. WPT's server cannot write such a header and answers 500, and a module
+whose response is not ok does not load. Chrome, Firefox and Safari fail these subtests too.
+
+It leaves out two cases of `/html/semantics/scripting-1/the-template-element/template-for/`, each of one subtest. The
+webapi crate's own tests hold what the standard says there.
+
+- `template-for-eof.html` expects a patch's markers to be gone when the file ends inside its template. The HTML Standard
+  removes them at the template's end tag; its steps for an end-of-file token ("in template") close the template and leave
+  them. Chrome removes them and passes this case: the entry says nothing of how browsers do.
+- `template-for-move-cross-document.html` expects the node before `#after` to be the text "A". The page's own `script`
+  element stands between them.
+
+It sets aside, where the pinned text says otherwise:
+
+- `/fetch/api/redirect/redirect-origin.any.html`, two subtests that expect no `Origin` on a same-origin POST. Fetch's "append a
+  request `Origin` header" gives every request that writes one.
+- `/fetch/api/basic/scheme-blob.sub.any.html`, one that expects a Blob of the type "invalid" to have none. The File API drops a
+  type only for characters outside U+0020 to U+007E.
+- `/xhr/send-authentication-cors-setrequestheader-no-cred.htm`, one that expects a failed synchronous `send()` to return. XHR's
+  request error steps throw.
+- `/fetch/h1-parsing/lone-cr.window.html`, one that expects "Header: Value", CR LF and LF to be refused for a lone CR. There is
+  none in it: each CR has its LF.
+- `/cookies/origin-bound-cookies/port-bound-cookies.html`, left out: it expects cookies to be kept apart by port. RFC 6265 §8.5 says
+  they are not. Chrome, Firefox and Safari fail it.
+- The two `consume-empty` cases of `/fetch/api/`, the subtest that expects an empty FormData's body to be empty text. The
+  `multipart/form-data` encoding ends with its closing boundary.
+
+Flint goes beyond the pinned HTML Standard in one check. A script element whose module is in the module map already gets it from there,
+with no fetch and so, by the standard's text, no check of the page's policy: a `modulepreload` link, whose request counts as "not
+parser-inserted", would let a parser-inserted script past `strict-dynamic`. Flint checks such an element against the policy as if it
+fetched, and counts a hash only if the module was checked against it. `script-src-strict_dynamic_modulepreload_parser_inserted_module.html`
+and `script-src-strict_dynamic_modulepreload_integrity_mismatch.html` of `/content-security-policy/script-src/` expect this.
+
+`either-outcome` also leaves out `/fetch/http-cache/partial.any.html` and `post-patch.any.html`: RFC 9111 lets a cache store a
+partial response (§3.3) or the content that answers a POST (§9.3.3 of RFC 9110) and asks none to. It leaves out
+`history_pushstate_too_many_calls.optional.html` and `history_replacestate_too_many_calls.optional.html` too, which want a limit on how
+often a page may call them: the HTML Standard allows one and asks for none. And it sets aside the three subtests of
+`/fetch/h1-parsing/status-code.window.html` that take a status of one or two digits, which RFC 9112 §4 calls no status code.
+
+`either-outcome` sets aside four subtests of the same `ignore-content-type.any.html`, whose Content-Type has a CR or an LF
+inside. RFC 9110 §5.5 has a recipient "either reject the message or replace each of those characters with SP". Flint's
+network helper rejects it; Chrome and Firefox load the module.
 
 ## Test262: the F05 JavaScript profile
 

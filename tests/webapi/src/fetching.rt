@@ -1,0 +1,314 @@
+//! Kind 1 of the runner: a fetch as a page makes one, run by webapi's fetch machine (crates/webapi/src/fetch.rt)
+//! with this runner as its host: each exchange goes through the network helper, with the page's cookies when it
+//! includes credentials; the page's memory cache and CORS-preflight cache, and the cookie jar, last across requests
+//! until kind 2 starts a new page.
+//!
+//! A kind 1 request is the kind byte and then, in order: the page's URL, the target URL and the method (strings);
+//! the mode, credentials, redirect and cache modes (one byte each, in the order of their enums in fetch.rt and
+//! cors.rt); the use-CORS-preflight flag (a byte); the integrity metadata (a string); the number of headers (4
+//! bytes) and each header's name and value; and the body, as a presence byte and a string. Its answer is 1, the
+//! response's type (a byte, in the order of `Kind`), the failure's message (empty but for a network error), what a
+//! script sees of the status (4 bytes) and its status message, URL, headers and body (a presence byte and a string), whether it was
+//! redirected (a byte), and then each exchange the fetch sent: the number of them (4 bytes) and each one's method,
+//! URL, whether it went with credentials (a byte), and its headers (a count and each name and value).
+
+use crate::network::Network;
+use policy::url::{self, Url};
+use session::cookie::{Context, Jar};
+use session::site;
+use std::os::linux;
+use std::vec::Vec;
+use transport::cache::Cache;
+use transport::exchange::{self, Destination, Fetch, Header, Method};
+use webapi::cors::Credentials;
+use webapi::fetch::{
+    CacheMode, Client, Exchange, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Request, Step,
+};
+use webapi::headers::List;
+use webapi::origin::Origin;
+
+const CLOCK_REALTIME: u32 = 0;
+
+/// The memory cache's limit for one page (D13).
+const CACHE_BYTES: usize = 8 << 20;
+
+/// How long one exchange may take, in milliseconds.
+const EXCHANGE_MS: u64 = 30_000;
+
+/// The page's state that lasts across its fetches.
+#[derive(Drop)]
+pub struct Page {
+    cache: Cache,
+    preflights: PreflightCache,
+    jar: Jar,
+    generation: u64,
+}
+
+impl Page {
+    pub fn new() -> Page {
+        Page { cache: Cache::new(CACHE_BYTES, 1), preflights: PreflightCache::new(), jar: Jar::new(), generation: 1 }
+    }
+
+    /// Kind 2: a new page, with a new generation; the cookie jar stays, as a browser's does.
+    pub fn next(&mut self) {
+        self.generation += 1;
+        self.cache.begin(self.generation);
+        self.preflights = PreflightCache::new();
+    }
+}
+
+/// Wall-clock seconds, as the cache and the cookie jar count them.
+#[unconfined]
+fn now_s() -> u64 {
+    let mut time = [0u8; 16];
+    if linux::clock_gettime(CLOCK_REALTIME, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(b)
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        let v = crate::u32_at(self.bytes, self.at)?;
+        self.at += 4;
+        Some(v)
+    }
+
+    fn string(&mut self) -> Option<Vec<u8>> {
+        let (s, next) = crate::string_at(self.bytes, self.at)?;
+        self.at = next;
+        Some(s)
+    }
+}
+
+fn units(bytes: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for b in bytes.iter() {
+        out.push(*b as u16);
+    }
+    out
+}
+
+fn transport_destination(d: webapi::request::Destination) -> Destination {
+    match d {
+        webapi::request::Destination::Document => Destination::Document,
+        webapi::request::Destination::Script => Destination::Script,
+        webapi::request::Destination::Style => Destination::Style,
+        webapi::request::Destination::Image => Destination::Image,
+        webapi::request::Destination::Font => Destination::Font,
+        _ => Destination::Fetch,
+    }
+}
+
+/// The request that kind 1 describes, and its page's URL.
+fn read_request(body: &[u8]) -> Option<(Url, Request)> {
+    let mut r = Reader { bytes: body, at: 1 };
+    let page = url::parse(&r.string()?, None).ok()?;
+    let target = url::parse(&r.string()?, Some(&page)).ok()?;
+    let method = Method::new(&r.string()?)?;
+    let mode = match r.byte()? {
+        0 => Mode::SameOrigin,
+        1 => Mode::NoCors,
+        2 => Mode::Cors,
+        3 => Mode::Navigate,
+        _ => return None,
+    };
+    let credentials = match r.byte()? {
+        0 => Credentials::Omit,
+        1 => Credentials::SameOrigin,
+        2 => Credentials::Include,
+        _ => return None,
+    };
+    let redirect = match r.byte()? {
+        0 => RedirectMode::Follow,
+        1 => RedirectMode::Error,
+        2 => RedirectMode::Manual,
+        _ => return None,
+    };
+    let cache = match r.byte()? {
+        0 => CacheMode::Default,
+        1 => CacheMode::NoStore,
+        2 => CacheMode::Reload,
+        3 => CacheMode::NoCache,
+        4 => CacheMode::ForceCache,
+        5 => CacheMode::OnlyIfCached,
+        _ => return None,
+    };
+    let use_preflight = r.byte()? == 1;
+    let integrity = r.string()?;
+    let count = r.number()?;
+    let mut headers = List::new();
+    for _ in 0..count {
+        let name = r.string()?;
+        let value = r.string()?;
+        headers.append(&name, &value);
+    }
+    let body_present = r.byte()? == 1;
+    let request_body = r.string()?;
+    let mut request = Request::new(target, Origin::of(&page));
+    request.method = method;
+    request.mode = mode;
+    request.credentials = credentials;
+    request.redirect = redirect;
+    request.cache = cache;
+    request.use_preflight = use_preflight;
+    request.unsafe_request = true;
+    request.integrity = units(&integrity);
+    request.headers = headers;
+    request.body = if body_present { Some(request_body) } else { None };
+    Some((page, request))
+}
+
+fn push_list(out: &mut Vec<u8>, list: &List) {
+    crate::push_u32(out, list.headers.len() as u32);
+    for (n, v) in list.headers.iter() {
+        crate::push_string(out, n);
+        crate::push_string(out, v);
+    }
+}
+
+/// Sends one exchange of the fetch through the helper: the page's cookies go with it when it includes credentials,
+/// and its response's are kept.
+#[unconfined]
+fn send(net: &mut Network, page: &mut Page, page_url: &Url, exchange_: &Exchange, redirect_count: u8) -> Outcome {
+    let Ok(addresses) = net.addresses(&exchange_.url) else { return Outcome::Failed };
+    let now = now_s();
+    let context = Context {
+        http: true,
+        same_site: site::same_site(page_url, &exchange_.url),
+        top_level: false,
+        safe_method: exchange_.method.is_safe(),
+    };
+    let mut headers: Vec<Header> = Vec::new();
+    for (n, v) in exchange_.headers.headers.iter() {
+        headers.push(Header { name: n.clone(), value: v.clone() });
+    }
+    if exchange_.credentials {
+        let cookies = page.jar.header(&exchange_.url, now, context);
+        if cookies.len() > 0 {
+            headers.push(Header { name: b"Cookie".to_vec(), value: cookies });
+        }
+    }
+    let Some(source_origin) = page_url.origin() else { return Outcome::Failed };
+    let request = Fetch {
+        source_origin,
+        url: exchange_.url.serialize(false),
+        method: exchange_.method.clone(),
+        headers,
+        body: exchange_.body.clone(),
+        destination: transport_destination(exchange_.destination),
+        redirect_count,
+        deadline_ms: crate::now_ms().saturating_add(EXCHANGE_MS),
+        addresses,
+        max_body: exchange::MAX_BODY_BYTES,
+    };
+    match net.fetch(&request) {
+        Ok(fetched) => {
+            let mut list = List::new();
+            for h in fetched.response.headers.iter() {
+                if exchange_.credentials && h.name.eq_ignore_ascii_case(b"set-cookie") {
+                    let _ = page.jar.set(&exchange_.url, &h.value, now, context);
+                }
+                list.headers.push((h.name.clone(), h.value.clone()));
+            }
+            Outcome::Response {
+                status: fetched.response.status,
+                status_text: fetched.response.status_text,
+                headers: list,
+                body: fetched.body,
+            }
+        }
+        Err(_) => Outcome::Failed,
+    }
+}
+
+/// Kind 1.
+#[unconfined]
+pub fn fetch_page(net: &mut Network, page: &mut Page, body: &[u8]) -> Vec<u8> {
+    let Some((page_url, request)) = read_request(body) else { return crate::failed(b"a malformed kind 1 request") };
+    let client = Client {
+        origin: Origin::of(&page_url),
+        csp: webapi::csp::List { policies: Vec::new(), self_origin: Origin::of(&page_url) },
+        generation: page.generation,
+        accept_language: b"en".to_vec(),
+        referrer_policy: webapi::referrer::Policy::Empty,
+        entries: Vec::new(),
+    };
+    let mut fetcher = Fetcher::new(request, client);
+    let mut sent: Vec<Vec<u8>> = Vec::new();
+    let mut count: u32 = 0;
+    let mut step = fetcher.start(&mut page.cache, &mut page.preflights, now_s());
+    // Each exchange is answered by a step: a preflight, the request, and at most 20 redirects, each with its own
+    // preflight, so 64 steps are more than one fetch takes.
+    for _ in 0..64 {
+        match step {
+            Step::Done(response) => {
+                let mut out: Vec<u8> = Vec::new();
+                out.push(1);
+                out.push(match response.kind {
+                    Kind::Basic => 0,
+                    Kind::Cors => 1,
+                    Kind::Default => 2,
+                    Kind::Error => 3,
+                    Kind::Opaque => 4,
+                    Kind::OpaqueRedirect => 5,
+                });
+                match response.failure {
+                    Some(f) => crate::push_string(&mut out, f.message()),
+                    None => crate::push_string(&mut out, b""),
+                }
+                crate::push_u32(&mut out, response.visible_status() as u32);
+                crate::push_string(&mut out, response.visible_status_message());
+                match response.visible_url() {
+                    Some(u) => crate::push_string(&mut out, &u.serialize(false)),
+                    None => crate::push_string(&mut out, b""),
+                }
+                push_list(&mut out, &response.visible_headers());
+                match response.visible_body() {
+                    Some(b) => {
+                        out.push(1);
+                        crate::push_string(&mut out, b);
+                    }
+                    None => {
+                        out.push(0);
+                        crate::push_string(&mut out, b"");
+                    }
+                }
+                out.push(if response.redirected() { 1 } else { 0 });
+                crate::push_u32(&mut out, count);
+                for s in sent.iter() {
+                    out.extend_from_slice(s);
+                }
+                return out;
+            }
+            Step::Blob(_) => {
+                step = fetcher.blob(&mut page.cache, &mut page.preflights, now_s(), None);
+            }
+            Step::Send(ex) => {
+                let mut record: Vec<u8> = Vec::new();
+                crate::push_string(&mut record, ex.method.name());
+                crate::push_string(&mut record, &ex.url.serialize(false));
+                record.push(if ex.credentials { 1 } else { 0 });
+                push_list(&mut record, &ex.headers);
+                sent.push(record);
+                count += 1;
+                let request_time = now_s();
+                let outcome = send(net, page, &page_url, &ex, fetcher.request.redirect_count);
+                step = fetcher.received(&mut page.cache, &mut page.preflights, outcome, request_time, now_s());
+            }
+        }
+    }
+    crate::failed(b"the fetch took more than 64 steps")
+}
