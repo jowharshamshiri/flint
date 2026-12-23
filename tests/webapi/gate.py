@@ -99,6 +99,13 @@ def absent_harness_error(case, harness, names, constructors):
         and absent_failure(message, names, constructors)
 
 
+def set_aside_error(case, harness):
+    """Whether a harness error is, exactly and as a whole, the uncaught error that the manifest says an exclusion costs the page
+    (`ends_in`), on a page whose `required` subtests it names."""
+    return "required" in case and harness["status"] == "ERROR" \
+        and any(harness.get("message") == entry["ends_in"] for entry in case.get("set_aside", []) if "ends_in" in entry)
+
+
 def set_aside_timeout(case, harness, subtests):
     """Whether a harness timed out for nothing but subtests that the manifest sets aside, on a page whose `required` subtests it
     names: one of them never ended, and each of the others did."""
@@ -147,7 +154,7 @@ def judge(case, harness, subtests, absent):
                          else _WITHOUT_SUBTESTS.get(harness["status"], "the harness ended with " + harness["status"])
                          + (": " + harness["message"] if harness.get("message") else "")})
     sound = harness["status"] == "OK" or absent_harness_error(case, harness, names, constructors) \
-        or set_aside_timeout(case, harness, subtests)
+        or set_aside_error(case, harness) or set_aside_timeout(case, harness, subtests)
     passed = sound and not failures
     return {"id": case["id"], "passed": passed, "harness": harness, "passes": passes, "failures": failures,
             "out_of_profile": out_of_profile}

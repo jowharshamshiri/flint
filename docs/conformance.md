@@ -32,7 +32,7 @@ the id WPT's runner reports.
 | `status` | `included` or `excluded` |
 | `exclusion` | For an excluded case, the named exclusion of the first rule that matches it (see Rules) |
 | `partial` | For an included case, the exclusions whose `content` pattern its source matches. Its subtests that use those features are out of profile: they are reported apart and never counted as passes. Every other subtest must pass. A reftest or crashtest, which has no subtests, is excluded by the first such exclusion instead, unless it is one of the rules file's `script_apis` (an absent script API a page merely touches, such as reading `offsetTop` to flush layout, does not decide it). |
-| `set_aside` | For an included case, the subtests that its exclusions take out whatever they say: for each exclusion, their `names`, or the pattern (`subtests`) their names match. They are reported apart and never counted. |
+| `set_aside` | For an included case, the subtests that its exclusions take out whatever they say: for each exclusion, their `names`, or the pattern (`subtests`) their names match. They are reported apart and never counted. `ends_in` is the uncaught error in which the page ends for the exclusion's sake, after its `required` subtests. |
 | `required` | For a page of WPT's security-features tool some of whose scenarios are set aside, the subtests of the others: each must have run. |
 | `run` | For an included case, the gate that runs it: the first of the rules file's `gates` that takes it |
 | `subtests` | For a page that a data runner checks, its subtests by name, as WPT's harness names them |
@@ -93,7 +93,8 @@ their functions and values that these name, and theirs in turn. A helper's funct
 the pages that reach it, not for every page that loads the helper.
 
 The rules file's `set_aside` names subtests of included cases that an exclusion takes out, by what they ask for (a label
-or a charset in their name, or the names themselves), never by how they come out.
+or a charset in their name, or the names themselves), never by how they come out. Beside `required`, `ends_in` gives the uncaught error
+that the exclusion costs the page, exactly as testharness.js reports it.
 
 A rule with `superseded` matches the one case it names: a case that asserts behaviour a standard frozen in
 `deps.lock` has replaced, so that no implementation of the frozen standard passes it. The rule names the frozen
@@ -663,7 +664,7 @@ exclusions (`absent` in webapi.rules.json):
 Two things more come from the manifest. A subtest it sets aside is out of profile whether it passes or not. And a
 subtest it requires must have run: on a page with such subtests an uncaught error in one of the forms above for an absent name of its exclusions, after
 which testharness.js reports the harness as ERROR and goes on, does not fail the case, since the required subtests show
-that it did go on. Nor does a timeout of the harness there, when each subtest that did not end is one the manifest sets aside.
+that it did go on. Nor does the one error that a set aside entry gives as `ends_in`. Nor does a timeout of the harness there, when each subtest that did not end is one the manifest sets aside.
 
 A case passes only if one of its subtests is in the profile: one that checks nothing fails the gate, and the manifest leaves it out
 under the exclusion that takes its subtests.

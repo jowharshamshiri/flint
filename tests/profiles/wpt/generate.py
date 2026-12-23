@@ -75,7 +75,8 @@ The rules file's `set_aside` names subtests, of the cases an `id` pattern matche
 included case: those whose names match `subtests`, or the names listed in `names`. They are fixed here by what they ask
 for, and say nothing of whether they pass. The case is partial for that exclusion. With `required`, the names of subtests
 that must have run, an uncaught error for the absent name does not fail the page: `names` is empty where that error is all
-that the feature costs the case. `needs` is what the case runs to need the feature, checked as it is for a rule.
+that the feature costs the case. `ends_in`, beside `required`, is the uncaught error of another kind, exactly as testharness.js
+reports it, that the feature costs the page. `needs` is what the case runs to need the feature, checked as it is for a rule.
 
 A rule with `superseded`, `default_font_metrics`, `linguistic_analysis`, `bundled_font_coverage`, `ua_defined` or
 `outside_profile` excludes the one case it names; docs/conformance.md says when each may.
@@ -1066,8 +1067,10 @@ def generate(wpt, rules, rules_name, rules_dir):
 
     set_aside_rules = []
     for r in rules.get("set_aside", []):
-        if set(r) - {"required", "needs"} not in ({"id", "exclusion", "subtests"}, {"id", "exclusion", "names"}):
-            fail("a set_aside rule for %r takes id, subtests or names, and may take required and needs" % r.get("exclusion"))
+        if set(r) - {"required", "needs", "ends_in"} not in ({"id", "exclusion", "subtests"}, {"id", "exclusion", "names"}):
+            fail("a set_aside rule for %r takes id, subtests or names, and may take required, needs and ends_in" % r.get("exclusion"))
+        if "ends_in" in r and not r.get("required"):
+            fail("a set_aside rule for %r that gives ends_in names what is required" % r["exclusion"])
         if r["exclusion"] not in rules["exclusions"]:
             fail("a set_aside rule names the unknown exclusion %r" % r["exclusion"])
         set_aside_rules.append([re.compile(r["id"]), r, 0])
@@ -1095,7 +1098,7 @@ def generate(wpt, rules, rules_name, rules_dir):
                 entry[2] += 1
                 if "needs" in r and not re.search(r["needs"], runs):
                     fail("%s does not run what its set_aside rule says: %s" % (case_id, r["needs"]))
-                aside.append({k: r[k] for k in ("exclusion", "subtests", "names") if k in r})
+                aside.append({k: r[k] for k in ("exclusion", "subtests", "names", "ends_in") if k in r})
                 required = required + r.get("required", [])
         return aside, required
 

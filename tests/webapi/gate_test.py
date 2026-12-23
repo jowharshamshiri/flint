@@ -166,6 +166,17 @@ def judging(gate, rules_path, bindings_path, root):
     check(not gate.judge(blocked, dict(rejected, message="Unhandled rejection: other is not defined"), both, absent)["passed"],
           "but no other rejection")
 
+    # A page that ends in the error which the manifest gives for what it sets aside.
+    ended = {"id": "/x/f.html", "partial": ["encodings"], "required": ["blocked"],
+             "set_aside": [{"exclusion": "encodings", "names": ["allowed"], "ends_in": "TypeError: frame is null"}]}
+    null = {"status": "ERROR", "message": "TypeError: frame is null"}
+    check(gate.judge(ended, null, both, absent)["passed"], "the error that the manifest gives, with what is required")
+    check(not gate.judge(ended, dict(null, message="TypeError: frame is null, or so"), both, absent)["passed"], "but no other error")
+    check(not gate.judge(ended, dict(null, status="TIMEOUT"), both, absent)["passed"], "nor another end")
+    check(not gate.judge(ended, null, both[:1], absent)["passed"], "nor without what is required")
+    check(not gate.judge({k: v for k, v in ended.items() if k != "required"}, null, both, absent)["passed"],
+          "nor on a page that requires no subtest by name")
+
     # A page that waits for ever for what the manifest sets aside: only that may be left unended.
     late = {"status": "TIMEOUT", "message": None}
     waits = [subtest("allowed", "TIMEOUT", "Test timed out"), subtest("blocked", "PASS")]
