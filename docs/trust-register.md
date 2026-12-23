@@ -16,8 +16,8 @@ claims about its code, as the compiler has it before it writes machine code:
 - An end: a function of a `#![total]` crate also returns, but for those marked `#[partial]`, or `#[unconfined]` for the
   calls they wait on. `crates/supervisor` and `crates/worker` serve until they are told to stop, and are `#![never_panics]` alone.
 - Limited system calls: a crate with `specs/Allows.antt` makes no system call but those the file allows. That is the
-  allocator's alone for each, `crates/automation` among them, but for `crates/webapi` and for the `pipe` module of `crates/wire`
-  (both below).
+  allocator's alone for each, `crates/automation` among them, but for `crates/webapi`, the `pipe` module of `crates/wire` and
+  the `helper` module of `crates/font` (each below).
 - Its contracts: whatever a function's `ensures` states holds when it returns.
 
 Nearly every `ensures` in flint bounds a result: a number's range, an index within its list, a length kept. Three
@@ -192,14 +192,13 @@ woff2's decoder through `native/codec/woff2_decode.cc`, its C interface). It dec
 reports their metrics and coverage, shapes runs, rasterizes glyphs and resolves bidi embedding levels, each when a
 `renderJob` frame asks (`schemas/ipc-v1.json`), and decides nothing: which font a text uses, where lines break and how
 a line's runs are ordered are layout's, in Rattle. Its client, `crates/font`, is a proved build that assumes nothing
-beyond this register: whatever the helper answers, the client does not panic. That the helper answers at all is not
-claimed: `Helper`'s methods that wait for it, those of `layout::text::Fonts` but `breaks` among them, are
-`#[partial]` and `#[never_panics]`, since a read or write of its pipes may block. Layout and paint, which call them,
-stay sound: a `#[total]` generic function claims to end only if every method of its bounds ends (Rattle's `total_if`
-of `bounds-end`, `toolchain/rattle/rattle/compiler/proving/statements/README.md`, "The spec that each word means"),
-and claims the rest, that it never panics among it, whether or not they end. So over `Helper`, `layout::block::layout`
-and `paint::build::display_list` are proved not to panic and are not claimed to end, and a crate that calls them is
-`#![never_panics]`, not `#![total]`. Review of the adapter: it parses only the
+beyond this register: whatever the helper answers, the client does not panic, and whether it answers or not, the client goes on:
+`Helper` gives each job a deadline (30 s, `PATIENCE_MS` of `crates/font/src/helper.rt`), over `wire`'s `pipe`, whose reads and writes
+do not wait and whose `poll`s end by the deadline (the entry on what Linux answers at once), and takes at most 65,536 chunks of one
+answer. So its methods, those of `layout::text::Fonts` among them, are `#![total]` like the rest of the crate, and may make no system
+call but `clock_gettime`, `poll`, `preadv2`, `pwritev2` and the allocator's (`crates/font/specs/Allows.antt`). Layout and paint, which
+call them through that trait, make no call of their own but the allocator's (each crate's `specs/Allows.antt`), and over `Helper` they
+are proved to end as well as not to panic. Review of the adapter: it parses only the
 supervisor's frames, reads no environment, reads only the bundled fonts (`resources/fonts`, deps.lock's Noto
 releases) and the bytes that jobs carry, and checks each input's size before it decodes it: at most 16 MiB of bytes
 and of decoded pixels or font (§11), 64 loaded fonts and 64 MiB of them, sizes up to 4096 px, glyph coverage up to
