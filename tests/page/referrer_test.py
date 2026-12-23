@@ -110,6 +110,22 @@ def referrers(page, other):
     check(came("/start") == (None, None), "and one of the caller's by back with none", came("/start"))
 
 
+def metas(page, other):
+    """When the policy of a meta element begins: with what follows it in the same markup, and in what a script inserts at once, after the scripts
+    before it."""
+    start = address(page.origin, "/start", page="<!doctype html><meta name=referrer content=no-referrer><img src=/parsed-image><script src=/parsed-script></script>")
+    page.flint.ask("navigate", url=start)
+    seen = [came(path) for path in ["/parsed-image", "/parsed-script"]]
+    check(seen == [(None, None)] * 2, "a meta element's policy holds for the rest of its markup", seen)
+    start = address(page.origin, "/start", page="<!doctype html><title>x</title>")
+    page.flint.ask("navigate", url=start)
+    page.run("""async () => { const all = new DocumentFragment(), make = (name, set) => all.append(Object.assign(document.createElement(name), set)); window.asked = [];
+        make('script', { textContent: "asked.push(fetch('/before'))" }); make('meta', { name: 'referrer', content: 'no-referrer' }); make('script', { textContent: "asked.push(fetch('/after'))" });
+        document.head.append(all); await Promise.all(asked); }""")
+    seen = [came(path) for path in ["/before", "/after"]]
+    check(seen == [(start, None), (None, None)], "one that a script inserts with scripts around it holds for those after it", seen)
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     for server in servers:
@@ -117,10 +133,11 @@ def main():
     own, other = [f"http://127.0.0.1:{server.server_port}" for server in servers]
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [own, other], folder)
-        try:
-            referrers(Page(flint, own), other)
-        except (AssertionError, KeyError, TypeError, ValueError) as error:
-            check(False, "referrers went to its end", repr(error))
+        for part in [referrers, metas]:
+            try:
+                part(Page(flint, own), other)
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
         check(flint.close() == 0, "flint ends with 0")
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
