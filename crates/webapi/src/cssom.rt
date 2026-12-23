@@ -23,7 +23,7 @@ use crate::view::{self, Measures};
 use crate::window::{Window, text};
 use css::animate::Motion;
 use css::computed::{self, NoLayout, Style};
-use css::decl::Block;
+use css::decl::{Block, Declaration};
 use css::document::{Computer, style_attribute};
 use css::media::MediaList;
 use css::parse::Stream;
@@ -50,6 +50,7 @@ use js::value::{Ref, Value, from_i64, from_u32, from_u64};
 use policy::referrer::Policy;
 use policy::url::{self, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// The bits of a rule's handle that hold its place in its sheet; the sheet's number is above them.
@@ -223,6 +224,17 @@ impl Styles {
             replacing: false,
         });
         number
+    }
+
+    /// Whether the page's sheets hold more than a session's may.
+    fn holds_too_much(&self) -> bool {
+        let mut rules: usize = 0;
+        let mut weight: usize = 0;
+        for (_, entry) in &self.sheets {
+            rules = rules.saturating_add(entry.sheet.rules.len());
+            weight = weight.saturating_add(entry.sheet.weight);
+        }
+        rules > sheet::MAX_RULES || weight > sheet::MAX_WEIGHT
     }
 
     /// Gives an element its style sheet, in place of any that it had: the sheet's number. One of another title than the preferred is
@@ -507,12 +519,23 @@ fn resolved_url(given: &[u32], base: &Url) -> Text {
     }
 }
 
+fn has_url(declaration: &Declaration) -> bool {
+    match &declaration.value {
+        Specified::Value(value) => value.parts.iter().any(|part| matches!(part, Cv::Url(_))),
+        _ => false,
+    }
+}
+
 /// Makes the URLs of a sheet's rules absolute, for what is worked out of them: script sees them as they were written.
 fn absolute(sheet: &mut Sheet, base: &Url, found: &mut Vec<Text>) {
     for rule in sheet.rules.iter_mut() {
         match rule {
             Rule::Style { block, .. } | Rule::Keyframe { block, .. } => {
-                for declaration in block.decls.iter_mut() {
+                // The others stay the page's own, which this copy of the sheet shares.
+                if !block.decls.iter().any(has_url) {
+                    continue;
+                }
+                for declaration in Rc::make_mut(block).decls.iter_mut() {
                     if let Specified::Value(value) = &mut declaration.value {
                         for part in value.parts.iter_mut() {
                             if let Cv::Url(given) = part {
@@ -861,7 +884,7 @@ fn block_of(host: &Window, of: Declarations) -> Result<Block, Exception> {
     Ok(match of {
         Declarations::Inline(element) => style_attribute(&host.nodes.dom, element, quirks(host)?)?,
         Declarations::Rule(number, rule) => match host.page.styles.sheets.get(&number).and_then(|entry| entry.sheet.rules.get(rule)) {
-            Some(Rule::Style { block, .. } | Rule::Keyframe { block, .. }) => block.clone(),
+            Some(Rule::Style { block, .. } | Rule::Keyframe { block, .. }) => Block::clone(&**block),
             _ => Block::new(),
         },
         Declarations::Computed(..) | Declarations::Nothing | Declarations::FontFace(..) => Block::new(),
@@ -882,14 +905,17 @@ fn put_block(host: &mut Window, of: Declarations, block: Block) -> Result<(), Ex
         }
         Declarations::Rule(number, rule) => {
             if let Some(entry) = host.page.styles.sheets.get_mut(&number) {
-                match entry.sheet.rules.get_mut(rule) {
-                    Some(Rule::Style { block: kept, .. }) => *kept = block,
-                    Some(Rule::Keyframe { block: kept, .. }) => *kept = sheet::in_keyframe(block),
-                    _ => {}
-                }
+                let (kept, block) = match entry.sheet.rules.get_mut(rule) {
+                    Some(Rule::Style { block: kept, .. }) => (kept, block),
+                    Some(Rule::Keyframe { block: kept, .. }) => (kept, sheet::in_keyframe(block)),
+                    _ => return Ok(()),
+                };
+                let (before, after) = (kept.weight(), block.weight());
+                *kept = Rc::new(block);
+                entry.sheet.reweigh(before, after);
             }
             host.page.styles.sheets_changed = true;
-            Ok(())
+            if host.page.styles.holds_too_much() { Err(Exception::ResourceLimit) } else { Ok(()) }
         }
         Declarations::Computed(..) | Declarations::Nothing | Declarations::FontFace(..) => Err(Exception::Corrupt),
     }
@@ -1286,7 +1312,8 @@ fn replace_rules(styles: &mut Styles, number: u64, source: &[u16]) {
         let new = without_imports(source);
         // The rules that script has keep what they say: they are the sheet's no more.
         let kept = entry.sheet.rules.len();
-        let Sheet { rules, top, namespaces, .. } = new;
+        let Sheet { rules, top, namespaces, weight, .. } = new;
+        entry.sheet.reweigh(0, weight);
         for rule in rules {
             entry.sheet.rules.push(moved(rule, kept));
         }
@@ -1309,11 +1336,23 @@ fn moved(rule: Rule, by: usize) -> Rule {
     }
 }
 
+/// Ends the page if its sheets hold more than a session's may (docs/specification.md §11). What gives a sheet rules asks this
+/// before anything is worked out of them.
+#[unconfined]
+pub fn check_rules(agent: &mut Agent<Window>) -> Completion<()> {
+    if agent.host.page.styles.holds_too_much() {
+        agent.host.log_error(b"The page's style sheets hold more than 100000 rules, or too many declarations");
+        return Err(Abrupt::Heap);
+    }
+    Ok(())
+}
+
 /// Does the first replacement that `replace` asked for, and fulfills its promise.
 #[unconfined]
 pub fn replace_next(agent: &mut Agent<Window>) -> Completion<()> {
     let Some((number, source, promise)) = agent.host.page.styles.replacements.pop_front() else { return Ok(()) };
     replace_rules(&mut agent.host.page.styles, number, &source);
+    check_rules(agent)?;
     let base = agent.roots.len();
     agent.roots.push(promise);
     let sheet = sheet_object(agent, number);
@@ -1330,6 +1369,7 @@ pub fn replace_next(agent: &mut Agent<Window>) -> Completion<()> {
 #[unconfined]
 pub fn module_sheet(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Completion<Value> {
     let number = agent.host.page.styles.add(without_imports(source), None, true, None, None);
+    check_rules(agent)?;
     if let Some(entry) = agent.host.page.styles.sheets.get_mut(&number) {
         entry.base = Some(base.clone());
     }
@@ -1751,6 +1791,7 @@ fn sheet_member(agent: &mut Agent<Window>, id: u32, number: u64, arguments: &[Va
             let given = scalar(agent, argument(arguments, 0), budget)?;
             replaceable(agent, number)?;
             replace_rules(&mut agent.host.page.styles, number, &given);
+            check_rules(agent)?;
             Ok(Value::Undefined)
         }
         CSS_STYLE_SHEET_REPLACE => {
@@ -1818,6 +1859,7 @@ fn keyframes_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize
             // What is no keyframe adds none.
             let end = entry.sheet.list(list).map_or(0, |frames| frames.len());
             let _ = entry.sheet.insert_rule(list, &given, end);
+            check_rules(agent)?;
         }
         _ => {
             let found = entry.sheet.find_keyframe(rule, &given);

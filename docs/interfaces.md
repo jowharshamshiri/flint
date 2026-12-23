@@ -414,6 +414,9 @@ serialization, template patching, the depth limit and XML files), `//crates/html
 element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree of a `dom::node::Dom`. Numbers are
 exact fixed-point values in millionths (`text::Num`), since CSSOM serializes at most six decimals; there is no
 floating point in the crate.
+A session's style sheets hold at most `sheet::MAX_RULES` (100,000) rules, and declarations and parts of values that come to
+`sheet::MAX_WEIGHT` (2,000,000) together, which bounds their memory: a sheet is parsed no further than just past either, and `webapi`
+then ends the page with RESOURCE_LIMIT.
 
 | Module | Public interface |
 |---|---|

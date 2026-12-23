@@ -39,6 +39,12 @@ const ends = type => new Promise(r => document.addEventListener(type, () => r(),
     "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
 @media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
 <script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
+    # Section 11 lets a session hold 100,000 rules. A border is 17 declarations: css's sheet::MAX_WEIGHT bounds what they take.
+    "/most-rules": "<!doctype html><style>" + "p { border-top: 1px solid; margin: 0 }" * 100000 + "</style><p>p</p>",
+    "/too-many-rules": "<!doctype html><style>" + "p { top: 0 }" * 100001 + "</style><p>p</p>",
+    "/most-declarations": "<!doctype html><style>" + "p { border: 1px solid }" * 58000 + "</style><p>p</p>",
+    "/too-many-declarations": "<!doctype html><style>" + "p { border: 1px solid }" * 100000 + "</style><p>p</p>",
+    "/rules-of-two": "<!doctype html><style>" + "p { top: 0 }" * 60000 + "</style><style>" + "p { top: 0 }" * 40001 + "</style><p>p</p>",
 }
 
 
@@ -143,13 +149,30 @@ def sheets(page):
               ["--own", True, "0px", 'url("x.png")'], "a computed style lists custom properties, and its URLs are absolute")
 
 
+def many(page):
+    flint = page.flint
+    count = "() => [document.styleSheets[0].cssRules.length, getComputedStyle(document.querySelector('p')).borderTopWidth]"
+    check(isinstance(flint.ask("navigate", url=page.origin + "/most-rules"), dict), "a page may have 100000 rules")
+    page.same(count, [100000, "1px"], "  which style it")
+    page.same("() => { document.styleSheets[0].cssRules[99999].style.borderTopWidth = '2px'; return [99998, 99999].map(i => document.styleSheets[0].cssRules[i].style.borderTopWidth); }",
+              ["1px", "2px"], "  each with declarations of its own")
+    answer = flint.ask("evaluate", source="() => { document.styleSheets[0].insertRule('p { top: 0 }', 0); return 'inserted'; }")
+    check(answer == "RESOURCE_LIMIT", "a rule inserted past them ends the page with RESOURCE_LIMIT", answer)
+    check(isinstance(flint.ask("navigate", url=page.origin + "/most-declarations"), dict), "a page may have a million declarations")
+    page.same(count, [58000, "1px"], "  which style it")
+    for path, what in [("/too-many-rules", "a sheet of 100001 rules"), ("/too-many-declarations", "a sheet of too many declarations"), ("/rules-of-two", "two sheets of 100001 rules together")]:
+        answer = flint.ask("navigate", url=page.origin + path)
+        check(answer == "RESOURCE_LIMIT", f"{what} is RESOURCE_LIMIT", answer)
+    check(isinstance(flint.ask("navigate", url=page.origin + "/rules"), dict), "and the session shows the next page")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, motion, rules, sheets]:
+        for part in [used, text, motion, rules, sheets, many]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
