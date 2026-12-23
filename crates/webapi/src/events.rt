@@ -269,8 +269,8 @@ pub struct Events {
     handlers: Vec<Handler>,
     /// An exception is being reported: one that a listener throws meanwhile goes to the console alone.
     pub reporting: bool,
-    /// The event whose listener runs, which `window.event` is.
-    running: Option<u64>,
+    /// The events whose listeners run, innermost last, each with the realm of its listener: `window.event` is that realm's last.
+    running: Vec<(u32, u64)>,
 }
 
 impl Events {
@@ -282,7 +282,7 @@ impl Events {
             free_targets: Vec::new(),
             handlers: Vec::new(),
             reporting: false,
-            running: None,
+            running: Vec::new(),
         }
     }
 
@@ -812,7 +812,10 @@ fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown:
             }
         }
         // `window.event` is this event while its listener runs.
-        let outer = agent.host.targets.running.replace(handle);
+        let callback = listener_object(&agent.host, listener.callback);
+        let realm = if callback.is_object() { agent.function_realm(callback).unwrap_or(agent.realm) } else { realm_of_current(agent, handle) };
+        let depth = agent.host.targets.running.len();
+        agent.host.targets.running.push((realm, handle));
         let outcome = if listener.callback < HANDLER_CALLBACK {
             call_listener(agent, (listener.callback % HANDLER_CALLBACK) as u32, handle, budget)
         } else {
@@ -821,21 +824,33 @@ fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown:
         let outcome = match outcome {
             // What a listener throws is reported, and the next runs.
             Err(Abrupt::Throw(error)) => {
-                let callback = if listener.callback < HANDLER_CALLBACK {
-                    Value::Object((listener.callback % HANDLER_CALLBACK) as u32)
-                } else {
-                    agent.host.targets.handlers.get((listener.callback - HANDLER_CALLBACK) as usize).map_or(Value::Null, |handler| handler.value)
-                };
+                let callback = listener_object(&agent.host, listener.callback);
                 report_from(agent, callback, error, budget)
             }
             other => other,
         };
-        agent.host.targets.running = outer;
+        agent.host.targets.running.truncate(depth);
         outcome?;
         // A callback that no script called is followed by a microtask checkpoint (HTML §8.1.4.4).
         checkpoint(agent, budget)?;
     }
     Err(Abrupt::Fuel)
+}
+
+/// What a listener's number stands for: the object that was given, or the value of an event handler, which is not compiled yet while
+/// it is undefined.
+fn listener_object(host: &Window, callback: u64) -> Value {
+    if callback < HANDLER_CALLBACK {
+        return Value::Object((callback % HANDLER_CALLBACK) as u32);
+    }
+    host.targets.handlers.get((callback - HANDLER_CALLBACK) as usize).map_or(Value::Null, |handler| handler.value)
+}
+
+/// The realm of the target that an event is at.
+#[unconfined]
+fn realm_of_current(agent: &Agent<Window>, handle: u64) -> u32 {
+    let current = agent.host.targets.entry(handle).and_then(|entry| entry.event.current_target);
+    current.and_then(|target| realm_of_target(agent, target)).unwrap_or(agent.realm)
 }
 
 /// The object of the event's current target.
@@ -846,6 +861,22 @@ fn current_target(agent: &mut Agent<Window>, handle: u64) -> Completion<Value> {
         None => return Err(Abrupt::Defect),
     };
     target_object(agent, target)
+}
+
+/// A TypeError of the realm that a callback object is of (Web IDL §3.12, "call a user object's operation").
+#[unconfined]
+pub fn callback_error(agent: &mut Agent<Window>, callback: Value, message: &[u8]) -> Abrupt {
+    let realm = agent.object_realm(callback).unwrap_or(agent.realm);
+    match agent.enter_realm(realm) {
+        Ok(before) => {
+            let error = agent.type_error(message);
+            match agent.enter_realm(before) {
+                Ok(_) => error,
+                Err(abrupt) => abrupt,
+            }
+        }
+        Err(abrupt) => abrupt,
+    }
 }
 
 /// Calls a listener's callback: the function it is, or its `handleEvent` (Web IDL §3.12, "call a user object's
@@ -867,7 +898,7 @@ fn call_listener(agent: &mut Agent<Window>, callback: Ref, handle: u64, budget: 
             Ok(operation) => if is_callable(&agent.heap, operation) {
                 agent.call(operation, function, &[event], budget)
             } else {
-                Err(agent.type_error(b"The listener's handleEvent is no function"))
+                Err(callback_error(agent, function, b"The listener's handleEvent is no function"))
             },
             Err(abrupt) => Err(abrupt),
         }
@@ -1232,7 +1263,10 @@ fn compiled(agent: &mut Agent<Window>, index: usize, budget: u32) -> Completion<
         }
     }
     let base = agent.roots.len();
+    // It is a function of its element's document's realm, whoever asks for it.
+    let caller = agent.enter_realm(agent.host.page.realm)?;
     let made = compile(agent, &handler, budget);
+    agent.enter_realm(caller)?;
     agent.roots.truncate(base);
     let value = match made {
         Ok(value) => value,
@@ -1361,7 +1395,8 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
         }
     }
     if id == WINDOW_EVENT {
-        return Ok(Some(match agent.host.targets.running {
+        let own = agent.host.page.realm;
+        return Ok(Some(match agent.host.targets.running.iter().rev().find(|(realm, _)| *realm == own).map(|(_, handle)| *handle) {
             Some(handle) => object(agent, handle)?,
             None => Value::Undefined,
         }));
