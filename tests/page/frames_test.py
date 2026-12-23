@@ -20,6 +20,8 @@ from images_test import pixels  # noqa: E402
 
 INNER = """<!doctype html><title>Inner</title><body style="margin: 0; background: #0f0"><p id=p>inner</p>
 <script>window.v = 7; window.when = [parent === top, self !== top, frameElement && frameElement.id, parent.document.title];</script>"""
+CHECKED = """<!doctype html><body><p>p</p><script src=/set.js onerror="window.refused = 1"></script><script src=/set.js crossorigin integrity="sha256-S08IWVHCQvwap1dkD3sv3b8WFFTmzhiHJlg4J0L/vV4="></script>
+<script src=/set.js integrity="sha256-S08IWVHCQvwap1dkD3sv3b8WFFTmzhiHJlg4J0L/vV4=" onerror="refused++"></script><link rel=stylesheet href=/set.css onerror="refused++">"""
 PAGES = {
     "/": """<!doctype html><title>Outer</title><body style="margin: 0"><script>window.loads = []; window.seen = [];</script>
 <iframe id=a name=an src="/inner" width=200 height=100 onload="loads.push('a')" style="border: 0; display: block"></iframe>
@@ -43,11 +45,17 @@ for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => go
     "/self": "<!doctype html><title>Self</title><iframe id=f src=/self></iframe>",
     "/empty": "<!doctype html><title>Empty</title><body>",
     "/framed-out": INNER,
+    "/checked": CHECKED,
+    "/unchecked": CHECKED,
+    "/set.js": "window.ran = (window.ran || 0) + 1;",
+    "/set.css": "p { top: 7px }",
     "/ancestors": INNER,
 }
 HEADERS = {
     "/framed-out": [("X-Frame-Options", "DENY")],
     "/ancestors": [("Content-Security-Policy", "frame-ancestors 'none'")],
+    "/checked": [("Integrity-Policy", "blocked-destinations=(script style)")],
+    "/unchecked": [("Integrity-Policy", "blocked-destinations=(script), sources=(other)")],
     "/policy": [("Content-Security-Policy", "frame-src 'none'; script-src 'unsafe-inline'")],
 }
 PAGES["/policy"] = "<!doctype html><title>Policy</title><script>window.said = []; document.addEventListener('securitypolicyviolation', e =>" \
@@ -67,7 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = PAGES.get(path)
         self.send_response(200 if body else 404)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", {".js": "text/javascript", ".css": "text/css"}.get(os.path.splitext(path)[1], "text/html; charset=utf-8"))
         for name, value in HEADERS.get(path, []):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body or "")))
@@ -227,6 +235,19 @@ def blocked(page):
     page.same("() => [f.contentDocument, said]", [None, [["frame-src", page.origin + "/inner"]]], "frame-src keeps a frame out, and says so")
 
 
+def policies(page):
+    for path, wanted in [("/checked", [1, "auto", 3]), ("/unchecked", [3, "7px", 0])]:
+        page.go(path)
+        page.same("() => [window.ran, getComputedStyle(document.querySelector('p')).top, window.refused || 0]", wanted, f"{path[1:]}: a script and a sheet without integrity metadata are refused as Integrity-Policy says")
+    page.go("/empty")
+    page.same("""async () => { const f = document.body.appendChild(document.createElement('iframe')), of = f.contentWindow.history, next = () => new Promise(r => { f.onload = r; }); f.src = '/inner'; await next(); return [of === f.contentWindow.history, f.contentWindow.history === f.contentWindow.history]; }""",
+              [False, True], "a document that takes the place of the empty one has a history of its own")
+    page.same("""async () => { await new Promise(r => setTimeout(r, 20)); const f = document.body.appendChild(document.createElement('iframe')), next = () => new Promise(r => { f.onload = () => setTimeout(r); }); f.srcdoc = '<p>one'; await next(); f.contentWindow.location.href = '/inner'; await next();
+        document.head.insertAdjacentHTML('beforeend', '<meta http-equiv=Content-Security-Policy content="img-src &#39;none&#39;">'); f.contentWindow.history.back(); await next(); let said = 0; const d = f.contentDocument; d.addEventListener('securitypolicyviolation', () => said++);
+        const i = d.createElement('img'); await new Promise(r => { i.onload = i.onerror = r; i.src = '/inner'; }); await new Promise(r => setTimeout(r, 20)); return [d.body.textContent, said]; }""", ["one", 0],
+              "a srcdoc document that the history comes back to has the policies that it had")
+
+
 def targets(page):
     page.go("/empty")
     page.same("""async () => { document.body.insertAdjacentHTML('beforeend', '<base target=two><iframe name=one></iframe><iframe name=two></iframe><form action=/inner target=one><input name=n value=v><button formtarget=two>go</button></form><a href=/inner?a>a</a><a href=/inner?s target=_self></a>');
@@ -262,7 +283,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, targets, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:

@@ -173,3 +173,194 @@ pub fn matches(bytes: &[u8], metadata_list: &[u16]) -> bool {
     }
     false
 }
+
+/// An integrity policy (§3.10): the destinations of requests that are not made without integrity metadata.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    pub scripts: bool,
+    pub styles: bool,
+}
+
+impl Policy {
+    /// The one of a document whose response gives none.
+    pub fn none() -> Policy {
+        Policy { scripts: false, styles: false }
+    }
+
+    /// "Processing an integrity policy" with the value of an `Integrity-Policy` header. One that is no dictionary of structured fields
+    /// blocks nothing, nor one whose sources do not hold `inline`, the one there is.
+    pub fn of_header(value: &[u8]) -> Policy {
+        let Some(members) = dictionary(value) else { return Policy::none() };
+        // Of a key that is there twice the last counts (RFC 9651 §4.2.2).
+        let list = |name: &[u8]| members.iter().rev().find(|member| member.0.as_slice() == name).map(|member| &member.1);
+        let holds = |name: &[u8], token: &[u8]| list(name).map_or(false, |tokens| tokens.iter().any(|one| one.as_slice() == token));
+        if list(b"sources").is_some() && !holds(b"sources", b"inline") {
+            return Policy::none();
+        }
+        Policy { scripts: holds(b"blocked-destinations", b"script"), styles: holds(b"blocked-destinations", b"style") }
+    }
+}
+
+/// A place in a structured field's text (RFC 9651 §4.2).
+#[derive(Clone, Copy)]
+struct Field<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Field<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    /// Goes past `byte`, if it is next.
+    fn take(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.at = self.at.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Goes past the bytes that `fits` says of, and gives them.
+    fn while_fits<F: Fn(u8) -> bool + Drop>(&mut self, fits: F) -> &'a [u8] {
+        let from = self.at;
+        for &byte in self.text.get(from..).unwrap_or(&[]) {
+            if !fits(byte) {
+                break;
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        self.text.get(from..self.at).unwrap_or(&[])
+    }
+
+    /// A key (§4.2.3.3).
+    fn key(&mut self) -> Option<Vec<u8>> {
+        match self.peek() {
+            Some(byte) if byte.is_ascii_lowercase() || byte == b'*' => {}
+            _ => return None,
+        }
+        Some(self.while_fits(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-' || byte == b'.' || byte == b'*').to_vec())
+    }
+
+    /// A bare item (§4.2.3.1): Some(Some(..)) for a token, whose text it is, Some(None) for any other, None if there is none.
+    fn item(&mut self) -> Option<Option<Vec<u8>>> {
+        let first = self.peek()?;
+        if first.is_ascii_alphabetic() || first == b'*' {
+            let marks: &[u8] = b"!#$%&'*+-.^_`|~:/";
+            return Some(Some(self.while_fits(|byte| byte.is_ascii_alphanumeric() || marks.contains(&byte)).to_vec()));
+        }
+        if first == b'"' {
+            self.take(b'"');
+            for _ in self.at..self.text.len() {
+                let byte = self.peek()?;
+                self.at = self.at.saturating_add(1);
+                if byte == b'"' {
+                    return Some(None);
+                }
+                if byte == b'\\' {
+                    match self.peek() {
+                        Some(b'"') | Some(b'\\') => self.at = self.at.saturating_add(1),
+                        _ => return None,
+                    }
+                } else if byte < 0x20 || byte > 0x7e {
+                    return None;
+                }
+            }
+            return None;
+        }
+        if first == b':' {
+            self.take(b':');
+            self.while_fits(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'=');
+            return if self.take(b':') { Some(None) } else { None };
+        }
+        if first == b'?' {
+            self.take(b'?');
+            return if self.take(b'0') || self.take(b'1') { Some(None) } else { None };
+        }
+        // A number, or a date, which is one after an @.
+        self.take(b'@');
+        self.take(b'-');
+        let whole = self.while_fits(|byte| byte.is_ascii_digit()).len();
+        if whole == 0 || whole > 15 {
+            return None;
+        }
+        if self.take(b'.') {
+            let part = self.while_fits(|byte| byte.is_ascii_digit()).len();
+            if part == 0 || part > 3 || whole > 12 {
+                return None;
+            }
+        }
+        Some(None)
+    }
+
+    /// The parameters after an item (§4.2.3.2), which mean nothing here. False if they are none.
+    fn parameters(&mut self) -> bool {
+        for _ in 0..self.text.len() {
+            if !self.take(b';') {
+                return true;
+            }
+            self.while_fits(|byte| byte == b' ');
+            if self.key().is_none() || (self.take(b'=') && self.item().is_none()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The tokens of an inner list whose parenthesis was taken (§4.2.1.2).
+    fn tokens(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..self.text.len() {
+            self.while_fits(|byte| byte == b' ');
+            if self.take(b')') {
+                return if self.parameters() { Some(out) } else { None };
+            }
+            if let Some(token) = self.item()? {
+                out.push(token);
+            }
+            if !self.parameters() || (self.peek() != Some(b' ') && self.peek() != Some(b')')) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+/// The members of a dictionary (RFC 9651 §4.2.2), each with the tokens of its inner list, none for a value of another kind; None if the
+/// text is no dictionary.
+fn dictionary(text: &[u8]) -> Option<Vec<(Vec<u8>, Vec<Vec<u8>>)>> {
+    let mut field = Field { text, at: 0 };
+    let mut out: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    field.while_fits(|byte| byte == b' ');
+    if field.peek().is_none() {
+        return Some(out);
+    }
+    for _ in 0..text.len() {
+        let key = field.key()?;
+        let mut tokens: Vec<Vec<u8>> = Vec::new();
+        if field.take(b'=') {
+            if field.take(b'(') {
+                tokens = field.tokens()?;
+            } else {
+                field.item()?;
+                if !field.parameters() {
+                    return None;
+                }
+            }
+        } else if !field.parameters() {
+            return None;
+        }
+        out.push((key, tokens));
+        field.while_fits(|byte| byte == b' ' || byte == 0x09);
+        if field.peek().is_none() {
+            return Some(out);
+        }
+        if !field.take(b',') {
+            return None;
+        }
+        field.while_fits(|byte| byte == b' ' || byte == 0x09);
+    }
+    // A comma was last.
+    None
+}

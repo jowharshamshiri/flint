@@ -726,6 +726,9 @@ place, `contentDocument` is null, and the element's `load` event fires. The same
 `frame-ancestors` or `X-Frame-Options` keeps out. A `sandbox` without `allow-scripts` runs none. A page has at most 256 frames, 16
 deep. `object`, `embed` and `frame` show no document.
 
+An `Integrity-Policy` header has the scripts and style sheets of a document refused that are asked for without integrity metadata
+(Subresource Integrity §3.10); the reports that it and its report-only form ask for are not sent.
+
 `innerText` gives the text of an element that is rendered as it is (HTML §3.2.7): white space collapsed, hidden text left out, line
 breaks where blocks, `br` and rows are, and tabs between cells. Text that `::first-line` or `::first-letter` changes is as it is without
 them.
