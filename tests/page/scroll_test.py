@@ -165,13 +165,22 @@ d.remove(); return r; }"""
         check(seen[name] == value, f"a table with captions: {name}", seen[name])
 
 
+def grids(flint, origin):
+    """A grid is part of what overflows its container, with the padding after it (CSS Grid 1 §5.3)."""
+    flint.ask("navigate", url=origin + "/")
+    seen = flint.ask("evaluate", source="""() => ['ltr', 'rtl'].map(way => { document.body.insertAdjacentHTML('beforeend',
+`<div style="display: grid; direction: ${way}; grid-template: 400px / 300px; width: 100px; height: 100px; padding: 10px; overflow: hidden"><div style="width: 10px; height: 10px"></div></div>`);
+const g = document.body.lastElementChild, r = [g.scrollWidth, g.scrollHeight]; g.remove(); return r; })""")["value"]
+    check(seen == [[320, 420], [320, 420]], "an empty part of a grid is scrolled to", seen)
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [scrolling, tables]:
+        for part in [scrolling, tables, grids]:
             part(flint, origin)
         flint.close()
     server.shutdown()
