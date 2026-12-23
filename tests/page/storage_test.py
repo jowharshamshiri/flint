@@ -117,6 +117,38 @@ def restored(launcher, origins, folder, snapshot, before, read, one):
     flint.close()
 
 
+
+def longest(launcher, origins, folder, one):
+    """A snapshot as long as a line may be, and one a byte longer. JSON writes a NUL in six bytes, so one origin's quota holds enough."""
+    flint = Flint(launcher, origins, folder)
+    flint.ask("navigate", url=one + "/set")
+
+    def exported():
+        flint.next += 1
+        flint.process.stdin.write(json.dumps({"id": str(flint.next), "method": "exportState", "params": {}}).encode() + b"\n")
+        flint.process.stdin.flush()
+        line = flint.process.stdout.readline().rstrip(b"\n")
+        answer = json.loads(line)
+        return len(line) if answer["ok"] else answer["error"]["code"]
+
+    fill = "(nuls, more) => { localStorage.setItem('k', '\\0'.repeat(nuls) + 'x'.repeat(more)); return localStorage.k.length; }"
+    most, nuls = 16 * 1024 * 1024, 2796000
+    check(flint.ask("evaluate", source=fill, args=[nuls, 0]) == {"value": nuls}, "a value of NULs is within the origin's quota")
+    size = exported()
+    check(isinstance(size, int) and nuls * 6 < size < most, "its snapshot is one line", size)
+    room = most - size
+    flint.ask("evaluate", source=fill, args=[nuls, room])
+    check(exported() == most, "a snapshot may be as long as a line of 16 MiB")
+    flint.ask("evaluate", source=fill, args=[nuls, room + 1])
+    answer = exported()
+    check(answer == "RESOURCE_LIMIT", "one a byte longer is RESOURCE_LIMIT", answer)
+    check(flint.ask("info")["state"] == "Ready" and flint.ask("evaluate", source="() => localStorage.k.length") == {"value": nuls + room + 1},
+          "which leaves the page and what it stored as they were")
+    flint.ask("evaluate", source="() => localStorage.clear()")
+    check(isinstance(exported(), int), "and with less stored the session exports again")
+    check(flint.close() == 0, "close ends flint with 0")
+
+
 def main():
     launcher = launcher_of(sys.argv[1])
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
@@ -128,6 +160,7 @@ def main():
         kept = storage(flint, one, two)
         check(flint.close() == 0, "close ends flint with 0")
         restored(launcher, [one, two], folder, *kept, one)
+        longest(launcher, [one, two], folder, one)
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
 

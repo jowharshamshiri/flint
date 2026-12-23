@@ -174,6 +174,15 @@ def sheets(page):
               ["--own", True, "0px", 'url("x.png")'], "a computed style lists custom properties, and its URLs are absolute")
 
 
+def pseudo(page):
+    page.flint.ask("navigate", url=page.origin + "/rules")
+    page.same("""() => { document.head.insertAdjacentHTML('beforeend', '<style>input::file-selector-button, a { top: 7px }</style>');
+        document.body.insertAdjacentHTML('beforeend', '<input type=file><a></a>'); const i = document.querySelector('input');
+        return [document.querySelector('input::file-selector-button'), document.querySelectorAll('::file-selector-button, a').length, i.matches('::file-selector-button'),
+            i.closest('input::file-selector-button'), getComputedStyle(i).top, getComputedStyle(document.querySelector('a')).top, [...document.styleSheets].pop().cssRules[0].selectorText]; }""",
+              [None, 1, False, None, "auto", "7px", "input::file-selector-button, a"], "::file-selector-button parses and matches no element")
+
+
 def many(page):
     flint = page.flint
     count = "() => [document.styleSheets[0].cssRules.length, getComputedStyle(document.querySelector('p')).borderTopWidth]"
@@ -204,7 +213,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, sheets, alternate, many]:
+        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
