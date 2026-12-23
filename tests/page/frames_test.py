@@ -227,6 +227,21 @@ def blocked(page):
     page.same("() => [f.contentDocument, said]", [None, [["frame-src", page.origin + "/inner"]]], "frame-src keeps a frame out, and says so")
 
 
+def targets(page):
+    page.go("/empty")
+    page.same("""async () => { document.body.insertAdjacentHTML('beforeend', '<base target=two><iframe name=one></iframe><iframe name=two></iframe><form action=/inner target=one><input name=n value=v><button formtarget=two>go</button></form><a href=/inner?a>a</a><a href=/inner?s target=_self></a>');
+        const [one, two] = document.querySelectorAll('iframe'), form = document.querySelector('form'), at = () => [one, two].map(f => f.contentWindow.location.pathname + f.contentWindow.location.search), seen = [];
+        const next = f => new Promise(r => f.addEventListener('load', r, { once: true }));
+        let came = next(one); form.submit(); await came; seen.push(at()); came = next(two); form.querySelector('button').click(); await came; seen.push(at());
+        came = next(two); document.querySelector('a').click(); await came; seen.push(at()); return [location.pathname, ...seen]; }""",
+              ["/empty", ["/inner?n=v", "blank"], ["/inner?n=v", "/inner?n=v"], ["/inner?n=v", "/inner?a"]], "a form and a link go to the frame that their target names, or that of the first base")
+    page.same("""async () => { const one = document.querySelector('iframe'), w = one.contentWindow; const inner = w.document.body.appendChild(w.document.createElement('iframe'));
+        const next = f => new Promise(r => f.addEventListener('load', r, { once: true })); const a = inner.contentDocument.body.appendChild(inner.contentDocument.createElement('a')); a.href = '/inner?p';
+        a.target = '_parent'; const came = next(one); a.click(); await came; return [one.contentWindow.location.search, frames.length]; }""", ["?p", 2], "and to the frame around it")
+    page.run("() => { const d = document.querySelector('iframe').contentDocument, a = d.body.appendChild(d.createElement('a')); a.href = '/empty?top'; a.target = '_top'; a.click(); }")
+    check(page.flint.ask("wait", selector="title", state="attached", timeoutMs=3000) is not None and page.flint.ask("info")["url"].endswith("/empty?top"), "  or to the page's place", page.flint.ask("info"))
+
+
 def realms(page):
     page.go("/empty")
     page.same("""async () => { const f = document.body.appendChild(document.createElement('iframe')), w = f.contentWindow, heard = [];
@@ -247,7 +262,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:

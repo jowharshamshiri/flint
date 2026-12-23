@@ -392,6 +392,103 @@ pub fn window_named(agent: &Agent<Window>, wanted: &[u16]) -> Option<Value> {
     None
 }
 
+/// The realms of the documents in the frames under that of `realm`, in the order of the frames, each before those under it.
+fn realms_under(host: &Window, realm: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut open: Vec<u32> = Vec::new();
+    open.push(realm);
+    for _ in 0..MAX_FRAMES + 1 {
+        let Some(at) = open.pop() else { break };
+        if at != realm {
+            out.push(at);
+        }
+        for frame in host.frames.list.iter().rev() {
+            if frame.parent == at {
+                open.push(frame.realm);
+            }
+        }
+    }
+    out
+}
+
+/// The realm of the document whose place a navigation that names `target` takes (§7.3.1.7, "rules for choosing a navigable"), which
+/// the entered document asks for. A name that no frame has, `_blank` among them, is that of a new window: a session has none, and what
+/// asks goes there itself, as a user agent may choose.
+#[unconfined]
+fn chosen(agent: &Agent<Window>, target: &[u16]) -> u32 {
+    let own = agent.host.page.realm;
+    let around = agent.host.frames.list.iter().find(|frame| frame.realm == own).map(|frame| frame.parent);
+    let is = |keyword: &[u8]| name::equal_ignoring_ascii_case(target, &name::ascii(keyword));
+    if target.len() == 0 || is(b"_self") || is(b"_blank") {
+        return own;
+    }
+    if is(b"_parent") {
+        return around.unwrap_or(own);
+    }
+    if is(b"_top") {
+        return 0;
+    }
+    // The nearest: under the document itself, then under those around it.
+    let mut at = Some(own);
+    for _ in 0..MAX_FRAMES + 1 {
+        let Some(root) = at else { break };
+        let named = |realm: u32| agent.host.local(realm).map_or(false, |local| local.name.as_slice() == target);
+        if named(root) {
+            return root;
+        }
+        for realm in realms_under(&agent.host, root) {
+            if named(realm) {
+                return realm;
+            }
+        }
+        at = agent.host.frames.list.iter().find(|frame| frame.realm == root).map(|frame| frame.parent);
+    }
+    own
+}
+
+/// "Get an element's target" (§4.6.5): `given`, or the element's own `target`, or that of the first `base` element that has one.
+fn target_of(host: &Window, element: NodeId, given: Option<Vec<u16>>) -> Result<Vec<u16>, Exception> {
+    let dom = &host.nodes.dom;
+    let mut target = given;
+    if target.is_none() {
+        target = dom.attribute_value(element, b"target")?;
+    }
+    if target.is_none() {
+        for base in dom.elements_by_tag_name(host.page.document, &name::ascii(b"base"))? {
+            if dom.element(base)?.is_html(b"base") {
+                if let Some(said) = dom.attribute_value(base, b"target")? {
+                    target = Some(said);
+                    break;
+                }
+            }
+        }
+    }
+    let target = target.unwrap_or(Vec::new());
+    let has = |unit: u16| target.contains(&unit);
+    // What an unclosed attribute took in is no name.
+    Ok(if (has(9) || has(10) || has(13)) && has(0x3c) { name::ascii(b"_blank") } else { target })
+}
+
+/// Navigates what the target of a link or a form names: `given` is a submitter's own. `None` for `post` is a link's, which may stay
+/// within a document.
+#[unconfined]
+pub fn navigate_target(agent: &mut Agent<Window>, element: NodeId, given: Option<Vec<u16>>, navigation: Navigation, is_link: bool, budget: u32) -> Completion<()> {
+    let target = done!(agent, target_of(&agent.host, element, given));
+    let realm = chosen(agent, &target);
+    let Navigation::To { url, replace, post, policy } = navigation else { return Err(Abrupt::Defect) };
+    if realm != agent.host.page.realm && realm != 0 {
+        let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
+        let number = frame.number;
+        return navigate(agent, number, Wanted { url, post, text: None, policy, replace, by_element: false, blob: None }, budget);
+    }
+    let before = if realm == agent.host.page.realm { None } else { Some(enter(agent, realm)?) };
+    let went = if is_link { history::navigate(agent, url, replace, policy, budget) } else { history::submit(agent, url, replace, post, policy, budget) };
+    if let Some(before) = before {
+        leave(agent, before)?;
+    }
+    went
+}
+
 /// `window.parent`: null once the window's document is not shown any more.
 #[unconfined]
 pub fn parent(agent: &Agent<Window>) -> Value {
@@ -681,7 +778,8 @@ fn go(agent: &mut Agent<Window>, number: u64, place: Place, budget: u32) -> Comp
         let written = units::units(&wanted.url.serialize(true));
         let view = csp::Element { nonce: None, nonceable: false, parser_inserted: false };
         let verdict = csp::should_block_inline(&agent.host.page.policies, &view, Inline::Navigation, &written);
-        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Navigation), Resource::Inline, &written, None, None);
+        let asking = if wanted.by_element { Some(element) } else { None };
+        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Navigation), Resource::Inline, &written, asking, None);
         if verdict.blocked {
             return Ok(());
         }
