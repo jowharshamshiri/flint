@@ -449,6 +449,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `values-outside-profile`, by color function | F11: solid fills, opacity | Six cases of `alpha()`, `color-layers()` and `contrast-color()`, which CSS Color 5 adds and the profile does not name |
 | `css-nesting`, by id | F09's list of features | Three cases whose nested rules the `content` pattern does not see: `css-flexbox/align-self-baseline-with-flex-wrap.html`, `css-values/attr-revert-rule.html` and `css-display/display-contents-pseudo-click-target.html` |
 | `selectors-outside-profile`, by id | F09's list of selectors | Two cases of `::first-line` and `::first-letter` that a script measures: `css-grid/grid-model/grid-item-accepts-first-line-001.html` and `-first-letter-001.html` |
+| selectors and at-rules, by id | F09's lists | 8 cases that only a script gives one: `selectors-outside-profile` (`::first-letter`, `::first-line`, `::column`) and `at-rules-outside-profile` (`@container`, `@font-feature-values`) |
 | `vertical-writing`, by script | §2: vertical writing excluded | Two cases whose script gives every container a vertical or sideways writing mode: `css-flexbox/negative-overflow-003.html` and `-004-no-padding.html`. Of `-002` the 48 vertical containers are set aside |
 | `forms-outside-profile` | F12: button, input, textarea, select/option | Two cases whose baseline is that of a legend drawn in its fieldset's border: `css-flexbox/alignment/flex-align-baseline-fieldset-001.html` and `css-grid/alignment/grid-align-baseline-fieldset-001.html`. F12 names no fieldset |
 | `workers` | §2 Excluded: service, shared and dedicated workers | The two pages that run in a dedicated worker (`.any.worker.html`), both of `html/canvas/element/manual/` |
@@ -685,15 +686,18 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 129 cases give one to
-script alone, where that rule does not look: each is named by its id, with the property. In 12 others the subtests that name one are set
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 142 cases give one to
+script alone, where that rule does not look: each is named by its id, with the property. In 11 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
 | Property | Nearest feature | Why it is not that feature |
 |---|---|---|
 | `overflow-clip-margin` | F10 overflow | A property of its own in CSS Overflow 3, not part of the overflow shorthand: how far past its box overflow: clip lets content paint. F10 asks for clipping and scrolling, which work without it. |
+| `overlay` | F10 positioned boxes | Whether an element is in the top layer (CSS Positioned Layout 4), which the profile leaves out. |
 | `white-space-collapse`, `text-wrap-mode`, `white-space-trim` | F10 text wrap | Parts of `white-space` in CSS Text 4 alone. The css crate takes `white-space` from CSS Text 3, where it is one property, and which gives all the wrapping and collapsing that F10 needs. |
 | `text-wrap`, `text-wrap-style` | F10 text wrap | How lines are balanced or evened (CSS Text 4), not whether text wraps, which white-space says. |
+| `wrap-inside` | F10 text wrap | Whether a line may break inside a box (CSS Text 4), which `white-space` says for its text. |
+| `text-group-align` | F10 inline formatting | The lines of a block aligned as one group (CSS Text 4). |
 | `text-underline-position`, `text-underline-offset`, `text-decoration-skip-ink`, `text-decoration-skip-spaces`, `text-decoration-inset` | F11 text decoration | Each a property of its own in CSS Text Decoration 4, not set by the text-decoration shorthand, whose four parts (line, style, color, thickness) flint holds. They move or interrupt a line that is drawn without them. |
 | `text-emphasis-color`, `text-emphasis-position`, `text-emphasis-style` | F11 text decoration | Emphasis marks, which the rules by name leave out. |
 | `text-shadow` | F11 box shadow | F11 names the shadow of a box and no shadow of text. |
