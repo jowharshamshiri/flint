@@ -68,6 +68,8 @@ VENDOR = """
   window.__flint_answer = (id, error, value) => {
     const [resolve, reject] = waiting.get(id);
     waiting.delete(id);
+    // What was asked is an object of its frame, whose window would live as long as this keeps it.
+    asked.splice(asked.findIndex(a => a.id === id), 1);
     error === null ? resolve(value) : reject(new Error(error));
   };
   window.__flint_mark = (id, on) => {
@@ -86,7 +88,8 @@ VENDOR = """
   };
   internal.delete_all_cookies = async () => {
     for (const { name, path, domain, hostOnly, secure } of await internal.get_all_cookies()) {
-      const cookie = name + "=; Max-Age=0; Path=" + path + (hostOnly ? "" : "; Domain=" + domain) + (secure ? "; Secure" : "");
+      // A set-cookie string with neither a name nor a value is ignored, so a nameless cookie needs a value to be named.
+      const cookie = name + (name ? "=" : "=x") + "; Max-Age=0; Path=" + path + (hostOnly ? "" : "; Domain=" + domain) + (secure ? "; Secure" : "");
       await fetch("/cookies/resources/cookie.py?set=" + encodeURIComponent(JSON.stringify(cookie)));
     }
     const left = await internal.get_all_cookies();
