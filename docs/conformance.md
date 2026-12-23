@@ -129,8 +129,9 @@ shown to be what the standards give for the bundled face's metrics.
 A rule with `linguistic_analysis` matches the one case it names: a case whose expectation needs a language's
 phrase analysis, which a standard frozen in `deps.lock` makes a should with a required fallback that Flint takes.
 The rule names and quotes the section (`sections`, `quote`) and says what the case needs (`needs`); generation
-fails if the case is not in the snapshot. Flint freezes no phrase model: it renders `word-break: auto-phrase` as
-`normal`, as CSS Text 4 requires of a user agent that detects no phrase boundaries.
+fails if the case is not in the snapshot. Flint freezes no phrase model, and takes `word-break` from
+CSS Text 3, which does not have `auto-phrase`: a declaration of it falls away and leaves `normal`, which is how CSS Text 4 has a user
+agent that detects no phrase boundaries render it.
 
 A rule with `bundled_font_coverage` matches the one case it names: a case that needs glyphs of a script none of the
 bundled Noto Sans, Serif and Mono faces covers, and whose layout rests on their metrics. The rule names the script
@@ -237,6 +238,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `values-outside-profile`, by subtest | F10, F11 | Keywords of later levels, or that the frozen level itself leaves out, set aside in 15 cases: `x-start` to `y-end` in `background-position-x` and `-y`; `border-area` in `background`; `spelling-error` and `grammar-error` in `text-decoration-line`; `keep-hangul`, `manual` and `auto-phrase` in `word-break` (CSS Text 4); two keywords at once in `object-fit`; `run-in`, `ruby`, `math` and `grid-lanes` in `display`; and the values of CSS Inline 3 in `vertical-align`: `first` and `last`, more baselines, and a baseline beside a shift |
 | `properties-outside-profile`, by subtest | F10: 2D transforms; F11: no 3D filters/compositing requirement | In ten cases of `css-transforms/` the subtests of 3D are set aside: a `rotate` about an axis, a third value of `scale` or `translate` that leaves the plane, `rotateX()`, `rotateY()`, `scale3d()`, `matrix3d()`, `translateZ()` and `perspective()`, and the properties of 3D |
 | interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Seven cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `cssom-view` (`matchMedia`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
 | `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
@@ -492,6 +494,7 @@ The cases a frozen standard's normative text contradicts:
 | `/css/css-position/sticky/position-sticky-scrollIntoView.html` | CSS Positioned Layout 3 #stickypos-scroll: for any operation targeting the scroll position of a sticky box it "must be considered to be at its offsetted position" | `scrollIntoView()` to go to where the heading would be if it were not sticky | a scroll from where the heading is seen, no farther than puts it at the top edge |
 | `/css/css-position/sticky/position-sticky-input-box-gets-focused-after-scroll.html` | The same | `focus()` on an input that sticks 10px below the top of a page scrolled by 100px to scroll the page back to 0 | no scroll: the input is seen whole where it is |
 | `/css/css-position/sticky/position-sticky-overflow-padding.html`, its last subtest | CSS Positioned Layout 3 #stickypos-insets: the insets are "from the respective edges of the scrollport"; CSS Overflow 3 #scrolling: the scrollport "coincides with its padding box" | a box with `top: 0` to stick below the 20px of padding of its scroll container, at 320px | the scrollport's own edge: 300px, as far as that container scrolls |
+| `/css/css-text/parsing/text-align-last-computed.html`, the subtest of `match-parent` | CSS Text 3, #propdef-text-align-last: "keyword as specified, except for match-parent which computes as defined above", which is "either left or right", or the parent's own value | the computed value to be `match-parent` | `auto`, the parent's |
 | `/css/css-values/getComputedStyle-calc-mixed-units-002.html`, 2 subtests | CSSOM 1, serializing a `<number>`: "rounding the value if necessary to not produce more than 6 decimals" | `calc(4em + 2.6458333cm)` to be `164px`, and `calc(5em + 26.458333mm)` `180px` | `163.999999px` and `179.999999px`. Flint, which reads a number to six decimals too, gives `163.999987px` for the first |
 | `/css/css-flexbox/parsing/flex-shorthand.html`, 4 subtests: the `flex-basis` of `1`, `2`, `2 3` and `2 2` | CSS Flexbox 1, #flex-property, flex-basis: "When omitted from the 'flex' shorthand, its specified value is 0" (its change list strikes the % out) | `0%` | `0px` |
 | `/css/css-flexbox/getcomputedstyle/flexbox_computedstyle_flex-shorthand-number.html` | The same | `flex: 1` to compute to a `flex-basis` of `0%` | `0px` |
@@ -691,8 +694,8 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 154 cases give one to
-script alone, where that rule does not look: each is named by its id, with the property. In 12 others the subtests that name one are set
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 156 cases give one to
+script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
 | Property | Nearest feature | Why it is not that feature |
