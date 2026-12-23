@@ -1,4 +1,4 @@
-"""SVG files that `img` elements show, through `flint run` (docs/specification.md F11).
+"""SVG files that `img` elements show, and when a page's fonts and pictures are there, through `flint run` (docs/specification.md F11).
 
     images_test.py FLINT
 
@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -43,6 +44,20 @@ FILES = {
 <img class=bad src=broken.svg><img class=bad src=other.svg><img class=bad src=typeless.svg>
 <script>window.failed = []; for (const i of document.querySelectorAll('.bad')) i.onerror = () => failed.push(i.getAttribute('src'));</script>"""),
 }
+
+
+def png(color):
+    """A PNG file of one pixel."""
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, data in [(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(b"\0" + bytes(color))), (b"IEND", b"")]:
+        out += struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return out
+
+
+# What a style uses comes late: the page has loaded by the time that it is asked for.
+FILES["/late.png"] = ("image/png", png(GREEN))
+FILES["/late"] = ("text/html", """<!doctype html><style>@font-face{font-family:late;src:url(late.ttf)}
+body{margin:0;font:40px late} div{width:40px;height:20px;background:url(late.png)}</style><p style="margin:0"><span>iiii</span></p><div></div>""")
 ASKED = []
 
 
@@ -50,11 +65,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         ASKED.append(self.path)
         kind, body = FILES.get(self.path, ("text/plain", ""))
+        body = body if isinstance(body, bytes) else body.encode()
+        if self.path.startswith("/late."):
+            time.sleep(0.3)
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -84,9 +102,25 @@ def pixels(png):
     return rows
 
 
+def late(flint, origin):
+    """The answer to navigate comes with the fonts and pictures that the page's styles use."""
+    flint.ask("navigate", url=origin + "/late")
+    seen = flint.ask("screenshot")["base64"]
+    asked = [path for path in ASKED if path.startswith("/late.")]
+    check(sorted(asked) == ["/late.png", "/late.ttf"], "what the styles use is asked for once", asked)
+    wide = "() => document.querySelector('span').offsetWidth"
+    width = flint.ask("evaluate", source=wide, args=[])
+    time.sleep(0.6)
+    check(flint.ask("screenshot")["base64"] == seen, "a page is drawn with the font and the picture that came last")
+    check(flint.ask("evaluate", source=wide, args=[]) == width, "and measured with them", width)
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    fonts = os.path.join(os.path.dirname(launcher_of(sys.argv[1])), "resources", "fonts")
+    with open(os.path.join(fonts, "NotoSansMono-Regular.ttf"), "rb") as font:
+        FILES["/late.ttf"] = ("font/ttf", font.read())
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
@@ -106,6 +140,7 @@ def main():
         check("/asked.png" not in ASKED, "nothing that a file names is fetched", ASKED)
         failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
         check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
+        late(flint, origin)
         flint.close()
     server.shutdown()
     print(f"{len(FAILURES)} failures")
