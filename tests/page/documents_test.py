@@ -90,6 +90,7 @@ PIECES = {
     "/sandbox-hangs": ({"Content-Type": HTML, "Content-Security-Policy": "sandbox"}, [FIRST + GO], "hang"),
     "/frame": ({"Content-Type": HTML}, [FIRST + "<script>parent.told('first')</script>", LATE], "end"),
     "/frame-hangs": ({"Content-Type": HTML}, [FIRST + "<script>parent.told('first')</script>"], "hang"),
+    "/head-first": ({"Content-Type": HTML}, [0.2, "<!doctype html><title>Late</title><p>one<p>two"], "end"),
     "/frame-breaks": ({"Content-Type": HTML}, [FIRST + "<script>parent.told('first')</script>", "<p>more"], "cut"),
 }
 GOES = threading.Event()
@@ -324,6 +325,14 @@ def framed(launcher, origin):
         page.run(source)
         check(until(lambda: "/frame-hangs" in DROPPED), f"{what} asks for the rest no longer", DROPPED)
         check(page.run("() => document.readyState") == "complete", "and the page goes on")
+    # The frame's old document asks for the new one, and is gone when that has its head; or another frame does, which goes meanwhile.
+    for what, asks in [("sets its own location", "f.contentWindow.eval(`location = '/head-first'`)"), ("follows a link of its own", "f.contentDocument.links[0].click()"),
+                       ("goes where a frame that is then taken away has it go", "g.contentWindow.eval(`parent.f.contentWindow.location = '/head-first'`); g.remove()")]:
+        page.go("/")
+        seen = page.run("""() => new Promise(done => { const [f, g] = [1, 2].map(() => document.createElement('iframe')); window.f = f; f.srcdoc = g.srcdoc = '<a href=/head-first>x</a>'; let left = 2;
+            f.onload = g.onload = () => { if (--left) return; f.onload = () => done([f.contentDocument.title, f.contentDocument.querySelectorAll('p').length, f.contentDocument.readyState]);
+            setTimeout(() => done('no load'), 1500); %s; }; document.body.append(f, g); })""" % asks)
+        check(seen == ["Late", 2, "complete"], f"a frame that {what} has its document, though the head comes long before the rest", seen)
     page.go("/")
     show("/frame-breaks")
     page.run("() => { fetch('/go'); }")
