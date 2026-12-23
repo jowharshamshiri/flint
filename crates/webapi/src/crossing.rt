@@ -1,0 +1,374 @@
+//! What script sees of a window and a location of another origin (HTML §7.2.1, "cross-origin objects"), and `document.domain`, which
+//! makes origins that were the same others and the other way round (§7.1.1).
+//!
+//! Before each window that a document may not see into stands a Proxy, and one before its location (`js::agent::Agent::walls`): its
+//! target has the properties that are any origin's to use, made in the realm of the code that sees them, and its handler's traps
+//! refuse the rest. The engine shows it wherever the window or the location itself is reached.
+
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::local::Local;
+use crate::nodes::done;
+use crate::realm::{FIRST_CROSSING, Interfaces, PUT_FORWARDS};
+use crate::text as units;
+use crate::window::Window;
+use dom::name;
+use dom::node::NodeId;
+use js::agent::{Abrupt, Agent, Completion};
+use js::atom::Key;
+use js::builtin::Builtin;
+use js::builtins::argument;
+use js::object::Kind;
+use js::ordinary::Descriptor;
+use js::property::{Property, Slot};
+use js::realm::Intrinsic;
+use js::value::{Ref, Value, from_u32, to_i64_exact};
+use policy::host::{self, Host};
+use session::site;
+use std::vec::Vec;
+
+const GET_OWN: u32 = FIRST_CROSSING;
+const DEFINE: u32 = FIRST_CROSSING + 1;
+const HAS: u32 = FIRST_CROSSING + 2;
+const GET: u32 = FIRST_CROSSING + 3;
+const SET: u32 = FIRST_CROSSING + 4;
+const DELETE: u32 = FIRST_CROSSING + 5;
+const OWN_KEYS: u32 = FIRST_CROSSING + 6;
+pub const LAST_CROSSING: u32 = OWN_KEYS;
+
+const TRAPS: [(&[u8], u32); 7] = [
+    (b"getOwnPropertyDescriptor", GET_OWN),
+    (b"defineProperty", DEFINE),
+    (b"has", HAS),
+    (b"get", GET),
+    (b"set", SET),
+    (b"deleteProperty", DELETE),
+    (b"ownKeys", OWN_KEYS),
+];
+
+/// CrossOriginProperties (§7.2.1.3.1): each name, and whether its getter and its setter are any origin's to use. Those of a window
+/// that the profile leaves out are none.
+const OF_WINDOW: [(&[u8], bool, bool); 13] = [
+    (b"window", true, false),
+    (b"self", true, false),
+    (b"location", true, true),
+    (b"close", true, false),
+    (b"closed", true, false),
+    (b"focus", true, false),
+    (b"blur", true, false),
+    (b"frames", true, false),
+    (b"length", true, false),
+    (b"top", true, false),
+    (b"opener", true, false),
+    (b"parent", true, false),
+    (b"postMessage", true, false),
+];
+const OF_LOCATION: [(&[u8], bool, bool); 2] = [(b"href", false, true), (b"replace", true, false)];
+
+fn properties(is_location: bool) -> &'static [(&'static [u8], bool, bool)] {
+    if is_location { &OF_LOCATION } else { &OF_WINDOW }
+}
+
+// ---- Origins
+
+/// Whether the origins of two documents are the same origin-domain (§7.1.1).
+pub fn may_see(host: &Window, one: &Local, other: &Local) -> bool {
+    if one.owner == other.owner {
+        return true;
+    }
+    match (host.frames.domains.get(&one.owner), host.frames.domains.get(&other.owner)) {
+        (Some(a), Some(b)) => one.origin.scheme == other.origin.scheme && a == b,
+        (None, None) => one.origin.same(&other.origin),
+        _ => false,
+    }
+}
+
+/// The effective domain of the entered document's origin (§7.1.1), serialized: None for an opaque one.
+pub fn effective_domain(host: &Window) -> Option<Vec<u8>> {
+    if let Some(set) = host.frames.domains.get(&host.page.owner) {
+        return Some(set.clone());
+    }
+    if host.page.origin.tuple { policy::origin::host_text(&host.page.origin.host) } else { None }
+}
+
+/// The host that a value names, if a document of the domain `own` may take it ("is a registrable domain suffix of or is equal to",
+/// §7.1.1.2).
+fn covered(given: &[u8], own: &[u8]) -> Option<Vec<u8>> {
+    if given.len() == 0 {
+        return None;
+    }
+    let parsed = host::parse(given, true).ok()?;
+    let mut wanted: Vec<u8> = Vec::new();
+    parsed.serialize(&mut wanted);
+    if wanted.as_slice() == own {
+        return Some(wanted);
+    }
+    let (Host::Domain(_), Ok(Host::Domain(_))) = (&parsed, host::parse(own, true)) else { return None };
+    let more = own.len().checked_sub(wanted.len())?;
+    if more == 0 || !own.ends_with(&wanted) || own.get(more - 1) != Some(&b'.') || site::is_public_suffix(&wanted) {
+        return None;
+    }
+    // Nor may it be part of the domain's own public suffix.
+    for (at, &byte) in own.iter().enumerate().take(more - 1) {
+        if byte == b'.' && site::is_public_suffix(own.get(at.saturating_add(1)..).unwrap_or(&[])) {
+            return None;
+        }
+    }
+    Some(wanted)
+}
+
+/// Whether a frame around the entered document has a sandbox, which lets no document set its domain (§7.1.5, "sandboxed
+/// document.domain browsing context flag").
+#[unconfined]
+fn is_sandboxed(agent: &mut Agent<Window>) -> Completion<bool> {
+    let mut around = agent.host.page.around;
+    for _ in 0..agent.host.frames.others().len() + 1 {
+        let Some((realm, element)) = around else { return Ok(false) };
+        if done!(agent, agent.host.nodes.dom.attribute_value(element, b"sandbox")).is_some() {
+            return Ok(true);
+        }
+        around = agent.host.local(realm).and_then(|outer| outer.around);
+    }
+    Ok(false)
+}
+
+/// The document.domain setter (§7.1.1.2). A page's agent cluster is its site's, as none of its responses' headers asks for another.
+#[unconfined]
+pub fn set_domain(agent: &mut Agent<Window>, document: NodeId, given: &[u16]) -> Completion<()> {
+    let set = if document != agent.host.page.document || is_sandboxed(agent)? {
+        None
+    } else {
+        effective_domain(&agent.host).and_then(|own| covered(&units::utf8(given), &own))
+    };
+    let Some(domain) = set else { return Err(exception::throw(agent, b"SecurityError", b"The document's domain cannot be this")) };
+    let owner = agent.host.page.owner;
+    agent.host.frames.domains.insert(owner, domain);
+    raise(agent)
+}
+
+// ---- What stands before a window
+
+/// Puts up what stands before each window that is shown, and takes away what stood before one that a document sees into by now. What
+/// stands before the window of a document that is gone stays.
+#[unconfined]
+pub fn raise(agent: &mut Agent<Window>) -> Completion<()> {
+    let host = &agent.host;
+    let is_one = host.frames.domains.len() == 0 && host.frames.others().values().all(|local| local.owner == host.page.owner || local.origin.same(&host.page.origin));
+    if is_one {
+        agent.walls.clear();
+        return Ok(());
+    }
+    // The documents by what they see: one of each kind stands for the rest.
+    let mut kinds: Vec<u32> = Vec::new();
+    let mut of: Vec<(u32, usize, bool, bool)> = Vec::new();
+    let mut realms: Vec<u32> = host.frames.others().keys().copied().collect();
+    realms.push(host.page.realm);
+    for realm in realms {
+        let Some(local) = host.local(realm) else { continue };
+        let known = kinds.iter().position(|&kind| host.local(kind).map_or(false, |other| may_see(host, local, other)));
+        let kind = known.unwrap_or(kinds.len());
+        if known.is_none() {
+            kinds.push(realm);
+        }
+        // No script runs in the empty document that is in the place of one which is not shown.
+        of.push((realm, kind, !local.hidden && local.scripted, local.active));
+    }
+    for &(from, own, runs, lives) in &of {
+        for &(to, other, _, shown) in &of {
+            for is_location in [false, true] {
+                let wall = (from, to, is_location);
+                if own == other {
+                    agent.walls.remove(&wall);
+                } else if runs && lives && shown && !agent.walls.contains_key(&wall) {
+                    let base = agent.roots.len();
+                    let before = agent.enter_realm(from)?;
+                    let made = stand(agent, to, is_location);
+                    agent.enter_realm(before)?;
+                    agent.roots.truncate(base);
+                    agent.walls.insert(wall, made?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes what stands, for the code of the current realm, before the window of `to` or its location.
+#[unconfined]
+fn stand(agent: &mut Agent<Window>, to: u32, is_location: bool) -> Completion<Ref> {
+    let target = agent.object(Kind::Ordinary, Value::Null)?;
+    agent.roots.push(Value::Object(target));
+    let interface = if is_location { I_LOCATION } else { I_WINDOW };
+    for &(name, reads, writes) in properties(is_location) {
+        let Some((first, second, is_operation)) = Interfaces::functions(agent, interface, name)? else { continue };
+        let slot = if is_operation {
+            Slot::Data(first, false)
+        } else {
+            Slot::Accessor(if reads { first } else { Value::Undefined }, if writes { second } else { Value::Undefined })
+        };
+        agent.roots.push(first);
+        agent.roots.push(second);
+        let key = agent.key(name)?;
+        agent.put_own(target, key, Property { slot, enumerable: false, configurable: true })?;
+    }
+    let handler = agent.object(Kind::Ordinary, Value::Null)?;
+    agent.roots.push(Value::Object(handler));
+    let captured = [Value::Number(from_u32(to)), Value::Boolean(is_location)];
+    for &(name, id) in &TRAPS {
+        let function = agent.builtin_function(Builtin::Host(id), &captured, 0, name)?;
+        agent.roots.push(function);
+        let key = agent.key(name)?;
+        agent.put_own(handler, key, Property::method(function))?;
+    }
+    match agent.proxy_create(Value::Object(target), Value::Object(handler))? {
+        Value::Object(made) => Ok(made),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+#[unconfined]
+fn insecure(agent: &mut Agent<Window>) -> Abrupt {
+    exception::throw(agent, b"SecurityError", b"The window is of another origin")
+}
+
+/// "Perform a security check" (§7.2.1.1) for a function of the host's whose `this` is a window or a location of another origin.
+#[unconfined]
+pub fn check(agent: &mut Agent<Window>, id: u32, function: Value) -> Completion<()> {
+    let is_free = match id {
+        SET_LOCATION_HREF | LOCATION_REPLACE => true,
+        PUT_FORWARDS => match argument(&agent.captured(function)?, 0) {
+            Value::Number(index) => {
+                let member = to_i64_exact(index).and_then(|index| usize::try_from(index).ok()).and_then(|index| MEMBERS.get(index));
+                member.map_or(false, |&(_, _, getter, _, _)| getter == WINDOW_LOCATION)
+            }
+            _ => false,
+        },
+        _ => {
+            let Some(&(_, _, _, _, first, count, _)) = INTERFACES.get(I_WINDOW as usize) else { return Err(Abrupt::Defect) };
+            MEMBERS.iter().skip(first as usize).take(count as usize).any(|&(name, _, getter, _, _)| getter == id && OF_WINDOW.iter().any(|&(free, _, _)| free == name))
+        }
+    };
+    if is_free {
+        return Ok(());
+    }
+    // The error is of the code that asks.
+    let realm = if agent.host.local(agent.realm).is_some() { agent.realm } else { agent.host.page.realm };
+    let before = frames::enter_state(agent, realm)?;
+    let refused = insecure(agent);
+    frames::leave(agent, before)?;
+    Err(refused)
+}
+
+/// CrossOriginPropertyFallback's names (§7.2.1.3.2), beside "then".
+const FALLBACK: [Intrinsic; 3] = [Intrinsic::SymbolToStringTag, Intrinsic::SymbolHasInstance, Intrinsic::SymbolIsConcatSpreadable];
+
+/// [[GetOwnProperty]] of a window or a location of another origin (§7.2.3.5, §7.2.4).
+#[unconfined]
+fn own(agent: &mut Agent<Window>, target: Ref, behind: (u32, bool), key: Key, budget: u32) -> Completion<Property> {
+    let (realm, is_location) = behind;
+    if let (false, Key::Index(index)) = (is_location, key) {
+        let before = frames::enter_state(agent, realm)?;
+        let window = frames::window_at(agent, index as usize);
+        frames::leave(agent, before)?;
+        return match window {
+            Some(value) => Ok(Property { slot: Slot::Data(value, false), enumerable: true, configurable: true }),
+            None => Err(insecure(agent)),
+        };
+    }
+    if let Some(property) = agent.get_own_property(target, key, budget)? {
+        return Ok(property);
+    }
+    let mut value = Value::Undefined;
+    let mut is_known = false;
+    if let Value::String(written) = agent.key_value(key)? {
+        let wanted = agent.text_units(written)?;
+        if !is_location {
+            let before = frames::enter_state(agent, realm)?;
+            let window = frames::window_named(agent, &wanted);
+            frames::leave(agent, before)?;
+            if let Some(window) = window {
+                value = window;
+                is_known = true;
+            }
+        }
+        is_known = is_known || name::is(&wanted, b"then");
+    }
+    for which in FALLBACK {
+        if let Value::Symbol(symbol) = agent.intrinsic(which) {
+            is_known = is_known || key == Key::Symbol(symbol);
+        }
+    }
+    if !is_known {
+        return Err(insecure(agent));
+    }
+    Ok(Property { slot: Slot::Data(value, false), enumerable: false, configurable: true })
+}
+
+/// The traps of what stands before a window or a location.
+#[unconfined]
+pub fn trap(agent: &mut Agent<Window>, id: u32, function: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let Value::Object(target) = argument(arguments, 0) else { return Err(Abrupt::Defect) };
+    let captured = agent.captured(function)?;
+    let (Value::Number(realm), Value::Boolean(is_location)) = (argument(&captured, 0), argument(&captured, 1)) else { return Err(Abrupt::Defect) };
+    let Some(realm) = to_i64_exact(realm).and_then(|realm| u32::try_from(realm).ok()) else { return Err(Abrupt::Defect) };
+    if id == DEFINE || id == DELETE {
+        return Err(insecure(agent));
+    }
+    if id == OWN_KEYS {
+        let base = agent.roots.len();
+        let keys = own_keys(agent, target, (realm, is_location), budget);
+        agent.roots.truncate(base);
+        return keys;
+    }
+    let key = agent.to_property_key(argument(arguments, 1), budget)?;
+    let property = own(agent, target, (realm, is_location), key, budget)?;
+    match id {
+        HAS => Ok(Value::Boolean(true)),
+        GET_OWN => agent.from_property_descriptor(Some(Descriptor::of(property)), budget),
+        // CrossOriginGet (§7.2.1.3.5).
+        GET => match property.slot {
+            Slot::Data(value, _) => Ok(value),
+            Slot::Accessor(Value::Undefined, _) => Err(insecure(agent)),
+            Slot::Accessor(getter, _) => agent.call(getter, argument(arguments, 2), &[], budget),
+        },
+        // CrossOriginSet (§7.2.1.3.6).
+        SET => match property.slot {
+            Slot::Accessor(_, setter) if setter != Value::Undefined => {
+                agent.call(setter, argument(arguments, 3), &[argument(arguments, 2)], budget)?;
+                Ok(Value::Boolean(true))
+            }
+            _ => Err(insecure(agent)),
+        },
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// [[OwnPropertyKeys]] (§7.2.3.10, CrossOriginOwnPropertyKeys): the frames' places, the properties, and those of the fallback. What
+/// it makes is rooted until its caller lets go.
+#[unconfined]
+fn own_keys(agent: &mut Agent<Window>, target: Ref, behind: (u32, bool), budget: u32) -> Completion<Value> {
+    let mut keys: Vec<Key> = Vec::new();
+    if !behind.1 {
+        let before = frames::enter_state(agent, behind.0)?;
+        let count = frames::count(agent);
+        frames::leave(agent, before)?;
+        for index in 0..count {
+            keys.push(Key::Index(index));
+        }
+    }
+    keys.extend_from_slice(&agent.own_property_keys(target, budget)?);
+    keys.push(agent.key(b"then")?);
+    for which in FALLBACK {
+        if let Value::Symbol(symbol) = agent.intrinsic(which) {
+            keys.push(Key::Symbol(symbol));
+        }
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for key in keys {
+        let value = agent.key_value(key)?;
+        agent.roots.push(value);
+        out.push(value);
+    }
+    agent.create_array_from_list(&out, budget)
+}

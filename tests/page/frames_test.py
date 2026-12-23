@@ -259,6 +259,34 @@ def forms(page):
     check(seen == ["Inner", []], "and one that is redirected where it does goes there", seen)
 
 
+def domains(page):
+    """document.domain and what windows of other origins let be seen (HTML §7.1.1, §7.2.1)."""
+    name = "const nameOf = f => { try { return [f()]; } catch (e) { return e instanceof DOMException ? e.name : 'other ' + e; } };"
+    page.frame("<iframe src=/inner></iframe>")
+    page.same("() => { " + name + """ const w = f.contentWindow, d = f.contentDocument, l = w.location; w.eval('document.domain = document.domain');
+        return [nameOf(() => w.v), nameOf(() => l.href), nameOf(() => l.reload()), nameOf(() => w.frameElement), nameOf(() => { w.v = 1; }), nameOf(() => delete w.v), nameOf(() => Object.defineProperty(w, 'v', {})), nameOf(() => w.addEventListener('x', null)), nameOf(() => EventTarget.prototype.addEventListener.call(w, 'x', null)),
+            f.contentWindow === w, w === frames[0], w.parent === window, w.length, w.closed, w.location === l, f.contentDocument, d.title, w.then, nameOf(() => 'nothing' in w), 'then' in w]; }""",
+              ["SecurityError"] * 9 + [True, True, True, 0, False, True, None, "Inner", None, "SecurityError", True], "a frame that sets its domain is closed to the page, but for what is any origin's")
+    page.same("() => { " + name + """ const w = f.contentWindow, l = w.location, d = Object.getOwnPropertyDescriptor(w, 'parent'); return [Object.getPrototypeOf(w), Object.getPrototypeOf(l), nameOf(() => Object.setPrototypeOf(w, {}).x), Reflect.setPrototypeOf(l, null), Object.isExtensible(w), Reflect.preventExtensions(l),
+            Reflect.ownKeys(l).map(String), typeof d.get, d.set === undefined, d.enumerable, d.configurable, Object.getPrototypeOf(d.get) === Function.prototype, nameOf(() => l.assign)]; }""",
+              [None, None, "other TypeError: Cannot set the prototype", True, True, False, ["href", "replace", "then", "Symbol(Symbol.toStringTag)", "Symbol(Symbol.hasInstance)", "Symbol(Symbol.isConcatSpreadable)"],
+               "function", True, False, True, True, "SecurityError"], "and has no prototype and few properties")
+    page.same("() => { const w = f.contentWindow; document.domain = document.domain; return [w.v, w.frameElement === f, f.contentDocument.title, w.location.pathname, w.eval('parent.document.title')]; }", [7, True, "Inner", "/inner", "Empty"],
+              "until the page sets it too")
+    page.same("() => new Promise(r => { f.onload = () => r([f.contentDocument, f.contentWindow === frames[0]]); f.contentWindow.location.href = '/two'; })", [None, True], "and a document that comes later has not set it")
+    page.same("() => { " + name + " const g = document.body.appendChild(document.createElement('iframe')); const seen = [g.contentDocument.domain === document.domain, nameOf(() => g.contentWindow.document === g.contentDocument)]; g.remove(); return seen; }",
+              [True, [True]], "an empty frame has the domain of the page that made it")
+    page.same("() => { " + name + " return ['', 'test', '0.1', '1', 'x.' + document.domain].map(d => nameOf(() => { document.domain = d; })); }", ["SecurityError"] * 5, "a domain that does not cover the page's is refused, and an address has none above it")
+    page.same("""async () => { const gone = []; for (let i = 0; i < 120; i++) { const g = document.createElement('iframe'); g.srcdoc = '<script>document.domain = document.domain</' + 'script>'; const h = document.createElement('iframe'); h.src = '/inner';
+        await new Promise(r => { let n = 0; g.onload = h.onload = () => { if (++n === 2) r(); }; document.body.append(g, h); }); if (i % 40 === 0) gone.push(h.contentWindow); g.remove(); h.remove(); } return gone.map(w => { try { return w.v } catch (e) { return e.name } }); }""",
+              ["SecurityError"] * 3, "frames that come and go take what stood before them along, and what is held stays closed")
+    page.frame("<iframe sandbox='allow-same-origin allow-scripts' src=/inner>")
+    page.same("() => { " + name + " return nameOf(() => f.contentWindow.eval('document.domain = document.domain')) }", "other SecurityError: The document's domain cannot be this", "a document in a sandbox sets none")
+    page.frame(f"<iframe src='{page.other}/inner'>")
+    page.same("() => { " + name + " const w = f.contentWindow; return [nameOf(() => w.document), nameOf(() => w.location.href), w.parent === window, w.closed]; }", ["SecurityError", "SecurityError", True, False], "the window of a document that is not shown is another origin's")
+    page.same("() => { const w = f.contentWindow; f.remove(); return [w.closed, w.parent] }", [True, None], "and stays so when its frame is gone")
+
+
 def policies(page):
     for path, wanted in [("/checked", [1, "auto", 3]), ("/unchecked", [3, "7px", 0])]:
         page.go(path)
@@ -307,7 +335,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, forms, policies, targets, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:
