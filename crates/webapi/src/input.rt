@@ -19,7 +19,7 @@ use dom::name;
 use dom::node::{Dom, NodeId};
 use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
 use js::builtins::argument;
-use js::number::{divide, to_int32};
+use js::number::{divide, to_int32, to_uint32};
 use js::value::{Value, from_i64, from_u32};
 use layout::geom::Rect;
 use layout::tree;
@@ -109,6 +109,7 @@ pub fn state(host: &Window) -> Attributes {
         focus_shown: host.page.input.shown,
         target: indicated(host),
         checked,
+        rtl_values: host.page.forms.rtl_values(&host.nodes.dom),
     }
 }
 
@@ -230,6 +231,12 @@ fn move_focus(agent: &mut Agent<Window>, to: Option<NodeId>, shown: bool, budget
         agent.host.page.input.focused = to;
         return Ok(());
     }
+    // Whether it can have the focus is asked before what had it loses it: a style may show it for as long as that has it.
+    if let Some(to) = to {
+        if !is_focusable(&mut agent.host, to) {
+            return Ok(());
+        }
+    }
     agent.host.page.input.focused = None;
     if let Some(from) = from {
         // A text that the user edited is one that is done with now (HTML §4.10.5.5).
@@ -239,7 +246,7 @@ fn move_focus(agent: &mut Agent<Window>, to: Option<NodeId>, shown: bool, budget
     }
     // A listener may have moved the focus, or taken the element away.
     let Some(to) = to else { return Ok(()) };
-    if agent.host.page.input.focused.is_some() || !is_focusable(&mut agent.host, to) {
+    if agent.host.page.input.focused.is_some() || connected(&agent.host, Some(to)).is_none() {
         return Ok(());
     }
     agent.host.page.input.focused = Some(to);
@@ -340,6 +347,28 @@ fn is_inert(dom: &Dom, element: NodeId) -> bool {
         };
         html && has_attribute(dom, around, b"inert")
     })
+}
+
+/// An element that is taken away loses the focus with no event ("removing steps", HTML §6.6.4).
+pub fn removed(host: &mut Window, node: NodeId) {
+    if host.page.input.focused == Some(node) {
+        host.page.input.focused = None;
+    }
+}
+
+/// Whether what changed since the last frame may have made the focused element one that cannot have the focus.
+pub fn may_lose_focus(host: &Window) -> bool {
+    host.page.input.focused.is_some() && host.fonts.is_some() && host.page.styles.has_changed()
+}
+
+/// Takes the focus from an element that can no more have it, as a frame does ("update the rendering", §8.1.7.3).
+#[unconfined]
+pub fn fix_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let Some(element) = focused(&agent.host) else { return Ok(()) };
+    if is_focusable(&mut agent.host, element) {
+        return Ok(());
+    }
+    move_focus(agent, None, false, budget)
 }
 
 /// The elements that the Tab key goes through, in order (§6.6.3, "sequential focus navigation").
@@ -476,9 +505,6 @@ pub enum Before {
 /// how it was, None for any other element.
 pub fn before_activation(agent: &mut Agent<Window>, element: NodeId) -> Option<Before> {
     let host = &mut agent.host;
-    if is_disabled(host, element) {
-        return None;
-    }
     match forms::control_of(&host.nodes.dom, element) {
         Some(Control::Input(InputType::Checkbox)) => {
             let checked = forms::is_checked(host, element);
@@ -519,10 +545,13 @@ pub fn undo_activation(agent: &mut Agent<Window>, before: Before) {
 /// What a control or a label does when a click activates it (HTML §4.10.4, §4.10.5, §4.10.6).
 #[unconfined]
 fn activate_control(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
-    if is_disabled(&agent.host, element) {
+    let control = forms::control_of(&agent.host.nodes.dom, element);
+    // A checkbox and a radio button act though they are disabled: no user's click comes to one, but a script's event does (§4.10.5).
+    let checks = matches!(control, Some(Control::Input(InputType::Checkbox | InputType::Radio)));
+    if !checks && is_disabled(&agent.host, element) {
         return Ok(());
     }
-    let kind = match forms::control_of(&agent.host.nodes.dom, element) {
+    let kind = match control {
         Some(Control::Input(kind)) => kind,
         Some(Control::Button) => forms::button_type(&agent.host.nodes.dom, element),
         _ => {
@@ -1122,7 +1151,8 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
     let known = match id {
         HTML_ELEMENT_CLICK | HTML_ELEMENT_FOCUS | SVG_ELEMENT_FOCUS | MATH_ML_ELEMENT_FOCUS | HTML_ELEMENT_BLUR | SVG_ELEMENT_BLUR
         | MATH_ML_ELEMENT_BLUR | HTML_ELEMENT_TAB_INDEX | SVG_ELEMENT_TAB_INDEX | MATH_ML_ELEMENT_TAB_INDEX | SET_HTML_ELEMENT_TAB_INDEX
-        | SET_SVG_ELEMENT_TAB_INDEX | SET_MATH_ML_ELEMENT_TAB_INDEX | DOCUMENT_ACTIVE_ELEMENT | DOCUMENT_HAS_FOCUS => true,
+        | SET_SVG_ELEMENT_TAB_INDEX | SET_MATH_ML_ELEMENT_TAB_INDEX | DOCUMENT_ACTIVE_ELEMENT | DOCUMENT_HAS_FOCUS
+        | HTML_ELEMENT_HEADING_OFFSET | SET_HTML_ELEMENT_HEADING_OFFSET => true,
         _ => false,
     };
     if !known {
@@ -1143,6 +1173,21 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
             if focused(&agent.host) == Some(node) {
                 move_focus(agent, None, false, budget)?;
             }
+            Value::Undefined
+        }
+        // It reflects its attribute, clamped to the range from 0 to 8 (HTML §2.6.1).
+        HTML_ELEMENT_HEADING_OFFSET => {
+            let written = done!(agent, agent.host.nodes.dom.attribute_value(node, b"headingoffset"));
+            let offset = written.and_then(|written| css::hints::non_negative_integer(&written)).unwrap_or(0).min(8);
+            Value::Number(from_i64(offset))
+        }
+        SET_HTML_ELEMENT_HEADING_OFFSET => {
+            let given = to_uint32(agent.to_number(first, budget)?);
+            let kept = if given > 0x7fff_ffff { 0 } else { given };
+            let Value::String(text) = agent.number_to_string(from_i64(kept as i64))? else { return Err(Abrupt::Defect) };
+            let written = agent.text_units(text)?;
+            done!(agent, agent.host.nodes.dom.set_attribute_value(node, &name::ascii(b"headingoffset"), written));
+            crate::node_api::settle(agent, budget)?;
             Value::Undefined
         }
         SET_HTML_ELEMENT_TAB_INDEX | SET_SVG_ELEMENT_TAB_INDEX | SET_MATH_ML_ELEMENT_TAB_INDEX => {

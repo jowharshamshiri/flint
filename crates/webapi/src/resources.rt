@@ -142,6 +142,8 @@ pub struct Resources {
     latest: HashMap<NodeId, u64>,
     /// The `link` elements that lost their `disabled` attribute: they are "explicitly enabled" (HTML §4.2.4).
     enabled: HashSet<NodeId>,
+    /// The elements whose loads block rendering (§3.1.4, "render-blocking element set").
+    render_blocking: HashSet<NodeId>,
     /// The image updates that wait for their microtask.
     updates: HashMap<u64, (Value, Option<Shown>)>,
     pub images: HashMap<NodeId, Image>,
@@ -173,6 +175,7 @@ impl Resources {
             next: 1,
             latest: HashMap::new(),
             enabled: HashSet::new(),
+            render_blocking: HashSet::new(),
             updates: HashMap::new(),
             images: HashMap::new(),
             imports: HashMap::new(),
@@ -245,6 +248,17 @@ impl Resources {
         self.latest.remove(&node);
         self.images.remove(&node);
         self.enabled.remove(&node);
+        self.render_blocking.remove(&node);
+    }
+
+    /// Whether the page is not to be shown before a load has ended.
+    pub fn blocks_rendering(&self) -> bool {
+        self.render_blocking.len() > 0
+    }
+
+    /// An element's load has ended, or it is gone.
+    pub fn unblock_rendering(&mut self, element: NodeId) {
+        self.render_blocking.remove(&element);
     }
 
     /// The URL of the picture that a `Decode` is of.
@@ -329,6 +343,7 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
 /// An element was removed from the page's document: it has no style sheet there.
 #[unconfined]
 pub fn disconnected(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    agent.host.page.resources.unblock_rendering(element);
     if is_html(agent, element, b"link") || is_html(agent, element, b"style") {
         agent.host.page.resources.latest.remove(&element);
         agent.host.page.styles.detach(element);
@@ -403,6 +418,38 @@ fn update_picture(agent: &mut Agent<Window>, source: NodeId) -> Completion<()> {
     Ok(())
 }
 
+/// The moving steps of an element (§2.1.4): a style sheet's place is another, and the images of a `picture` choose again once it has
+/// another `source` or image (§4.8.4.3.7, "relevant mutations"). `from` is where the moved tree was, for its root.
+#[unconfined]
+pub fn moved(agent: &mut Agent<Window>, element: NodeId, from: Option<NodeId>) -> Completion<()> {
+    if is_html(agent, element, b"link") || is_html(agent, element, b"style") {
+        agent.host.page.styles.order_has_changed();
+        return Ok(());
+    }
+    let is_source = is_html(agent, element, b"source");
+    if !is_source && !is_html(agent, element, b"img") {
+        return Ok(());
+    }
+    let Some(from) = from else { return Ok(()) };
+    let to = done!(agent, agent.host.nodes.dom.node(element).map(|node| node.parent));
+    for parent in [Some(from), to] {
+        let Some(parent) = parent else { continue };
+        if !is_html(agent, parent, b"picture") {
+            continue;
+        }
+        if !is_source {
+            return update_image(agent, element);
+        }
+        let children = done!(agent, agent.host.nodes.dom.children(parent)).clone();
+        for &child in &children {
+            if is_html(agent, child, b"img") {
+                update_image(agent, child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The mode and credentials mode of "create a potential-CORS request" (§2.5.1) for an element.
 fn potential_cors(agent: &Agent<Window>, element: NodeId) -> Result<(Mode, Credentials), Exception> {
     Ok(script::classic_request(script::cors_setting(attribute(agent, element, b"crossorigin")?.as_deref())))
@@ -454,11 +501,26 @@ pub fn module_came(agent: &mut Agent<Window>, number: u64, came: bool) -> Comple
     end_later(agent, number, if came { Outcome::Loaded } else { Outcome::Failed })
 }
 
+/// Has an element block rendering until its load ends, if it says so, or `implicitly` by what it is: only what comes before the page has
+/// a body does (§3.1.4, "allows adding render-blocking elements").
+#[unconfined]
+pub fn block_rendering(agent: &mut Agent<Window>, element: NodeId, implicitly: bool) -> Completion<()> {
+    let says = has_keyword(&done!(agent, attribute(agent, element, b"blocking")).unwrap_or(Vec::new()), b"render");
+    let document = agent.host.page.document;
+    if (says || implicitly) && done!(agent, crate::events::body(&agent.host.nodes.dom, document)).is_none() {
+        agent.host.page.resources.render_blocking.insert(element);
+    }
+    Ok(())
+}
+
 /// Notes a load of the element's.
 #[unconfined]
 fn begin(agent: &mut Agent<Window>, element: NodeId, purpose: Purpose) -> Completion<u64> {
     let object = nodes::object(agent, element)?;
     let blocks_scripts = purpose == Purpose::Sheet && agent.host.page.scripting.by_parser;
+    if purpose == Purpose::Sheet {
+        block_rendering(agent, element, blocks_scripts)?;
+    }
     let number = agent.host.page.resources.number(element);
     agent.host.page.resources.loads.insert(number, Load { element, object, purpose, blocks_scripts, imports: 0 });
     Ok(number)
@@ -1073,6 +1135,7 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
 #[unconfined]
 fn finish(agent: &mut Agent<Window>, number: u64, outcome: Outcome, budget: u32) -> Completion<()> {
     let Some(load) = agent.host.page.resources.loads.remove(&number) else { return Err(Abrupt::Defect) };
+    agent.host.page.resources.unblock_rendering(load.element);
     if agent.host.page.resources.counts(load.element, number) {
         if load.purpose == Purpose::Image {
             if let Some(image) = agent.host.page.resources.images.get_mut(&load.element) {
