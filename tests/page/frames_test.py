@@ -58,11 +58,14 @@ for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => go
 }
 HEADERS = {
     "/framed-out": [("X-Frame-Options", "DENY")],
+    "/keyed": [("Origin-Agent-Cluster", "?1;a=b")],
+    "/not-keyed": [("Origin-Agent-Cluster", "?1, ?1")],
     "/ancestors": [("Content-Security-Policy", "frame-ancestors 'none'")],
     "/checked": [("Integrity-Policy", "blocked-destinations=(script style)")],
     "/unchecked": [("Integrity-Policy", "blocked-destinations=(script), sources=(other)")],
     "/policy": [("Content-Security-Policy", "frame-src 'none'; script-src 'unsafe-inline'")],
 }
+PAGES["/keyed"] = PAGES["/not-keyed"] = "<!doctype html><title>Keyed</title><iframe id=f src=/inner></iframe>"
 PAGES["/policy"] = "<!doctype html><title>Policy</title><script>window.said = []; document.addEventListener('securitypolicyviolation', e =>" \
                    " said.push([e.effectiveDirective, e.blockedURI]))</script><iframe id=f src=/inner></iframe>"
 SEEN = []
@@ -282,9 +285,25 @@ def domains(page):
               ["SecurityError"] * 3, "frames that come and go take what stood before them along, and what is held stays closed")
     page.frame("<iframe sandbox='allow-same-origin allow-scripts' src=/inner>")
     page.same("() => { " + name + " return nameOf(() => f.contentWindow.eval('document.domain = document.domain')) }", "other SecurityError: The document's domain cannot be this", "a document in a sandbox sets none")
+    for path, sees in [("/keyed", True), ("/not-keyed", False)]:
+        page.go(path)
+        page.same("() => { " + name + " document.domain = document.domain; return [nameOf(() => document.getElementById('f').contentWindow.v), nameOf(() => { document.domain = 'other.test'; })]; }", [[7] if sees else "SecurityError", "SecurityError"],
+                  f"{path[1:]}: a domain that is set {'changes nothing in' if sees else 'counts without'} an agent cluster of the origin's own")
     page.frame(f"<iframe src='{page.other}/inner'>")
     page.same("() => { " + name + " const w = f.contentWindow; return [nameOf(() => w.document), nameOf(() => w.location.href), w.parent === window, w.closed]; }", ["SecurityError", "SecurityError", True, False], "the window of a document that is not shown is another origin's")
     page.same("() => { const w = f.contentWindow; f.remove(); return [w.closed, w.parent] }", [True, None], "and stays so when its frame is gone")
+
+
+def cycles(page):
+    """A location and a window may be their own prototypes' prototypes (ECMA-262 §10.1.2.1, HTML §7.2.3, §7.2.4)."""
+    page.go("/empty")
+    page.same("""() => { const seen = [], kept = [Object.getPrototypeOf(Location.prototype), Object.getPrototypeOf(EventTarget.prototype)], name = f => { try { return f(); } catch (e) { return e.name; } };
+        Object.setPrototypeOf(Location.prototype, location); seen.push(Object.getPrototypeOf(Location.prototype) === location, location.pathname, name(() => location.nothing), name(() => 'nothing' in location), name(() => { Location.prototype.nothing = 1; }));
+        Object.setPrototypeOf(Location.prototype, kept[0]); Object.setPrototypeOf(EventTarget.prototype, window); seen.push(Object.getPrototypeOf(EventTarget.prototype) === window); Object.setPrototypeOf(EventTarget.prototype, kept[1]);
+        const a = {}, b = Object.create(a); seen.push(Reflect.setPrototypeOf(a, b), location.nothing === undefined); return seen; }""",
+              [True, "/empty", "RangeError", "RangeError", "RangeError", True, False, True], "a cycle through a location or a window is let be, and a lookup along it ends")
+    page.same("() => { const at = [1, 2, 3].map(n => { const f = document.createElement('iframe'); f.name = 'f' + n; document.body.append(f); return f; }); document.body.moveBefore(at[2], at[0]); const seen = [at.map((f, i) => frames[i] === f.contentWindow), document.querySelector('iframe').name];"
+              " document.body.prepend(at[1]); return [...seen, [0, 1, 2].map(i => frames[i].name)]; }", [[True, True, True], "f3", ["f1", "f3", "f2"]], "a window's frames are in the order that they were inserted in, not moved")
 
 
 def policies(page):
@@ -335,7 +354,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, policies, targets, realms]:
+    for part in [loading, history, painting, pointing, referrers, blocked, forms, domains, cycles, policies, targets, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:
