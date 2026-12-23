@@ -1,0 +1,492 @@
+//! XMLHttpRequest's state and the events it fires (deps.lock's `whatwg-xhr`, §3), as a machine its bindings drive.
+//! Each step changes the state and gives the events to fire, in order. A handler may call open() or abort() between
+//! two of them, so the bindings fire them one at a time and ask the machine again where the standard checks the state
+//! (`still_sending`, `after_headers`). The request a send() makes is a `fetch::Request`, which the page's fetch runs.
+
+use crate::body::Extracted;
+use crate::cors::Credentials;
+use crate::fetch::{Mode, Request};
+use crate::headers::{self, List};
+use crate::mime::{self, MimeType};
+use crate::origin::Origin;
+use policy::url::Url;
+use std::vec::Vec;
+
+/// readyState (§3.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Unsent,
+    Opened,
+    HeadersReceived,
+    Loading,
+    Done,
+}
+
+/// Where a progress event fires: the XMLHttpRequest itself or its upload object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Xhr,
+    Upload,
+}
+
+/// The kinds of progress event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    LoadStart,
+    Progress,
+    Abort,
+    Error,
+    Load,
+    Timeout,
+    LoadEnd,
+}
+
+/// An event to fire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    ReadyStateChange,
+    Progress { target: Target, kind: Progress, transmitted: u64, length: u64 },
+}
+
+/// What an XMLHttpRequest method throws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Thrown {
+    InvalidState,
+    Syntax,
+    Security,
+    InvalidAccess,
+    /// The request error steps of a synchronous request: a NetworkError, AbortError or TimeoutError.
+    Network,
+    Abort,
+    Timeout,
+}
+
+/// The kinds of request error (§3.6.2's request error steps).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Error,
+    Abort,
+    Timeout,
+}
+
+/// XMLHttpRequestResponseType's words.
+const RESPONSE_TYPES: [&[u8]; 6] = [b"", b"arraybuffer", b"blob", b"document", b"json", b"text"];
+
+/// One XMLHttpRequest's state (§3).
+#[derive(Clone, Drop)]
+pub struct Xhr {
+    pub state: State,
+    pub send_invoked: bool,
+    pub synchronous: bool,
+    pub upload_listener: bool,
+    pub upload_complete: bool,
+    pub timed_out: bool,
+    /// How many bytes the last progress event told of.
+    told: Option<u64>,
+    pub method: Vec<u8>,
+    pub url: Option<Url>,
+    pub author_headers: List,
+    pub body: Option<Vec<u8>>,
+    pub timeout: u32,
+    pub with_credentials: bool,
+    /// responseType, the empty string by default.
+    pub response_type: Vec<u8>,
+    /// The response's status, status message and headers once they arrive; none before, and for a network error.
+    pub status: u16,
+    pub status_text: Vec<u8>,
+    pub response_headers: List,
+    pub response_url: Option<Url>,
+    pub received: Vec<u8>,
+    /// The request ended in an error: it has no response.
+    pub failed: bool,
+    /// overrideMimeType()'s type.
+    override_type: Option<MimeType>,
+}
+
+fn copy(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(s);
+    out
+}
+
+fn progress(target: Target, kind: Progress, transmitted: u64, length: u64) -> Event {
+    Event::Progress { target, kind, transmitted, length }
+}
+
+impl Xhr {
+    pub fn new() -> Xhr {
+        Xhr {
+            state: State::Unsent,
+            send_invoked: false,
+            synchronous: false,
+            upload_listener: false,
+            upload_complete: false,
+            timed_out: false,
+            told: None,
+            method: Vec::new(),
+            url: None,
+            author_headers: List::new(),
+            body: None,
+            timeout: 0,
+            with_credentials: false,
+            response_type: Vec::new(),
+            status: 0,
+            status_text: Vec::new(),
+            response_headers: List::new(),
+            response_url: None,
+            received: Vec::new(),
+            failed: false,
+            override_type: None,
+        }
+    }
+
+    fn forget_response(&mut self) {
+        self.status = 0;
+        self.status_text = Vec::new();
+        self.response_headers = List::new();
+        self.response_url = None;
+        self.received = Vec::new();
+        self.failed = false;
+    }
+
+    /// open() (§3.5.1), with the URL already parsed against the document (`None` if it failed) and `asynchronous`
+    /// false only when the script passed false; `window` says the global is a Window.
+    pub fn open(&mut self, method: &[u8], url: Option<Url>, asynchronous: bool, window: bool) -> Result<Vec<Event>, Thrown> {
+        if !headers::is_method(method) {
+            return Err(Thrown::Syntax);
+        }
+        if headers::is_forbidden_method(method) {
+            return Err(Thrown::Security);
+        }
+        let Some(parsed) = url else { return Err(Thrown::Syntax) };
+        if !asynchronous && window && (self.timeout != 0 || self.response_type.len() > 0) {
+            return Err(Thrown::InvalidAccess);
+        }
+        self.send_invoked = false;
+        self.method = headers::normalize_method(method);
+        self.url = Some(parsed);
+        self.author_headers = List::new();
+        self.body = None;
+        self.synchronous = !asynchronous;
+        self.upload_listener = false;
+        self.forget_response();
+        let mut events: Vec<Event> = Vec::new();
+        if self.state != State::Opened {
+            self.state = State::Opened;
+            events.push(Event::ReadyStateChange);
+        }
+        Ok(events)
+    }
+
+    /// setRequestHeader() (§3.5.2): combined into the author request headers; a forbidden header does nothing.
+    pub fn set_request_header(&mut self, name: &[u8], value: &[u8]) -> Result<(), Thrown> {
+        if self.state != State::Opened || self.send_invoked {
+            return Err(Thrown::InvalidState);
+        }
+        let value = headers::normalize(value);
+        if !headers::is_name(name) || !headers::is_value(&value) {
+            return Err(Thrown::Syntax);
+        }
+        if headers::is_forbidden_request_header(name, &value) {
+            return Ok(());
+        }
+        self.author_headers.combine(name, &value);
+        Ok(())
+    }
+
+    /// The timeout setter (§3.5.3): a synchronous request of a Window cannot have one.
+    pub fn set_timeout(&mut self, timeout: u32, window: bool) -> Result<(), Thrown> {
+        if window && self.synchronous {
+            return Err(Thrown::InvalidAccess);
+        }
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    /// The withCredentials setter (§3.5.4).
+    pub fn set_with_credentials(&mut self, value: bool) -> Result<(), Thrown> {
+        if (self.state != State::Unsent && self.state != State::Opened) || self.send_invoked {
+            return Err(Thrown::InvalidState);
+        }
+        self.with_credentials = value;
+        Ok(())
+    }
+
+    /// The responseType setter (§3.6.8): a word that is no response type does nothing.
+    pub fn set_response_type(&mut self, kind: &[u8], window: bool) -> Result<(), Thrown> {
+        let mut known = false;
+        for word in RESPONSE_TYPES {
+            if word == kind {
+                known = true;
+            }
+        }
+        if !known {
+            return Ok(());
+        }
+        if self.state == State::Loading || self.state == State::Done {
+            return Err(Thrown::InvalidState);
+        }
+        if window && self.synchronous {
+            return Err(Thrown::InvalidAccess);
+        }
+        self.response_type = copy(kind);
+        Ok(())
+    }
+
+    /// overrideMimeType() (§3.6.7): a type that does not parse is application/octet-stream.
+    pub fn override_mime_type(&mut self, given: &[u16]) -> Result<(), Thrown> {
+        if self.state == State::Loading || self.state == State::Done {
+            return Err(Thrown::InvalidState);
+        }
+        self.override_type = match mime::parse(given) {
+            Some(kind) => Some(kind),
+            None => mime::parse_bytes(b"application/octet-stream"),
+        };
+        Ok(())
+    }
+
+    /// The final MIME type (§3.6.6), serialized: the overriding one, or the response's, which is text/xml if it has none.
+    pub fn final_mime_type(&self) -> Vec<u8> {
+        match &self.override_type {
+            Some(kind) => kind.serialize(),
+            None => match headers::extract_mime_type(&self.response_headers) {
+                Some(kind) => kind.serialize(),
+                None => b"text/xml".to_vec(),
+            },
+        }
+    }
+
+    /// send() (§3.5.6) up to fetching: the request to fetch, for a page of `origin`, and the events to fire first
+    /// (none for a synchronous request). `body` is the extracted body (none for GET and HEAD, which drop it), `string`
+    /// says it was a string or URLSearchParams, and `upload_listeners` that the upload object has listeners.
+    pub fn send(&mut self, body: Option<Extracted>, string: bool, upload_listeners: bool, origin: Origin) -> Result<(Request, Vec<Event>), Thrown> {
+        if self.state != State::Opened || self.send_invoked {
+            return Err(Thrown::InvalidState);
+        }
+        let Some(url) = self.url.clone() else { return Err(Thrown::InvalidState) };
+        let body = if self.method.as_slice() == b"GET" || self.method.as_slice() == b"HEAD" { None } else { body };
+        self.body = None;
+        if let Some(extracted) = &body {
+            self.body = Some(extracted.bytes.clone());
+            match self.author_headers.get(b"Content-Type") {
+                Some(original) => {
+                    if string {
+                        if let Some(mut record) = mime::parse_bytes(&original) {
+                            let charset = record.parameter(b"charset").map(copy);
+                            if let Some(c) = charset {
+                                if !c.eq_ignore_ascii_case(b"UTF-8") {
+                                    for p in record.parameters.iter_mut() {
+                                        if p.0.as_slice() == b"charset" {
+                                            p.1 = b"UTF-8".to_vec();
+                                        }
+                                    }
+                                    let serialized = record.serialize();
+                                    self.author_headers.set(b"Content-Type", &serialized);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if let Some(kind) = &extracted.kind {
+                        self.author_headers.set(b"Content-Type", kind);
+                    }
+                }
+            }
+        }
+        self.upload_listener = !self.synchronous && self.body.is_some() && upload_listeners;
+        let mut request = Request::new(url, origin);
+        request.method = match transport::exchange::Method::new(&self.method) {
+            Some(m) => m,
+            None => return Err(Thrown::Syntax),
+        };
+        request.headers = self.author_headers.clone();
+        request.unsafe_request = true;
+        request.body = self.body.clone();
+        request.mode = Mode::Cors;
+        request.use_preflight = self.upload_listener;
+        request.credentials = if self.with_credentials { Credentials::Include } else { Credentials::SameOrigin };
+        self.upload_complete = self.body.is_none();
+        self.timed_out = false;
+        self.told = None;
+        self.send_invoked = true;
+        let mut events: Vec<Event> = Vec::new();
+        if !self.synchronous {
+            events.push(progress(Target::Xhr, Progress::LoadStart, 0, 0));
+            if !self.upload_complete && self.upload_listener {
+                let length = match &self.body {
+                    Some(b) => b.len() as u64,
+                    None => 0,
+                };
+                events.push(progress(Target::Upload, Progress::LoadStart, 0, length));
+            }
+        }
+        Ok((request, events))
+    }
+
+    /// Whether send() goes on to fetch after its loadstart events (§3.5.6 step 11.4): a handler may have opened or
+    /// aborted it.
+    pub fn still_sending(&self) -> bool {
+        self.state == State::Opened && self.send_invoked
+    }
+
+    /// The upload's end (§3.5.6's processRequestEndOfBody).
+    pub fn request_body_sent(&mut self) -> Vec<Event> {
+        self.upload_complete = true;
+        let mut events: Vec<Event> = Vec::new();
+        if !self.upload_listener {
+            return events;
+        }
+        let length = match &self.body {
+            Some(b) => b.len() as u64,
+            None => 0,
+        };
+        events.push(progress(Target::Upload, Progress::Progress, length, length));
+        events.push(progress(Target::Upload, Progress::Load, length, length));
+        events.push(progress(Target::Upload, Progress::LoadEnd, length, length));
+        events
+    }
+
+    /// The request error steps (§3.6.2), for `failure`: the events to fire, or what a synchronous send() throws.
+    pub fn request_error(&mut self, failure: Failure) -> Result<Vec<Event>, Thrown> {
+        self.state = State::Done;
+        self.send_invoked = false;
+        self.forget_response();
+        self.failed = true;
+        if self.synchronous {
+            return Err(match failure {
+                Failure::Error => Thrown::Network,
+                Failure::Abort => Thrown::Abort,
+                Failure::Timeout => Thrown::Timeout,
+            });
+        }
+        let kind = match failure {
+            Failure::Error => Progress::Error,
+            Failure::Abort => Progress::Abort,
+            Failure::Timeout => Progress::Timeout,
+        };
+        let mut events: Vec<Event> = Vec::new();
+        events.push(Event::ReadyStateChange);
+        if !self.upload_complete {
+            self.upload_complete = true;
+            if self.upload_listener {
+                events.push(progress(Target::Upload, kind, 0, 0));
+                events.push(progress(Target::Upload, Progress::LoadEnd, 0, 0));
+            }
+        }
+        events.push(progress(Target::Xhr, kind, 0, 0));
+        events.push(progress(Target::Xhr, Progress::LoadEnd, 0, 0));
+        Ok(events)
+    }
+
+    /// processResponse (§3.5.6) for a response that is no network error: its status, status message, headers as a
+    /// script sees them, and URL; the state is headers received. Then `after_headers`.
+    pub fn headers_received(&mut self, status: u16, status_text: &[u8], response_headers: List, response_url: Option<Url>) -> Vec<Event> {
+        self.status = status;
+        self.status_text = copy(status_text);
+        self.response_headers = response_headers;
+        self.response_url = response_url;
+        self.state = State::HeadersReceived;
+        let mut events: Vec<Event> = Vec::new();
+        events.push(Event::ReadyStateChange);
+        events
+    }
+
+    /// Whether the response's body is read after readystatechange (§3.5.6): a handler may have opened or aborted.
+    pub fn after_headers(&self) -> bool {
+        self.state == State::HeadersReceived
+    }
+
+    /// A chunk of the body (processBodyChunk): the events to fire (readystatechange and progress), none if fewer than 50 ms
+    /// have passed since the last (`due` is false); `length` is the Content-Length or 0.
+    pub fn body_chunk(&mut self, bytes: &[u8], length: u64, due: bool) -> Vec<Event> {
+        self.received.extend_from_slice(bytes);
+        if !due {
+            return Vec::new();
+        }
+        self.told = Some(self.received.len() as u64);
+        if self.state == State::HeadersReceived {
+            self.state = State::Loading;
+        }
+        let mut events: Vec<Event> = Vec::new();
+        events.push(Event::ReadyStateChange);
+        events.push(progress(Target::Xhr, Progress::Progress, self.received.len() as u64, length));
+        events
+    }
+
+    /// Handle response end-of-body (§3.5.6): the state is done and load and loadend follow. The progress event before them is left
+    /// out when one has told of all the bytes already: progress events never repeat what they said (web-platform-tests'
+    /// xhr/progress-events-response-data-gzip.htm and send-response-event-order.htm).
+    pub fn end_of_body(&mut self, length: u64) -> Vec<Event> {
+        let transmitted = self.received.len() as u64;
+        let mut events: Vec<Event> = Vec::new();
+        if !self.synchronous && self.told != Some(transmitted) {
+            events.push(progress(Target::Xhr, Progress::Progress, transmitted, length));
+        }
+        self.state = State::Done;
+        self.send_invoked = false;
+        events.push(Event::ReadyStateChange);
+        events.push(progress(Target::Xhr, Progress::Load, transmitted, length));
+        events.push(progress(Target::Xhr, Progress::LoadEnd, transmitted, length));
+        events
+    }
+
+    /// abort() (§3.5.7) to its request error steps: their events, for an open request in flight. The bindings fire
+    /// them, then call `after_abort`.
+    pub fn abort(&mut self) -> Result<Vec<Event>, Thrown> {
+        if (self.state == State::Opened && self.send_invoked) || self.state == State::HeadersReceived
+            || self.state == State::Loading
+        {
+            return self.request_error(Failure::Abort);
+        }
+        Ok(Vec::new())
+    }
+
+    /// The end of abort() (§3.5.7 step 3): a request that is done then (unless a handler opened it again) becomes
+    /// unsent, with no readystatechange.
+    pub fn after_abort(&mut self) {
+        if self.state == State::Done {
+            self.state = State::Unsent;
+            self.forget_response();
+        }
+    }
+
+    /// getResponseHeader() (§3.6.4): the value of `name` in the response's headers, combined.
+    pub fn get_response_header(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.response_headers.get(name)
+    }
+
+    /// getAllResponseHeaders() (§3.6.5): the headers sorted and combined, ordered by their names uppercased, each
+    /// as `name: value` and CR LF.
+    pub fn get_all_response_headers(&self) -> Vec<u8> {
+        let combined = self.response_headers.sort_and_combine();
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (n, v) in combined.headers.iter() {
+            let key = n.to_ascii_uppercase();
+            let mut at = pairs.len();
+            for (i, (other, _)) in pairs.iter().enumerate() {
+                if key.as_slice() < other.to_ascii_uppercase().as_slice() {
+                    at = i;
+                    break;
+                }
+            }
+            let mut rest: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (i, p) in pairs.iter().enumerate() {
+                if i >= at {
+                    rest.push(p.clone());
+                }
+            }
+            pairs.truncate(at);
+            pairs.push((n.clone(), v.clone()));
+            pairs.extend_from_slice(&rest);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for (n, v) in pairs.iter() {
+            out.extend_from_slice(n);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+}

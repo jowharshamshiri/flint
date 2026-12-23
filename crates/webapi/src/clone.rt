@@ -1,0 +1,297 @@
+//! Structured cloning (HTML §2.7) within a page, for the state of its history entries.
+//!
+//! Objects are copied breadth first, each once, so a value that reaches itself is copied as it is. What cannot be cloned
+//! (a function, a symbol, a page's own object but a Blob) is a DataCloneError.
+
+use crate::exception;
+use crate::files::blob_of;
+use crate::interfaces::{I_BLOB, I_FILE};
+use crate::things::{Thing, make};
+use crate::window::{Window, text};
+use js::agent::{Abrupt, Agent, Completion};
+use js::atom::Key;
+use js::builtins::typed_array::TypedArraySlots;
+use js::builtins::buffer::ViewSlots;
+use js::collections::Entries;
+use js::object::{Collection, Kind};
+use js::property::{Property, Slot};
+use js::realm::Intrinsic;
+use js::value::{Ref, Value};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The most objects that one value may hold.
+const MAX_OBJECTS: u32 = 1_000_000;
+
+/// The names of the errors that keep their kind (§2.7.3), and their prototypes.
+const ERRORS: [(&[u8], Intrinsic); 7] = [
+    (b"Error", Intrinsic::ErrorPrototype),
+    (b"EvalError", Intrinsic::EvalErrorPrototype),
+    (b"RangeError", Intrinsic::RangeErrorPrototype),
+    (b"ReferenceError", Intrinsic::ReferenceErrorPrototype),
+    (b"SyntaxError", Intrinsic::SyntaxErrorPrototype),
+    (b"TypeError", Intrinsic::TypeErrorPrototype),
+    (b"URIError", Intrinsic::UriErrorPrototype),
+];
+
+/// A clone as it is made.
+#[derive(Drop)]
+struct Cloning {
+    /// Each object's copy.
+    memory: HashMap<Ref, Value>,
+    /// The objects whose copies are to be filled, with those.
+    work: Vec<(Ref, Ref)>,
+}
+
+/// What an object is, as far as cloning it asks.
+#[derive(Clone, Copy)]
+enum Shape {
+    Plain,
+    Array(u32),
+    Primitive(Value),
+    Date(u64),
+    Error,
+    RegExp(Value, Value),
+    Keyed(Collection),
+    Buffer,
+    TypedArray(TypedArraySlots),
+    View(ViewSlots),
+    Platform(u32),
+    Other,
+}
+
+/// A copy of `value`; a getter that it reads may throw.
+#[unconfined]
+pub fn clone(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = clone_steps(agent, value, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `clone`'s steps, with each copy rooted until it returns.
+#[unconfined]
+fn clone_steps(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Value> {
+    let mut cloning = Cloning { memory: HashMap::new(), work: Vec::new() };
+    agent.roots.push(value);
+    let copy = copied(agent, &mut cloning, value, budget)?;
+    for _ in 0..MAX_OBJECTS {
+        let Some((from, to)) = cloning.work.pop() else { return Ok(copy) };
+        agent.charge(1)?;
+        fill(agent, &mut cloning, from, to, budget)?;
+    }
+    Err(refused(agent))
+}
+
+#[unconfined]
+fn refused(agent: &mut Agent<Window>) -> Abrupt {
+    exception::throw(agent, b"DataCloneError", b"The value holds something that cannot be cloned")
+}
+
+#[unconfined]
+fn shape(agent: &Agent<Window>, o: Ref) -> Completion<Shape> {
+    let Some(object) = agent.heap.object(o) else { return Err(Abrupt::Defect) };
+    Ok(match &object.kind {
+        Kind::Ordinary | Kind::Arguments(_, _) => Shape::Plain,
+        Kind::Array(length, _) => Shape::Array(*length),
+        Kind::Primitive(value) => Shape::Primitive(*value),
+        Kind::Date(time) => Shape::Date(*time),
+        Kind::Error => Shape::Error,
+        Kind::RegExp(regexp) => Shape::RegExp(regexp.source, regexp.flags),
+        Kind::Keyed(collection, _) => Shape::Keyed(*collection),
+        Kind::ArrayBuffer(_) => Shape::Buffer,
+        Kind::TypedArray(slots) => Shape::TypedArray(*slots),
+        Kind::DataView(view) => Shape::View(*view),
+        Kind::Platform { class, .. } => Shape::Platform(*class),
+        _ => Shape::Other,
+    })
+}
+
+/// The copy of a value: itself if it is no object, or the object's copy, which is made empty and filled later.
+#[unconfined]
+fn copied(agent: &mut Agent<Window>, cloning: &mut Cloning, value: Value, budget: u32) -> Completion<Value> {
+    let o = match value {
+        Value::Object(o) => o,
+        Value::Symbol(_) => return Err(refused(agent)),
+        other => return Ok(other),
+    };
+    if let Some(&known) = cloning.memory.get(&o) {
+        return Ok(known);
+    }
+    let shape = shape(agent, o)?;
+    // Only these keep their properties.
+    let mut fills = false;
+    let made = match shape {
+        Shape::Plain => {
+            fills = true;
+            let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+            Value::Object(agent.object(Kind::Ordinary, prototype)?)
+        }
+        Shape::Array(length) => {
+            fills = true;
+            let prototype = agent.intrinsic(Intrinsic::ArrayPrototype);
+            Value::Object(agent.object(Kind::Array(length, true), prototype)?)
+        }
+        Shape::Primitive(held) => {
+            let prototype = match held {
+                Value::Boolean(_) => Intrinsic::BooleanPrototype,
+                Value::Number(_) => Intrinsic::NumberPrototype,
+                Value::String(_) => Intrinsic::StringPrototype,
+                Value::BigInt(_) => Intrinsic::BigIntPrototype,
+                _ => return Err(refused(agent)),
+            };
+            let above = agent.intrinsic(prototype);
+            Value::Object(agent.object(Kind::Primitive(held), above)?)
+        }
+        Shape::Date(time) => {
+            let prototype = agent.intrinsic(Intrinsic::DatePrototype);
+            Value::Object(agent.object(Kind::Date(time), prototype)?)
+        }
+        Shape::RegExp(source, flags) => agent.regexp_create(source, flags, budget)?,
+        Shape::Error => error(agent, value, o, budget)?,
+        Shape::Keyed(collection) => {
+            fills = true;
+            let prototype = match collection {
+                Collection::Map => Intrinsic::MapPrototype,
+                Collection::Set => Intrinsic::SetPrototype,
+                _ => return Err(refused(agent)),
+            };
+            let above = agent.intrinsic(prototype);
+            Value::Object(agent.object(Kind::Keyed(collection, Entries::new()), above)?)
+        }
+        Shape::Buffer => {
+            if agent.buffer_byte_length(o)?.is_none() {
+                return Err(refused(agent));
+            }
+            match agent.bytes_of(value)? {
+                Some(bytes) => {
+                    agent.charge_text(bytes.len() as u64)?;
+                    agent.new_byte_buffer(&bytes)?
+                }
+                None => return Err(Abrupt::Defect),
+            }
+        }
+        Shape::TypedArray(slots) => {
+            if agent.typed_array_length_of(slots)?.is_none() {
+                return Err(refused(agent));
+            }
+            let Value::Object(buffer) = buffer_copy(agent, cloning, slots.buffer)? else { return Err(Abrupt::Defect) };
+            let prototype = agent.intrinsic(slots.element.prototype());
+            Value::Object(agent.object(Kind::TypedArray(TypedArraySlots { buffer, ..slots }), prototype)?)
+        }
+        Shape::View(view) => {
+            if agent.view_byte_length(view)?.is_none() {
+                return Err(refused(agent));
+            }
+            let Value::Object(buffer) = buffer_copy(agent, cloning, view.buffer)? else { return Err(Abrupt::Defect) };
+            let prototype = agent.intrinsic(Intrinsic::DataViewPrototype);
+            Value::Object(agent.object(Kind::DataView(ViewSlots { buffer, ..view }), prototype)?)
+        }
+        Shape::Platform(class) => {
+            let Some((blob, file)) = blob_of(agent, value) else { return Err(refused(agent)) };
+            let place = if class == I_FILE as u32 { I_FILE } else { I_BLOB };
+            make(agent, place, Thing::Blob(blob, file), Value::Undefined, budget)?
+        }
+        Shape::Other => return Err(refused(agent)),
+    };
+    agent.roots.push(made);
+    cloning.memory.insert(o, made);
+    if fills {
+        if let Value::Object(to) = made {
+            cloning.work.push((o, to));
+        }
+    }
+    Ok(made)
+}
+
+/// The copy of the ArrayBuffer that a view is of.
+#[unconfined]
+fn buffer_copy(agent: &mut Agent<Window>, cloning: &mut Cloning, buffer: Ref) -> Completion<Value> {
+    if let Some(&known) = cloning.memory.get(&buffer) {
+        return Ok(known);
+    }
+    let Some(bytes) = agent.bytes_of(Value::Object(buffer))? else { return Err(Abrupt::Defect) };
+    agent.charge_text(bytes.len() as u64)?;
+    let made = agent.new_byte_buffer(&bytes)?;
+    agent.roots.push(made);
+    cloning.memory.insert(buffer, made);
+    Ok(made)
+}
+
+/// The copy of an Error: its kind, by its name, and its own message.
+#[unconfined]
+fn error(agent: &mut Agent<Window>, value: Value, o: Ref, budget: u32) -> Completion<Value> {
+    let name_key = agent.key(b"name")?;
+    let given = agent.get(o, name_key, value, budget)?;
+    let mut prototype = Intrinsic::ErrorPrototype;
+    if given != Value::Undefined {
+        let name = text(agent, given, budget)?;
+        for &(known, kind) in &ERRORS {
+            if dom::name::is(&name, known) {
+                prototype = kind;
+            }
+        }
+    }
+    let message_key = agent.key(b"message")?;
+    let message = match agent.get_own_property(o, message_key, budget)? {
+        Some(Property { slot: Slot::Data(message, _), .. }) => Some(agent.to_string(message, budget)?),
+        _ => None,
+    };
+    if let Some(units) = message {
+        agent.roots.push(units);
+    }
+    let above = agent.intrinsic(prototype);
+    let made = agent.object(Kind::Error, above)?;
+    if let Some(units) = message {
+        agent.put_own(made, message_key, Property { slot: Slot::Data(units, true), enumerable: false, configurable: true })?;
+    }
+    Ok(Value::Object(made))
+}
+
+/// Fills the copy `to` of the object `from`: a Map's or a Set's entries, or an object's own enumerable properties.
+#[unconfined]
+fn fill(agent: &mut Agent<Window>, cloning: &mut Cloning, from: Ref, to: Ref, budget: u32) -> Completion<()> {
+    let mut entries: Vec<(Value, Value)> = Vec::new();
+    let mut keyed = false;
+    if let Some(object) = agent.heap.object(from) {
+        if let Kind::Keyed(_, held) = &object.kind {
+            keyed = true;
+            for slot in &held.list {
+                if let Some(entry) = slot {
+                    entries.push(*entry);
+                }
+            }
+        }
+    }
+    if keyed {
+        let mut filled = Entries::new();
+        for &(key, value) in &entries {
+            agent.charge(1)?;
+            let key = copied(agent, cloning, key, budget)?;
+            let value = copied(agent, cloning, value, budget)?;
+            filled.set(&agent.heap, key, value);
+        }
+        let bytes = filled.bytes();
+        if let Some(object) = agent.heap.object_mut(to) {
+            if let Kind::Keyed(_, held) = &mut object.kind {
+                *held = filled;
+            }
+        }
+        return agent.grew(bytes);
+    }
+    for &key in &agent.own_property_keys(from, budget)? {
+        if let Key::Symbol(_) = key {
+            continue;
+        }
+        let Some(own) = agent.get_own_property(from, key, budget)? else { continue };
+        if !own.enumerable {
+            continue;
+        }
+        agent.charge(1)?;
+        let value = agent.get(from, key, Value::Object(from), budget)?;
+        agent.roots.push(value);
+        let copy = copied(agent, cloning, value, budget)?;
+        agent.put_own(to, key, Property::plain(copy))?;
+    }
+    Ok(())
+}

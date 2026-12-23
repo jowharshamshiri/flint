@@ -1,0 +1,1288 @@
+//! Events and event targets as scripts see them (DOM Standard §2; HTML §8.1.8): the Event interfaces and their
+//! dictionaries, EventTarget, event handler attributes, and firing an event at a target.
+//!
+//! An event target is a node or an object numbered here: the page's Window is 0 and its Performance 1. A listener's
+//! callback is numbered by its object's cell, and an event handler's by its place among the page's handlers.
+
+use crate::csp::{self, Inline};
+use crate::interfaces::*;
+use crate::nodes::{self, done, failed, forget_freed};
+use crate::realm::Interfaces;
+use crate::sources::{self, Written};
+use crate::text as units;
+use crate::violations::Resource;
+use crate::window::{Window, checkpoint, report, text};
+use dom::events::{Dispatch, Event, Target};
+use dom::name::{self, Namespace};
+use dom::node::{Dom, Exception, NodeId};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::{is_callable, to_boolean};
+use js::heap::Roots;
+use js::number::to_uint32;
+use js::realm::Intrinsic;
+use js::value::{Ref, Value, from_u32, is_finite};
+use std::vec::Vec;
+
+pub const WINDOW_TARGET: u64 = 0;
+pub const PERFORMANCE_TARGET: u64 = 1;
+
+/// The first callback number of an event handler; those below are cells of the heap.
+const HANDLER_CALLBACK: u64 = 0x1_0000_0000;
+
+/// The target of a handler's place that is free to use again.
+const VACANT: Target = Target::Host(u64::MAX);
+
+/// The most listeners one dispatch calls.
+const MAX_CALLS: u32 = 1_000_000;
+
+/// The types of an event dictionary's members.
+const TEXT: u8 = 0;
+/// `DOMString?`, null by default.
+const TEXT_OR_NULL: u8 = 1;
+const FLAG: u8 = 2;
+const DOUBLE: u8 = 3;
+const LONG: u8 = 4;
+const SHORT: u8 = 5;
+/// `any`, null by default.
+const ANY: u8 = 6;
+/// `any`, undefined by default.
+const ANY_UNDEFINED: u8 = 7;
+/// A member that must be there, and be an object.
+const REQUIRED: u8 = 8;
+/// `Storage?`, null by default.
+const STORAGE: u8 = 9;
+/// SecurityPolicyViolationEventDisposition, "enforce" by default.
+const DISPOSITION: u8 = 10;
+/// `Element?`, null by default.
+const ELEMENT: u8 = 11;
+
+/// The members of the event dictionaries, each interface's in the order they are converted (Web IDL §3.2.17): the
+/// interface, the member, the attribute it sets and its type.
+const MEMBERS_OF: [(u8, &[u8], u32, u8); 36] = [
+    (I_CUSTOM_EVENT, b"detail", CUSTOM_EVENT_DETAIL, ANY),
+    (I_ERROR_EVENT, b"colno", ERROR_EVENT_COLNO, LONG),
+    (I_ERROR_EVENT, b"error", ERROR_EVENT_ERROR, ANY_UNDEFINED),
+    (I_ERROR_EVENT, b"filename", ERROR_EVENT_FILENAME, TEXT),
+    (I_ERROR_EVENT, b"lineno", ERROR_EVENT_LINENO, LONG),
+    (I_ERROR_EVENT, b"message", ERROR_EVENT_MESSAGE, TEXT),
+    (I_HASH_CHANGE_EVENT, b"newURL", HASH_CHANGE_EVENT_NEW_URL, TEXT),
+    (I_HASH_CHANGE_EVENT, b"oldURL", HASH_CHANGE_EVENT_OLD_URL, TEXT),
+    (I_PAGE_TRANSITION_EVENT, b"persisted", PAGE_TRANSITION_EVENT_PERSISTED, FLAG),
+    (I_POP_STATE_EVENT, b"hasUAVisualTransition", POP_STATE_EVENT_HAS_UA_VISUAL_TRANSITION, FLAG),
+    (I_POP_STATE_EVENT, b"state", POP_STATE_EVENT_STATE, ANY),
+    (I_PROGRESS_EVENT, b"lengthComputable", PROGRESS_EVENT_LENGTH_COMPUTABLE, FLAG),
+    (I_PROGRESS_EVENT, b"loaded", PROGRESS_EVENT_LOADED, DOUBLE),
+    (I_PROGRESS_EVENT, b"total", PROGRESS_EVENT_TOTAL, DOUBLE),
+    (I_PROMISE_REJECTION_EVENT, b"promise", PROMISE_REJECTION_EVENT_PROMISE, REQUIRED),
+    (I_PROMISE_REJECTION_EVENT, b"reason", PROMISE_REJECTION_EVENT_REASON, ANY_UNDEFINED),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"blockedURI", SECURITY_POLICY_VIOLATION_EVENT_BLOCKED_URI, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"columnNumber", SECURITY_POLICY_VIOLATION_EVENT_COLUMN_NUMBER, LONG),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"disposition", SECURITY_POLICY_VIOLATION_EVENT_DISPOSITION, DISPOSITION),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"documentURI", SECURITY_POLICY_VIOLATION_EVENT_DOCUMENT_URI, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"effectiveDirective", SECURITY_POLICY_VIOLATION_EVENT_EFFECTIVE_DIRECTIVE, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"lineNumber", SECURITY_POLICY_VIOLATION_EVENT_LINE_NUMBER, LONG),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"originalPolicy", SECURITY_POLICY_VIOLATION_EVENT_ORIGINAL_POLICY, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"referrer", SECURITY_POLICY_VIOLATION_EVENT_REFERRER, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"sample", SECURITY_POLICY_VIOLATION_EVENT_SAMPLE, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"sourceFile", SECURITY_POLICY_VIOLATION_EVENT_SOURCE_FILE, TEXT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"statusCode", SECURITY_POLICY_VIOLATION_EVENT_STATUS_CODE, SHORT),
+    (I_SECURITY_POLICY_VIOLATION_EVENT, b"violatedDirective", SECURITY_POLICY_VIOLATION_EVENT_VIOLATED_DIRECTIVE, TEXT),
+    (I_STORAGE_EVENT, b"key", STORAGE_EVENT_KEY, TEXT_OR_NULL),
+    (I_STORAGE_EVENT, b"newValue", STORAGE_EVENT_NEW_VALUE, TEXT_OR_NULL),
+    (I_STORAGE_EVENT, b"oldValue", STORAGE_EVENT_OLD_VALUE, TEXT_OR_NULL),
+    (I_STORAGE_EVENT, b"storageArea", STORAGE_EVENT_STORAGE_AREA, STORAGE),
+    (I_STORAGE_EVENT, b"url", STORAGE_EVENT_URL, TEXT),
+    (I_TOGGLE_EVENT, b"newState", TOGGLE_EVENT_NEW_STATE, TEXT),
+    (I_TOGGLE_EVENT, b"oldState", TOGGLE_EVENT_OLD_STATE, TEXT),
+    (I_TOGGLE_EVENT, b"source", TOGGLE_EVENT_SOURCE, ELEMENT),
+];
+
+/// The events' constructors.
+const CONSTRUCTORS: [(u32, u8); 11] = [
+    (NEW_EVENT, I_EVENT),
+    (NEW_CUSTOM_EVENT, I_CUSTOM_EVENT),
+    (NEW_ERROR_EVENT, I_ERROR_EVENT),
+    (NEW_HASH_CHANGE_EVENT, I_HASH_CHANGE_EVENT),
+    (NEW_PAGE_TRANSITION_EVENT, I_PAGE_TRANSITION_EVENT),
+    (NEW_POP_STATE_EVENT, I_POP_STATE_EVENT),
+    (NEW_PROGRESS_EVENT, I_PROGRESS_EVENT),
+    (NEW_PROMISE_REJECTION_EVENT, I_PROMISE_REJECTION_EVENT),
+    (NEW_SECURITY_POLICY_VIOLATION_EVENT, I_SECURITY_POLICY_VIOLATION_EVENT),
+    (NEW_STORAGE_EVENT, I_STORAGE_EVENT),
+    (NEW_TOGGLE_EVENT, I_TOGGLE_EVENT),
+];
+
+/// The names createEvent takes, lowered, of the interfaces in the profile (DOM §4.5).
+const LEGACY_NAMES: [(&[u8], u8); 7] = [
+    (b"customevent", I_CUSTOM_EVENT),
+    (b"event", I_EVENT),
+    (b"events", I_EVENT),
+    (b"hashchangeevent", I_HASH_CHANGE_EVENT),
+    (b"htmlevents", I_EVENT),
+    (b"storageevent", I_STORAGE_EVENT),
+    (b"svgevents", I_EVENT),
+];
+
+/// The event handlers of a body element that are the Window's (HTML §8.1.8.2): those both have, and those of
+/// WindowEventHandlers.
+const WINDOW_HANDLERS: [&[u8]; 24] = [
+    b"onblur", b"onerror", b"onfocus", b"onload", b"onresize", b"onscroll", b"onafterprint", b"onbeforeprint", b"onbeforeunload",
+    b"onhashchange", b"onlanguagechange", b"onmessage", b"onmessageerror", b"onoffline", b"ononline", b"onpagehide",
+    b"onpagereveal", b"onpageshow", b"onpageswap", b"onpopstate", b"onrejectionhandled", b"onstorage", b"onunhandledrejection",
+    b"onunload",
+];
+
+#[derive(Drop)]
+struct Entry {
+    event: Event,
+    object: Ref,
+    interface: u8,
+    /// The values of the attributes that its interface adds to Event's, by their getters.
+    values: Vec<(u32, Value)>,
+    time_stamp: Value,
+}
+
+#[derive(Clone, Drop)]
+struct Handler {
+    target: Target,
+    /// Its place in `HANDLERS`.
+    place: u32,
+    /// An object, null once script has set it to none, or undefined while an attribute's text is not compiled.
+    value: Value,
+    /// The text of the content attribute that gave it, until it is compiled.
+    source: Vec<u16>,
+    /// The text is of an element outside the page, whose policies were not asked of it: it is not compiled before they are.
+    unchecked: bool,
+}
+
+/// The page's events, its event targets that are no nodes, and its event handlers.
+#[derive(Drop)]
+pub struct Events {
+    entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    /// The object of each target that is no node.
+    targets: Vec<Option<Ref>>,
+    free_targets: Vec<usize>,
+    handlers: Vec<Handler>,
+    /// An exception is being reported: one that a listener throws meanwhile goes to the console alone.
+    pub reporting: bool,
+}
+
+impl Events {
+    pub fn new() -> Events {
+        Events {
+            entries: Vec::new(),
+            free: Vec::new(),
+            targets: Vec::new(),
+            free_targets: Vec::new(),
+            handlers: Vec::new(),
+            reporting: false,
+        }
+    }
+
+    fn entry(&self, handle: u64) -> Option<&Entry> {
+        match self.entries.get(handle as usize) {
+            Some(Some(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn entry_mut(&mut self, handle: u64) -> Option<&mut Entry> {
+        match self.entries.get_mut(handle as usize) {
+            Some(Some(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// The number for a target that is no node.
+    pub fn new_target(&mut self) -> u64 {
+        match self.free_targets.pop() {
+            Some(target) => target as u64,
+            None => {
+                self.targets.push(None);
+                self.targets.len().saturating_sub(1) as u64
+            }
+        }
+    }
+
+    pub fn set_target(&mut self, number: u64, object: Ref) {
+        make_room(&mut self.targets, number as usize);
+        if let Some(slot) = self.targets.get_mut(number as usize) {
+            *slot = Some(object);
+        }
+    }
+
+    /// Forgets the event whose object a collection freed.
+    pub fn forget(&mut self, handle: u64) {
+        let index = handle as usize;
+        if let Some(slot) = self.entries.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// Forgets the target whose object a collection freed.
+    pub fn forget_target(&mut self, number: u64) {
+        let index = number as usize;
+        if let Some(slot) = self.targets.get_mut(index) {
+            if slot.take().is_some() {
+                self.free_targets.push(index);
+            }
+        }
+        self.forget_handlers(Target::Host(number));
+    }
+
+    /// Forgets the event handlers of a target that is gone.
+    pub fn forget_handlers(&mut self, target: Target) {
+        for handler in &mut self.handlers {
+            if handler.target == target {
+                handler.value = Value::Null;
+                handler.source = Vec::new();
+                handler.target = VACANT;
+            }
+        }
+    }
+
+    /// Keeps a handler, in a vacant place if there is one: its index.
+    fn new_handler(&mut self, new: Handler) -> usize {
+        let mut index: usize = 0;
+        for handler in &mut self.handlers {
+            if handler.target == VACANT {
+                *handler = new;
+                return index;
+            }
+            index = index.saturating_add(1);
+        }
+        self.handlers.push(new);
+        index
+    }
+
+    fn handler(&self, target: Target, place: u32) -> Option<usize> {
+        let mut index: usize = 0;
+        for handler in &self.handlers {
+            if handler.target == target && handler.place == place {
+                return Some(index);
+            }
+            index = index.saturating_add(1);
+        }
+        None
+    }
+
+    fn object_of(&self, objects: &[Option<Ref>], target: Target) -> Option<Ref> {
+        let found = match target {
+            Target::Node(node) => objects.get(node),
+            Target::Host(number) => self.targets.get(number as usize),
+        };
+        match found {
+            Some(&object) => object,
+            None => None,
+        }
+    }
+
+    /// The collector's roots: a target holds its listeners' callbacks and its handlers, and an event its targets and
+    /// values. The Window's and the Performance's objects live with the page.
+    pub fn trace(&self, dom: &Dom, objects: &[Option<Ref>], out: &mut Roots) {
+        for number in 0..2 {
+            if let Some(&Some(object)) = self.targets.get(number) {
+                out.values.push(Value::Object(object));
+            }
+        }
+        for (target, listeners) in dom.all_listeners() {
+            if let Some(object) = self.object_of(objects, *target) {
+                for listener in listeners {
+                    if listener.callback < HANDLER_CALLBACK {
+                        out.links.push((object, Value::Object((listener.callback % HANDLER_CALLBACK) as u32)));
+                    }
+                }
+            }
+        }
+        for handler in &self.handlers {
+            if let Some(object) = self.object_of(objects, handler.target) {
+                out.links.push((object, handler.value));
+            }
+        }
+        for slot in &self.entries {
+            let Some(entry) = slot else { continue };
+            for &(_, value) in &entry.values {
+                out.links.push((entry.object, value));
+            }
+            for target in [entry.event.target, entry.event.current_target, entry.event.related_target] {
+                if let Some(t) = target {
+                    if let Some(object) = self.object_of(objects, t) {
+                        out.links.push((entry.object, Value::Object(object)));
+                    }
+                }
+            }
+            for item in &entry.event.path {
+                if let Some(object) = self.object_of(objects, item.invocation_target) {
+                    out.links.push((entry.object, Value::Object(object)));
+                }
+            }
+        }
+    }
+}
+
+/// Makes `list` long enough to hold `index`.
+fn make_room(list: &mut Vec<Option<Ref>>, index: usize) {
+    if index >= list.len() {
+        list.resize(index.saturating_add(1), None);
+    }
+}
+
+// ---- Targets
+
+/// The target that a value is, None if it is no EventTarget.
+#[unconfined]
+fn target_of(agent: &Agent<Window>, value: Value) -> Option<Target> {
+    let (class, handle) = agent.platform_object(value)?;
+    if Interfaces::inherits(class as usize, I_NODE as usize) {
+        return Some(Target::Node(handle as usize));
+    }
+    if Interfaces::inherits(class as usize, I_EVENT_TARGET as usize) { Some(Target::Host(handle)) } else { None }
+}
+
+/// The object of a target, or null.
+#[unconfined]
+fn target_object(agent: &mut Agent<Window>, target: Option<Target>) -> Completion<Value> {
+    match target {
+        Some(Target::Node(node)) => nodes::object(agent, node),
+        Some(Target::Host(number)) => match agent.host.targets.targets.get(number as usize) {
+            Some(&Some(object)) => Ok(Value::Object(object)),
+            _ => Ok(Value::Null),
+        },
+        None => Ok(Value::Null),
+    }
+}
+
+/// The body element (HTML §3.1.3): the first body or frameset child of an html document element.
+pub fn body(dom: &Dom, document: NodeId) -> Result<Option<NodeId>, Exception> {
+    let Some(html) = dom.document_element(document)? else { return Ok(None) };
+    if !dom.element(html)?.is_html(b"html") {
+        return Ok(None);
+    }
+    for &child in dom.children(html)? {
+        if dom.node(child)?.is_html_element(b"body") || dom.node(child)?.is_html_element(b"frameset") {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
+}
+
+/// `addEventListener` and `removeEventListener` (§2.7), whose options are a dictionary or `capture` alone.
+#[unconfined]
+fn change_listener(agent: &mut Agent<Window>, id: u32, target: Target, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let event_type = text(agent, argument(arguments, 0), budget)?;
+    let given = argument(arguments, 1);
+    let callback = match given {
+        Value::Undefined | Value::Null => None,
+        Value::Object(o) => Some(o),
+        _ => return Err(agent.type_error(b"The listener is no object")),
+    };
+    let options = argument(arguments, 2);
+    let adds = id == EVENT_TARGET_ADD_EVENT_LISTENER;
+    let mut capture = false;
+    let mut once = false;
+    let mut passive: Option<bool> = None;
+    if let Value::Object(_) = options {
+        capture = member_flag(agent, options, b"capture", budget)? == Some(true);
+        if adds {
+            once = member_flag(agent, options, b"once", budget)? == Some(true);
+            passive = member_flag(agent, options, b"passive", budget)?;
+        }
+    } else {
+        capture = to_boolean(&agent.heap, options);
+    }
+    let Some(object) = callback else { return Ok(Value::Undefined) };
+    if !adds {
+        agent.host.nodes.dom.remove_event_listener(target, &event_type, object as u64, capture);
+        return Ok(Value::Undefined);
+    }
+    let document = agent.host.nodes.document;
+    let body_element = done!(agent, body(&agent.host.nodes.dom, document));
+    done!(agent, agent.host.nodes.dom.add_event_listener(target, event_type, object as u64, capture, passive, once, body_element));
+    Ok(Value::Undefined)
+}
+
+/// A dictionary's boolean member, None if it is not there.
+#[unconfined]
+pub fn member_flag(agent: &mut Agent<Window>, dictionary: Value, name: &[u8], budget: u32) -> Completion<Option<bool>> {
+    let value = member_value(agent, dictionary, name, budget)?;
+    Ok(if value == Value::Undefined { None } else { Some(to_boolean(&agent.heap, value)) })
+}
+
+/// A dictionary's member, undefined if it is not there or there is no dictionary.
+#[unconfined]
+pub fn member_value(agent: &mut Agent<Window>, dictionary: Value, name: &[u8], budget: u32) -> Completion<Value> {
+    let Value::Object(o) = dictionary else { return Ok(Value::Undefined) };
+    let key = agent.key(name)?;
+    agent.get(o, key, dictionary, budget)
+}
+
+// ---- Making events
+
+/// A new event of the interface at `place`, whose object has the prototype `prototype` or the interface's.
+#[unconfined]
+fn create(agent: &mut Agent<Window>, place: u8, event: Event, values: Vec<(u32, Value)>, prototype: Option<Value>) -> Completion<u64> {
+    forget_freed(agent)?;
+    let now = agent.host.elapsed()?;
+    let time_stamp = crate::window::script_time(now);
+    let own = agent.host.interfaces.own_properties(place);
+    let above = match prototype {
+        Some(given) => given,
+        None => agent.host.interfaces.prototype(place),
+    };
+    let handle = match agent.host.targets.free.pop() {
+        Some(handle) => handle,
+        None => {
+            agent.host.targets.entries.push(None);
+            agent.host.targets.entries.len().saturating_sub(1)
+        }
+    };
+    let Value::Object(object) = Interfaces::create(agent, place, handle as u64, above, &own)? else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.targets.entries.get_mut(handle) {
+        *slot = Some(Entry { event, object, interface: place, values, time_stamp });
+    }
+    Ok(handle as u64)
+}
+
+/// The object of an event.
+#[unconfined]
+fn object(agent: &Agent<Window>, handle: u64) -> Completion<Value> {
+    match agent.host.targets.entry(handle) {
+        Some(entry) => Ok(Value::Object(entry.object)),
+        None => Err(Abrupt::Defect),
+    }
+}
+
+/// A member's value, converted to its type, or its default.
+#[unconfined]
+fn converted(agent: &mut Agent<Window>, value: Value, kind: u8, budget: u32) -> Completion<Value> {
+    let absent = value == Value::Undefined;
+    match kind {
+        TEXT => if absent { agent.ascii(b"") } else { agent.to_string(value, budget) },
+        TEXT_OR_NULL => if value.is_nullish() { Ok(Value::Null) } else { agent.to_string(value, budget) },
+        FLAG => Ok(Value::Boolean(to_boolean(&agent.heap, value))),
+        DOUBLE => {
+            if absent {
+                return Ok(Value::Number(from_u32(0)));
+            }
+            let number = agent.to_number(value, budget)?;
+            if !is_finite(number) {
+                return Err(agent.type_error(b"The number is not finite"));
+            }
+            Ok(Value::Number(number))
+        }
+        LONG | SHORT => {
+            if absent {
+                return Ok(Value::Number(from_u32(0)));
+            }
+            let number = to_uint32(agent.to_number(value, budget)?);
+            Ok(Value::Number(from_u32(if kind == SHORT { number % 0x1_0000 } else { number })))
+        }
+        ANY => Ok(if absent { Value::Null } else { value }),
+        ANY_UNDEFINED => Ok(value),
+        REQUIRED => match value {
+            Value::Object(_) => Ok(value),
+            _ => Err(agent.type_error(b"The event needs a promise")),
+        },
+        STORAGE => {
+            if value.is_nullish() {
+                return Ok(Value::Null);
+            }
+            match crate::collections::platform(agent, value) {
+                Some((class, _)) => if class == I_STORAGE as u32 { return Ok(value) },
+                None => {}
+            }
+            Err(agent.type_error(b"The storage area is no Storage"))
+        }
+        ELEMENT => {
+            if value.is_nullish() {
+                return Ok(Value::Null);
+            }
+            let is_element = match crate::nodes::node_of(agent, value) {
+                Some(node) => match agent.host.nodes.dom.node(node) {
+                    Ok(node) => node.element().is_some(),
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            if is_element { Ok(value) } else { Err(agent.type_error(b"The source is no Element")) }
+        }
+        DISPOSITION => {
+            if absent {
+                return agent.ascii(b"enforce");
+            }
+            let units = text(agent, value, budget)?;
+            if !name::is(&units, b"enforce") && !name::is(&units, b"report") {
+                return Err(agent.type_error(b"The disposition is not enforce or report"));
+            }
+            agent.string(&units)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The values of the attributes that the interface at `place` adds, from a dictionary; each is rooted until the caller
+/// lets go.
+#[unconfined]
+fn values_of(agent: &mut Agent<Window>, place: u8, dictionary: Value, budget: u32) -> Completion<Vec<(u32, Value)>> {
+    let mut out: Vec<(u32, Value)> = Vec::new();
+    for &(interface, member, getter, kind) in &MEMBERS_OF {
+        if interface == place {
+            let given = member_value(agent, dictionary, member, budget)?;
+            let value = converted(agent, given, kind, budget)?;
+            agent.roots.push(value);
+            out.push((getter, value));
+        }
+    }
+    Ok(out)
+}
+
+/// The constructor of the event interface at `place` (§2.5, "inner event creation steps").
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, place: u8, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = construct_steps(agent, place, arguments, new_target, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// The constructor's steps; what it holds across script is rooted until it returns.
+#[unconfined]
+fn construct_steps(agent: &mut Agent<Window>, place: u8, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let event_type = text(agent, argument(arguments, 0), budget)?;
+    let dictionary = argument(arguments, 1);
+    match dictionary {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The event's dictionary is no object")),
+    }
+    let bubbles = member_flag(agent, dictionary, b"bubbles", budget)? == Some(true);
+    let cancelable = member_flag(agent, dictionary, b"cancelable", budget)? == Some(true);
+    let composed = member_flag(agent, dictionary, b"composed", budget)? == Some(true);
+    let values = values_of(agent, place, dictionary, budget)?;
+    let Value::Object(target) = new_target else { return Err(Abrupt::Defect) };
+    let key = agent.key(b"prototype")?;
+    let given = agent.get(target, key, new_target, budget)?;
+    let prototype = if given.is_object() { Some(given) } else { None };
+    let handle = create(agent, place, Event::new(event_type, bubbles, cancelable, composed, 0.0), values, prototype)?;
+    object(agent, handle)
+}
+
+/// `createEvent(interface)`: an event that is not initialized.
+#[unconfined]
+pub fn create_event(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Value> {
+    let lowered = name::ascii_lowercase(&text(agent, given, budget)?);
+    let mut place: Option<u8> = None;
+    for &(legacy, interface) in &LEGACY_NAMES {
+        if name::is(&lowered, legacy) {
+            place = Some(interface);
+        }
+    }
+    let Some(place) = place else { return Err(failed(agent, Exception::NotSupported)) };
+    let base = agent.roots.len();
+    let values = values_of(agent, place, Value::Undefined, budget);
+    let mut event = Event::new(Vec::new(), false, false, false, 0.0);
+    event.initialized = false;
+    let handle = match values {
+        Ok(values) => create(agent, place, event, values, None),
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    object(agent, handle?)
+}
+
+// ---- Dispatch
+
+/// Dispatches the event `handle` to `target` (§2.9): whether it was not canceled. `shown` is the target that script
+/// sees, if it is another.
+#[unconfined]
+fn dispatch(agent: &mut Agent<Window>, handle: u64, target: Target, shown: Option<Target>, budget: u32) -> Completion<bool> {
+    let base = agent.roots.len();
+    let event_object = object(agent, handle)?;
+    agent.roots.push(event_object);
+    let ended = dispatch_steps(agent, handle, target, shown, budget);
+    agent.roots.truncate(base);
+    ended
+}
+
+/// `dispatch`'s steps, with the event's object rooted.
+#[unconfined]
+fn dispatch_steps(agent: &mut Agent<Window>, handle: u64, target: Target, shown: Option<Target>, budget: u32) -> Completion<bool> {
+    // The page's document alone has the Window above it.
+    let mut window: Option<Target> = None;
+    if let Target::Node(node) = target {
+        if done!(agent, agent.host.nodes.dom.root(node)) == agent.host.nodes.document {
+            window = Some(Target::Host(WINDOW_TARGET));
+        }
+    }
+    let started = match agent.host.targets.entry_mut(handle) {
+        Some(entry) => Dispatch::start(&agent.host.nodes.dom, &mut entry.event, target, window, shown),
+        None => return Err(Abrupt::Defect),
+    };
+    let mut running = done!(agent, started);
+    for _ in 0..MAX_CALLS {
+        agent.charge(1)?;
+        let next = match agent.host.targets.entry_mut(handle) {
+            Some(entry) => running.next(&mut agent.host.nodes.dom, &mut entry.event),
+            None => return Err(Abrupt::Defect),
+        };
+        let Some(listener) = next else {
+            return match agent.host.targets.entry(handle) {
+                Some(entry) => Ok(!entry.event.canceled),
+                None => Err(Abrupt::Defect),
+            };
+        };
+        let outcome = if listener.callback < HANDLER_CALLBACK {
+            call_listener(agent, (listener.callback % HANDLER_CALLBACK) as u32, handle, budget)
+        } else {
+            call_handler(agent, (listener.callback - HANDLER_CALLBACK) as usize, handle, budget)
+        };
+        match outcome {
+            Ok(()) => {}
+            // What a listener throws is reported, and the next runs.
+            Err(Abrupt::Throw(error)) => report(agent, error, budget)?,
+            Err(limit) => return Err(limit),
+        }
+        // A callback that no script called is followed by a microtask checkpoint (HTML §8.1.4.4).
+        checkpoint(agent, budget)?;
+    }
+    Err(Abrupt::Fuel)
+}
+
+/// The object of the event's current target.
+#[unconfined]
+fn current_target(agent: &mut Agent<Window>, handle: u64) -> Completion<Value> {
+    let target = match agent.host.targets.entry(handle) {
+        Some(entry) => entry.event.current_target,
+        None => return Err(Abrupt::Defect),
+    };
+    target_object(agent, target)
+}
+
+/// Calls a listener's callback: the function it is, or its `handleEvent` (Web IDL §3.12, "call a user object's
+/// operation").
+#[unconfined]
+fn call_listener(agent: &mut Agent<Window>, callback: Ref, handle: u64, budget: u32) -> Completion<()> {
+    let event = object(agent, handle)?;
+    let function = Value::Object(callback);
+    let base = agent.roots.len();
+    // A `once` listener is no longer among the target's.
+    agent.roots.push(function);
+    let called = if is_callable(&agent.heap, function) {
+        match current_target(agent, handle) {
+            Ok(this) => agent.call(function, this, &[event], budget),
+            Err(abrupt) => Err(abrupt),
+        }
+    } else {
+        match member_value(agent, function, b"handleEvent", budget) {
+            Ok(operation) => if is_callable(&agent.heap, operation) {
+                agent.call(operation, function, &[event], budget)
+            } else {
+                Err(agent.type_error(b"The listener's handleEvent is no function"))
+            },
+            Err(abrupt) => Err(abrupt),
+        }
+    };
+    agent.roots.truncate(base);
+    called?;
+    Ok(())
+}
+
+/// The event handler processing algorithm (HTML §8.1.8.1).
+#[unconfined]
+fn call_handler(agent: &mut Agent<Window>, index: usize, handle: u64, budget: u32) -> Completion<()> {
+    let value = compiled(agent, index, budget)?;
+    let (target, place) = match agent.host.targets.handlers.get(index) {
+        Some(handler) => (handler.target, handler.place),
+        None => return Ok(()),
+    };
+    if !is_callable(&agent.heap, value) {
+        return Ok(());
+    }
+    let kind = match HANDLERS.get(place as usize) {
+        Some(&(_, kind)) => kind,
+        None => return Err(Abrupt::Defect),
+    };
+    let event = object(agent, handle)?;
+    let this = current_target(agent, handle)?;
+    let mut details: Vec<Value> = Vec::new();
+    if kind == HANDLER_ERROR && target == Target::Host(WINDOW_TARGET) {
+        if let Some(entry) = agent.host.targets.entry(handle) {
+            if entry.interface == I_ERROR_EVENT {
+                for getter in [ERROR_EVENT_MESSAGE, ERROR_EVENT_FILENAME, ERROR_EVENT_LINENO, ERROR_EVENT_COLNO, ERROR_EVENT_ERROR] {
+                    details.push(extra(entry, getter));
+                }
+            }
+        }
+    }
+    let special = details.len() > 0;
+    if !special {
+        details.push(event);
+    }
+    let returned = agent.call(value, this, &details, budget)?;
+    let cancels = if special {
+        returned == Value::Boolean(true)
+    } else if kind == HANDLER_BEFORE_UNLOAD {
+        !returned.is_nullish()
+    } else {
+        returned == Value::Boolean(false)
+    };
+    if cancels {
+        if let Some(entry) = agent.host.targets.entry_mut(handle) {
+            entry.event.set_canceled();
+        }
+    }
+    Ok(())
+}
+
+/// Fires a trusted event of `event_type` at `target` (§2.10 "fire an event"), of the interface at `place` with these
+/// attribute values, the others at their defaults: whether it was not canceled.
+#[unconfined]
+pub fn fire(agent: &mut Agent<Window>, target: Target, shown: Option<Target>, event_type: &[u8], place: u8, flags: (bool, bool),
+    given: &[(u32, Value)], budget: u32) -> Completion<bool>
+{
+    let base = agent.roots.len();
+    for &(_, value) in given {
+        agent.roots.push(value);
+    }
+    let made = trusted(agent, event_type, place, flags, given, budget);
+    agent.roots.truncate(base);
+    dispatch(agent, made?, target, shown, budget)
+}
+
+/// A trusted event for `fire`.
+#[unconfined]
+fn trusted(agent: &mut Agent<Window>, event_type: &[u8], place: u8, flags: (bool, bool), given: &[(u32, Value)], budget: u32) -> Completion<u64> {
+    let mut values: Vec<(u32, Value)> = Vec::new();
+    values.extend_from_slice(given);
+    for &(interface, _, getter, kind) in &MEMBERS_OF {
+        if interface == place && kind != REQUIRED {
+            let mut has = false;
+            for &(other, _) in given {
+                if other == getter {
+                    has = true;
+                }
+            }
+            if !has {
+                let value = converted(agent, Value::Undefined, kind, budget)?;
+                agent.roots.push(value);
+                values.push((getter, value));
+            }
+        }
+    }
+    let mut event = Event::new(name::ascii(event_type), flags.0, flags.1, false, 0.0);
+    event.is_trusted = true;
+    create(agent, place, event, values, None)
+}
+
+// ---- Event handler attributes
+
+/// The target whose handler an attribute of `target` is, None if it has none: a body's handlers for the Window are the
+/// Window's, if its document is the page's.
+#[unconfined]
+fn handler_target(agent: &Agent<Window>, target: Target, attribute: &[u8]) -> Option<Target> {
+    let Target::Node(node) = target else { return Some(target) };
+    let is_body = match agent.host.nodes.dom.node(node) {
+        Ok(found) => found.is_html_element(b"body") || found.is_html_element(b"frameset"),
+        Err(_) => false,
+    };
+    if !is_body {
+        return Some(target);
+    }
+    for &name in &WINDOW_HANDLERS {
+        if name == attribute {
+            return match agent.host.nodes.dom.node_document(node) {
+                Ok(document) => if document == agent.host.nodes.document { Some(Target::Host(WINDOW_TARGET)) } else { None },
+                Err(_) => None,
+            };
+        }
+    }
+    Some(target)
+}
+
+/// The getter and setter of the event handler attribute at `place` of `HANDLERS`, `new` being the value to set.
+#[unconfined]
+pub fn handler(agent: &mut Agent<Window>, receiver: Value, place: u32, new: Option<Value>, budget: u32) -> Completion<Value> {
+    let Some(&(attribute, _)) = HANDLERS.get(place as usize) else { return Err(Abrupt::Defect) };
+    let Some(given_target) = target_of(agent, receiver) else { return Err(Abrupt::Defect) };
+    let absent = if new.is_some() { Value::Undefined } else { Value::Null };
+    let Some(target) = handler_target(agent, given_target, attribute) else { return Ok(absent) };
+    let at = agent.host.targets.handler(target, place);
+    let Some(given) = new else {
+        return match at {
+            Some(index) => compiled(agent, index, budget),
+            None => Ok(Value::Null),
+        };
+    };
+    // [LegacyTreatNonObjectAsNull]: a value that is no object is null.
+    put_handler(agent, target, place, if given.is_object() { given } else { Value::Null }, Vec::new())?;
+    Ok(Value::Undefined)
+}
+
+/// The type of the events that an event handler attribute handles (§8.1.8.2): its name without the `on`, but for the four whose events
+/// have capitals.
+fn handled(attribute: &'static [u8]) -> &'static [u8] {
+    match attribute {
+        b"onwebkitanimationend" => b"webkitAnimationEnd",
+        b"onwebkitanimationiteration" => b"webkitAnimationIteration",
+        b"onwebkitanimationstart" => b"webkitAnimationStart",
+        b"onwebkittransitionend" => b"webkitTransitionEnd",
+        _ => attribute.get(2..).unwrap_or(b""),
+    }
+}
+
+/// Sets a target's handler: a function, null, or undefined with the text that is to be compiled. It listens from when it is
+/// first set (§8.1.8.1 "activate an event handler").
+#[unconfined]
+fn put_handler(agent: &mut Agent<Window>, target: Target, place: u32, value: Value, source: Vec<u16>) -> Completion<()> {
+    let Some(&(attribute, _)) = HANDLERS.get(place as usize) else { return Err(Abrupt::Defect) };
+    let index = match agent.host.targets.handler(target, place) {
+        Some(index) => index,
+        None => {
+            if value == Value::Null {
+                return Ok(());
+            }
+            agent.host.targets.new_handler(Handler { target, place, value: Value::Null, source: Vec::new(), unchecked: false })
+        }
+    };
+    let Some(slot) = agent.host.targets.handlers.get_mut(index) else { return Err(Abrupt::Defect) };
+    let before = slot.value;
+    slot.value = value;
+    slot.source = source;
+    slot.unchecked = false;
+    let callback = HANDLER_CALLBACK.saturating_add(index as u64);
+    let event_type = name::ascii(handled(attribute));
+    if value == Value::Null {
+        agent.host.nodes.dom.remove_event_listener(target, &event_type, callback, false);
+    } else if before == Value::Null {
+        done!(agent, agent.host.nodes.dom.add_event_listener(target, event_type, callback, false, Some(false), false, None));
+    }
+    Ok(())
+}
+
+// ---- Event handler content attributes
+
+/// The place in `HANDLERS` of the handler that a content attribute of this element is: one of every HTML element's, or
+/// of a body's.
+fn handler_place(is_body: bool, local: &[u16]) -> Option<u32> {
+    for interface in [I_HTML_ELEMENT, I_HTML_BODY_ELEMENT] {
+        if interface == I_HTML_BODY_ELEMENT && !is_body {
+            return None;
+        }
+        let Some(&(_, _, _, _, first, count, _)) = INTERFACES.get(interface as usize) else { return None };
+        for &(member, kind, place, _, _) in MEMBERS.iter().skip(first as usize).take(count as usize) {
+            if kind == HANDLER && name::is(local, member) {
+                return Some(place);
+            }
+        }
+    }
+    None
+}
+
+/// Whether an element is of the page's document, the only one with a browsing context.
+fn in_page(agent: &Agent<Window>, element: NodeId) -> bool {
+    match agent.host.nodes.dom.node_document(element) {
+        Ok(document) => document == agent.host.nodes.document,
+        Err(_) => false,
+    }
+}
+
+/// A content attribute of an element changed: one that is an event handler's sets the handler, whose text is compiled when
+/// it is first wanted (§8.1.8.1).
+#[unconfined]
+pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u16], new: Option<&[u16]>) -> Completion<()> {
+    if local.len() < 3 || !name::is(local.get(..2).unwrap_or(&[]), b"on") {
+        return Ok(());
+    }
+    let is_body = match agent.host.nodes.dom.node(element) {
+        Ok(node) => match node.element() {
+            // The interfaces of SVG and MathML elements have the handlers that every HTML element has.
+            Some(e) => match e.namespace {
+                Namespace::Html | Namespace::Svg | Namespace::MathMl => e.is_html(b"body") || e.is_html(b"frameset"),
+                _ => return Ok(()),
+            },
+            None => return Ok(()),
+        },
+        // It was released since.
+        Err(_) => return Ok(()),
+    };
+    let Some(place) = handler_place(is_body, local) else { return Ok(()) };
+    let Some(&(attribute, _)) = HANDLERS.get(place as usize) else { return Err(Abrupt::Defect) };
+    let Some(target) = handler_target(agent, Target::Node(element), attribute) else { return Ok(()) };
+    let Some(source) = new else { return put_handler(agent, target, place, Value::Null, Vec::new()) };
+    if !in_page(agent, element) {
+        // No policy is of a document without a browsing context, and nothing of it runs: `declared` asks once the element is the page's.
+        put_handler(agent, target, place, Value::Undefined, name::copy(source))?;
+        if let Some(index) = agent.host.targets.handler(target, place) {
+            if let Some(slot) = agent.host.targets.handlers.get_mut(index) {
+                slot.unchecked = true;
+            }
+        }
+        return Ok(());
+    }
+    let view = csp::Element { nonce: None, nonceable: false, parser_inserted: false };
+    let verdict = csp::should_block_inline(&agent.host.policies, &view, Inline::ScriptAttribute, source);
+    let asked = sources::here(agent);
+    agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::ScriptAttribute), Resource::Inline, source, Some(element), asked);
+    if verdict.blocked {
+        // The handler stays as it was (§8.1.8.1), and one that no policy was asked of is none.
+        return match agent.host.targets.handler(target, place) {
+            Some(index) => match agent.host.targets.handlers.get(index) {
+                Some(slot) => if slot.unchecked { put_handler(agent, target, place, Value::Null, Vec::new()) } else { Ok(()) },
+                None => Err(Abrupt::Defect),
+            },
+            None => {
+                // It is known to be none, so that the element's insertion does not check it again.
+                agent.host.targets.new_handler(Handler { target, place, value: Value::Null, source: Vec::new(), unchecked: false });
+                Ok(())
+            }
+        };
+    }
+    put_handler(agent, target, place, Value::Undefined, name::copy(source))
+}
+
+/// The handlers that a new element's attributes declare, but for those it has already.
+#[unconfined]
+pub fn declared(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let mut given: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    let mut is_body = false;
+    if let Ok(node) = agent.host.nodes.dom.node(element) {
+        if let Some(e) = node.element() {
+            is_body = e.is_html(b"body") || e.is_html(b"frameset");
+            for attribute in &e.attributes {
+                if attribute.namespace.is_none() && attribute.local.len() > 2 && name::is(attribute.local.get(..2).unwrap_or(&[]), b"on") {
+                    given.push((attribute.local.clone(), attribute.value.clone()));
+                }
+            }
+        }
+    }
+    for (local, value) in &given {
+        let Some(place) = handler_place(is_body, local) else { continue };
+        let Some(&(attribute, _)) = HANDLERS.get(place as usize) else { return Err(Abrupt::Defect) };
+        let known = match handler_target(agent, Target::Node(element), attribute) {
+            Some(target) => match agent.host.targets.handler(target, place) {
+                Some(index) => match agent.host.targets.handlers.get(index) {
+                    Some(slot) => !slot.unchecked || !in_page(agent, element),
+                    None => true,
+                },
+                None => false,
+            },
+            None => true,
+        };
+        if !known {
+            attribute_changed(agent, element, local, Some(value))?;
+        }
+    }
+    Ok(())
+}
+
+/// The value of the handler at `index`, compiled if it is a content attribute's text (§8.1.8.1 "get the current value"):
+/// null if that does not parse, which is reported.
+#[unconfined]
+fn compiled(agent: &mut Agent<Window>, index: usize, budget: u32) -> Completion<Value> {
+    let handler = match agent.host.targets.handlers.get(index) {
+        Some(handler) => handler.clone(),
+        None => return Ok(Value::Null),
+    };
+    if handler.value != Value::Undefined {
+        return Ok(handler.value);
+    }
+    if let Target::Node(element) = handler.target {
+        // Scripting is disabled for an element of any document but the page's, which has no browsing context (step 3.2): its
+        // text stays as it is.
+        if handler.unchecked || !in_page(agent, element) {
+            return Ok(Value::Null);
+        }
+    }
+    let base = agent.roots.len();
+    let made = compile(agent, &handler, budget);
+    agent.roots.truncate(base);
+    let value = match made {
+        Ok(value) => value,
+        Err(Abrupt::Throw(error)) => {
+            // It has no value now, and keeps its place among the listeners (step 3.10: only its value is set).
+            if let Some(slot) = agent.host.targets.handlers.get_mut(index) {
+                slot.value = Value::Null;
+                slot.source = Vec::new();
+            }
+            report(agent, error, budget)?;
+            return Ok(Value::Null);
+        }
+        Err(limit) => return Err(limit),
+    };
+    if let Some(slot) = agent.host.targets.handlers.get_mut(index) {
+        slot.value = value;
+        slot.source = Vec::new();
+    }
+    Ok(value)
+}
+
+/// Compiles the text of a handler: a function of its event, whose scope is its element's, its form's and its document's
+/// members.
+#[unconfined]
+fn compile(agent: &mut Agent<Window>, handler: &Handler, budget: u32) -> Completion<Value> {
+    let Some(&(attribute, kind)) = HANDLERS.get(handler.place as usize) else { return Err(Abrupt::Defect) };
+    let on_window = handler.target == Target::Host(WINDOW_TARGET);
+    let parameters: &[u8] = if kind == HANDLER_ERROR && on_window { b"event, source, lineno, colno, error" } else { b"event" };
+    // The text has to be one function body by itself: the engine's own check of Function's says so.
+    let given = agent.ascii(parameters)?;
+    agent.roots.push(given);
+    let body = agent.string(&handler.source)?;
+    agent.roots.push(body);
+    let function = agent.intrinsic(Intrinsic::Function);
+    agent.host.compiling_handler = true;
+    let checked = agent.construct(function, &[given, body], function, budget);
+    agent.host.compiling_handler = false;
+    checked?;
+    let mut scopes: Vec<Value> = Vec::new();
+    if let Target::Node(element) = handler.target {
+        let document = agent.host.nodes.document;
+        scopes.push(nodes::object(agent, document)?);
+        if let Some(form) = done!(agent, form_of(&agent.host.nodes.dom, element)) {
+            scopes.push(nodes::object(agent, form)?);
+        }
+        scopes.push(nodes::object(agent, element)?);
+        agent.roots.extend_from_slice(&scopes);
+    }
+    let mut source: Vec<u8> = Vec::new();
+    source.extend_from_slice(b"(function (a, b, c) { ");
+    for &scope in [b"a", b"b", b"c"].iter().take(scopes.len()) {
+        source.extend_from_slice(b"with (");
+        source.extend_from_slice(scope);
+        source.extend_from_slice(b") ");
+    }
+    source.extend_from_slice(b"return function ");
+    source.extend_from_slice(attribute);
+    source.push(b'(');
+    source.extend_from_slice(parameters);
+    source.extend_from_slice(b") {\n");
+    source.extend_from_slice(&units::utf8(&handler.source));
+    source.extend_from_slice(b"\n} })");
+    let unit = agent.parse_script(&source)?;
+    // The function's text is on the second line of what was parsed.
+    agent.host.sources.note(unit, Written { url: agent.host.url.clone(), line: 0, column: 1, muted: false });
+    let global = agent.intrinsic(Intrinsic::GlobalEnvironment);
+    let frame = agent.top_frame(unit, global, global, global)?;
+    let outer = agent.run_frame(frame, budget)?;
+    agent.roots.push(outer);
+    agent.call(outer, Value::Undefined, &scopes, budget)
+}
+
+/// The form owner of an element that has one.
+fn form_of(dom: &Dom, element: NodeId) -> Result<Option<NodeId>, Exception> {
+    let e = dom.element(element)?;
+    let mut associated = false;
+    for local in [b"button".as_slice(), b"fieldset", b"input", b"object", b"output", b"select", b"textarea", b"img"] {
+        if e.is_html(local) {
+            associated = true;
+        }
+    }
+    if !associated {
+        return Ok(None);
+    }
+    if e.form_owner.is_some() {
+        return Ok(e.form_owner);
+    }
+    let mut at = dom.node(element)?.parent;
+    for _ in 0..dom.capacity() {
+        let Some(id) = at else { break };
+        if dom.node(id)?.is_html_element(b"form") {
+            return Ok(Some(id));
+        }
+        at = dom.node(id)?.parent;
+    }
+    Ok(None)
+}
+
+// ---- Members
+
+/// The value of an attribute that the event's interface adds.
+fn extra(entry: &Entry, getter: u32) -> Value {
+    for &(id, value) in &entry.values {
+        if id == getter {
+            return value;
+        }
+    }
+    Value::Undefined
+}
+
+/// Sets the values of an event that an `init` method initializes.
+fn set_extra(entry: &mut Entry, getter: u32, value: Value) {
+    for slot in &mut entry.values {
+        if slot.0 == getter {
+            slot.1 = value;
+        }
+    }
+}
+
+/// The members of EventTarget and of the event interfaces, and their constructors; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    for &(constructor, place) in &CONSTRUCTORS {
+        if id == constructor {
+            return Ok(Some(construct(agent, place, arguments, new_target, budget)?));
+        }
+    }
+    if id == NEW_EVENT_TARGET {
+        return Ok(Some(new_event_target(agent, new_target, budget)?));
+    }
+    if id == EVENT_TARGET_ADD_EVENT_LISTENER || id == EVENT_TARGET_REMOVE_EVENT_LISTENER {
+        let Some(target) = target_of(agent, this) else { return Err(Abrupt::Defect) };
+        return Ok(Some(change_listener(agent, id, target, arguments, budget)?));
+    }
+    if id == EVENT_TARGET_DISPATCH_EVENT {
+        let Some(target) = target_of(agent, this) else { return Err(Abrupt::Defect) };
+        let Some(handle) = event_of(agent, argument(arguments, 0)) else {
+            return Err(agent.type_error(b"The argument is no Event"));
+        };
+        match agent.host.targets.entry_mut(handle) {
+            Some(entry) => if !entry.event.dispatching && entry.event.initialized { entry.event.is_trusted = false },
+            None => return Err(Abrupt::Defect),
+        }
+        return Ok(Some(Value::Boolean(dispatch(agent, handle, target, None, budget)?)));
+    }
+    let Some(handle) = event_of(agent, this) else { return Ok(None) };
+    Ok(Some(event_member(agent, id, handle, arguments, budget)?))
+}
+
+/// The event that a value is, None if it is none.
+#[unconfined]
+fn event_of(agent: &Agent<Window>, value: Value) -> Option<u64> {
+    let (class, handle) = agent.platform_object(value)?;
+    if Interfaces::inherits(class as usize, I_EVENT as usize) { Some(handle) } else { None }
+}
+
+/// `new EventTarget()`.
+#[unconfined]
+fn new_event_target(agent: &mut Agent<Window>, new_target: Value, budget: u32) -> Completion<Value> {
+    let Value::Object(target) = new_target else { return Err(Abrupt::Defect) };
+    let key = agent.key(b"prototype")?;
+    let given = agent.get(target, key, new_target, budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.interfaces.prototype(I_EVENT_TARGET) };
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let made = Interfaces::create(agent, I_EVENT_TARGET, number, prototype, &[])?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, o);
+    Ok(made)
+}
+
+/// The members of the event `handle`.
+#[unconfined]
+fn event_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    if id == EVENT_INIT_EVENT || id == CUSTOM_EVENT_INIT_CUSTOM_EVENT || id == STORAGE_EVENT_INIT_STORAGE_EVENT {
+        let base = agent.roots.len();
+        let ended = init(agent, id, handle, arguments, budget);
+        agent.roots.truncate(base);
+        ended?;
+        return Ok(Value::Undefined);
+    }
+    if id == EVENT_COMPOSED_PATH {
+        return composed_path(agent, handle, budget);
+    }
+    let sets = to_boolean(&agent.heap, first);
+    let Some(entry) = agent.host.targets.entry_mut(handle) else { return Err(Abrupt::Defect) };
+    let event = &mut entry.event;
+    let target = match id {
+        EVENT_TARGET | EVENT_SRC_ELEMENT => event.target,
+        EVENT_CURRENT_TARGET => event.current_target,
+        EVENT_TYPE => {
+            let units = event.event_type.clone();
+            return agent.string(&units);
+        }
+        _ => {
+            return Ok(match id {
+                EVENT_EVENT_PHASE => Value::Number(from_u32(event.event_phase as u32)),
+                EVENT_BUBBLES => Value::Boolean(event.bubbles),
+                EVENT_CANCELABLE => Value::Boolean(event.cancelable),
+                EVENT_COMPOSED => Value::Boolean(event.composed),
+                EVENT_IS_TRUSTED => Value::Boolean(event.is_trusted),
+                EVENT_DEFAULT_PREVENTED => Value::Boolean(event.canceled),
+                EVENT_RETURN_VALUE => Value::Boolean(!event.canceled),
+                EVENT_CANCEL_BUBBLE => Value::Boolean(event.stop_propagation),
+                EVENT_TIME_STAMP => entry.time_stamp,
+                EVENT_STOP_PROPAGATION => {
+                    event.stop_propagation = true;
+                    Value::Undefined
+                }
+                SET_EVENT_CANCEL_BUBBLE => {
+                    if sets {
+                        event.stop_propagation = true;
+                    }
+                    Value::Undefined
+                }
+                EVENT_STOP_IMMEDIATE_PROPAGATION => {
+                    event.stop_propagation = true;
+                    event.stop_immediate_propagation = true;
+                    Value::Undefined
+                }
+                EVENT_PREVENT_DEFAULT => {
+                    event.set_canceled();
+                    Value::Undefined
+                }
+                SET_EVENT_RETURN_VALUE => {
+                    if !sets {
+                        event.set_canceled();
+                    }
+                    Value::Undefined
+                }
+                _ => extra(entry, id),
+            });
+        }
+    };
+    target_object(agent, target)
+}
+
+/// `composedPath()`.
+#[unconfined]
+fn composed_path(agent: &mut Agent<Window>, handle: u64, budget: u32) -> Completion<Value> {
+    let targets = match agent.host.targets.entry(handle) {
+        Some(entry) => if entry.event.current_target.is_some() { entry.event.composed_path() } else { Vec::new() },
+        None => return Err(Abrupt::Defect),
+    };
+    let mut values: Vec<Value> = Vec::new();
+    for &target in &targets {
+        values.push(target_object(agent, Some(target))?);
+    }
+    agent.create_array_from_list(&values, budget)
+}
+
+/// `initEvent`, `initCustomEvent` and `initStorageEvent`, which do nothing while the event is dispatched; the caller lets
+/// go of what is rooted.
+#[unconfined]
+fn init(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<()> {
+    let event_type = text(agent, argument(arguments, 0), budget)?;
+    let bubbles = to_boolean(&agent.heap, argument(arguments, 1));
+    let cancelable = to_boolean(&agent.heap, argument(arguments, 2));
+    let mut values: Vec<(u32, Value)> = Vec::new();
+    if id == CUSTOM_EVENT_INIT_CUSTOM_EVENT {
+        values.push((CUSTOM_EVENT_DETAIL, converted(agent, argument(arguments, 3), ANY, budget)?));
+    }
+    if id == STORAGE_EVENT_INIT_STORAGE_EVENT {
+        let members = [
+            (STORAGE_EVENT_KEY, TEXT_OR_NULL),
+            (STORAGE_EVENT_OLD_VALUE, TEXT_OR_NULL),
+            (STORAGE_EVENT_NEW_VALUE, TEXT_OR_NULL),
+            (STORAGE_EVENT_URL, TEXT),
+            (STORAGE_EVENT_STORAGE_AREA, STORAGE),
+        ];
+        let mut at: usize = 3;
+        for &(getter, kind) in &members {
+            let value = converted(agent, argument(arguments, at), kind, budget)?;
+            agent.roots.push(value);
+            values.push((getter, value));
+            at = at.saturating_add(1);
+        }
+    }
+    let Some(entry) = agent.host.targets.entry_mut(handle) else { return Err(Abrupt::Defect) };
+    if !entry.event.dispatching {
+        entry.event.init(event_type, bubbles, cancelable);
+        for &(getter, value) in &values {
+            set_extra(entry, getter, value);
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,392 @@
+//! Which image an `img` element shows (HTML §4.8.4.3): parsing `srcset` and `sizes` attributes, and choosing one of the
+//! candidates by its pixel density.
+//!
+//! The device pixel ratio is 1 (docs/specification.md F07), so the candidate chosen is the least dense one that has at least
+//! one image pixel to a CSS pixel, or the densest if none has.
+
+use css::calc::{self, Resolve};
+use css::media::{Env, MediaList};
+use css::parse::Stream;
+use css::text::{self, Num};
+use css::values::{Cv, P, Range, Value};
+use std::vec::Vec;
+
+/// The nesting of a math function in a source size.
+const MAX_NESTING: usize = 32;
+
+/// The font size that a source size's `em` and `rem` are of: `font-size`'s initial value, 16 px.
+const FONT_SIZE: i64 = 16;
+
+/// How large a candidate says it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Descriptor {
+    /// Nothing: 1x.
+    None,
+    /// `Nx`, in millionths.
+    Density(u64),
+    /// `Nw`, in image pixels.
+    Width(u64),
+}
+
+/// An image candidate string.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Candidate {
+    pub url: Vec<u16>,
+    pub descriptor: Descriptor,
+}
+
+/// The image chosen, and its pixel density in millionths.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Chosen {
+    pub url: Vec<u16>,
+    pub density: u64,
+}
+
+const ONE: u64 = 1_000_000;
+
+/// ASCII whitespace (Infra §4.6).
+fn is_space(unit: u16) -> bool {
+    unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0C || unit == 0x0D
+}
+
+fn digit(unit: u16) -> Option<u8> {
+    if unit >= 0x30 && unit <= 0x39 { Some((unit - 0x30) as u8) } else { None }
+}
+
+/// A valid non-negative integer (HTML §2.3.4.2), as large as it can be counted.
+fn integer(units: &[u16]) -> Option<u64> {
+    if units.len() == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &unit in units {
+        n = n.saturating_mul(10).saturating_add(digit(unit)? as u64);
+    }
+    Some(n)
+}
+
+/// A valid floating-point number (HTML §2.3.4.3) that is not negative, in millionths, as large as it can be counted.
+fn number(units: &[u16]) -> Option<u64> {
+    let mut mantissa: u64 = 0;
+    // The power of ten that `mantissa` is still to be multiplied by for its millionths.
+    let mut power: i32 = 6;
+    let mut exponent: i32 = 0;
+    let mut negative = false;
+    let mut exponent_negative = false;
+    // 0 before the number, 1 in its integer digits, 2 after its point, 3 in its fraction, 4 after its `e`, 5 after the
+    // exponent's sign, 6 in the exponent.
+    let mut state: u8 = 0;
+    for &unit in units {
+        if let Some(d) = digit(unit) {
+            if state >= 4 {
+                state = 6;
+                exponent = exponent.saturating_mul(10).saturating_add(d as i32).min(1000);
+                continue;
+            }
+            state = if state >= 2 { 3 } else { 1 };
+            // Digits past those that count change nothing but the power.
+            let counts = mantissa < 1_000_000_000_000;
+            if counts {
+                mantissa = mantissa.saturating_mul(10).saturating_add(d as u64);
+            }
+            if state == 3 && counts {
+                power = power.saturating_sub(1);
+            }
+            if state == 1 && !counts {
+                power = power.saturating_add(1);
+            }
+        } else if unit == 0x2D && state == 0 && !negative {
+            negative = true;
+        } else if unit == 0x2E && state <= 1 {
+            state = 2;
+        } else if (unit == 0x65 || unit == 0x45) && (state == 1 || state == 3) {
+            state = 4;
+        } else if (unit == 0x2B || unit == 0x2D) && state == 4 {
+            exponent_negative = unit == 0x2D;
+            state = 5;
+        } else {
+            return None;
+        }
+    }
+    if state != 1 && state != 3 && state != 6 {
+        return None;
+    }
+    if negative && mantissa > 0 {
+        return None;
+    }
+    power = if exponent_negative { power.saturating_sub(exponent) } else { power.saturating_add(exponent) };
+    let mut value = mantissa;
+    for _ in 0..40 {
+        if power > 0 {
+            value = value.saturating_mul(10);
+            power -= 1;
+        } else if power < 0 {
+            value /= 10;
+            power += 1;
+        }
+    }
+    Some(value)
+}
+
+/// What a candidate's descriptors say, or None if they are in error.
+fn describe(descriptors: &[Vec<u16>]) -> Option<Descriptor> {
+    let mut width: Option<u64> = None;
+    let mut density: Option<u64> = None;
+    let mut height = false;
+    for descriptor in descriptors {
+        let Some((&last, before)) = descriptor.split_last() else { return None };
+        if last == 0x77 {
+            let n = integer(before)?;
+            if n == 0 || width.is_some() || density.is_some() {
+                return None;
+            }
+            width = Some(n);
+        } else if last == 0x78 {
+            let n = number(before)?;
+            if width.is_some() || density.is_some() || height {
+                return None;
+            }
+            density = Some(n);
+        } else if last == 0x68 {
+            let n = integer(before)?;
+            if n == 0 || height || density.is_some() {
+                return None;
+            }
+            height = true;
+        } else {
+            return None;
+        }
+    }
+    match (width, density) {
+        (Some(w), _) => Some(Descriptor::Width(w)),
+        (None, _) if height => None,
+        (None, Some(x)) => Some(Descriptor::Density(x)),
+        (None, None) => Some(Descriptor::None),
+    }
+}
+
+/// Where the parser of a `srcset` attribute is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// Before a candidate.
+    Splitting,
+    Url,
+    Descriptor,
+    Parentheses,
+    AfterDescriptor,
+}
+
+/// The candidate being read.
+#[derive(Drop)]
+struct Reader {
+    out: Vec<Candidate>,
+    url: Vec<u16>,
+    descriptors: Vec<Vec<u16>>,
+    current: Vec<u16>,
+}
+
+impl Reader {
+    fn end_descriptor(&mut self) {
+        let current = std::mem::replace(&mut self.current, Vec::new());
+        if current.len() > 0 {
+            self.descriptors.push(current);
+        }
+    }
+
+    fn end_candidate(&mut self) {
+        self.end_descriptor();
+        let url = std::mem::replace(&mut self.url, Vec::new());
+        let descriptors = std::mem::replace(&mut self.descriptors, Vec::new());
+        if let Some(descriptor) = describe(&descriptors) {
+            self.out.push(Candidate { url, descriptor });
+        }
+    }
+
+    /// Ends the URL: one that ends with commas is a candidate by itself, without them.
+    fn end_url(&mut self) -> At {
+        let mut commas = false;
+        let mut kept: usize = 0;
+        let mut index: usize = 0;
+        for &unit in &self.url {
+            index = index.saturating_add(1);
+            if unit == 0x2C {
+                commas = true;
+            } else {
+                commas = false;
+                kept = index;
+            }
+        }
+        if !commas {
+            return At::Descriptor;
+        }
+        self.url.truncate(kept);
+        self.end_candidate();
+        At::Splitting
+    }
+}
+
+/// "Parse a srcset attribute" (§4.8.4.3.10).
+pub fn parse(input: &[u16]) -> Vec<Candidate> {
+    let mut reader = Reader { out: Vec::new(), url: Vec::new(), descriptors: Vec::new(), current: Vec::new() };
+    let mut at = At::Splitting;
+    for &unit in input {
+        at = match at {
+            At::Splitting => if is_space(unit) || unit == 0x2C {
+                At::Splitting
+            } else {
+                reader.url.push(unit);
+                At::Url
+            },
+            At::Url => if is_space(unit) {
+                reader.end_url()
+            } else {
+                reader.url.push(unit);
+                At::Url
+            },
+            At::Parentheses => {
+                reader.current.push(unit);
+                if unit == 0x29 { At::Descriptor } else { At::Parentheses }
+            }
+            At::Descriptor | At::AfterDescriptor => if is_space(unit) {
+                reader.end_descriptor();
+                At::AfterDescriptor
+            } else if unit == 0x2C {
+                reader.end_candidate();
+                At::Splitting
+            } else {
+                reader.current.push(unit);
+                if unit == 0x28 { At::Parentheses } else { At::Descriptor }
+            },
+        };
+    }
+    if at == At::Url {
+        at = reader.end_url();
+    }
+    if at != At::Splitting {
+        reader.end_candidate();
+    }
+    reader.out
+}
+
+/// The value of a source size in CSS pixels, None if it is no `<source-size-value>`: a length that is not negative, with
+/// no percentage.
+fn length(s: &Stream, start: usize, end: usize, env: &Env) -> Option<Num> {
+    let mut p = P::new(s, start, end);
+    let mut value = Value { parts: Vec::new(), calc: Vec::new() };
+    if !p.length(&mut value, Range::NonNegative) || !p.done() {
+        return None;
+    }
+    let font = Num::of_int(FONT_SIZE);
+    let half = Num::of_int(FONT_SIZE / 2);
+    let sizes = Resolve {
+        em: font,
+        rem: font,
+        ex: half,
+        ch: half,
+        lh: font,
+        rlh: font,
+        vw: env.width,
+        vh: env.height,
+        percent_of: None,
+        link_colors: [None, None, None],
+        sibling_index: Num::ZERO,
+        sibling_count: Num::ZERO,
+    };
+    match value.parts.get(0) {
+        Some(Cv::Dimension(n, unit)) => Some(calc::length_px(*n, *unit, &sizes)),
+        Some(Cv::Calc { root, .. }) => {
+            let amount = calc::evaluate(&value.calc, *root, &sizes, MAX_NESTING)?;
+            Some(amount.value.max(Num::ZERO))
+        }
+        _ => None,
+    }
+}
+
+/// "Parse a sizes attribute" (§4.8.4.3.11): the source size in CSS pixels, the viewport's width if none matches.
+pub fn source_size(sizes: &[u16], env: &Env) -> Num {
+    let s = Stream::of_dom(sizes);
+    let count = s.len();
+    for (start, end) in s.split_commas(0, count) {
+        let stop = s.trim_end(start, end);
+        // The last component value is the size, and what comes before it a media condition.
+        let mut last = s.skip_ws(start, stop);
+        for _ in 0..count {
+            let next = s.skip_ws(s.next(last), stop);
+            if next >= stop {
+                break;
+            }
+            last = next;
+        }
+        let Some(size) = length(&s, last, stop, env) else { continue };
+        if s.is_blank(start, last) {
+            return size;
+        }
+        let condition = MediaList::parse(&s, start, last);
+        let holds = match condition.queries.get(0) {
+            Some(query) => !query.invalid && query.media_type.is_none() && condition.matches(env),
+            None => false,
+        };
+        if holds {
+            return size;
+        }
+    }
+    env.width
+}
+
+/// A candidate's density in millionths (§4.8.4.3.12 "normalize the source densities"): a width of image pixels is shown
+/// over the source size.
+fn density(descriptor: Descriptor, size: Num) -> u64 {
+    match descriptor {
+        Descriptor::None => ONE,
+        Descriptor::Density(x) => x,
+        Descriptor::Width(w) => if size.micros <= 0 {
+            u64::MAX
+        } else {
+            (w as u128 * ONE as u128 * ONE as u128 / size.micros as u128).min(u64::MAX as u128) as u64
+        },
+    }
+}
+
+/// The image of a source set (§4.8.4.3.5 "create a source set" and "select an image source from a source set"): the one of
+/// `srcset`'s candidates, or of `src` where it counts, that is shown at one device pixel to a CSS pixel.
+pub fn select(srcset: &[u16], src: Option<&[u16]>, sizes: &[u16], env: &Env) -> Option<Chosen> {
+    let mut candidates = parse(srcset);
+    let mut alone = true;
+    for candidate in &candidates {
+        match candidate.descriptor {
+            Descriptor::None | Descriptor::Width(_) => alone = false,
+            Descriptor::Density(x) => if x == ONE {
+                alone = false;
+            },
+        }
+    }
+    if let Some(url) = src {
+        if alone && url.len() > 0 {
+            candidates.push(Candidate { url: url.to_vec(), descriptor: Descriptor::None });
+        }
+    }
+    let size = source_size(sizes, env);
+    let mut chosen: Option<Chosen> = None;
+    for candidate in candidates {
+        let x = density(candidate.descriptor, size);
+        // Of two as dense as each other the first counts.
+        let better = match &chosen {
+            None => true,
+            Some(best) => if best.density >= ONE { x >= ONE && x < best.density } else { x > best.density },
+        };
+        if better {
+            chosen = Some(Chosen { url: candidate.url, density: x });
+        }
+    }
+    chosen
+}
+
+/// Whether an image of the type that a `source` element names can be shown (§4.8.4.3.6): the codec's types, and any that
+/// is no MIME type.
+pub fn is_supported_type(given: &[u16]) -> bool {
+    let essence = crate::mime::parse(given).map(|parsed| parsed.essence());
+    match essence {
+        Some(name) => name.as_slice() == b"image/png" || name.as_slice() == b"image/jpeg" || name.as_slice() == b"image/jpg",
+        None => given.len() == 0,
+    }
+}

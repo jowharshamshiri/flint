@@ -1,0 +1,227 @@
+//! The Window's tests: scripts run in a page's realm, and its event loop stepped until nothing is due.
+
+use crate::csp::{self, Delivery, Disposition};
+use crate::origin::Origin;
+use crate::window::{Step, Window, step};
+use js::agent::Agent;
+use js::value::Value;
+use policy::url;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn page_with(policy: &[u8]) -> Agent<Window> {
+    let mut policies: Vec<csp::Policy> = Vec::new();
+    if policy.len() > 0 {
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in policy {
+            units.push(byte as u16);
+        }
+        policies.push(csp::parse(&units, Delivery::Header, Disposition::Enforce));
+    }
+    let Ok(at) = url::parse(b"https://page.test/dir/index.html?q#f", None) else { panic!("a URL") };
+    match Window::page(at, csp::List { policies, self_origin: Origin::opaque() }, true) {
+        Ok(agent) => agent,
+        Err(_) => panic!("a page"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn page() -> Agent<Window> {
+    page_with(b"")
+}
+
+#[unconfined]
+#[partial]
+fn value(agent: &mut Agent<Window>, source: &[u8]) -> Value {
+    let Ok(unit) = agent.parse_script(source) else { panic!("the script parses") };
+    match agent.evaluate_script(unit) {
+        Ok(value) => value,
+        Err(_) => panic!("the script completes normally"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn holds(agent: &mut Agent<Window>, source: &[u8]) -> bool {
+    value(agent, source) == Value::Boolean(true)
+}
+
+/// Steps the event loop, passing its waits, until nothing is due.
+#[unconfined]
+#[partial]
+fn settle(agent: &mut Agent<Window>) {
+    loop {
+        match step(agent) {
+            Ok(Step::Again) | Ok(Step::Wait(_)) => {}
+            Ok(Step::Idle) => return,
+            Ok(Step::Task(_)) => panic!("no task was queued"),
+            Err(_) => panic!("the step ends normally"),
+        }
+    }
+}
+
+/// Whether the console holds these messages alone, each an error.
+#[partial]
+fn console_is(agent: &mut Agent<Window>, expected: &[&[u8]]) -> bool {
+    let (messages, dropped) = agent.host.take_messages();
+    if dropped != 0 || messages.len() != expected.len() {
+        return false;
+    }
+    for (message, text) in messages.iter().zip(expected.iter()) {
+        if !message.error || crate::text::utf8(&message.text) != text.to_vec() {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn timers_microtasks_and_promises_run_in_order() {
+    let mut a = page();
+    value(&mut a, b"var log = []; \
+        setTimeout(function (x, y) { log.push('timer ' + x + y); Promise.resolve().then(() => log.push('its microtask')); }, 0, 1, 2); \
+        setTimeout(() => log.push('second timer')); \
+        queueMicrotask(() => log.push('microtask')); \
+        Promise.resolve().then(() => log.push('promise')); log.push('script');");
+    settle(&mut a);
+    assert!(holds(&mut a, b"log.join() === 'script,microtask,promise,timer 12,its microtask,second timer'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_interval_runs_until_its_handler_clears_it() {
+    let mut a = page();
+    value(&mut a, b"var n = 0; var i = setInterval(() => { if (++n === 3) clearTimeout(i); }, 1);");
+    settle(&mut a);
+    assert!(holds(&mut a, b"n === 3"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_callbacks_error_reaches_the_console_and_stops_nothing_else() {
+    let mut a = page();
+    value(&mut a, b"var ran = 0; setTimeout(() => { throw new TypeError('one'); }); setTimeout(() => ran++); \
+        queueMicrotask(() => { throw 'two'; }); queueMicrotask(() => ran++); \
+        setTimeout(() => { throw { toString() { throw 1; } }; }); reportError(new Error('zero'));");
+    settle(&mut a);
+    assert!(holds(&mut a, b"ran === 2"));
+    assert!(console_is(&mut a, &[b"Error: zero", b"two", b"TypeError: one", b"An exception that has no text"]));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_timer_that_never_ends_is_stopped_and_the_page_goes_on() {
+    let mut a = page();
+    value(&mut a, b"var after = false; setTimeout(() => { for (;;); }); setTimeout(() => { after = true; });");
+    settle(&mut a);
+    assert!(holds(&mut a, b"after"));
+    assert!(console_is(&mut a, &[b"A task ran past the page's limit of steps and was stopped"]));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_string_handler_runs_as_a_script_unless_the_policy_blocks_eval() {
+    let source: &[u8] = b"var x = 0; setTimeout('var x = 5'); setTimeout('((');";
+    let mut open = page();
+    value(&mut open, source);
+    settle(&mut open);
+    assert!(holds(&mut open, b"x === 5"));
+    assert!(open.host.take_messages().0.len() == 1);
+    let mut closed = page_with(b"script-src 'self'");
+    value(&mut closed, source);
+    settle(&mut closed);
+    assert!(holds(&mut closed, b"x === 0"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn the_pages_policy_denies_eval_and_function() {
+    let source: &[u8] = b"var n = 0; try { eval('1'); } catch (e) { n += e instanceof EvalError; } \
+        try { new Function('return 1'); } catch (e) { n += e instanceof EvalError; } n";
+    let mut closed = page_with(b"script-src 'self'");
+    assert!(value(&mut closed, source) == Value::Number(js::value::from_u32(2)));
+    let mut allowed = page_with(b"script-src 'self' 'unsafe-eval'");
+    assert!(value(&mut allowed, source) == Value::Number(js::value::from_u32(0)));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_timer_of_a_string_is_checked_as_it_is_set() {
+    let mut a = page_with(b"script-src 'self'");
+    value(&mut a, b"var n = 0, ran = 0; addEventListener('securitypolicyviolation', () => n++); var ids = [setInterval('ran++', 0), setTimeout('ran++', 0)];");
+    settle(&mut a);
+    assert!(holds(&mut a, b"n === 2 && ran === 0 && ids.join() === '0,0'"));
+    let mut a = page_with(b"script-src 'self' 'unsafe-eval'");
+    value(&mut a, b"var ran = 0, i = setInterval('if (++ran === 3) clearInterval(i)', 0);");
+    settle(&mut a);
+    assert!(holds(&mut a, b"i > 0 && ran === 3"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn each_page_draws_random_numbers_of_its_own() {
+    let source: &[u8] = b"Math.random()";
+    let mut first = page();
+    let mut second = page();
+    let (one, two) = (value(&mut first, source), value(&mut second, source));
+    assert!(one != two && one != value(&mut first, source));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn animation_frames_get_one_time_and_can_be_cancelled() {
+    let mut a = page();
+    value(&mut a, b"var times = []; requestAnimationFrame(t => { times.push(t); cancelAnimationFrame(third); \
+        requestAnimationFrame(u => times.push(u)); }); \
+        requestAnimationFrame(t => times.push(t)); var third = requestAnimationFrame(() => times.push('no'));");
+    settle(&mut a);
+    assert!(holds(&mut a, b"times.length === 3 && times[0] === times[1] && times[2] >= times[0] && times[2] <= performance.now()"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn functions_check_their_this_their_arguments_and_new() {
+    let mut a = page();
+    value(&mut a, b"function type(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }");
+    assert!(holds(&mut a, b"type(() => performance.now.call({})) && type(() => setTimeout()) && type(() => new Window()) \
+        && type(() => DOMException()) && type(() => queueMicrotask(1)) && type(() => btoa.call(performance, 'a'))"));
+    // A call without a this is the global object's.
+    assert!(holds(&mut a, b"(0, btoa)('a') === 'YQ==' && atob('YQ==') === 'a' && window === self && self === globalThis"));
+    // A [Replaceable] attribute takes what a script assigns.
+    assert!(holds(&mut a, b"self = 7; self === 7 && window !== 7"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn dom_exceptions_have_a_name_a_message_and_a_code() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var e = new DOMException('m', 'NotFoundError'); \
+        e.name === 'NotFoundError' && e.message === 'm' && e.code === 8 && e instanceof Error && String(e) === 'NotFoundError: m'"));
+    assert!(holds(&mut a, b"var d = new DOMException(); d.name === 'Error' && d.message === '' && d.code === 0"));
+    assert!(holds(&mut a, b"class Mine extends DOMException {} new Mine('x') instanceof Mine"));
+    assert!(holds(&mut a, b"var t; try { btoa('\\u0100'); } catch (x) { t = x; } \
+        t instanceof DOMException && t.name === 'InvalidCharacterError' && t.code === 5"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_page_past_its_timers_gets_a_quota_exceeded_error() {
+    let mut a = page();
+    assert!(holds(&mut a, b"for (var i = 0; i < 256; i++) setTimeout(() => {}, 1e6); var q; \
+        try { setTimeout(() => {}); } catch (e) { q = e; } q instanceof QuotaExceededError && q.name === 'QuotaExceededError' && q.code === 22"));
+}

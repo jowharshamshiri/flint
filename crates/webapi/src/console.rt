@@ -1,0 +1,263 @@
+//! console (deps.lock's `whatwg-console`): its methods write to the page's console, which the host takes.
+//!
+//! What a page writes is text: a string as it is, any other primitive as a string, and an object as its own toString
+//! gives it. An object whose toString throws is written as an object, since writing to the console throws nothing.
+
+use crate::interfaces::*;
+use crate::window::{Window, text};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::to_boolean;
+use js::value::{Value, from_u64};
+use std::vec::Vec;
+
+/// The most labels that count and time keep.
+const MAX_LABELS: usize = 1000;
+
+#[derive(Drop)]
+pub struct Console {
+    counts: Vec<(Vec<u16>, u64)>,
+    /// When each timer began, in microseconds of the page's time.
+    timers: Vec<(Vec<u16>, u64)>,
+    /// How many groups are open.
+    depth: usize,
+}
+
+fn ascii(out: &mut Vec<u16>, text: &[u8]) {
+    for &byte in text {
+        out.push(byte as u16);
+    }
+}
+
+fn place(list: &[(Vec<u16>, u64)], label: &[u16]) -> Option<usize> {
+    let mut index: usize = 0;
+    for (known, _) in list {
+        if known.as_slice() == label {
+            return Some(index);
+        }
+        index = index.saturating_add(1);
+    }
+    None
+}
+
+impl Console {
+    pub fn new() -> Console {
+        Console { counts: Vec::new(), timers: Vec::new(), depth: 0 }
+    }
+}
+
+/// A value as the console writes it.
+#[unconfined]
+fn written(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u16>> {
+    if let Value::Symbol(symbol) = value {
+        let mut out: Vec<u16> = Vec::new();
+        ascii(&mut out, b"Symbol(");
+        if let Some(found) = agent.heap.symbol(symbol) {
+            if let Some(description) = found.description {
+                out.extend_from_slice(&agent.text_units(description)?);
+            }
+        }
+        ascii(&mut out, b")");
+        return Ok(out);
+    }
+    match text(agent, value, budget) {
+        Ok(units) => Ok(units),
+        Err(Abrupt::Throw(_)) => {
+            let mut out: Vec<u16> = Vec::new();
+            ascii(&mut out, b"[object]");
+            Ok(out)
+        }
+        Err(limit) => Err(limit),
+    }
+}
+
+/// The Formatter (§2.2): the first value's format specifiers take the values after it, and the rest follow, spaces between.
+#[unconfined]
+fn formatted(agent: &mut Agent<Window>, values: &[Value], budget: u32) -> Completion<Vec<u16>> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut used: usize = 0;
+    if let Value::String(first) = argument(values, 0) {
+        let format = agent.text_units(first)?;
+        used = 1;
+        let mut pending = false;
+        for &unit in &format {
+            if !pending {
+                if unit == 0x25 {
+                    pending = true;
+                } else {
+                    out.push(unit);
+                }
+                continue;
+            }
+            pending = false;
+            let takes = unit == 0x73 || unit == 0x64 || unit == 0x69 || unit == 0x66 || unit == 0x6F || unit == 0x4F || unit == 0x63;
+            if takes && used < values.len() {
+                let value = argument(values, used);
+                used = used.saturating_add(1);
+                // %c is a style, which text has none of.
+                if unit != 0x63 {
+                    out.extend_from_slice(&written(agent, value, budget)?);
+                }
+            } else {
+                out.push(0x25);
+                if unit != 0x25 {
+                    out.push(unit);
+                }
+            }
+        }
+        if pending {
+            out.push(0x25);
+        }
+    }
+    for &value in values.iter().skip(used) {
+        if out.len() > 0 || used > 0 {
+            out.push(0x20);
+        }
+        used = used.saturating_add(1);
+        out.extend_from_slice(&written(agent, value, budget)?);
+    }
+    Ok(out)
+}
+
+/// Writes a line, within the groups that are open.
+#[unconfined]
+fn line(agent: &mut Agent<Window>, error: bool, units: &[u16]) {
+    let mut out: Vec<u16> = Vec::new();
+    for _ in 0..agent.host.console.depth {
+        ascii(&mut out, b"  ");
+    }
+    out.extend_from_slice(units);
+    agent.host.log(error, &out);
+}
+
+/// The label that count and time take, "default" if there is none.
+#[unconfined]
+fn label(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u16>> {
+    if value == Value::Undefined {
+        let mut out: Vec<u16> = Vec::new();
+        ascii(&mut out, b"default");
+        return Ok(out);
+    }
+    text(agent, value, budget)
+}
+
+/// A label's timer, as it is written.
+#[unconfined]
+fn elapsed(agent: &mut Agent<Window>, given: &[u16], began: u64, budget: u32) -> Completion<Vec<u16>> {
+    let now = agent.host.elapsed()?;
+    let mut out: Vec<u16> = Vec::new();
+    out.extend_from_slice(given);
+    ascii(&mut out, b": ");
+    let time = Value::Number(from_u64(now.saturating_sub(began) / 1000));
+    out.extend_from_slice(&text(agent, time, budget)?);
+    ascii(&mut out, b" ms");
+    Ok(out)
+}
+
+/// The function `id` of console; None if it is not one.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    match id {
+        CONSOLE_LOG | CONSOLE_INFO | CONSOLE_DEBUG | CONSOLE_WARN | CONSOLE_TRACE | CONSOLE_DIR | CONSOLE_DIRXML | CONSOLE_TABLE
+        | CONSOLE_ERROR | CONSOLE_GROUP | CONSOLE_GROUP_COLLAPSED => {
+            let shown = if id == CONSOLE_DIR && arguments.len() > 1 { &[first] } else { arguments };
+            let units = formatted(agent, shown, budget)?;
+            if arguments.len() > 0 || id == CONSOLE_TRACE {
+                line(agent, id == CONSOLE_ERROR, &units);
+            }
+            if id == CONSOLE_GROUP || id == CONSOLE_GROUP_COLLAPSED {
+                agent.host.console.depth = agent.host.console.depth.saturating_add(1).min(100);
+            }
+        }
+        CONSOLE_GROUP_END => agent.host.console.depth = agent.host.console.depth.saturating_sub(1),
+        CONSOLE_CLEAR => agent.host.console.depth = 0,
+        CONSOLE_ASSERT => {
+            if !to_boolean(&agent.heap, first) {
+                let mut rest: Vec<Value> = Vec::new();
+                for &value in arguments.iter().skip(1) {
+                    rest.push(value);
+                }
+                let mut out: Vec<u16> = Vec::new();
+                ascii(&mut out, b"Assertion failed");
+                if rest.len() > 0 {
+                    ascii(&mut out, b": ");
+                    out.extend_from_slice(&formatted(agent, &rest, budget)?);
+                }
+                line(agent, true, &out);
+            }
+        }
+        CONSOLE_COUNT => {
+            let given = label(agent, first, budget)?;
+            let mut count: u64 = 1;
+            match place(&agent.host.console.counts, &given) {
+                Some(at) => if let Some(slot) = agent.host.console.counts.get_mut(at) {
+                    slot.1 = slot.1.saturating_add(1);
+                    count = slot.1;
+                },
+                None => if agent.host.console.counts.len() < MAX_LABELS {
+                    agent.host.console.counts.push((given.clone(), 1));
+                },
+            }
+            let mut out = given;
+            ascii(&mut out, b": ");
+            out.extend_from_slice(&text(agent, Value::Number(from_u64(count)), budget)?);
+            line(agent, false, &out);
+        }
+        CONSOLE_COUNT_RESET => {
+            let given = label(agent, first, budget)?;
+            match place(&agent.host.console.counts, &given) {
+                Some(at) => if let Some(slot) = agent.host.console.counts.get_mut(at) {
+                    slot.1 = 0;
+                },
+                None => missing(agent, &given),
+            }
+        }
+        CONSOLE_TIME => {
+            let given = label(agent, first, budget)?;
+            let now = agent.host.elapsed()?;
+            if place(&agent.host.console.timers, &given).is_some() {
+                let mut out: Vec<u16> = Vec::new();
+                ascii(&mut out, b"There is a timer already: ");
+                out.extend_from_slice(&given);
+                line(agent, false, &out);
+            } else if agent.host.console.timers.len() < MAX_LABELS {
+                agent.host.console.timers.push((given, now));
+            }
+        }
+        CONSOLE_TIME_LOG | CONSOLE_TIME_END => {
+            let given = label(agent, first, budget)?;
+            let Some(at) = place(&agent.host.console.timers, &given) else {
+                missing(agent, &given);
+                return Ok(Some(Value::Undefined));
+            };
+            let began = match agent.host.console.timers.get(at) {
+                Some(&(_, began)) => began,
+                None => 0,
+            };
+            let mut out = elapsed(agent, &given, began, budget)?;
+            if id == CONSOLE_TIME_LOG {
+                for &value in arguments.iter().skip(1) {
+                    out.push(0x20);
+                    out.extend_from_slice(&written(agent, value, budget)?);
+                }
+            } else if let Some(again) = place(&agent.host.console.timers, &given) {
+                if again < agent.host.console.timers.len() {
+                    agent.host.console.timers.remove(again);
+                }
+            }
+            line(agent, false, &out);
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(Value::Undefined))
+}
+
+/// Says that there is no count or timer of a label.
+#[unconfined]
+fn missing(agent: &mut Agent<Window>, given: &[u16]) {
+    let mut out: Vec<u16> = Vec::new();
+    ascii(&mut out, b"There is none of this label: ");
+    out.extend_from_slice(given);
+    line(agent, false, &out);
+}

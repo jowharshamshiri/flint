@@ -1,0 +1,1338 @@
+//! The page's style sheets and styles as script sees them (CSSOM §6, §6.7, §7.2; docs/specification.md F09): the sheets of its
+//! `link` and `style` elements with their rules, the declarations of rules and of `style` attributes, and getComputedStyle.
+//!
+//! `css` parses, cascades and serializes. This module keeps the page's sheets, what it worked out of the styles until the tree
+//! or a sheet changes, and the objects. The page has no layout here, so a resolved value is the computed one.
+//!
+//! A sheet's object is the hub of the objects of what it holds: they live while script reaches any of them, or the element
+//! whose sheet it is.
+
+use crate::collections::{self, List};
+use crate::exception;
+use crate::interfaces::*;
+use crate::nodes::{self, done, node_of};
+use crate::referrer::Policy;
+use crate::reflect::base;
+use crate::realm::{GET_PROPERTY, Interfaces, SET_PROPERTY};
+use crate::resources;
+use crate::text as units;
+use crate::window::{Window, text};
+use css::computed::{self, NoFontMetrics, NoLayout, Style};
+use css::decl::Block;
+use css::document::{Computer, style_attribute};
+use css::matching::Attributes;
+use css::parse::Stream;
+use css::props::{self, Specified};
+use css::selector::PseudoElement;
+use css::sheet::{self, Rule, Sheet};
+use css::shorthand::SHORTHANDS;
+use css::text::{self as csstext, Num, Text};
+use css::token::Kind;
+use css::values::Cv;
+use dom::name;
+use dom::node::{Dom, Exception, Kind as NodeKind, NodeId, StyleAttribute};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtin::Builtin;
+use js::builtins::argument;
+use js::heap::Roots;
+use js::number::to_uint32;
+use js::property::{Property, Slot};
+use js::value::{Ref, Value, from_u32};
+use policy::url::{self, Url};
+use std::collections::{HashMap, HashSet};
+use std::vec::Vec;
+
+/// The bits of a rule's handle that hold its place in its sheet; the sheet's number is above them.
+const RULE_BITS: u32 = 32;
+
+/// A style sheet of the page's.
+#[derive(Drop)]
+pub struct PageSheet {
+    pub sheet: Sheet,
+    /// The URL it came from; None for a `style` element's and for a module's.
+    pub url: Option<Url>,
+    /// The URL that a module came from, by which its own URLs are read: its sheet has no `href` (CSSOM §6.1.1).
+    base: Option<Url>,
+    /// That of its response, by which it fetches what it imports.
+    pub referrer_policy: Policy,
+    /// Whether script may read its rules (CSSOM §6.2, the origin-clean flag).
+    pub origin_clean: bool,
+    /// The element whose sheet it is.
+    pub owner: Option<NodeId>,
+    /// The sheet and the `@import` rule that it was loaded for.
+    pub parent: Option<(u64, usize)>,
+    /// The sheets that its `@import` rules loaded, by the rules' places.
+    imports: HashMap<usize, u64>,
+    /// The `@import` rules whose sheets were asked for.
+    asked: Vec<usize>,
+    object: Option<Ref>,
+    rules: HashMap<usize, Ref>,
+}
+
+/// Whose declarations a CSSStyleDeclaration holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Declarations {
+    /// An element's `style` attribute's.
+    Inline(NodeId),
+    /// An element's computed style, or one of its pseudo-elements'.
+    Computed(NodeId, Option<PseudoElement>),
+    /// None: getComputedStyle of a pseudo-element that is not known.
+    Nothing,
+    /// The rule at this place of a sheet.
+    Rule(u64, usize),
+}
+
+/// The page's style sheets, and what was worked out of them.
+#[derive(Drop)]
+pub struct Styles {
+    sheets: HashMap<u64, PageSheet>,
+    next: u64,
+    /// The sheet of each element that has one.
+    owned: HashMap<NodeId, u64>,
+    /// The sheets that the page's document adopted, and the array that script gets of them.
+    adopted: Vec<u64>,
+    /// The address and the referrer policy of the sheet that each URL is loaded by; the document's own are not here.
+    loaders: HashMap<Vec<u8>, (Url, Policy)>,
+    adopted_array: Value,
+    /// The title of the sheets that count of those that have one: the first that came and is no alternate has it ("preferred CSS style
+    /// sheet set name", CSSOM §6.2.4).
+    preferred: Vec<u16>,
+    computer: Option<Computer>,
+    /// A sheet changed, or which there are, since the computer had them; or the tree did.
+    sheets_changed: bool,
+    tree_changed: bool,
+    /// What the styles use was not asked since something changed.
+    unread: bool,
+}
+
+/// A rule's handle.
+fn handle_of(sheet: u64, rule: usize) -> u64 {
+    sheet << RULE_BITS | rule as u64
+}
+
+/// The sheet and the place that a rule's handle says.
+fn rule_of(handle: u64) -> (u64, usize) {
+    (handle >> RULE_BITS, (handle & 0xffff_ffff) as usize)
+}
+
+impl PageSheet {
+    /// The places of its `@import` rules whose sheets were not asked for.
+    pub fn wanted_imports(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for &rule in &self.sheet.top {
+            if let Some(Rule::Import { .. }) = self.sheet.rules.get(rule) {
+                if !self.asked.contains(&rule) {
+                    out.push(rule);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Styles {
+    pub fn new() -> Styles {
+        Styles {
+            sheets: HashMap::new(),
+            next: 1,
+            owned: HashMap::new(),
+            adopted: Vec::new(),
+            loaders: HashMap::new(),
+            adopted_array: Value::Undefined,
+            preferred: Vec::new(),
+            computer: None,
+            sheets_changed: false,
+            tree_changed: false,
+            unread: true,
+        }
+    }
+
+    /// The tree changed, or an attribute or a text of it.
+    pub fn tree_has_changed(&mut self) {
+        self.tree_changed = true;
+    }
+
+    fn add(&mut self, sheet: Sheet, url: Option<Url>, origin_clean: bool, owner: Option<NodeId>, parent: Option<(u64, usize)>) -> u64 {
+        let number = self.next;
+        self.next = number.saturating_add(1);
+        self.sheets_changed = true;
+        self.sheets.insert(number, PageSheet {
+            sheet,
+            url,
+            base: None,
+            referrer_policy: Policy::Empty,
+            origin_clean,
+            owner,
+            parent,
+            imports: HashMap::new(),
+            asked: Vec::new(),
+            object: None,
+            rules: HashMap::new(),
+        });
+        number
+    }
+
+    /// Gives an element its style sheet, in place of any that it had: the sheet's number. One of another title than the preferred is
+    /// disabled ("add a CSS style sheet").
+    pub fn attach(&mut self, element: NodeId, given: Sheet, url: Option<Url>, origin_clean: bool, title: &[u16], alternate: bool) -> u64 {
+        self.detach(element);
+        if self.preferred.len() == 0 && !alternate {
+            self.preferred.extend_from_slice(title);
+        }
+        let mut sheet = given;
+        sheet.disabled = title.len() > 0 && title != self.preferred.as_slice();
+        let number = self.add(sheet, url, origin_clean, Some(element), None);
+        self.owned.insert(element, number);
+        number
+    }
+
+    /// Gives an `@import` rule the sheet it asked for; nothing if the rule's sheet is gone.
+    pub fn import(&mut self, parent: u64, rule: usize, sheet: Sheet, url: Option<Url>, origin_clean: bool) -> Option<u64> {
+        if !self.sheets.contains_key(&parent) {
+            return None;
+        }
+        let number = self.add(sheet, url, origin_clean, None, Some((parent, rule)));
+        if let Some(above) = self.sheets.get_mut(&parent) {
+            above.imports.insert(rule, number);
+        }
+        Some(number)
+    }
+
+    /// Keeps the referrer policy that a sheet's response gave.
+    pub fn set_referrer_policy(&mut self, sheet: u64, policy: Policy) {
+        if let Some(entry) = self.sheets.get_mut(&sheet) {
+            entry.referrer_policy = policy;
+        }
+    }
+
+    /// Notes that the sheet of an `@import` rule was asked for.
+    pub fn asked_for(&mut self, sheet: u64, rule: usize) {
+        if let Some(entry) = self.sheets.get_mut(&sheet) {
+            entry.asked.push(rule);
+        }
+    }
+
+    /// How many `@import` rules a sheet is under.
+    pub fn depth(&self, sheet: u64) -> usize {
+        let mut at = sheet;
+        let mut depth: usize = 0;
+        for _ in 0..self.sheets.len() {
+            match self.sheets.get(&at) {
+                Some(PageSheet { parent: Some((above, _)), .. }) => at = *above,
+                _ => break,
+            }
+            depth = depth.saturating_add(1);
+        }
+        depth
+    }
+
+    /// Takes an element's sheet away. Script may hold it still, as a sheet of no document's.
+    pub fn detach(&mut self, element: NodeId) {
+        let Some(number) = self.owned.remove(&element) else { return };
+        self.sheets_changed = true;
+        if let Some(entry) = self.sheets.get_mut(&number) {
+            entry.owner = None;
+        }
+        self.drop_unseen(number);
+    }
+
+    /// Drops a sheet that no element and no `@import` rule has and that script never saw, with those it imported.
+    fn drop_unseen(&mut self, first: u64) {
+        let mut work: Vec<u64> = Vec::new();
+        work.push(first);
+        for _ in 0..self.sheets.len() {
+            let Some(number) = work.pop() else { return };
+            let unseen = match self.sheets.get(&number) {
+                Some(entry) => entry.owner.is_none() && entry.parent.is_none() && entry.object.is_none(),
+                None => false,
+            };
+            if !unseen {
+                continue;
+            }
+            let Some(entry) = self.sheets.remove(&number) else { continue };
+            for (_, child) in &entry.imports {
+                if let Some(imported) = self.sheets.get_mut(child) {
+                    imported.parent = None;
+                }
+                work.push(*child);
+            }
+        }
+    }
+
+    /// The referrer and the referrer policy of what a style loads from `url`, for one that a sheet with an address names (CSS
+    /// Values 4, "fetch a style resource"): the document's are used for any other.
+    pub fn loader_of(&self, url: &[u8]) -> Option<(Url, Policy)> {
+        self.loaders.get(url).cloned()
+    }
+
+    pub fn get(&self, number: u64) -> Option<&PageSheet> {
+        self.sheets.get(&number)
+    }
+
+    /// The object of a sheet, if script has it.
+    pub fn object_of(&self, number: u64) -> Option<Ref> {
+        match self.sheets.get(&number) {
+            Some(entry) => entry.object,
+            None => None,
+        }
+    }
+
+    /// Forgets the object of the class and handle that a collection freed.
+    pub fn forget(&mut self, class: u32, handle: u64) {
+        if class == I_CSS_STYLE_SHEET as u32 {
+            if let Some(entry) = self.sheets.get_mut(&handle) {
+                entry.object = None;
+            }
+            self.drop_unseen(handle);
+        } else {
+            let (number, rule) = rule_of(handle);
+            if let Some(entry) = self.sheets.get_mut(&number) {
+                entry.rules.remove(&rule);
+            }
+        }
+    }
+
+    /// The collector's links between a sheet's object and those of its element, its rules and the sheets it imported.
+    pub fn trace(&self, objects: &[Option<Ref>], out: &mut Roots) {
+        out.values.push(self.adopted_array);
+        for (_, entry) in &self.sheets {
+            let Some(hub) = entry.object else { continue };
+            if let Some(owner) = entry.owner {
+                if let Some(&Some(element)) = objects.get(owner) {
+                    out.links.push((element, Value::Object(hub)));
+                    out.links.push((hub, Value::Object(element)));
+                }
+            }
+            if let Some((parent, _)) = entry.parent {
+                if let Some(above) = self.object_of(parent) {
+                    out.links.push((above, Value::Object(hub)));
+                    out.links.push((hub, Value::Object(above)));
+                }
+            }
+            for (_, rule) in &entry.rules {
+                out.links.push((hub, Value::Object(*rule)));
+                out.links.push((*rule, Value::Object(hub)));
+            }
+        }
+    }
+}
+
+/// Whether the objects of the interface at `class` are a sheet's or a rule's.
+pub fn is_styles(class: u32) -> bool {
+    class == I_CSS_STYLE_SHEET as u32 || Interfaces::inherits(class as usize, I_CSS_RULE as usize)
+}
+
+// ---- Computed styles
+
+/// The elements of the page's document that have a sheet, in tree order.
+fn owners(host: &Window) -> Result<Vec<NodeId>, Exception> {
+    let mut out: Vec<NodeId> = Vec::new();
+    if host.styles.owned.len() == 0 {
+        return Ok(out);
+    }
+    for node in host.nodes.dom.subtree(host.nodes.document)? {
+        if host.styles.owned.contains_key(&node) {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+
+/// The page's sheets, the places of the document's own, and by which sheet of an address of its own each URL is loaded.
+type Given = (Vec<Sheet>, Vec<usize>, HashMap<Vec<u8>, (Url, Policy)>);
+
+/// The page's sheets as `css` takes them: every one, an imported one after the one whose rule names it, and the places of the
+/// document's own, in tree order.
+fn given(host: &Window) -> Result<Given, Exception> {
+    let base = base(&host.nodes.dom, host.nodes.document, &host.url, &host.policies)?;
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut top: Vec<usize> = Vec::new();
+    for element in owners(host)? {
+        if let Some(&number) = host.styles.owned.get(&element) {
+            top.push(numbers.len());
+            numbers.push(number);
+        }
+    }
+    // The adopted ones come after the document's own (CSSOM §6.2 "document or shadow root CSS style sheets").
+    for &number in &host.styles.adopted {
+        top.push(numbers.len());
+        numbers.push(number);
+    }
+    let mut sheets: Vec<Sheet> = Vec::new();
+    let mut loaders: HashMap<Vec<u8>, (Url, Policy)> = HashMap::new();
+    // Each sheet comes once, by its element or by the rule that imported it.
+    for at in 0..host.styles.sheets.len() {
+        let Some(&number) = numbers.get(at) else { break };
+        let Some(entry) = host.styles.sheets.get(&number) else { return Err(Exception::Corrupt) };
+        let mut sheet = entry.sheet.clone();
+        for (rule, child) in &entry.imports {
+            if let Some(Rule::Import { sheet: place, .. }) = sheet.rules.get_mut(*rule) {
+                *place = Some(numbers.len());
+                numbers.push(*child);
+            }
+        }
+        let own = entry.base.as_ref().or(entry.url.as_ref());
+        let mut found: Vec<Text> = Vec::new();
+        absolute(&mut sheet, own.unwrap_or(&base), &mut found);
+        if let Some(own) = own {
+            for text in found {
+                let written = units::utf8(&csstext::to_dom(&text));
+                if !loaders.contains_key(&written) {
+                    loaders.insert(written, (own.clone(), entry.referrer_policy));
+                }
+            }
+        }
+        sheets.push(sheet);
+    }
+    Ok((sheets, top, loaders))
+}
+
+/// A URL of a style sheet's, as it stands on its own: one that is a fragment alone stays, as it is of the document that uses it
+/// (CSS Values 4 §4.5.1), and so does one that does not parse.
+fn resolved_url(given: &[u32], base: &Url) -> Text {
+    if given.first() == Some(&0x23) {
+        return given.to_vec();
+    }
+    match url::parse(&units::utf8(&csstext::to_dom(given)), Some(base)) {
+        Ok(found) => csstext::from_utf8(&found.serialize(true)),
+        Err(_) => given.to_vec(),
+    }
+}
+
+/// Makes the URLs of a sheet's rules absolute, for what is worked out of them: script sees them as they were written.
+fn absolute(sheet: &mut Sheet, base: &Url, found: &mut Vec<Text>) {
+    for rule in sheet.rules.iter_mut() {
+        match rule {
+            Rule::Style { block, .. } | Rule::Keyframe { block, .. } => {
+                for declaration in block.decls.iter_mut() {
+                    if let Specified::Value(value) = &mut declaration.value {
+                        for part in value.parts.iter_mut() {
+                            if let Cv::Url(given) = part {
+                                *given = resolved_url(given, base);
+                                found.push(given.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Rule::FontFace { descriptors } => {
+                for (name, text) in descriptors.iter_mut() {
+                    if csstext::is(name, b"src") {
+                        *text = absolute_src(text, base);
+                        found.extend(first_url(text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An `@font-face` rule's `src` with its URLs absolute, each written `url("...")`.
+fn absolute_src(src: &[u32], base: &Url) -> Text {
+    let s = Stream::new(src);
+    let mut out: Text = Vec::new();
+    // `url(` was read, and its string is next.
+    let mut in_url = false;
+    for i in 0..s.len() {
+        let Some(token) = s.tok(i) else { break };
+        let written = match token.kind {
+            Kind::Url => Some(&token.value),
+            Kind::String if in_url => Some(&token.value),
+            _ => None,
+        };
+        if let Some(given) = written {
+            csstext::push_ascii(&mut out, if in_url { b"\"" } else { b"url(\"" });
+            // A serialized URL has neither a quote nor a backslash that is not escaped.
+            csstext::push_all(&mut out, &resolved_url(given, base));
+            csstext::push_ascii(&mut out, if in_url { b"\"" } else { b"\")" });
+            in_url = false;
+            continue;
+        }
+        in_url = token.kind == Kind::Function && csstext::is_ignoring_case(&token.value, b"url");
+        csstext::push_all(&mut out, &s.text_of(i, i.saturating_add(1)));
+    }
+    out
+}
+
+/// The first URL of an `@font-face` rule's `src` that a `url()` gives.
+fn first_url(src: &[u32]) -> Option<Text> {
+    let s = Stream::new(src);
+    let mut in_url = false;
+    for i in 0..s.len() {
+        let token = s.tok(i)?;
+        if token.kind == Kind::Url || (token.kind == Kind::String && in_url) {
+            return Some(token.value.clone());
+        }
+        in_url = token.kind == Kind::Function && csstext::is_ignoring_case(&token.value, b"url");
+    }
+    None
+}
+
+// ---- What styles load
+
+/// What the page's computed styles use that has to be fetched, each by its URL.
+#[derive(Drop)]
+pub struct Used {
+    pub images: Vec<Vec<u8>>,
+    pub fonts: Vec<Vec<u8>>,
+}
+
+/// The properties whose images are painted, in a box that has any (CSS Backgrounds 3, CSS Lists 3).
+const IMAGE_PROPERTIES: [&[u8]; 3] = [b"background-image", b"list-style-image", b"border-image-source"];
+
+/// A URL of a style as it is asked for.
+fn asked_url(given: &[u32], base: &Url) -> Option<Vec<u8>> {
+    if given.first() == Some(&0x23) {
+        return None;
+    }
+    // One of a `style` attribute is of the document.
+    match url::parse(&units::utf8(&csstext::to_dom(given)), Some(base)) {
+        Ok(found) => Some(found.serialize(true)),
+        Err(_) => None,
+    }
+}
+
+/// A font family's name without the quotes it may be written with, in lower case.
+fn family_name(written: &[u32]) -> Text {
+    let mut out: Text = Vec::new();
+    for &c in written {
+        if c != 0x22 && c != 0x27 {
+            out.push(csstext::lower(c));
+        }
+    }
+    out
+}
+
+/// Whether an element has text of its own that is not white space.
+fn has_text(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
+    for &child in dom.children(element)?.iter() {
+        if let NodeKind::Text(data) = &dom.node(child)?.kind {
+            for &unit in data {
+                if !name::is_ascii_whitespace(unit) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The images and fonts that the styles of the document's elements use, those of elements without a box left out
+/// (`display: none`, and what is in one).
+fn used_by(host: &mut Window) -> Result<Used, Exception> {
+    let base = base(&host.nodes.dom, host.nodes.document, &host.url, &host.policies)?;
+    refresh(host)?;
+    let mut used = Used { images: Vec::new(), fonts: Vec::new() };
+    let mut families: HashSet<Text> = HashSet::new();
+    let mut hidden: HashSet<NodeId> = HashSet::new();
+    for node in host.nodes.dom.subtree(host.nodes.document)? {
+        if !host.nodes.dom.node(node)?.is_element() {
+            continue;
+        }
+        let above = host.nodes.dom.parent_element(node)?;
+        let in_hidden = match above {
+            Some(parent) => hidden.contains(&parent),
+            None => false,
+        };
+        let Some(style) = (if in_hidden { None } else { computed_style(host, node, None)? }) else {
+            hidden.insert(node);
+            continue;
+        };
+        let value = |property: &[u8]| style.values.get(props::id_of(property));
+        if value(b"display").map_or(false, |display| display.is_keyword(b"none")) {
+            hidden.insert(node);
+            continue;
+        }
+        for property in IMAGE_PROPERTIES {
+            let Some(found) = value(property) else { continue };
+            for part in &found.parts {
+                if let Cv::Url(given) = part {
+                    if let Some(asked) = asked_url(given, &base) {
+                        used.images.push(asked);
+                    }
+                }
+            }
+        }
+        // Text may need each of its families; a box without any needs its first, by which its lines are measured
+        // (CSS Fonts 4 §5.2).
+        let with_text = has_text(&host.nodes.dom, node)?;
+        if let Some(found) = value(b"font-family") {
+            for part in &found.parts {
+                if let Cv::String(name) | Cv::Ident(name) | Cv::Keyword(name) = part {
+                    families.insert(family_name(name));
+                    if !with_text {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some(computer) = &host.styles.computer else { return Err(Exception::Corrupt) };
+    for (source, rule) in &computer.styles.collect().font_faces {
+        let Some(sheet) = computer.styles.sheet_of(*source) else { continue };
+        let Some(Rule::FontFace { descriptors }) = sheet.rules.get(*rule) else { continue };
+        let mut wanted = false;
+        let mut src: Option<Text> = None;
+        for (name, text) in descriptors {
+            if csstext::is(name, b"font-family") {
+                wanted = families.contains(&family_name(text));
+            } else if csstext::is(name, b"src") {
+                src = first_url(text);
+            }
+        }
+        if let (true, Some(given)) = (wanted, src) {
+            if let Some(asked) = asked_url(&given, &base) {
+                used.fonts.push(asked);
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// What the page's styles use now, or None if nothing changed since this was asked last.
+#[unconfined]
+pub fn used(agent: &mut Agent<Window>) -> Completion<Option<Used>> {
+    if !agent.host.styles.unread && !agent.host.styles.sheets_changed && !agent.host.styles.tree_changed {
+        return Ok(None);
+    }
+    let used = done!(agent, used_by(&mut agent.host));
+    agent.host.styles.unread = false;
+    Ok(Some(used))
+}
+
+/// Brings what was worked out of the styles up to date.
+fn refresh(host: &mut Window) -> Result<(), Exception> {
+    let (width, height) = host.viewport;
+    let (width, height) = (Num::of_int(width as i64), Num::of_int(height as i64));
+    let document = host.nodes.document;
+    let sheets_changed = host.styles.sheets_changed;
+    let tree_changed = host.styles.tree_changed;
+    if host.styles.computer.is_none() {
+        let (sheets, top, loaders) = given(host)?;
+        host.styles.loaders = loaders;
+        host.styles.computer = Some(Computer::with_sheets(&host.nodes.dom, document, width, height, sheets, top)?);
+    } else if sheets_changed {
+        let (sheets, top, loaders) = given(host)?;
+        host.styles.loaders = loaders;
+        if let Some(computer) = &mut host.styles.computer {
+            computer.set_sheets(&host.nodes.dom, document, sheets, top)?;
+        }
+    } else if tree_changed {
+        if let Some(computer) = &mut host.styles.computer {
+            computer.tree_changed(&host.nodes.dom, document)?;
+        }
+    }
+    if sheets_changed || tree_changed {
+        host.styles.unread = true;
+    }
+    host.styles.sheets_changed = false;
+    host.styles.tree_changed = false;
+    Ok(())
+}
+
+/// The computed style of an element, None for one that is not in the page's document, which has none (CSSOM §7.2).
+fn computed_style(host: &mut Window, element: NodeId, pseudo: Option<PseudoElement>) -> Result<Option<Style>, Exception> {
+    if host.nodes.dom.node_document(element)? != host.nodes.document || !host.nodes.dom.is_connected(element)? {
+        return Ok(None);
+    }
+    refresh(host)?;
+    let Some(computer) = &mut host.styles.computer else { return Err(Exception::Corrupt) };
+    let mut metrics = NoFontMetrics;
+    Ok(Some(match pseudo {
+        Some(pseudo) => computer.pseudo_style(&host.nodes.dom, element, pseudo, &Attributes::none(), &mut metrics)?,
+        None => computer.style(&host.nodes.dom, element, &Attributes::none(), &mut metrics)?,
+    }))
+}
+
+/// Pays for working out a style: a step for each 64 nodes of the store, whose rules and ancestors it may read.
+#[unconfined]
+fn pay(agent: &mut Agent<Window>) -> Completion<()> {
+    let nodes = agent.host.nodes.dom.capacity() as u64;
+    agent.charge((nodes / 64).saturating_add(1))
+}
+
+// ---- Declarations
+
+/// Whether the page's document is in quirks mode, in which some properties take lengths without a unit.
+fn quirks(host: &Window) -> Result<bool, Exception> {
+    css::document::is_quirks(&host.nodes.dom, host.nodes.document)
+}
+
+/// The declarations of an attribute or a rule.
+fn block_of(host: &Window, of: Declarations) -> Result<Block, Exception> {
+    Ok(match of {
+        Declarations::Inline(element) => style_attribute(&host.nodes.dom, element, quirks(host)?)?,
+        Declarations::Rule(number, rule) => match host.styles.sheets.get(&number).and_then(|entry| entry.sheet.rules.get(rule)) {
+            Some(Rule::Style { block, .. }) => block.clone(),
+            _ => Block::new(),
+        },
+        Declarations::Computed(..) | Declarations::Nothing => Block::new(),
+    })
+}
+
+/// Puts changed declarations back. Those that script sets on an element count whatever the page's policies say of `style`
+/// attributes (Content Security Policy §6.1.14).
+fn put_block(host: &mut Window, of: Declarations, block: Block) -> Result<(), Exception> {
+    match of {
+        Declarations::Inline(element) => {
+            let written = csstext::to_dom(&block.css_text());
+            host.nodes.dom.set_attribute_value(element, &name::ascii(b"style"), written)?;
+            host.nodes.dom.set_style_attribute(element, StyleAttribute::Allowed)
+        }
+        Declarations::Rule(number, rule) => {
+            if let Some(entry) = host.styles.sheets.get_mut(&number) {
+                if let Some(Rule::Style { block: kept, .. }) = entry.sheet.rules.get_mut(rule) {
+                    *kept = block;
+                }
+            }
+            host.styles.sheets_changed = true;
+            Ok(())
+        }
+        Declarations::Computed(..) | Declarations::Nothing => Err(Exception::Corrupt),
+    }
+}
+
+/// How many declarations there are: of a computed style, one for each longhand.
+#[unconfined]
+pub fn length(agent: &mut Agent<Window>, of: Declarations) -> Completion<usize> {
+    match of {
+        Declarations::Nothing => Ok(0),
+        Declarations::Computed(element, pseudo) => {
+            pay(agent)?;
+            Ok(match done!(agent, computed_style(&mut agent.host, element, pseudo)) {
+                Some(style) => style.values.len(),
+                None => 0,
+            })
+        }
+        _ => Ok(done!(agent, block_of(&agent.host, of)).length()),
+    }
+}
+
+/// The name of the declaration at `index`.
+#[unconfined]
+pub fn item(agent: &mut Agent<Window>, of: Declarations, index: usize) -> Completion<Option<Vec<u16>>> {
+    match of {
+        Declarations::Computed(..) | Declarations::Nothing => {
+            if index >= length(agent, of)? {
+                return Ok(None);
+            }
+            Ok(Some(units::units(props::name(index))))
+        }
+        _ => Ok(done!(agent, block_of(&agent.host, of)).item(index).map(|name| csstext::to_dom(&name))),
+    }
+}
+
+/// `getPropertyValue`.
+#[unconfined]
+fn value_of(agent: &mut Agent<Window>, of: Declarations, property: &[u32]) -> Completion<Value> {
+    let found: Text = match of {
+        Declarations::Nothing => Vec::new(),
+        Declarations::Computed(element, pseudo) => {
+            pay(agent)?;
+            let wanted = if props::is_custom(property) { property.to_vec() } else { csstext::lowercase(property) };
+            match done!(agent, computed_style(&mut agent.host, element, pseudo)) {
+                Some(style) => computed::resolved_by_name(&style, &wanted, &NoLayout),
+                None => Vec::new(),
+            }
+        }
+        _ => done!(agent, block_of(&agent.host, of)).get_property_value(property),
+    };
+    agent.string(&csstext::to_dom(&found))
+}
+
+/// Refuses to change a computed style (CSSOM §6.6.1, the computed flag).
+#[unconfined]
+fn writable(agent: &mut Agent<Window>, of: Declarations) -> Completion<()> {
+    match of {
+        Declarations::Computed(..) | Declarations::Nothing => {
+            Err(exception::throw(agent, b"NoModificationAllowedError", b"A computed style cannot be changed"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `setProperty`.
+#[unconfined]
+fn set(agent: &mut Agent<Window>, of: Declarations, property: &[u32], value: &[u32], priority: &[u32]) -> Completion<()> {
+    writable(agent, of)?;
+    let mut block = done!(agent, block_of(&agent.host, of));
+    let quirky = done!(agent, quirks(&agent.host));
+    if block.set_property(property, value, priority, quirky) {
+        done!(agent, put_block(&mut agent.host, of, block));
+    }
+    Ok(())
+}
+
+/// A string argument for which null is the empty string ([LegacyNullToEmptyString]).
+#[unconfined]
+fn nullable(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Text> {
+    if given == Value::Null {
+        return Ok(Vec::new());
+    }
+    Ok(csstext::from_dom(&text(agent, given, budget)?))
+}
+
+/// The members of CSSStyleDeclaration and CSSStyleProperties beside its length and its item getter.
+#[unconfined]
+pub fn declarations_member(agent: &mut Agent<Window>, id: u32, of: Declarations, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    match id {
+        CSS_STYLE_DECLARATION_CSS_TEXT => {
+            let written = done!(agent, block_of(&agent.host, of)).css_text();
+            agent.string(&csstext::to_dom(&written))
+        }
+        SET_CSS_STYLE_DECLARATION_CSS_TEXT => {
+            let given = csstext::from_dom(&text(agent, first, budget)?);
+            writable(agent, of)?;
+            let mut block = Block::new();
+            block.set_css_text(&given, done!(agent, quirks(&agent.host)));
+            done!(agent, put_block(&mut agent.host, of, block));
+            Ok(Value::Undefined)
+        }
+        CSS_STYLE_DECLARATION_GET_PROPERTY_VALUE => {
+            let property = csstext::from_dom(&text(agent, first, budget)?);
+            value_of(agent, of, &property)
+        }
+        CSS_STYLE_DECLARATION_GET_PROPERTY_PRIORITY => {
+            let property = csstext::from_dom(&text(agent, first, budget)?);
+            let priority = done!(agent, block_of(&agent.host, of)).get_property_priority(&property);
+            agent.string(&csstext::to_dom(&priority))
+        }
+        CSS_STYLE_DECLARATION_SET_PROPERTY => {
+            let property = csstext::from_dom(&text(agent, first, budget)?);
+            let value = nullable(agent, argument(arguments, 1), budget)?;
+            let given = argument(arguments, 2);
+            let priority = if given == Value::Undefined { Vec::new() } else { nullable(agent, given, budget)? };
+            set(agent, of, &property, &value, &priority)?;
+            Ok(Value::Undefined)
+        }
+        CSS_STYLE_DECLARATION_REMOVE_PROPERTY => {
+            let property = csstext::from_dom(&text(agent, first, budget)?);
+            writable(agent, of)?;
+            let mut block = done!(agent, block_of(&agent.host, of));
+            let (old, removed) = block.remove_property(&property);
+            if removed {
+                done!(agent, put_block(&mut agent.host, of, block));
+            }
+            agent.string(&csstext::to_dom(&old))
+        }
+        CSS_STYLE_DECLARATION_PARENT_RULE => match of {
+            Declarations::Rule(number, rule) => rule_object(agent, number, rule),
+            _ => Ok(Value::Null),
+        },
+        CSS_STYLE_PROPERTIES_CSS_FLOAT => value_of(agent, of, &csstext::ascii(b"float")),
+        SET_CSS_STYLE_PROPERTIES_CSS_FLOAT => {
+            let value = nullable(agent, first, budget)?;
+            set(agent, of, &csstext::ascii(b"float"), &value, &[])?;
+            Ok(Value::Undefined)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The declarations that a CSSStyleProperties object holds.
+#[unconfined]
+fn declarations_of(agent: &mut Agent<Window>, this: Value) -> Completion<Declarations> {
+    match collections::list_of(agent, this) {
+        Some(List::Declarations(of)) => Ok(of),
+        _ => Err(agent.type_error(b"Illegal invocation")),
+    }
+}
+
+/// The getter or setter of a property's attribute, which closes over the property's name (CSSOM §6.6.2).
+#[unconfined]
+pub fn property(agent: &mut Agent<Window>, id: u32, name: Value, this: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let Value::String(name) = name else { return Err(Abrupt::Defect) };
+    let property = csstext::from_dom(&agent.text_units(name)?);
+    let of = declarations_of(agent, this)?;
+    if id == GET_PROPERTY {
+        return value_of(agent, of, &property);
+    }
+    let value = nullable(agent, argument(arguments, 0), budget)?;
+    set(agent, of, &property, &value, &[])?;
+    Ok(Value::Undefined)
+}
+
+/// "CSS property to IDL attribute" (CSSOM §6.6.2): each letter after a hyphen is upper case, and the hyphens go.
+fn camel_cased(property: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut upper = false;
+    for &byte in property {
+        if byte == b'-' {
+            upper = true;
+        } else {
+            out.push(if upper { byte.to_ascii_uppercase() } else { byte });
+            upper = false;
+        }
+    }
+    out
+}
+
+/// Gives CSSStyleProperties.prototype an attribute for each property that `css` knows: its camel-cased name, and its own
+/// where that has a hyphen.
+#[unconfined]
+pub fn install(agent: &mut Agent<Window>) -> Completion<()> {
+    let Value::Object(prototype) = agent.host.interfaces.prototype(I_CSS_STYLE_PROPERTIES) else { return Err(Abrupt::Defect) };
+    let mut names: Vec<&'static [u8]> = Vec::new();
+    for id in 0..props::COUNT {
+        names.push(props::name(id));
+    }
+    for shorthand in &SHORTHANDS {
+        names.push(shorthand.name);
+    }
+    for &(alias, _) in &props::ALIASES {
+        names.push(alias);
+    }
+    for name in names {
+        let given = agent.ascii(name)?;
+        agent.roots.push(given);
+        let camel = camel_cased(name);
+        let mut get_name = b"get ".to_vec();
+        get_name.extend_from_slice(&camel);
+        let get = agent.builtin_function(Builtin::Host(GET_PROPERTY), &[given], 0, &get_name)?;
+        agent.roots.push(get);
+        let mut set_name = b"set ".to_vec();
+        set_name.extend_from_slice(&camel);
+        let set = agent.builtin_function(Builtin::Host(SET_PROPERTY), &[given], 1, &set_name)?;
+        let property = Property { slot: Slot::Accessor(get, set), enumerable: true, configurable: true };
+        let key = agent.key(&camel)?;
+        agent.put_own(prototype, key, property)?;
+        if name.contains(&b'-') {
+            let dashed = agent.key(name)?;
+            agent.put_own(prototype, dashed, property)?;
+        }
+        agent.roots.pop();
+        agent.roots.pop();
+    }
+    Ok(())
+}
+
+// ---- Sheets and rules
+
+/// The object of a sheet.
+#[unconfined]
+pub fn sheet_object(agent: &mut Agent<Window>, number: u64) -> Completion<Value> {
+    nodes::forget_freed(agent)?;
+    let owner = match agent.host.styles.get(number) {
+        Some(entry) => {
+            if let Some(o) = entry.object {
+                return Ok(Value::Object(o));
+            }
+            entry.owner
+        }
+        None => return Err(Abrupt::Defect),
+    };
+    // The object lives with its element's, which has one from here on.
+    if let Some(element) = owner {
+        nodes::object(agent, element)?;
+    }
+    let prototype = agent.host.interfaces.prototype(I_CSS_STYLE_SHEET);
+    let made = Interfaces::create(agent, I_CSS_STYLE_SHEET, number, prototype, &[])?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+        entry.object = Some(o);
+    }
+    Ok(made)
+}
+
+/// The style sheet that a CSS module exports (HTML §8.1.4.2 "create a CSS module script"): one of no element, whose `@import` rules
+/// are dropped (CSSOM §6.1.2 "synchronously replace the rules").
+#[unconfined]
+pub fn module_sheet(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Completion<Value> {
+    let mut sheet = Sheet::parse_dom(source, sheet::Origin::Author, false);
+    let mut top: Vec<usize> = Vec::new();
+    for &rule in &sheet.top {
+        match sheet.rules.get(rule) {
+            Some(Rule::Import { .. }) => {}
+            _ => top.push(rule),
+        }
+    }
+    sheet.top = top;
+    let number = agent.host.styles.add(sheet, None, true, None, None);
+    if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+        entry.base = Some(base.clone());
+    }
+    sheet_object(agent, number)
+}
+
+/// `document.adoptedStyleSheets`: an array of them, which script cannot change but by setting the attribute.
+#[unconfined]
+fn adopted(agent: &mut Agent<Window>, document: NodeId, budget: u32) -> Completion<Value> {
+    if document == agent.host.nodes.document && agent.host.styles.adopted_array != Value::Undefined {
+        return Ok(agent.host.styles.adopted_array);
+    }
+    frozen(agent, &[], budget)
+}
+
+#[unconfined]
+fn frozen(agent: &mut Agent<Window>, values: &[Value], budget: u32) -> Completion<Value> {
+    let array = agent.create_array_from_list(values, budget)?;
+    let Value::Object(o) = array else { return Err(Abrupt::Defect) };
+    agent.roots.push(array);
+    let done = agent.set_integrity_level(o, true, budget);
+    agent.roots.pop();
+    done?;
+    Ok(array)
+}
+
+/// Sets `document.adoptedStyleSheets`: to sheets that modules of this page export, which are the only ones made without an element.
+#[unconfined]
+fn adopt(agent: &mut Agent<Window>, document: NodeId, given: Value, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = adopt_steps(agent, document, given, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn adopt_steps(agent: &mut Agent<Window>, document: NodeId, given: Value, budget: u32) -> Completion<Value> {
+    let values = agent.iterable_to_list(given, budget)?;
+    agent.roots.extend_from_slice(&values);
+    let mut numbers: Vec<u64> = Vec::new();
+    for &value in &values {
+        let number = match agent.platform_object(value) {
+            Some((class, number)) if class == I_CSS_STYLE_SHEET as u32 => number,
+            _ => return Err(agent.type_error(b"Only a CSSStyleSheet can be adopted")),
+        };
+        let made = agent.host.styles.get(number).map_or(false, |entry| entry.base.is_some());
+        if !made || document != agent.host.nodes.document {
+            return Err(exception::throw(agent, b"NotAllowedError", b"The document can only adopt a style sheet that was made for it without an element"));
+        }
+        // One that is there twice counts at its last place.
+        numbers.retain(|&earlier| earlier != number);
+        numbers.push(number);
+    }
+    let array = frozen(agent, &values, budget)?;
+    if document == agent.host.nodes.document {
+        agent.host.styles.adopted = numbers;
+        agent.host.styles.adopted_array = array;
+        agent.host.styles.sheets_changed = true;
+    }
+    Ok(Value::Undefined)
+}
+
+/// The interface of a rule. The profile gives one of their own to style and `@import` rules, and CSSGroupingRule to those that
+/// hold others.
+fn interface_of(rule: &Rule) -> u8 {
+    match rule {
+        Rule::Style { .. } => I_CSS_STYLE_RULE,
+        Rule::Import { .. } => I_CSS_IMPORT_RULE,
+        Rule::Media { .. } | Rule::Supports { .. } | Rule::LayerBlock { .. } => I_CSS_GROUPING_RULE,
+        _ => I_CSS_RULE,
+    }
+}
+
+/// The object of a sheet's rule.
+#[unconfined]
+fn rule_object(agent: &mut Agent<Window>, number: u64, rule: usize) -> Completion<Value> {
+    // The sheet's object is the hub that the rule's lives by.
+    sheet_object(agent, number)?;
+    let place = match agent.host.styles.get(number) {
+        Some(entry) => {
+            if let Some(&o) = entry.rules.get(&rule) {
+                return Ok(Value::Object(o));
+            }
+            match entry.sheet.rules.get(rule) {
+                Some(kept) => interface_of(kept),
+                None => return Err(Abrupt::Defect),
+            }
+        }
+        None => return Err(Abrupt::Defect),
+    };
+    let prototype = agent.host.interfaces.prototype(place);
+    let made = Interfaces::create(agent, place, handle_of(number, rule), prototype, &[])?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+        entry.rules.insert(rule, o);
+    }
+    Ok(made)
+}
+
+/// The number of rules of a rule list, or of the document's sheets.
+#[unconfined]
+pub fn rules_length(agent: &Agent<Window>, number: u64, list: sheet::List) -> usize {
+    match agent.host.styles.get(number).and_then(|entry| entry.sheet.list(list)) {
+        Some(rules) => rules.len(),
+        None => 0,
+    }
+}
+
+/// The rule at `index` of a rule list.
+#[unconfined]
+pub fn rules_item(agent: &mut Agent<Window>, number: u64, list: sheet::List, index: usize) -> Completion<Option<Value>> {
+    let found = agent.host.styles.get(number).and_then(|entry| entry.sheet.list(list)).and_then(|rules| rules.get(index)).copied();
+    match found {
+        Some(rule) => Ok(Some(rule_object(agent, number, rule)?)),
+        None => Ok(None),
+    }
+}
+
+/// The document's sheets, by their numbers (CSSOM §6.8, `document.styleSheets`): the page's own document alone has any.
+#[unconfined]
+pub fn sheets_of(agent: &mut Agent<Window>, document: NodeId) -> Completion<Vec<u64>> {
+    let mut out: Vec<u64> = Vec::new();
+    if document != agent.host.nodes.document {
+        return Ok(out);
+    }
+    pay(agent)?;
+    for element in done!(agent, owners(&agent.host)) {
+        if let Some(&number) = agent.host.styles.owned.get(&element) {
+            out.push(number);
+        }
+    }
+    Ok(out)
+}
+
+/// Refuses the rules of a sheet that came from another origin without its leave.
+#[unconfined]
+fn readable(agent: &mut Agent<Window>, number: u64) -> Completion<()> {
+    let clean = match agent.host.styles.get(number) {
+        Some(entry) => entry.origin_clean,
+        None => return Err(Abrupt::Defect),
+    };
+    if clean {
+        Ok(())
+    } else {
+        Err(exception::throw(agent, b"SecurityError", b"The style sheet is of another origin"))
+    }
+}
+
+/// `insertRule` and `deleteRule` of a sheet or of a rule that holds others.
+#[unconfined]
+fn change_rules(agent: &mut Agent<Window>, number: u64, list: sheet::List, inserts: bool, arguments: &[Value], budget: u32) -> Completion<Value> {
+    if !inserts {
+        let index = to_uint32(agent.to_number(argument(arguments, 0), budget)?) as usize;
+        let deleted = match agent.host.styles.sheets.get_mut(&number) {
+            Some(entry) => entry.sheet.delete_rule(list, index),
+            None => return Err(Abrupt::Defect),
+        };
+        done!(agent, deleted);
+        agent.host.styles.sheets_changed = true;
+        return Ok(Value::Undefined);
+    }
+    let source = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
+    let given = argument(arguments, 1);
+    let index = if given == Value::Undefined { 0 } else { to_uint32(agent.to_number(given, budget)?) as usize };
+    let inserted = match agent.host.styles.sheets.get_mut(&number) {
+        Some(entry) => entry.sheet.insert_rule(list, &source, index),
+        None => return Err(Abrupt::Defect),
+    };
+    let place = done!(agent, inserted);
+    agent.host.styles.sheets_changed = true;
+    resources::load_imports(agent, number, None)?;
+    Ok(Value::Number(from_u32(u32::try_from(place).unwrap_or(0))))
+}
+
+/// The number of a rule's kind (CSSOM §6.4.2, the historical `type`).
+fn type_of(rule: &Rule) -> u32 {
+    match rule {
+        Rule::Style { .. } => 1,
+        Rule::Import { .. } => 3,
+        Rule::Media { .. } => 4,
+        Rule::FontFace { .. } => 5,
+        Rule::Keyframes { .. } => 7,
+        Rule::Keyframe { .. } => 8,
+        Rule::Namespace { .. } => 10,
+        Rule::Supports { .. } => 12,
+        Rule::LayerBlock { .. } | Rule::LayerStatement { .. } => 0,
+    }
+}
+
+/// The rule that holds the one at `rule`, None for one of the sheet's own list.
+fn parent_of(sheet: &Sheet, rule: usize) -> Option<usize> {
+    for at in 0..sheet.rules.len() {
+        if let Some(held) = sheet.list(sheet::List::Of(at)) {
+            if held.contains(&rule) {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// A URL as script sees it, or null.
+#[unconfined]
+fn url_or_null(agent: &mut Agent<Window>, url: Option<Url>) -> Completion<Value> {
+    match url {
+        Some(url) => agent.string(&units::units(&url.serialize(true))),
+        None => Ok(Value::Null),
+    }
+}
+
+/// The members of StyleSheet and CSSStyleSheet.
+#[unconfined]
+fn sheet_member(agent: &mut Agent<Window>, id: u32, number: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let (url, owner, parent, disabled) = match agent.host.styles.get(number) {
+        Some(entry) => (entry.url.clone(), entry.owner, entry.parent, entry.sheet.disabled),
+        None => return Err(Abrupt::Defect),
+    };
+    match id {
+        STYLE_SHEET_TYPE => agent.ascii(b"text/css"),
+        STYLE_SHEET_HREF => url_or_null(agent, url),
+        STYLE_SHEET_OWNER_NODE => nodes::object_or_null(agent, owner),
+        STYLE_SHEET_PARENT_STYLE_SHEET => match parent {
+            Some((above, _)) => sheet_object(agent, above),
+            None => Ok(Value::Null),
+        },
+        STYLE_SHEET_TITLE => {
+            let Some(element) = owner else { return Ok(Value::Null) };
+            match done!(agent, agent.host.nodes.dom.attribute_value(element, b"title")) {
+                Some(title) => if title.len() > 0 { agent.string(&title) } else { Ok(Value::Null) },
+                None => Ok(Value::Null),
+            }
+        }
+        STYLE_SHEET_DISABLED => Ok(Value::Boolean(disabled)),
+        SET_STYLE_SHEET_DISABLED => {
+            let given = js::convert::to_boolean(&agent.heap, argument(arguments, 0));
+            set_disabled(&mut agent.host.styles, number, given);
+            Ok(Value::Undefined)
+        }
+        CSS_STYLE_SHEET_OWNER_RULE => match parent {
+            Some((above, rule)) => rule_object(agent, above, rule),
+            None => Ok(Value::Null),
+        },
+        CSS_STYLE_SHEET_CSS_RULES | CSS_STYLE_SHEET_RULES => {
+            readable(agent, number)?;
+            collections::list(agent, List::Rules(number, sheet::List::Top))
+        }
+        CSS_STYLE_SHEET_INSERT_RULE | CSS_STYLE_SHEET_DELETE_RULE => {
+            readable(agent, number)?;
+            change_rules(agent, number, sheet::List::Top, id == CSS_STYLE_SHEET_INSERT_RULE, arguments, budget)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+fn set_disabled(styles: &mut Styles, number: u64, disabled: bool) {
+    if let Some(entry) = styles.sheets.get_mut(&number) {
+        entry.sheet.disabled = disabled;
+        styles.sheets_changed = true;
+    }
+}
+
+/// The members of CSSRule and the interfaces that inherit from it.
+#[unconfined]
+fn rule_member(agent: &mut Agent<Window>, id: u32, number: u64, rule: usize, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let Some(entry) = agent.host.styles.get(number) else { return Err(Abrupt::Defect) };
+    let Some(kept) = entry.sheet.rules.get(rule) else { return Err(Abrupt::Defect) };
+    match id {
+        CSS_RULE_CSS_TEXT => {
+            let written = entry.sheet.css_text(rule);
+            agent.string(&csstext::to_dom(&written))
+        }
+        // The setter does nothing (CSSOM §6.4.2).
+        SET_CSS_RULE_CSS_TEXT => Ok(Value::Undefined),
+        CSS_RULE_TYPE => Ok(Value::Number(from_u32(type_of(kept)))),
+        CSS_RULE_PARENT_RULE => match parent_of(&entry.sheet, rule) {
+            Some(above) => rule_object(agent, number, above),
+            None => Ok(Value::Null),
+        },
+        CSS_RULE_PARENT_STYLE_SHEET => sheet_object(agent, number),
+        CSS_GROUPING_RULE_CSS_RULES => collections::list(agent, List::Rules(number, sheet::List::Of(rule))),
+        CSS_GROUPING_RULE_INSERT_RULE | CSS_GROUPING_RULE_DELETE_RULE => {
+            change_rules(agent, number, sheet::List::Of(rule), id == CSS_GROUPING_RULE_INSERT_RULE, arguments, budget)
+        }
+        CSS_IMPORT_RULE_HREF => match kept {
+            Rule::Import { href, .. } => {
+                let href = csstext::to_dom(href);
+                agent.string(&href)
+            }
+            _ => Err(Abrupt::Defect),
+        },
+        CSS_IMPORT_RULE_STYLE_SHEET => match entry.imports.get(&rule).copied() {
+            Some(imported) => sheet_object(agent, imported),
+            None => Ok(Value::Null),
+        },
+        CSS_STYLE_RULE_SELECTOR_TEXT => {
+            let written = entry.sheet.selector_text(rule);
+            agent.string(&csstext::to_dom(&written))
+        }
+        SET_CSS_STYLE_RULE_SELECTOR_TEXT => {
+            let given = csstext::from_dom(&text(agent, argument(arguments, 0), budget)?);
+            if let Some(entry) = agent.host.styles.sheets.get_mut(&number) {
+                if entry.sheet.set_selector_text(rule, &given) {
+                    agent.host.styles.sheets_changed = true;
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        CSS_STYLE_RULE_STYLE => collections::list(agent, List::Declarations(Declarations::Rule(number, rule))),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The members of a sheet or a rule; None if `this` is neither.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    if id == WINDOW_GET_COMPUTED_STYLE {
+        return Ok(Some(get_computed_style(agent, arguments, budget)?));
+    }
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if !is_styles(class) {
+        return Ok(None);
+    }
+    if class == I_CSS_STYLE_SHEET as u32 {
+        return Ok(Some(sheet_member(agent, id, handle, arguments, budget)?));
+    }
+    let (number, rule) = rule_of(handle);
+    Ok(Some(rule_member(agent, id, number, rule, arguments, budget)?))
+}
+
+/// `getComputedStyle(element, pseudo)` (CSSOM §7.2).
+#[unconfined]
+fn get_computed_style(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let element = match node_of(agent, argument(arguments, 0)) {
+        Some(node) => match agent.host.nodes.dom.node(node) {
+            Ok(kept) => if kept.is_element() { Some(node) } else { None },
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let Some(element) = element else { return Err(agent.type_error(b"getComputedStyle takes an Element")) };
+    let given = argument(arguments, 1);
+    if given.is_nullish() {
+        return collections::list(agent, List::Declarations(Declarations::Computed(element, None)));
+    }
+    let wanted = csstext::from_dom(&text(agent, given, budget)?);
+    let of = if wanted.first() != Some(&0x3A) {
+        // What is no pseudo-element's name says nothing.
+        Declarations::Computed(element, None)
+    } else if csstext::is_ignoring_case(&wanted, b"::before") || csstext::is_ignoring_case(&wanted, b":before") {
+        Declarations::Computed(element, Some(PseudoElement::Before))
+    } else if csstext::is_ignoring_case(&wanted, b"::after") || csstext::is_ignoring_case(&wanted, b":after") {
+        Declarations::Computed(element, Some(PseudoElement::After))
+    } else {
+        Declarations::Nothing
+    };
+    collections::list(agent, List::Declarations(of))
+}
+
+/// The members of nodes about styles; None if `id` is another.
+#[unconfined]
+pub fn of_node(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let sheet = agent.host.styles.owned.get(&node).copied();
+    let value = match id {
+        HTML_ELEMENT_STYLE | SVG_ELEMENT_STYLE | MATH_ML_ELEMENT_STYLE => collections::list(agent, List::Declarations(Declarations::Inline(node)))?,
+        DOCUMENT_STYLE_SHEETS => collections::list(agent, List::StyleSheets(node))?,
+        DOCUMENT_ADOPTED_STYLE_SHEETS => adopted(agent, node, budget)?,
+        SET_DOCUMENT_ADOPTED_STYLE_SHEETS => adopt(agent, node, argument(arguments, 0), budget)?,
+        HTML_LINK_ELEMENT_SHEET | HTML_STYLE_ELEMENT_SHEET => match sheet {
+            Some(number) => sheet_object(agent, number)?,
+            None => Value::Null,
+        },
+        HTML_STYLE_ELEMENT_DISABLED => Value::Boolean(match sheet.and_then(|number| agent.host.styles.get(number)) {
+            Some(entry) => entry.sheet.disabled,
+            None => false,
+        }),
+        SET_HTML_STYLE_ELEMENT_DISABLED => {
+            let given = js::convert::to_boolean(&agent.heap, argument(arguments, 0));
+            if let Some(number) = sheet {
+                set_disabled(&mut agent.host.styles, number, given);
+            }
+            Value::Undefined
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}

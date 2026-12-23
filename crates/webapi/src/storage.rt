@@ -1,0 +1,156 @@
+//! localStorage, sessionStorage and document.cookie (HTML §12.2 and §3.1.4), over what the page's session keeps for its
+//! origin.
+
+use crate::collections::{self, List};
+use crate::exception;
+use crate::interfaces::*;
+use crate::text as units;
+use crate::window::{Window, text};
+use js::agent::{Abrupt, Agent, Clock, Completion};
+use js::value::{Value, from_u64};
+use js::number::to_uint32;
+use session::cookie::Context;
+use session::storage::Area;
+use std::vec::Vec;
+
+/// What a script's cookies are seen as: not HTTP's, and of a document that is the top level's own.
+const SCRIPT: Context = Context { http: false, same_site: true, top_level: true, safe_method: true };
+
+impl Window {
+    /// The keys of an area of the page's origin.
+    pub fn storage_keys(&self, area: Area) -> Vec<Vec<u16>> {
+        let origin = self.origin();
+        let mut out: Vec<Vec<u16>> = Vec::new();
+        for index in 0..self.storage.length(&origin, area) {
+            if let Some(key) = self.storage.key(&origin, area, index) {
+                out.push(units::units_of_whole(&key));
+            }
+        }
+        out
+    }
+
+    pub fn storage_item(&self, area: Area, key: &[u16]) -> Option<Vec<u16>> {
+        let value = self.storage.get(&self.origin(), area, &units::whole(key))?;
+        Some(units::units_of_whole(&value))
+    }
+
+    pub fn remove_storage_item(&mut self, area: Area, key: &[u16]) {
+        let origin = self.origin();
+        self.storage.remove(&origin, area, &units::whole(key));
+    }
+}
+
+/// `setItem`: a QuotaExceededError when the value does not fit.
+#[unconfined]
+pub fn set(agent: &mut Agent<Window>, area: Area, key: &[u16], value: &[u16]) -> Completion<()> {
+    let origin = agent.host.origin();
+    match agent.host.storage.set(&origin, area, &units::whole(key), &units::whole(value)) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(exception::quota_exceeded(agent, b"The storage area has no room for the value")),
+    }
+}
+
+/// `localStorage` and `sessionStorage`: a SecurityError in a page whose origin is opaque.
+#[unconfined]
+pub fn area(agent: &mut Agent<Window>, area: Area) -> Completion<Value> {
+    if agent.host.origin().as_slice() == b"null" {
+        return Err(exception::throw(agent, b"SecurityError", b"The page has no origin to store for"));
+    }
+    let known = if area == Area::Local { agent.host.local_storage } else { agent.host.session_storage };
+    if known != Value::Undefined {
+        return Ok(known);
+    }
+    let made = collections::list(agent, List::Storage(area))?;
+    if area == Area::Local {
+        agent.host.local_storage = made;
+    } else {
+        agent.host.session_storage = made;
+    }
+    Ok(made)
+}
+
+/// The members of Storage.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, area: Area, first: Value, second: Value, budget: u32) -> Completion<Value> {
+    let origin = agent.host.origin();
+    match id {
+        STORAGE_LENGTH => Ok(Value::Number(from_u64(agent.host.storage.length(&origin, area) as u64))),
+        STORAGE_KEY => {
+            let index = to_uint32(agent.to_number(first, budget)?);
+            match agent.host.storage.key(&origin, area, index as usize) {
+                Some(key) => agent.string(&units::units_of_whole(&key)),
+                None => Ok(Value::Null),
+            }
+        }
+        STORAGE_GET_ITEM => {
+            let key = text(agent, first, budget)?;
+            match agent.host.storage_item(area, &key) {
+                Some(value) => agent.string(&value),
+                None => Ok(Value::Null),
+            }
+        }
+        STORAGE_SET_ITEM => {
+            let key = text(agent, first, budget)?;
+            let value = text(agent, second, budget)?;
+            set(agent, area, &key, &value)?;
+            Ok(Value::Undefined)
+        }
+        STORAGE_REMOVE_ITEM => {
+            let key = text(agent, first, budget)?;
+            agent.host.remove_storage_item(area, &key);
+            Ok(Value::Undefined)
+        }
+        STORAGE_CLEAR => {
+            agent.host.storage.clear(&origin, area);
+            Ok(Value::Undefined)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The time of day in seconds since the epoch, as the cookie jar counts it.
+#[unconfined]
+fn seconds(agent: &mut Agent<Window>) -> Completion<u64> {
+    match agent.host.now() {
+        Some(milliseconds) => Ok(if milliseconds < 0 { 0 } else { milliseconds as u64 / 1000 }),
+        None => Err(Abrupt::Defect),
+    }
+}
+
+/// Keeps the cookies that the response of the page's document sets, before any script of it runs.
+#[unconfined]
+pub fn document_cookies(agent: &mut Agent<Window>, headers: &[Vec<u8>]) -> Completion<()> {
+    let now = seconds(agent)?;
+    let url = agent.host.url.clone();
+    for header in headers {
+        agent.host.jar.set(&url, header, now, Context { http: true, same_site: true, top_level: true, safe_method: true });
+    }
+    Ok(())
+}
+
+/// `document.cookie`, which a document that is not the page's own, or not of HTTP, has none of.
+#[unconfined]
+pub fn cookie(agent: &mut Agent<Window>, document: usize, new: Option<Value>, budget: u32) -> Completion<Value> {
+    let given = match new {
+        Some(value) => Some(units::utf8(&text(agent, value, budget)?)),
+        None => None,
+    };
+    let averse = document != agent.host.nodes.document || (agent.host.url.scheme != b"https" && agent.host.url.scheme != b"http");
+    let absent = if given.is_some() { Value::Undefined } else { agent.ascii(b"")? };
+    if averse {
+        return Ok(absent);
+    }
+    let now = seconds(agent)?;
+    let url = agent.host.url.clone();
+    match given {
+        Some(header) => {
+            // A cookie that is refused is ignored (§3.1.4).
+            agent.host.jar.set(&url, &header, now, SCRIPT);
+            Ok(Value::Undefined)
+        }
+        None => {
+            let header = agent.host.jar.header(&url, now, SCRIPT);
+            agent.string(&units::units(&header))
+        }
+    }
+}

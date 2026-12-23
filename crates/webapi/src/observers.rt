@@ -1,0 +1,299 @@
+//! Mutation observers as scripts see them (DOM Standard §4.3): the observers and records of a page, and the microtask
+//! that gives each observer what it has queued.
+
+use crate::collections::{self, List};
+use crate::events::{member_flag, member_value};
+use crate::interfaces::*;
+use crate::node_api::{node_argument, string_or_null};
+use crate::nodes::{done, forget_freed, object, object_or_null};
+use crate::realm::Interfaces;
+use crate::window::{Window, report, text};
+use dom::node::{Dom, NodeId};
+use dom::observe::{Init, ObserverId, Record, RecordKind};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::is_callable;
+use js::heap::Roots;
+use js::value::{Ref, Value};
+use std::vec::Vec;
+
+/// The getters of a record's values, in the order they are kept.
+const VALUES: [u32; 9] = [
+    MUTATION_RECORD_TYPE,
+    MUTATION_RECORD_TARGET,
+    MUTATION_RECORD_ADDED_NODES,
+    MUTATION_RECORD_REMOVED_NODES,
+    MUTATION_RECORD_PREVIOUS_SIBLING,
+    MUTATION_RECORD_NEXT_SIBLING,
+    MUTATION_RECORD_ATTRIBUTE_NAME,
+    MUTATION_RECORD_ATTRIBUTE_NAMESPACE,
+    MUTATION_RECORD_OLD_VALUE,
+];
+
+#[derive(Clone, Copy)]
+struct Observer {
+    object: Ref,
+    callback: Value,
+}
+
+#[derive(Clone, Drop)]
+struct Held {
+    object: Ref,
+    values: Vec<Value>,
+}
+
+/// The page's observers, by the store's ids, and the records that script has.
+#[derive(Drop)]
+pub struct Observers {
+    observers: Vec<Option<Observer>>,
+    records: Vec<Option<Held>>,
+    free: Vec<usize>,
+}
+
+impl Observers {
+    pub fn new() -> Observers {
+        Observers { observers: Vec::new(), records: Vec::new(), free: Vec::new() }
+    }
+
+    fn observer(&self, id: ObserverId) -> Option<Observer> {
+        match self.observers.get(id) {
+            Some(&observer) => observer,
+            None => None,
+        }
+    }
+
+    /// Forgets the observer whose object a collection freed.
+    pub fn forget_observer(&mut self, handle: u64) {
+        if let Some(slot) = self.observers.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Forgets the record whose object a collection freed.
+    pub fn forget_record(&mut self, handle: u64) {
+        let index = handle as usize;
+        if let Some(slot) = self.records.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// The collector's roots: a node holds the observers registered on it, an observer its callback and the nodes of what it
+    /// has queued, and one with anything queued lives until that is delivered.
+    pub fn trace(&self, dom: &Dom, objects: &[Option<Ref>], out: &mut Roots) {
+        for slot in &self.observers {
+            if let Some(observer) = slot {
+                out.links.push((observer.object, observer.callback));
+            }
+        }
+        for (node, id) in &dom.observed() {
+            if let (Some(&Some(object)), Some(observer)) = (objects.get(*node), self.observer(*id)) {
+                out.links.push((object, Value::Object(observer.object)));
+            }
+        }
+        for (id, node) in &dom.queued_nodes() {
+            if let Some(observer) = self.observer(*id) {
+                out.values.push(Value::Object(observer.object));
+                if let Some(&Some(object)) = objects.get(*node) {
+                    out.links.push((observer.object, Value::Object(object)));
+                }
+            }
+        }
+        for slot in &self.records {
+            if let Some(held) = slot {
+                for &value in &held.values {
+                    out.links.push((held.object, value));
+                }
+            }
+        }
+    }
+}
+
+/// `new MutationObserver(callback)`.
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, callback: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    if !is_callable(&agent.heap, callback) {
+        return Err(agent.type_error(b"The callback is not a function"));
+    }
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.interfaces.prototype(I_MUTATION_OBSERVER) };
+    let id = agent.host.nodes.dom.create_observer();
+    let made = Interfaces::create(agent, I_MUTATION_OBSERVER, id as u64, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if id >= agent.host.observers.observers.len() {
+        agent.host.observers.observers.resize(id.saturating_add(1), None);
+    }
+    if let Some(slot) = agent.host.observers.observers.get_mut(id) {
+        *slot = Some(Observer { object, callback });
+    }
+    Ok(made)
+}
+
+/// The MutationObserverInit that `options` is, its members in the order they are converted.
+#[unconfined]
+fn init(agent: &mut Agent<Window>, options: Value, budget: u32) -> Completion<Init> {
+    match options {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The options are no object")),
+    }
+    let given = member_value(agent, options, b"attributeFilter", budget)?;
+    let attribute_filter = if given == Value::Undefined { None } else { Some(names(agent, given, budget)?) };
+    let attribute_old_value = member_flag(agent, options, b"attributeOldValue", budget)?;
+    let attributes = member_flag(agent, options, b"attributes", budget)?;
+    let character_data = member_flag(agent, options, b"characterData", budget)?;
+    let character_data_old_value = member_flag(agent, options, b"characterDataOldValue", budget)?;
+    let child_list = member_flag(agent, options, b"childList", budget)? == Some(true);
+    let subtree = member_flag(agent, options, b"subtree", budget)? == Some(true);
+    Ok(Init { child_list, attributes, character_data, subtree, attribute_old_value, character_data_old_value, attribute_filter })
+}
+
+/// A `sequence<DOMString>`.
+#[unconfined]
+fn names(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Vec<Vec<u16>>> {
+    if !given.is_object() {
+        return Err(agent.type_error(b"The list is no object"));
+    }
+    let base = agent.roots.len();
+    let listed = names_steps(agent, given, budget);
+    agent.roots.truncate(base);
+    listed
+}
+
+/// `names`' steps, with the list's values rooted while they are converted.
+#[unconfined]
+fn names_steps(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Vec<Vec<u16>>> {
+    let values = agent.iterable_to_list(given, budget)?;
+    agent.roots.extend_from_slice(&values);
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    for &value in &values {
+        out.push(text(agent, value, budget)?);
+    }
+    Ok(out)
+}
+
+/// A MutationRecord object of what the store recorded; its parts are rooted until the caller lets go.
+#[unconfined]
+fn record(agent: &mut Agent<Window>, given: &Record) -> Completion<Value> {
+    let kind = match given.kind {
+        RecordKind::Attributes => agent.ascii(b"attributes")?,
+        RecordKind::CharacterData => agent.ascii(b"characterData")?,
+        RecordKind::ChildList => agent.ascii(b"childList")?,
+    };
+    let mut values: Vec<Value> = Vec::new();
+    values.push(kind);
+    values.push(object(agent, given.target)?);
+    values.push(collections::list(agent, List::Fixed(given.added.clone()))?);
+    values.push(collections::list(agent, List::Fixed(given.removed.clone()))?);
+    values.push(object_or_null(agent, given.previous)?);
+    values.push(object_or_null(agent, given.next)?);
+    values.push(string_or_null(agent, given.attribute_name.clone())?);
+    values.push(string_or_null(agent, given.attribute_namespace.clone())?);
+    values.push(string_or_null(agent, given.old_value.clone())?);
+    let handle = match agent.host.observers.free.pop() {
+        Some(handle) => handle,
+        None => {
+            agent.host.observers.records.push(None);
+            agent.host.observers.records.len().saturating_sub(1)
+        }
+    };
+    let prototype = agent.host.interfaces.prototype(I_MUTATION_RECORD);
+    let made = Interfaces::create(agent, I_MUTATION_RECORD, handle as u64, prototype, &[])?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.observers.records.get_mut(handle) {
+        *slot = Some(Held { object: o, values });
+    }
+    agent.roots.push(made);
+    Ok(made)
+}
+
+/// An Array of an observer's queued records, which are then no longer queued.
+#[unconfined]
+fn take(agent: &mut Agent<Window>, id: ObserverId, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let taken = take_steps(agent, id, budget);
+    agent.roots.truncate(base);
+    taken
+}
+
+/// `take`'s steps, which root each record until the array holds it.
+#[unconfined]
+fn take_steps(agent: &mut Agent<Window>, id: ObserverId, budget: u32) -> Completion<Value> {
+    forget_freed(agent)?;
+    let records = done!(agent, agent.host.nodes.dom.take_records(id));
+    let mut values: Vec<Value> = Vec::new();
+    for given in &records {
+        values.push(record(agent, given)?);
+    }
+    agent.create_array_from_list(&values, budget)
+}
+
+/// "Notify mutation observers": each observer with records queued gets them, in the order they were made.
+#[unconfined]
+pub fn notify(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let pending = agent.host.nodes.dom.begin_notify();
+    for &id in &pending {
+        let Some(observer) = agent.host.observers.observer(id) else { continue };
+        if !agent.host.nodes.dom.has_records(id) {
+            continue;
+        }
+        let base = agent.roots.len();
+        let this = Value::Object(observer.object);
+        agent.roots.push(this);
+        let outcome = match take(agent, id, budget) {
+            Ok(records) => agent.call(observer.callback, this, &[records, this], budget),
+            Err(abrupt) => Err(abrupt),
+        };
+        agent.roots.truncate(base);
+        match outcome {
+            Ok(_) => {}
+            Err(Abrupt::Throw(error)) => report(agent, error, budget)?,
+            Err(limit) => return Err(limit),
+        }
+    }
+    Ok(())
+}
+
+/// The members of MutationObserver and MutationRecord; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_MUTATION_OBSERVER {
+        return Ok(Some(construct(agent, argument(arguments, 0), new_target, budget)?));
+    }
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if class == I_MUTATION_RECORD as u32 {
+        let mut at: usize = 0;
+        for &getter in &VALUES {
+            if getter == id {
+                return match agent.host.observers.records.get(handle as usize) {
+                    Some(Some(held)) => Ok(Some(argument(&held.values, at))),
+                    _ => Err(Abrupt::Defect),
+                };
+            }
+            at = at.saturating_add(1);
+        }
+        return Err(Abrupt::Defect);
+    }
+    if class != I_MUTATION_OBSERVER as u32 {
+        return Ok(None);
+    }
+    let observer = handle as usize;
+    let value = match id {
+        MUTATION_OBSERVER_OBSERVE => {
+            let target: NodeId = node_argument(agent, argument(arguments, 0))?;
+            let options = init(agent, argument(arguments, 1), budget)?;
+            let observed = done!(agent, agent.host.nodes.dom.observe(observer, target, options));
+            if observed.is_err() {
+                return Err(agent.type_error(b"The options observe nothing, or ask for an old value or a filter of what is not observed"));
+            }
+            Value::Undefined
+        }
+        MUTATION_OBSERVER_DISCONNECT => {
+            done!(agent, agent.host.nodes.dom.disconnect(observer));
+            Value::Undefined
+        }
+        MUTATION_OBSERVER_TAKE_RECORDS => take(agent, observer, budget)?,
+        _ => return Err(Abrupt::Defect),
+    };
+    Ok(Some(value))
+}

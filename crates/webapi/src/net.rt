@@ -1,0 +1,1590 @@
+//! fetch, Request and Response as scripts see them (Fetch §5.2–§5.6), and the page's fetches as they run.
+//!
+//! A fetch is a machine of `fetch`. The page gives each exchange with the network to its host, by the fetch's number, and
+//! goes on when the host gives the outcome; its end is a task of the page's own, however it came, so that no fetch ends
+//! before the script that began it does.
+
+use crate::blob::Blob;
+use crate::body::{self, Extracted, FormData, Init};
+use crate::collections;
+use crate::construct::{self, ReferrerInit, Thrown};
+use crate::cors::Credentials;
+use crate::csp::{self, Violation, effective_directive};
+use crate::events::member_value;
+use crate::fetch::{CacheMode, Client, Exchange, Failure, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Referrer, Request, Response, Step};
+use crate::files::{blob_object, blob_of, fulfilled};
+use crate::headers::{Guard, Headers, List, extract_mime_type};
+use crate::interfaces::*;
+use crate::line::{self, Ended, Line, MAX_OPEN, now_ms};
+use crate::mime::MimeType;
+use crate::modules;
+use crate::resources;
+use crate::sources::{self, Shown};
+use crate::origin::Origin;
+use crate::page::{LANGUAGE, random_uuid};
+use crate::referrer::{self, Policy};
+use crate::reflect::base_url;
+use crate::request::Destination;
+use crate::scripting;
+use crate::text as units;
+use crate::things::{Thing, add, byte_string, new_headers};
+use crate::violations::Resource;
+use crate::window::{Window, text};
+use crate::xhr_api;
+use js::agent::{Abrupt, Agent, Clock, Completion};
+use js::builtins::argument;
+use js::builtins::json::JsonFn;
+use js::convert::to_boolean;
+use js::number::to_uint32;
+use js::realm::ErrorKind;
+use js::value::{Value, from_u32};
+use policy::url::Url;
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+use session::cookie::Context;
+use session::site::same_site;
+use transport::cache::Cache;
+use transport::exchange::{Fetch, Header, Method};
+use transport::route::{self, Route};
+
+/// The number of the tasks that end fetches, in the page's event loop.
+pub const FETCH_TASK: u64 = (1 << 63) + 1;
+
+/// The bytes that the page's memory cache holds (docs/specification.md §11 and D13).
+pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most fetches of a page, from its load on (docs/specification.md §11: 512 requests per navigation).
+pub const MAX_FETCHES: u64 = 512;
+
+/// The most frames that are taken at once without waiting.
+const MAX_CAUGHT: u32 = 4096;
+
+/// The most steps that one answer from the host leads to: a fetch follows at most 20 redirects.
+const MAX_STEPS: usize = 64;
+
+/// What a Request object is beside its request: its headers are its Headers object's.
+#[derive(Clone, Drop)]
+pub struct RequestState {
+    pub request: Request,
+    /// The handle of its Headers.
+    pub headers: u64,
+    pub used: bool,
+    /// Its referrer is the page, which script sees as about:client.
+    from_client: bool,
+    keepalive: bool,
+}
+
+/// What a Response object is beside its response.
+#[derive(Clone, Drop)]
+pub struct ResponseState {
+    pub response: Response,
+    pub headers: u64,
+    pub used: bool,
+}
+
+/// What a fetch is for.
+#[derive(Clone, Copy)]
+pub enum Goal {
+    /// fetch()'s promise.
+    Promise(Value),
+    /// The body of the Response that fetch()'s promise was given.
+    Body,
+    /// The XMLHttpRequest `object`, by its number among the page's event targets.
+    Xhr { object: Value, number: u64 },
+    /// The script that `scripting` knows by this number.
+    Script { number: u64 },
+    /// The entry of the page's module map at this place.
+    Module { entry: usize },
+    /// The load of an element's that `resources` knows by this number.
+    Element { number: u64 },
+}
+
+/// What a task of a fetch's gives its goal.
+#[derive(Drop)]
+enum News {
+    /// The response, its body with it.
+    Whole(Response),
+    /// The response, whose body comes after.
+    Head(Response),
+    /// Bytes of that body.
+    Bytes(Vec<u8>),
+    /// Its end: all of it came, or the network failed.
+    End(bool),
+}
+
+/// A read of a body that is still coming: its promise, what it makes and the type its headers say.
+#[derive(Drop)]
+struct Reader {
+    promise: Value,
+    reading: Reading,
+    mime: Option<MimeType>,
+}
+
+/// How the outcome of an exchange reaches its fetch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// Whole, as it ends.
+    Whole,
+    /// Its head has, and its body does as it comes.
+    Body,
+    /// Its head was all: the rest is dropped.
+    Dropped,
+}
+
+/// An exchange that the line makes for a fetch.
+#[derive(Drop)]
+struct Open {
+    /// Its number on the line, and its fetch's.
+    number: u64,
+    fetch: u64,
+    exchange: Exchange,
+    /// When it began, in seconds since the epoch, and until when it may take, on the monotonic clock in milliseconds.
+    began: u64,
+    until: u64,
+    /// Whether its head was looked at, and how the rest goes.
+    headed: bool,
+    flow: Flow,
+}
+
+#[derive(Drop)]
+struct Fetching {
+    fetcher: Fetcher,
+    goal: Goal,
+    /// Where the script was that asked for it.
+    asked: Option<Shown>,
+    /// What has come of the body of a response that script has, and who waits for all of it.
+    body: Vec<u8>,
+    readers: Vec<Reader>,
+}
+
+/// The page's fetches, its memory cache and its preflight cache.
+#[derive(Drop)]
+pub struct Net {
+    fetches: HashMap<u64, Fetching>,
+    next: u64,
+    /// The exchanges that the host has not taken yet.
+    exchanges: Vec<(u64, Exchange)>,
+    /// Those that the line is making.
+    open: Vec<Open>,
+    news: VecDeque<(u64, News)>,
+    pub cache: Cache,
+    pub preflights: PreflightCache,
+    /// The authentication entries that the page's fetches made, one of an origin.
+    entries: Vec<(Origin, Vec<u8>)>,
+}
+
+impl Net {
+    pub fn new(generation: u64) -> Net {
+        Net {
+            fetches: HashMap::new(),
+            next: 1,
+            exchanges: Vec::new(),
+            open: Vec::new(),
+            news: VecDeque::new(),
+            cache: Cache::new(CACHE_BYTES, generation),
+            preflights: PreflightCache::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// The exchanges to make, each with the number of its fetch, which `received` takes.
+    pub fn take_exchanges(&mut self) -> Vec<(u64, Exchange)> {
+        std::mem::replace(&mut self.exchanges, Vec::new())
+    }
+
+    /// Whether a fetch is under way.
+    pub fn is_busy(&self) -> bool {
+        self.fetches.len() > 0
+    }
+
+    /// The number that the next fetch gets.
+    pub fn next_number(&self) -> u64 {
+        self.next
+    }
+
+    /// Keeps the authentication entry that a fetch made.
+    fn keep_entry(&mut self, made: Option<(Origin, Vec<u8>)>) {
+        if let Some((origin, value)) = made {
+            self.entries.retain(|entry| !entry.0.same(&origin));
+            self.entries.push((origin, value));
+        }
+    }
+
+    /// Whether a fetch has its response, which a task is to give.
+    pub fn has_ended(&self, id: u64) -> bool {
+        for (ended, news) in &self.news {
+            if *ended == id && matches!(news, News::Whole(_) | News::End(_)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for (_, fetching) in &self.fetches {
+            for reader in &fetching.readers {
+                out.push(reader.promise);
+            }
+            match fetching.goal {
+                Goal::Promise(promise) => out.push(promise),
+                Goal::Xhr { object, .. } => out.push(object),
+                Goal::Body | Goal::Script { .. } | Goal::Module { .. } | Goal::Element { .. } => {}
+            }
+        }
+    }
+}
+
+// ---- Fetches as they run
+
+#[unconfined]
+fn seconds(agent: &mut Agent<Window>) -> Completion<u64> {
+    match agent.host.now() {
+        Some(milliseconds) => Ok(if milliseconds < 0 { 0 } else { milliseconds as u64 / 1000 }),
+        None => Err(Abrupt::Defect),
+    }
+}
+
+/// The blob that a blob: URL's entry has now, its bytes and type: what parses such a URL keeps it (URL §4.4, File API §8.3.2).
+pub fn blob_of_url(host: &Window, url: &Url) -> Option<(Vec<u8>, Vec<u8>)> {
+    if url.scheme != b"blob" {
+        return None;
+    }
+    match host.blobs.resolve(url) {
+        Some(blob) => Some((blob.bytes, blob.kind)),
+        None => None,
+    }
+}
+
+/// Starts a fetch of the page's.
+#[unconfined]
+pub fn begin(agent: &mut Agent<Window>, request: Request, goal: Goal) -> Completion<()> {
+    let asked = sources::here(agent);
+    begin_at(agent, request, goal, asked)
+}
+
+/// Starts a fetch that the script at `asked` asked for before.
+#[unconfined]
+pub fn begin_at(agent: &mut Agent<Window>, request: Request, goal: Goal, asked: Option<Shown>) -> Completion<()> {
+    let now = seconds(agent)?;
+    let id = agent.host.net.next;
+    agent.host.net.next = id.saturating_add(1);
+    let mut fetcher = machine(agent, request);
+    if id > MAX_FETCHES {
+        agent.host.net.fetches.insert(id, Fetching { fetcher, goal, asked, body: Vec::new(), readers: Vec::new() });
+        agent.host.net.news.push_back((id, News::Whole(Response::error(Failure::Network))));
+        return end_later(agent);
+    }
+    let net = &mut agent.host.net;
+    let step = fetcher.start(&mut net.cache, &mut net.preflights, now);
+    net.fetches.insert(id, Fetching { fetcher, goal, asked, body: Vec::new(), readers: Vec::new() });
+    advance(agent, id, step, now)
+}
+
+/// The machine of a request of the page's.
+#[unconfined]
+fn machine(agent: &Agent<Window>, request: Request) -> Fetcher {
+    let client = Client {
+        origin: Origin::of(&agent.host.url),
+        csp: agent.host.policies.clone(),
+        generation: agent.host.generation,
+        accept_language: LANGUAGE.to_vec(),
+        referrer_policy: agent.host.referrer_policy,
+        entries: agent.host.net.entries.clone(),
+    };
+    Fetcher::new(request, client)
+}
+
+/// Queues the task that ends a fetch.
+#[unconfined]
+fn end_later(agent: &mut Agent<Window>) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    agent.host.events.queue(FETCH_TASK, now);
+    Ok(())
+}
+
+/// Does what a fetch asks for until the host is to answer or it has ended.
+#[unconfined]
+fn advance(agent: &mut Agent<Window>, id: u64, first: Step, now: u64) -> Completion<()> {
+    let mut step = first;
+    for _ in 0..MAX_STEPS {
+        take_findings(agent, id);
+        match step {
+            Step::Send(exchange) => {
+                // It goes at once, though the script that asked for it runs on, unless others wait for room before it.
+                let waits = agent.host.net.exchanges.len() > 0 || agent.host.line.is_none();
+                if waits || !send(agent, id, &exchange)? {
+                    agent.host.net.exchanges.push((id, exchange));
+                }
+                return Ok(());
+            }
+            Step::Done(response) => {
+                let net = &mut agent.host.net;
+                let early = net.fetches.get(&id).map_or(false, |fetching| fetching.fetcher.early);
+                net.news.push_back((id, if early && !response.is_error() { News::Head(response) } else { News::Whole(response) }));
+                return end_later(agent);
+            }
+            Step::Blob(url) => {
+                let entry = match agent.host.blobs.resolve(&url) {
+                    Some(blob) => Some((blob.bytes, blob.kind)),
+                    None => None,
+                };
+                let net = &mut agent.host.net;
+                let Some(fetching) = net.fetches.get_mut(&id) else { return Ok(()) };
+                step = fetching.fetcher.blob(&mut net.cache, &mut net.preflights, now, entry);
+            }
+        }
+    }
+    Err(Abrupt::Defect)
+}
+
+/// Whether the page's policies refuse a request that needs no fetch, as the page has what it asks for; its violations are reported.
+#[unconfined]
+pub fn is_refused(agent: &mut Agent<Window>, request: Request) -> bool {
+    let url = request.current_url().clone();
+    let effective = effective_directive(request.destination).unwrap_or(b"");
+    let asked = request.csp_request();
+    let mut found = csp::report_request(&agent.host.policies, &asked).violations;
+    let verdict = csp::should_block_request(&agent.host.policies, &asked);
+    found.extend_from_slice(&verdict.violations);
+    let place = sources::here(agent);
+    agent.host.note(&found, effective, Resource::Url(url), &[], None, place);
+    if verdict.blocked {
+        agent.host.log_error(b"The page's Content Security Policy blocks a module that was loaded before");
+    }
+    verdict.blocked
+}
+
+/// Runs a fetch of the page's to its end while its script waits (a synchronous XMLHttpRequest), over the host's line. No
+/// task and no other script runs meanwhile.
+#[unconfined]
+pub fn run_now(agent: &mut Agent<Window>, request: Request) -> Completion<Response> {
+    let now = seconds(agent)?;
+    let id = agent.host.net.next;
+    agent.host.net.next = id.saturating_add(1);
+    if id > MAX_FETCHES {
+        return Ok(Response::error(Failure::Network));
+    }
+    let mut fetcher = machine(agent, request);
+    let net = &mut agent.host.net;
+    let mut step = fetcher.start(&mut net.cache, &mut net.preflights, now);
+    for _ in 0..MAX_STEPS {
+        let (found, effective, url) = found_by(&mut fetcher);
+        let place = sources::here(agent);
+        agent.host.note(&found, effective, Resource::Url(url), &[], None, place);
+        match step {
+            Step::Done(response) => return Ok(response),
+            Step::Send(exchange) => {
+                let before = seconds(agent)?;
+                let outcome = exchange_now(agent, &exchange, before);
+                let after = seconds(agent)?;
+                let net = &mut agent.host.net;
+                step = fetcher.received(&mut net.cache, &mut net.preflights, outcome, before, after);
+                let made = fetcher.entry.take();
+                net.keep_entry(made);
+            }
+            Step::Blob(url) => {
+                let entry = match agent.host.blobs.resolve(&url) {
+                    Some(blob) => Some((blob.bytes, blob.kind)),
+                    None => None,
+                };
+                let net = &mut agent.host.net;
+                step = fetcher.blob(&mut net.cache, &mut net.preflights, now, entry);
+            }
+        }
+    }
+    Err(Abrupt::Defect)
+}
+
+/// The addresses that the URL's host may be reached at: a literal address that is permitted, or a name's that the host
+/// of the page lets it reach.
+fn addresses(line: &Line, url: &Url) -> Option<Vec<Vec<u8>>> {
+    match route::route(url)? {
+        Route::Literal(address) => match &url.host {
+            Some(host) => route::permitted(host, &[address]),
+            None => None,
+        },
+        Route::Resolve(name) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(line.address(&name)?);
+            Some(out)
+        }
+    }
+}
+
+fn transport_destination(destination: Destination) -> transport::exchange::Destination {
+    match destination {
+        Destination::Document => transport::exchange::Destination::Document,
+        Destination::Script => transport::exchange::Destination::Script,
+        Destination::Style => transport::exchange::Destination::Style,
+        Destination::Image => transport::exchange::Destination::Image,
+        Destination::Font => transport::exchange::Destination::Font,
+        _ => transport::exchange::Destination::Fetch,
+    }
+}
+
+/// What the line is asked for an exchange: the page's cookies go with one that includes credentials. None if the page may
+/// not reach the URL's host.
+#[unconfined]
+fn asked(agent: &mut Agent<Window>, exchange: &Exchange, now: u64) -> Option<Fetch> {
+    let page = agent.host.url.clone();
+    let source_origin = page.origin()?;
+    let clock = now_ms()?;
+    let context = context(&page, exchange);
+    // Headers of one name go as one, their values in order (RFC 9110 §5.3).
+    let mut combined = List::new();
+    for (name, value) in &exchange.headers.headers {
+        combined.combine(name, value);
+    }
+    let mut headers: Vec<Header> = Vec::new();
+    for (name, value) in combined.headers {
+        headers.push(Header { name, value });
+    }
+    if exchange.credentials {
+        let cookies = agent.host.jar.header(&exchange.url, now, context);
+        if cookies.len() > 0 {
+            headers.push(Header { name: b"Cookie".to_vec(), value: cookies });
+        }
+    }
+    // What the URL says of who asks goes as Authorization, when it does.
+    let mut address = exchange.url.clone();
+    address.username = Vec::new();
+    address.password = Vec::new();
+    let line = agent.host.line.as_ref()?;
+    Some(Fetch {
+        source_origin,
+        url: address.serialize(false),
+        method: exchange.method.clone(),
+        headers,
+        body: exchange.body.clone(),
+        destination: transport_destination(exchange.destination),
+        redirect_count: exchange.redirect_count,
+        deadline_ms: clock.saturating_add(line.patience),
+        addresses: addresses(line, &exchange.url)?,
+        max_body: transport::exchange::MAX_BODY_BYTES,
+    })
+}
+
+/// How the page's cookies see an exchange.
+fn context(page: &Url, exchange: &Exchange) -> Context {
+    Context { http: true, same_site: same_site(page, &exchange.url), top_level: false, safe_method: exchange.method.is_safe() }
+}
+
+/// The outcome of an exchange as its fetch takes it; the page keeps its cookies.
+fn outcome_of(host: &mut Window, exchange: &Exchange, ended: Ended, now: u64) -> Outcome {
+    let Ok((head, body)) = ended else { return Outcome::Failed };
+    let context = context(&host.url, exchange);
+    let mut list = List::new();
+    for header in &head.headers {
+        if exchange.credentials && header.name.eq_ignore_ascii_case(b"set-cookie") {
+            host.jar.set(&exchange.url, &header.value, now, context);
+        }
+        list.append(&header.name, &header.value);
+    }
+    Outcome::Response { status: head.status, status_text: head.status_text, headers: list, body }
+}
+
+/// Makes an exchange over the host's line and waits for it, for at most the line's patience.
+#[unconfined]
+fn exchange_now(agent: &mut Agent<Window>, exchange: &Exchange, now: u64) -> Outcome {
+    let Some(request) = asked(agent, exchange, now) else { return Outcome::Failed };
+    let ended = match &mut agent.host.line {
+        Some(line) => line.exchange(&request),
+        None => return Outcome::Failed,
+    };
+    outcome_of(&mut agent.host, exchange, ended, now)
+}
+
+/// Whether an exchange of the page's waits for the network, or to be sent.
+pub fn is_waiting(net: &Net) -> bool {
+    net.exchanges.len() > 0 || net.open.len() > 0
+}
+
+/// Sends an exchange over the host's line, if there is room for it beside the one that script may wait on: whether it went.
+#[unconfined]
+fn send(agent: &mut Agent<Window>, fetch: u64, exchange: &Exchange) -> Completion<bool> {
+    let patience = match &agent.host.line {
+        Some(line) => if line.has_room(1) { line.patience } else { return Ok(false) },
+        None => return Ok(false),
+    };
+    let began = seconds(agent)?;
+    let Some(request) = asked(agent, exchange, began) else { return Ok(false) };
+    let number = match &mut agent.host.line {
+        Some(line) => match line.start(&request) {
+            Ok(number) => number,
+            Err(_) => return Ok(false),
+        },
+        None => return Ok(false),
+    };
+    let Some(now) = now_ms() else { return Err(Abrupt::Defect) };
+    agent.host.net.open.push(Open { number, fetch, exchange: exchange.clone(), began, until: now.saturating_add(patience), headed: false, flow: Flow::Whole });
+    Ok(true)
+}
+
+/// Makes the page's exchanges over its host's line: sends those there is room for, and gives each fetch its outcome as it
+/// comes, waiting for one for at most this many milliseconds. One place is left for script to wait on.
+#[unconfined]
+pub fn drive(agent: &mut Agent<Window>, longest: u64) -> Completion<()> {
+    for _ in 0..MAX_OPEN {
+        let has_room = match &agent.host.line {
+            Some(line) => line.has_room(1),
+            None => true,
+        };
+        if !has_room || agent.host.net.exchanges.len() == 0 {
+            break;
+        }
+        let (fetch, exchange) = agent.host.net.exchanges.remove(0);
+        if !send(agent, fetch, &exchange)? {
+            let now = seconds(agent)?;
+            received(agent, fetch, Outcome::Failed, now, now)?;
+        }
+    }
+    let Some(now) = now_ms() else { return Err(Abrupt::Defect) };
+    // What waits for room hears of it from the exchanges that end, those of others among them.
+    if agent.host.net.open.len() > 0 || agent.host.net.exchanges.len() > 0 {
+        if let Some(line) = &mut agent.host.line {
+            line.pump(now.saturating_add(longest));
+        }
+    }
+    let Some(after) = now_ms() else { return Err(Abrupt::Defect) };
+    let clock = seconds(agent)?;
+    let open = std::mem::replace(&mut agent.host.net.open, Vec::new());
+    for given in open {
+        let mut given = given;
+        if !given.headed {
+            head_came(agent, &mut given, clock)?;
+        }
+        if given.flow == Flow::Body {
+            let bytes = match &mut agent.host.line {
+                Some(line) => line.take_bytes(given.number),
+                None => Vec::new(),
+            };
+            body_received(agent, given.fetch, bytes)?;
+        }
+        let ended = match &mut agent.host.line {
+            Some(line) => match line.take(given.number) {
+                Some(ended) => Some(ended),
+                None => if after >= given.until {
+                    line.abandon(given.number);
+                    Some(Err(line::Failure::Timeout))
+                } else {
+                    None
+                },
+            },
+            None => Some(Err(line::Failure::Network)),
+        };
+        match ended {
+            Some(ended) => match given.flow {
+                Flow::Whole => {
+                    let outcome = outcome_of(&mut agent.host, &given.exchange, ended, clock);
+                    received(agent, given.fetch, outcome, given.began, clock)?;
+                }
+                Flow::Body => match ended {
+                    Ok((_, rest)) => {
+                        body_received(agent, given.fetch, rest)?;
+                        body_finished(agent, given.fetch, true)?;
+                    }
+                    Err(_) => body_finished(agent, given.fetch, false)?,
+                },
+                Flow::Dropped => {}
+            },
+            None => agent.host.net.open.push(given),
+        }
+    }
+    Ok(())
+}
+
+/// Takes everything that the line has brought already, waiting for nothing.
+#[unconfined]
+pub fn catch_up(agent: &mut Agent<Window>) -> Completion<()> {
+    let Some(now) = now_ms() else { return Err(Abrupt::Defect) };
+    if let Some(line) = &mut agent.host.line {
+        for _ in 0..MAX_CAUGHT {
+            if !line.pump(now) {
+                break;
+            }
+        }
+    }
+    drive(agent, 0)
+}
+
+/// Ends a fetch whose response nothing waits for any more.
+#[unconfined]
+pub fn terminate(agent: &mut Agent<Window>, id: u64) {
+    let net = &mut agent.host.net;
+    net.fetches.remove(&id);
+    net.exchanges.retain(|given| given.0 != id);
+    give_up(agent, Some(id));
+}
+
+/// Gives up the exchanges that the line is making for this fetch, or for every one.
+#[unconfined]
+fn give_up(agent: &mut Agent<Window>, of: Option<u64>) {
+    let open = std::mem::replace(&mut agent.host.net.open, Vec::new());
+    for given in open {
+        if of.is_some() && of != Some(given.fetch) {
+            agent.host.net.open.push(given);
+        } else if let Some(line) = &mut agent.host.line {
+            line.abandon(given.number);
+        }
+    }
+}
+
+/// Ends every fetch of the page's, each in a task of its own that finds the network to have failed.
+#[unconfined]
+pub fn stop(agent: &mut Agent<Window>) -> Completion<()> {
+    let net = &mut agent.host.net;
+    net.exchanges.clear();
+    net.news.clear();
+    give_up(agent, None);
+    let net = &agent.host.net;
+    let mut ending: Vec<(u64, bool)> = Vec::new();
+    for (&id, fetching) in &net.fetches {
+        // What has its response already is told that the body ends.
+        ending.push((id, matches!(fetching.goal, Goal::Body | Goal::Xhr { .. })));
+    }
+    ending.sort();
+    for &(id, is_told) in &ending {
+        tell(agent, id, if is_told { News::End(false) } else { News::Whole(Response::error(Failure::Network)) })?;
+    }
+    Ok(())
+}
+
+/// Queues news of a fetch, if it is still under way.
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, id: u64, news: News) -> Completion<()> {
+    if !agent.host.net.fetches.contains_key(&id) {
+        return Ok(());
+    }
+    agent.host.net.news.push_back((id, news));
+    end_later(agent)
+}
+
+/// Gives a fetch the head of its exchange's response, if it has come and is enough for it: a script's fetch goes on with it, and so
+/// does any preflight.
+#[unconfined]
+fn head_came(agent: &mut Agent<Window>, given: &mut Open, now: u64) -> Completion<()> {
+    let head = match &agent.host.line {
+        Some(line) => line.head(given.number).cloned(),
+        None => None,
+    };
+    let Some(head) = head else { return Ok(()) };
+    given.headed = true;
+    if takes_head(agent, given.fetch, head.status, &head.headers) {
+        let outcome = outcome_of(&mut agent.host, &given.exchange, Ok((head, Vec::new())), now);
+        given.flow = if head_received(agent, given.fetch, outcome, given.began, now)? { Flow::Body } else { Flow::Dropped };
+    }
+    Ok(())
+}
+
+/// Whether a fetch goes on with the head of a response alone.
+pub fn takes_head(agent: &Agent<Window>, id: u64, status: u16, headers: &[Header]) -> bool {
+    match agent.host.net.fetches.get(&id) {
+        Some(fetching) => fetching.fetcher.takes_head(status, headers)
+            && (fetching.fetcher.is_preflighting() || matches!(fetching.goal, Goal::Promise(_) | Goal::Xhr { .. })),
+        None => false,
+    }
+}
+
+/// The head of a response for a fetch that `takes_head`, in `outcome` with an empty body: whether its body is wanted, which
+/// `body_received` and `body_finished` give.
+#[unconfined]
+pub fn head_received(agent: &mut Agent<Window>, id: u64, outcome: Outcome, request_time: u64, response_time: u64) -> Completion<bool> {
+    let net = &mut agent.host.net;
+    let Some(fetching) = net.fetches.get_mut(&id) else { return Ok(false) };
+    let step = fetching.fetcher.head(&mut net.cache, &mut net.preflights, outcome, request_time, response_time);
+    let goes_on = match &step {
+        Step::Done(response) => fetching.fetcher.early && !response.is_error(),
+        _ => false,
+    };
+    advance(agent, id, step, response_time)?;
+    Ok(goes_on)
+}
+
+/// Bytes of the body of a response whose head was given.
+#[unconfined]
+pub fn body_received(agent: &mut Agent<Window>, id: u64, bytes: Vec<u8>) -> Completion<()> {
+    if bytes.len() == 0 { Ok(()) } else { tell(agent, id, News::Bytes(bytes)) }
+}
+
+/// The end of that body: all of it came, or the network failed.
+#[unconfined]
+pub fn body_finished(agent: &mut Agent<Window>, id: u64, whole: bool) -> Completion<()> {
+    tell(agent, id, News::End(whole))
+}
+
+/// Takes from a fetch what it found since: the violations of its checks, and the authentication entry that a server took.
+#[unconfined]
+fn take_findings(agent: &mut Agent<Window>, id: u64) {
+    let Some(fetching) = agent.host.net.fetches.get_mut(&id) else { return };
+    let made = fetching.fetcher.entry.take();
+    let (found, effective, url) = found_by(&mut fetching.fetcher);
+    let place = fetching.asked.clone();
+    agent.host.net.keep_entry(made);
+    agent.host.note(&found, effective, Resource::Url(url), &[], None, place);
+}
+
+/// Takes the violations of a fetch, with its effective directive and the URL it was made for.
+fn found_by(fetcher: &mut Fetcher) -> (Vec<Violation>, &'static [u8], Url) {
+    let found = std::mem::replace(&mut fetcher.violations, Vec::new());
+    let url = match fetcher.request.earlier.first() {
+        Some(first) => first.clone(),
+        None => fetcher.request.url.clone(),
+    };
+    (found, effective_directive(fetcher.request.destination).unwrap_or(b"connect-src"), url)
+}
+
+/// The outcome of an exchange, which the host made between these times, in seconds since the epoch.
+#[unconfined]
+pub fn received(agent: &mut Agent<Window>, id: u64, outcome: Outcome, request_time: u64, response_time: u64) -> Completion<()> {
+    let net = &mut agent.host.net;
+    let Some(fetching) = net.fetches.get_mut(&id) else { return Ok(()) };
+    let step = fetching.fetcher.received(&mut net.cache, &mut net.preflights, outcome, request_time, response_time);
+    advance(agent, id, step, response_time)
+}
+
+/// Ends the fetch whose task it is: its goal gets the response.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let Some((id, news)) = agent.host.net.news.pop_front() else { return Err(Abrupt::Defect) };
+    let response = match news {
+        News::Whole(response) => response,
+        News::Head(response) => return response_came(agent, id, response, budget),
+        News::Bytes(bytes) => return bytes_came(agent, id, bytes, budget),
+        News::End(whole) => return body_ended(agent, id, whole, budget),
+    };
+    let Some(fetching) = agent.host.net.fetches.remove(&id) else { return Ok(()) };
+    match fetching.goal {
+        Goal::Body => Err(Abrupt::Defect),
+        Goal::Promise(promise) => {
+            agent.roots.push(promise);
+            let settled = settle(agent, promise, response);
+            agent.roots.pop();
+            settled
+        }
+        Goal::Xhr { object, number } => {
+            agent.roots.push(object);
+            let ended = xhr_api::finish(agent, number, id, response, budget);
+            agent.roots.pop();
+            ended
+        }
+        Goal::Script { number } => scripting::loaded(agent, number, &response, budget),
+        Goal::Module { entry } => modules::arrived(agent, entry, &response, budget),
+        Goal::Element { number } => resources::arrived(agent, number, &response, budget),
+    }
+}
+
+/// Gives a fetch's goal its response, whose body comes after.
+#[unconfined]
+fn response_came(agent: &mut Agent<Window>, id: u64, given: Response, budget: u32) -> Completion<()> {
+    let mut response = given;
+    let Some(fetching) = agent.host.net.fetches.get_mut(&id) else { return Ok(()) };
+    match fetching.goal {
+        Goal::Promise(promise) => {
+            fetching.goal = Goal::Body;
+            response.arriving = Some(id);
+            agent.roots.push(promise);
+            let settled = settle(agent, promise, response);
+            agent.roots.pop();
+            settled
+        }
+        Goal::Xhr { object, number } => {
+            agent.roots.push(object);
+            let ended = xhr_api::response_came(agent, number, id, &response, budget);
+            agent.roots.pop();
+            ended
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// Bytes of a response's body, whose head a fetch's goal has.
+#[unconfined]
+fn bytes_came(agent: &mut Agent<Window>, id: u64, bytes: Vec<u8>, budget: u32) -> Completion<()> {
+    let Some(fetching) = agent.host.net.fetches.get_mut(&id) else { return Ok(()) };
+    fetching.body.extend_from_slice(&bytes);
+    match fetching.goal {
+        Goal::Xhr { object, number } => {
+            agent.roots.push(object);
+            let ended = xhr_api::bytes_came(agent, number, id, &bytes, budget);
+            agent.roots.pop();
+            ended
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The end of a response's body: the cache stores it, and what waited for all of it goes on.
+#[unconfined]
+fn body_ended(agent: &mut Agent<Window>, id: u64, whole: bool, budget: u32) -> Completion<()> {
+    let net = &mut agent.host.net;
+    let Some(ended) = net.fetches.remove(&id) else { return Ok(()) };
+    let mut fetching = ended;
+    if whole {
+        fetching.fetcher.body_came(&mut net.cache, &fetching.body);
+    }
+    if let Goal::Xhr { object, number } = fetching.goal {
+        agent.roots.push(object);
+        let ended = xhr_api::body_ended(agent, number, id, whole, budget);
+        agent.roots.pop();
+        return ended;
+    }
+    agent.host.things.body_came(id, if whole { Some(&fetching.body) } else { None });
+    let base = agent.roots.len();
+    for reader in &fetching.readers {
+        agent.roots.push(reader.promise);
+    }
+    let settled = settle_readers(agent, &fetching.readers, if whole { Some(&fetching.body) } else { None }, budget);
+    agent.roots.truncate(base);
+    settled
+}
+
+/// Settles the promises of what waited for a body.
+#[unconfined]
+fn settle_readers(agent: &mut Agent<Window>, readers: &[Reader], body: Option<&[u8]>, budget: u32) -> Completion<()> {
+    for reader in readers {
+        let made = match body {
+            Some(bytes) => read(agent, bytes, reader.reading, reader.mime.as_ref(), budget),
+            None => Err(broken(agent)),
+        };
+        match made {
+            Ok(value) => {
+                agent.roots.push(value);
+                let settled = agent.settle(reader.promise, value, false);
+                agent.roots.pop();
+                settled?;
+            }
+            Err(Abrupt::Throw(error)) => agent.settle(reader.promise, error, true)?,
+            Err(abrupt) => return Err(abrupt),
+        }
+    }
+    Ok(())
+}
+
+/// What reading a body throws whose rest the network did not bring.
+#[unconfined]
+fn broken(agent: &mut Agent<Window>) -> Abrupt {
+    agent.type_error(b"The network failed before the body had come whole")
+}
+
+/// Settles fetch()'s promise: a TypeError for a network error, or the Response.
+#[unconfined]
+fn settle(agent: &mut Agent<Window>, promise: Value, response: Response) -> Completion<()> {
+    if let Some(failure) = response.failure {
+        let Abrupt::Throw(error) = agent.type_error(failure.message()) else { return Err(Abrupt::Heap) };
+        return agent.settle(promise, error, true);
+    }
+    let object = response_object(agent, response, Guard::Immutable, None)?;
+    agent.settle(promise, object, false)
+}
+
+// ---- Bodies
+
+/// The FormData or URLSearchParams that a value is, as what a body is made from.
+#[unconfined]
+fn thing_init(agent: &Agent<Window>, value: Value) -> Option<Init> {
+    let (class, handle) = collections::platform(agent, value)?;
+    if class != I_FORM_DATA as u32 && class != I_URL_SEARCH_PARAMS as u32 {
+        return None;
+    }
+    match agent.host.things.thing(handle) {
+        Some(Thing::Form(form)) => Some(Init::Form(FormData { entries: form.entries.clone() })),
+        Some(Thing::Params(params, _)) => Some(Init::SearchParams(params.list.clone())),
+        _ => None,
+    }
+}
+
+/// Whether a body is made from what the object is, and not from its text.
+#[unconfined]
+pub fn is_body_object(agent: &Agent<Window>, value: Value) -> Completion<bool> {
+    Ok(blob_of(agent, value).is_some() || thing_init(agent, value).is_some() || agent.bytes_of(value)?.is_some())
+}
+
+/// "Extract a body" of a BodyInit (§5.2).
+#[unconfined]
+pub fn extracted(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Extracted> {
+    let init = if let Some((blob, _)) = blob_of(agent, value) {
+        Init::Blob(blob)
+    } else if let Some(init) = thing_init(agent, value) {
+        init
+    } else if let Some(bytes) = agent.bytes_of(value)? {
+        Init::Bytes(bytes)
+    } else {
+        Init::Text(text(agent, value, budget)?)
+    };
+    let mut boundary: Vec<u8> = Vec::new();
+    boundary.extend_from_slice(b"----FlintFormBoundary");
+    boundary.extend_from_slice(&random_uuid(agent)?);
+    let made = body::extract(&init, &boundary);
+    agent.charge_text(made.bytes.len() as u64)?;
+    Ok(made)
+}
+
+/// What a body is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    ArrayBuffer,
+    Blob,
+    Bytes,
+    FormData,
+    Json,
+    Text,
+}
+
+/// "Consume body" (§5.3): a promise of it. A body that was read is not read again.
+#[unconfined]
+fn consume(agent: &mut Agent<Window>, handle: u64, reading: Reading, budget: u32) -> Completion<Value> {
+    let (given, headers, used, arriving, is_broken) = match agent.host.things.thing(handle) {
+        Some(Thing::Request(state)) => (state.request.body.clone(), state.headers, state.used, None, false),
+        Some(Thing::Response(state)) => {
+            let response = &state.response;
+            let body = response.visible_body().cloned();
+            let has_body = body.is_some();
+            (body, state.headers, state.used, if has_body { response.arriving } else { None }, has_body && response.broken)
+        }
+        _ => return Err(Abrupt::Defect),
+    };
+    if used {
+        return Err(agent.type_error(b"The body was read already"));
+    }
+    let bytes = match given {
+        Some(bytes) => {
+            agent.host.things.use_body(handle);
+            bytes
+        }
+        None => Vec::new(),
+    };
+    let mime = extract_mime_type(&headers_of(agent, headers));
+    if is_broken {
+        return Err(broken(agent));
+    }
+    if let Some(fetch) = arriving {
+        let promise = agent.new_promise()?;
+        let Some(fetching) = agent.host.net.fetches.get_mut(&fetch) else { return Err(Abrupt::Defect) };
+        fetching.readers.push(Reader { promise, reading, mime });
+        return Ok(promise);
+    }
+    let value = read(agent, &bytes, reading, mime.as_ref(), budget)?;
+    fulfilled(agent, value)
+}
+
+/// What a body's bytes are read as, `mime` being the type that its headers say.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, bytes: &[u8], reading: Reading, mime: Option<&MimeType>, budget: u32) -> Completion<Value> {
+    agent.charge_text(bytes.len() as u64)?;
+    let value = match reading {
+        Reading::ArrayBuffer => agent.new_byte_buffer(bytes)?,
+        Reading::Bytes => agent.new_byte_array(bytes)?,
+        Reading::Text => agent.string(&body::utf8_decode(bytes))?,
+        Reading::Blob => {
+            let kind = match mime {
+                Some(mime) => mime.serialize(),
+                None => Vec::new(),
+            };
+            blob_object(agent, Blob { bytes: bytes.to_vec(), kind }, budget)?
+        }
+        Reading::Json => {
+            let source = agent.string(&body::utf8_decode(bytes))?;
+            agent.call_json(JsonFn::Parse, &[source], budget)?
+        }
+        Reading::FormData => {
+            let Some(now) = agent.host.now() else { return Err(Abrupt::Defect) };
+            match body::form_data_of(bytes, mime, now) {
+                Some(form) => {
+                    let prototype = agent.host.interfaces.prototype(I_FORM_DATA);
+                    let (_, object) = add(agent, I_FORM_DATA as u32, prototype, Thing::Form(form), Value::Undefined)?;
+                    object
+                }
+                None => return Err(agent.type_error(b"The body is no form data")),
+            }
+        }
+    };
+    Ok(value)
+}
+
+/// The header list of the Headers `handle`.
+#[unconfined]
+fn headers_of(agent: &Agent<Window>, handle: u64) -> List {
+    match agent.host.things.thing(handle) {
+        Some(Thing::Headers(headers)) => headers.list.clone(),
+        _ => List::new(),
+    }
+}
+
+// ---- Objects
+
+/// A new Headers object of a list with this guard: its handle and itself.
+#[unconfined]
+fn headers_object(agent: &mut Agent<Window>, list: List, guard: Guard) -> Completion<(u64, Value)> {
+    let prototype = agent.host.interfaces.prototype(I_HEADERS);
+    add(agent, I_HEADERS as u32, prototype, Thing::Headers(Headers { list, guard }), Value::Undefined)
+}
+
+/// The object of a response, whose Headers have this guard.
+#[unconfined]
+fn response_object(agent: &mut Agent<Window>, response: Response, guard: Guard, prototype: Option<Value>) -> Completion<Value> {
+    let (handle, headers) = headers_object(agent, response.visible_headers(), guard)?;
+    agent.roots.push(headers);
+    let above = match prototype {
+        Some(given) => given,
+        None => agent.host.interfaces.prototype(I_RESPONSE),
+    };
+    let made = add(agent, I_RESPONSE as u32, above, Thing::Response(ResponseState { response, headers: handle, used: false }), headers);
+    agent.roots.pop();
+    Ok(made?.1)
+}
+
+/// The object of a request, whose Headers are those its state's request has.
+#[unconfined]
+fn request_object(agent: &mut Agent<Window>, state: RequestState, prototype: Option<Value>) -> Completion<Value> {
+    let guard = if state.request.mode == Mode::NoCors { Guard::RequestNoCors } else { Guard::Request };
+    let (handle, headers) = headers_object(agent, state.request.headers.clone(), guard)?;
+    agent.roots.push(headers);
+    let above = match prototype {
+        Some(given) => given,
+        None => agent.host.interfaces.prototype(I_REQUEST),
+    };
+    let mut held = state;
+    held.headers = handle;
+    let made = add(agent, I_REQUEST as u32, above, Thing::Request(held), headers);
+    agent.roots.pop();
+    Ok(made?.1)
+}
+
+/// What a constructor's check throws.
+#[unconfined]
+fn thrown(agent: &mut Agent<Window>, why: Thrown, message: &[u8]) -> Abrupt {
+    match why {
+        Thrown::TypeError => agent.type_error(message),
+        Thrown::RangeError => agent.error(ErrorKind::Range, message),
+    }
+}
+
+/// A dictionary argument.
+#[unconfined]
+fn dictionary(agent: &mut Agent<Window>, value: Value) -> Completion<Value> {
+    match value {
+        Value::Undefined | Value::Null | Value::Object(_) => Ok(value),
+        _ => Err(agent.type_error(b"The options are no object")),
+    }
+}
+
+/// An enumeration member of a dictionary, as UTF-8; None if it is not there.
+#[unconfined]
+fn word(agent: &mut Agent<Window>, dictionary: Value, name: &[u8], budget: u32) -> Completion<Option<Vec<u8>>> {
+    match member_value(agent, dictionary, name, budget)? {
+        Value::Undefined => Ok(None),
+        given => Ok(Some(units::utf8(&text(agent, given, budget)?))),
+    }
+}
+
+fn mode_of(word: &[u8]) -> Option<Mode> {
+    match word {
+        b"navigate" => Some(Mode::Navigate),
+        b"same-origin" => Some(Mode::SameOrigin),
+        b"no-cors" => Some(Mode::NoCors),
+        b"cors" => Some(Mode::Cors),
+        _ => None,
+    }
+}
+
+fn credentials_of(word: &[u8]) -> Option<Credentials> {
+    match word {
+        b"omit" => Some(Credentials::Omit),
+        b"same-origin" => Some(Credentials::SameOrigin),
+        b"include" => Some(Credentials::Include),
+        _ => None,
+    }
+}
+
+fn cache_of(word: &[u8]) -> Option<CacheMode> {
+    match word {
+        b"default" => Some(CacheMode::Default),
+        b"no-store" => Some(CacheMode::NoStore),
+        b"reload" => Some(CacheMode::Reload),
+        b"no-cache" => Some(CacheMode::NoCache),
+        b"force-cache" => Some(CacheMode::ForceCache),
+        b"only-if-cached" => Some(CacheMode::OnlyIfCached),
+        _ => None,
+    }
+}
+
+fn redirect_of(word: &[u8]) -> Option<RedirectMode> {
+    match word {
+        b"follow" => Some(RedirectMode::Follow),
+        b"error" => Some(RedirectMode::Error),
+        b"manual" => Some(RedirectMode::Manual),
+        _ => None,
+    }
+}
+
+/// What RequestInit gave, its members converted in order.
+#[derive(Drop)]
+struct Given {
+    body: Value,
+    cache: Option<Vec<u8>>,
+    credentials: Option<Vec<u8>>,
+    headers: Value,
+    integrity: Option<Vec<u16>>,
+    keepalive: Option<bool>,
+    method: Option<Vec<u8>>,
+    mode: Option<Vec<u8>>,
+    redirect: Option<Vec<u8>>,
+    referrer: Option<Vec<u8>>,
+    referrer_policy: Option<Vec<u8>>,
+}
+
+/// Reads a RequestInit; its body and headers are rooted until the caller lets go.
+#[unconfined]
+fn request_init(agent: &mut Agent<Window>, init: Value, budget: u32) -> Completion<Given> {
+    let body = member_value(agent, init, b"body", budget)?;
+    agent.roots.push(body);
+    let cache = word(agent, init, b"cache", budget)?;
+    let credentials = word(agent, init, b"credentials", budget)?;
+    let headers = member_value(agent, init, b"headers", budget)?;
+    agent.roots.push(headers);
+    let integrity = match member_value(agent, init, b"integrity", budget)? {
+        Value::Undefined => None,
+        given => Some(text(agent, given, budget)?),
+    };
+    let keepalive = match member_value(agent, init, b"keepalive", budget)? {
+        Value::Undefined => None,
+        given => Some(to_boolean(&agent.heap, given)),
+    };
+    let method = match member_value(agent, init, b"method", budget)? {
+        Value::Undefined => None,
+        given => Some(byte_string(agent, given, budget)?),
+    };
+    let mode = word(agent, init, b"mode", budget)?;
+    let redirect = word(agent, init, b"redirect", budget)?;
+    let referrer = word(agent, init, b"referrer", budget)?;
+    let referrer_policy = word(agent, init, b"referrerPolicy", budget)?;
+    let window = member_value(agent, init, b"window", budget)?;
+    if window != Value::Undefined && window != Value::Null {
+        return Err(agent.type_error(b"A request's window can only be null"));
+    }
+    Ok(Given { body, cache, credentials, headers, integrity, keepalive, method, mode, redirect, referrer, referrer_policy })
+}
+
+impl Given {
+    fn is_empty(&self) -> bool {
+        self.body == Value::Undefined && self.cache.is_none() && self.credentials.is_none() && self.headers == Value::Undefined
+            && self.integrity.is_none() && self.keepalive.is_none() && self.method.is_none() && self.mode.is_none()
+            && self.redirect.is_none() && self.referrer.is_none()
+            && self.referrer_policy.is_none()
+    }
+}
+
+/// The Request that a value is: its handle and state.
+#[unconfined]
+fn request_of(agent: &Agent<Window>, value: Value) -> Option<(u64, RequestState)> {
+    let (class, handle) = agent.platform_object(value)?;
+    if class != I_REQUEST as u32 {
+        return None;
+    }
+    match agent.host.things.thing(handle) {
+        Some(Thing::Request(state)) => {
+            let mut state = state.clone();
+            state.request.headers = headers_of(agent, state.headers);
+            Some((handle, state))
+        }
+        _ => None,
+    }
+}
+
+/// `new Request(input, init)` (§5.4); what it reads is rooted until the caller lets go.
+#[unconfined]
+fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<RequestState> {
+    let input = argument(arguments, 0);
+    let known = request_of(agent, input);
+    let document = agent.host.nodes.document;
+    let base = base_url(agent, document)?;
+    let origin = Origin::of(&agent.host.url);
+    let mut source: Option<u64> = None;
+    let mut state = match known {
+        Some((handle, state)) => {
+            source = Some(handle);
+            state
+        }
+        None => {
+            let written = units::utf8(&text(agent, input, budget)?);
+            let url = match construct::request_url(&written, &base) {
+                Ok(url) => url,
+                Err(why) => return Err(thrown(agent, why, b"The URL does not parse, or has credentials")),
+            };
+            let blob = blob_of_url(&agent.host, &url);
+            let mut request = Request::new(url, origin.clone());
+            request.blob = blob;
+            request.mode = Mode::Cors;
+            request.referrer = Referrer::Url(agent.host.url.clone());
+            RequestState { request, headers: 0, used: false, from_client: true, keepalive: false }
+        }
+    };
+    let options = dictionary(agent, argument(arguments, 1))?;
+    let given = request_init(agent, options, budget)?;
+    state.request.origin = origin.clone();
+    state.request.destination = Destination::Empty;
+    state.request.unsafe_request = true;
+    if !given.is_empty() {
+        if state.request.mode == Mode::Navigate {
+            state.request.mode = Mode::SameOrigin;
+        }
+        state.from_client = true;
+        state.request.referrer = Referrer::Url(agent.host.url.clone());
+        state.request.referrer_policy = Policy::Empty;
+    }
+    if let Some(written) = &given.referrer {
+        match construct::referrer(written, &base, &origin) {
+            Ok(ReferrerInit::NoReferrer) => {
+                state.from_client = false;
+                state.request.referrer = Referrer::NoReferrer;
+            }
+            Ok(ReferrerInit::Client) => {}
+            Ok(ReferrerInit::Url(url)) => {
+                state.from_client = false;
+                state.request.referrer = Referrer::Url(url);
+            }
+            Err(why) => return Err(thrown(agent, why, b"The referrer does not parse")),
+        }
+    }
+    if let Some(written) = &given.referrer_policy {
+        let policy = referrer::named(written);
+        // The names of an enumeration are exact.
+        if policy.name() != written.as_slice() {
+            return Err(agent.type_error(b"The referrer policy is not one"));
+        }
+        state.request.referrer_policy = policy;
+    }
+    if let Some(written) = &given.mode {
+        let Some(mode) = mode_of(written) else { return Err(agent.type_error(b"The mode is not one")) };
+        match construct::mode(mode) {
+            Ok(mode) => state.request.mode = mode,
+            Err(why) => return Err(thrown(agent, why, b"A script's request cannot navigate")),
+        }
+    }
+    if let Some(written) = &given.credentials {
+        let Some(credentials) = credentials_of(written) else { return Err(agent.type_error(b"The credentials mode is not one")) };
+        state.request.credentials = credentials;
+    }
+    if let Some(written) = &given.cache {
+        let Some(cache) = cache_of(written) else { return Err(agent.type_error(b"The cache mode is not one")) };
+        state.request.cache = cache;
+    }
+    if let Err(why) = construct::cache(state.request.cache, state.request.mode) {
+        return Err(thrown(agent, why, b"only-if-cached is for same-origin requests"));
+    }
+    if let Some(written) = &given.redirect {
+        let Some(redirect) = redirect_of(written) else { return Err(agent.type_error(b"The redirect mode is not one")) };
+        state.request.redirect = redirect;
+    }
+    if let Some(integrity) = &given.integrity {
+        state.request.integrity = integrity.clone();
+    }
+    if let Some(keepalive) = given.keepalive {
+        state.keepalive = keepalive;
+    }
+    if let Some(written) = &given.method {
+        let method = match construct::method(written) {
+            Ok(name) => Method::new(&name),
+            Err(why) => return Err(thrown(agent, why, b"The method is not one that a script may use")),
+        };
+        let Some(method) = method else { return Err(agent.type_error(b"The method is not one")) };
+        state.request.method = method;
+    }
+    if let Err(why) = construct::no_cors_method(state.request.mode, state.request.method.name()) {
+        return Err(thrown(agent, why, b"A no-cors request's method is GET, HEAD or POST"));
+    }
+    // The headers are filled again under the guard of the mode, whether or not init gave some.
+    let guard = if state.request.mode == Mode::NoCors { Guard::RequestNoCors } else { Guard::Request };
+    let mut headers = Headers::new(guard);
+    if given.headers == Value::Undefined {
+        for (name, value) in &state.request.headers.headers {
+            if headers.append(name, value).is_err() {
+                return Err(Abrupt::Defect);
+            }
+        }
+    } else {
+        headers = new_headers(agent, given.headers, guard, budget)?;
+    }
+    let had_body = state.request.body.is_some();
+    let gives_body = !given.body.is_nullish();
+    if let Err(why) = construct::body(state.request.method.name(), gives_body || (had_body && source.is_some())) {
+        return Err(thrown(agent, why, b"A GET or HEAD request has no body"));
+    }
+    if gives_body {
+        let made = extracted(agent, given.body, budget)?;
+        if let Some(kind) = &made.kind {
+            if !headers.list.contains(b"Content-Type") && headers.append(b"Content-Type", kind).is_err() {
+                return Err(Abrupt::Defect);
+            }
+        }
+        state.request.body = Some(made.bytes);
+    } else if had_body {
+        if state.used {
+            return Err(agent.type_error(b"The request's body was read already"));
+        }
+        // The new request takes the other's body.
+        if let Some(handle) = source {
+            agent.host.things.use_body(handle);
+        }
+    }
+    state.used = false;
+    state.request.headers = headers.list;
+    Ok(state)
+}
+
+/// `construct_request`, what it reads let go of.
+#[unconfined]
+fn new_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<RequestState> {
+    let base = agent.roots.len();
+    let made = construct_request(agent, arguments, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `new Response(body, init)` and `Response.json(data, init)` (§5.5), once the body is extracted.
+#[unconfined]
+fn new_response(agent: &mut Agent<Window>, made: Option<Extracted>, init: Value, budget: u32) -> Completion<Response> {
+    let options = dictionary(agent, init)?;
+    let given_headers = member_value(agent, options, b"headers", budget)?;
+    agent.roots.push(given_headers);
+    let status = match member_value(agent, options, b"status", budget)? {
+        Value::Undefined => 200,
+        given => (to_uint32(agent.to_number(given, budget)?) % 0x1_0000) as u16,
+    };
+    let status_text = match member_value(agent, options, b"statusText", budget)? {
+        Value::Undefined => Vec::new(),
+        given => byte_string(agent, given, budget)?,
+    };
+    if let Err(why) = construct::response_init(status, &status_text, made.is_some()) {
+        return Err(thrown(agent, why, b"The response's status, its text or a body with this status is not allowed"));
+    }
+    let mut headers = new_headers(agent, given_headers, Guard::Response, budget)?;
+    let mut bytes: Option<Vec<u8>> = None;
+    if let Some(body) = made {
+        if let Some(kind) = &body.kind {
+            if !headers.list.contains(b"Content-Type") {
+                headers.list.append(b"Content-Type", kind);
+            }
+        }
+        bytes = Some(body.bytes);
+    }
+    Ok(Response {
+        kind: Kind::Default,
+        failure: None,
+        status,
+        status_message: status_text,
+        url_list: Vec::new(),
+        headers: headers.list,
+        body: bytes,
+        exposed: Vec::new(),
+        request_includes_credentials: false,
+        range_requested: false,
+        arriving: None,
+        broken: false,
+    })
+}
+
+/// The static functions and the constructor of Response.
+#[unconfined]
+fn make_response(agent: &mut Agent<Window>, id: u32, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    let second = argument(arguments, 1);
+    match id {
+        STATIC_RESPONSE_ERROR => response_object(agent, Response::error(Failure::Network), Guard::Immutable, None),
+        STATIC_RESPONSE_REDIRECT => {
+            let written = units::utf8(&text(agent, first, budget)?);
+            let status = if second == Value::Undefined { 302 } else { (to_uint32(agent.to_number(second, budget)?) % 0x1_0000) as u16 };
+            let document = agent.host.nodes.document;
+            let base = base_url(agent, document)?;
+            let Ok(url) = policy::url::parse(&written, Some(&base)) else { return Err(agent.type_error(b"The URL does not parse")) };
+            if let Err(why) = construct::redirect_status(status) {
+                return Err(thrown(agent, why, b"The status is no redirect's"));
+            }
+            let mut response = new_response(agent, None, Value::Undefined, budget)?;
+            response.status = status;
+            response.headers.append(b"Location", &url.serialize(true));
+            response_object(agent, response, Guard::Immutable, None)
+        }
+        STATIC_RESPONSE_JSON => {
+            let written = agent.call_json(JsonFn::Stringify, &[first], budget)?;
+            let Value::String(string) = written else { return Err(agent.type_error(b"The value has no JSON")) };
+            let made = Extracted { bytes: units::utf8(&agent.text_units(string)?), kind: Some(b"application/json".to_vec()) };
+            let response = new_response(agent, Some(made), second, budget)?;
+            response_object(agent, response, Guard::Response, None)
+        }
+        _ => {
+            let made = if first.is_nullish() { None } else { Some(extracted(agent, first, budget)?) };
+            let response = new_response(agent, made, second, budget)?;
+            let given = member_value(agent, new_target, b"prototype", budget)?;
+            response_object(agent, response, Guard::Response, if given.is_object() { Some(given) } else { None })
+        }
+    }
+}
+
+/// The reading that a member of the Body mixin does, None for another member.
+fn reading_of(id: u32) -> Option<Reading> {
+    match id {
+        REQUEST_ARRAY_BUFFER | RESPONSE_ARRAY_BUFFER => Some(Reading::ArrayBuffer),
+        REQUEST_BLOB | RESPONSE_BLOB => Some(Reading::Blob),
+        REQUEST_BYTES | RESPONSE_BYTES => Some(Reading::Bytes),
+        REQUEST_FORM_DATA | RESPONSE_FORM_DATA => Some(Reading::FormData),
+        REQUEST_JSON | RESPONSE_JSON => Some(Reading::Json),
+        REQUEST_TEXT | RESPONSE_TEXT => Some(Reading::Text),
+        _ => None,
+    }
+}
+
+fn destination_word(destination: Destination) -> &'static [u8] {
+    match destination {
+        Destination::Document => b"document",
+        Destination::Font => b"font",
+        Destination::Image => b"image",
+        Destination::Script => b"script",
+        Destination::Style => b"style",
+        _ => b"",
+    }
+}
+
+/// The members of the Request `handle`, but those of Body.
+#[unconfined]
+fn request_member(agent: &mut Agent<Window>, id: u32, this: Value, handle: u64, holds: Value) -> Completion<Value> {
+    let Some((_, state)) = request_of(agent, this) else { return Err(Abrupt::Defect) };
+    let request = &state.request;
+    let word: &[u8] = match id {
+        REQUEST_HEADERS => return Ok(holds),
+        REQUEST_METHOD => return agent.ascii(request.method.name()),
+        REQUEST_URL => return agent.string(&units::units(&request.url.serialize(true))),
+        REQUEST_BODY_USED => return Ok(Value::Boolean(state.used)),
+        REQUEST_KEEPALIVE => return Ok(Value::Boolean(state.keepalive)),
+        REQUEST_IS_RELOAD_NAVIGATION | REQUEST_IS_HISTORY_NAVIGATION => return Ok(Value::Boolean(false)),
+        REQUEST_INTEGRITY => return agent.string(&request.integrity),
+        REQUEST_CLONE => {
+            if state.used {
+                return Err(agent.type_error(b"The body was read already"));
+            }
+            return request_object(agent, state, None);
+        }
+        REQUEST_REFERRER => match &request.referrer {
+            Referrer::NoReferrer => b"",
+            Referrer::Url(url) => {
+                if state.from_client {
+                    b"about:client"
+                } else {
+                    return agent.string(&units::units(&url.serialize(true)));
+                }
+            }
+        },
+        REQUEST_REFERRER_POLICY => request.referrer_policy.name(),
+        REQUEST_DESTINATION => destination_word(request.destination),
+        REQUEST_MODE => match request.mode {
+            Mode::SameOrigin => b"same-origin",
+            Mode::NoCors => b"no-cors",
+            Mode::Cors => b"cors",
+            Mode::Navigate => b"navigate",
+        },
+        REQUEST_CREDENTIALS => match request.credentials {
+            Credentials::Omit => b"omit",
+            Credentials::SameOrigin => b"same-origin",
+            Credentials::Include => b"include",
+        },
+        REQUEST_CACHE => match request.cache {
+            CacheMode::Default => b"default",
+            CacheMode::NoStore => b"no-store",
+            CacheMode::Reload => b"reload",
+            CacheMode::NoCache => b"no-cache",
+            CacheMode::ForceCache => b"force-cache",
+            CacheMode::OnlyIfCached => b"only-if-cached",
+        },
+        REQUEST_REDIRECT => match request.redirect {
+            RedirectMode::Follow => b"follow",
+            RedirectMode::Error => b"error",
+            RedirectMode::Manual => b"manual",
+        },
+        _ => return Err(Abrupt::Defect),
+    };
+    agent.ascii(word)
+}
+
+/// The members of the Response `handle`, but those of Body.
+#[unconfined]
+fn response_member(agent: &mut Agent<Window>, id: u32, handle: u64, holds: Value) -> Completion<Value> {
+    let state = match agent.host.things.thing(handle) {
+        Some(Thing::Response(state)) => state.clone(),
+        _ => return Err(Abrupt::Defect),
+    };
+    let response = &state.response;
+    match id {
+        RESPONSE_HEADERS => Ok(holds),
+        RESPONSE_TYPE => agent.ascii(match response.kind {
+            Kind::Basic => b"basic",
+            Kind::Cors => b"cors",
+            Kind::Default => b"default",
+            Kind::Error => b"error",
+            Kind::Opaque => b"opaque",
+            Kind::OpaqueRedirect => b"opaqueredirect",
+        }),
+        RESPONSE_URL => match response.visible_url() {
+            Some(url) => agent.string(&units::units(&url.serialize(false))),
+            None => agent.ascii(b""),
+        },
+        RESPONSE_REDIRECTED => Ok(Value::Boolean(response.redirected())),
+        RESPONSE_STATUS => Ok(Value::Number(from_u32(response.visible_status() as u32))),
+        RESPONSE_OK => Ok(Value::Boolean(response.visible_status() >= 200 && response.visible_status() <= 299)),
+        RESPONSE_STATUS_TEXT => agent.ascii(response.visible_status_message()),
+        RESPONSE_BODY_USED => Ok(Value::Boolean(state.used)),
+        RESPONSE_CLONE => {
+            if state.used {
+                return Err(agent.type_error(b"The body was read already"));
+            }
+            let (list, guard) = match agent.host.things.thing(state.headers) {
+                Some(Thing::Headers(headers)) => (headers.list.clone(), headers.guard),
+                _ => return Err(Abrupt::Defect),
+            };
+            let made = response_object(agent, state.response.clone(), guard, None)?;
+            // The copy's Headers are a copy of these, which script may have changed.
+            if let Some((_, copy)) = agent.platform_object(made) {
+                agent.host.things.set_headers_of(copy, list);
+            }
+            Ok(made)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// fetch, and the constructors, static functions and members of Request and Response; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    match id {
+        WINDOW_FETCH => {
+            let state = new_request(agent, arguments, budget)?;
+            let promise = agent.new_promise()?;
+            begin(agent, state.request, Goal::Promise(promise))?;
+            return Ok(Some(promise));
+        }
+        NEW_REQUEST => {
+            let state = new_request(agent, arguments, budget)?;
+            let given = member_value(agent, new_target, b"prototype", budget)?;
+            return Ok(Some(request_object(agent, state, if given.is_object() { Some(given) } else { None })?));
+        }
+        NEW_RESPONSE | STATIC_RESPONSE_ERROR | STATIC_RESPONSE_REDIRECT | STATIC_RESPONSE_JSON => {
+            let base = agent.roots.len();
+            let made = make_response(agent, id, arguments, new_target, budget);
+            agent.roots.truncate(base);
+            return Ok(Some(made?));
+        }
+        _ => {}
+    }
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if class != I_REQUEST as u32 && class != I_RESPONSE as u32 {
+        return Ok(None);
+    }
+    if let Some(reading) = reading_of(id) {
+        return Ok(Some(consume(agent, handle, reading, budget)?));
+    }
+    let holds = agent.host.things.held(handle);
+    if class == I_REQUEST as u32 {
+        Ok(Some(request_member(agent, id, this, handle, holds)?))
+    } else {
+        Ok(Some(response_member(agent, id, handle, holds)?))
+    }
+}

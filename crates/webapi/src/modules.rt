@@ -1,0 +1,634 @@
+//! The page's modules (HTML §8.1.4, §8.1.5): its module map, its import map, and what the engine asks its host for, which is
+//! to load a module (HostLoadImportedModule) and to say what `import.meta` has.
+//!
+//! The engine keeps the modules and walks their graphs. Each load it asks for is resolved here through the import map, and
+//! fetched once for each URL and type; what it gave is given again. `answer_requests` answers the engine between its jobs.
+
+use crate::body::utf8_decode;
+use crate::cors::Credentials;
+use crate::cssom;
+use crate::fetch::{Mode, Referrer as RequestReferrer, Request, Response};
+use crate::headers::extract_mime_type;
+use crate::importmap::{self, ImportMap, Resolution};
+use crate::net::{self, Goal};
+use crate::origin::Origin;
+use crate::realm::{GRAPH_FAILED, GRAPH_LOADED, META_RESOLVE};
+use crate::referrer::{self, Policy};
+use crate::request::Destination;
+use crate::resources;
+use crate::scripting::{self, Content};
+use crate::sources::{self, Written};
+use crate::text as units;
+use crate::window::{Window, queue_function, text};
+use dom::name;
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtin::Builtin;
+use js::builtins::json::JsonFn;
+use js::module::{ModuleRequest, Referrer};
+use js::object::Kind;
+use js::property::Property;
+use js::realm::ErrorKind;
+use js::value::{Value, from_u32};
+use policy::url::Url;
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+
+/// The most requests that judging a graph follows.
+const MAX_EDGES: usize = 1 << 20;
+
+/// The most errors that `Modules::missing` keeps: a graph settles soon after its error.
+const MAX_MISSING: usize = 1024;
+
+/// What a module or classic script was fetched with, which its imports are resolved and fetched by (§8.1.4.1's base URL and
+/// script fetch options).
+#[derive(Clone, Drop)]
+pub struct Origins {
+    pub base: Url,
+    pub credentials: Credentials,
+    pub nonce: Vec<u16>,
+    pub parser_inserted: bool,
+    pub referrer_policy: Policy,
+    /// Where its text is.
+    pub written: Written,
+}
+
+/// The type of a module (§8.1.5.4 "module type from module request").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Type {
+    JavaScript,
+    Json,
+    Text,
+    Css,
+}
+
+/// Who waits for an entry of the module map.
+#[derive(Clone, Copy)]
+enum Waiter {
+    /// A load of the engine's.
+    Load(u64),
+    /// The script element that `scripting` knows by this number.
+    Script(u64),
+    /// The link element whose load `resources` knows by this number.
+    Preload(u64),
+    /// The script element of this number, whose module, the other, imports one that does not parse: what it comes to waits for the rest.
+    Graph(u64, u32),
+}
+
+/// What an entry gives.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Module(u32),
+    /// The module was not fetched, and each import of it throws a TypeError of its own.
+    Missing,
+    /// Its source does not parse, and importing it throws this.
+    Unparsed(Value),
+}
+
+#[derive(Clone, Drop)]
+struct Entry {
+    url: Vec<u8>,
+    kind: Type,
+    origins: Origins,
+    /// The integrity metadata that its response is checked against.
+    integrity: Vec<u16>,
+    waiters: Vec<Waiter>,
+    outcome: Option<Outcome>,
+    /// Nothing came, so that the map has it no more (§8.1.4.2).
+    failed: bool,
+}
+
+/// The page's module map, import map and resolved module set.
+#[derive(Drop)]
+pub struct Modules {
+    entries: Vec<Entry>,
+    map: ImportMap,
+    resolved: Vec<Resolution>,
+    /// What each module and each classic script was fetched with, by the engine's numbers.
+    modules: HashMap<u32, Origins>,
+    scripts: HashMap<u32, Origins>,
+    /// The errors that said last of a module that it was not fetched.
+    missing: VecDeque<Value>,
+    /// The errors of the specifiers in modules that do not resolve, by the module: each import of it throws the same one.
+    unresolved: HashMap<(u32, Vec<u16>), Value>,
+    /// What the requests of each module came to, in their order.
+    edges: HashMap<u32, Vec<Edge>>,
+    /// The scripts whose own text does not parse, by their numbers, until the job that says so.
+    unparsed: HashMap<u64, Value>,
+}
+
+/// A request of a module's: the entry it asks for, or the error that it does not resolve with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Entry(usize),
+    Unresolved(Value),
+}
+
+/// What a graph comes to that did not load.
+enum Verdict {
+    /// An entry of it has not come.
+    Waits(usize),
+    /// One was not fetched, which counts before any that does not parse.
+    Missing,
+    /// The first error in the order of the graph.
+    Throws(Value),
+}
+
+impl Modules {
+    pub fn new() -> Modules {
+        Modules { entries: Vec::new(), map: importmap::empty(), resolved: Vec::new(), modules: HashMap::new(), scripts: HashMap::new(), missing: VecDeque::new(), unresolved: HashMap::new(), edges: HashMap::new(), unparsed: HashMap::new() }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for entry in &self.entries {
+            match entry.outcome {
+                Some(Outcome::Unparsed(error)) => out.push(error),
+                _ => {}
+            }
+        }
+        for &error in &self.missing {
+            out.push(error);
+        }
+        for (_, error) in &self.unresolved {
+            out.push(*error);
+        }
+        for (_, error) in &self.unparsed {
+            out.push(*error);
+        }
+    }
+
+    /// Notes what the classic script of this unit was fetched with.
+    pub fn note_script(&mut self, unit: u32, origins: Origins) {
+        self.scripts.insert(unit, origins);
+    }
+
+    /// What the graph under the module `m` comes to, one of whose loads failed; `failure` if nothing in it says why.
+    fn judge(&self, m: u32, failure: Value) -> Verdict {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut work: Vec<Edge> = Vec::new();
+        let mut first: Option<Value> = None;
+        let mut waits: Option<usize> = None;
+        seen.push(m);
+        for &edge in self.edges.get(&m).map_or(&[] as &[Edge], |edges| edges.as_slice()).iter().rev() {
+            work.push(edge);
+        }
+        for _ in 0..MAX_EDGES {
+            let Some(edge) = work.pop() else { break };
+            let at = match edge {
+                Edge::Unresolved(error) => {
+                    first = first.or(Some(error));
+                    continue;
+                }
+                Edge::Entry(at) => at,
+            };
+            let Some(entry) = self.entries.get(at) else { continue };
+            match entry.outcome {
+                None => waits = Some(at),
+                Some(Outcome::Missing) => return Verdict::Missing,
+                Some(Outcome::Unparsed(error)) => first = first.or(Some(error)),
+                Some(Outcome::Module(under)) => {
+                    if seen.contains(&under) {
+                        continue;
+                    }
+                    seen.push(under);
+                    for &edge in self.edges.get(&under).map_or(&[] as &[Edge], |edges| edges.as_slice()).iter().rev() {
+                        work.push(edge);
+                    }
+                }
+            }
+        }
+        match waits {
+            Some(at) => Verdict::Waits(at),
+            None => Verdict::Throws(first.unwrap_or(failure)),
+        }
+    }
+
+    /// Notes what a request of the module `m` came to.
+    fn note_edge(&mut self, m: u32, edge: Edge) {
+        let mut edges = self.edges.remove(&m).unwrap_or(Vec::new());
+        if !edges.contains(&edge) {
+            edges.push(edge);
+        }
+        self.edges.insert(m, edges);
+    }
+
+    /// Whether the error says that a module was not fetched.
+    fn is_missing(&self, error: Value) -> bool {
+        self.missing.contains(&error)
+    }
+}
+
+/// Registers an import map (§8.1.5.3) for the page: the exception that a map which does not parse throws.
+#[unconfined]
+pub fn register(agent: &mut Agent<Window>, source: &[u16], base: &Url) -> Completion<()> {
+    // What script imported before keeps what it resolved to.
+    answer_requests(agent)?;
+    match importmap::parse(source, base) {
+        Ok(given) => {
+            let modules = &mut agent.host.modules;
+            importmap::merge(&mut modules.map, &given, &modules.resolved);
+            Ok(())
+        }
+        Err(why) => Err(thrown(agent, why)),
+    }
+}
+
+#[unconfined]
+fn thrown(agent: &mut Agent<Window>, why: importmap::Error) -> Abrupt {
+    match why {
+        importmap::Error::Syntax => agent.error(ErrorKind::Syntax, b"The import map is not JSON"),
+        importmap::Error::Type(message) => agent.type_error(&message),
+    }
+}
+
+// ---- The engine's loads
+
+/// Answers the loads that the engine asked for: each is resolved by the import map as it is now, and is fetched or, if the page has
+/// the module, given it. What that leads to runs in jobs.
+#[unconfined]
+pub fn answer_requests(agent: &mut Agent<Window>) -> Completion<()> {
+    if agent.requests.len() == 0 {
+        return Ok(());
+    }
+    let requests = agent.take_requests();
+    for request in &requests {
+        load(agent, request.id, request.referrer, &request.request)?;
+    }
+    Ok(())
+}
+
+/// HostLoadImportedModule (§8.1.6.7.3).
+#[unconfined]
+fn load(agent: &mut Agent<Window>, id: u64, referrer: Referrer, request: &ModuleRequest) -> Completion<()> {
+    let origins = origins_of(agent, referrer);
+    let is_static = agent.loads.get(&id).map_or(false, |load| load.request.is_some());
+    let mut kind = Some(Type::JavaScript);
+    for (key, value) in &request.attributes {
+        if name::is(key, b"type") {
+            kind = if name::is(value, b"json") { Some(Type::Json) } else if name::is(value, b"text") {
+                Some(Type::Text)
+            } else if name::is(value, b"css") {
+                Some(Type::Css)
+            } else {
+                None
+            };
+        }
+    }
+    let Some(kind) = kind else {
+        let error = agent.type_error(b"The module type is not supported");
+        return agent.finish_load(id, Err(error));
+    };
+    let modules = &mut agent.host.modules;
+    match importmap::resolve(&modules.map, &origins.base, &request.specifier, &mut modules.resolved) {
+        Ok(url) => {
+            let integrity = importmap::integrity(&modules.map, &url);
+            let asking = match referrer {
+                Referrer::Module(m) if is_static => Some(m),
+                _ => None,
+            };
+            fetch(agent, url, kind, integrity, origins, Waiter::Load(id), asking)
+        }
+        Err(why) => {
+            // One that an import() gives throws an error of its own each time.
+            let place = match referrer {
+                Referrer::Module(m) if is_static => Some((m, request.specifier.clone())),
+                _ => None,
+            };
+            if let Some(&error) = place.as_ref().and_then(|place| agent.host.modules.unresolved.get(place)) {
+                return agent.finish_load(id, Err(Abrupt::Throw(error)));
+            }
+            let abrupt = thrown(agent, why);
+            if let (Some(place), Abrupt::Throw(error)) = (place, abrupt) {
+                agent.host.modules.note_edge(place.0, Edge::Unresolved(error));
+                agent.host.modules.unresolved.insert(place, error);
+            }
+            agent.finish_load(id, Err(abrupt))
+        }
+    }
+}
+
+/// What the referrer was fetched with; the page itself for script of no file.
+#[unconfined]
+pub fn origins_of(agent: &mut Agent<Window>, referrer: Referrer) -> Origins {
+    let known = match referrer {
+        Referrer::Module(m) => agent.host.modules.modules.get(&m),
+        Referrer::Script(unit) => agent.host.modules.scripts.get(&unit),
+        Referrer::Realm => None,
+    };
+    if let Some(origins) = known {
+        return origins.clone();
+    }
+    let document = agent.host.nodes.document;
+    let base = match crate::reflect::base_url(agent, document) {
+        Ok(base) => base,
+        Err(_) => agent.host.url.clone(),
+    };
+    let written = Written::file(agent.host.url.clone(), false);
+    Origins { base, credentials: Credentials::SameOrigin, nonce: Vec::new(), parser_inserted: false, referrer_policy: Policy::Empty, written }
+}
+
+/// "Fetch a single module script" (§8.1.4.2): from the module map, or once from the network. `asking` is the module that imports it.
+#[unconfined]
+fn fetch(agent: &mut Agent<Window>, url: Url, kind: Type, integrity: Vec<u16>, origins: Origins, waiter: Waiter, asking: Option<u32>) -> Completion<()> {
+    let written = url.serialize(true);
+    // The map answers a script element only where the page's policies let that element have the module: a preload, which no parser is
+    // said to insert, does not let in what `strict-dynamic` keeps out. What a hash allows is what the module was checked against.
+    if let Waiter::Script(number) = waiter {
+        let had = agent.host.modules.entries.iter().find(|entry| entry.kind == kind && entry.url == written && !entry.failed);
+        if let Some(entry) = had {
+            let mut request = Request::new(url.clone(), Origin::of(&agent.host.url));
+            request.destination = Destination::Script;
+            request.integrity = entry.integrity.clone();
+            request.nonce = origins.nonce.clone();
+            request.parser_inserted = origins.parser_inserted;
+            if net::is_refused(agent, request) {
+                return scripting::arrive(agent, number, Content::Failed);
+            }
+        }
+    }
+    let mut at: usize = 0;
+    let mut known: Option<Option<Outcome>> = None;
+    for entry in &mut agent.host.modules.entries {
+        if entry.kind == kind && entry.url == written && !entry.failed {
+            if entry.outcome.is_none() {
+                entry.waiters.push(waiter);
+            }
+            known = Some(entry.outcome);
+            break;
+        }
+        at = at.saturating_add(1);
+    }
+    if let Some(m) = asking {
+        agent.host.modules.note_edge(m, Edge::Entry(at));
+    }
+    match known {
+        Some(Some(outcome)) => return answer(agent, waiter, outcome),
+        Some(None) => return Ok(()),
+        None => {}
+    }
+    let mut request = Request::new(url, Origin::of(&agent.host.url));
+    request.mode = Mode::Cors;
+    request.credentials = origins.credentials;
+    request.destination = match kind {
+        Type::JavaScript => Destination::Script,
+        Type::Json => Destination::Json,
+        Type::Text => Destination::Text,
+        Type::Css => Destination::Style,
+    };
+    // A page's own script sends the page as its referrer, and a module what it was fetched from.
+    request.referrer = RequestReferrer::Url(match waiter {
+        Waiter::Load(_) | Waiter::Graph(..) => origins.base.clone(),
+        Waiter::Script(_) | Waiter::Preload(_) => agent.host.url.clone(),
+    });
+    request.integrity = integrity.clone();
+    request.nonce = origins.nonce.clone();
+    request.parser_inserted = origins.parser_inserted;
+    request.referrer_policy = origins.referrer_policy;
+    let mut waiters: Vec<Waiter> = Vec::new();
+    waiters.push(waiter);
+    agent.host.modules.entries.push(Entry { url: written, kind, origins, integrity, waiters, outcome: None, failed: false });
+    net::begin(agent, request, Goal::Module { entry: at })
+}
+
+/// The response of an entry's request: its module, for all who wait for it.
+#[unconfined]
+pub fn arrived(agent: &mut Agent<Window>, at: usize, response: &Response, budget: u32) -> Completion<()> {
+    let Some(entry) = agent.host.modules.entries.get(at) else { return Err(Abrupt::Defect) };
+    let kind = entry.kind;
+    let mut origins = entry.origins.clone();
+    // The module's own URL is where its response came from.
+    if let Some(last) = response.url_list.last() {
+        origins.base = last.clone();
+        origins.written = Written::file(last.clone(), false);
+    }
+    // What the module imports is fetched with the policy of its response, if it has one.
+    origins.referrer_policy = referrer::of_headers(&response.headers).or(origins.referrer_policy);
+    let outcome = match source_of(response, kind) {
+        Some(source) => match make(agent, &source, kind, origins, budget) {
+            Ok(m) => Outcome::Module(m),
+            Err(Abrupt::Throw(error)) => Outcome::Unparsed(error),
+            Err(limit) => return Err(limit),
+        },
+        None => Outcome::Missing,
+    };
+    let Some(entry) = agent.host.modules.entries.get_mut(at) else { return Err(Abrupt::Defect) };
+    entry.outcome = Some(outcome);
+    entry.failed = matches!(outcome, Outcome::Missing);
+    let waiters = std::mem::replace(&mut entry.waiters, Vec::new());
+    for &waiter in &waiters {
+        answer(agent, waiter, outcome)?;
+    }
+    Ok(())
+}
+
+/// The text of a module's response; none for a network error, a status that is not ok, or another type.
+fn source_of(response: &Response, kind: Type) -> Option<Vec<u16>> {
+    if response.is_error() || response.status < 200 || response.status > 299 {
+        return None;
+    }
+    let mime = extract_mime_type(&response.headers);
+    let is_kind = match (kind, &mime) {
+        (Type::JavaScript, Some(mime)) => mime.is_javascript(),
+        (Type::Json, Some(mime)) => mime.is_json(),
+        (Type::Css, Some(mime)) => mime.essence().as_slice() == b"text/css",
+        (Type::Text, _) => true,
+        (_, None) => false,
+    };
+    if !is_kind {
+        return None;
+    }
+    Some(match &response.body {
+        Some(bytes) => utf8_decode(bytes),
+        None => Vec::new(),
+    })
+}
+
+/// Makes the module of a source.
+#[unconfined]
+fn make(agent: &mut Agent<Window>, source: &[u16], kind: Type, origins: Origins, budget: u32) -> Completion<u32> {
+    match kind {
+        Type::JavaScript => parse(agent, &units::utf8(source), origins),
+        Type::Json => {
+            let text = agent.string(source)?;
+            let value = agent.call_json(JsonFn::Parse, &[text], budget)?;
+            agent.default_export_module(value)
+        }
+        Type::Text => {
+            let value = agent.string(source)?;
+            agent.default_export_module(value)
+        }
+        Type::Css => {
+            let sheet = cssom::module_sheet(agent, source, &origins.base)?;
+            agent.default_export_module(sheet)
+        }
+    }
+}
+
+/// Parses a JavaScript module, and gives it its `import.meta` (§8.1.6.7.2).
+#[unconfined]
+fn parse(agent: &mut Agent<Window>, source: &[u8], origins: Origins) -> Completion<u32> {
+    let m = match agent.parse_module(source) {
+        Ok(m) => m,
+        Err(abrupt) => {
+            if let Abrupt::Throw(error) = abrupt {
+                sources::refused(agent, error, &origins.written, source);
+            }
+            return Err(abrupt);
+        }
+    };
+    if let Some(unit) = agent.modules.get(m as usize).and_then(|record| record.unit) {
+        agent.host.sources.note(unit, origins.written.clone());
+    }
+    let written = units::units(&origins.base.serialize(true));
+    agent.host.modules.modules.insert(m, origins);
+    let meta = agent.object(Kind::Ordinary, Value::Null)?;
+    // The record keeps it from here on.
+    match agent.modules.get_mut(m as usize) {
+        Some(record) => record.meta = Value::Object(meta),
+        None => return Err(Abrupt::Defect),
+    }
+    let url_key = agent.key(b"url")?;
+    let url = agent.string(&written)?;
+    agent.put_own(meta, url_key, Property::plain(url))?;
+    let resolve_key = agent.key(b"resolve")?;
+    let resolve = agent.builtin_function(Builtin::Host(META_RESOLVE), &[Value::Number(from_u32(m))], 1, b"resolve")?;
+    agent.put_own(meta, resolve_key, Property::plain(resolve))?;
+    Ok(m)
+}
+
+/// `import.meta.resolve(specifier)` of the module `m`.
+#[unconfined]
+pub fn resolve(agent: &mut Agent<Window>, m: u32, specifier: Value, budget: u32) -> Completion<Value> {
+    let specifier = text(agent, specifier, budget)?;
+    let Some(origins) = agent.host.modules.modules.get(&m) else { return Err(Abrupt::Defect) };
+    let base = origins.base.clone();
+    let modules = &mut agent.host.modules;
+    match importmap::resolve(&modules.map, &base, &specifier, &mut modules.resolved) {
+        Ok(url) => agent.string(&units::units(&url.serialize(true))),
+        Err(why) => Err(thrown(agent, why)),
+    }
+}
+
+/// The error of an import whose module was not fetched, which `settled` knows it by.
+#[unconfined]
+fn not_fetched(agent: &mut Agent<Window>) -> Abrupt {
+    let abrupt = agent.type_error(b"The module could not be fetched, or is not of the type it is imported as");
+    if let Abrupt::Throw(error) = abrupt {
+        let missing = &mut agent.host.modules.missing;
+        if missing.len() >= MAX_MISSING {
+            missing.pop_front();
+        }
+        missing.push_back(error);
+    }
+    abrupt
+}
+
+/// Gives a waiter what it waited for.
+#[unconfined]
+fn answer(agent: &mut Agent<Window>, waiter: Waiter, outcome: Outcome) -> Completion<()> {
+    match waiter {
+        Waiter::Load(id) => {
+            let given = match outcome {
+                Outcome::Module(m) => Ok(m),
+                Outcome::Unparsed(error) => Err(Abrupt::Throw(error)),
+                Outcome::Missing => Err(not_fetched(agent)),
+            };
+            agent.finish_load(id, given)
+        }
+        Waiter::Graph(number, m) => {
+            let failure = match outcome {
+                Outcome::Unparsed(error) => error,
+                _ => Value::Undefined,
+            };
+            judged(agent, number, m, failure)
+        }
+        Waiter::Preload(number) => resources::module_came(agent, number, !matches!(outcome, Outcome::Missing)),
+        Waiter::Script(number) => match outcome {
+            Outcome::Module(m) => load_graph(agent, number, m),
+            Outcome::Missing => scripting::arrive(agent, number, Content::Failed),
+            Outcome::Unparsed(error) => scripting::arrive(agent, number, Content::Throws(error)),
+        },
+    }
+}
+
+// ---- Script elements
+
+/// Fetches the graph of an external module script (§8.1.4.2) for the script element of this number.
+#[unconfined]
+pub fn fetch_script(agent: &mut Agent<Window>, number: u64, url: Url, integrity: Option<Vec<u16>>, origins: Origins) -> Completion<()> {
+    let integrity = match integrity {
+        Some(given) => given,
+        None => importmap::integrity(&agent.host.modules.map, &url),
+    };
+    fetch(agent, url, Type::JavaScript, integrity, origins, Waiter::Script(number), None)
+}
+
+/// Fetches a module for a `modulepreload` link, whose load `resources` knows by this number.
+#[unconfined]
+pub fn preload(agent: &mut Agent<Window>, number: u64, url: Url, integrity: Option<Vec<u16>>, origins: Origins) -> Completion<()> {
+    let integrity = match integrity {
+        Some(given) => given,
+        None => importmap::integrity(&agent.host.modules.map, &url),
+    };
+    fetch(agent, url, Type::JavaScript, integrity, origins, Waiter::Preload(number), None)
+}
+
+/// Makes the module of an inline script and fetches its graph.
+#[unconfined]
+pub fn inline_script(agent: &mut Agent<Window>, number: u64, source: &[u16], origins: Origins) -> Completion<()> {
+    match parse(agent, &units::utf8(source), origins) {
+        Ok(m) => load_graph(agent, number, m),
+        Err(Abrupt::Throw(error)) => {
+            // In a job, as the graph of one that parses is ready in one: scripts of one placement keep their order.
+            let Ok(small) = u32::try_from(number) else { return Err(Abrupt::Defect) };
+            agent.host.modules.unparsed.insert(number, error);
+            queue_function(agent, GRAPH_LOADED, &[Value::Number(from_u32(small)), Value::Number(from_u32(0))])
+        }
+        Err(limit) => Err(limit),
+    }
+}
+
+/// Says what a script's graph that failed to load comes to, or waits for what of it has not come (HTML's web-platform-tests:
+/// module/error-type-1 and choice-of-error-1).
+#[unconfined]
+fn judged(agent: &mut Agent<Window>, number: u64, m: u32, failure: Value) -> Completion<()> {
+    match agent.host.modules.judge(m, failure) {
+        Verdict::Waits(at) => {
+            if let Some(entry) = agent.host.modules.entries.get_mut(at) {
+                entry.waiters.push(Waiter::Graph(number, m));
+            }
+            Ok(())
+        }
+        Verdict::Missing => scripting::arrive(agent, number, Content::Failed),
+        Verdict::Throws(error) => scripting::arrive(agent, number, Content::Throws(error)),
+    }
+}
+
+/// Loads what a script's module imports; `settled` hears of it.
+#[unconfined]
+fn load_graph(agent: &mut Agent<Window>, number: u64, m: u32) -> Completion<()> {
+    let Ok(small) = u32::try_from(number) else { return Err(Abrupt::Defect) };
+    let promise = agent.load_requested_modules(m)?;
+    agent.roots.push(promise);
+    let captured = [Value::Number(from_u32(small)), Value::Number(from_u32(m))];
+    let loaded = agent.builtin_function(Builtin::Host(GRAPH_LOADED), &captured, 0, b"")?;
+    agent.roots.push(loaded);
+    let refused = agent.builtin_function(Builtin::Host(GRAPH_FAILED), &captured, 1, b"")?;
+    agent.promise_then(promise, loaded, refused, (Value::Undefined, Value::Undefined, Value::Undefined))
+}
+
+/// A script's graph has loaded, or failed with this error: one whose module was not fetched fails the script, and any other
+/// is thrown when it runs.
+#[unconfined]
+pub fn settled(agent: &mut Agent<Window>, number: u32, m: u32, error: Option<Value>) -> Completion<()> {
+    if let Some(error) = agent.host.modules.unparsed.remove(&(number as u64)) {
+        return scripting::arrive(agent, number as u64, Content::Throws(error));
+    }
+    match error {
+        None => scripting::arrive(agent, number as u64, Content::Module(m)),
+        Some(error) => if agent.host.modules.is_missing(error) {
+            scripting::arrive(agent, number as u64, Content::Failed)
+        } else {
+            judged(agent, number as u64, m, error)
+        },
+    }
+}

@@ -1,0 +1,936 @@
+//! The methods and attributes of a page's nodes (DOM Standard §4.2.3–§4.14): each converts its arguments (Web IDL §3.2),
+//! asks the page's store, and gives script the objects of the nodes it answers with.
+
+use crate::cssom;
+use crate::collections;
+use crate::events;
+use crate::history;
+use crate::details;
+use crate::html_api;
+use crate::hyperlink;
+use crate::interfaces::*;
+use crate::markup;
+use crate::nodes::{constructed, done, node_of, object, object_or_null};
+use crate::resources;
+use crate::reflect;
+use crate::scripting;
+use crate::storage;
+use crate::traversal;
+use crate::window::{self, Window, text};
+use dom::api::NodeOrString;
+use dom::mutate::Effect;
+use dom::name::{self, Namespace};
+use dom::node::{Exception, Kind, Mode, NodeId};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::to_boolean;
+use js::number::to_uint32;
+use js::value::{Value, from_u32, from_u64};
+use std::vec::Vec;
+
+// ---- Arguments
+
+/// A Node argument.
+#[unconfined]
+pub fn node_argument(agent: &mut Agent<Window>, value: Value) -> Completion<NodeId> {
+    match node_of(agent, value) {
+        Some(id) => Ok(id),
+        None => Err(agent.type_error(b"The argument is not a Node")),
+    }
+}
+
+/// A `Node?` argument.
+#[unconfined]
+fn optional_node_argument(agent: &mut Agent<Window>, value: Value) -> Completion<Option<NodeId>> {
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    Ok(Some(node_argument(agent, value)?))
+}
+
+/// An argument that must be an object of the interface at `place`, which inherits from Node.
+#[unconfined]
+pub fn node_of_interface(agent: &mut Agent<Window>, value: Value, place: u8) -> Completion<NodeId> {
+    let class = match agent.platform_object(value) {
+        Some((class, handle)) => if crate::realm::Interfaces::inherits(class as usize, place as usize) { Some(handle) } else { None },
+        None => None,
+    };
+    match class {
+        Some(handle) => Ok(handle as usize),
+        None => Err(agent.type_error(b"The argument is not of the interface it must be")),
+    }
+}
+
+/// A `DOMString?` argument.
+#[unconfined]
+pub fn optional_text(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Option<Vec<u16>>> {
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    Ok(Some(text(agent, value, budget)?))
+}
+
+/// A `[LegacyNullToEmptyString] DOMString` argument.
+#[unconfined]
+pub fn text_or_empty(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u16>> {
+    if value == Value::Null {
+        return Ok(Vec::new());
+    }
+    text(agent, value, budget)
+}
+
+/// An unsigned long argument.
+#[unconfined]
+fn index(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<usize> {
+    Ok(to_uint32(agent.to_number(value, budget)?) as usize)
+}
+
+/// An optional boolean argument, false if it is left out.
+#[unconfined]
+pub fn flag(agent: &Agent<Window>, arguments: &[Value], at: usize) -> bool {
+    to_boolean(&agent.heap, argument(arguments, at))
+}
+
+/// The `(Node or DOMString)...` arguments.
+#[unconfined]
+fn nodes_or_strings(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Vec<NodeOrString>> {
+    let mut out: Vec<NodeOrString> = Vec::new();
+    for &value in arguments {
+        match node_of(agent, value) {
+            Some(id) => out.push(NodeOrString::Node(id)),
+            None => out.push(NodeOrString::String(text(agent, value, budget)?)),
+        }
+    }
+    Ok(out)
+}
+
+// ---- Results
+
+pub fn boolean(value: bool) -> Value {
+    Value::Boolean(value)
+}
+
+/// A string, or null.
+#[unconfined]
+pub fn string_or_null(agent: &mut Agent<Window>, value: Option<Vec<u16>>) -> Completion<Value> {
+    match value {
+        Some(units) => agent.string(&units),
+        None => Ok(Value::Null),
+    }
+}
+
+/// The node or none that a DOM operation gives, as its object or null.
+#[unconfined]
+pub fn found(agent: &mut Agent<Window>, result: Result<Option<NodeId>, Exception>) -> Completion<Value> {
+    let id = done!(agent, result);
+    object_or_null(agent, id)
+}
+
+/// The node that a DOM operation gives, as its object.
+#[unconfined]
+pub fn made(agent: &mut Agent<Window>, result: Result<NodeId, Exception>) -> Completion<Value> {
+    let id = done!(agent, result);
+    object(agent, id)
+}
+
+/// The object of a copy, whose attributes declare its event handlers as the original's do.
+#[unconfined]
+fn copied(agent: &mut Agent<Window>, result: Result<NodeId, Exception>) -> Completion<Value> {
+    let copy = done!(agent, result);
+    events::declared(agent, copy)?;
+    resources::appeared(agent, copy)?;
+    resources::check_style(agent, copy)?;
+    object(agent, copy)
+}
+
+/// The end of a DOM operation that gives nothing.
+#[unconfined]
+pub fn nothing(agent: &mut Agent<Window>, result: Result<(), Exception>) -> Completion<Value> {
+    done!(agent, result);
+    Ok(Value::Undefined)
+}
+
+#[unconfined]
+pub fn truth(agent: &mut Agent<Window>, result: Result<bool, Exception>) -> Completion<Value> {
+    Ok(boolean(done!(agent, result)))
+}
+
+/// An Array of strings.
+#[unconfined]
+pub fn strings(agent: &mut Agent<Window>, list: &[Vec<u16>], budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = strings_steps(agent, list, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `strings`' steps, which root each string until the array holds it.
+#[unconfined]
+fn strings_steps(agent: &mut Agent<Window>, list: &[Vec<u16>], budget: u32) -> Completion<Value> {
+    let mut values: Vec<Value> = Vec::new();
+    for units in list {
+        let value = agent.string(units)?;
+        agent.roots.push(value);
+        values.push(value);
+    }
+    agent.create_array_from_list(&values, budget)
+}
+
+// ---- Members
+
+/// `nodeName` (§4.4).
+#[unconfined]
+fn node_name(agent: &mut Agent<Window>, id: NodeId) -> Completion<Value> {
+    let upper = match agent.host.nodes.dom.is_html_element_in_html_document(id) {
+        Ok(html) => html,
+        Err(_) => false,
+    };
+    let units = match agent.host.nodes.dom.node(id) {
+        Ok(node) => match &node.kind {
+            Kind::Document(_) => name::ascii(b"#document"),
+            Kind::Doctype { name, .. } => name.clone(),
+            Kind::Element(element) => {
+                let qualified = element.qualified_name();
+                if upper { name::ascii_uppercase(&qualified) } else { qualified }
+            }
+            Kind::Text(_) => name::ascii(b"#text"),
+            Kind::Comment(_) => name::ascii(b"#comment"),
+            Kind::ProcessingInstruction { target, .. } => target.clone(),
+            Kind::Fragment { .. } => name::ascii(b"#document-fragment"),
+            Kind::Attr { prefix, local, .. } => name::qualified_name(prefix, local),
+            Kind::Released => return Err(Abrupt::Defect),
+        },
+        Err(_) => return Err(Abrupt::Defect),
+    };
+    agent.string(&units)
+}
+
+/// `nodeValue`: an Attr's value or a CharacterData's data, null for any other node.
+#[unconfined]
+fn node_value(agent: &mut Agent<Window>, id: NodeId) -> Completion<Value> {
+    let is_attr = match agent.host.nodes.dom.node(id) {
+        Ok(node) => node.is_attr(),
+        Err(_) => false,
+    };
+    if is_attr {
+        let fields = agent.host.nodes.dom.attr_fields(id);
+        let fields = done!(agent, fields);
+        return agent.string(&fields.value);
+    }
+    let data = match agent.host.nodes.dom.node(id) {
+        Ok(node) => match node.data() {
+            Some(data) => Some(data.clone()),
+            None => None,
+        },
+        Err(_) => None,
+    };
+    string_or_null(agent, data)
+}
+
+/// Sets `nodeValue` or an Attr's `value`; it does nothing for a node that has none.
+#[unconfined]
+fn set_node_value(agent: &mut Agent<Window>, id: NodeId, value: Vec<u16>) -> Completion<Value> {
+    let (is_attr, is_data) = match agent.host.nodes.dom.node(id) {
+        Ok(node) => (node.is_attr(), node.is_character_data()),
+        Err(_) => (false, false),
+    };
+    let result = if is_attr {
+        agent.host.nodes.dom.set_attr_value(id, value)
+    } else if is_data {
+        agent.host.nodes.dom.set_data(id, &value)
+    } else {
+        Ok(())
+    };
+    nothing(agent, result)
+}
+
+/// The members of Node; None if `id` is of another interface.
+#[unconfined]
+fn node_member(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    let value = match id {
+        NODE_NODE_TYPE => match agent.host.nodes.dom.node(node) {
+            Ok(found) => Value::Number(from_u32(found.node_type() as u32)),
+            Err(_) => return Err(Abrupt::Defect),
+        },
+        NODE_NODE_NAME => node_name(agent, node)?,
+        NODE_BASE_URI => reflect::base_uri(agent, node)?,
+        NODE_IS_CONNECTED => {
+            let result = agent.host.nodes.dom.is_connected(node);
+            truth(agent, result)?
+        }
+        NODE_OWNER_DOCUMENT => {
+            let result = agent.host.nodes.dom.node_document(node);
+            let document = done!(agent, result);
+            if document == node { Value::Null } else { object(agent, document)? }
+        }
+        NODE_GET_ROOT_NODE => {
+            let result = agent.host.nodes.dom.root(node);
+            made(agent, result)?
+        }
+        NODE_PARENT_NODE => {
+            let result = agent.host.nodes.dom.parent(node);
+            found(agent, result)?
+        }
+        NODE_PARENT_ELEMENT => {
+            let result = agent.host.nodes.dom.parent_element(node);
+            found(agent, result)?
+        }
+        NODE_HAS_CHILD_NODES => {
+            let result = agent.host.nodes.dom.first_child(node);
+            boolean(done!(agent, result).is_some())
+        }
+        NODE_FIRST_CHILD => {
+            let result = agent.host.nodes.dom.first_child(node);
+            found(agent, result)?
+        }
+        NODE_LAST_CHILD => {
+            let result = agent.host.nodes.dom.last_child(node);
+            found(agent, result)?
+        }
+        NODE_PREVIOUS_SIBLING => {
+            let result = agent.host.nodes.dom.previous_sibling(node);
+            found(agent, result)?
+        }
+        NODE_NEXT_SIBLING => {
+            let result = agent.host.nodes.dom.next_sibling(node);
+            found(agent, result)?
+        }
+        NODE_NODE_VALUE => node_value(agent, node)?,
+        SET_NODE_NODE_VALUE => {
+            let units = match optional_text(agent, first, budget)? {
+                Some(units) => units,
+                None => Vec::new(),
+            };
+            set_node_value(agent, node, units)?
+        }
+        NODE_TEXT_CONTENT => {
+            let result = agent.host.nodes.dom.text_content(node);
+            let content = done!(agent, result);
+            string_or_null(agent, content)?
+        }
+        SET_NODE_TEXT_CONTENT => {
+            let units = match optional_text(agent, first, budget)? {
+                Some(units) => units,
+                None => Vec::new(),
+            };
+            let result = agent.host.nodes.dom.set_text_content(node, &units);
+            nothing(agent, result)?
+        }
+        NODE_NORMALIZE => {
+            let result = agent.host.nodes.dom.normalize(node);
+            nothing(agent, result)?
+        }
+        NODE_CLONE_NODE => {
+            let subtree = flag(agent, arguments, 0);
+            let result = agent.host.nodes.dom.clone_node_method(node, subtree);
+            copied(agent, result)?
+        }
+        NODE_IS_EQUAL_NODE => match optional_node_argument(agent, first)? {
+            Some(other) => {
+                let result = agent.host.nodes.dom.is_equal_node(node, other);
+                truth(agent, result)?
+            }
+            None => boolean(false),
+        },
+        NODE_IS_SAME_NODE => {
+            let other = optional_node_argument(agent, first)?;
+            boolean(other == Some(node))
+        }
+        NODE_COMPARE_DOCUMENT_POSITION => {
+            let other = node_argument(agent, first)?;
+            let result = agent.host.nodes.dom.compare_document_position(node, other);
+            Value::Number(from_u32(done!(agent, result) as u32))
+        }
+        NODE_CONTAINS => {
+            let other = optional_node_argument(agent, first)?;
+            let result = agent.host.nodes.dom.contains(node, other);
+            truth(agent, result)?
+        }
+        NODE_LOOKUP_PREFIX => {
+            let namespace = optional_text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.lookup_prefix(node, namespace.as_deref());
+            let prefix = done!(agent, result);
+            string_or_null(agent, prefix)?
+        }
+        NODE_LOOKUP_NAMESPACE_URI => {
+            let prefix = optional_text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.lookup_namespace_uri(node, prefix.as_deref());
+            let namespace = done!(agent, result);
+            string_or_null(agent, namespace)?
+        }
+        NODE_IS_DEFAULT_NAMESPACE => {
+            let namespace = optional_text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.is_default_namespace(node, namespace.as_deref());
+            truth(agent, result)?
+        }
+        NODE_INSERT_BEFORE => {
+            let child = node_argument(agent, first)?;
+            let before = optional_node_argument(agent, argument(arguments, 1))?;
+            let result = agent.host.nodes.dom.pre_insert(child, node, before);
+            made(agent, result)?
+        }
+        NODE_APPEND_CHILD => {
+            let child = node_argument(agent, first)?;
+            let result = agent.host.nodes.dom.append_child(child, node);
+            made(agent, result)?
+        }
+        NODE_REPLACE_CHILD => {
+            let new = node_argument(agent, first)?;
+            let old = node_argument(agent, argument(arguments, 1))?;
+            let result = agent.host.nodes.dom.replace(old, new, node);
+            made(agent, result)?
+        }
+        NODE_REMOVE_CHILD => {
+            let child = node_argument(agent, first)?;
+            let result = agent.host.nodes.dom.pre_remove(child, node);
+            made(agent, result)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The members of ChildNode, NonDocumentTypeChildNode and ParentNode (§4.2.6–§4.2.8), which several interfaces mix in.
+#[unconfined]
+fn mixin_member(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let value = match id {
+        ELEMENT_PREVIOUS_ELEMENT_SIBLING | CHARACTER_DATA_PREVIOUS_ELEMENT_SIBLING => {
+            let result = agent.host.nodes.dom.previous_element_sibling(node);
+            found(agent, result)?
+        }
+        ELEMENT_NEXT_ELEMENT_SIBLING | CHARACTER_DATA_NEXT_ELEMENT_SIBLING => {
+            let result = agent.host.nodes.dom.next_element_sibling(node);
+            found(agent, result)?
+        }
+        ELEMENT_BEFORE | CHARACTER_DATA_BEFORE | DOCUMENT_TYPE_BEFORE => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.before(node, nodes);
+            nothing(agent, result)?
+        }
+        ELEMENT_AFTER | CHARACTER_DATA_AFTER | DOCUMENT_TYPE_AFTER => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.after(node, nodes);
+            nothing(agent, result)?
+        }
+        ELEMENT_REPLACE_WITH | CHARACTER_DATA_REPLACE_WITH | DOCUMENT_TYPE_REPLACE_WITH => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.replace_with(node, nodes);
+            nothing(agent, result)?
+        }
+        ELEMENT_REMOVE | CHARACTER_DATA_REMOVE | DOCUMENT_TYPE_REMOVE => {
+            let result = agent.host.nodes.dom.remove_self(node);
+            nothing(agent, result)?
+        }
+        DOCUMENT_FIRST_ELEMENT_CHILD | DOCUMENT_FRAGMENT_FIRST_ELEMENT_CHILD | ELEMENT_FIRST_ELEMENT_CHILD => {
+            let result = agent.host.nodes.dom.first_element_child(node);
+            found(agent, result)?
+        }
+        DOCUMENT_LAST_ELEMENT_CHILD | DOCUMENT_FRAGMENT_LAST_ELEMENT_CHILD | ELEMENT_LAST_ELEMENT_CHILD => {
+            let result = agent.host.nodes.dom.last_element_child(node);
+            found(agent, result)?
+        }
+        DOCUMENT_CHILD_ELEMENT_COUNT | DOCUMENT_FRAGMENT_CHILD_ELEMENT_COUNT | ELEMENT_CHILD_ELEMENT_COUNT => {
+            let result = agent.host.nodes.dom.element_children(node);
+            Value::Number(from_u64(done!(agent, result).len() as u64))
+        }
+        DOCUMENT_PREPEND | DOCUMENT_FRAGMENT_PREPEND | ELEMENT_PREPEND => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.prepend(node, nodes);
+            nothing(agent, result)?
+        }
+        DOCUMENT_APPEND | DOCUMENT_FRAGMENT_APPEND | ELEMENT_APPEND => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.append(node, nodes);
+            nothing(agent, result)?
+        }
+        DOCUMENT_REPLACE_CHILDREN | DOCUMENT_FRAGMENT_REPLACE_CHILDREN | ELEMENT_REPLACE_CHILDREN => {
+            let nodes = nodes_or_strings(agent, arguments, budget)?;
+            let result = agent.host.nodes.dom.replace_children(node, nodes);
+            nothing(agent, result)?
+        }
+        DOCUMENT_MOVE_BEFORE | DOCUMENT_FRAGMENT_MOVE_BEFORE | ELEMENT_MOVE_BEFORE => {
+            let moved = node_argument(agent, argument(arguments, 0))?;
+            let child = optional_node_argument(agent, argument(arguments, 1))?;
+            let result = agent.host.nodes.dom.move_before_method(node, moved, child);
+            nothing(agent, result)?
+        }
+        DOCUMENT_GET_ELEMENT_BY_ID | DOCUMENT_FRAGMENT_GET_ELEMENT_BY_ID => {
+            let wanted = text(agent, argument(arguments, 0), budget)?;
+            let result = agent.host.nodes.dom.get_element_by_id(node, &wanted);
+            found(agent, result)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The members of CharacterData, Text, DocumentType, ProcessingInstruction's `target` and Attr.
+#[unconfined]
+fn data_member(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    let value = match id {
+        CHARACTER_DATA_DATA => node_value(agent, node)?,
+        SET_CHARACTER_DATA_DATA => {
+            let units = text_or_empty(agent, first, budget)?;
+            set_node_value(agent, node, units)?
+        }
+        CHARACTER_DATA_LENGTH => {
+            let result = agent.host.nodes.dom.length(node);
+            Value::Number(from_u64(done!(agent, result) as u64))
+        }
+        CHARACTER_DATA_SUBSTRING_DATA => {
+            let offset = index(agent, first, budget)?;
+            let count = index(agent, argument(arguments, 1), budget)?;
+            let result = agent.host.nodes.dom.substring_data(node, offset, count);
+            let units = done!(agent, result);
+            agent.string(&units)?
+        }
+        CHARACTER_DATA_APPEND_DATA => {
+            let units = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.length(node);
+            let end = done!(agent, result);
+            let result = agent.host.nodes.dom.replace_data(node, end, 0, &units);
+            nothing(agent, result)?
+        }
+        CHARACTER_DATA_INSERT_DATA => {
+            let offset = index(agent, first, budget)?;
+            let units = text(agent, argument(arguments, 1), budget)?;
+            let result = agent.host.nodes.dom.replace_data(node, offset, 0, &units);
+            nothing(agent, result)?
+        }
+        CHARACTER_DATA_DELETE_DATA => {
+            let offset = index(agent, first, budget)?;
+            let count = index(agent, argument(arguments, 1), budget)?;
+            let result = agent.host.nodes.dom.replace_data(node, offset, count, &[]);
+            nothing(agent, result)?
+        }
+        CHARACTER_DATA_REPLACE_DATA => {
+            let offset = index(agent, first, budget)?;
+            let count = index(agent, argument(arguments, 1), budget)?;
+            let units = text(agent, argument(arguments, 2), budget)?;
+            let result = agent.host.nodes.dom.replace_data(node, offset, count, &units);
+            nothing(agent, result)?
+        }
+        TEXT_SPLIT_TEXT => {
+            let offset = index(agent, first, budget)?;
+            let result = agent.host.nodes.dom.split_text(node, offset);
+            made(agent, result)?
+        }
+        DOCUMENT_TYPE_NAME | DOCUMENT_TYPE_PUBLIC_ID | DOCUMENT_TYPE_SYSTEM_ID => {
+            let units = match agent.host.nodes.dom.node(node) {
+                Ok(found) => match &found.kind {
+                    Kind::Doctype { name, public_id, system_id } => {
+                        if id == DOCUMENT_TYPE_NAME {
+                            name.clone()
+                        } else if id == DOCUMENT_TYPE_PUBLIC_ID {
+                            public_id.clone()
+                        } else {
+                            system_id.clone()
+                        }
+                    }
+                    _ => return Err(Abrupt::Defect),
+                },
+                Err(_) => return Err(Abrupt::Defect),
+            };
+            agent.string(&units)?
+        }
+        PROCESSING_INSTRUCTION_TARGET => node_name(agent, node)?,
+        ATTR_NAMESPACE_URI | ATTR_PREFIX | ATTR_LOCAL_NAME | ATTR_NAME | ATTR_VALUE => {
+            let result = agent.host.nodes.dom.attr_fields(node);
+            let fields = done!(agent, result);
+            match id {
+                ATTR_NAMESPACE_URI => string_or_null(agent, fields.namespace.url())?,
+                ATTR_PREFIX => string_or_null(agent, fields.prefix.clone())?,
+                ATTR_LOCAL_NAME => agent.string(&fields.local)?,
+                ATTR_NAME => agent.string(&fields.qualified_name())?,
+                _ => agent.string(&fields.value)?,
+            }
+        }
+        SET_ATTR_VALUE => {
+            let units = text(agent, first, budget)?;
+            set_node_value(agent, node, units)?
+        }
+        ATTR_OWNER_ELEMENT => {
+            let result = agent.host.nodes.dom.attr_element(node);
+            found(agent, result)?
+        }
+        ATTR_SPECIFIED => boolean(true),
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The members of Element that name it and read and write its attributes (§4.9).
+#[unconfined]
+fn element_member(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    let second = argument(arguments, 1);
+    let value = match id {
+        ELEMENT_NAMESPACE_URI | ELEMENT_PREFIX | ELEMENT_LOCAL_NAME => {
+            let units = match agent.host.nodes.dom.element(node) {
+                Ok(element) => {
+                    if id == ELEMENT_NAMESPACE_URI {
+                        element.namespace.url()
+                    } else if id == ELEMENT_PREFIX {
+                        element.prefix.clone()
+                    } else {
+                        Some(element.local.clone())
+                    }
+                }
+                Err(_) => return Err(Abrupt::Defect),
+            };
+            string_or_null(agent, units)?
+        }
+        ELEMENT_TAG_NAME => node_name(agent, node)?,
+        ELEMENT_ID | ELEMENT_CLASS_NAME => {
+            let attribute: &[u8] = if id == ELEMENT_ID { b"id" } else { b"class" };
+            let result = agent.host.nodes.dom.attribute_value(node, attribute);
+            match done!(agent, result) {
+                Some(units) => agent.string(&units)?,
+                None => agent.ascii(b"")?,
+            }
+        }
+        SET_ELEMENT_ID | SET_ELEMENT_CLASS_NAME => {
+            let attribute: &[u8] = if id == SET_ELEMENT_ID { b"id" } else { b"class" };
+            let units = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.set_attribute_value(node, &name::ascii(attribute), units);
+            nothing(agent, result)?
+        }
+        ELEMENT_HAS_ATTRIBUTES => match agent.host.nodes.dom.element(node) {
+            Ok(element) => boolean(element.attributes.len() > 0),
+            Err(_) => return Err(Abrupt::Defect),
+        },
+        ELEMENT_GET_ATTRIBUTE_NAMES => {
+            let result = agent.host.nodes.dom.attribute_names(node);
+            let names = done!(agent, result);
+            strings(agent, &names, budget)?
+        }
+        ELEMENT_GET_ATTRIBUTE => {
+            let qualified = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.get_attribute(node, &qualified);
+            let units = done!(agent, result);
+            string_or_null(agent, units)?
+        }
+        ELEMENT_GET_ATTRIBUTE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let local = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.get_attribute_ns(node, namespace.as_deref(), &local);
+            let units = done!(agent, result);
+            string_or_null(agent, units)?
+        }
+        ELEMENT_SET_ATTRIBUTE => {
+            let qualified = text(agent, first, budget)?;
+            let units = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.set_attribute(node, &qualified, units);
+            nothing(agent, result)?
+        }
+        ELEMENT_SET_ATTRIBUTE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let qualified = text(agent, second, budget)?;
+            let units = text(agent, argument(arguments, 2), budget)?;
+            let result = agent.host.nodes.dom.set_attribute_ns(node, namespace.as_deref(), &qualified, units);
+            nothing(agent, result)?
+        }
+        ELEMENT_REMOVE_ATTRIBUTE => {
+            let qualified = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.remove_attribute(node, &qualified);
+            nothing(agent, result)?
+        }
+        ELEMENT_REMOVE_ATTRIBUTE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let local = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.remove_attribute_ns(node, namespace.as_deref(), &local);
+            nothing(agent, result)?
+        }
+        ELEMENT_TOGGLE_ATTRIBUTE => {
+            let qualified = text(agent, first, budget)?;
+            let force = if second == Value::Undefined { None } else { Some(flag(agent, arguments, 1)) };
+            let result = agent.host.nodes.dom.toggle_attribute(node, &qualified, force);
+            truth(agent, result)?
+        }
+        ELEMENT_HAS_ATTRIBUTE => {
+            let qualified = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.has_attribute(node, &qualified);
+            truth(agent, result)?
+        }
+        ELEMENT_HAS_ATTRIBUTE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let local = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.get_attribute_ns(node, namespace.as_deref(), &local);
+            boolean(done!(agent, result).is_some())
+        }
+        ELEMENT_GET_ATTRIBUTE_NODE => {
+            let qualified = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.get_attribute_node(node, &qualified);
+            found(agent, result)?
+        }
+        ELEMENT_GET_ATTRIBUTE_NODE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let local = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.get_attribute_node_ns(node, namespace.as_deref(), &local);
+            found(agent, result)?
+        }
+        ELEMENT_SET_ATTRIBUTE_NODE | ELEMENT_SET_ATTRIBUTE_NODE_NS => {
+            let attr = node_of_interface(agent, first, I_ATTR)?;
+            let result = agent.host.nodes.dom.set_attribute_node(node, attr);
+            found(agent, result)?
+        }
+        ELEMENT_REMOVE_ATTRIBUTE_NODE => {
+            let attr = node_of_interface(agent, first, I_ATTR)?;
+            let result = agent.host.nodes.dom.remove_attribute_node(node, attr);
+            made(agent, result)?
+        }
+        ELEMENT_INSERT_ADJACENT_ELEMENT => {
+            let position = text(agent, first, budget)?;
+            let element = node_of_interface(agent, second, I_ELEMENT)?;
+            let result = agent.host.nodes.dom.insert_adjacent(node, &position, element);
+            found(agent, result)?
+        }
+        ELEMENT_INSERT_ADJACENT_TEXT => {
+            let position = text(agent, first, budget)?;
+            let units = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.insert_adjacent_text(node, &position, units);
+            nothing(agent, result)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The members of Document that make nodes and describe the document (§4.5).
+#[unconfined]
+fn document_member(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    let second = argument(arguments, 1);
+    let value = match id {
+        DOCUMENT_URL | DOCUMENT_DOCUMENT_URI => reflect::document_url(agent, node)?,
+        DOCUMENT_LOCATION => history::of_document(agent, node),
+        DOCUMENT_COOKIE => storage::cookie(agent, node, None, budget)?,
+        SET_DOCUMENT_COOKIE => storage::cookie(agent, node, Some(first), budget)?,
+        DOCUMENT_COMPAT_MODE => {
+            let result = agent.host.nodes.dom.mode(node);
+            let quirks = done!(agent, result) == Mode::Quirks;
+            agent.ascii(if quirks { b"BackCompat" } else { b"CSS1Compat" })?
+        }
+        DOCUMENT_CONTENT_TYPE => {
+            let kind = match agent.host.nodes.dom.document_data(node) {
+                Ok(document) => document.content_type.clone(),
+                Err(_) => return Err(Abrupt::Defect),
+            };
+            agent.ascii(&kind)?
+        }
+        DOCUMENT_DOCTYPE => {
+            let result = agent.host.nodes.dom.doctype(node);
+            found(agent, result)?
+        }
+        DOCUMENT_DOCUMENT_ELEMENT => {
+            let result = agent.host.nodes.dom.document_element(node);
+            found(agent, result)?
+        }
+        DOCUMENT_BODY => {
+            let result = events::body(&agent.host.nodes.dom, node);
+            found(agent, result)?
+        }
+        DOCUMENT_CREATE_NODE_ITERATOR | DOCUMENT_CREATE_TREE_WALKER => traversal::create(agent, id, arguments, budget)?,
+        DOCUMENT_CREATE_EVENT => events::create_event(agent, first, budget)?,
+        DOCUMENT_CREATE_ELEMENT => {
+            let local = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.create_element_checked(node, &local);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_ELEMENT_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let qualified = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.create_element_ns(node, namespace.as_deref(), &qualified);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_DOCUMENT_FRAGMENT => {
+            let result = agent.host.nodes.dom.create_fragment(node);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_TEXT_NODE => {
+            let units = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.create_text(node, units);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_COMMENT => {
+            let units = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.create_comment(node, units);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_PROCESSING_INSTRUCTION => {
+            let target = text(agent, first, budget)?;
+            let units = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.create_processing_instruction_checked(node, &target, &units);
+            made(agent, result)?
+        }
+        DOCUMENT_IMPORT_NODE => {
+            let source = node_argument(agent, first)?;
+            let subtree = flag(agent, arguments, 1);
+            let result = agent.host.nodes.dom.import_node(node, source, subtree);
+            copied(agent, result)?
+        }
+        DOCUMENT_ADOPT_NODE => {
+            let adopted = node_argument(agent, first)?;
+            let result = agent.host.nodes.dom.adopt_node(adopted, node);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_ATTRIBUTE => {
+            let local = text(agent, first, budget)?;
+            let result = agent.host.nodes.dom.create_attribute(node, &local);
+            made(agent, result)?
+        }
+        DOCUMENT_CREATE_ATTRIBUTE_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let qualified = text(agent, second, budget)?;
+            let result = agent.host.nodes.dom.create_attribute_ns(node, namespace.as_deref(), &qualified);
+            made(agent, result)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// The function `id` of a node's interface, or a constructor of one. A member of the profile that is not bound is a
+/// defect of the page's host.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    if id == NEW_TEXT || id == NEW_COMMENT || id == NEW_DOCUMENT_FRAGMENT {
+        let units = match argument(arguments, 0) {
+            Value::Undefined => Vec::new(),
+            given => if id == NEW_DOCUMENT_FRAGMENT { Vec::new() } else { text(agent, given, budget)? },
+        };
+        let document = agent.host.nodes.document;
+        let result = if id == NEW_TEXT {
+            agent.host.nodes.dom.create_text(document, units)
+        } else if id == NEW_COMMENT {
+            agent.host.nodes.dom.create_comment(document, units)
+        } else {
+            agent.host.nodes.dom.create_fragment(document)
+        };
+        let node = done!(agent, result);
+        return constructed(agent, node, new_target, budget);
+    }
+    if let Some(value) = html_api::without_node(agent, id, this, arguments, new_target, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = collections::member(agent, id, this, arguments, budget)? {
+        return Ok(value);
+    }
+    let Some(node) = node_of(agent, this) else { return Err(Abrupt::Defect) };
+    of_node(agent, id, node, arguments, budget)
+}
+
+/// Runs the steps of what an operation did to the tree that belong to HTML's elements (a select's options and the like),
+/// releases the trees it removed that script has no object of, queues the mutation observers' microtask, and prepares the
+/// script elements it changed, which may run them.
+#[unconfined]
+pub fn settle(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let nodes = &mut agent.host.nodes;
+    let processed = nodes.elements.process(&mut nodes.dom, &[]);
+    let effects = std::mem::replace(&mut nodes.elements.processed, Vec::new());
+    done!(agent, processed);
+    if effects.len() > 0 {
+        agent.host.styles.tree_has_changed();
+    }
+    // A record names nodes that script will see, removed ones among them.
+    let recorded = agent.host.nodes.dom.has_queued_records();
+    for effect in &effects {
+        if let Effect::Removed { node, .. } = effect {
+            if recorded && agent.host.nodes.dom.node(*node).is_ok() {
+                object(agent, *node)?;
+            } else {
+                done!(agent, agent.host.nodes.release_if_unseen(*node));
+            }
+        }
+    }
+    if agent.host.nodes.dom.take_microtask_request() {
+        window::queue_notify(agent)?;
+    }
+    for effect in &effects {
+        match effect {
+            Effect::Connected(node) => {
+                scripting::meta_policy(agent, *node)?;
+                scripting::hide_nonce(agent, *node)?;
+                resources::connected(agent, *node)?;
+                scripting::changed(agent, *node, None, budget)?;
+            }
+            Effect::Inserted(node) => {
+                events::declared(agent, *node)?;
+                resources::appeared(agent, *node)?;
+                details::changed(agent, *node)?;
+                resources::check_style(agent, *node)?;
+            }
+            Effect::ChildrenChanged(node) => {
+                resources::children_changed(agent, *node)?;
+                scripting::changed(agent, *node, None, budget)?;
+            }
+            Effect::ChildrenParsed(node) => resources::children_parsed(agent, *node)?,
+            Effect::Adopted { node, .. } => {
+                events::declared(agent, *node)?;
+                resources::check_style(agent, *node)?;
+            }
+            Effect::Removed { node, .. } => resources::disconnected(agent, *node)?,
+            Effect::AttributeChanged { element, local, namespace, old, new } => {
+                if *namespace == Namespace::XLink && name::is(local, b"href") {
+                    scripting::changed(agent, *element, Some((local.as_slice(), old.is_some(), new.is_some())), budget)?;
+                }
+                if namespace.is_none() {
+                    if name::is(local, b"nonce") && agent.host.nodes.dom.node(*element).is_ok() {
+                        done!(agent, agent.host.nodes.dom.nonce_changed(*element, new.as_deref()));
+                    }
+                    events::attribute_changed(agent, *element, local, new.as_deref())?;
+                    resources::attribute_changed(agent, *element, local)?;
+                    if name::is(local, b"open") {
+                        details::changed(agent, *element)?;
+                    }
+                    resources::check_style(agent, *element)?;
+                    scripting::changed(agent, *element, Some((local.as_slice(), old.is_some(), new.is_some())), budget)?;
+                    // A second `html` or `body` tag gave the element one, which script did not write.
+                    if agent.host.scripting.by_parser && name::is(local, b"nonce") && done!(agent, agent.host.nodes.dom.is_connected(*element)) {
+                        scripting::hide_nonce(agent, *element)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The member `id` of the node.
+#[unconfined]
+fn of_node(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
+    if let Some(value) = markup::member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = hyperlink::member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = collections::of_node(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = html_api::of_node(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = cssom::of_node(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = node_member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = mixin_member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = data_member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    if let Some(value) = element_member(agent, id, node, arguments, budget)? {
+        return Ok(value);
+    }
+    match document_member(agent, id, node, arguments, budget)? {
+        Some(value) => Ok(value),
+        None => Err(Abrupt::Defect),
+    }
+}

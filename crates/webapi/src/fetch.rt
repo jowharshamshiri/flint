@@ -1,0 +1,1414 @@
+//! Fetch (deps.lock's `whatwg-fetch`, §4): what a request goes through from its client to a response, as a machine
+//! that decides and never waits. Its host (the runner, and the page worker with the supervisor's broker)
+//! does what a step asks: it sends an exchange through the network helper, with the cookie jar when the exchange
+//! includes credentials, or reads a blob URL's entry; and hands the outcome back. The page's memory cache (D13,
+//! `transport::cache`) and the CORS-preflight cache are the host's too, passed in with the time.
+//!
+//! What a client may fetch is checked as main fetch says: bad ports, Mixed Content, Content Security Policy before
+//! the request and on its response, the request's mode and the CORS protocol (preflights, the CORS check, filtered
+//! responses), redirects (at most 20, each fetched again from main fetch), the Cross-Origin-Resource-Policy of
+//! opaque responses, a script's or style's MIME type and `X-Content-Type-Options: nosniff`, and Subresource
+//! Integrity. Service workers, user prompts, proxies and keepalive are not part of Flint's profile.
+
+use crate::base64;
+use crate::cors::{self, Credentials};
+use crate::csp::{self, Violation};
+use crate::headers::{self, List};
+use crate::mime;
+use crate::mixed;
+use crate::referrer::{self, Policy};
+use crate::origin::{self, Origin};
+use crate::request::Destination;
+use crate::sri;
+use policy::data;
+use policy::percent;
+use policy::url::{self, Url};
+use std::vec::Vec;
+use transport::cache::{self, Cache, Lookup};
+use transport::exchange::{Header, Method};
+
+/// The most redirects one fetch follows (§4.4 step 7).
+pub const MAX_REDIRECTS: u8 = 20;
+
+/// The most seconds a CORS-preflight cache entry is kept: the imposed limit on max-age (§4.9).
+pub const MAX_PREFLIGHT_AGE: u64 = 7200;
+
+/// The most entries of a CORS-preflight cache; the oldest leave first.
+pub const MAX_PREFLIGHT_ENTRIES: usize = 256;
+
+/// A request's mode (§2.2.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    SameOrigin,
+    NoCors,
+    Cors,
+    Navigate,
+}
+
+/// A request's redirect mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RedirectMode {
+    Follow,
+    Error,
+    Manual,
+}
+
+/// A request's response tainting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tainting {
+    Basic,
+    Cors,
+    Opaque,
+}
+
+/// A request's cache mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheMode {
+    Default,
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+/// A request's referrer, once its client is known: none, or a URL.
+#[derive(Clone, Drop)]
+pub enum Referrer {
+    NoReferrer,
+    Url(Url),
+}
+
+/// What a request's client gives it (its environment settings object and policy container): its origin, its CSP
+/// list, the generation of its document, whose memory cache the request uses, and its `Accept-Language`.
+#[derive(Clone, Drop)]
+pub struct Client {
+    pub origin: Origin,
+    pub csp: csp::List,
+    pub generation: u64,
+    pub accept_language: Vec<u8>,
+    pub referrer_policy: Policy,
+    /// The page's authentication entries (§3.3): an origin, and the `Authorization` that a server of it took.
+    pub entries: Vec<(Origin, Vec<u8>)>,
+}
+
+/// A request (§2.2.5): what its fetch reads and changes.
+#[derive(Clone, Drop)]
+pub struct Request {
+    pub method: Method,
+    /// Its current URL: the last of its URL list.
+    pub url: Url,
+    /// The URLs of its URL list before the current URL: those it was redirected from, in order.
+    pub earlier: Vec<Url>,
+    pub headers: List,
+    pub body: Option<Vec<u8>>,
+    pub origin: Origin,
+    pub destination: Destination,
+    pub mode: Mode,
+    pub credentials: Credentials,
+    pub redirect: RedirectMode,
+    pub cache: CacheMode,
+    pub referrer: Referrer,
+    pub referrer_policy: Policy,
+    /// The use-CORS-preflight flag: XMLHttpRequest's upload listeners set it.
+    pub use_preflight: bool,
+    /// The unsafe-request flag: set by fetch() and XMLHttpRequest, whose requests may have unsafe headers.
+    pub unsafe_request: bool,
+    /// Integrity metadata (SRI), the empty string for none.
+    pub integrity: Vec<u16>,
+    /// The cryptographic nonce metadata and parser metadata, for CSP.
+    pub nonce: Vec<u16>,
+    pub parser_inserted: bool,
+    /// Its initiator is "imageset": an image that a `srcset` or a `picture` element offers.
+    pub from_image_set: bool,
+    pub tainting: Tainting,
+    /// The blob that its URL's entry had when the URL was parsed, for a blob: URL: its bytes and type.
+    pub blob: Option<(Vec<u8>, Vec<u8>)>,
+    pub redirect_count: u8,
+    /// Its "use-URL-credentials flag": its URL's credentials come before an authentication entry.
+    pub use_url_credentials: bool,
+}
+
+impl Request {
+    /// A request for `url` from `origin`, with the defaults of §2.2.5 that fetch() does not change: GET, no body,
+    /// mode no-cors, credentials same-origin, redirect follow, cache default, the empty destination.
+    pub fn new(url: Url, origin: Origin) -> Request {
+        Request {
+            method: Method::get(),
+            url,
+            earlier: Vec::new(),
+            headers: List::new(),
+            body: None,
+            origin,
+            destination: Destination::Empty,
+            mode: Mode::NoCors,
+            credentials: Credentials::SameOrigin,
+            redirect: RedirectMode::Follow,
+            cache: CacheMode::Default,
+            referrer: Referrer::NoReferrer,
+            referrer_policy: Policy::Empty,
+            use_preflight: false,
+            unsafe_request: false,
+            integrity: Vec::new(),
+            nonce: Vec::new(),
+            parser_inserted: false,
+            from_image_set: false,
+            tainting: Tainting::Basic,
+            blob: None,
+            redirect_count: 0,
+            use_url_credentials: false,
+        }
+    }
+
+    /// The current URL: the last of the URL list.
+    pub fn current_url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The URL list (§2.2.5): the URL asked for, each it was redirected to, and the current URL last.
+    pub fn url_list(&self) -> Vec<Url> {
+        let mut out: Vec<Url> = Vec::new();
+        for u in self.earlier.iter() {
+            out.push(u.clone());
+        }
+        out.push(self.url.clone());
+        out
+    }
+
+    /// Whether its redirect-taint is "same-origin" (§2.2.5): no URL of the list was reached from another origin
+    /// that the request's own origin is not the same as.
+    fn same_origin_taint(&self) -> bool {
+        let mut last: Option<Origin> = None;
+        for u in self.url_list().iter() {
+            let here = Origin::of(u);
+            if let Some(previous) = &last {
+                if !here.same(previous) && !self.origin.same(previous) {
+                    return false;
+                }
+            }
+            last = Some(here);
+        }
+        true
+    }
+
+    /// Byte-serializing a request origin (§2.2.5): `null` once the redirect-taint is not "same-origin".
+    pub fn serialized_origin(&self) -> Vec<u8> {
+        if !self.same_origin_taint() {
+            return b"null".to_vec();
+        }
+        self.origin.serialize()
+    }
+
+    pub fn csp_request(&self) -> csp::Request {
+        csp::Request {
+            url: self.current_url().clone(),
+            destination: self.destination,
+            nonce: self.nonce.clone(),
+            integrity: self.integrity.clone(),
+            parser_inserted: self.parser_inserted,
+            redirect_count: self.redirect_count as u32,
+        }
+    }
+}
+
+/// Why a fetch came to a network error: what the console says of it. A script sees only that it failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    BadPort,
+    MixedContent,
+    ContentSecurityPolicy,
+    SameOriginMode,
+    Scheme,
+    NoCorsRedirectMode,
+    Cors,
+    Preflight,
+    RedirectLocation,
+    RedirectScheme,
+    RedirectCount,
+    RedirectCredentials,
+    RedirectMode,
+    CrossOriginResourcePolicy,
+    MimeType,
+    Nosniff,
+    Integrity,
+    Range,
+    NotCached,
+    Data,
+    Blob,
+    /// The exchange itself failed (TLS, DNS, a refused connection, a limit), or was refused by the host's policy.
+    Network,
+}
+
+impl Failure {
+    pub fn message(self) -> &'static [u8] {
+        match self {
+            Failure::BadPort => b"the URL's port is a bad port",
+            Failure::MixedContent => b"a secure page's request for an insecure URL is blocked as mixed content",
+            Failure::ContentSecurityPolicy => b"the page's Content Security Policy blocks the request",
+            Failure::SameOriginMode => b"a same-origin request was for another origin",
+            Failure::Scheme => b"the URL's scheme cannot be fetched",
+            Failure::NoCorsRedirectMode => b"a no-cors request must follow redirects",
+            Failure::Cors => b"the response failed the CORS check",
+            Failure::Preflight => b"the CORS preflight did not allow the request",
+            Failure::RedirectLocation => b"a redirect's Location is not a URL",
+            Failure::RedirectScheme => b"a redirect led to a URL that is not HTTP(S)",
+            Failure::RedirectCount => b"the request was redirected more than 20 times",
+            Failure::RedirectCredentials => b"a CORS request was redirected to a URL with credentials",
+            Failure::RedirectMode => b"the request was redirected and its redirect mode is error",
+            Failure::CrossOriginResourcePolicy => b"the response's Cross-Origin-Resource-Policy blocks it",
+            Failure::MimeType => b"the response's MIME type cannot be a script",
+            Failure::Nosniff => b"the response's MIME type is not allowed under X-Content-Type-Options: nosniff",
+            Failure::Integrity => b"the response does not match the request's integrity metadata",
+            Failure::Range => b"an opaque response is a range response to a request that asked for no range",
+            Failure::NotCached => b"an only-if-cached request found nothing cached",
+            Failure::Data => b"the data: URL cannot be processed",
+            Failure::Blob => b"the blob: URL has no entry, or cannot be fetched so",
+            Failure::Network => b"the request failed on the network",
+        }
+    }
+}
+
+/// A response's type (§2.2.6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Basic,
+    Cors,
+    Default,
+    Error,
+    Opaque,
+    OpaqueRedirect,
+}
+
+/// A response: its type and its internal response, of which its type says what a script may see.
+#[derive(Clone, Drop)]
+pub struct Response {
+    pub kind: Kind,
+    pub failure: Option<Failure>,
+    pub status: u16,
+    /// The status message: the status line's reason phrase.
+    pub status_message: Vec<u8>,
+    pub url_list: Vec<Url>,
+    pub headers: List,
+    /// The body; none for a null body (HEAD, a null body status, an about:blank or error response).
+    pub body: Option<Vec<u8>>,
+    /// The CORS-exposed header-name list.
+    pub exposed: Vec<Vec<u8>>,
+    pub request_includes_credentials: bool,
+    pub range_requested: bool,
+    /// The number of the fetch whose body is still coming, which is not in `body` yet.
+    pub arriving: Option<u64>,
+    /// The network failed before the body had come whole: reading it fails.
+    pub broken: bool,
+}
+
+impl Response {
+    /// A network error.
+    pub fn error(failure: Failure) -> Response {
+        Response {
+            kind: Kind::Error,
+            failure: Some(failure),
+            status: 0,
+            status_message: Vec::new(),
+            url_list: Vec::new(),
+            headers: List::new(),
+            body: None,
+            exposed: Vec::new(),
+            request_includes_credentials: false,
+            range_requested: false,
+            arriving: None,
+            broken: false,
+        }
+    }
+
+    fn internal(status: u16, status_message: Vec<u8>, headers: List, body: Option<Vec<u8>>) -> Response {
+        Response {
+            kind: Kind::Default,
+            failure: None,
+            status,
+            status_message,
+            url_list: Vec::new(),
+            headers,
+            body,
+            exposed: Vec::new(),
+            request_includes_credentials: false,
+            range_requested: false,
+            arriving: None,
+            broken: false,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.kind == Kind::Error
+    }
+
+    /// The status a script sees: none of an opaque, opaque-redirect or error response.
+    pub fn visible_status(&self) -> u16 {
+        match self.kind {
+            Kind::Opaque | Kind::OpaqueRedirect | Kind::Error => 0,
+            _ => self.status,
+        }
+    }
+
+    /// The status message a script sees: none of an opaque, opaque-redirect or error response.
+    pub fn visible_status_message(&self) -> &[u8] {
+        match self.kind {
+            Kind::Opaque | Kind::OpaqueRedirect | Kind::Error => &[],
+            _ => self.status_message.as_slice(),
+        }
+    }
+
+    /// The URL a script sees: the last of the list, none for an opaque or error response.
+    pub fn visible_url(&self) -> Option<&Url> {
+        match self.kind {
+            Kind::Opaque | Kind::Error => None,
+            _ => self.url_list.last(),
+        }
+    }
+
+    /// Whether a script sees it as redirected: its URL list has more than one URL.
+    pub fn redirected(&self) -> bool {
+        match self.kind {
+            Kind::Opaque | Kind::OpaqueRedirect | Kind::Error => false,
+            _ => self.url_list.len() > 1,
+        }
+    }
+
+    /// The headers a script sees (§2.2.6's filtered responses).
+    pub fn visible_headers(&self) -> List {
+        match self.kind {
+            Kind::Basic => cors::basic_filtered(&self.headers),
+            Kind::Cors => cors::cors_filtered(&self.headers, &self.exposed),
+            Kind::Default => self.headers.clone(),
+            Kind::Error | Kind::Opaque | Kind::OpaqueRedirect => List::new(),
+        }
+    }
+
+    /// The body a script sees: none of an opaque, opaque-redirect or error response.
+    pub fn visible_body(&self) -> Option<&Vec<u8>> {
+        match self.kind {
+            Kind::Opaque | Kind::OpaqueRedirect | Kind::Error => None,
+            _ => self.body.as_ref(),
+        }
+    }
+}
+
+/// One HTTP exchange for the host to send: through its broker, with its cookies attached and the response's
+/// stored when `credentials` is set.
+#[derive(Clone, Drop)]
+pub struct Exchange {
+    pub url: Url,
+    pub method: Method,
+    pub headers: List,
+    pub body: Vec<u8>,
+    pub credentials: bool,
+    pub destination: Destination,
+    /// The redirects its fetch followed before it.
+    pub redirect_count: u8,
+}
+
+/// What came back of an exchange: a response, or a failure of the network or of the host's policy.
+#[derive(Clone, Drop)]
+pub enum Outcome {
+    Response { status: u16, status_text: Vec<u8>, headers: List, body: Vec<u8> },
+    Failed,
+}
+
+/// What the host does next.
+#[derive(Clone, Drop)]
+pub enum Step {
+    /// Send this exchange and give its outcome to `received`, with the time of the request and of the response.
+    Send(Exchange),
+    /// Read the entry of this blob URL and give it to `blob`.
+    Blob(Url),
+    /// The fetch is done.
+    Done(Response),
+}
+
+/// One entry of the CORS-preflight cache (§4.9): what a preflight's response allowed, for whom, until when.
+#[derive(Clone, Drop)]
+struct PreflightEntry {
+    origin: Vec<u8>,
+    url: Vec<u8>,
+    expires: u64,
+    credentials: bool,
+    /// A method, or a header name, that it allows; `*` allows any.
+    method: Option<Vec<u8>>,
+    header: Option<Vec<u8>>,
+}
+
+/// The CORS-preflight cache (§4.9), the host's for each page; times are seconds.
+#[derive(Clone, Drop)]
+pub struct PreflightCache {
+    entries: Vec<PreflightEntry>,
+}
+
+impl PreflightCache {
+    pub fn new() -> PreflightCache {
+        PreflightCache { entries: Vec::new() }
+    }
+
+    fn matches(e: &PreflightEntry, request: &Request, now: u64) -> bool {
+        e.expires > now && e.origin == request.serialized_origin()
+            && e.url == request.current_url().serialize(false)
+            && (e.credentials || request.credentials != Credentials::Include)
+    }
+
+    fn method_match(&self, request: &Request, method: &[u8], now: u64) -> bool {
+        for e in self.entries.iter() {
+            if let Some(m) = &e.method {
+                if PreflightCache::matches(e, request, now) && (m.as_slice() == method || m.as_slice() == b"*") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn header_match(&self, request: &Request, name: &[u8], now: u64) -> bool {
+        for e in self.entries.iter() {
+            if let Some(h) = &e.header {
+                if PreflightCache::matches(e, request, now)
+                    && (headers::same(h, name) || (h.as_slice() == b"*" && request.credentials != Credentials::Include
+                        && !headers::is_cors_non_wildcard_request_header_name(name)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn put(&mut self, request: &Request, expires: u64, method: Option<Vec<u8>>, header: Option<Vec<u8>>) {
+        let origin = request.serialized_origin();
+        let url = request.current_url().serialize(false);
+        let credentials = request.credentials == Credentials::Include;
+        let mut kept: Vec<PreflightEntry> = Vec::new();
+        for e in self.entries.iter() {
+            let same_item = match (&method, &e.method, &header, &e.header) {
+                (Some(m), Some(n), _, _) => m == n,
+                (_, _, Some(h), Some(g)) => headers::same(h, g),
+                _ => false,
+            };
+            if !(same_item && e.origin == origin && e.url == url && e.credentials == credentials) {
+                kept.push(e.clone());
+            }
+        }
+        let mut entries: Vec<PreflightEntry> = Vec::new();
+        let skip = if kept.len() >= MAX_PREFLIGHT_ENTRIES { kept.len() + 1 - MAX_PREFLIGHT_ENTRIES } else { 0 };
+        for (i, e) in kept.iter().enumerate() {
+            if i >= skip {
+                entries.push(e.clone());
+            }
+        }
+        entries.push(PreflightEntry { origin, url, expires, credentials, method, header });
+        self.entries = entries;
+    }
+
+    /// Clear cache entries using `request` (§4.9): its origin's and current URL's.
+    fn clear(&mut self, request: &Request) {
+        let origin = request.serialized_origin();
+        let url = request.current_url().serialize(false);
+        let mut kept: Vec<PreflightEntry> = Vec::new();
+        for e in self.entries.iter() {
+            if !(e.origin == origin && e.url == url) {
+                kept.push(e.clone());
+            }
+        }
+        self.entries = kept;
+    }
+}
+
+/// What a fetch waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Ready,
+    Preflight,
+    Network,
+    Blob,
+    Done,
+}
+
+/// The cache state of the exchange that a fetch waits for.
+#[derive(Clone, Drop)]
+enum Stored {
+    /// No stored response is involved: what comes back is stored if it may be.
+    Nothing,
+    /// The exchange validates a stored response, which a 304 freshens.
+    Validating,
+    /// The request is not to be stored or served from the cache.
+    Bypass,
+}
+
+/// What a step of main fetch came to: a step for the host, or main fetch again, for a redirect it follows.
+#[derive(Clone, Drop)]
+enum Next {
+    Step(Step),
+    Again,
+}
+
+/// One fetch in progress.
+#[derive(Clone, Drop)]
+pub struct Fetcher {
+    pub request: Request,
+    pub client: Client,
+    /// The CSP violations the fetch found, for the host to report to its client (`securitypolicyviolation`).
+    pub violations: Vec<Violation>,
+    stage: Stage,
+    /// Whether the fetch went through a CORS preflight, which makes its first request CORS.
+    preflight: bool,
+    include_credentials: bool,
+    stored: Stored,
+    /// The headers of the exchange it waits for, as sent: the cache's key reads them.
+    sent: List,
+    /// It is sent again with its URL's credentials ("isAuthenticationFetch").
+    authenticating: bool,
+    /// The authentication entry that it made, for the host to keep.
+    pub entry: Option<(Origin, Vec<u8>)>,
+    /// It has had its response's head, and the body comes after; and what its cache is to store once it has.
+    pub early: bool,
+    late: Option<Late>,
+    /// The headers that the browser gives the request where it has none of its own: Accept and Accept-Language.
+    defaults: List,
+}
+
+/// What the cache stores of a response whose body comes later.
+#[derive(Clone, Drop)]
+struct Late {
+    url: Vec<u8>,
+    sent: Vec<Header>,
+    status: u16,
+    status_text: Vec<u8>,
+    headers: Vec<Header>,
+    request_time: u64,
+    response_time: u64,
+}
+
+/// The `Authorization` value of a URL's credentials (RFC 7617), whose bytes it percent-encodes.
+fn basic(url: &Url) -> Vec<u8> {
+    let mut given = percent::decode(&url.username);
+    given.push(b':');
+    given.extend_from_slice(&percent::decode(&url.password));
+    let mut value = b"Basic ".to_vec();
+    value.extend_from_slice(&base64::encode(&given));
+    value
+}
+
+/// Whether a response asks for Basic authentication, the scheme that a URL's credentials are for.
+fn asks_for_basic(response_headers: &List) -> bool {
+    for (name, value) in &response_headers.headers {
+        if headers::same(name, b"WWW-Authenticate") && value.len() >= 5 && headers::same(&value[..5], b"Basic") {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(s);
+    out
+}
+
+/// Whether `port` is a bad port (§2.9).
+pub fn is_bad_port(port: u16) -> bool {
+    const BAD: [u16; 81] = [
+        0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+        110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530,
+        531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190,
+        5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679,
+    ];
+    for b in BAD.iter() {
+        if *b == port {
+            return true;
+        }
+    }
+    port == 6697 || port == 10080
+}
+
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn is_http(url: &Url) -> bool {
+    url.scheme.as_slice() == b"http" || url.scheme.as_slice() == b"https"
+}
+
+/// Whether a destination is script-like (§2.2.5).
+pub fn is_script_like(d: Destination) -> bool {
+    match d {
+        Destination::AudioWorklet | Destination::PaintWorklet | Destination::Script | Destination::ServiceWorker
+        | Destination::SharedWorker | Destination::Worker => true,
+        _ => false,
+    }
+}
+
+/// Whether `status` is a null body status (§2.2.6): 101, 103, 204, 205 or 304.
+pub fn is_null_body_status(status: u16) -> bool {
+    status == 101 || status == 103 || status == 204 || status == 205 || status == 304
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Should the response be blocked due to its MIME type (§3.?): a script-like request's audio, image, video or CSV.
+fn blocked_by_mime(destination: Destination, response_headers: &List) -> bool {
+    let Some(mime) = headers::extract_mime_type(response_headers) else { return false };
+    if !is_script_like(destination) {
+        return false;
+    }
+    let essence = mime.essence();
+    let e = essence.as_slice();
+    starts_with(e, b"audio/") || starts_with(e, b"image/") || starts_with(e, b"video/") || e == b"text/csv"
+}
+
+/// Should the response be blocked due to nosniff (§3.4.?): with `X-Content-Type-Options: nosniff`, a script-like
+/// request's response that is not JavaScript, or a style's that is not text/css.
+fn blocked_by_nosniff(destination: Destination, response_headers: &List) -> bool {
+    let Some(values) = response_headers.get_decode_split(b"X-Content-Type-Options") else { return false };
+    let Some(first) = values.first() else { return false };
+    if !headers::same(first, b"nosniff") {
+        return false;
+    }
+    let mime = headers::extract_mime_type(response_headers);
+    if is_script_like(destination) {
+        return match &mime {
+            Some(m) => !m.is_javascript(),
+            None => true,
+        };
+    }
+    if destination == Destination::Style {
+        return match &mime {
+            Some(m) => m.essence().as_slice() != b"text/css",
+            None => true,
+        };
+    }
+    false
+}
+
+/// The cross-origin resource policy internal check (§3.?), with the embedder policy "unsafe-none", for a response
+/// at `response_url` to a request from `origin`.
+fn blocked_by_corp(origin: &Origin, response_url: &Url, response_headers: &List) -> bool {
+    let Some(policy) = response_headers.get(b"Cross-Origin-Resource-Policy") else { return false };
+    let target = Origin::of(response_url);
+    if policy.as_slice() == b"same-origin" {
+        return !origin.same(&target);
+    }
+    if policy.as_slice() == b"same-site" {
+        let same = origin::schemelessly_same_site(origin, &target);
+        return !(same && (origin.scheme.as_slice() == b"https" || response_url.scheme.as_slice() != b"https"));
+    }
+    false
+}
+
+fn to_transport(list: &List) -> Vec<Header> {
+    let mut out: Vec<Header> = Vec::new();
+    for (n, v) in list.headers.iter() {
+        out.push(Header { name: n.clone(), value: v.clone() });
+    }
+    out
+}
+
+fn from_transport(list: &[Header]) -> List {
+    let mut out = List::new();
+    for h in list.iter() {
+        out.headers.push((h.name.clone(), h.value.clone()));
+    }
+    out
+}
+
+impl Fetcher {
+    /// A fetch of `request` for `client` (§4.1 fetch, steps that set up the request). Its `Accept` (what its destination asks
+    /// for, unless it has one) and its `Accept-Language` are kept apart until it is sent: they are the browser's, so they never
+    /// make a request need a CORS preflight, nor does a preflight ask about them.
+    pub fn new(request: Request, client: Client) -> Fetcher {
+        let mut request = request;
+        let mut defaults = List::new();
+        if !request.headers.contains(b"Accept") {
+            defaults.append(b"Accept", match request.destination {
+                Destination::Image => b"image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5".as_slice(),
+                Destination::Json => b"application/json,*/*;q=0.5",
+                Destination::Style => b"text/css,*/*;q=0.1",
+                Destination::Text => b"text/plain,*/*;q=0.5",
+                _ => b"*/*",
+            });
+        }
+        // Main fetch, step 8: a request without a policy takes its client's.
+        request.referrer_policy = request.referrer_policy.or(client.referrer_policy);
+        if !request.headers.contains(b"Accept-Language") && client.accept_language.len() > 0 {
+            defaults.append(b"Accept-Language", &client.accept_language);
+        }
+        Fetcher {
+            request,
+            client,
+            violations: Vec::new(),
+            stage: Stage::Ready,
+            preflight: false,
+            include_credentials: false,
+            stored: Stored::Nothing,
+            sent: List::new(),
+            authenticating: false,
+            entry: None,
+            early: false,
+            late: None,
+            defaults,
+        }
+    }
+
+    /// Starts the fetch: main fetch.
+    pub fn start(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, now: u64) -> Step {
+        let first = self.main_fetch(cache, preflights, now);
+        self.drive(cache, preflights, now, first)
+    }
+
+    /// Runs main fetch again for each redirect it follows, at most 20 and so at most 22 times in all, until a step
+    /// for the host comes.
+    fn drive(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, now: u64, first: Next) -> Step {
+        let mut next = first;
+        for _ in 0..(MAX_REDIRECTS as usize + 2) {
+            match next {
+                Next::Step(step) => return self.settle(preflights, step),
+                Next::Again => next = self.main_fetch(cache, preflights, now),
+            }
+        }
+        let response = Response::error(Failure::RedirectCount);
+        self.stage = Stage::Done;
+        self.settle(preflights, Step::Done(response))
+    }
+
+    /// A fetch that went through a CORS preflight and came to a network error clears the preflight cache's entries
+    /// for its origin and URL (§4.1 main fetch, the CORS-with-preflight case).
+    fn settle(&mut self, preflights: &mut PreflightCache, step: Step) -> Step {
+        if let Step::Done(response) = &step {
+            if response.is_error() && self.preflight {
+                preflights.clear(&self.request);
+            }
+        }
+        step
+    }
+
+    fn done(&mut self, response: Response) -> Next {
+        self.stage = Stage::Done;
+        Next::Step(Step::Done(response))
+    }
+
+    fn fail(&mut self, failure: Failure) -> Next {
+        self.done(Response::error(failure))
+    }
+
+    /// Main fetch (§4.1) up to the point where it waits, from the start or from a redirect.
+    fn main_fetch(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, now: u64) -> Next {
+        let csp_request = self.request.csp_request();
+        let reported = csp::report_request(&self.client.csp, &csp_request);
+        self.violations.extend_from_slice(&reported.violations);
+        let destination = self.request.destination;
+        let client_origin = self.client.origin.clone();
+        let from_image_set = self.request.from_image_set;
+        mixed::upgrade(&mut self.request.url, destination, from_image_set, &client_origin);
+        let current = self.request.current_url().clone();
+        if is_http(&current) && is_bad_port(current.effective_port().unwrap_or(0)) {
+            return self.fail(Failure::BadPort);
+        }
+        if mixed::should_block_request(&self.client.origin, &current, self.request.mode == Mode::Navigate) {
+            return self.fail(Failure::MixedContent);
+        }
+        // What is sent to one URL is the referrer of the next: a redirect never says more than was said before it.
+        if let Referrer::Url(from) = &self.request.referrer {
+            self.request.referrer = match referrer::value(self.request.referrer_policy, from, &current) {
+                Some(value) => match url::parse(&value, None) {
+                    Ok(kept) => Referrer::Url(kept),
+                    Err(_) => Referrer::NoReferrer,
+                },
+                None => Referrer::NoReferrer,
+            };
+        }
+        let verdict = csp::should_block_request(&self.client.csp, &self.request.csp_request());
+        self.violations.extend_from_slice(&verdict.violations);
+        if verdict.blocked {
+            return self.fail(Failure::ContentSecurityPolicy);
+        }
+        let same_origin = Origin::of(&current).same(&self.request.origin);
+        let scheme = current.scheme.clone();
+        if (same_origin && self.request.tainting == Tainting::Basic) || scheme.as_slice() == b"data"
+            || self.request.mode == Mode::Navigate
+        {
+            self.request.tainting = Tainting::Basic;
+            return self.scheme_fetch(cache, preflights, now);
+        }
+        if self.request.mode == Mode::SameOrigin {
+            return self.fail(Failure::SameOriginMode);
+        }
+        if self.request.mode == Mode::NoCors {
+            if self.request.redirect != RedirectMode::Follow {
+                return self.fail(Failure::NoCorsRedirectMode);
+            }
+            self.request.tainting = Tainting::Opaque;
+            return self.scheme_fetch(cache, preflights, now);
+        }
+        if !is_http(&current) {
+            return self.fail(Failure::Scheme);
+        }
+        self.request.tainting = Tainting::Cors;
+        let unsafe_names = headers::cors_unsafe_request_header_names(&self.request.headers);
+        let make_preflight = self.request.use_preflight
+            || (self.request.unsafe_request
+                && (!headers::is_cors_safelisted_method(self.request.method.name()) || unsafe_names.len() > 0));
+        self.preflight = make_preflight;
+        self.http_fetch(cache, preflights, make_preflight, now)
+    }
+
+    /// Scheme fetch (§4.2).
+    fn scheme_fetch(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, now: u64) -> Next {
+        let current = self.request.current_url().clone();
+        let scheme = current.scheme.clone();
+        if scheme.as_slice() == b"about" {
+            if current.path.as_slice() == b"blank" && current.query.is_none() {
+                let mut list = List::new();
+                list.append(b"Content-Type", b"text/html;charset=utf-8");
+                return self.finish(Response::internal(200, b"OK".to_vec(), list, Some(Vec::new())));
+            }
+            return self.fail(Failure::Scheme);
+        }
+        if scheme.as_slice() == b"blob" {
+            if !self.request.method.is(b"GET") {
+                return self.fail(Failure::Blob);
+            }
+            self.stage = Stage::Blob;
+            if let Some(entry) = self.request.blob.take() {
+                return self.blob_entry(Some(entry));
+            }
+            return Next::Step(Step::Blob(current));
+        }
+        if scheme.as_slice() == b"data" {
+            return match data::process(&current) {
+                Ok(processed) => {
+                    let mut list = List::new();
+                    let kind = match mime::parse_bytes(&processed.mime) {
+                        Some(kind) => kind.serialize(),
+                        None => b"text/plain;charset=US-ASCII".to_vec(),
+                    };
+                    list.append(b"Content-Type", &kind);
+                    self.finish(Response::internal(200, b"OK".to_vec(), list, Some(processed.body)))
+                }
+                Err(_) => self.fail(Failure::Data),
+            };
+        }
+        if is_http(&current) {
+            return self.http_fetch(cache, preflights, false, now);
+        }
+        self.fail(Failure::Scheme)
+    }
+
+    /// The host's answer to `Step::Blob`: the entry's bytes and type, if the URL has one.
+    pub fn blob(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, now: u64, entry: Option<(Vec<u8>, Vec<u8>)>) -> Step {
+        let next = self.blob_entry(entry);
+        self.drive(cache, preflights, now, next)
+    }
+
+    fn blob_entry(&mut self, entry: Option<(Vec<u8>, Vec<u8>)>) -> Next {
+        if self.stage != Stage::Blob {
+            return self.fail(Failure::Blob);
+        }
+        match entry {
+            Some((bytes, kind)) => {
+                if let Some(asked) = self.request.headers.get(b"Range") {
+                    return self.blob_range(&asked, &bytes, &kind);
+                }
+                let mut list = List::new();
+                list.append(b"Content-Length", &decimal(bytes.len() as u64));
+                list.append(b"Content-Type", &kind);
+                self.finish(Response::internal(200, b"OK".to_vec(), list, Some(bytes)))
+            }
+            None => self.fail(Failure::Blob),
+        }
+    }
+
+    /// The part of a blob that a `Range` header asks for (§4.2, "blob"); none is a network error.
+    fn blob_range(&mut self, asked: &[u8], bytes: &[u8], kind: &[u8]) -> Next {
+        let whole = bytes.len() as u64;
+        let Some(range) = headers::parse_range(asked, true) else { return self.fail(Failure::Blob) };
+        let last = whole.saturating_sub(1);
+        let (start, end) = match range.start {
+            Some(start) => (start, range.end.unwrap_or(last).min(last)),
+            None => (whole.saturating_sub(range.end.unwrap_or(0)), last),
+        };
+        if start >= whole {
+            return self.fail(Failure::Blob);
+        }
+        let part = bytes.get(start as usize..(end as usize).saturating_add(1)).unwrap_or(b"");
+        let mut place = b"bytes ".to_vec();
+        place.extend_from_slice(&decimal(start));
+        place.push(b'-');
+        place.extend_from_slice(&decimal(end));
+        place.push(b'/');
+        place.extend_from_slice(&decimal(whole));
+        let mut list = List::new();
+        list.append(b"Content-Length", &decimal(part.len() as u64));
+        list.append(b"Content-Type", kind);
+        list.append(b"Content-Range", &place);
+        self.finish(Response::internal(206, b"Partial Content".to_vec(), list, Some(part.to_vec())))
+    }
+
+    /// HTTP fetch (§4.3) until the network: a CORS preflight first when it is needed and not cached.
+    fn http_fetch(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, make_preflight: bool, now: u64) -> Next {
+        if make_preflight {
+            let method = self.request.method.name().to_vec();
+            let method_cached = preflights.method_match(&self.request, &method, now);
+            let mut headers_cached = true;
+            for name in headers::cors_unsafe_request_header_names(&self.request.headers).iter() {
+                if !preflights.header_match(&self.request, name, now) {
+                    headers_cached = false;
+                }
+            }
+            let needs = (!method_cached
+                && (!headers::is_cors_safelisted_method(&method) || self.request.use_preflight))
+                || !headers_cached;
+            if needs {
+                return self.send_preflight();
+            }
+        }
+        self.network_or_cache(cache, now)
+    }
+
+    /// The exchange of a CORS-preflight fetch (§4.9).
+    fn send_preflight(&mut self) -> Next {
+        let mut list = cors::preflight_headers(self.request.method.name(), &self.request.headers);
+        let current = self.request.current_url().clone();
+        if let Referrer::Url(r) = &self.request.referrer {
+            list.append(b"Referer", &r.serialize(false));
+        }
+        list.append(b"Origin", &self.request.serialized_origin());
+        list.append(b"User-Agent", transport::exchange::USER_AGENT);
+        self.stage = Stage::Preflight;
+        self.sent = list.clone();
+        Next::Step(Step::Send(Exchange {
+            url: current,
+            method: Method::options(),
+            headers: list,
+            body: Vec::new(),
+            credentials: false,
+            destination: self.request.destination,
+            redirect_count: self.request.redirect_count,
+        }))
+    }
+
+    /// HTTP-network-or-cache fetch (§4.5) until the network, or with the response the cache gives.
+    fn network_or_cache(&mut self, cache: &mut Cache, now: u64) -> Next {
+        let request = &self.request;
+        self.include_credentials = request.credentials == Credentials::Include
+            || (request.credentials == Credentials::SameOrigin && request.tainting == Tainting::Basic);
+        let mut list = request.headers.clone();
+        for (name, value) in &self.defaults.headers {
+            list.append(name, value);
+        }
+        let current = request.current_url().clone();
+        if let Referrer::Url(r) = &request.referrer {
+            list.append(b"Referer", &r.serialize(false));
+        }
+        // "Append a request `Origin` header" (§3.2).
+        let mut origin_value = request.serialized_origin();
+        if request.tainting == Tainting::Cors {
+            list.append(b"Origin", &origin_value);
+        } else if !request.method.is(b"GET") && !request.method.is(b"HEAD") {
+            let hidden = request.mode != Mode::Cors && match request.referrer_policy {
+                Policy::NoReferrer => true,
+                Policy::NoReferrerWhenDowngrade | Policy::StrictOrigin | Policy::StrictOriginWhenCrossOrigin => {
+                    request.origin.tuple && request.origin.scheme.as_slice() == b"https" && current.scheme.as_slice() != b"https"
+                }
+                Policy::SameOrigin => !request.origin.same(&Origin::of(&current)),
+                _ => false,
+            };
+            if hidden {
+                origin_value = b"null".to_vec();
+            }
+            list.append(b"Origin", &origin_value);
+        }
+        if !list.contains(b"User-Agent") {
+            list.append(b"User-Agent", transport::exchange::USER_AGENT);
+        }
+        let mut mode = request.cache;
+        if mode == CacheMode::Default
+            && (list.contains(b"If-Modified-Since") || list.contains(b"If-None-Match")
+                || list.contains(b"If-Unmodified-Since") || list.contains(b"If-Match") || list.contains(b"If-Range"))
+        {
+            mode = CacheMode::NoStore;
+        }
+        if mode == CacheMode::NoCache && !list.contains(b"Cache-Control") {
+            list.append(b"Cache-Control", b"max-age=0");
+        }
+        if mode == CacheMode::NoStore || mode == CacheMode::Reload {
+            if !list.contains(b"Pragma") {
+                list.append(b"Pragma", b"no-cache");
+            }
+            if !list.contains(b"Cache-Control") {
+                list.append(b"Cache-Control", b"no-cache");
+            }
+        }
+        if list.contains(b"Range") {
+            list.append(b"Accept-Encoding", b"identity");
+        }
+        if self.include_credentials && !list.contains(b"Authorization") {
+            let origin = Origin::of(&current);
+            let mut value: Option<Vec<u8>> = None;
+            if !request.use_url_credentials || !current.has_credentials() {
+                for (at, given) in &self.client.entries {
+                    if at.same(&origin) {
+                        value = Some(given.clone());
+                    }
+                }
+            }
+            if value.is_none() && self.authenticating && current.has_credentials() {
+                value = Some(basic(&current));
+            }
+            if let Some(value) = value {
+                list.append(b"Authorization", &value);
+            }
+        }
+        // The cache: its key is the client's origin and the URL, within the client's generation (D13).
+        let key_origin = self.client.origin.serialize();
+        let key_url = current.serialize(false);
+        self.stored = Stored::Nothing;
+        if mode != CacheMode::NoStore && mode != CacheMode::Reload {
+            let lookup = cache.lookup(self.client.generation, &key_origin, &key_url, &request.method, &to_transport(&list), now);
+            match lookup {
+                Lookup::Fresh { status, status_text, headers: stored, body } => {
+                    if mode != CacheMode::NoCache {
+                        let response = Response::internal(status, status_text, from_transport(&stored), Some(body));
+                        return self.from_network(response);
+                    }
+                    self.stored = Stored::Validating;
+                }
+                Lookup::Stale { conditions, status, status_text, headers: stored, body } => {
+                    if mode == CacheMode::ForceCache || mode == CacheMode::OnlyIfCached {
+                        let response = Response::internal(status, status_text, from_transport(&stored), Some(body));
+                        return self.from_network(response);
+                    }
+                    if conditions.len() > 0 {
+                        for c in conditions.iter() {
+                            list.append(&c.name, &c.value);
+                        }
+                        self.stored = Stored::Validating;
+                    }
+                }
+                Lookup::Miss => {}
+            }
+        } else if mode == CacheMode::NoStore {
+            // A reload is stored, though it is not looked up.
+            self.stored = Stored::Bypass;
+        }
+        if mode == CacheMode::OnlyIfCached {
+            return self.fail(Failure::NotCached);
+        }
+        if cache::asks_cache_alone(&to_transport(&list)) {
+            return self.from_network(Response::internal(504, b"Gateway Timeout".to_vec(), List::new(), Some(Vec::new())));
+        }
+        self.stage = Stage::Network;
+        self.sent = list.clone();
+        let body = match &self.request.body {
+            Some(b) => b.clone(),
+            None => Vec::new(),
+        };
+        Next::Step(Step::Send(Exchange {
+            url: current,
+            method: self.request.method.clone(),
+            headers: list,
+            body,
+            credentials: self.include_credentials,
+            destination: self.request.destination,
+            redirect_count: self.request.redirect_count,
+        }))
+    }
+
+    /// The host's answer to `Step::Send`: what came back, `request_time` and `response_time` being when it was
+    /// sent and when its response arrived, in the cache's seconds.
+    pub fn received(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, outcome: Outcome, request_time: u64, response_time: u64) -> Step {
+        let next = match self.stage {
+            Stage::Preflight => self.preflight_received(cache, preflights, outcome, response_time),
+            Stage::Network => self.network_received(cache, preflights, outcome, request_time, response_time),
+            _ => self.fail(Failure::Network),
+        };
+        self.drive(cache, preflights, response_time, next)
+    }
+
+    /// Whether a response's head is enough to go on with, its body coming later: a preflight says all in its head, and a response
+    /// that this fetch ends with is given to script as its head comes. One that leads to another exchange, that the cache
+    /// completes or that has no body is taken whole, and so is one whose body is to be checked.
+    pub fn takes_head(&self, status: u16, response_headers: &[Header]) -> bool {
+        match self.stage {
+            Stage::Preflight => true,
+            Stage::Network => {
+                self.request.integrity.len() == 0 && status != 304 && status != 401 && !is_null_body_status(status)
+                    && !self.request.method.is(b"HEAD")
+                    && !(is_redirect_status(status) && transport::route::header(response_headers, b"Location").is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether it waits for the answer to a CORS preflight.
+    pub fn is_preflighting(&self) -> bool {
+        match self.stage {
+            Stage::Preflight => true,
+            _ => false,
+        }
+    }
+
+    /// The head of a response, `outcome`'s body being empty: `takes_head` says that it is enough.
+    pub fn head(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, outcome: Outcome, request_time: u64, response_time: u64) -> Step {
+        self.early = match self.stage {
+            Stage::Network => true,
+            _ => false,
+        };
+        self.received(cache, preflights, outcome, request_time, response_time)
+    }
+
+    /// The whole body of a response whose head came before: the cache stores it.
+    pub fn body_came(&mut self, cache: &mut Cache, body: &[u8]) {
+        if let Some(late) = self.late.take() {
+            let key_origin = self.client.origin.serialize();
+            cache.store(self.client.generation, &key_origin, &late.url, &self.request.method, &late.sent, late.status, &late.status_text,
+                &late.headers, body, late.request_time, late.response_time);
+        }
+    }
+
+    /// The rest of a CORS-preflight fetch (§4.9 step 7 on).
+    fn preflight_received(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, outcome: Outcome, now: u64) -> Next {
+        let Outcome::Response { status, status_text: _, headers: list, body: _ } = outcome else {
+            return self.fail(Failure::Preflight);
+        };
+        let allowance = cors::preflight_allows(
+            self.request.method.name(),
+            &self.request.headers,
+            self.request.use_preflight,
+            self.request.credentials,
+            &self.request.serialized_origin(),
+            status,
+            &list,
+        );
+        let Some(allowed) = allowance else { return self.fail(Failure::Preflight) };
+        let age = if (allowed.max_age as u64) > MAX_PREFLIGHT_AGE { MAX_PREFLIGHT_AGE } else { allowed.max_age as u64 };
+        let expires = now.saturating_add(age);
+        for m in allowed.methods.iter() {
+            preflights.put(&self.request, expires, Some(m.clone()), None);
+        }
+        for h in allowed.header_names.iter() {
+            preflights.put(&self.request, expires, None, Some(h.clone()));
+        }
+        self.network_or_cache(cache, now)
+    }
+
+    /// The rest of HTTP-network-or-cache fetch (§4.5) once the network answered.
+    fn network_received(&mut self, cache: &mut Cache, preflights: &mut PreflightCache, outcome: Outcome, request_time: u64, response_time: u64) -> Next {
+        let Outcome::Response { status, status_text, headers: list, body } = outcome else {
+            return self.fail(Failure::Network);
+        };
+        let key_origin = self.client.origin.serialize();
+        let key_url = self.request.current_url().serialize(false);
+        let sent = to_transport(&self.sent);
+        let mut response = Response::internal(status, status_text.clone(), list.clone(), Some(body.clone()));
+        let validating = match self.stored {
+            Stored::Validating => true,
+            _ => false,
+        };
+        let bypass = match self.stored {
+            Stored::Bypass => true,
+            _ => false,
+        };
+        if validating && status == 304 {
+            if let Lookup::Fresh { status: s, status_text: t, headers: h, body: b } =
+                cache.freshen(self.client.generation, &key_origin, &key_url, &sent, &to_transport(&list), request_time, response_time)
+            {
+                response = Response::internal(s, t, from_transport(&h), Some(b));
+            }
+        } else if !bypass && self.early {
+            self.late = Some(Late { url: key_url, sent, status, status_text, headers: to_transport(&list), request_time, response_time });
+        } else if !bypass {
+            cache.store(self.client.generation, &key_origin, &key_url, &self.request.method, &sent, status, &status_text,
+                &to_transport(&list), &body, request_time, response_time);
+        } else if !self.request.method.is_safe() && status < 400 {
+            cache.invalidate(&key_origin, &key_url);
+        }
+        if !self.request.method.is_safe() && status < 400 {
+            self.forget_places(cache, &key_origin, &list);
+        }
+        response.request_includes_credentials = self.include_credentials;
+        if status == 401 && self.request.tainting != Tainting::Cors && self.include_credentials && self.request.use_url_credentials
+            && self.request.current_url().has_credentials() && !self.authenticating && asks_for_basic(&list)
+        {
+            // The server asks who it is, and the URL says: once more, with that. Nobody is asked for what a URL does not say.
+            self.authenticating = true;
+            return self.network_or_cache(cache, response_time);
+        }
+        if self.authenticating && status != 401 {
+            let origin = Origin::of(self.request.current_url());
+            self.entry = Some((origin.clone(), basic(self.request.current_url())));
+            self.client.entries.push((origin, basic(self.request.current_url())));
+        }
+        response.range_requested = self.sent.contains(b"Range");
+        self.from_network(response)
+    }
+
+    /// Drops what is stored for the URLs that the response to a request that writes names, of the request's own origin (RFC 9111 §4.4).
+    fn forget_places(&self, cache: &mut Cache, key_origin: &[u8], response_headers: &List) {
+        let current = self.request.current_url();
+        for name in [b"Location".as_slice(), b"Content-Location"] {
+            let Some(place) = response_headers.get(name) else { continue };
+            let Ok(target) = url::parse(&place, Some(current)) else { continue };
+            if Origin::of(&target).same(&Origin::of(current)) {
+                cache.invalidate(key_origin, &target.serialize(false));
+            }
+        }
+    }
+
+    /// The rest of HTTP fetch (§4.3 step 4 on) for a response from the network or the cache.
+    fn from_network(&mut self, response: Response) -> Next {
+        let mut response = response;
+        response.url_list = self.request.url_list();
+        if self.request.tainting == Tainting::Cors
+            && !cors::check(&response.headers, &self.request.serialized_origin(), self.request.credentials)
+        {
+            return self.fail(Failure::Cors);
+        }
+        if self.request.tainting == Tainting::Opaque
+            && blocked_by_corp(&self.request.origin, self.request.current_url(), &response.headers)
+        {
+            return self.fail(Failure::CrossOriginResourcePolicy);
+        }
+        if is_redirect_status(response.status) {
+            match self.request.redirect {
+                RedirectMode::Error => return self.fail(Failure::RedirectMode),
+                RedirectMode::Manual => {
+                    if self.request.mode != Mode::Navigate {
+                        response.kind = Kind::OpaqueRedirect;
+                        return self.finish(response);
+                    }
+                }
+                RedirectMode::Follow => return self.redirect(response),
+            }
+        }
+        self.finish(response)
+    }
+
+    /// HTTP-redirect fetch (§4.4).
+    fn redirect(&mut self, response: Response) -> Next {
+        let Some(location) = response.headers.get(b"Location") else { return self.finish(response) };
+        let current = self.request.current_url().clone();
+        let mut target = match url::parse(&location, Some(&current)) {
+            Ok(u) => u,
+            Err(_) => return self.fail(Failure::RedirectLocation),
+        };
+        if target.fragment.is_none() {
+            target.fragment = current.fragment.clone();
+        }
+        if !is_http(&target) {
+            return self.fail(Failure::RedirectScheme);
+        }
+        if self.request.redirect_count >= MAX_REDIRECTS {
+            return self.fail(Failure::RedirectCount);
+        }
+        self.request.redirect_count += 1;
+        let target_origin = Origin::of(&target);
+        if self.request.mode == Mode::Cors && target.has_credentials() && !self.request.origin.same(&target_origin) {
+            return self.fail(Failure::RedirectCredentials);
+        }
+        if self.request.tainting == Tainting::Cors && target.has_credentials() {
+            return self.fail(Failure::RedirectCredentials);
+        }
+        let status = response.status;
+        if ((status == 301 || status == 302) && self.request.method.is(b"POST"))
+            || (status == 303 && !self.request.method.is(b"GET") && !self.request.method.is(b"HEAD"))
+        {
+            self.request.method = Method::get();
+            self.request.body = None;
+            // The request-body-header names (§2.2.2).
+            self.request.headers.delete(b"Content-Encoding");
+            self.request.headers.delete(b"Content-Language");
+            self.request.headers.delete(b"Content-Location");
+            self.request.headers.delete(b"Content-Type");
+        }
+        if !Origin::of(&current).same(&target_origin) {
+            self.request.headers.delete(b"Authorization");
+        }
+        // "Set request's referrer policy on redirect" (Referrer Policy §8.2).
+        self.request.referrer_policy = referrer::of_headers(&response.headers).or(self.request.referrer_policy);
+        self.authenticating = false;
+        let previous = core::mem::replace(&mut self.request.url, target);
+        self.request.earlier.push(previous);
+        Next::Again
+    }
+
+    /// The end of main fetch (§4.1 steps 14 on) for the final response.
+    fn finish(&mut self, response: Response) -> Next {
+        let mut response = response;
+        if response.is_error() {
+            return self.done(response);
+        }
+        if response.url_list.len() == 0 {
+            response.url_list = self.request.url_list();
+        }
+        if response.kind == Kind::Default {
+            match self.request.tainting {
+                Tainting::Basic => response.kind = Kind::Basic,
+                Tainting::Cors => {
+                    response.kind = Kind::Cors;
+                    response.exposed = cors::exposed_names(&response.headers, self.request.credentials);
+                }
+                Tainting::Opaque => response.kind = Kind::Opaque,
+            }
+        }
+        let request_url = self.request.csp_request();
+        let response_url = match response.url_list.last() {
+            Some(u) => u.clone(),
+            None => self.request.current_url().clone(),
+        };
+        if response.kind != Kind::OpaqueRedirect {
+            if mixed::should_block_response(&self.client.origin, &response_url, self.request.mode == Mode::Navigate) {
+                return self.fail(Failure::MixedContent);
+            }
+            let verdict = csp::should_block_response(&self.client.csp, &request_url, &response_url);
+            self.violations.extend_from_slice(&verdict.violations);
+            if verdict.blocked {
+                return self.fail(Failure::ContentSecurityPolicy);
+            }
+            if blocked_by_mime(self.request.destination, &response.headers) {
+                return self.fail(Failure::MimeType);
+            }
+            if blocked_by_nosniff(self.request.destination, &response.headers) {
+                return self.fail(Failure::Nosniff);
+            }
+        }
+        if response.kind == Kind::Opaque && response.status == 206 && response.range_requested
+            && !self.request.headers.contains(b"Range")
+        {
+            return self.fail(Failure::Range);
+        }
+        if self.request.method.is(b"HEAD") || is_null_body_status(response.status) {
+            response.body = None;
+        }
+        if self.request.integrity.len() > 0 {
+            let matches = match &response.body {
+                Some(bytes) => sri::parse_metadata(&self.request.integrity).len() == 0
+                    || (response.kind != Kind::Opaque && sri::matches(bytes, &self.request.integrity)),
+                None => false,
+            };
+            if !matches {
+                return self.fail(Failure::Integrity);
+            }
+        }
+        self.done(response)
+    }
+}
+
+fn decimal(n: u64) -> Vec<u8> {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut rest = n;
+    for _ in 0..20 {
+        digits.push(b'0' + (rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    digits
+}

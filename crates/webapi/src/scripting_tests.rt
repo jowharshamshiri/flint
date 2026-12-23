@@ -1,0 +1,923 @@
+//! The tests of a document's scripts as its page loads, over a network that the tests answer for.
+
+use crate::csp::{self, Delivery, Disposition};
+use crate::fetch::Outcome;
+use crate::events::{WINDOW_TARGET, fire};
+use crate::headers::List;
+use crate::interfaces::I_EVENT;
+use crate::net;
+use crate::origin::Origin;
+use crate::scripting;
+use crate::window::{Step, Window, checkpoint, step};
+use dom::events::Target;
+use js::agent::{Agent, MAX_ACTIVATIONS};
+use js::value::Value;
+use policy::url;
+use std::os::linux;
+use std::vec::Vec;
+
+/// A page with this policy, if it is not empty, whose document is `markup`.
+#[unconfined]
+#[partial]
+pub fn page(policy: &[u8], markup: &[u8]) -> Agent<Window> {
+    if policy.len() > 0 { page_under(&[(policy, Disposition::Enforce)], markup) } else { page_under(&[], markup) }
+}
+
+/// A page with these policies, each of a header of its own.
+#[unconfined]
+#[partial]
+fn page_under(given: &[(&[u8], Disposition)], markup: &[u8]) -> Agent<Window> {
+    let Ok(at) = url::parse(b"https://page.test/dir/index.html", None) else { panic!("a URL") };
+    let origin = Origin::of(&at);
+    let mut policies: Vec<csp::Policy> = Vec::new();
+    for &(policy, disposition) in given {
+        let mut units: Vec<u16> = Vec::new();
+        for &byte in policy {
+            units.push(byte as u16);
+        }
+        policies.push(csp::parse(&units, Delivery::Header, disposition));
+    }
+    let Ok(mut agent) = Window::page(at, csp::List { policies, self_origin: origin }, true) else { panic!("a page") };
+    assert!(holds(&mut agent, b"var log = []; addEventListener('error', e => { log.push('uncaught ' + e.error.name); e.preventDefault(); }); true"));
+    assert!(scripting::feed(&mut agent, markup).is_ok());
+    assert!(scripting::end(&mut agent).is_ok());
+    agent
+}
+
+/// Whether the script's completion value is true.
+#[unconfined]
+#[partial]
+pub fn holds(agent: &mut Agent<Window>, source: &[u8]) -> bool {
+    let Ok(unit) = agent.parse_script(source) else { panic!("the script parses") };
+    match agent.evaluate_script(unit) {
+        Ok(value) => value == Value::Boolean(true),
+        Err(_) => panic!("the script completes normally"),
+    }
+}
+
+/// Runs the page until it waits for the network or has nothing to do.
+#[unconfined]
+#[partial]
+pub fn run(agent: &mut Agent<Window>) {
+    // What the test evaluated was no task of the page's, so its checkpoint is made here.
+    assert!(checkpoint(agent, MAX_ACTIVATIONS).is_ok());
+    for _ in 0..1000 {
+        match step(agent) {
+            Ok(Step::Again) => {}
+            Ok(Step::Idle) => return,
+            _ => panic!("the step ends normally"),
+        }
+    }
+    panic!("the page settles")
+}
+
+/// As `run`, but waits for the page's timers.
+#[unconfined]
+#[partial]
+fn run_timers(agent: &mut Agent<Window>) {
+    assert!(checkpoint(agent, MAX_ACTIVATIONS).is_ok());
+    for _ in 0..1000 {
+        match step(agent) {
+            Ok(Step::Again) => {}
+            Ok(Step::Wait(micros)) => {
+                // A descriptor that is none has nothing to say, so this is a sleep.
+                let mut none = [255, 255, 255, 255, 0, 0, 0, 0];
+                let whole = micros / 1000;
+                let milliseconds = (if whole < 1000 { whole + 1 } else { 1000 }) as u32;
+                linux::poll(&mut none, 1, milliseconds);
+            }
+            Ok(Step::Idle) => return,
+            _ => panic!("the step ends normally"),
+        }
+    }
+    panic!("the page settles")
+}
+
+/// Runs the page to its end; each script of the network logs its path, but /none is a 404, /html is no script, and /write.js
+/// writes. With `last_first`, the latest exchange of those open is answered first.
+#[unconfined]
+#[partial]
+fn load(agent: &mut Agent<Window>, last_first: bool) {
+    let mut open: Vec<(u64, crate::fetch::Exchange)> = Vec::new();
+    for _ in 0..100 {
+        run(agent);
+        open.extend(agent.host.net.take_exchanges());
+        let next = if last_first || open.len() == 0 { open.pop() } else { Some(open.remove(0)) };
+        let Some((id, exchange)) = next else { return };
+        let path = exchange.url.path.clone();
+        let mut headers = List::new();
+        headers.append(b"Content-Type", if path == b"/html" { b"text/html" } else if path.ends_with(b".json") { b"application/json" } else { b"text/javascript" });
+        headers.append(b"Access-Control-Allow-Origin", b"*");
+        headers.append(b"X-Content-Type-Options", b"nosniff");
+        let mut body: Vec<u8> = Vec::new();
+        let source = module_source(&path);
+        if source.len() > 0 {
+            body.extend_from_slice(source);
+        } else if path == b"/write.js" {
+            body.extend_from_slice(b"document.write('<i id=late></i>'); log.push(document.getElementById('late') === null)");
+        } else {
+            body.extend_from_slice(b"log.push('");
+            body.extend_from_slice(&path);
+            body.extend_from_slice(b"')");
+        }
+        let status = if path == b"/none" { 404 } else { 200 };
+        assert!(net::received(agent, id, Outcome::Response { status, status_text: Vec::new(), headers, body }, 100, 100).is_ok());
+    }
+    panic!("the page loads")
+}
+
+/// The source of a module of the network's, or the empty string.
+fn module_source(path: &[u8]) -> &'static [u8] {
+    if path == b"/m/main.js" {
+        return b"import { b } from 'lib/b.js'; import data from '../data.json' with { type: 'json' }; import * as self from './main.js'; export let a = 1; await null; log.push('main', b, data.n, self.a, import.meta.url, import.meta.resolve('lib/x'), document.currentScript)";
+    }
+    if path == b"/importer.js" {
+        return b"import('./x.js').then(() => log.push('told'), e => log.push(e.name)); import('https://page.test/y.js')";
+    }
+    if path == b"/lib1/b.js" {
+        return b"log.push('b'); export const b = 'bee'; export default () => import('./late.js')";
+    }
+    if path == b"/lib1/late.js" {
+        return b"export default import.meta.url";
+    }
+    if path == b"/data.json" {
+        return b"{\"n\": 7}";
+    }
+    if path == b"/m/broken.js" {
+        return b"let let = 1";
+    }
+    if path == b"/m/throws.js" {
+        return b"log.push('throws'); throw new RangeError('x')";
+    }
+    if path == b"/m/imports-none.js" {
+        return b"import '/none'; log.push('never')";
+    }
+    if path == b"/m/imports-broken.js" {
+        return b"import './broken.js'; log.push('never')";
+    }
+    b""
+}
+
+const EVENTS: &[u8] = b"<script>log.push(document.readyState); document.onreadystatechange = () => log.push(document.readyState); \
+    document.addEventListener('DOMContentLoaded', () => log.push('content')); onload = e => log.push('load', e.target === document); onpageshow = () => log.push('show');</script>";
+
+fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_documents_scripts_run_in_the_standards_order() {
+    let markup = joined(&[EVENTS, b"<script src=/defer1 defer></script><script src=/block></script><script>log.push(document.scripts.length, document.currentScript === document.scripts[3]); \
+        Promise.resolve().then(() => log.push('microtask'))</script><script>log.push('after')</script><script src=/defer2 defer></script><p>end"]);
+    let mut a = page(b"", &markup);
+    load(&mut a, true);
+    assert!(holds(&mut a, b"log.join() === 'loading,/block,4,true,microtask,after,interactive,/defer1,/defer2,content,complete,load,true,show' && document.currentScript === null && document.readyState === 'complete'"));
+    assert!(a.host.scripting.is_loaded());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_async_script_runs_when_it_comes_and_delays_the_load() {
+    let markup = joined(&[EVENTS, b"<script src=/async async></script><script src=/block></script>"]);
+    let mut a = page(b"", &markup);
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'loading,/async,/block,interactive,content,complete,load,true,show'"));
+    let mut b = page(b"", &markup);
+    load(&mut b, true);
+    assert!(holds(&mut b, b"log.join() === 'loading,/block,interactive,content,/async,complete,load,true,show'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_script_writes_to_the_parser_that_runs_it() {
+    let mut a = page(b"", b"<body><script>document.write('<b id=one></b><script>log.push(\"inner\")<\\/script><script src=/block><\\/script><b id=two></b>'); \
+        log.push(!!document.getElementById('one'), document.getElementById('two') === null)</script><script>log.push('next', !!document.getElementById('two')); document.writeln('x', 1)</script><script src=/write.js></script><b id=three></b>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'inner,true,true,/block,next,true,false' && document.body.textContent.includes('x1\\n') && document.getElementById('late').nextSibling.id === 'three'"));
+    assert!(holds(&mut a, b"(() => { try { document.write('x'); } catch (e) { return e.name; } })() === 'NotSupportedError' && !!document.getElementById('three')"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_page_inserts_scripts_of_its_own() {
+    let mut a = page(b"", b"<body>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"function add(f, at) { var s = document.createElement('script'); s.onload = () => log.push('load ' + s.id); s.onerror = () => log.push('error ' + s.id); f(s); (at || document.body).append(s); return s; } \
+        log.push('before'); var s = add(s => { s.textContent = 'log.push(\"inline\", document.currentScript === s2())'; }); function s2() { return document.body.lastChild; } log.push('after'); \
+        var twice = s.cloneNode(true); document.body.append(twice); document.body.innerHTML += '<script>log.push(\"never\")<\\/script>'; log.join() === 'before,inline,true,after'"));
+    assert!(holds(&mut a, b"log.length = 0; add(s => { s.id = 1; s.async = false; s.src = '/one'; }); add(s => { s.id = 2; s.async = false; s.src = '/two'; }); add(s => { s.id = 3; s.src = '/none'; }); \
+        add(s => { s.id = 4; s.src = '/html'; }); add(s => { s.id = 5; s.src = ''; }); add(s => { s.id = 6; s.text = 'throw new RangeError()'; }); add(s => { s.type = 'text/plain'; s.text = 'log.push(\"never\")'; }); \
+        var empty = add(s => {}); empty.text = 'log.push(\"filled\")'; log.join() === 'uncaught RangeError,filled'"));
+    load(&mut a, true);
+    assert!(holds(&mut a, b"log.slice(2).join() === 'error 5,error 4,error 3,/one,load 1,/two,load 2'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn the_pages_policy_says_which_scripts_run() {
+    let mut a = page(b"script-src 'nonce-abc' 'sha256-nZ27yoG9PlqMc6uYa4emtBwogyBWp9HMH/lHB7ANWrs='", b"<body><script nonce=abc>log.push('nonce')</script><script nonce=xyz>log.push('never')</script><script>log.push('hash')</script><script>log.push('never')</script>\
+        <script src=/a nonce=abc></script><script src=/b></script><script nonce=abc>try { eval('1') } catch (e) { log.push(e.name) }</script>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'nonce,hash,/a,EvalError'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_document_describes_itself_and_its_elements_their_own() {
+    let mut a = page(b"", b"<!doctype html><title> A \n title </title><base href=/base/><body dir=RTL><script id=s src=x.js crossorigin=USE-credentials></script><template id=t><i>in</i></template><div id=d translate=no><b id=b>x</b></div>");
+    a.host.referrer = b"https://before.test/".to_vec();
+    a.host.last_modified = Some(951_827_696);
+    load(&mut a, false);
+    assert!(holds(&mut a, b"document.title === 'A title' && !!(document.title = 'New') && document.head.firstChild.text === 'New' && document.referrer === 'https://before.test/' && document.lastModified === '02/29/2000 12:34:56' \
+        && document.characterSet === 'UTF-8' && document.domain === 'page.test' && document.dir === '' && document.defaultView === window && document.visibilityState === 'visible' && !document.hidden \
+        && document.implementation === document.implementation && document.querySelector('base').href === 'https://page.test/base/'"));
+    assert!(holds(&mut a, b"var s = document.getElementById('s'), t = document.getElementById('t'), d = document.getElementById('d'), b = document.getElementById('b'); s.src === 'https://page.test/base/x.js' && s.crossOrigin === 'use-credentials' && !s.async \
+        && document.createElement('script').async && t.content.firstChild.textContent === 'in' && t.content === t.content && t.childNodes.length === 0 && document.body.dir === 'rtl' && !b.translate && (b.translate = true, b.translate) && !d.hidden \
+        && (d.hidden = 'until-found', d.hidden === 'until-found') && (d.hidden = true, d.hidden === true) && (d.hidden = false, !d.hasAttribute('hidden')) && HTMLScriptElement.supports('module') && !HTMLScriptElement.supports('x')"));
+    assert!(holds(&mut a, b"var link = document.createElement('link'); link.rel = 'a b'; link.as = 'FONT'; link.relList.contains('b') && link.relList === link.relList && link.relList.supports('stylesheet') && link.as === 'font' && link.crossOrigin === null \
+        && (link.relList.add('c'), link.rel === 'a b c') && (() => { var n = document.createElement('p'); n.append('a', 'b'); return n.firstChild.wholeText === 'ab'; })()"));
+    assert!(holds(&mut a, b"var i = document.implementation, h = i.createHTMLDocument('T'), x = i.createDocument('urn:x', 'p:q', i.createDocumentType('q', '', '')); h.title === 'T' && h.body.localName === 'body' && h.defaultView === null && x instanceof XMLDocument \
+        && x.documentElement.prefix === 'p' && x.doctype.name === 'q' && i.hasFeature() && new Document().contentType === 'application/xml' && h.implementation !== i && (h.body = h.createElement('body'), h.body.parentNode === h.documentElement)"));
+    collect(&mut a);
+    assert!(holds(&mut a, b"document.implementation.createHTMLDocument().title === '' && performance.toJSON().timeOrigin === performance.timeOrigin && scrollX === 0 \
+        && (e => e.quota === 1 && e.requested === 2 && e.name === 'QuotaExceededError')(new QuotaExceededError('m', { quota: 1, requested: 2 })) && new QuotaExceededError().quota === null"));
+    assert!(holds(&mut a, b"[() => new HTMLDivElement(), () => { document.body = null; }, () => { document.domain = 'other.test'; }, () => new QuotaExceededError('', { quota: -1 })].map(f => { try { f(); } catch (e) { return e.name; } }).join() \
+        === 'TypeError,HierarchyRequestError,SecurityError,RangeError' && !!(document.domain = 'page.test')"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_nonce_is_hidden_from_markup_where_a_header_gave_the_policy() {
+    let markup: &[u8] = b"<body><script id=s nonce=abc>log.push(document.currentScript.nonce, document.currentScript.getAttribute('nonce'))</script>";
+    let mut a = page(b"script-src 'nonce-abc'", markup);
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'abc,' && document.getElementById('s').cloneNode().nonce === 'abc' && (() => { var e = document.createElement('i'); e.setAttribute('nonce', 'x'); var before = e.getAttribute('nonce'); document.body.append(e); \
+        var hidden = e.getAttribute('nonce'); e.setAttribute('nonce', 'y'); var again = e.nonce; e.nonce = 'z'; return before === 'x' && hidden === '' && again === 'y' && e.nonce === 'z' && e.getAttribute('nonce') === 'y'; })()"));
+    let mut b = page(b"", markup);
+    load(&mut b, false);
+    assert!(holds(&mut b, b"log.join() === 'abc,abc'"));
+}
+
+#[unconfined]
+#[partial]
+fn collect(agent: &mut Agent<Window>) {
+    let roots = agent.trace_roots();
+    agent.heap.collect(&roots);
+}
+
+const MAP: &[u8] = b"<script type=importmap>{\"imports\": {\"lib/\": \"/lib1/\", \"bare\": \"/lib1/b.js\", \"none\": null}}</script>";
+
+#[test]
+#[unconfined]
+#[partial]
+fn modules_resolve_through_the_import_map_and_run_after_parsing() {
+    let markup = joined(&[EVENTS, MAP, b"<script type=module src=/m/main.js id=s></script><script type=module>import { b } from 'bare'; log.push('inline', b, import.meta.url)</script><script nomodule>log.push('never')</script><script>log.push('classic')</script>"]);
+    let mut a = page(b"", &markup);
+    assert!(holds(&mut a, b"document.addEventListener('load', e => log.push('load ' + e.target.id), true); true"));
+    load(&mut a, true);
+    assert!(holds(&mut a, b"log.join() === 'loading,classic,interactive,b,main,bee,7,1,https://page.test/m/main.js,https://page.test/lib1/x,,load s,inline,bee,https://page.test/dir/index.html,content,complete,load,true,show'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_script_imports_modules_as_it_runs() {
+    let mut a = page(b"", &joined(&[MAP, b"<script>import('bare').then(m => m.default()).then(m => log.push(m.default)); import('/none').catch(e => log.push('none ' + e.name)); import('/html').catch(e => log.push('html ' + e.name)); \
+        import('unmapped').catch(e => log.push('bare ' + e.name)); import('none').catch(e => log.push('null ' + e.name)); import('/m/broken.js').catch(e => log.push('broken ' + e.name)); import('/m/throws.js').catch(e => log.push('threw ' + e.name)); \
+        import('/data.json').catch(e => log.push('type ' + e.name)); import('/x.css', { with: { type: 'css' } }).catch(e => log.push('css ' + e.name)); Promise.all([import('bare'), import('lib/b.js')]).then(([x, y]) => log.push(x === y))</script>"]));
+    load(&mut a, false);
+    assert!(holds(&mut a, b"['https://page.test/lib1/late.js', 'none TypeError', 'html TypeError', 'bare TypeError', 'null TypeError', 'broken SyntaxError', 'throws', 'threw RangeError', 'type TypeError', 'css TypeError', true, 'b'].every(x => log.includes(x)) && log.length === 12"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_module_that_fails_says_how() {
+    let mut a = page(b"", b"<body><script>for (const src of ['/none', '/m/broken.js', '/m/throws.js', '/m/imports-none.js', '/m/imports-broken.js']) { const s = document.createElement('script'); s.type = 'module'; s.src = src; s.async = false; \
+        s.onload = () => log.push('load ' + src); s.onerror = () => log.push('error ' + src); document.body.append(s); } var bad = document.createElement('script'); bad.type = 'importmap'; bad.text = '{'; document.body.append(bad); \
+        bad = document.createElement('script'); bad.type = 'importmap'; bad.src = '/map'; bad.onerror = () => log.push('error map'); document.body.append(bad)</script>");
+    load(&mut a, true);
+    assert!(holds(&mut a, b"log[0] === 'uncaught SyntaxError' && log[1] === 'error map' && log.slice(2).join() === 'error /none,uncaught SyntaxError,load /m/broken.js,throws,uncaught RangeError,load /m/throws.js,error /m/imports-none.js,uncaught SyntaxError,load /m/imports-broken.js'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn what_a_policy_refuses_fires_an_event() {
+    let mut a = page(b"script-src 'nonce-abc' 'report-sample'; connect-src 'self'; img-src x.test", b"<body><script nonce=abc>addEventListener('securitypolicyviolation', e => log.push([e.effectiveDirective, e.violatedDirective, e.blockedURI, e.sample, e.disposition, e.target.id || e.target.nodeName, e.isTrusted].join())); \
+        try { eval('1 + 1') } catch (e) {} fetch('https://other.test/a?b#c').catch(() => {}); try { new Function('x', 'return x') } catch (e) {} var policy; addEventListener('securitypolicyviolation', e => { policy = e.originalPolicy; }, { once: true })</script>\
+        <script id=inline>alert('a string of more than forty units, all told')</script><script src=https://x.test/s.js></script><p id=p onclick=\"log.push('never')\">");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"document.getElementById('p').click?.(); document.getElementById('p').dispatchEvent(new Event('click')); policy === \"script-src 'nonce-abc' 'report-sample'; connect-src 'self'; img-src x.test\" && document.getElementById('p').onclick === null"));
+    assert!(holds(&mut a, b"['script-src,script-src,eval,1 + 1,enforce,#document,true', 'connect-src,connect-src,https://other.test/a?b,,enforce,#document,true', \"script-src-elem,script-src-elem,inline,alert('a string of more than forty units,enforce,inline,true\", \
+        'script-src-elem,script-src-elem,https://x.test/s.js,,enforce,#document,true', \"script-src-attr,script-src-attr,inline,log.push('never'),enforce,p,true\"].every(x => log.includes(x)) && log.length === 6"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_meta_element_adds_a_policy_for_what_follows_it() {
+    let mut a = page(b"", b"<head><script>log.push('before')</script><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'; base-uri 'none'\"><base href=https://else.test/><script>log.push('never')</script><script nonce=n>log.push('after', document.baseURI)</script><body>\
+        <meta http-equiv=Content-Security-Policy content=\"script-src 'none'\"><script nonce=n>log.push('body')</script>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'before,after,https://page.test/dir/index.html,body'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn attributes_declare_event_handlers() {
+    let mut a = page(b"", b"<body onload=\"log.push('load', this === window, event.type)\" onafterprint='log.push(1)'><form id=f name=form1><button id=b title=v onclick=\"log.push(this.id, event.type, title, name1, id, nodeName, typeof form1); return false\" onfoo=x>x</button></form><p id=q onclick='} {'></p>");
+    assert!(holds(&mut a, b"document.name1 = 'n'; true"));
+    load(&mut a, false);
+    assert!(holds(&mut a, b"var b = document.getElementById('b'), e = new Event('click', { cancelable: true, bubbles: true }); log.join() === 'load,true,load' && !b.dispatchEvent(e) && log.slice(3).join() === 'b,click,v,n,b,BUTTON,object' && String(b.onclick).startsWith('function onclick(event) {\\nlog') \
+        && b.onclick === b.onclick && typeof onafterprint === 'function' && document.body.onload === window.onload"));
+    assert!(holds(&mut a, b"log.length = 0; document.getElementById('q').onclick === null && log.join() === 'uncaught SyntaxError' && (() => { var c = b.cloneNode(true); c.setAttribute('onclick', \"log.push('copy')\"); c.dispatchEvent(new Event('click')); b.cloneNode().dispatchEvent(new Event('click')); \
+        c.removeAttribute('onclick'); c.dispatchEvent(new Event('click')); c.innerHTML = \"<i onclick=\\\"log.push('markup')\\\">\"; c.firstChild.dispatchEvent(new Event('click')); return log.slice(1).join() === 'copy,b,click,v,n,b,BUTTON,object,markup' && c.onclick === null; })()"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_script_whose_integrity_does_not_match_is_refused() {
+    let mut a = page(b"", b"<body><script>addEventListener('error', e => { if (e.target.src) log.push('error ' + e.target.id); }, true)</script><script id=good src=/ok integrity=sha256-7Zj/+qeqWdXMrNbRkxX+gbxSnFSEKzLPWRiG2DywdYI=></script><script id=bad src=/bad integrity=sha256-7Zj/+qeqWdXMrNbRkxX+gbxSnFSEKzLPWRiG2DywdYI=></script>\
+        <script id=module type=module src=/mod integrity=sha256-7Zj/+qeqWdXMrNbRkxX+gbxSnFSEKzLPWRiG2DywdYI=></script><script id=far src=https://other.test/ok integrity=sha256-7Zj/+qeqWdXMrNbRkxX+gbxSnFSEKzLPWRiG2DywdYI=></script><script id=cors src=https://other.test/ok integrity=sha256-7Zj/+qeqWdXMrNbRkxX+gbxSnFSEKzLPWRiG2DywdYI= crossorigin></script>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === '/ok,error bad,error far,/ok,error module'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_rejection_that_nothing_handles_is_told_and_logged() {
+    let mut a = page(b"", b"<body><script>addEventListener('unhandledrejection', e => { log.push('unhandled ' + e.reason, e.promise === late); if (e.reason === 'quiet') e.preventDefault(); }); addEventListener('rejectionhandled', e => log.push('handled ' + e.reason)); \
+        var late = Promise.reject('late'); Promise.reject('soon').catch(() => {}); Promise.reject('quiet'); setTimeout(() => late.catch(() => log.push('caught')), 1);</script>");
+    for _ in 0..100_000_000 {
+        match step(&mut a) {
+            Ok(Step::Idle) => break,
+            Ok(_) => {}
+            Err(_) => panic!("the step ends normally"),
+        }
+    }
+    assert!(holds(&mut a, b"log.join() === 'unhandled late,true,unhandled quiet,false,caught,handled late'"));
+    let (messages, _) = a.host.take_messages();
+    assert!(messages.len() == 1);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_script_that_never_ends_is_stopped_and_the_page_goes_on() {
+    let mut a = page(b"", b"<body><script>log.push('before'); while (true) {}</script><script>log.push('after'); addEventListener('load', () => log.push('load'))</script>");
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'before,after,load'"));
+    let (messages, _) = a.host.take_messages();
+    assert!(messages.len() == 1);
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn an_uncaught_exception_says_its_file_line_and_column() {
+    let mut agent = page(b"", b"<!doctype html>\n<script>var said = []; onerror = (message, file, line, column, error) => {\n\
+        said.push([message, file.slice(17), line, column, error && error.name].join(' ')); return true }</script>\n  <script>missing</script>\n\
+        <script>\n  var x = 1; x.y.z</script>\n<script>1 +</script><script>setTimeout('\\n also.missing')</script><body onclick='\nnone()'>");
+    load(&mut agent, false);
+    assert!(holds(&mut agent, b"document.body.dispatchEvent(new Event('click')); said[0] === 'ReferenceError: missing is not defined /dir/index.html 4 11 ReferenceError' \
+        && said[1] === 'TypeError: x.y is undefined /dir/index.html 6 18 TypeError' && said[2].includes('/dir/index.html 7 ') && said[2].endsWith('SyntaxError') \
+        && said[3] === 'ReferenceError: also is not defined /dir/index.html 2 2 ReferenceError' && said[4].endsWith('/dir/index.html 2 1 ReferenceError')"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn what_a_policy_refuses_says_where_it_was_asked_for() {
+    let mut agent = page(b"script-src 'nonce-n'", b"<script nonce=n>document.addEventListener('securitypolicyviolation', e => log.push([e.blockedURI, \
+        e.sourceFile.slice(17), e.lineNumber, e.columnNumber].join(' ')));</script>\n<script nonce=n>\n  try { eval('1') } catch (e) {}\n\
+        document.createElement('i').setAttribute('onclick', '1')</script>\n <script>1</script><i onclick=1></i>");
+    load(&mut agent, false);
+    assert!(holds(&mut agent, b"log.includes('eval /dir/index.html 3 9') && log.some(l => /^inline .dir.index.html 4 \\d+$/.test(l)) \
+        && log.includes('inline /dir/index.html 5 10') && log.includes('inline  0 0') && log.length === 4"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn an_svg_script_runs_as_one_of_html_does() {
+    let mut agent = page(b"", b"<svg id=s><script>log.push('inline'); log.push(document.currentScript instanceof SVGScriptElement)</script></svg><script>log.push('after')</script>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'inline,true,after'"));
+    // One that script makes runs once it is in the page, by its text, and never by a `src`.
+    assert!(holds(&mut agent, b"log = []; var ns = 'http://www.w3.org/2000/svg'; var one = document.createElementNS(ns, 'script'); one.textContent = 'log.push(1)'; \
+        s.append(one); s.append(one); var two = document.createElementNS(ns, 'script'); two.setAttribute('src', '/x.js'); s.append(two); log.join() === '1'"));
+    assert!(agent.host.net.take_exchanges().len() == 0);
+    // Its `type` is reflected, and one of another type does not run.
+    assert!(holds(&mut agent, b"var three = document.createElementNS(ns, 'script'); three.type = 'text/plain'; three.textContent = 'log.push(3)'; s.append(three); \
+        three.getAttribute('type') === 'text/plain' && log.join() === '1' && (three.type = '', s.append(three), log.join() === '1,3')"));
+    // What markup makes has started already, and so has its clone.
+    assert!(holds(&mut agent, b"log = []; s.innerHTML = '<script>log.push(4)<\\/script>'; s.append(s.firstChild.cloneNode(true)); s.childNodes.length === 2 && log.length === 0"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn an_svg_script_loads_its_href_or_its_xlink_href() {
+    let mut agent = page(b"", b"<svg id=s><script href=/a.js xlink:href=/b.js></script></svg><svg><script xlink:href=/c.js></script></svg><svg><script xlink:href='' onerror='log.push(0)'></script></svg>");
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..4 {
+        run(&mut agent);
+        for (id, exchange) in agent.host.net.take_exchanges() {
+            paths.push(exchange.url.path.clone());
+            let mut headers = List::new();
+            headers.append(b"Content-Type", b"text/javascript");
+            let body = b"log.push(document.currentScript.getAttribute('href') || 'xlink')".to_vec();
+            assert!(net::received(&mut agent, id, Outcome::Response { status: 200, status_text: Vec::new(), headers, body }, 0, 0).is_ok());
+        }
+    }
+    run(&mut agent);
+    assert!(paths == [b"/a.js".to_vec(), b"/c.js".to_vec()]);
+    assert!(holds(&mut agent, b"log.join() === '/a.js,xlink,0'"));
+    // An address that it gets while it is in the page starts it.
+    assert!(holds(&mut agent, b"var made = document.createElementNS('http://www.w3.org/2000/svg', 'script'); s.append(made); \
+        made.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '/d.js'); true"));
+    run(&mut agent);
+    let asked = agent.host.net.take_exchanges();
+    assert!(asked.len() == 1 && asked[0].1.url.path == b"/d.js");
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn the_pages_policy_holds_for_svg_scripts() {
+    let mut agent = page(b"script-src 'nonce-n'", b"<svg id=s><script nonce=n>log.push('allowed')</script><script>log.push('none')</script><script a a nonce=n>log.push('twice')</script>\
+        <script nonce=n>addEventListener('securitypolicyviolation', e => log.push(e.effectiveDirective + e.lineNumber))</script></svg>\n<svg><script>log.push('late')</script><script href=/x.js></script></svg>");
+    run(&mut agent);
+    assert!(agent.host.net.take_exchanges().len() == 0);
+    assert!(holds(&mut agent, b"log.join() === 'allowed,script-src-elem1,script-src-elem1,script-src-elem2,script-src-elem0'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn svg_and_mathml_elements_have_a_nonce_a_style_and_the_handlers() {
+    let mut agent = page(b"script-src 'nonce-n' 'unsafe-hashes'; style-src 'self'", b"<svg id=s nonce=n style='color: red'></svg><math id=m nonce=n></math>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"[s, m].every(e => e.nonce === 'n' && e.getAttribute('nonce') === '' && e.onclick === null) && s instanceof SVGElement && m instanceof MathMLElement \
+        && !(s instanceof HTMLElement) && s.style.length === 0 && s.getAttribute('style') === 'color: red'"));
+    // A style that script sets on an svg element is its clone's too.
+    assert!(holds(&mut agent, b"s.style.background = 'rgb(238, 130, 238)'; var c = s.cloneNode(true); c.style.background !== '' && c.style.background === s.style.background && c.nonce === 'n'"));
+    assert!(holds(&mut agent, b"s.onclick = () => log.push('ran'); s.dispatchEvent(new Event('click')); log.join() === 'ran'"));
+    let mut open = page(b"", b"<svg id=s onclick=\"log.push(this === s)\"></svg>");
+    run(&mut open);
+    assert!(holds(&mut open, b"s.dispatchEvent(new Event('click')); log.join() === 'true'"));
+}
+
+/// Answers what the page asks for until it asks for nothing more, each path with a script that logs it.
+#[unconfined]
+#[partial]
+fn answer_scripts(agent: &mut Agent<Window>) {
+    for _ in 0..20 {
+        run(agent);
+        let open = agent.host.net.take_exchanges();
+        if open.len() == 0 {
+            return;
+        }
+        for (id, exchange) in open {
+            let mut headers = List::new();
+            headers.append(b"Content-Type", b"text/javascript");
+            headers.append(b"Access-Control-Allow-Origin", b"*");
+            let mut body = b"log.push('".to_vec();
+            body.extend_from_slice(&exchange.url.path);
+            body.extend_from_slice(b"')");
+            assert!(net::received(agent, id, Outcome::Response { status: 200, status_text: Vec::new(), headers, body }, 0, 0).is_ok());
+        }
+    }
+    panic!("the page stops asking");
+}
+
+/// What the pages of the tests below add scripts with, and what is blocked, by its path.
+const ADD: &[u8] = b"addEventListener('securitypolicyviolation', e => log.push((e.disposition === 'report' ? 'reported ' : 'blocked ') + (e.blockedURI === 'inline' ? 'inline' : new URL(e.blockedURI).pathname))); \
+    function add(src, set) { var s = document.createElement('script'); s.src = src; s.async = false; for (var k in set) { s[k] = set[k]; } document.body.append(s); }";
+
+/// A page under these policies whose first script, with the nonce `n`, defines `add`; then comes `markup`.
+#[unconfined]
+#[partial]
+fn trusting(given: &[(&[u8], Disposition)], markup: &[u8]) -> Agent<Window> {
+    let mut all = b"<!doctype html><body><script nonce=n>".to_vec();
+    all.extend_from_slice(ADD);
+    all.extend_from_slice(b"</script>");
+    all.extend_from_slice(markup);
+    let mut agent = page_under(given, &all);
+    answer_scripts(&mut agent);
+    agent
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn strict_dynamic_trusts_what_a_trusted_script_appends() {
+    let markup = b"<script nonce=n>add('/plain.js'); add('/wrong.js', { nonce: 'other' }); add('/module.js', { type: 'module' }); add('/module-wrong.js', { type: 'module', nonce: 'other' })</script>\
+        <script src=/parsed.js></script>";
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n'", Disposition::Enforce)], markup);
+    let log = b"log.sort().join() === '/module-wrong.js,/module.js,/plain.js,/wrong.js,blocked /parsed.js'";
+    assert!(holds(&mut agent, log));
+    // A policy of a `meta` element trusts them too.
+    let mut all = b"<!doctype html><meta http-equiv=Content-Security-Policy content=\"script-src 'strict-dynamic' 'nonce-n'\"><body><script nonce=n>".to_vec();
+    all.extend_from_slice(ADD);
+    all.extend_from_slice(b"</script>");
+    all.extend_from_slice(markup);
+    let mut agent = page(b"", &all);
+    answer_scripts(&mut agent);
+    assert!(holds(&mut agent, log));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn strict_dynamic_trusts_what_the_parser_reads_by_its_nonce_alone() {
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n'", Disposition::Enforce)], b"<script nonce=n>\
+        var n = 0; for (const how of ['', 'defer', 'async', 'defer async']) { for (const write of ['write', 'writeln']) { \
+            document[write]('<script ' + how + ' nonce=n src=/' + ++n + '.js><\\/script>'); } } \
+        document.write('<script src=/none.js><\\/script><script defer src=/none-deferred.js><\\/script>')</script>");
+    assert!(holds(&mut agent, b"log.sort().join() === '/1.js,/2.js,/3.js,/4.js,/5.js,/6.js,/7.js,/8.js,blocked /none-deferred.js,blocked /none.js'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn every_policy_must_allow_a_script_and_one_that_reports_blocks_none() {
+    let dynamic: &[u8] = b"script-src 'strict-dynamic' 'nonce-n'";
+    let markup = b"<script nonce=n>add('/none.js'); add('/second.js', { nonce: 'm' }); add('https://other.test/far.js')</script>";
+    // The second policy trusts by nonce alone, and then by origin.
+    let mut agent = trusting(&[(dynamic, Disposition::Enforce), (b"script-src 'nonce-n' 'nonce-m'", Disposition::Enforce)], markup);
+    assert!(holds(&mut agent, b"log.sort().join() === '/second.js,blocked /far.js,blocked /none.js'"));
+    let mut agent = trusting(&[(dynamic, Disposition::Enforce), (b"script-src https://page.test 'nonce-n'", Disposition::Enforce)], markup);
+    assert!(holds(&mut agent, b"log.sort().join() === '/none.js,/second.js,blocked /far.js'"));
+    let mut agent = trusting(&[(dynamic, Disposition::Enforce), (b"script-src 'none'", Disposition::Report)], b"<script nonce=n>log = []; add('/none.js')</script>");
+    assert!(holds(&mut agent, b"log.includes('/none.js') && log.includes('reported /none.js') && !log.some(l => l.startsWith('blocked'))"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_script_that_a_hash_allows_is_trusted() {
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n' 'sha256-5mQPXATf0/Uer4jBtwk+yzlvK2KbUIS0BqblqBGxbP8='", Disposition::Enforce)], b"<script>log.push('own'); add('/by-hash.js')</script><script>log.push('other')</script>");
+    assert!(holds(&mut agent, b"log.sort().join() === '/by-hash.js,blocked inline,own'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn the_integrity_of_a_script_that_a_policy_lists_allows_it() {
+    let markup = b"<script nonce=n>var good = 'sha256-3b25eUt3VkJ8IIosN5nebqfX3eqpD9aBzN9yJLZ2yB0=', other = 'sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g='; \
+        add('/sri.js?matching', { integrity: good }); add('/sri.js?two', { integrity: good + ' ' + other }); add('/sri.js?unknown', { integrity: good + ' sha999-xyz' }); \
+        add('/module.js', { integrity: other, type: 'module' }); \
+        add('/none.js'); add('/part.js', { integrity: good + ' sha256-xyz' }); add('/far.js', { integrity: 'sha256-xyz' }); \
+        add('https://other.test/allowed.js', { crossOrigin: 'anonymous' }); add('https://other.test/sri.js', { crossOrigin: 'anonymous', integrity: good })</script>";
+    let mut agent = trusting(&[(b"script-src https://other.test 'nonce-n' 'sha256-3b25eUt3VkJ8IIosN5nebqfX3eqpD9aBzN9yJLZ2yB0=' 'sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g='", Disposition::Enforce)], markup);
+    assert!(holds(&mut agent, b"log.sort().join() === '/allowed.js,/module.js,/sri.js,/sri.js,/sri.js,/sri.js,blocked /far.js,blocked /none.js,blocked /part.js'"));
+    // With 'strict-dynamic' the parser's scripts are trusted so too, and a listed hash that is not the script's stops it as integrity does.
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n' 'sha256-3b25eUt3VkJ8IIosN5nebqfX3eqpD9aBzN9yJLZ2yB0=' 'sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g='", Disposition::Enforce)], b"<script type=module src=/module.js integrity=sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g=></script>\
+        <script type=module src=/wrong.js integrity=sha256-3b25eUt3VkJ8IIosN5nebqfX3eqpD9aBzN9yJLZ2yB0=></script><script src=/sri.js integrity=sha256-3b25eUt3VkJ8IIosN5nebqfX3eqpD9aBzN9yJLZ2yB0=></script><script type=module src=/none.js integrity=dummy></script>");
+    assert!(holds(&mut agent, b"log.sort().join() === '/module.js,/sri.js,blocked /none.js'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_module_that_was_preloaded_runs_only_for_a_script_that_the_policy_allows() {
+    // A hash allows what the module was checked against, which the integrity of the script alone does not say.
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n' 'sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g='", Disposition::Enforce)], b"<link rel=modulepreload href=/module.js><link rel=modulepreload href=/module.js?checked integrity=sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g=>\
+        <script type=module src=/module.js></script><script type=module src=/module.js integrity=sha256-0mzpVKbnQm2hUMXAP/QwNytEA38xX66CW6/+ndFKe5g=></script>\
+        <script type=module src=/module.js?checked></script>");
+    assert!(holds(&mut agent, b"log.sort().join() === '/module.js,blocked /module.js,blocked /module.js'"));
+    let mut agent = trusting(&[(b"script-src 'strict-dynamic' 'nonce-n'", Disposition::Enforce)], b"<link rel=modulepreload href=/module.js><script type=module nonce=n src=/module.js></script>");
+    assert!(holds(&mut agent, b"log.join() === '/module.js'"));
+}
+
+/// Steps the page and answers what it asks for, each path with what `bodies` has for it, and gives each request's path with the
+/// `Referer` that it carried, sorted.
+#[unconfined]
+#[partial]
+fn referers(agent: &mut Agent<Window>, bodies: &[(&[u8], &[u8], &[u8])]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..20 {
+        run(agent);
+        let open = agent.host.net.take_exchanges();
+        if open.len() == 0 {
+            break;
+        }
+        for (id, exchange) in open {
+            let mut line = exchange.url.path.clone();
+            line.push(b' ');
+            line.extend_from_slice(&exchange.headers.get(b"Referer").unwrap_or(b"none".to_vec()));
+            out.push(line);
+            let mut headers = List::new();
+            headers.append(b"Access-Control-Allow-Origin", b"*");
+            let mut body: Vec<u8> = Vec::new();
+            for &(path, policy, text) in bodies {
+                if exchange.url.path.as_slice() == path {
+                    headers.append(b"Referrer-Policy", policy);
+                    body = text.to_vec();
+                }
+            }
+            headers.append(b"Content-Type", if exchange.url.path.ends_with(b".css") { b"text/css" } else { b"text/javascript" });
+            assert!(net::received(agent, id, Outcome::Response { status: 200, status_text: Vec::new(), headers, body }, 0, 0).is_ok());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn what_a_page_loads_has_the_policy_of_its_element_or_of_its_document() {
+    // The last `meta` that names a policy counts for what comes after it; an unknown value is none.
+    let mut agent = page(b"", b"<img src=/before.png><script>1</script><meta name=Referrer content=origin><meta name=referrer content=nonsense><img src=/meta.png><img src=/none.png referrerpolicy=No-Referrer>\
+        <img src=/unknown.png referrerpolicy=nonsense><link rel=stylesheet href=/sheet.css referrerpolicy=unsafe-url><script src=/script.js referrerpolicy=same-origin></script>\
+        <script src=https://other.test/far.js referrerpolicy=same-origin></script><link rel=modulepreload href=/module.js referrerpolicy=no-referrer><script type=module src=/module.js></script>");
+    let all: &[u8] = b"https://page.test/dir/index.html";
+    let origin: &[u8] = b"https://page.test/";
+    let mut wanted: Vec<Vec<u8>> = Vec::new();
+    for (path, value) in [(b"/before.png".as_slice(), all), (b"/far.js", b"none"), (b"/meta.png", origin), (b"/module.js", b"none"), (b"/none.png", b"none"), (b"/script.js", all),
+        (b"/sheet.css", all), (b"/unknown.png", origin)]
+    {
+        let mut line = path.to_vec();
+        line.push(b' ');
+        line.extend_from_slice(value);
+        wanted.push(line);
+    }
+    assert!(referers(&mut agent, &[]) == wanted);
+    assert!(holds(&mut agent, b"var i = document.getElementsByTagName('img'), s = document.createElement('script'); i[2].referrerPolicy === 'no-referrer' && i[3].referrerPolicy === '' && s.referrerPolicy === '' \
+        && (s.referrerPolicy = 'Origin', s.referrerPolicy === 'origin' && s.getAttribute('referrerpolicy') === 'Origin')"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn what_a_module_or_a_sheet_loads_has_the_policy_of_its_response() {
+    let mut agent = page(b"", b"<script type=module src=/a.js referrerpolicy=no-referrer></script><link rel=stylesheet href=/a.css>");
+    let found = referers(&mut agent, &[
+        // One that gives a policy, and one whose policy is unknown, which inherits its script's.
+        (b"/a.js", b"nonsense", b"import '/b.js'; import '/c.js'"),
+        (b"/b.js", b"nonsense, origin", b"import '/d.js'"),
+        (b"/a.css", b"origin", b"@import '/b.css';"),
+    ]);
+    assert!(found == [b"/a.css https://page.test/dir/index.html".to_vec(), b"/a.js none".to_vec(), b"/b.css https://page.test/".to_vec(), b"/b.js none".to_vec(), b"/c.js none".to_vec(),
+        b"/d.js https://page.test/".to_vec()]);
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_request_has_the_referrer_policy_it_is_given() {
+    let mut agent = page(b"", b"<meta name=referrer content=no-referrer><body>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"new Request('/').referrerPolicy === '' && new Request('/', { referrerPolicy: 'origin' }).referrerPolicy === 'origin' \
+        && new Request(new Request('/', { referrerPolicy: 'origin' })).referrerPolicy === 'origin' && new Request(new Request('/', { referrerPolicy: 'origin' }), { cache: 'no-store' }).referrerPolicy === '' \
+        && (() => { try { new Request('/', { referrerPolicy: 'Origin' }) } catch (e) { return e instanceof TypeError } })()"));
+    assert!(holds(&mut agent, b"fetch('/page'); fetch('/given', { referrerPolicy: 'unsafe-url' }); fetch(new Request('/request', { referrerPolicy: 'origin' })); var x = new XMLHttpRequest(); x.open('GET', '/xhr'); x.send(); true"));
+    assert!(referers(&mut agent, &[]) == [b"/given https://page.test/dir/index.html".to_vec(), b"/page none".to_vec(), b"/request https://page.test/".to_vec(), b"/xhr none".to_vec()]);
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn an_import_is_resolved_as_it_is_asked_for_and_settles_among_the_jobs() {
+    // A map that comes after an import, in the page or in the same script, does not change what it loads.
+    let mut agent = page(b"", b"<script>import('/a.js')</script><script type=importmap>{ \"imports\": { \"/a.js\": \"/other.js\", \"/b.js\": \"/mapped.js\" } }</script>\
+        <script>import('/b.js'); import('/c.js'); var m = document.createElement('script'); m.type = 'importmap'; m.textContent = '{ \"imports\": { \"/c.js\": \"/late.js\", \"/d.js\": \"/new.js\" } }'; \
+        document.head.append(m); import('/d.js')</script>");
+    answer_scripts(&mut agent);
+    assert!(holds(&mut agent, b"log.sort().join() === '/a.js,/c.js,/mapped.js,/new.js'"));
+    // One that the page has, and one that does not resolve, do not wait for the jobs that others queue.
+    assert!(holds(&mut agent, b"log = []; var n = 0; setTimeout(() => { (function tick() { if (n < 1000) { n++; Promise.resolve().then(tick) } })(); \
+        import('/a.js').then(() => log.push(n < 100)); import('bare').catch(e => log.push(e instanceof TypeError && n < 100)) }); true"));
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'true,true' && n === 1000"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_module_that_did_not_come_is_asked_for_again_and_each_import_has_its_error() {
+    let mut agent = page(b"", b"<script>var errors = []; for (const p of [import('/a.js'), import('/a.js')]) p.catch(e => errors.push(e))</script>");
+    run(&mut agent);
+    let first = agent.host.net.take_exchanges();
+    assert!(first.len() == 1);
+    for (id, _) in first {
+        assert!(net::received(&mut agent, id, Outcome::Response { status: 404, status_text: Vec::new(), headers: List::new(), body: Vec::new() }, 0, 0).is_ok());
+    }
+    run(&mut agent);
+    assert!(holds(&mut agent, b"errors.length === 2 && errors[0] instanceof TypeError && errors[0] !== errors[1] && (import('/a.js'), true)"));
+    answer_scripts(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === '/a.js'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn what_a_string_imports_goes_by_the_script_that_gave_it() {
+    let mut agent = page(b"", b"<script src=/lib/a.js></script>");
+    run(&mut agent);
+    for (id, _) in agent.host.net.take_exchanges() {
+        let mut headers = List::new();
+        headers.append(b"Content-Type", b"text/javascript");
+        let body = b"setTimeout(\"import('./timer.js')\"); Promise.resolve(\"import('./eval.js')\").then(eval); Promise.resolve(\"return import('./function.js')\").then(Function).then(f => f())".to_vec();
+        assert!(net::received(&mut agent, id, Outcome::Response { status: 200, status_text: Vec::new(), headers, body }, 0, 0).is_ok());
+    }
+    answer_scripts(&mut agent);
+    assert!(holds(&mut agent, b"log.sort().join() === '/lib/eval.js,/lib/function.js,/lib/timer.js'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_parsed_link_asks_for_its_sheet_once_and_a_script_runs_for_each_address_until_it_has_run() {
+    let mut agent = page(b"", b"<script>var s = document.createElement('script'); s.type = 'none'; s.src = '/one.js'; document.head.append(s); s.type = ''; \
+        s.src = '/two.js'; s.src = '/three.js'</script><link rel=stylesheet href=/a.css media=all type=text/css>");
+    run(&mut agent);
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for (_, exchange) in agent.host.net.take_exchanges() {
+        paths.push(exchange.url.path.clone());
+    }
+    assert!(paths == [b"/two.js".to_vec(), b"/a.css".to_vec()]);
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn microtasks_wait_for_every_handler_of_a_scripts_error_and_for_none_of_an_event_outside_script() {
+    let handlers: &[u8] = b"var log = []; for (const type of ['error', 'custom']) for (const n of [1, 2]) addEventListener(type, e => { log.push(n); Promise.resolve().then(() => log.push('job ' + n)); e.preventDefault() });";
+    for kind in [b"<script>".as_slice(), b"<script type=module>"] {
+        let mut markup = b"<script>".to_vec();
+        markup.extend_from_slice(handlers);
+        markup.extend_from_slice(b"</script>");
+        markup.extend_from_slice(kind);
+        markup.extend_from_slice(b"throw new Error('one')</script>");
+        let mut agent = page(b"", &markup);
+        run(&mut agent);
+        assert!(holds(&mut agent, b"log.join() === 'uncaught Error,1,2,job 1,job 2'"));
+        // One that no script fires: each handler is followed by its jobs.
+        assert!(holds(&mut agent, b"log = []; true"));
+        assert!(fire(&mut agent, Target::Host(WINDOW_TARGET), None, b"custom", I_EVENT, (false, false), &[], MAX_ACTIVATIONS).is_ok());
+        assert!(holds(&mut agent, b"log.join() === '1,job 1,2,job 2'"));
+    }
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_script_of_another_origin_that_does_not_share_itself_imports_nothing_by_its_address() {
+    let mut agent = page(b"", b"<script src=https://other.test/importer.js></script>");
+    load(&mut agent, false);
+    assert!(holds(&mut agent, b"log.sort().join() === '/y.js,TypeError'"));
+    let mut shared = page(b"", b"<script src=https://other.test/importer.js crossorigin></script>");
+    load(&mut shared, false);
+    assert!(holds(&mut shared, b"log.sort().join() === '/x.js,/y.js,told'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn an_import_has_its_blob_though_the_url_is_revoked_after_it() {
+    let mut agent = page(b"", b"<script>const url = () => URL.createObjectURL(new Blob(['log.push(1)'], { type: 'text/javascript' }));\
+        const before = url(); URL.revokeObjectURL(before); import(before).catch(e => log.push(e.name)); const after = url(); import(after); URL.revokeObjectURL(after)</script>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.sort().join() === '1,TypeError'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_template_names_the_markers_it_is_for() {
+    let mut agent = page(b"", b"<template id=t></template>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"var t = document.getElementById('t'), first = t.htmlFor; t.setAttribute('for', ' a '); var second = t.htmlFor; t.htmlFor = 5; first === '' && second === ' a ' && t.getAttribute('for') === '5'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn markup_is_set_unsafely_and_never_when_it_should_be_sanitized() {
+    let mut agent = page(b"", b"<div id=d>old</div><template id=t></template>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"var d = document.getElementById('d'), t = document.getElementById('t'); \
+        d.setHTMLUnsafe('<p><?marker name=\"x\"></p><template for=x>new</template><script>log.push(\"ran\")</script>', {}); t.setHTMLUnsafe('<b>in</b>'); \
+        d.innerHTML === '<p>new</p><script>log.push(\"ran\")</script>' && t.content.firstChild.localName === 'b' && log.length === 0"));
+    assert!(holds(&mut agent, b"for (const options of [{ sanitizer: {} }, { sanitizer: null }, { runScripts: true }, 1]) try { d.setHTMLUnsafe('<i></i>', options) } catch (e) { log.push(e.name) } \
+        log.join() === 'NotSupportedError,NotSupportedError,NotSupportedError,TypeError' && d.firstChild.localName === 'p'"));
+    assert!(holds(&mut agent, b"log = []; var made = Document.parseHTMLUnsafe('<title>T</title><p>x<script>log.push(1)</script>'); made instanceof Document && made !== document && made.title === 'T' && made.compatMode === 'BackCompat' && made.URL === 'about:blank' \
+        && log.length === 0 && (() => { try { Document.parseHTMLUnsafe('', { sanitizer: {} }) } catch (e) { return e.name === 'NotSupportedError' } })()"));
+}
+
+// What web-platform-tests' template-for-eof.html and template-for-move-cross-document.html are about, as the standard has it: the end of the
+// file closes a template and leaves its markers ("in template", an end-of-file token), and a script is a child of the target among the rest.
+#[unconfined]
+#[partial]
+#[test]
+fn a_patch_that_the_end_of_the_file_closes_keeps_its_markers() {
+    let mut agent = page(b"", b"<section id=s><?start name=\"p\">Old<?end></section><template for=p>New");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"var s = document.getElementById('s'); [...s.childNodes].map(n => n.nodeType).join() === '7,3,7' && s.textContent === 'New' && document.querySelector('template') === null"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_patch_goes_on_in_the_document_that_its_target_moves_to() {
+    let mut agent = page(b"", b"<div id=target><?start name=\"r\">Loading<?end></div><script>var other = document.implementation.createHTMLDocument('')</script>\
+        <template for=r>A<script>other.body.append(document.getElementById('target'))</script><b id=after>B</b></template>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"var target = other.getElementById('target'); document.getElementById('target') === null && document.getElementById('after') === null \
+        && [...target.childNodes].map(n => n.nodeName).join() === '#text,SCRIPT,B' && target.firstChild.data === 'A' && target.lastChild.ownerDocument === other"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_document_that_its_script_stops_ends_there() {
+    let mut agent = page(b"", b"<script>var log = []; document.onreadystatechange = () => log.push(document.readyState); onload = () => log.push('load')</script><script src=/late.js defer></script>\
+        <p id=before><script>stop(); log.push('stopped')</script><p id=after>");
+    load(&mut agent, false);
+    assert!(holds(&mut agent, b"log.join() === 'interactive,complete,stopped' && document.getElementById('before') !== null && document.getElementById('after') === null && document.readyState === 'complete'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_hyperlink_gives_and_takes_the_parts_of_its_url() {
+    let mut agent = page(b"", b"<a href='https://me:pw@Host.test:8443/p/../q?s#h'>t<b>x</b></a><area href=rel>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"var a = document.querySelector('a'), r = document.querySelector('area'); a instanceof HTMLAnchorElement && r instanceof HTMLAreaElement \
+        && [a.href, a.origin, a.protocol, a.username, a.password, a.host, a.hostname, a.port, a.pathname, a.search, a.hash, a.text, String(a)].join(' ') \
+        === 'https://me:pw@host.test:8443/q?s#h https://host.test:8443 https: me pw host.test:8443 host.test 8443 /q ?s #h tx https://me:pw@host.test:8443/q?s#h'"));
+    for name in [b"a".as_slice(), b"area"] {
+        let mut source = b"var e = document.createElement('".to_vec();
+        source.extend_from_slice(name);
+        source.extend_from_slice(b"'), none = [e.href, e.origin, e.protocol, e.host, e.hash].join('|'); e.host = 'x'; var untouched = e.hasAttribute('href'); e.href = 'http://a b/'; var broken = [e.href, e.protocol].join('|'); \
+            e.href = 'http://a.test/p'; e.protocol = 'https'; e.username = 'u'; e.password = 'w'; e.host = 'b.test:1'; e.hostname = 'c.test'; e.port = '2'; e.pathname = 'z'; e.search = 's'; e.hash = 'f'; \
+            none === '||:||' && !untouched && broken === 'http://a b/|:' && e.getAttribute('href') === 'https://u:w@c.test:2/z?s#f' && e.rel === '' && (e.relList.add('noopener'), e.rel === 'noopener') && e.target === ''");
+        assert!(holds(&mut agent, &source));
+    }
+}
+
+// The tasks of two timers and what their jobs set: a timer set in a job is not nested, one set by a timer is. A handler that does not
+// compile keeps its place, and a rejection is told of in a task, after those queued before it.
+#[unconfined]
+#[partial]
+#[test]
+fn rejections_are_told_in_a_task_and_a_broken_handler_keeps_its_place() {
+    let mut agent = page(b"", b"<script>var log = []; onunhandledrejection = e => { log.push(e.reason); e.preventDefault() }; onrejectionhandled = e => log.push('handled ' + e.reason);\
+        var p = Promise.reject('late'); setTimeout(() => { log.push('timer'); p.catch(() => log.push('caught')) }, 20); Promise.resolve().then(() => log.push('job'));</script>");
+    run_timers(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'job,late,timer,caught,handled late' && document.body.onrejectionhandled === onrejectionhandled"));
+    assert!(holds(&mut agent, b"log = []; var q = Promise.reject('q'), d = document.createElement('details'); d.ontoggle = () => { log.push('toggle'); q.catch(() => 0); e.setAttribute('open', '') }; \
+        var e = document.createElement('details'); e.ontoggle = () => log.push('second'); setTimeout(() => d.setAttribute('open', ''), 5); true"));
+    run_timers(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'q,toggle,handled q,second'"));
+    assert!(holds(&mut agent, b"log = []; var d = document.createElement('div'); d.addEventListener('x', () => 0); d.addEventListener('click', () => log.push(1)); d.setAttribute('onclick', '}'); d.addEventListener('click', () => log.push(3)); \
+        d.onclick === null && (log = [], d.onclick = () => log.push(2), d.dispatchEvent(new Event('click')), log.join() === '1,2,3')"));
+    assert!(holds(&mut agent, b"Reflect.setPrototypeOf(location, {}) === false && Reflect.setPrototypeOf(location, Location.prototype) && Reflect.preventExtensions(location) === false && Object.isExtensible(location) \
+        && (location.hash = '', location.href === 'https://page.test/dir/index.html')"));
+}
+
+// A promise that the page's network rejects is told of as one of script's is, and again once something handles it.
+#[unconfined]
+#[partial]
+#[test]
+fn a_promise_that_a_web_api_rejects_is_told_of_and_so_is_its_handling() {
+    let mut agent = page(b"", b"<script>var log = [], p; onunhandledrejection = e => { log.push(e.promise === p, e.reason instanceof TypeError); e.preventDefault() }; \
+        onrejectionhandled = e => log.push('handled', e.promise === p, e.reason instanceof TypeError); p = fetch('blob:https://page.test/none')</script>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'true,true' && (p.catch(() => log.push('caught')), true)"));
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'true,true,caught,handled,true,true'"));
+}
+
+#[unconfined]
+#[partial]
+#[test]
+fn a_details_element_tells_once_of_what_its_open_attribute_did() {
+    let mut agent = page(b"", b"<script>var log = []; document.addEventListener('toggle', e => log.push(e.target.id + e.oldState + e.newState), true)</script><details id=a open></details><details id=b></details>");
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join() === 'aclosedopen'"));
+    assert!(holds(&mut agent, b"log = []; var a = document.getElementById('a'), d = document.createElement('details'); d.id = 'd'; d.ontoggle = e => log.push([e instanceof ToggleEvent, e.source, e.bubbles, e.oldState, e.newState].join()); \
+        a.removeAttribute('open'); a.setAttribute('open', ''); a.setAttribute('open', 'x'); a.removeAttribute('open'); d.setAttribute('open', ''); log.length === 0"));
+    run(&mut agent);
+    assert!(holds(&mut agent, b"log.join('|') === 'aopenclosed|true,,false,closed,open' && new ToggleEvent('t', { source: a, oldState: 'o' }).source === a && new ToggleEvent('t').newState === '' \
+        && (() => { try { new ToggleEvent('t', { source: {} }) } catch (e) { return e instanceof TypeError } })()"));
+}

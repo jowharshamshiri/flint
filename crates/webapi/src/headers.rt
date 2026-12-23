@@ -1,0 +1,912 @@
+//! Header lists and the rules on them, as the Fetch Standard defines them (deps.lock's `whatwg-fetch`, §2.2.2):
+//! getting, combining and sorting headers; what a header name and value may be; and the guards that keep
+//! scripts from forbidden headers and decide which headers a request may send without a CORS preflight.
+//!
+//! Names and values are bytes. A value that Fetch takes as a string is its isomorphic decoding, one code point per
+//! byte, so the lists of values that "get, decode, and split" gives are kept as bytes too.
+
+use crate::mime;
+use std::vec::Vec;
+
+/// A header list (§2.2.2): headers in order, names compared byte-case-insensitively.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct List {
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+/// Byte-case-insensitive equality.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `s` byte-lowercased.
+pub fn lowercase(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for b in s.iter() {
+        out.push(lower(*b));
+    }
+    out
+}
+
+fn copy(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(s);
+    out
+}
+
+fn is_tab_or_space(b: u8) -> bool {
+    b == 0x09 || b == 0x20
+}
+
+/// Whether `s` starts with `prefix`, byte for byte.
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where the bytes of `s` that `newlines` (HTTP whitespace) or not (tab and space only) leaves out at its start end.
+fn content_start(s: &[u8], newlines: bool) -> usize
+    ensures { result ≤ length s.now }
+{
+    for i in 0..s.len() {
+        let b = s[i];
+        if !(is_tab_or_space(b) || (newlines && (b == 0x0a || b == 0x0d))) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// Where the content of `s` from `start` ends, before its trailing whitespace of the same kind.
+fn content_end(s: &[u8], start: usize, newlines: bool) -> usize
+    requires { start ≤ length s.now }
+    ensures { start ≤ result × result ≤ length s.now }
+{
+    // From the end back to `start`: the first byte that is not whitespace ends the content.
+    for k in 0..s.len() - start {
+        let i = s.len() - 1 - k;
+        let b = s[i];
+        if !(is_tab_or_space(b) || (newlines && (b == 0x0a || b == 0x0d))) {
+            return i + 1;
+        }
+    }
+    start
+}
+
+fn trimmed(s: &[u8], newlines: bool) -> Vec<u8> {
+    let start = content_start(s, newlines);
+    let end = content_end(s, start, newlines);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&s[start..end]);
+    out
+}
+
+/// `s` without its leading and trailing HTTP tab or space bytes.
+fn trim_tab_space(s: &[u8]) -> Vec<u8> {
+    trimmed(s, false)
+}
+
+/// Normalize a header value (§2.2.2): remove its leading and trailing HTTP whitespace bytes (tab, space, LF, CR).
+pub fn normalize(value: &[u8]) -> Vec<u8> {
+    trimmed(value, true)
+}
+
+/// Whether `name` is a header name: a token (RFC 9110's field-name).
+pub fn is_name(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    for b in name.iter() {
+        if !mime::is_token(*b as u16) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `value` is a header value: no leading or trailing tab or space, and no NUL, LF or CR.
+pub fn is_value(value: &[u8]) -> bool {
+    if value.len() > 0 && (is_tab_or_space(value[0]) || is_tab_or_space(value[value.len() - 1])) {
+        return false;
+    }
+    for b in value.iter() {
+        if *b == 0 || *b == 0x0a || *b == 0x0d {
+            return false;
+        }
+    }
+    true
+}
+
+impl List {
+    pub fn new() -> List {
+        List { headers: Vec::new() }
+    }
+
+    /// Whether the list contains a header named `name`.
+    pub fn contains(&self, name: &[u8]) -> bool {
+        for (n, _) in self.headers.iter() {
+            if same(n, name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Get `name` (§2.2.2): the values of all headers named `name`, joined by ", ", or `None`.
+    pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut found = false;
+        for (n, v) in self.headers.iter() {
+            if same(n, name) {
+                if found {
+                    out.push(b',');
+                    out.push(b' ');
+                }
+                out.extend_from_slice(v);
+                found = true;
+            }
+        }
+        if found { Some(out) } else { None }
+    }
+
+    /// "Extract a length" (§2.2.2), 0 if there is none or its values are no one number.
+    pub fn content_length(&self) -> u64 {
+        let Some(values) = self.get_decode_split(b"Content-Length") else { return 0 };
+        let mut length: Option<u64> = None;
+        for value in &values {
+            let mut total: u64 = 0;
+            if value.len() == 0 {
+                return 0;
+            }
+            for &byte in value {
+                if !byte.is_ascii_digit() {
+                    return 0;
+                }
+                total = total.saturating_mul(10).saturating_add((byte % 16) as u64);
+            }
+            if length.is_some() && length != Some(total) {
+                return 0;
+            }
+            length = Some(total);
+        }
+        length.unwrap_or(0)
+    }
+
+    /// Get, decode, and split `name` (§2.2.2).
+    pub fn get_decode_split(&self, name: &[u8]) -> Option<Vec<Vec<u8>>> {
+        match self.get(name) {
+            Some(value) => Some(decode_split(&value)),
+            None => None,
+        }
+    }
+
+    /// Append (`name`, `value`) (§2.2.2), with the casing of a header already named so.
+    pub fn append(&mut self, name: &[u8], value: &[u8]) {
+        let mut used = copy(name);
+        for (n, _) in self.headers.iter() {
+            if same(n, name) {
+                used = n.clone();
+                break;
+            }
+        }
+        self.headers.push((used, copy(value)));
+    }
+
+    /// Delete `name` (§2.2.2): remove every header so named.
+    pub fn delete(&mut self, name: &[u8]) {
+        let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (n, v) in self.headers.iter() {
+            if !same(n, name) {
+                kept.push((n.clone(), v.clone()));
+            }
+        }
+        self.headers = kept;
+    }
+
+    /// Set (`name`, `value`) (§2.2.2): the first header so named takes the value and the others go; or append.
+    pub fn set(&mut self, name: &[u8], value: &[u8]) {
+        let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut done = false;
+        for (n, v) in self.headers.iter() {
+            if same(n, name) {
+                if !done {
+                    kept.push((n.clone(), copy(value)));
+                    done = true;
+                }
+            } else {
+                kept.push((n.clone(), v.clone()));
+            }
+        }
+        if !done {
+            kept.push((copy(name), copy(value)));
+        }
+        self.headers = kept;
+    }
+
+    /// Combine (`name`, `value`) (§2.2.2): append ", " and `value` to the first header so named; or append.
+    pub fn combine(&mut self, name: &[u8], value: &[u8]) {
+        let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut done = false;
+        for (n, v) in self.headers.iter() {
+            if !done && same(n, name) {
+                let mut joined = v.clone();
+                joined.push(b',');
+                joined.push(b' ');
+                joined.extend_from_slice(value);
+                kept.push((n.clone(), joined));
+                done = true;
+            } else {
+                kept.push((n.clone(), v.clone()));
+            }
+        }
+        if !done {
+            kept.push((copy(name), copy(value)));
+        }
+        self.headers = kept;
+    }
+
+    /// Sort and combine (§2.2.2): one header per lowercase name in byte order, its values joined, but each
+    /// `set-cookie` header kept apart.
+    pub fn sort_and_combine(&self) -> List {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for (n, _) in self.headers.iter() {
+            names.push(lowercase(n));
+        }
+        let sorted = sorted_set(names);
+        let mut out = List::new();
+        for name in sorted.iter() {
+            if name.as_slice() == b"set-cookie" {
+                for (n, v) in self.headers.iter() {
+                    if same(n, name) {
+                        out.headers.push((name.clone(), v.clone()));
+                    }
+                }
+            } else if let Some(value) = self.get(name) {
+                out.headers.push((name.clone(), value));
+            }
+        }
+        out
+    }
+}
+
+/// Whether `a` sorts before `b` (byte less than).
+fn less(a: &[u8], b: &[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+/// Convert header names to a sorted-lowercase set (§2.2.2), given names already lowercase: each once, in byte
+/// order.
+fn sorted_set(names: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for name in names.iter() {
+        let mut present = false;
+        for o in out.iter() {
+            if *o == *name {
+                present = true;
+            }
+        }
+        if present {
+            continue;
+        }
+        // The set with `name` inserted before the first name it sorts before.
+        let mut next: Vec<Vec<u8>> = Vec::new();
+        let mut placed = false;
+        for o in out.iter() {
+            if !placed && less(name, o) {
+                next.push(name.clone());
+                placed = true;
+            }
+            next.push(o.clone());
+        }
+        if !placed {
+            next.push(name.clone());
+        }
+        out = next;
+    }
+    out
+}
+
+/// Extract a MIME type from a header list (§3.1.7): the last `Content-Type` value that parses to a MIME type other
+/// than `*/*`, keeping the charset of an earlier value of the same essence when it has none.
+pub fn extract_mime_type(list: &List) -> Option<mime::MimeType> {
+    let values = list.get_decode_split(b"Content-Type")?;
+    let mut charset: Option<Vec<u8>> = None;
+    let mut essence: Option<Vec<u8>> = None;
+    let mut found: Option<mime::MimeType> = None;
+    for value in values.iter() {
+        let Some(mut parsed) = mime::parse_bytes(value) else { continue };
+        let this_essence = parsed.essence();
+        if this_essence.as_slice() == b"*/*" {
+            continue;
+        }
+        let same_essence = match &essence {
+            Some(e) => e.as_slice() == this_essence.as_slice(),
+            None => false,
+        };
+        if !same_essence {
+            charset = match parsed.parameter(b"charset") {
+                Some(c) => Some(copy(c)),
+                None => None,
+            };
+            essence = Some(this_essence);
+        } else if parsed.parameter(b"charset").is_none() {
+            if let Some(c) = &charset {
+                parsed.parameters.push((copy(b"charset"), c.clone()));
+            }
+        }
+        found = Some(parsed);
+    }
+    found
+}
+
+/// Get, decode, and split a header value (§2.2.2): its comma-separated parts, a comma inside a quoted string kept,
+/// each with its HTTP tabs and spaces trimmed.
+pub fn decode_split(value: &[u8]) -> Vec<Vec<u8>> {
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    let mut temporary: Vec<u8> = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for b in value.iter() {
+        let c = *b;
+        if quoted {
+            // Collecting an HTTP quoted string, with its quotes and escapes kept.
+            temporary.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = false;
+            }
+        } else if c == b'"' {
+            temporary.push(c);
+            quoted = true;
+        } else if c == b',' {
+            values.push(trim_tab_space(&temporary));
+            temporary = Vec::new();
+        } else {
+            temporary.push(c);
+        }
+    }
+    values.push(trim_tab_space(&temporary));
+    values
+}
+
+/// The elements of `value` as an RFC 9110 `#token` list (field-names, methods): comma-separated tokens with
+/// optional whitespace, empty elements skipped; `None` if an element is not a token.
+fn token_list(value: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for b in value.iter() {
+        if *b == b',' {
+            parts.push(current);
+            current = Vec::new();
+        } else {
+            current.push(*b);
+        }
+    }
+    parts.push(current);
+    for part in parts.iter() {
+        let element = trim_tab_space(part);
+        if element.len() == 0 {
+            continue;
+        }
+        if !is_name(&element) {
+            return None;
+        }
+        out.push(element);
+    }
+    Some(out)
+}
+
+/// What extracting header list values gives (§2.2.2): nothing (no such header), failure, or the values.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub enum Extracted {
+    Absent,
+    Failure,
+    Values(Vec<Vec<u8>>),
+}
+
+/// Extract header list values (§2.2.2) of `name` from `list`, for a header whose ABNF is `#token` (the
+/// `Access-Control-Allow-Methods`, `-Allow-Headers` and `-Expose-Headers` headers).
+pub fn extract_token_list(list: &List, name: &[u8]) -> Extracted {
+    if !list.contains(name) {
+        return Extracted::Absent;
+    }
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    for (n, v) in list.headers.iter() {
+        if same(n, name) {
+            match token_list(v) {
+                Some(items) => {
+                    for item in items.iter() {
+                        values.push(item.clone());
+                    }
+                }
+                None => return Extracted::Failure,
+            }
+        }
+    }
+    Extracted::Values(values)
+}
+
+/// Extract header list values (§2.2.2) of a header whose ABNF is one `delta-seconds` (`Access-Control-Max-Age`):
+/// `None` if it is absent, fails or is repeated; else its number of seconds, at most 2^32 - 1.
+pub fn extract_seconds(list: &List, name: &[u8]) -> Option<u32> {
+    let mut found: Option<&Vec<u8>> = None;
+    for (n, v) in list.headers.iter() {
+        if same(n, name) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v);
+        }
+    }
+    let value = found?;
+    if value.len() == 0 {
+        return None;
+    }
+    let mut seconds: u32 = 0;
+    for b in value.iter() {
+        if *b < b'0' || *b > b'9' {
+            return None;
+        }
+        let digit = (*b - b'0') as u32;
+        seconds = if seconds > (0xffff_ffff - digit) / 10 { 0xffff_ffff } else { seconds * 10 + digit };
+    }
+    Some(seconds)
+}
+
+// --- Methods (§2.2.1) ----------------------------------------------------------------------------------------------
+
+/// Whether `method` is a method: a token.
+pub fn is_method(method: &[u8]) -> bool {
+    is_name(method)
+}
+
+/// A CORS-safelisted method: GET, HEAD or POST.
+pub fn is_cors_safelisted_method(method: &[u8]) -> bool {
+    method == b"GET" || method == b"HEAD" || method == b"POST"
+}
+
+/// A forbidden method: CONNECT, TRACE or TRACK, byte-case-insensitively.
+pub fn is_forbidden_method(method: &[u8]) -> bool {
+    same(method, b"CONNECT") || same(method, b"TRACE") || same(method, b"TRACK")
+}
+
+/// Normalize a method: DELETE, GET, HEAD, OPTIONS, POST and PUT byte-uppercased; any other as it is.
+pub fn normalize_method(method: &[u8]) -> Vec<u8> {
+    let known: [&[u8]; 6] = [b"DELETE", b"GET", b"HEAD", b"OPTIONS", b"POST", b"PUT"];
+    for k in known.iter() {
+        if same(method, k) {
+            return copy(k);
+        }
+    }
+    copy(method)
+}
+
+// --- Request and response guards (§2.2.2) ---------------------------------------------------------------------------
+
+/// A CORS-unsafe request-header byte.
+fn is_cors_unsafe_byte(b: u8) -> bool {
+    (b < 0x20 && b != 0x09) || b == 0x22 || b == 0x28 || b == 0x29 || b == 0x3a || b == 0x3c || b == 0x3e
+        || b == 0x3f || b == 0x40 || b == 0x5b || b == 0x5c || b == 0x5d || b == 0x7b || b == 0x7d || b == 0x7f
+}
+
+/// A byte range: its first byte and its last, or without a first how many of the last bytes it asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+}
+
+/// The decimal number of ASCII digits, at most the largest u64; None of no digits.
+fn number(digits: &[u8]) -> Option<u64> {
+    let mut value: u64 = 0;
+    for &digit in digits {
+        value = value.saturating_mul(10).saturating_add((digit & 15) as u64);
+    }
+    if digits.len() == 0 { None } else { Some(value) }
+}
+
+/// Parse a single range header value (§2.2.2) with whitespace allowed or not.
+pub fn parse_range(value: &[u8], allow_whitespace: bool) -> Option<ByteRange> {
+    let n = value.len();
+    if n < 5 || !starts_with(value, b"bytes") {
+        return None;
+    }
+    let mut p = skip_space(value, 5, allow_whitespace);
+    if p >= n || value[p] != b'=' {
+        return None;
+    }
+    p = skip_space(value, p + 1, allow_whitespace);
+    let start_from = p;
+    p = digits_end(value, p);
+    let start = &value[start_from..p];
+    p = skip_space(value, p, allow_whitespace);
+    if p >= n || value[p] != b'-' {
+        return None;
+    }
+    p = skip_space(value, p + 1, allow_whitespace);
+    let end_from = p;
+    p = digits_end(value, p);
+    let end = &value[end_from..p];
+    if p < n {
+        return None;
+    }
+    if start.len() == 0 && end.len() == 0 {
+        return None;
+    }
+    if start.len() > 0 && end.len() > 0 && greater(start, end) {
+        return None;
+    }
+    Some(ByteRange { start: number(start), end: number(end) })
+}
+
+/// Past the HTTP tabs and spaces of `value` from `at`, if `allow` is true.
+fn skip_space(value: &[u8], at: usize, allow: bool) -> usize
+    requires { at ≤ length value.now }
+    ensures { at ≤ result × result ≤ length value.now }
+{
+    if !allow {
+        return at;
+    }
+    for i in at..value.len() {
+        if !is_tab_or_space(value[i]) {
+            return i;
+        }
+    }
+    value.len()
+}
+
+/// Past the ASCII digits of `value` from `at`.
+fn digits_end(value: &[u8], at: usize) -> usize
+    requires { at ≤ length value.now }
+    ensures { at ≤ result × result ≤ length value.now }
+{
+    for i in at..value.len() {
+        if value[i] < b'0' || value[i] > b'9' {
+            return i;
+        }
+    }
+    value.len()
+}
+
+/// Whether the decimal number `a` is greater than `b`, both strings of ASCII digits.
+fn greater(a: &[u8], b: &[u8]) -> bool {
+    let a = strip_zeros(a);
+    let b = strip_zeros(b);
+    if a.len() != b.len() {
+        return a.len() > b.len();
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    false
+}
+
+fn strip_zeros(s: &[u8]) -> &[u8] {
+    for i in 0..s.len() {
+        if s[i] != b'0' {
+            return &s[i..];
+        }
+    }
+    &s[s.len()..]
+}
+
+/// A CORS-safelisted request-header (§2.2.2).
+pub fn is_cors_safelisted_request_header(name: &[u8], value: &[u8]) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
+    let name = lowercase(name);
+    if name.as_slice() == b"accept" {
+        for b in value.iter() {
+            if is_cors_unsafe_byte(*b) {
+                return false;
+            }
+        }
+        true
+    } else if name.as_slice() == b"accept-language" || name.as_slice() == b"content-language" {
+        for b in value.iter() {
+            let c = *b;
+            let ok = (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || c == 0x20
+                || c == 0x2a || c == 0x2c || c == 0x2d || c == 0x2e || c == 0x3b || c == 0x3d;
+            if !ok {
+                return false;
+            }
+        }
+        true
+    } else if name.as_slice() == b"content-type" {
+        for b in value.iter() {
+            if is_cors_unsafe_byte(*b) {
+                return false;
+            }
+        }
+        match mime::parse_bytes(value) {
+            Some(m) => {
+                let e = m.essence();
+                e.as_slice() == b"application/x-www-form-urlencoded" || e.as_slice() == b"multipart/form-data"
+                    || e.as_slice() == b"text/plain"
+            }
+            None => false,
+        }
+    } else if name.as_slice() == b"range" {
+        parse_range(value, false).map_or(false, |range| range.start.is_some())
+    } else {
+        false
+    }
+}
+
+/// The CORS-unsafe request-header names of `list` (§2.2.2): those of headers that are not CORS-safelisted, and
+/// all of the safelisted ones as well when their values come to more than 1024 bytes; lowercase, sorted, once each.
+pub fn cors_unsafe_request_header_names(list: &List) -> Vec<Vec<u8>> {
+    let mut unsafe_names: Vec<Vec<u8>> = Vec::new();
+    let mut potentially: Vec<Vec<u8>> = Vec::new();
+    let mut size: usize = 0;
+    for (n, v) in list.headers.iter() {
+        if !is_cors_safelisted_request_header(n, v) {
+            unsafe_names.push(lowercase(n));
+        } else {
+            potentially.push(lowercase(n));
+            size = size.saturating_add(v.len());
+        }
+    }
+    if size > 1024 {
+        for n in potentially.iter() {
+            unsafe_names.push(n.clone());
+        }
+    }
+    sorted_set(unsafe_names)
+}
+
+/// A CORS non-wildcard request-header name: Authorization.
+pub fn is_cors_non_wildcard_request_header_name(name: &[u8]) -> bool {
+    same(name, b"Authorization")
+}
+
+/// A privileged no-CORS request-header name: Range.
+pub fn is_privileged_no_cors_request_header_name(name: &[u8]) -> bool {
+    same(name, b"Range")
+}
+
+/// A no-CORS-safelisted request-header (§2.2.2): Accept, Accept-Language, Content-Language or Content-Type, with a
+/// value that makes it CORS-safelisted.
+pub fn is_no_cors_safelisted_request_header(name: &[u8], value: &[u8]) -> bool {
+    let named = same(name, b"Accept") || same(name, b"Accept-Language") || same(name, b"Content-Language")
+        || same(name, b"Content-Type");
+    named && is_cors_safelisted_request_header(name, value)
+}
+
+/// A forbidden request-header (§2.2.2): one the user agent keeps control of.
+pub fn is_forbidden_request_header(name: &[u8], value: &[u8]) -> bool {
+    let forbidden: [&[u8]; 21] = [
+        b"Accept-Charset", b"Accept-Encoding", b"Access-Control-Request-Headers", b"Access-Control-Request-Method",
+        b"Connection", b"Content-Length", b"Cookie", b"Cookie2", b"Date", b"DNT", b"Expect", b"Host",
+        b"Keep-Alive", b"Origin", b"Referer", b"Set-Cookie", b"TE", b"Trailer", b"Transfer-Encoding",
+        b"Upgrade", b"Via",
+    ];
+    for f in forbidden.iter() {
+        if same(name, f) {
+            return true;
+        }
+    }
+    let lower_name = lowercase(name);
+    if starts_with(&lower_name, b"proxy-") || starts_with(&lower_name, b"sec-") {
+        return true;
+    }
+    if same(name, b"X-HTTP-Method") || same(name, b"X-HTTP-Method-Override") || same(name, b"X-Method-Override") {
+        for method in decode_split(value).iter() {
+            if is_forbidden_method(method) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A forbidden response-header name: Set-Cookie or Set-Cookie2.
+pub fn is_forbidden_response_header_name(name: &[u8]) -> bool {
+    same(name, b"Set-Cookie") || same(name, b"Set-Cookie2")
+}
+
+/// A request-body-header name: Content-Encoding, Content-Language, Content-Location or Content-Type.
+pub fn is_request_body_header_name(name: &[u8]) -> bool {
+    same(name, b"Content-Encoding") || same(name, b"Content-Language") || same(name, b"Content-Location")
+        || same(name, b"Content-Type")
+}
+
+/// A CORS-safelisted response-header name given the exposed names `exposed` (§2.2.2).
+pub fn is_cors_safelisted_response_header_name(name: &[u8], exposed: &[Vec<u8>]) -> bool {
+    let safelisted: [&[u8]; 7] =
+        [b"Cache-Control", b"Content-Language", b"Content-Length", b"Content-Type", b"Expires", b"Last-Modified", b"Pragma"];
+    for s in safelisted.iter() {
+        if same(name, s) {
+            return true;
+        }
+    }
+    for e in exposed.iter() {
+        if same(name, e) && !is_forbidden_response_header_name(e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A no-CORS-safelisted request-header name (§2.2.2): Accept, Accept-Language, Content-Language or Content-Type.
+pub fn is_no_cors_safelisted_request_header_name(name: &[u8]) -> bool {
+    same(name, b"Accept") || same(name, b"Accept-Language") || same(name, b"Content-Language") || same(name, b"Content-Type")
+}
+
+/// A Headers object's guard (§5.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    Immutable,
+    Request,
+    RequestNoCors,
+    Response,
+    None,
+}
+
+/// The TypeError that a Headers method throws: why.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Thrown {
+    InvalidName,
+    InvalidValue,
+    Immutable,
+}
+
+/// A Headers object (§5.1): a header list and its guard.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Headers {
+    pub list: List,
+    pub guard: Guard,
+}
+
+impl Headers {
+    pub fn new(guard: Guard) -> Headers {
+        Headers { list: List::new(), guard }
+    }
+
+    /// Validate a header (§5.1): a TypeError for a name or value that is not one, or an immutable guard; false for
+    /// a header the guard keeps out silently.
+    fn validate(&self, name: &[u8], value: &[u8]) -> Result<bool, Thrown> {
+        if !is_name(name) {
+            return Err(Thrown::InvalidName);
+        }
+        if !is_value(value) {
+            return Err(Thrown::InvalidValue);
+        }
+        if self.guard == Guard::Immutable {
+            return Err(Thrown::Immutable);
+        }
+        if self.guard == Guard::Request && is_forbidden_request_header(name, value) {
+            return Ok(false);
+        }
+        if self.guard == Guard::Response && is_forbidden_response_header_name(name) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn remove_privileged(&mut self) {
+        if self.guard == Guard::RequestNoCors {
+            self.list.delete(b"Range");
+        }
+    }
+
+    /// append() (§5.1 "append a header").
+    pub fn append(&mut self, name: &[u8], value: &[u8]) -> Result<(), Thrown> {
+        let value = normalize(value);
+        if !self.validate(name, &value)? {
+            return Ok(());
+        }
+        if self.guard == Guard::RequestNoCors {
+            let mut temporary = match self.list.get(name) {
+                Some(v) => v,
+                None => Vec::new(),
+            };
+            if temporary.len() > 0 || self.list.contains(name) {
+                temporary.extend_from_slice(b", ");
+            }
+            temporary.extend_from_slice(&value);
+            if !is_no_cors_safelisted_request_header(name, &temporary) {
+                return Ok(());
+            }
+        }
+        self.list.append(name, &value);
+        self.remove_privileged();
+        Ok(())
+    }
+
+    /// delete() (§5.1).
+    pub fn delete(&mut self, name: &[u8]) -> Result<(), Thrown> {
+        if !self.validate(name, b"")? {
+            return Ok(());
+        }
+        if self.guard == Guard::RequestNoCors && !is_no_cors_safelisted_request_header_name(name)
+            && !is_privileged_no_cors_request_header_name(name)
+        {
+            return Ok(());
+        }
+        if !self.list.contains(name) {
+            return Ok(());
+        }
+        self.list.delete(name);
+        self.remove_privileged();
+        Ok(())
+    }
+
+    /// get() (§5.1): the values of `name` combined, or none.
+    pub fn get(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Thrown> {
+        if !is_name(name) {
+            return Err(Thrown::InvalidName);
+        }
+        Ok(self.list.get(name))
+    }
+
+    /// getSetCookie() (§5.1): every Set-Cookie value, in order.
+    pub fn get_set_cookie(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for (n, v) in self.list.headers.iter() {
+            if same(n, b"Set-Cookie") {
+                out.push(v.clone());
+            }
+        }
+        out
+    }
+
+    /// has() (§5.1).
+    pub fn has(&self, name: &[u8]) -> Result<bool, Thrown> {
+        if !is_name(name) {
+            return Err(Thrown::InvalidName);
+        }
+        Ok(self.list.contains(name))
+    }
+
+    /// set() (§5.1).
+    pub fn set(&mut self, name: &[u8], value: &[u8]) -> Result<(), Thrown> {
+        let value = normalize(value);
+        if !self.validate(name, &value)? {
+            return Ok(());
+        }
+        if self.guard == Guard::RequestNoCors && !is_no_cors_safelisted_request_header(name, &value) {
+            return Ok(());
+        }
+        self.list.set(name, &value);
+        self.remove_privileged();
+        Ok(())
+    }
+
+    /// The pairs to iterate over (§5.1): the header list sorted and combined.
+    pub fn pairs(&self) -> List {
+        self.list.sort_and_combine()
+    }
+}

@@ -1,0 +1,973 @@
+//! The lists and maps of a page's nodes (DOM Standard §4.2.10, §4.9.1, §7.1; HTML §2.6 and §3.2.6.9): NodeList,
+//! HTMLCollection, NamedNodeMap, DOMTokenList and DOMStringMap, whose indexed and named properties are live.
+//!
+//! Such an object is a legacy platform object (Web IDL §3.9): a Proxy of the engine whose target is a platform object of
+//! the interface, on which script's own properties go, and whose handler, one for the page, is the functions of `trap`.
+//! Script never sees the target or the handler, so a Proxy with that handler is one of these objects.
+
+use crate::cssom::{self, Declarations, Styles};
+use crate::interfaces::*;
+use crate::node_api::{node_of_interface, optional_text};
+use crate::nodes::{done, forget_freed, object, object_or_null};
+use crate::realm::{Interfaces, SHARED};
+use crate::storage;
+use crate::window::{Window, text};
+use css::sheet;
+use dom::name;
+use dom::node::{Dom, Exception, NodeId};
+use js::agent::{Abrupt, Agent, Completion};
+use js::atom::Key;
+use js::builtin::Builtin;
+use js::builtins::argument;
+use js::convert::to_boolean;
+use js::heap::Roots;
+use js::number::to_uint32;
+use js::object::Kind;
+use js::ordinary::Descriptor;
+use js::property::{Property, Slot};
+use js::value::{Ref, Value, from_u64};
+use session::storage::Area;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The handler's functions, among the host's shared ones.
+pub const FIRST_TRAP: u32 = SHARED + 16;
+const GET_OWN: u32 = FIRST_TRAP;
+const DEFINE: u32 = FIRST_TRAP + 1;
+const HAS: u32 = FIRST_TRAP + 2;
+const GET: u32 = FIRST_TRAP + 3;
+const SET: u32 = FIRST_TRAP + 4;
+const DELETE: u32 = FIRST_TRAP + 5;
+const OWN_KEYS: u32 = FIRST_TRAP + 6;
+const PREVENT_EXTENSIONS: u32 = FIRST_TRAP + 7;
+pub const LAST_TRAP: u32 = PREVENT_EXTENSIONS;
+
+const TRAPS: [(&[u8], u32); 8] = [
+    (b"getOwnPropertyDescriptor", GET_OWN),
+    (b"defineProperty", DEFINE),
+    (b"has", HAS),
+    (b"get", GET),
+    (b"set", SET),
+    (b"deleteProperty", DELETE),
+    (b"ownKeys", OWN_KEYS),
+    (b"preventExtensions", PREVENT_EXTENSIONS),
+];
+
+/// The attributes whose tokens a DOMTokenList holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TokenAttribute {
+    Class,
+    Rel,
+    Blocking,
+}
+
+impl TokenAttribute {
+    fn name(self) -> &'static [u8] {
+        match self {
+            TokenAttribute::Class => b"class",
+            TokenAttribute::Rel => b"rel",
+            TokenAttribute::Blocking => b"blocking",
+        }
+    }
+}
+
+/// What an object lists.
+#[derive(Clone, Drop)]
+pub enum List {
+    ChildNodes(NodeId),
+    Children(NodeId),
+    Attributes(NodeId),
+    /// The tokens of an attribute.
+    Tokens(NodeId, TokenAttribute),
+    Dataset(NodeId),
+    TagName(NodeId, Vec<u16>),
+    TagNameNs(NodeId, Option<Vec<u16>>, Vec<u16>),
+    ClassName(NodeId, Vec<u16>),
+    /// getElementsByName: the HTML elements with this name attribute.
+    Named(NodeId, Vec<u16>),
+    /// document.scripts.
+    Scripts(NodeId),
+    /// localStorage or sessionStorage.
+    Storage(Area),
+    /// document.styleSheets.
+    StyleSheets(NodeId),
+    /// The rules of a style sheet, by its number, or of a rule of it.
+    Rules(u64, sheet::List),
+    /// The declarations of a CSSStyleProperties object.
+    Declarations(Declarations),
+    /// A list that does not change.
+    Fixed(Vec<NodeId>),
+    /// The elements of a document that the window has a name for (HTML §7.2.2.3), and those of one name.
+    Window(NodeId),
+    WindowNamed(NodeId, Vec<u16>),
+}
+
+/// The keywords of a link's `rel` that `resources` acts on (HTML §4.6.7).
+const LINK_TYPES: [&[u8]; 6] = [b"alternate", b"icon", b"modulepreload", b"prefetch", b"preload", b"stylesheet"];
+
+/// The class of the target of the window's named properties object, which is of no interface.
+const WINDOW_PROPERTIES: u8 = u8::MAX;
+
+impl List {
+    /// The node it is of, None if it is fixed.
+    fn node(&self) -> Option<NodeId> {
+        match self {
+            List::ChildNodes(node) | List::Children(node) | List::Attributes(node) | List::Tokens(node, _) | List::Dataset(node)
+            | List::TagName(node, _) | List::TagNameNs(node, _, _) | List::ClassName(node, _) | List::Named(node, _)
+            | List::Scripts(node) | List::StyleSheets(node) | List::Window(node) | List::WindowNamed(node, _) | List::Declarations(Declarations::Inline(node))
+            | List::Declarations(Declarations::Computed(node, _)) => Some(*node),
+            List::Fixed(_) | List::Storage(_) | List::Rules(..) | List::Declarations(_) => None,
+        }
+    }
+
+    /// The style sheet that it is of.
+    fn sheet(&self) -> Option<u64> {
+        match self {
+            List::Rules(sheet, _) | List::Declarations(Declarations::Rule(sheet, _)) => Some(*sheet),
+            _ => None,
+        }
+    }
+
+    /// What it is the one list of ([SameObject]): a node or a style sheet, and which of its attributes.
+    fn key(&self) -> Option<(u64, u8, usize)> {
+        match self {
+            List::Rules(sheet, sheet::List::Top) => Some((*sheet, 11, 0)),
+            List::Rules(sheet, sheet::List::Of(rule)) => Some((*sheet, 12, *rule)),
+            List::Declarations(Declarations::Rule(sheet, rule)) => Some((*sheet, 13, *rule)),
+            _ => match (self.node(), self.attribute()) {
+                (Some(node), attribute) if attribute != 0 => Some((node as u64, attribute, 0)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether its named properties are script's to write: a dataset's and a storage area's, which have no indexed ones.
+    fn is_map(&self) -> bool {
+        match self {
+            List::Dataset(_) | List::Storage(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Which attribute's one object it is ([SameObject]), 0 if each call makes another.
+    fn attribute(&self) -> u8 {
+        match self {
+            List::ChildNodes(_) => 1,
+            List::Children(_) => 2,
+            List::Attributes(_) => 3,
+            List::Tokens(_, TokenAttribute::Class) => 4,
+            List::Tokens(_, TokenAttribute::Rel) => 7,
+            List::Tokens(_, TokenAttribute::Blocking) => 8,
+            List::Dataset(_) => 5,
+            List::Scripts(_) => 6,
+            List::Declarations(Declarations::Inline(_)) => 9,
+            List::StyleSheets(_) => 10,
+            _ => 0,
+        }
+    }
+
+    fn interface(&self) -> u8 {
+        match self {
+            List::ChildNodes(_) | List::Named(_, _) | List::Fixed(_) => I_NODE_LIST,
+            List::Attributes(_) => I_NAMED_NODE_MAP,
+            List::Tokens(..) => I_DOM_TOKEN_LIST,
+            List::Dataset(_) => I_DOM_STRING_MAP,
+            List::Storage(_) => I_STORAGE,
+            List::StyleSheets(_) => I_STYLE_SHEET_LIST,
+            List::Rules(..) => I_CSS_RULE_LIST,
+            List::Declarations(_) => I_CSS_STYLE_PROPERTIES,
+            List::Window(_) => WINDOW_PROPERTIES,
+            _ => I_HTML_COLLECTION,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Entry {
+    list: List,
+    /// The object script has: the Proxy.
+    object: Ref,
+}
+
+/// The page's lists, by the handles of their targets.
+#[derive(Drop)]
+pub struct Lists {
+    entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    /// The lists that are the one value of an attribute, by `List::key`.
+    same: HashMap<(u64, u8, usize), usize>,
+    /// The handler of every list's Proxy.
+    handler: Value,
+}
+
+/// Whether the objects of the interface at `class` are lists.
+pub fn is_list(class: u32) -> bool {
+    class == I_NODE_LIST as u32 || class == I_HTML_COLLECTION as u32 || class == I_NAMED_NODE_MAP as u32
+        || class == I_DOM_TOKEN_LIST as u32 || class == I_DOM_STRING_MAP as u32 || class == I_STORAGE as u32
+        || class == I_STYLE_SHEET_LIST as u32 || class == I_CSS_RULE_LIST as u32 || class == I_CSS_STYLE_PROPERTIES as u32
+        || class == WINDOW_PROPERTIES as u32
+}
+
+impl Lists {
+    pub fn new() -> Lists {
+        Lists { entries: Vec::new(), free: Vec::new(), same: HashMap::new(), handler: Value::Undefined }
+    }
+
+    fn entry(&self, handle: u64) -> Option<&Entry> {
+        match self.entries.get(handle as usize) {
+            Some(Some(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// Forgets the list whose target a collection freed.
+    pub fn forget(&mut self, handle: u64) {
+        let index = handle as usize;
+        let Some(slot) = self.entries.get_mut(index) else { return };
+        let Some(entry) = slot.take() else { return };
+        if let Some(key) = entry.list.key() {
+            self.same.remove(&key);
+        }
+        self.free.push(index);
+    }
+
+    /// The collector's roots: a list holds its nodes' objects, and a node or a style sheet the lists that are its attributes'
+    /// values.
+    pub fn trace(&self, objects: &[Option<Ref>], styles: &Styles, out: &mut Roots) {
+        out.values.push(self.handler);
+        for slot in &self.entries {
+            let Some(entry) = slot else { continue };
+            if let List::Fixed(nodes) = &entry.list {
+                for &node in nodes {
+                    if let Some(&Some(o)) = objects.get(node) {
+                        out.links.push((entry.object, Value::Object(o)));
+                    }
+                }
+            }
+            if let Some(hub) = entry.list.sheet().and_then(|number| styles.object_of(number)) {
+                out.links.push((entry.object, Value::Object(hub)));
+                out.links.push((hub, Value::Object(entry.object)));
+            }
+            if let Some(node) = entry.list.node() {
+                if let Some(&Some(o)) = objects.get(node) {
+                    out.links.push((entry.object, Value::Object(o)));
+                    if entry.list.attribute() != 0 {
+                        out.links.push((o, Value::Object(entry.object)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Makes the handler of the page's lists.
+#[unconfined]
+pub fn install(agent: &mut Agent<Window>) -> Completion<()> {
+    let handler = agent.object(Kind::Ordinary, Value::Null)?;
+    for &(name, id) in &TRAPS {
+        let key = agent.key(name)?;
+        let function = agent.builtin_function(Builtin::Host(id), &[], 0, name)?;
+        agent.put_own(handler, key, Property::method(function))?;
+    }
+    agent.host.lists.handler = Value::Object(handler);
+    Ok(())
+}
+
+/// Puts the window's named properties object between Window's prototype and EventTarget's (Web IDL §3.7.4).
+#[unconfined]
+pub fn install_window_names(agent: &mut Agent<Window>) -> Completion<()> {
+    let document = agent.host.nodes.document;
+    let names = list(agent, List::Window(document))?;
+    let Value::Object(prototype) = agent.host.interfaces.prototype(I_WINDOW) else { return Err(Abrupt::Defect) };
+    if !agent.set_prototype_of(prototype, names, 0)? {
+        return Err(Abrupt::Defect);
+    }
+    Ok(())
+}
+
+/// The class and handle of a platform object of the page's, a list among them.
+#[unconfined]
+pub fn platform(agent: &Agent<Window>, value: Value) -> Option<(u32, u64)> {
+    if let Value::Object(o) = value {
+        if let Some(slots) = agent.proxy_of(o) {
+            if slots.handler != agent.host.lists.handler {
+                return None;
+            }
+            return agent.platform_object(slots.target);
+        }
+    }
+    agent.platform_object(value)
+}
+
+/// What a list's object lists; None for any other value.
+#[unconfined]
+pub fn list_of(agent: &Agent<Window>, value: Value) -> Option<List> {
+    let (class, handle) = platform(agent, value)?;
+    if !is_list(class) {
+        return None;
+    }
+    agent.host.lists.entry(handle).map(|entry| entry.list.clone())
+}
+
+/// The object of a list: the one there is, for a list that is an attribute's value, or a new one.
+#[unconfined]
+pub fn list(agent: &mut Agent<Window>, given: List) -> Completion<Value> {
+    forget_freed(agent)?;
+    // A fixed list keeps its nodes by their objects, so each has one.
+    if let List::Fixed(nodes) = &given {
+        for &node in nodes {
+            object(agent, node)?;
+        }
+    }
+    let key = given.key();
+    if let Some(key) = key {
+        if let Some(&handle) = agent.host.lists.same.get(&key) {
+            if let Some(entry) = agent.host.lists.entry(handle as u64) {
+                return Ok(Value::Object(entry.object));
+            }
+        }
+    }
+    let place = given.interface();
+    let handle = match agent.host.lists.free.pop() {
+        Some(handle) => handle,
+        None => {
+            agent.host.lists.entries.push(None);
+            agent.host.lists.entries.len().saturating_sub(1)
+        }
+    };
+    let target = if place == WINDOW_PROPERTIES {
+        let tag = agent.ascii(b"WindowProperties")?;
+        let Value::Symbol(key) = agent.intrinsic(js::realm::Intrinsic::SymbolToStringTag) else { return Err(Abrupt::Defect) };
+        let prototype = agent.host.interfaces.prototype(I_EVENT_TARGET);
+        Interfaces::create(agent, place, handle as u64, prototype, &[(Key::Symbol(key), Property { slot: Slot::Data(tag, false), enumerable: false, configurable: true })])?
+    } else {
+        let prototype = agent.host.interfaces.prototype(place);
+        Interfaces::create(agent, place, handle as u64, prototype, &[])?
+    };
+    let Value::Object(o) = agent.proxy_create(target, agent.host.lists.handler)? else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.lists.entries.get_mut(handle) {
+        *slot = Some(Entry { list: given, object: o });
+    }
+    if let Some(key) = key {
+        agent.host.lists.same.insert(key, handle);
+    }
+    Ok(Value::Object(o))
+}
+
+// ---- What a list holds
+
+/// The HTML elements under `root` that `wanted` says.
+fn html_elements(dom: &Dom, root: NodeId, attribute: Option<&[u16]>) -> Result<Vec<NodeId>, Exception> {
+    let mut out: Vec<NodeId> = Vec::new();
+    for &id in &dom.descendant_elements(root)? {
+        let element = dom.element(id)?;
+        let wanted = match attribute {
+            Some(value) => element.namespace.is_html() && dom.attribute_value(id, b"name")?.as_deref() == Some(value),
+            None => element.is_html(b"script"),
+        };
+        if wanted {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The elements of a document that are the window's named objects of the name `wanted`: those of that `id`, and an `embed`, `form`,
+/// `img` or `object` element of that `name`.
+fn window_elements(dom: &Dom, document: NodeId, wanted: &[u16]) -> Result<Vec<NodeId>, Exception> {
+    let mut out: Vec<NodeId> = Vec::new();
+    if wanted.len() == 0 {
+        return Ok(out);
+    }
+    for &id in &dom.descendant_elements(document)? {
+        let element = dom.element(id)?;
+        let by_name = element.is_html(b"embed") || element.is_html(b"form") || element.is_html(b"img") || element.is_html(b"object");
+        if dom.attribute_value(id, b"id")?.as_deref() == Some(wanted) || (by_name && dom.attribute_value(id, b"name")?.as_deref() == Some(wanted)) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The nodes of a list of nodes, none for another.
+fn nodes(dom: &Dom, list: &List) -> Result<Vec<NodeId>, Exception> {
+    match list {
+        List::ChildNodes(node) => Ok(dom.children(*node)?.clone()),
+        List::Children(node) => dom.element_children(*node),
+        List::TagName(node, qualified) => dom.elements_by_tag_name(*node, qualified),
+        List::TagNameNs(node, namespace, local) => dom.elements_by_tag_name_ns(*node, namespace.as_deref(), local),
+        List::ClassName(node, names) => dom.elements_by_class_name(*node, names),
+        List::Named(node, wanted) => html_elements(dom, *node, Some(wanted)),
+        List::Scripts(node) => html_elements(dom, *node, None),
+        List::Fixed(nodes) => Ok(nodes.clone()),
+        List::WindowNamed(document, wanted) => window_elements(dom, *document, wanted),
+        List::Window(_) | List::Attributes(_) | List::Tokens(..) | List::Dataset(_) | List::Storage(_) | List::StyleSheets(_) | List::Rules(..)
+        | List::Declarations(_) => Ok(Vec::new()),
+    }
+}
+
+/// The nodes of a list, the walk that finds them paid for.
+#[unconfined]
+fn paid_nodes(agent: &mut Agent<Window>, list: &List) -> Completion<Vec<NodeId>> {
+    let found = done!(agent, nodes(&agent.host.nodes.dom, list));
+    agent.charge((found.len() as u64 / 64).saturating_add(1))?;
+    Ok(found)
+}
+
+#[unconfined]
+fn length(agent: &mut Agent<Window>, list: &List) -> Completion<usize> {
+    match list {
+        List::Attributes(node) => match agent.host.nodes.dom.element(*node) {
+            Ok(element) => Ok(element.attributes.len()),
+            Err(_) => Err(Abrupt::Defect),
+        },
+        List::Tokens(node, of) => {
+            let set = done!(agent, agent.host.nodes.dom.token_set(*node, of.name()));
+            Ok(set.len())
+        }
+        List::Dataset(_) | List::Storage(_) => Ok(0),
+        List::StyleSheets(document) => Ok(cssom::sheets_of(agent, *document)?.len()),
+        List::Rules(sheet, rules) => Ok(cssom::rules_length(agent, *sheet, *rules)),
+        List::Declarations(of) => cssom::length(agent, *of),
+        _ => Ok(paid_nodes(agent, list)?.len()),
+    }
+}
+
+/// The value of the indexed property `index`, None if there is none.
+#[unconfined]
+fn item(agent: &mut Agent<Window>, list: &List, index: usize) -> Completion<Option<Value>> {
+    match list {
+        List::Attributes(node) => {
+            if index >= length(agent, list)? {
+                return Ok(None);
+            }
+            let attr = done!(agent, agent.host.nodes.dom.attr_node(*node, index));
+            Ok(Some(object(agent, attr)?))
+        }
+        List::Tokens(node, of) => {
+            let set = done!(agent, agent.host.nodes.dom.token_set(*node, of.name()));
+            match set.get(index) {
+                Some(token) => Ok(Some(agent.string(token)?)),
+                None => Ok(None),
+            }
+        }
+        List::Dataset(_) | List::Storage(_) => Ok(None),
+        List::StyleSheets(document) => match cssom::sheets_of(agent, *document)?.get(index) {
+            Some(&sheet) => Ok(Some(cssom::sheet_object(agent, sheet)?)),
+            None => Ok(None),
+        },
+        List::Rules(sheet, rules) => cssom::rules_item(agent, *sheet, *rules, index),
+        List::Declarations(of) => match cssom::item(agent, *of, index)? {
+            Some(name) => Ok(Some(agent.string(&name)?)),
+            None => Ok(None),
+        },
+        _ => match paid_nodes(agent, list)?.get(index) {
+            Some(&id) => Ok(Some(object(agent, id)?)),
+            None => Ok(None),
+        },
+    }
+}
+
+fn add_name(names: &mut Vec<Vec<u16>>, name: Option<Vec<u16>>) {
+    let Some(name) = name else { return };
+    if name.len() > 0 && !names.contains(&name) {
+        names.push(name);
+    }
+}
+
+/// The supported property names, in order.
+#[unconfined]
+fn names(agent: &mut Agent<Window>, list: &List) -> Completion<Vec<Vec<u16>>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    match list {
+        List::Storage(area) => out = agent.host.storage_keys(*area),
+        List::Dataset(node) => {
+            for (name, _) in &done!(agent, agent.host.nodes.dom.dataset(*node)) {
+                out.push(name.clone());
+            }
+        }
+        List::Attributes(node) => {
+            let lower = done!(agent, agent.host.nodes.dom.is_html_element_in_html_document(*node));
+            for qualified in &done!(agent, agent.host.nodes.dom.attribute_names(*node)) {
+                if !lower || name::ascii_lowercase(qualified) == *qualified {
+                    add_name(&mut out, Some(qualified.clone()));
+                }
+            }
+        }
+        List::Tokens(..) => {}
+        _ => {
+            if list.interface() == I_HTML_COLLECTION {
+                for &id in &paid_nodes(agent, list)? {
+                    add_name(&mut out, done!(agent, agent.host.nodes.dom.attribute_value(id, b"id")));
+                    let html = match agent.host.nodes.dom.element(id) {
+                        Ok(element) => element.namespace.is_html(),
+                        Err(_) => false,
+                    };
+                    if html {
+                        add_name(&mut out, done!(agent, agent.host.nodes.dom.attribute_value(id, b"name")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The value of the named property `wanted`, None if the name is not supported.
+#[unconfined]
+fn named(agent: &mut Agent<Window>, list: &List, wanted: &[u16]) -> Completion<Option<Value>> {
+    match list {
+        List::Storage(area) => match agent.host.storage_item(*area, wanted) {
+            Some(value) => Ok(Some(agent.string(&value)?)),
+            None => Ok(None),
+        },
+        List::Dataset(node) => {
+            for (name, value) in &done!(agent, agent.host.nodes.dom.dataset(*node)) {
+                if name::is_same(name, wanted) {
+                    return Ok(Some(agent.string(value)?));
+                }
+            }
+            Ok(None)
+        }
+        List::Attributes(node) => match done!(agent, agent.host.nodes.dom.get_attribute_node(*node, wanted)) {
+            Some(attr) => Ok(Some(object(agent, attr)?)),
+            None => Ok(None),
+        },
+        List::Tokens(..) => Ok(None),
+        List::Window(document) => {
+            let given = List::WindowNamed(*document, wanted.to_vec());
+            let found = paid_nodes(agent, &given)?;
+            match found.first() {
+                None => Ok(None),
+                Some(&only) if found.len() == 1 => Ok(Some(object(agent, only)?)),
+                Some(_) => Ok(Some(self::list(agent, given)?)),
+            }
+        }
+        _ => {
+            if list.interface() != I_HTML_COLLECTION || wanted.len() == 0 {
+                return Ok(None);
+            }
+            for &id in &paid_nodes(agent, list)? {
+                let html = match agent.host.nodes.dom.element(id) {
+                    Ok(element) => element.namespace.is_html(),
+                    Err(_) => false,
+                };
+                let by_id = done!(agent, agent.host.nodes.dom.attribute_value(id, b"id"));
+                let by_name = done!(agent, agent.host.nodes.dom.attribute_value(id, b"name"));
+                if by_id.as_deref() == Some(wanted) || (html && by_name.as_deref() == Some(wanted)) {
+                    return Ok(Some(object(agent, id)?));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+// ---- The traps (Web IDL §3.9)
+
+/// The code units of a string key, None for a symbol.
+#[unconfined]
+fn key_units(agent: &mut Agent<Window>, key: Key) -> Completion<Option<Vec<u16>>> {
+    match agent.key_value(key)? {
+        Value::String(s) => Ok(Some(agent.text_units(s)?)),
+        _ => Ok(None),
+    }
+}
+
+/// The value of the list's own property `key` and whether it is a named one, None if `key` is no property of the list's:
+/// "is it a supported index", or the "named property visibility algorithm" (§3.9.7).
+#[unconfined]
+fn property(agent: &mut Agent<Window>, list: &List, target: Ref, key: Key, budget: u32) -> Completion<Option<(Value, bool)>> {
+    // [LegacyOverrideBuiltIns].
+    let overrides = list.interface() == I_DOM_STRING_MAP;
+    let of_window = list.interface() == WINDOW_PROPERTIES;
+    if let Key::Index(index) = key {
+        if !list.is_map() && !of_window {
+            return match item(agent, list, index as usize)? {
+                Some(value) => Ok(Some((value, false))),
+                None => Ok(None),
+            };
+        }
+    }
+    let Some(units) = key_units(agent, key)? else { return Ok(None) };
+    // Every global name that is not the window's own comes here: those of its prototypes, as addEventListener, need no element.
+    if of_window && agent.has_property(target, key, budget)? {
+        return Ok(None);
+    }
+    let Some(value) = named(agent, list, &units)? else { return Ok(None) };
+    if !overrides && !of_window {
+        // A property of the target's own or of a prototype's hides the name.
+        agent.roots.push(value);
+        let hidden = agent.has_property(target, key, budget);
+        agent.roots.pop();
+        if hidden? {
+            return Ok(None);
+        }
+        // An attribute map leaves out the names that no lookup in an HTML element finds.
+        if !list.is_map() && !names(agent, list)?.contains(&units) {
+            return Ok(None);
+        }
+    }
+    Ok(Some((value, true)))
+}
+
+/// Sets a map's named property.
+#[unconfined]
+fn set_named(agent: &mut Agent<Window>, list: &List, key: Key, value: Value, budget: u32) -> Completion<()> {
+    let Some(units) = key_units(agent, key)? else { return Err(Abrupt::Defect) };
+    let given = text(agent, value, budget)?;
+    match list {
+        List::Dataset(node) => {
+            done!(agent, agent.host.nodes.dom.dataset_set(*node, &units, given));
+            Ok(())
+        }
+        List::Storage(area) => storage::set(agent, *area, &units, &given),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// Deletes a map's named property.
+#[unconfined]
+fn delete_named(agent: &mut Agent<Window>, list: &List, units: &[u16]) -> Completion<()> {
+    match list {
+        List::Dataset(node) => {
+            done!(agent, agent.host.nodes.dom.dataset_delete(*node, units));
+            Ok(())
+        }
+        List::Storage(area) => {
+            agent.host.remove_storage_item(*area, units);
+            Ok(())
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The handler's function `id`.
+#[unconfined]
+pub fn trap(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let Value::Object(target) = argument(arguments, 0) else { return Err(Abrupt::Defect) };
+    let Some((_, handle)) = agent.platform_object(Value::Object(target)) else { return Err(Abrupt::Defect) };
+    let (list, proxy) = match agent.host.lists.entry(handle) {
+        Some(entry) => (entry.list.clone(), Value::Object(entry.object)),
+        None => return Err(Abrupt::Defect),
+    };
+    if id == PREVENT_EXTENSIONS {
+        return Ok(Value::Boolean(false));
+    }
+    if id == OWN_KEYS {
+        return own_keys(agent, &list, target, budget);
+    }
+    let key = agent.to_property_key(argument(arguments, 1), budget)?;
+    let is_symbol = match key {
+        Key::Symbol(_) => true,
+        _ => false,
+    };
+    let is_index = match key {
+        Key::Index(_) => !list.is_map(),
+        _ => false,
+    };
+    // A map takes what script gives any string key.
+    let map = list.is_map() && !is_symbol;
+    // The window's named properties object takes and gives up no property (Web IDL §3.7.4).
+    if list.interface() == WINDOW_PROPERTIES {
+        match id {
+            DEFINE | DELETE => return Ok(Value::Boolean(false)),
+            SET if argument(arguments, 3) == proxy => return Ok(Value::Boolean(false)),
+            _ => {}
+        }
+    }
+    match id {
+        GET => match property(agent, &list, target, key, budget)? {
+            Some((value, _)) => Ok(value),
+            None => agent.get(target, key, argument(arguments, 2), budget),
+        },
+        HAS => match property(agent, &list, target, key, budget)? {
+            Some(_) => Ok(Value::Boolean(true)),
+            None => Ok(Value::Boolean(agent.has_property(target, key, budget)?)),
+        },
+        GET_OWN => {
+            let desc = match property(agent, &list, target, key, budget)? {
+                Some((value, by_name)) => {
+                    // HTMLCollection's and NamedNodeMap's names are [LegacyUnenumerableNamedProperties].
+                    let enumerable = !by_name || map;
+                    let writable = map || list.interface() == WINDOW_PROPERTIES;
+                    Some(Descriptor::data(value, writable, enumerable, true))
+                }
+                None => match agent.get_own_property(target, key, budget)? {
+                    Some(own) => Some(Descriptor::of(own)),
+                    None => None,
+                },
+            };
+            agent.from_property_descriptor(desc, budget)
+        }
+        SET => {
+            let value = argument(arguments, 2);
+            let receiver = argument(arguments, 3);
+            if receiver == proxy {
+                if map {
+                    set_named(agent, &list, key, value, budget)?;
+                    return Ok(Value::Boolean(true));
+                }
+                if is_index || property(agent, &list, target, key, budget)?.is_some() {
+                    return Ok(Value::Boolean(false));
+                }
+            }
+            Ok(Value::Boolean(agent.set(target, key, value, receiver, budget)?))
+        }
+        DEFINE => {
+            let desc = agent.to_property_descriptor(argument(arguments, 2), budget)?;
+            if map {
+                if desc.get.is_some() || desc.set.is_some() {
+                    return Ok(Value::Boolean(false));
+                }
+                let value = match desc.value {
+                    Some(value) => value,
+                    None => Value::Undefined,
+                };
+                set_named(agent, &list, key, value, budget)?;
+                return Ok(Value::Boolean(true));
+            }
+            if is_index || property(agent, &list, target, key, budget)?.is_some() {
+                return Ok(Value::Boolean(false));
+            }
+            Ok(Value::Boolean(agent.define_own_property(target, key, desc, budget)?))
+        }
+        DELETE => {
+            let exists = property(agent, &list, target, key, budget)?.is_some();
+            if map {
+                if exists {
+                    if let Some(units) = key_units(agent, key)? {
+                        delete_named(agent, &list, &units)?;
+                    }
+                    return Ok(Value::Boolean(true));
+                }
+            }
+            if exists {
+                return Ok(Value::Boolean(false));
+            }
+            if is_index {
+                return Ok(Value::Boolean(true));
+            }
+            Ok(Value::Boolean(agent.delete(target, key, budget)?))
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// [[OwnPropertyKeys]] (§3.9.6): the indices, the visible names, then the properties script put on the object.
+#[unconfined]
+fn own_keys(agent: &mut Agent<Window>, list: &List, target: Ref, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = own_keys_steps(agent, list, target, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `own_keys`' steps, which root each key until the array holds it.
+#[unconfined]
+fn own_keys_steps(agent: &mut Agent<Window>, list: &List, target: Ref, budget: u32) -> Completion<Value> {
+    let mut keys: Vec<Value> = Vec::new();
+    for index in 0..length(agent, list)? {
+        let Ok(index) = u32::try_from(index) else { break };
+        let key = agent.key_value(Key::Index(index))?;
+        agent.roots.push(key);
+        keys.push(key);
+    }
+    for units in &names(agent, list)? {
+        let value = agent.string(units)?;
+        agent.roots.push(value);
+        let key = agent.to_property_key(value, budget)?;
+        if list.interface() == I_DOM_STRING_MAP || !agent.has_property(target, key, budget)? {
+            keys.push(value);
+        }
+    }
+    for &key in &agent.own_property_keys(target, budget)? {
+        let value = agent.key_value(key)?;
+        agent.roots.push(value);
+        keys.push(value);
+    }
+    agent.create_array_from_list(&keys, budget)
+}
+
+// ---- Members
+
+/// The string arguments of DOMTokenList's variadic methods.
+#[unconfined]
+fn tokens(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Vec<Vec<u16>>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    for &value in arguments {
+        out.push(text(agent, value, budget)?);
+    }
+    Ok(out)
+}
+
+/// The members of the interfaces of lists; None if `id` is of another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let Some((class, handle)) = platform(agent, this) else { return Ok(None) };
+    if !is_list(class) {
+        return Ok(None);
+    }
+    let list = match agent.host.lists.entry(handle) {
+        Some(entry) => entry.list.clone(),
+        None => return Err(Abrupt::Defect),
+    };
+    let first = argument(arguments, 0);
+    let second = argument(arguments, 1);
+    let value = match id {
+        NODE_LIST_LENGTH | HTML_COLLECTION_LENGTH | NAMED_NODE_MAP_LENGTH | DOM_TOKEN_LIST_LENGTH | STYLE_SHEET_LIST_LENGTH
+        | CSS_RULE_LIST_LENGTH | CSS_STYLE_DECLARATION_LENGTH => {
+            Value::Number(from_u64(length(agent, &list)? as u64))
+        }
+        NODE_LIST_ITEM | HTML_COLLECTION_ITEM | NAMED_NODE_MAP_ITEM | DOM_TOKEN_LIST_ITEM | STYLE_SHEET_LIST_ITEM | CSS_RULE_LIST_ITEM => {
+            let index = to_uint32(agent.to_number(first, budget)?);
+            match item(agent, &list, index as usize)? {
+                Some(value) => value,
+                None => Value::Null,
+            }
+        }
+        CSS_STYLE_DECLARATION_ITEM => {
+            let index = to_uint32(agent.to_number(first, budget)?);
+            match item(agent, &list, index as usize)? {
+                Some(value) => value,
+                None => agent.ascii(b"")?,
+            }
+        }
+        HTML_COLLECTION_NAMED_ITEM | NAMED_NODE_MAP_GET_NAMED_ITEM => {
+            let wanted = text(agent, first, budget)?;
+            match named(agent, &list, &wanted)? {
+                Some(value) => value,
+                None => Value::Null,
+            }
+        }
+        _ => match list {
+            List::Attributes(node) => attributes_member(agent, id, node, first, second, budget)?,
+            List::Tokens(node, of) => tokens_member(agent, id, node, of, arguments, budget)?,
+            List::Storage(area) => storage::member(agent, id, area, first, second, budget)?,
+            List::Declarations(of) => cssom::declarations_member(agent, id, of, arguments, budget)?,
+            _ => return Err(Abrupt::Defect),
+        },
+    };
+    Ok(Some(value))
+}
+
+/// NamedNodeMap's methods beside its getters (§4.9.1).
+#[unconfined]
+fn attributes_member(agent: &mut Agent<Window>, id: u32, node: NodeId, first: Value, second: Value, budget: u32) -> Completion<Value> {
+    match id {
+        NAMED_NODE_MAP_SET_NAMED_ITEM | NAMED_NODE_MAP_SET_NAMED_ITEM_NS => {
+            let attr = node_of_interface(agent, first, I_ATTR)?;
+            let old = done!(agent, agent.host.nodes.dom.set_attribute_node(node, attr));
+            object_or_null(agent, old)
+        }
+        NAMED_NODE_MAP_GET_NAMED_ITEM_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            let local = text(agent, second, budget)?;
+            let attr = done!(agent, agent.host.nodes.dom.get_attribute_node_ns(node, namespace.as_deref(), &local));
+            object_or_null(agent, attr)
+        }
+        NAMED_NODE_MAP_REMOVE_NAMED_ITEM | NAMED_NODE_MAP_REMOVE_NAMED_ITEM_NS => {
+            let found = if id == NAMED_NODE_MAP_REMOVE_NAMED_ITEM {
+                let qualified = text(agent, first, budget)?;
+                done!(agent, agent.host.nodes.dom.get_attribute_node(node, &qualified))
+            } else {
+                let namespace = optional_text(agent, first, budget)?;
+                let local = text(agent, second, budget)?;
+                done!(agent, agent.host.nodes.dom.get_attribute_node_ns(node, namespace.as_deref(), &local))
+            };
+            let Some(attr) = found else { return Err(crate::nodes::failed(agent, Exception::NotFound)) };
+            let removed = done!(agent, agent.host.nodes.dom.remove_attribute_node(node, attr));
+            object(agent, removed)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// DOMTokenList's methods beside its getters (§7.1), for the attribute `of`.
+#[unconfined]
+fn tokens_member(agent: &mut Agent<Window>, id: u32, node: NodeId, of: TokenAttribute, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    let second = argument(arguments, 1);
+    match id {
+        DOM_TOKEN_LIST_CONTAINS => {
+            let token = text(agent, first, budget)?;
+            let held = done!(agent, agent.host.nodes.dom.token_contains(node, of.name(), &token));
+            Ok(Value::Boolean(held))
+        }
+        DOM_TOKEN_LIST_ADD => {
+            let given = tokens(agent, arguments, budget)?;
+            done!(agent, agent.host.nodes.dom.token_add(node, of.name(), &given));
+            Ok(Value::Undefined)
+        }
+        DOM_TOKEN_LIST_REMOVE => {
+            let given = tokens(agent, arguments, budget)?;
+            done!(agent, agent.host.nodes.dom.token_remove(node, of.name(), &given));
+            Ok(Value::Undefined)
+        }
+        DOM_TOKEN_LIST_TOGGLE => {
+            let token = text(agent, first, budget)?;
+            let force = if second == Value::Undefined { None } else { Some(to_boolean(&agent.heap, second)) };
+            let held = done!(agent, agent.host.nodes.dom.token_toggle(node, of.name(), &token, force));
+            Ok(Value::Boolean(held))
+        }
+        DOM_TOKEN_LIST_REPLACE => {
+            let token = text(agent, first, budget)?;
+            let new = text(agent, second, budget)?;
+            let replaced = done!(agent, agent.host.nodes.dom.token_replace(node, of.name(), &token, &new));
+            Ok(Value::Boolean(replaced))
+        }
+        DOM_TOKEN_LIST_SUPPORTS => {
+            let token = text(agent, first, budget)?;
+            match of {
+                TokenAttribute::Class => Err(agent.type_error(b"The attribute has no supported tokens")),
+                TokenAttribute::Rel => {
+                    // Of a hyperlink's Flint acts on none yet: following one is the page worker's.
+                    let of_link = done!(agent, agent.host.nodes.dom.element(node).map(|element| element.is_html(b"link")));
+                    let mut known = false;
+                    for &keyword in &LINK_TYPES {
+                        known = known || of_link && name::equal_ignoring_ascii_case(&token, &name::ascii(keyword));
+                    }
+                    Ok(Value::Boolean(known))
+                }
+                TokenAttribute::Blocking => Ok(Value::Boolean(name::equal_ignoring_ascii_case(&token, &name::ascii(b"render")))),
+            }
+        }
+        DOM_TOKEN_LIST_VALUE | DOM_TOKEN_LIST_TO_STRING => {
+            match done!(agent, agent.host.nodes.dom.attribute_value(node, of.name())) {
+                Some(units) => agent.string(&units),
+                None => agent.ascii(b""),
+            }
+        }
+        SET_DOM_TOKEN_LIST_VALUE => {
+            let units = text(agent, first, budget)?;
+            done!(agent, agent.host.nodes.dom.set_attribute_value(node, &name::ascii(of.name()), units));
+            Ok(Value::Undefined)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The members of nodes that give a list; None if `id` is another.
+#[unconfined]
+pub fn of_node(agent: &mut Agent<Window>, id: u32, node: NodeId, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    let given = match id {
+        NODE_CHILD_NODES => List::ChildNodes(node),
+        DOCUMENT_CHILDREN | DOCUMENT_FRAGMENT_CHILDREN | ELEMENT_CHILDREN => List::Children(node),
+        ELEMENT_ATTRIBUTES => List::Attributes(node),
+        ELEMENT_CLASS_LIST => List::Tokens(node, TokenAttribute::Class),
+        HTML_LINK_ELEMENT_REL_LIST | HTML_ANCHOR_ELEMENT_REL_LIST | HTML_AREA_ELEMENT_REL_LIST => List::Tokens(node, TokenAttribute::Rel),
+        HTML_STYLE_ELEMENT_BLOCKING => List::Tokens(node, TokenAttribute::Blocking),
+        HTML_ELEMENT_DATASET => List::Dataset(node),
+        DOCUMENT_SCRIPTS => List::Scripts(node),
+        DOCUMENT_GET_ELEMENTS_BY_TAG_NAME | ELEMENT_GET_ELEMENTS_BY_TAG_NAME => List::TagName(node, text(agent, first, budget)?),
+        DOCUMENT_GET_ELEMENTS_BY_TAG_NAME_NS | ELEMENT_GET_ELEMENTS_BY_TAG_NAME_NS => {
+            let namespace = optional_text(agent, first, budget)?;
+            List::TagNameNs(node, namespace, text(agent, argument(arguments, 1), budget)?)
+        }
+        DOCUMENT_GET_ELEMENTS_BY_CLASS_NAME | ELEMENT_GET_ELEMENTS_BY_CLASS_NAME => List::ClassName(node, text(agent, first, budget)?),
+        DOCUMENT_GET_ELEMENTS_BY_NAME => List::Named(node, text(agent, first, budget)?),
+        _ => return Ok(None),
+    };
+    Ok(Some(list(agent, given)?))
+}

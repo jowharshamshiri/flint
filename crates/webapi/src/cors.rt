@@ -1,0 +1,185 @@
+//! The CORS protocol, as the Fetch Standard defines it (deps.lock's `whatwg-fetch`, §3.2, §4.8, §4.9): whether a
+//! cross-origin request needs a preflight and what the preflight asks, whether a preflight's response allows the
+//! request, the CORS check of a response, and the header lists a script sees of a response (F07, F14).
+
+use crate::headers::{self, Extracted, List};
+use std::vec::Vec;
+
+/// A request's credentials mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+/// Whether a CORS request needs a preflight (§4.1 main fetch): if its use-CORS-preflight flag is set, its method is
+/// not CORS-safelisted, or its headers have CORS-unsafe names.
+pub fn needs_preflight(method: &[u8], request_headers: &List, use_preflight: bool) -> bool {
+    use_preflight || !headers::is_cors_safelisted_method(method)
+        || headers::cors_unsafe_request_header_names(request_headers).len() > 0
+}
+
+/// The header list of a request's preflight (§4.9 CORS-preflight fetch): Accept `*/*`,
+/// Access-Control-Request-Method, and Access-Control-Request-Headers naming the CORS-unsafe headers, joined by ",".
+pub fn preflight_headers(method: &[u8], request_headers: &List) -> List {
+    let mut list = List::new();
+    list.append(b"Accept", b"*/*");
+    list.append(b"Access-Control-Request-Method", method);
+    let names = headers::cors_unsafe_request_header_names(request_headers);
+    if names.len() > 0 {
+        let mut value: Vec<u8> = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            if i > 0 {
+                value.push(b',');
+            }
+            value.extend_from_slice(n);
+        }
+        list.append(b"Access-Control-Request-Headers", &value);
+    }
+    list
+}
+
+/// A CORS check (§4.10) of a response with `response_headers` to a request from `origin` (its byte-serialized
+/// origin, `null` for an opaque one) with `credentials`.
+pub fn check(response_headers: &List, origin: &[u8], credentials: Credentials) -> bool {
+    let Some(allowed) = response_headers.get(b"Access-Control-Allow-Origin") else { return false };
+    if credentials != Credentials::Include && allowed.as_slice() == b"*" {
+        return true;
+    }
+    if allowed.as_slice() != origin {
+        return false;
+    }
+    if credentials != Credentials::Include {
+        return true;
+    }
+    response_headers.get(b"Access-Control-Allow-Credentials") == Some(b"true".to_vec())
+}
+
+/// What a successful preflight allows: its methods and header names, and for how many seconds they may be cached.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Allowance {
+    pub methods: Vec<Vec<u8>>,
+    pub header_names: Vec<Vec<u8>>,
+    pub max_age: u32,
+}
+
+/// Whether `list` contains `item`, byte for byte.
+fn holds(list: &[Vec<u8>], item: &[u8]) -> bool {
+    for i in list.iter() {
+        if i.as_slice() == item {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `list` contains `item` byte-case-insensitively.
+fn holds_name(list: &[Vec<u8>], item: &[u8]) -> bool {
+    for i in list.iter() {
+        if headers::same(i, item) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a preflight's response allows the request (§4.9 steps 7 and on): it passes the CORS check with the
+/// request's `credentials` and has an ok status, its Access-Control-Allow-Methods and -Headers parse, and they cover
+/// the request's method and its CORS-unsafe and non-wildcard header names (a "*" counting unless credentials are
+/// included). What it allows, or `None` for a network error.
+pub fn preflight_allows(
+    method: &[u8],
+    request_headers: &List,
+    use_preflight: bool,
+    credentials: Credentials,
+    origin: &[u8],
+    status: u16,
+    response_headers: &List,
+) -> Option<Allowance> {
+    if !check(response_headers, origin, credentials) || status < 200 || status > 299 {
+        return None;
+    }
+    let mut methods = match headers::extract_token_list(response_headers, b"Access-Control-Allow-Methods") {
+        Extracted::Failure => return None,
+        Extracted::Absent => Vec::new(),
+        Extracted::Values(v) => v,
+    };
+    let names = match headers::extract_token_list(response_headers, b"Access-Control-Allow-Headers") {
+        Extracted::Failure => return None,
+        Extracted::Absent => Vec::new(),
+        Extracted::Values(v) => v,
+    };
+    let methods_absent = !response_headers.contains(b"Access-Control-Allow-Methods");
+    if methods_absent && use_preflight {
+        let mut m: Vec<u8> = Vec::new();
+        m.extend_from_slice(method);
+        methods.push(m);
+    }
+    let include = credentials == Credentials::Include;
+    if !holds(&methods, method) && !headers::is_cors_safelisted_method(method) && (include || !holds(&methods, b"*")) {
+        return None;
+    }
+    for (n, _) in request_headers.headers.iter() {
+        if headers::is_cors_non_wildcard_request_header_name(n) && !holds_name(&names, n) {
+            return None;
+        }
+    }
+    for unsafe_name in headers::cors_unsafe_request_header_names(request_headers).iter() {
+        if !holds_name(&names, unsafe_name) && (include || !holds(&names, b"*")) {
+            return None;
+        }
+    }
+    let max_age = match headers::extract_seconds(response_headers, b"Access-Control-Max-Age") {
+        Some(s) => s,
+        // One that says less than nothing asks for no entry, which the user agent may drop at any time anyway (§4.9.2).
+        None => if response_headers.get(b"Access-Control-Max-Age").map_or(false, |value| value.starts_with(b"-")) { 0 } else { 5 },
+    };
+    Some(Allowance { methods, header_names: names, max_age })
+}
+
+/// A response's CORS-exposed header-name list (§4.1 main fetch, for a request whose response tainting is "cors"):
+/// every name its Access-Control-Expose-Headers lists; or, when it lists "*" and credentials are not included,
+/// every name of its headers.
+pub fn exposed_names(response_headers: &List, credentials: Credentials) -> Vec<Vec<u8>> {
+    match headers::extract_token_list(response_headers, b"Access-Control-Expose-Headers") {
+        Extracted::Values(names) => {
+            if credentials != Credentials::Include && holds(&names, b"*") {
+                let mut all: Vec<Vec<u8>> = Vec::new();
+                for (n, _) in response_headers.headers.iter() {
+                    if !holds_name(&all, n) {
+                        all.push(n.clone());
+                    }
+                }
+                all
+            } else {
+                names
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The header list of a basic filtered response (§2.2.6): its headers but those with a forbidden response-header
+/// name.
+pub fn basic_filtered(response_headers: &List) -> List {
+    let mut out = List::new();
+    for (n, v) in response_headers.headers.iter() {
+        if !headers::is_forbidden_response_header_name(n) {
+            out.headers.push((n.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+/// The header list of a CORS filtered response (§2.2.6): only the headers with a CORS-safelisted response-header
+/// name, given the exposed names.
+pub fn cors_filtered(response_headers: &List, exposed: &[Vec<u8>]) -> List {
+    let mut out = List::new();
+    for (n, v) in response_headers.headers.iter() {
+        if headers::is_cors_safelisted_response_header_name(n, exposed) {
+            out.headers.push((n.clone(), v.clone()));
+        }
+    }
+    out
+}

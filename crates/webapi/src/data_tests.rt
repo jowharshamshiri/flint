@@ -1,0 +1,678 @@
+//! Tests of the data that page scripts make: Blobs and blob URLs, FormData and the bodies extracted from it, and
+//! crypto's UUIDs and getRandomValues's checks; and how script elements are typed, fetched and placed.
+
+use crate::base64;
+use crate::blob::{self, Blob, File, Part, Store};
+use crate::body::{self, Entry, FormData, Given, Init, Value};
+use crate::construct::{self, ReferrerInit};
+use crate::cors::Credentials;
+use crate::crypto::{self, ArrayKind, Refusal};
+use crate::dynamic;
+use crate::headers::List;
+use crate::xhr;
+use crate::fetch::{CacheMode, Mode};
+use crate::headers::{Guard, Headers, Thrown};
+use crate::script;
+use policy::url::{self, Url};
+use std::vec::Vec;
+
+#[partial]
+fn units(text: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for b in text.iter() {
+        out.push(*b as u16);
+    }
+    out
+}
+
+#[partial]
+fn url_of(text: &[u8]) -> Url {
+    match url::parse(text, None) {
+        Ok(u) => u,
+        Err(_) => panic!("not a URL"),
+    }
+}
+
+#[partial]
+fn ten() -> Blob {
+    Blob { bytes: b"0123456789".to_vec(), kind: Vec::new() }
+}
+
+// The Blob constructor: parts in order, strings as UTF-8 with a lone surrogate as U+FFFD, native endings as LF, and
+// the type lowercased or, with a character outside U+0020 to U+007E, empty.
+#[partial]
+#[test]
+fn blobs_are_made_from_their_parts() {
+    let mut parts: Vec<Part> = Vec::new();
+    parts.push(Part::Text(units(b"a\r\nb\rc")));
+    parts.push(Part::Bytes(b"\x00\xff".to_vec()));
+    parts.push(Part::Blob(ten()));
+    parts.push(Part::Text([0xd800u16, 0x41].to_vec()));
+    let b = match Blob::new(&parts, &units(b"Text/HTML;Charset=UTF-8"), false) {
+        Some(b) => b,
+        None => panic!("no blob"),
+    };
+    assert!(b.bytes.as_slice() == b"a\r\nb\rc\x00\xff0123456789\xef\xbf\xbdA");
+    assert!(b.kind.as_slice() == b"text/html;charset=utf-8");
+    let native = match Blob::new(&[Part::Text(units(b"a\r\nb\rc\nd"))], &[], true) {
+        Some(b) => b,
+        None => panic!("no blob"),
+    };
+    assert!(native.bytes.as_slice() == b"a\nb\nc\nd");
+    assert!(blob::normalize_type(&[0x61, 0x01]).len() == 0);
+    assert!(blob::normalize_type(&[0x61, 0xe9]).len() == 0);
+    assert!(blob::normalize_type(&units(b"a b")).as_slice() == b"a b");
+}
+
+// slice(): negative positions count from the end, every position is clamped, an end before the start is empty, and
+// the type is the one given, normalized.
+#[partial]
+#[test]
+fn slices_follow_the_file_api() {
+    let b = ten();
+    assert!(b.slice(None, None, None).bytes.as_slice() == b"0123456789");
+    assert!(b.slice(Some(-3), None, None).bytes.as_slice() == b"789");
+    assert!(b.slice(Some(2), Some(-2), None).bytes.as_slice() == b"234567");
+    assert!(b.slice(Some(5), Some(2), None).bytes.len() == 0);
+    assert!(b.slice(Some(0), Some(100), None).bytes.as_slice() == b"0123456789");
+    assert!(b.slice(Some(-100), Some(1), None).bytes.as_slice() == b"0");
+    assert!(b.slice(Some(100), None, None).bytes.len() == 0);
+    assert!(b.slice(Some(i64::MIN), Some(i64::MAX), None).bytes.as_slice() == b"0123456789");
+    assert!(b.slice(None, None, Some(&units(b"Image/PNG"))).kind.as_slice() == b"image/png");
+    let typed = Blob { bytes: Vec::new(), kind: b"text/plain".to_vec() };
+    assert!(typed.slice(None, None, None).kind.len() == 0);
+}
+
+// The blob URL store: a URL under the page's origin, resolved without its fragment, revoked only by its own origin,
+// gone when its page unloads, and within its byte limit.
+#[partial]
+#[test]
+fn the_blob_url_store_resolves_revokes_and_forgets() {
+    let mut store = Store::new();
+    let url = match store.add(b"https://a.test", 1, b"40a5fb5a-d56d-4a33-b4e2-0acf6a8e5f64", ten()) {
+        Some(u) => u,
+        None => panic!("not added"),
+    };
+    assert!(url.as_slice() == b"blob:https://a.test/40a5fb5a-d56d-4a33-b4e2-0acf6a8e5f64");
+    let mut with_fragment = url.clone();
+    with_fragment.extend_from_slice(b"#part");
+    assert!(store.resolve(&url_of(&with_fragment)) == Some(ten()));
+    assert!(store.resolve(&url_of(b"blob:https://a.test/other")).is_none());
+    store.revoke(&url_of(&url), b"https://b.test");
+    assert!(store.resolve(&url_of(&url)).is_some());
+    store.revoke(&url_of(&url), b"https://a.test");
+    assert!(store.resolve(&url_of(&url)).is_none() && store.bytes() == 0);
+    let kept = store.add(b"https://a.test", 2, b"x", ten());
+    assert!(kept.is_some());
+    store.unload(1);
+    assert!(store.bytes() == 10);
+    store.unload(2);
+    assert!(store.bytes() == 0);
+    let mut big: Vec<u8> = Vec::new();
+    big.resize(blob::MAX_BLOB_BYTES, 0);
+    assert!(store.add(b"https://a.test", 3, b"y", Blob { bytes: big, kind: Vec::new() }).is_some());
+    assert!(store.add(b"https://a.test", 3, b"z", Blob { bytes: b"1".to_vec(), kind: Vec::new() }).is_none());
+}
+
+// randomUUID: version 4 and variant 10 set over the random bytes, lowercase, grouped 8-4-4-4-12.
+#[partial]
+#[test]
+fn uuids_carry_their_version_and_variant() {
+    assert!(crypto::uuid([0u8; 16]).as_slice() == b"00000000-0000-4000-8000-000000000000");
+    assert!(crypto::uuid([0xffu8; 16]).as_slice() == b"ffffffff-ffff-4fff-bfff-ffffffffffff");
+    let counting: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    assert!(crypto::uuid(counting).as_slice() == b"00010203-0405-4607-8809-0a0b0c0d0e0f");
+    assert!(crypto::random_values_allowed(ArrayKind::Uint8, 65536) == Ok(()));
+    assert!(crypto::random_values_allowed(ArrayKind::BigInt64, 8) == Ok(()));
+    assert!(crypto::random_values_allowed(ArrayKind::Uint32, 65537) == Err(Refusal::QuotaExceeded));
+    assert!(crypto::random_values_allowed(ArrayKind::Float32, 4) == Err(Refusal::TypeMismatch));
+}
+
+#[partial]
+fn text_entry(name: &[u8], value: &[u8]) -> Entry {
+    body::create_entry(&units(name), Given::Text(units(value)), None, 7)
+}
+
+// FormData: create an entry makes a Blob a File named "blob", or the filename given; set() replaces the first entry
+// of its name and drops the others; delete, get, getAll and has read the list.
+#[partial]
+#[test]
+fn form_data_keeps_its_entry_list() {
+    let blob = Blob { bytes: b"xyz".to_vec(), kind: b"text/x".to_vec() };
+    match body::create_entry(&units(b"f"), Given::Blob(blob.clone()), None, 7).value {
+        Value::File(f) => assert!(f.name.as_slice() == units(b"blob").as_slice() && f.blob == blob && f.last_modified == 7),
+        _ => panic!("not a file"),
+    }
+    let file = File { blob: blob.clone(), name: units(b"a.txt"), last_modified: 3 };
+    match body::create_entry(&units(b"f"), Given::File(file.clone()), None, 7).value {
+        Value::File(f) => assert!(f == file),
+        _ => panic!("not a file"),
+    }
+    match body::create_entry(&units(b"f"), Given::File(file), Some(&units(b"b.txt")), 7).value {
+        Value::File(f) => assert!(f.name.as_slice() == units(b"b.txt").as_slice()),
+        _ => panic!("not a file"),
+    }
+    assert!(text_entry(b"\xd8", b"v").name.as_slice() == [0xd8u16].as_slice());
+    assert!(body::create_entry(&[0xdc00u16], Given::Text([0xd800u16].to_vec()), None, 0).name.as_slice() == [0xfffdu16].as_slice());
+
+    let mut form = FormData::new();
+    form.append(text_entry(b"a", b"1"));
+    form.append(text_entry(b"b", b"2"));
+    form.append(text_entry(b"a", b"3"));
+    assert!(form.get(&units(b"a")) == Some(Value::Text(units(b"1"))));
+    assert!(form.get_all(&units(b"a")).len() == 2 && form.has(&units(b"b")) && !form.has(&units(b"c")));
+    form.set(text_entry(b"a", b"4"));
+    assert!(form.entries.len() == 2 && form.entries.get(0) == Some(&text_entry(b"a", b"4")) && form.entries.get(1) == Some(&text_entry(b"b", b"2")));
+    form.set(text_entry(b"c", b"5"));
+    assert!(form.entries.len() == 3 && form.entries.get(2) == Some(&text_entry(b"c", b"5")));
+    form.delete(&units(b"a"));
+    assert!(form.entries.len() == 2 && form.get(&units(b"a")).is_none());
+}
+
+// multipart/form-data: each entry a part, names and filenames escaped, lone CR and LF of names and string values as
+// CR LF but a file's bytes as they are, a file's type or application/octet-stream.
+#[partial]
+#[test]
+fn form_data_is_encoded_as_multipart() {
+    let mut form = FormData::new();
+    form.append(text_entry(b"na\"me\n", b"line\nbreak\r"));
+    let file = File { blob: Blob { bytes: b"a\nb".to_vec(), kind: Vec::new() }, name: units(b"f\".txt"), last_modified: 0 };
+    form.append(Entry { name: units(b"upload"), value: Value::File(file), object: None });
+    let encoded = body::multipart(&form.entries, b"BOUNDARY");
+    let expected: &[u8] = b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"na%22me%0D%0A\"\r\n\r\nline\r\nbreak\r\n\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"f%22.txt\"\r\nContent-Type: application/octet-stream\r\n\r\na\nb\r\n--BOUNDARY--\r\n";
+    assert!(encoded.as_slice() == expected);
+    assert!(body::multipart(&[], b"B").as_slice() == b"--B--\r\n");
+}
+
+// Extracting a body gives its bytes and type.
+#[partial]
+#[test]
+fn bodies_are_extracted_with_their_types() {
+    let text = body::extract(&Init::Text(units(b"hi")), b"B");
+    assert!(text.bytes.as_slice() == b"hi" && text.kind == Some(b"text/plain;charset=UTF-8".to_vec()));
+    let bytes = body::extract(&Init::Bytes(b"\x01".to_vec()), b"B");
+    assert!(bytes.kind.is_none());
+    let untyped = body::extract(&Init::Blob(ten()), b"B");
+    assert!(untyped.kind.is_none() && untyped.bytes.as_slice() == b"0123456789");
+    let typed = body::extract(&Init::Blob(Blob { bytes: Vec::new(), kind: b"a/b".to_vec() }), b"B");
+    assert!(typed.kind == Some(b"a/b".to_vec()));
+    let mut pairs: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    pairs.push((units(b"a b"), units(b"1&2")));
+    let params = body::extract(&Init::SearchParams(pairs), b"B");
+    assert!(params.bytes.as_slice() == b"a+b=1%262" && params.kind == Some(b"application/x-www-form-urlencoded;charset=UTF-8".to_vec()));
+    let mut form = FormData::new();
+    form.append(text_entry(b"k", b"v"));
+    let multipart = body::extract(&Init::Form(form), b"XYZ");
+    assert!(multipart.kind == Some(b"multipart/form-data; boundary=XYZ".to_vec()));
+    assert!(multipart.bytes.as_slice() == b"--XYZ\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--XYZ--\r\n");
+}
+
+#[partial]
+fn kind_of(type_attribute: Option<&[u8]>, language_attribute: Option<&[u8]>) -> Option<script::Kind> {
+    let t = match type_attribute {
+        Some(b) => Some(units(b)),
+        None => None,
+    };
+    let l = match language_attribute {
+        Some(b) => Some(units(b)),
+        None => None,
+    };
+    script::kind(t.as_deref(), l.as_deref())
+}
+
+// A script element's type: classic for none, an empty one, or a JavaScript MIME type essence match (the type
+// attribute's trimmed of whitespace too, the language attribute's after "text/"); module, importmap and
+// speculationrules by name in any case but untrimmed; nothing for any other.
+#[partial]
+#[test]
+fn script_elements_are_typed_as_html_says() {
+    assert!(kind_of(None, None) == Some(script::Kind::Classic));
+    assert!(kind_of(Some(b""), Some(b"vbscript")) == Some(script::Kind::Classic));
+    assert!(kind_of(None, Some(b"")) == Some(script::Kind::Classic));
+    assert!(kind_of(Some(b"text/javascript"), None) == Some(script::Kind::Classic));
+    assert!(kind_of(Some(b" TEXT/ECMAScript\t"), None) == Some(script::Kind::Classic));
+    assert!(kind_of(Some(b"text/javascript;charset=utf-8"), None).is_none());
+    assert!(kind_of(None, Some(b"JavaScript1.5")) == Some(script::Kind::Classic));
+    assert!(kind_of(None, Some(b"vbscript")).is_none());
+    assert!(kind_of(Some(b"text/plain"), Some(b"javascript")).is_none());
+    assert!(kind_of(Some(b"MODULE"), None) == Some(script::Kind::Module));
+    assert!(kind_of(Some(b" module"), None).is_none());
+    assert!(kind_of(Some(b"importmap"), None) == Some(script::Kind::ImportMap));
+    assert!(kind_of(Some(b"SpeculationRules"), None) == Some(script::Kind::SpeculationRules));
+}
+
+// crossorigin: absent is No CORS, use-credentials in any case is Use Credentials, anything else is Anonymous; a
+// classic script's request is no-cors with credentials for No CORS, and a module's always cors.
+#[partial]
+#[test]
+fn crossorigin_decides_a_scripts_request() {
+    assert!(script::cors_setting(None) == script::CorsSetting::NoCors);
+    assert!(script::cors_setting(Some(&units(b""))) == script::CorsSetting::Anonymous);
+    assert!(script::cors_setting(Some(&units(b"bogus"))) == script::CorsSetting::Anonymous);
+    assert!(script::cors_setting(Some(&units(b"USE-Credentials"))) == script::CorsSetting::UseCredentials);
+    assert!(script::classic_request(script::CorsSetting::NoCors) == (Mode::NoCors, Credentials::Include));
+    assert!(script::classic_request(script::CorsSetting::Anonymous) == (Mode::Cors, Credentials::SameOrigin));
+    assert!(script::classic_request(script::CorsSetting::UseCredentials) == (Mode::Cors, Credentials::Include));
+    assert!(script::module_credentials(script::CorsSetting::NoCors) == Credentials::SameOrigin);
+    assert!(script::module_credentials(script::CorsSetting::UseCredentials) == Credentials::Include);
+}
+
+#[partial]
+fn element(kind: script::Kind, has_src: bool) -> script::Element {
+    script::Element {
+        kind,
+        has_src,
+        async_attribute: false,
+        defer_attribute: false,
+        force_async: false,
+        parser_inserted: true,
+        style_sheet_blocking: false,
+        outermost: true,
+    }
+}
+
+// Where a prepared script waits: async (or force-async) external and module scripts as soon as possible; inserted
+// by script, in order; parser-inserted with defer, or a module, until parsing finishes; any other external classic
+// script blocks the parser; an inline classic script waits for a blocking style sheet, or runs at once.
+#[partial]
+#[test]
+fn prepared_scripts_wait_where_html_says() {
+    let classic = element(script::Kind::Classic, true);
+    assert!(script::placement(classic) == script::Placement::ParsingBlocking);
+    let mut deferred = classic;
+    deferred.defer_attribute = true;
+    assert!(script::placement(deferred) == script::Placement::WhenParsingFinished);
+    let mut asynchronous = deferred;
+    asynchronous.async_attribute = true;
+    assert!(script::placement(asynchronous) == script::Placement::AsSoonAsPossible);
+    let mut forced = classic;
+    forced.parser_inserted = false;
+    forced.force_async = true;
+    assert!(script::placement(forced) == script::Placement::AsSoonAsPossible);
+    let mut ordered = classic;
+    ordered.parser_inserted = false;
+    assert!(script::placement(ordered) == script::Placement::InOrder);
+    assert!(script::placement(element(script::Kind::Module, false)) == script::Placement::WhenParsingFinished);
+    let mut inline = element(script::Kind::Classic, false);
+    assert!(script::placement(inline) == script::Placement::Immediately);
+    inline.style_sheet_blocking = true;
+    assert!(script::placement(inline) == script::Placement::BlockedByStyleSheet);
+    inline.outermost = false;
+    assert!(script::placement(inline) == script::Placement::Immediately);
+    let mut map = element(script::Kind::ImportMap, false);
+    map.style_sheet_blocking = true;
+    assert!(script::placement(map) == script::Placement::Immediately);
+}
+
+// Headers objects: names and values are checked and values normalized; each guard keeps out what it guards, silently,
+// but an immutable one throws; request-no-cors takes only no-CORS-safelisted headers; Set-Cookie values stay apart.
+#[partial]
+#[test]
+fn headers_objects_keep_their_guards() {
+    let mut open = Headers::new(Guard::None);
+    assert!(open.append(b"a b", b"1") == Err(Thrown::InvalidName));
+    assert!(open.append(b"X-A", b"1\x002") == Err(Thrown::InvalidValue));
+    assert!(open.append(b"X-A", b" \t1 2 \n") == Ok(()));
+    assert!(open.get(b"x-a") == Ok(Some(b"1 2".to_vec())));
+    assert!(open.append(b"x-a", b"3") == Ok(()));
+    assert!(open.get(b"X-A") == Ok(Some(b"1 2, 3".to_vec())));
+    assert!(open.get(b"(") == Err(Thrown::InvalidName) && open.has(b"x-A") == Ok(true));
+    assert!(open.set(b"X-A", b"4") == Ok(()) && open.get(b"x-a") == Ok(Some(b"4".to_vec())));
+    assert!(open.append(b"Set-Cookie", b"a=1") == Ok(()) && open.append(b"Set-Cookie", b"b=2") == Ok(()));
+    assert!(open.get_set_cookie().len() == 2);
+    let pairs = open.pairs();
+    assert!(pairs.headers.len() == 3);
+    assert!(pairs.headers.get(0) == Some(&(b"set-cookie".to_vec(), b"a=1".to_vec())));
+    assert!(pairs.headers.get(2) == Some(&(b"x-a".to_vec(), b"4".to_vec())));
+    assert!(open.delete(b"X-A") == Ok(()) && open.has(b"x-a") == Ok(false));
+
+    let mut request = Headers::new(Guard::Request);
+    assert!(request.append(b"Cookie", b"a=1") == Ok(()) && request.has(b"Cookie") == Ok(false));
+    assert!(request.append(b"X-Custom", b"1") == Ok(()) && request.has(b"X-Custom") == Ok(true));
+    let mut response = Headers::new(Guard::Response);
+    assert!(response.append(b"Set-Cookie", b"a=1") == Ok(()) && response.has(b"Set-Cookie") == Ok(false));
+    let mut frozen = Headers::new(Guard::Immutable);
+    assert!(frozen.append(b"X-A", b"1") == Err(Thrown::Immutable) && frozen.delete(b"X-A") == Err(Thrown::Immutable));
+    assert!(frozen.get(b"X-A") == Ok(None));
+
+    let mut no_cors = Headers::new(Guard::RequestNoCors);
+    assert!(no_cors.append(b"Content-Type", b"text/plain") == Ok(()) && no_cors.has(b"Content-Type") == Ok(true));
+    assert!(no_cors.append(b"Accept", b"text/html") == Ok(()) && no_cors.has(b"Accept") == Ok(true));
+    assert!(no_cors.set(b"Content-Type", b"application/json") == Ok(()));
+    assert!(no_cors.get(b"Content-Type") == Ok(Some(b"text/plain".to_vec())));
+    assert!(no_cors.append(b"X-Custom", b"1") == Ok(()) && no_cors.has(b"X-Custom") == Ok(false));
+    assert!(no_cors.append(b"Range", b"bytes=0-1") == Ok(()) && no_cors.has(b"Range") == Ok(false));
+    // A second Accept that is safelisted alone but whose combined value is over 128 bytes is kept out.
+    let mut long: Vec<u8> = Vec::new();
+    for _ in 0..120 {
+        long.push(b'a');
+    }
+    assert!(no_cors.append(b"Accept", &long) == Ok(()) && no_cors.get(b"Accept") == Ok(Some(b"text/html".to_vec())));
+    assert!(no_cors.delete(b"X-Other") == Ok(()) && no_cors.delete(b"Accept") == Ok(()) && no_cors.has(b"Accept") == Ok(false));
+}
+
+// formData() of a body: multipart/form-data parsed back to its entries (headers in any case, a preamble skipped, a
+// file without a Content-Type as text/plain), application/x-www-form-urlencoded parsed, and any other type or a
+// malformed body a TypeError.
+#[partial]
+#[test]
+fn bodies_are_parsed_back_into_form_data() {
+    let mut form = FormData::new();
+    form.append(text_entry(b"a", b"1\r\n2"));
+    let file = File { blob: Blob { bytes: b"{}".to_vec(), kind: b"application/json".to_vec() }, name: units(b"x;y.json"), last_modified: 9 };
+    form.append(Entry { name: units(b"f"), value: Value::File(file.clone()), object: None });
+    let encoded = body::multipart(&form.entries, b"B0UND");
+    let parsed = match body::parse_multipart(&encoded, b"B0UND", 9) {
+        Some(e) => e,
+        None => panic!("not parsed"),
+    };
+    assert!(parsed.len() == 2 && parsed.get(0) == Some(&text_entry(b"a", b"1\r\n2")));
+    assert!(parsed.get(1) == Some(&Entry { name: units(b"f"), value: Value::File(file), object: None }));
+
+    let lower: &[u8] = b"preamble\r\n--b\r\ncontent-disposition: form-data; name=foo; filename=\"blob\"\r\n\r\nxy\r\n--b\r\nCONTENT-DISPOSITION: form-data; name=\"t\"\r\nContent-Type: text/html\r\n\r\n\xef\xbb\xbfv\r\n--b--";
+    let parsed = match body::parse_multipart(lower, b"b", 1) {
+        Some(e) => e,
+        None => panic!("not parsed"),
+    };
+    match parsed.get(0) {
+        Some(Entry { name, value: Value::File(f), .. }) => {
+            assert!(name.as_slice() == units(b"foo").as_slice() && f.blob.kind.as_slice() == b"text/plain" && f.blob.bytes.as_slice() == b"xy");
+        }
+        _ => panic!("not a file"),
+    }
+    assert!(parsed.get(1) == Some(&Entry { name: units(b"t"), value: Value::Text([0xfeffu16, 0x76].to_vec()), object: None }));
+
+    assert!(body::parse_multipart(b"--b\r\nContent-Disposition: form-data\r\n\r\nv\r\n--b--", b"b", 0).is_none());
+    assert!(body::parse_multipart(b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\nv", b"b", 0).is_none());
+    assert!(body::parse_multipart(b"garbage", b"b", 0).is_none());
+    assert!(body::parse_multipart(b"--b--", b"b", 0) == Some(Vec::new()));
+    // Spaces and tabs may follow a delimiter, and nothing else but the line's end.
+    assert!(body::parse_multipart(b"--b \t\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--b-- \r\n", b"b", 0).map_or(false, |found| found.len() == 1));
+    assert!(body::parse_multipart(b"--b--b--\r\n", b"b", 0).is_none());
+
+    let multipart_type = crate::mime::parse_bytes(b"multipart/form-data; boundary=B0UND");
+    assert!(body::form_data_of(&encoded, multipart_type.as_ref(), 9).is_some());
+    let urlencoded = crate::mime::parse_bytes(b"application/x-www-form-urlencoded;charset=UTF-8");
+    match body::form_data_of(b"a=1&b=%20", urlencoded.as_ref(), 0) {
+        Some(f) => assert!(f.entries.len() == 2 && f.get(&units(b"b")) == Some(Value::Text(units(b" ")))),
+        None => panic!("not parsed"),
+    }
+    let plain = crate::mime::parse_bytes(b"text/plain");
+    assert!(body::form_data_of(b"a=1", plain.as_ref(), 0).is_none());
+    assert!(body::form_data_of(b"a=1", None, 0).is_none());
+    assert!(body::utf8_decode(b"\xef\xbb\xbfhi").as_slice() == units(b"hi").as_slice());
+    assert!(body::utf8_decode(b"\xffhi").as_slice() == [0xfffdu16, 0x68, 0x69].as_slice());
+}
+
+// atob() and btoa(): forgiving-base64 with whitespace and optional padding, and code units above U+00FF refused.
+#[partial]
+#[test]
+fn atob_and_btoa_follow_forgiving_base64() {
+    assert!(base64::btoa(&units(b"\x00\xffab")) == Some(units(b"AP9hYg==")));
+    assert!(base64::btoa(&[0x100u16]).is_none());
+    assert!(base64::btoa(&[]) == Some(Vec::new()));
+    assert!(base64::atob(&units(b" YW Jj\n")) == Some(units(b"abc")));
+    assert!(base64::atob(&units(b"YQ")) == Some(units(b"a")));
+    assert!(base64::atob(&units(b"YQ==")) == Some(units(b"a")));
+    assert!(base64::atob(&units(b"YQ===")).is_none());
+    assert!(base64::atob(&units(b"Y")).is_none());
+    assert!(base64::atob(&units(b"YQ=a")).is_none());
+    assert!(base64::atob(&[0x59u16, 0xe9]).is_none());
+    assert!(base64::atob(&units(b"/w==")) == Some([0xffu16].to_vec()));
+    assert!(base64::atob(&[]) == Some(Vec::new()));
+}
+
+// new Request(): its URL, referrer, mode, cache mode, method and body are checked as Fetch §5.4 says.
+#[partial]
+#[test]
+fn request_constructors_check_their_init() {
+    let base = url_of(b"https://a.test/page");
+    let origin = crate::origin::Origin::of(&base);
+    assert!(construct::request_url(b"/x?y", &base).is_ok());
+    assert!(construct::request_url(b"https://user:pass@a.test/", &base).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::request_url(b"http://[::1", &base).err() == Some(construct::Thrown::TypeError));
+    assert!(matches!(construct::referrer(b"", &base, &origin), Ok(ReferrerInit::NoReferrer)));
+    assert!(matches!(construct::referrer(b"about:client", &base, &origin), Ok(ReferrerInit::Client)));
+    assert!(matches!(construct::referrer(b"https://b.test/", &base, &origin), Ok(ReferrerInit::Client)));
+    assert!(matches!(construct::referrer(b"/ref", &base, &origin), Ok(ReferrerInit::Url(_))));
+    assert!(construct::referrer(b"http://[::1", &base, &origin).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::mode(Mode::Navigate).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::mode(Mode::Cors) == Ok(Mode::Cors));
+    assert!(construct::cache(CacheMode::OnlyIfCached, Mode::Cors).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::cache(CacheMode::OnlyIfCached, Mode::SameOrigin).is_ok());
+    assert!(construct::method(b"post") == Ok(b"POST".to_vec()));
+    assert!(construct::method(b"patch") == Ok(b"patch".to_vec()));
+    assert!(construct::method(b"TrAcE").err() == Some(construct::Thrown::TypeError));
+    assert!(construct::method(b"GE T").err() == Some(construct::Thrown::TypeError));
+    assert!(construct::no_cors_method(Mode::NoCors, b"PUT").err() == Some(construct::Thrown::TypeError));
+    assert!(construct::no_cors_method(Mode::NoCors, b"POST").is_ok() && construct::no_cors_method(Mode::Cors, b"PUT").is_ok());
+    assert!(construct::body(b"GET", true).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::body(b"HEAD", true).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::body(b"GET", false).is_ok() && construct::body(b"POST", true).is_ok());
+}
+
+// new Response() and Response.redirect(): status range, statusText as a reason phrase, a body with a null body
+// status, and redirect statuses.
+#[partial]
+#[test]
+fn response_constructors_check_their_init() {
+    assert!(construct::response_init(200, b"OK", true).is_ok());
+    assert!(construct::response_init(599, b"", false).is_ok());
+    assert!(construct::response_init(199, b"", false).err() == Some(construct::Thrown::RangeError));
+    assert!(construct::response_init(600, b"", false).err() == Some(construct::Thrown::RangeError));
+    assert!(construct::response_init(200, b"\tfine \x80\xff", false).is_ok());
+    assert!(construct::response_init(200, b"bad\nline", false).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::response_init(200, b"\x7f", false).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::response_init(204, b"", true).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::response_init(304, b"", true).err() == Some(construct::Thrown::TypeError));
+    assert!(construct::response_init(204, b"", false).is_ok());
+    assert!(construct::redirect_status(307).is_ok() && construct::redirect_status(308).is_ok());
+    assert!(construct::redirect_status(300).err() == Some(construct::Thrown::RangeError));
+    assert!(construct::redirect_status(200).err() == Some(construct::Thrown::RangeError));
+}
+
+#[partial]
+fn page() -> dynamic::Document {
+    dynamic::Document { xml: false, throw_counter: 0, ignore_destructive_writes: 0, unload_counter: 0, active_parser_aborted: false }
+}
+
+// document.open, write, writeln and close, as HTML §8.4 decides them from the document's state.
+#[partial]
+#[test]
+fn dynamic_markup_insertion_follows_the_documents_state() {
+    let d = page();
+    let mut xml = d;
+    xml.xml = true;
+    let mut throwing = d;
+    throwing.throw_counter = 1;
+    let mut aborted = d;
+    aborted.active_parser_aborted = true;
+    let mut unloading = d;
+    unloading.unload_counter = 1;
+    let mut guarded = d;
+    guarded.ignore_destructive_writes = 1;
+
+    assert!(dynamic::open(d, true, 0) == Ok(dynamic::Open::Open));
+    assert!(dynamic::open(xml, true, 0) == Err(dynamic::Refusal::InvalidState));
+    assert!(dynamic::open(throwing, true, 0) == Err(dynamic::Refusal::InvalidState));
+    assert!(dynamic::open(d, false, 0) == Err(dynamic::Refusal::Security));
+    assert!(dynamic::open(d, true, 1) == Ok(dynamic::Open::Ignore));
+    assert!(dynamic::open(unloading, true, 0) == Ok(dynamic::Open::Ignore));
+    assert!(dynamic::open(aborted, true, 0) == Ok(dynamic::Open::Ignore));
+
+    assert!(dynamic::write(d, true) == Ok(dynamic::Write::Insert));
+    assert!(dynamic::write(d, false) == Ok(dynamic::Write::OpenThenInsert));
+    assert!(dynamic::write(guarded, false) == Ok(dynamic::Write::Ignore));
+    assert!(dynamic::write(guarded, true) == Ok(dynamic::Write::Insert));
+    assert!(dynamic::write(unloading, false) == Ok(dynamic::Write::Ignore));
+    assert!(dynamic::write(aborted, true) == Ok(dynamic::Write::Ignore));
+    assert!(dynamic::write(xml, true) == Err(dynamic::Refusal::InvalidState));
+    assert!(dynamic::write(throwing, true) == Err(dynamic::Refusal::InvalidState));
+
+    assert!(dynamic::close(d, true) == Ok(dynamic::Close::InsertEof));
+    assert!(dynamic::close(d, false) == Ok(dynamic::Close::Ignore));
+    assert!(dynamic::close(throwing, true) == Err(dynamic::Refusal::InvalidState));
+
+    let mut parts: Vec<Vec<u16>> = Vec::new();
+    parts.push(units(b"<p>"));
+    parts.push(units(b"x"));
+    assert!(dynamic::text(&parts, false) == units(b"<p>x"));
+    assert!(dynamic::text(&parts, true) == units(b"<p>x\n"));
+}
+
+#[partial]
+fn opened(method: &[u8]) -> xhr::Xhr {
+    let mut x = xhr::Xhr::new();
+    let fired = x.open(method, Some(url_of(b"https://a.test/r")), true, true);
+    assert!(fired == Ok([xhr::Event::ReadyStateChange].to_vec()));
+    x
+}
+
+#[partial]
+fn progress(target: xhr::Target, kind: xhr::Progress, transmitted: u64, length: u64) -> xhr::Event {
+    xhr::Event::Progress { target, kind, transmitted, length }
+}
+
+// open() and setRequestHeader(): their errors, the state they move to, and the headers they keep.
+#[partial]
+#[test]
+fn xhr_open_and_request_headers_follow_the_standard() {
+    let mut x = xhr::Xhr::new();
+    let target = Some(url_of(b"https://a.test/r"));
+    assert!(x.set_request_header(b"X-A", b"1") == Err(xhr::Thrown::InvalidState));
+    assert!(x.open(b"G T", target.clone(), true, true) == Err(xhr::Thrown::Syntax));
+    assert!(x.open(b"trace", target.clone(), true, true) == Err(xhr::Thrown::Security));
+    assert!(x.open(b"GET", None, true, true) == Err(xhr::Thrown::Syntax));
+    assert!(x.set_timeout(5, true).is_ok());
+    assert!(x.open(b"GET", target.clone(), false, true) == Err(xhr::Thrown::InvalidAccess));
+    assert!(x.set_timeout(0, true).is_ok());
+    assert!(x.open(b"post", target.clone(), true, true) == Ok([xhr::Event::ReadyStateChange].to_vec()));
+    assert!(x.state == xhr::State::Opened && x.method.as_slice() == b"POST");
+    // Opening again while opened fires nothing.
+    assert!(x.open(b"GET", target.clone(), true, true) == Ok(Vec::new()));
+    assert!(x.set_request_header(b"X-A", b" 1 ") == Ok(()));
+    assert!(x.set_request_header(b"x-a", b"2") == Ok(()));
+    assert!(x.author_headers.get(b"X-A") == Some(b"1, 2".to_vec()));
+    assert!(x.set_request_header(b"Cookie", b"a=1") == Ok(()) && !x.author_headers.contains(b"Cookie"));
+    assert!(x.set_request_header(b"bad name", b"1") == Err(xhr::Thrown::Syntax));
+    assert!(x.set_with_credentials(true).is_ok());
+}
+
+// send(): the request it makes, the Content-Type it gives a body, and its loadstart events; then the response's
+// readystatechange, progress, load and loadend, in order.
+#[partial]
+#[test]
+fn xhr_send_and_its_events_follow_the_standard() {
+    let origin = crate::origin::Origin::of(&url_of(b"https://a.test/page"));
+    let mut x = opened(b"POST");
+    assert!(x.set_request_header(b"Content-Type", b"text/plain;charset=latin1") == Ok(()));
+    let body = crate::body::Extracted { bytes: b"abc".to_vec(), kind: Some(b"text/plain;charset=UTF-8".to_vec()) };
+    let sent = x.send(Some(body.clone()), true, true, origin.clone());
+    let (request, events) = match sent {
+        Ok(r) => r,
+        Err(_) => panic!("not sent"),
+    };
+    assert!(request.mode == Mode::Cors && request.use_preflight && request.unsafe_request);
+    assert!(request.body == Some(b"abc".to_vec()) && request.method.is(b"POST"));
+    assert!(request.headers.get(b"Content-Type") == Some(b"text/plain;charset=UTF-8".to_vec()));
+    assert!(events == [progress(xhr::Target::Xhr, xhr::Progress::LoadStart, 0, 0),
+                       progress(xhr::Target::Upload, xhr::Progress::LoadStart, 0, 3)].to_vec());
+    assert!(x.still_sending());
+    assert!(x.send(None, false, false, origin.clone()).err() == Some(xhr::Thrown::InvalidState));
+    assert!(x.request_body_sent().len() == 3 && x.upload_complete);
+    assert!(x.headers_received(200, b"OK", List::new(), None) == [xhr::Event::ReadyStateChange].to_vec());
+    assert!(x.after_headers() && x.state == xhr::State::HeadersReceived);
+    assert!(x.body_chunk(b"12", 4, true) == [xhr::Event::ReadyStateChange,
+                                       progress(xhr::Target::Xhr, xhr::Progress::Progress, 2, 4)].to_vec());
+    assert!(x.state == xhr::State::Loading);
+    // Within 50 ms of the last, a chunk says nothing.
+    assert!(x.body_chunk(b"34", 4, false).len() == 0);
+    assert!(x.end_of_body(4) == [progress(xhr::Target::Xhr, xhr::Progress::Progress, 4, 4), xhr::Event::ReadyStateChange,
+                                 progress(xhr::Target::Xhr, xhr::Progress::Load, 4, 4),
+                                 progress(xhr::Target::Xhr, xhr::Progress::LoadEnd, 4, 4)].to_vec());
+    assert!(x.state == xhr::State::Done && !x.send_invoked);
+
+    // GET drops its body; without an author Content-Type the body's own goes on.
+    let mut g = opened(b"GET");
+    let (request, _) = match g.send(Some(body.clone()), true, true, origin.clone()) {
+        Ok(r) => r,
+        Err(_) => panic!("not sent"),
+    };
+    assert!(request.body.is_none() && !request.use_preflight && request.headers.get(b"Content-Type").is_none());
+    let mut p = opened(b"PUT");
+    let (request, events) = match p.send(Some(body), true, false, origin) {
+        Ok(r) => r,
+        Err(_) => panic!("not sent"),
+    };
+    assert!(request.headers.get(b"Content-Type") == Some(b"text/plain;charset=UTF-8".to_vec()) && events.len() == 1);
+}
+
+// The request error steps and abort(): their events in order, a synchronous request's exceptions, and abort leaving a
+// done request unsent only after its events.
+#[partial]
+#[test]
+fn xhr_errors_and_abort_follow_the_standard() {
+    let origin = crate::origin::Origin::of(&url_of(b"https://a.test/page"));
+    let body = crate::body::Extracted { bytes: b"abc".to_vec(), kind: None };
+    let mut x = opened(b"POST");
+    let _ = x.send(Some(body.clone()), false, true, origin.clone());
+    let fired = x.request_error(xhr::Failure::Timeout);
+    assert!(fired == Ok([xhr::Event::ReadyStateChange,
+                         progress(xhr::Target::Upload, xhr::Progress::Timeout, 0, 0),
+                         progress(xhr::Target::Upload, xhr::Progress::LoadEnd, 0, 0),
+                         progress(xhr::Target::Xhr, xhr::Progress::Timeout, 0, 0),
+                         progress(xhr::Target::Xhr, xhr::Progress::LoadEnd, 0, 0)].to_vec()));
+    assert!(x.state == xhr::State::Done && x.status == 0);
+
+    let mut s = xhr::Xhr::new();
+    assert!(s.open(b"GET", Some(url_of(b"https://a.test/r")), false, true).is_ok());
+    let _ = s.send(None, false, false, origin.clone());
+    assert!(s.request_error(xhr::Failure::Error) == Err(xhr::Thrown::Network));
+
+    let mut a = opened(b"GET");
+    let _ = a.send(None, false, false, origin.clone());
+    let _ = a.headers_received(200, b"OK", List::new(), None);
+    let fired = a.abort();
+    assert!(fired == Ok([xhr::Event::ReadyStateChange, progress(xhr::Target::Xhr, xhr::Progress::Abort, 0, 0),
+                         progress(xhr::Target::Xhr, xhr::Progress::LoadEnd, 0, 0)].to_vec()));
+    assert!(a.state == xhr::State::Done);
+    a.after_abort();
+    assert!(a.state == xhr::State::Unsent);
+    // A handler that opened the request again keeps it opened.
+    let mut b = opened(b"GET");
+    let _ = b.send(None, false, false, origin);
+    let _ = b.abort();
+    let _ = b.open(b"GET", Some(url_of(b"https://a.test/again")), true, true);
+    b.after_abort();
+    assert!(b.state == xhr::State::Opened);
+    // An idle request's abort fires nothing.
+    let mut c = xhr::Xhr::new();
+    assert!(c.abort() == Ok(Vec::new()));
+}
+
+// getAllResponseHeaders(): combined, and ordered by the names uppercased, as legacy content needs.
+#[partial]
+#[test]
+fn xhr_lists_response_headers_as_the_standard_says() {
+    let mut x = opened(b"GET");
+    let mut list = List::new();
+    list.append(b"a_b", b"1");
+    list.append(b"ab", b"2");
+    list.append(b"X-Y", b"3");
+    list.append(b"x-y", b"4");
+    let _ = x.headers_received(200, b"OK", list, None);
+    assert!(x.get_all_response_headers().as_slice() == b"ab: 2\r\na_b: 1\r\nx-y: 3, 4\r\n");
+    assert!(x.get_response_header(b"X-y") == Some(b"3, 4".to_vec()) && x.get_response_header(b"z").is_none());
+}
+
+// Storage's bytes keep every string whole, and are UTF-8 for one without lone surrogates.
+#[test]
+#[partial]
+fn whole_strings_come_back_whole() {
+    let odd: [u16; 9] = [0x61, 0xd800, 0x62, 0xdc00, 0xd83d, 0xde00, 0xdfff, 0xd800, 0xffff];
+    assert!(crate::text::units_of_whole(&crate::text::whole(&odd)).as_slice() == odd.as_slice());
+    let plain: [u16; 5] = [0x61, 0xe9, 0xd7ff, 0xd83d, 0xde00];
+    assert!(crate::text::whole(&plain) == crate::text::utf8(&plain));
+    assert!(crate::text::units_of_whole(&crate::text::whole(&plain)).as_slice() == plain.as_slice());
+    assert!(crate::text::whole(&[0xd800]).as_slice() == [0xedu8, 0xa0, 0x80].as_slice());
+}

@@ -1,0 +1,727 @@
+//! The fetch machine's tests: a host simulated step by step, each exchange's request checked and its response made
+//! up, as the Fetch Standard's algorithms say they go (§4).
+
+use crate::cors::Credentials;
+use crate::csp::{self, Delivery, Disposition};
+use crate::fetch::{
+    CacheMode, Client, Exchange, Failure, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Referrer, Request,
+    Response, Step,
+};
+use crate::headers::List;
+use crate::origin::Origin;
+use crate::referrer::{self, Policy};
+use crate::request::Destination;
+use policy::url::{self, Url};
+use std::vec::Vec;
+use transport::cache::Cache;
+use transport::exchange::Method;
+
+const PAGE: &[u8] = b"https://a.test/page.html";
+const T: u64 = 1_800_000_000;
+
+#[partial]
+fn url_of(text: &[u8]) -> Url {
+    match url::parse(text, None) {
+        Ok(u) => u,
+        Err(_) => panic!("not a URL"),
+    }
+}
+
+#[partial]
+fn units(text: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for b in text.iter() {
+        out.push(*b as u16);
+    }
+    out
+}
+
+#[partial]
+fn client_with(page: &[u8], policies: &[&[u8]]) -> Client {
+    let origin = Origin::of(&url_of(page));
+    let mut list: Vec<csp::Policy> = Vec::new();
+    for p in policies.iter() {
+        list.push(csp::parse(&units(p), Delivery::Header, Disposition::Enforce));
+    }
+    Client {
+        origin: origin.clone(),
+        csp: csp::List { policies: list, self_origin: origin },
+        generation: 1,
+        accept_language: b"en".to_vec(),
+        referrer_policy: Policy::Empty,
+        entries: Vec::new(),
+    }
+}
+
+#[partial]
+fn client() -> Client {
+    client_with(PAGE, &[])
+}
+
+/// A request from the page for `target`, as fetch() makes one: mode cors, the unsafe-request flag set.
+#[partial]
+fn request(target: &[u8]) -> Request {
+    let mut r = Request::new(url_of(target), Origin::of(&url_of(PAGE)));
+    r.mode = Mode::Cors;
+    r.unsafe_request = true;
+    r
+}
+
+#[partial]
+fn list(pairs: &[(&[u8], &[u8])]) -> List {
+    let mut out = List::new();
+    for (n, v) in pairs.iter() {
+        out.append(n, v);
+    }
+    out
+}
+
+#[partial]
+fn ok(pairs: &[(&[u8], &[u8])], body: &[u8]) -> Outcome {
+    Outcome::Response { status: 200, status_text: b"OK".to_vec(), headers: list(pairs), body: body.to_vec() }
+}
+
+#[partial]
+fn status(code: u16, pairs: &[(&[u8], &[u8])]) -> Outcome {
+    Outcome::Response { status: code, status_text: b"Status".to_vec(), headers: list(pairs), body: Vec::new() }
+}
+
+/// The host's state: the page's memory cache and its CORS-preflight cache.
+#[derive(Drop)]
+struct Host {
+    cache: Cache,
+    preflights: PreflightCache,
+}
+
+#[partial]
+fn host() -> Host {
+    Host { cache: Cache::new(1 << 20, 1), preflights: PreflightCache::new() }
+}
+
+#[partial]
+fn sent(step: &Step) -> Exchange {
+    match step {
+        Step::Send(e) => e.clone(),
+        _ => panic!("not an exchange"),
+    }
+}
+
+#[partial]
+fn done(step: Step) -> Response {
+    match step {
+        Step::Done(r) => r,
+        _ => panic!("not done"),
+    }
+}
+
+#[partial]
+fn failed(step: Step) -> Failure {
+    match done(step).failure {
+        Some(f) => f,
+        None => panic!("not a network error"),
+    }
+}
+
+#[partial]
+fn header(list: &List, name: &[u8]) -> Option<Vec<u8>> {
+    list.get(name)
+}
+
+// A same-origin GET: no Origin header, the client's Accept-Language and the User-Agent; credentials go with it; the
+// script sees a basic filtered response, without Set-Cookie.
+#[partial]
+#[test]
+fn a_same_origin_request_is_basic_and_carries_credentials() {
+    let mut h = host();
+    let mut f = Fetcher::new(request(b"https://a.test/data"), client());
+    let step = f.start(&mut h.cache, &mut h.preflights, T);
+    let e = sent(&step);
+    assert!(e.url.serialize(false).as_slice() == b"https://a.test/data" && e.method.is(b"GET") && e.credentials);
+    assert!(header(&e.headers, b"Origin").is_none());
+    assert!(header(&e.headers, b"Accept") == Some(b"*/*".to_vec()));
+    assert!(header(&e.headers, b"Accept-Language") == Some(b"en".to_vec()));
+    assert!(header(&e.headers, b"User-Agent") == Some(b"flint/1.0.0".to_vec()));
+    let r = done(f.received(&mut h.cache, &mut h.preflights, ok(&[(b"Set-Cookie", b"a=1"), (b"X-Data", b"1")], b"body"), T, T));
+    assert!(r.kind == Kind::Basic && r.visible_status() == 200 && r.visible_body() == Some(&b"body".to_vec()));
+    assert!(r.visible_status_message() == b"OK");
+    assert!(r.visible_headers().get(b"Set-Cookie").is_none() && r.visible_headers().get(b"X-Data") == Some(b"1".to_vec()));
+}
+
+// A cross-origin GET in cors mode: an Origin header, no credentials (same-origin credentials, cors tainting), and
+// the CORS check; the script sees only safelisted and exposed headers.
+#[partial]
+#[test]
+fn a_cross_origin_request_needs_the_cors_check() {
+    let mut h = host();
+    let mut f = Fetcher::new(request(b"https://b.test/data"), client());
+    let e = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+    assert!(header(&e.headers, b"Origin") == Some(b"https://a.test".to_vec()) && !e.credentials);
+    assert!(failed(f.received(&mut h.cache, &mut h.preflights, ok(&[], b"x"), T, T)) == Failure::Cors);
+
+    let mut g = Fetcher::new(request(b"https://b.test/data"), client());
+    let _ = g.start(&mut h.cache, &mut h.preflights, T);
+    let r = done(g.received(&mut h.cache, &mut h.preflights,
+        ok(&[(b"Access-Control-Allow-Origin", b"*"), (b"Access-Control-Expose-Headers", b"X-A"), (b"X-A", b"1"),
+            (b"X-B", b"2"), (b"Content-Type", b"text/plain")], b"x"), T, T));
+    let seen = r.visible_headers();
+    assert!(r.kind == Kind::Cors && seen.get(b"X-A") == Some(b"1".to_vec()) && seen.get(b"X-B").is_none());
+    assert!(seen.get(b"Content-Type") == Some(b"text/plain".to_vec()));
+
+    // With credentials included, "*" no longer passes; the exact origin and Allow-Credentials do.
+    let mut c = request(b"https://b.test/data");
+    c.credentials = Credentials::Include;
+    let mut k = Fetcher::new(c.clone(), client());
+    assert!(sent(&k.start(&mut h.cache, &mut h.preflights, T)).credentials);
+    assert!(failed(k.received(&mut h.cache, &mut h.preflights, ok(&[(b"Access-Control-Allow-Origin", b"*")], b""), T, T)) == Failure::Cors);
+    let mut m = Fetcher::new(c, client());
+    let _ = m.start(&mut h.cache, &mut h.preflights, T);
+    let r = done(m.received(&mut h.cache, &mut h.preflights, ok(&[(b"Access-Control-Allow-Origin", b"https://a.test"),
+        (b"Access-Control-Allow-Credentials", b"true")], b""), T, T));
+    assert!(r.kind == Kind::Cors);
+}
+
+// A method that is not safelisted asks first: an OPTIONS preflight with the method and the unsafe headers, then the
+// request; the preflight cache answers the next one; a denied preflight is a network error and clears the cache.
+#[partial]
+#[test]
+fn an_unsafe_request_is_preflighted_and_the_answer_cached() {
+    let mut h = host();
+    let mut put = request(b"https://b.test/r");
+    put.method = match Method::new(b"PUT") {
+        Some(m) => m,
+        None => panic!("PUT"),
+    };
+    put.headers.append(b"X-Custom", b"1");
+    put.body = Some(b"data".to_vec());
+    let mut f = Fetcher::new(put.clone(), client());
+    let p = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+    assert!(p.method.is(b"OPTIONS") && !p.credentials && p.body.len() == 0);
+    assert!(header(&p.headers, b"Access-Control-Request-Method") == Some(b"PUT".to_vec()));
+    assert!(header(&p.headers, b"Access-Control-Request-Headers") == Some(b"x-custom".to_vec()));
+    assert!(header(&p.headers, b"Origin") == Some(b"https://a.test".to_vec()));
+    let allow: [(&[u8], &[u8]); 4] = [
+        (b"Access-Control-Allow-Origin", b"https://a.test"),
+        (b"Access-Control-Allow-Methods", b"PUT"),
+        (b"Access-Control-Allow-Headers", b"X-Custom"),
+        (b"Access-Control-Max-Age", b"60"),
+    ];
+    let e = sent(&f.received(&mut h.cache, &mut h.preflights, ok(&allow, b""), T, T));
+    assert!(e.method.is(b"PUT") && e.body.as_slice() == b"data" && header(&e.headers, b"X-Custom") == Some(b"1".to_vec()));
+    let r = done(f.received(&mut h.cache, &mut h.preflights, ok(&[(b"Access-Control-Allow-Origin", b"https://a.test")], b"done"), T, T));
+    assert!(r.kind == Kind::Cors && r.visible_body() == Some(&b"done".to_vec()));
+
+    // Within max-age the request goes without a preflight; after it, a preflight again.
+    let mut g = Fetcher::new(put.clone(), client());
+    assert!(sent(&g.start(&mut h.cache, &mut h.preflights, T + 59)).method.is(b"PUT"));
+    let mut k = Fetcher::new(put.clone(), client());
+    assert!(sent(&k.start(&mut h.cache, &mut h.preflights, T + 61)).method.is(b"OPTIONS"));
+
+    // A preflight that does not allow the header is a network error, and the cached answer is gone.
+    let _ = k.received(&mut h.cache, &mut h.preflights, ok(&allow, b""), T + 61, T + 61);
+    let mut denied = put.clone();
+    denied.headers.append(b"X-Other", b"2");
+    let mut d = Fetcher::new(denied, client());
+    let _ = d.start(&mut h.cache, &mut h.preflights, T + 62);
+    assert!(failed(d.received(&mut h.cache, &mut h.preflights, ok(&allow, b""), T + 62, T + 62)) == Failure::Preflight);
+    let mut again = Fetcher::new(put, client());
+    assert!(sent(&again.start(&mut h.cache, &mut h.preflights, T + 63)).method.is(b"OPTIONS"));
+}
+
+// Redirects: followed through main fetch again, a POST becoming a GET after a 302, at most 20; the error and manual
+// modes; and a request's origin serialized as `null` once a redirect went through another origin.
+#[partial]
+#[test]
+fn redirects_are_followed_as_http_redirect_fetch_says() {
+    let mut h = host();
+    let mut post = request(b"https://a.test/form");
+    post.method = Method::post();
+    post.body = Some(b"x=1".to_vec());
+    post.headers.append(b"Content-Type", b"application/x-www-form-urlencoded");
+    let mut f = Fetcher::new(post, client());
+    let _ = f.start(&mut h.cache, &mut h.preflights, T);
+    let e = sent(&f.received(&mut h.cache, &mut h.preflights, status(302, &[(b"Location", b"/next#top")]), T, T));
+    assert!(e.method.is(b"GET") && e.body.len() == 0 && header(&e.headers, b"Content-Type").is_none());
+    assert!(e.url.serialize(false).as_slice() == b"https://a.test/next");
+    let r = done(f.received(&mut h.cache, &mut h.preflights, ok(&[], b"here"), T, T));
+    assert!(r.redirected() && r.url_list.len() == 2 && r.visible_body() == Some(&b"here".to_vec()));
+
+    let mut count = Fetcher::new(request(b"https://a.test/0"), client());
+    let mut step = count.start(&mut h.cache, &mut h.preflights, T);
+    for _ in 0..20 {
+        assert!(matches!(step, Step::Send(_)));
+        step = count.received(&mut h.cache, &mut h.preflights, status(307, &[(b"Location", b"/again")]), T, T);
+    }
+    assert!(matches!(step, Step::Send(_)));
+    assert!(failed(count.received(&mut h.cache, &mut h.preflights, status(307, &[(b"Location", b"/again")]), T, T)) == Failure::RedirectCount);
+
+    let mut error = request(b"https://a.test/r");
+    error.redirect = RedirectMode::Error;
+    let mut g = Fetcher::new(error, client());
+    let _ = g.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(g.received(&mut h.cache, &mut h.preflights, status(301, &[(b"Location", b"/x")]), T, T)) == Failure::RedirectMode);
+
+    let mut manual = request(b"https://a.test/r");
+    manual.redirect = RedirectMode::Manual;
+    let mut k = Fetcher::new(manual, client());
+    let _ = k.start(&mut h.cache, &mut h.preflights, T);
+    let r = done(k.received(&mut h.cache, &mut h.preflights, status(301, &[(b"Location", b"/x")]), T, T));
+    assert!(r.kind == Kind::OpaqueRedirect && r.visible_status() == 0 && r.visible_headers().headers.len() == 0);
+
+    // a.test → b.test → c.test: the request to c.test says its origin is null.
+    let mut t = Fetcher::new(request(b"https://b.test/r"), client());
+    let _ = t.start(&mut h.cache, &mut h.preflights, T);
+    let e = sent(&t.received(&mut h.cache, &mut h.preflights,
+        status(302, &[(b"Location", b"https://c.test/r"), (b"Access-Control-Allow-Origin", b"*")]), T, T));
+    assert!(header(&e.headers, b"Origin") == Some(b"null".to_vec()));
+
+    // A redirect to a URL that is not HTTP(S), or that does not parse, is a network error.
+    let mut u = Fetcher::new(request(b"https://a.test/r"), client());
+    let _ = u.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(u.received(&mut h.cache, &mut h.preflights, status(302, &[(b"Location", b"data:,x")]), T, T)) == Failure::RedirectScheme);
+}
+
+// The request's mode: same-origin refuses another origin; no-cors gives an opaque response, which a
+// Cross-Origin-Resource-Policy of same-origin blocks; navigate is basic.
+#[partial]
+#[test]
+fn modes_decide_the_tainting() {
+    let mut h = host();
+    let mut same = request(b"https://b.test/x");
+    same.mode = Mode::SameOrigin;
+    let mut f = Fetcher::new(same, client());
+    assert!(failed(f.start(&mut h.cache, &mut h.preflights, T)) == Failure::SameOriginMode);
+
+    let mut opaque = request(b"https://b.test/img");
+    opaque.mode = Mode::NoCors;
+    let mut g = Fetcher::new(opaque.clone(), client());
+    let e = sent(&g.start(&mut h.cache, &mut h.preflights, T));
+    assert!(header(&e.headers, b"Origin").is_none());
+    let r = done(g.received(&mut h.cache, &mut h.preflights, ok(&[(b"X-A", b"1")], b"secret"), T, T));
+    assert!(r.kind == Kind::Opaque && r.visible_status() == 0 && r.visible_body().is_none() && r.visible_headers().headers.len() == 0);
+    assert!(r.visible_status_message().len() == 0 && r.status_message.as_slice() == b"OK");
+    assert!(r.body == Some(b"secret".to_vec()));
+    let mut k = Fetcher::new(opaque.clone(), client());
+    let _ = k.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(k.received(&mut h.cache, &mut h.preflights, ok(&[(b"Cross-Origin-Resource-Policy", b"same-origin")], b""), T, T))
+        == Failure::CrossOriginResourcePolicy);
+    // same-site: www.b.test and b.test are the same site, but not a.test.
+    let mut sub = Request::new(url_of(b"https://www.a.test/x"), Origin::of(&url_of(PAGE)));
+    sub.mode = Mode::NoCors;
+    let mut m = Fetcher::new(sub, client());
+    let _ = m.start(&mut h.cache, &mut h.preflights, T);
+    let r = done(m.received(&mut h.cache, &mut h.preflights, ok(&[(b"Cross-Origin-Resource-Policy", b"same-site")], b""), T, T));
+    assert!(r.kind == Kind::Opaque);
+    let mut n = Fetcher::new(opaque.clone(), client());
+    let _ = n.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(n.received(&mut h.cache, &mut h.preflights, ok(&[(b"Cross-Origin-Resource-Policy", b"same-site")], b""), T, T))
+        == Failure::CrossOriginResourcePolicy);
+
+    // A no-cors request must follow redirects.
+    opaque.redirect = RedirectMode::Manual;
+    let mut q = Fetcher::new(opaque, client());
+    assert!(failed(q.start(&mut h.cache, &mut h.preflights, T)) == Failure::NoCorsRedirectMode);
+}
+
+// Before anything is sent: a bad port, mixed content from a secure page, and a CSP that does not allow the URL
+// (whose violation is kept for the page).
+#[partial]
+#[test]
+fn blocked_requests_send_nothing() {
+    let mut h = host();
+    let mut f = Fetcher::new(request(b"https://a.test:25/x"), client());
+    assert!(failed(f.start(&mut h.cache, &mut h.preflights, T)) == Failure::BadPort);
+    let mut g = Fetcher::new(request(b"http://a.test/x"), client());
+    assert!(failed(g.start(&mut h.cache, &mut h.preflights, T)) == Failure::MixedContent);
+    let mut k = Fetcher::new(request(b"https://b.test/x"), client_with(PAGE, &[b"connect-src 'self'"]));
+    assert!(failed(k.start(&mut h.cache, &mut h.preflights, T)) == Failure::ContentSecurityPolicy);
+    assert!(k.violations.len() == 1);
+    let mut m = Fetcher::new(request(b"https://a.test/x"), client_with(PAGE, &[b"connect-src 'self'"]));
+    assert!(matches!(m.start(&mut h.cache, &mut h.preflights, T), Step::Send(_)));
+    // A report-only policy blocks nothing, but its violation is kept for the page.
+    let mut report = client();
+    report.csp.policies.push(csp::parse(&units(b"connect-src 'none'"), Delivery::Header, Disposition::Report));
+    let mut r = Fetcher::new(request(b"https://a.test/x"), report);
+    assert!(matches!(r.start(&mut h.cache, &mut h.preflights, T), Step::Send(_)));
+    assert!(r.violations.len() == 1);
+    // A CSP that allows the request but not where it is redirected blocks the response.
+    let _ = m.received(&mut h.cache, &mut h.preflights, status(302, &[(b"Location", b"https://b.test/x")]), T, T);
+    assert!(m.violations.len() == 1);
+}
+
+// data:, about:blank and blob: URLs need no network.
+#[partial]
+#[test]
+fn local_schemes_are_fetched_without_the_network() {
+    let mut h = host();
+    let mut f = Fetcher::new(request(b"data:text/plain;base64,aGk="), client());
+    let r = done(f.start(&mut h.cache, &mut h.preflights, T));
+    assert!(r.kind == Kind::Basic && r.visible_body() == Some(&b"hi".to_vec()));
+    assert!(r.visible_headers().get(b"Content-Type") == Some(b"text/plain".to_vec()));
+    // fetch("about:blank") is a network error: its origin is opaque and its scheme is not HTTP(S); a navigation
+    // gets the empty document.
+    let mut g = Fetcher::new(request(b"about:blank"), client());
+    assert!(failed(g.start(&mut h.cache, &mut h.preflights, T)) == Failure::Scheme);
+    let mut blank = request(b"about:blank");
+    blank.mode = Mode::Navigate;
+    let mut b = Fetcher::new(blank, client());
+    let r = done(b.start(&mut h.cache, &mut h.preflights, T));
+    assert!(r.visible_body() == Some(&Vec::new()));
+    assert!(r.visible_headers().get(b"Content-Type") == Some(b"text/html;charset=utf-8".to_vec()));
+    let mut k = Fetcher::new(request(b"blob:https://a.test/5e1b"), client());
+    match k.start(&mut h.cache, &mut h.preflights, T) {
+        Step::Blob(u) => assert!(u.serialize(false).as_slice() == b"blob:https://a.test/5e1b"),
+        _ => panic!("not a blob step"),
+    }
+    let r = done(k.blob(&mut h.cache, &mut h.preflights, T, Some((b"abc".to_vec(), b"text/x".to_vec()))));
+    assert!(r.visible_body() == Some(&b"abc".to_vec()) && r.visible_headers().get(b"Content-Length") == Some(b"3".to_vec()));
+    let mut m = Fetcher::new(request(b"blob:https://a.test/none"), client());
+    let _ = m.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(m.blob(&mut h.cache, &mut h.preflights, T, None)) == Failure::Blob);
+    // From a secure page an ftp: URL is mixed content first; from an insecure one, a scheme fetch cannot fetch it.
+    let mut n = Fetcher::new(request(b"ftp://a.test/x"), client());
+    assert!(failed(n.start(&mut h.cache, &mut h.preflights, T)) == Failure::MixedContent);
+    let mut plain = Request::new(url_of(b"ftp://a.test/x"), Origin::of(&url_of(b"http://a.test/")));
+    plain.mode = Mode::Cors;
+    let mut q = Fetcher::new(plain, client_with(b"http://a.test/", &[]));
+    assert!(failed(q.start(&mut h.cache, &mut h.preflights, T)) == Failure::Scheme);
+}
+
+// A script's response must not be an image, audio, video or CSV, and under nosniff must be JavaScript; a style's
+// under nosniff must be text/css.
+#[partial]
+#[test]
+fn script_and_style_responses_are_checked_for_their_mime_type() {
+    let mut h = host();
+    let mut script = request(b"https://a.test/s.js");
+    script.destination = Destination::Script;
+    let mut f = Fetcher::new(script.clone(), client());
+    let _ = f.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(f.received(&mut h.cache, &mut h.preflights, ok(&[(b"Content-Type", b"image/png")], b""), T, T)) == Failure::MimeType);
+    let mut g = Fetcher::new(script.clone(), client());
+    let _ = g.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(g.received(&mut h.cache, &mut h.preflights,
+        ok(&[(b"Content-Type", b"text/plain"), (b"X-Content-Type-Options", b"nosniff")], b""), T, T)) == Failure::Nosniff);
+    let mut k = Fetcher::new(script, client());
+    let _ = k.start(&mut h.cache, &mut h.preflights, T);
+    assert!(!done(k.received(&mut h.cache, &mut h.preflights,
+        ok(&[(b"Content-Type", b"text/javascript"), (b"X-Content-Type-Options", b"nosniff")], b""), T, T)).is_error());
+    let mut style = request(b"https://a.test/s.css");
+    style.destination = Destination::Style;
+    let mut m = Fetcher::new(style, client());
+    let _ = m.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(m.received(&mut h.cache, &mut h.preflights,
+        ok(&[(b"Content-Type", b"text/plain"), (b"X-Content-Type-Options", b"NoSniff")], b""), T, T)) == Failure::Nosniff);
+}
+
+// Integrity metadata: the body must match it, and an opaque response never does.
+#[partial]
+#[test]
+fn integrity_is_checked_on_the_body() {
+    let mut h = host();
+    // SHA-256 of "alert(1)".
+    let mut good = request(b"https://a.test/s.js");
+    good.integrity = units(b"sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=");
+    let mut f = Fetcher::new(good.clone(), client());
+    let _ = f.start(&mut h.cache, &mut h.preflights, T);
+    assert!(!done(f.received(&mut h.cache, &mut h.preflights, ok(&[], b"alert(1)"), T, T)).is_error());
+    let mut g = Fetcher::new(good.clone(), client());
+    let _ = g.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(g.received(&mut h.cache, &mut h.preflights, ok(&[], b"alert(2)"), T, T)) == Failure::Integrity);
+    let mut opaque = good;
+    opaque.url = url_of(b"https://b.test/s.js");
+    opaque.mode = Mode::NoCors;
+    let mut k = Fetcher::new(opaque, client());
+    let _ = k.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(k.received(&mut h.cache, &mut h.preflights, ok(&[], b"alert(1)"), T, T)) == Failure::Integrity);
+}
+
+// D13 through fetch: a fresh response is served again without the network, a stale one is validated and a 304
+// serves the stored body; no-store and reload go to the network; only-if-cached finds nothing for a new URL.
+#[partial]
+#[test]
+fn the_page_cache_serves_and_validates_responses() {
+    let mut h = host();
+    let mut f = Fetcher::new(request(b"https://a.test/c"), client());
+    let _ = f.start(&mut h.cache, &mut h.preflights, T);
+    let _ = f.received(&mut h.cache, &mut h.preflights, ok(&[(b"Cache-Control", b"max-age=60"), (b"ETag", b"\"1\"")], b"v1"), T, T);
+    let mut g = Fetcher::new(request(b"https://a.test/c"), client());
+    let r = done(g.start(&mut h.cache, &mut h.preflights, T + 30));
+    assert!(r.visible_body() == Some(&b"v1".to_vec()) && r.visible_status_message() == b"OK");
+    let mut k = Fetcher::new(request(b"https://a.test/c"), client());
+    let e = sent(&k.start(&mut h.cache, &mut h.preflights, T + 90));
+    assert!(header(&e.headers, b"If-None-Match") == Some(b"\"1\"".to_vec()));
+    let r = done(k.received(&mut h.cache, &mut h.preflights, status(304, &[(b"Cache-Control", b"max-age=60")]), T + 90, T + 90));
+    assert!(r.visible_status() == 200 && r.visible_body() == Some(&b"v1".to_vec()));
+
+    let mut store = request(b"https://a.test/c");
+    store.cache = CacheMode::NoStore;
+    let mut m = Fetcher::new(store, client());
+    let e = sent(&m.start(&mut h.cache, &mut h.preflights, T + 91));
+    assert!(header(&e.headers, b"Cache-Control") == Some(b"no-cache".to_vec()) && header(&e.headers, b"Pragma") == Some(b"no-cache".to_vec()));
+    let mut only = request(b"https://a.test/new");
+    only.cache = CacheMode::OnlyIfCached;
+    only.mode = Mode::SameOrigin;
+    let mut n = Fetcher::new(only, client());
+    assert!(failed(n.start(&mut h.cache, &mut h.preflights, T + 92)) == Failure::NotCached);
+    // Another page's generation is never served this page's responses.
+    let mut other = client();
+    other.generation = 2;
+    let mut q = Fetcher::new(request(b"https://a.test/c"), other);
+    assert!(matches!(q.start(&mut h.cache, &mut h.preflights, T + 93), Step::Send(_)));
+}
+
+// Origin and Referer: a POST carries its origin even same-origin; the Referer is the referrer's URL to its own origin
+// and only its origin to another; HEAD and a 204 have no body.
+#[partial]
+#[test]
+fn origin_and_referer_headers_follow_the_defaults() {
+    let mut h = host();
+    let mut post = request(b"https://a.test/p");
+    post.method = Method::post();
+    post.referrer = Referrer::Url(url_of(b"https://a.test/page.html?q#frag"));
+    let mut f = Fetcher::new(post, client());
+    let e = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+    assert!(header(&e.headers, b"Origin") == Some(b"https://a.test".to_vec()));
+    assert!(header(&e.headers, b"Referer") == Some(b"https://a.test/page.html?q".to_vec()));
+    let mut cross = request(b"https://b.test/p");
+    cross.referrer = Referrer::Url(url_of(b"https://a.test/page.html?q"));
+    let mut g = Fetcher::new(cross, client());
+    let e = sent(&g.start(&mut h.cache, &mut h.preflights, T));
+    assert!(header(&e.headers, b"Referer") == Some(b"https://a.test/".to_vec()));
+    let mut head = request(b"https://a.test/h");
+    head.method = Method::head();
+    let mut k = Fetcher::new(head, client());
+    let _ = k.start(&mut h.cache, &mut h.preflights, T);
+    assert!(done(k.received(&mut h.cache, &mut h.preflights, ok(&[], b"ignored"), T, T)).visible_body().is_none());
+    let mut m = Fetcher::new(request(b"https://a.test/n"), client());
+    let _ = m.start(&mut h.cache, &mut h.preflights, T);
+    assert!(done(m.received(&mut h.cache, &mut h.preflights, status(204, &[]), T, T)).visible_body().is_none());
+    // A network failure is a network error.
+    let mut n = Fetcher::new(request(b"https://a.test/x"), client());
+    let _ = n.start(&mut h.cache, &mut h.preflights, T);
+    assert!(failed(n.received(&mut h.cache, &mut h.preflights, Outcome::Failed, T, T)) == Failure::Network);
+}
+
+// Referrer Policy §8.3: each policy to the same origin, to another, and from a secure page to an insecure URL.
+#[partial]
+#[test]
+fn each_referrer_policy_says_what_referer_is_sent() {
+    let page = url_of(b"https://user:pass@a.test/page.html?q#frag");
+    let whole: Option<&[u8]> = Some(b"https://a.test/page.html?q");
+    let short: Option<&[u8]> = Some(b"https://a.test/");
+    let table: [(&[u8], Option<&[u8]>, Option<&[u8]>, Option<&[u8]>); 9] = [
+        (b"no-referrer", None, None, None),
+        (b"no-referrer-when-downgrade", whole, whole, None),
+        (b"same-origin", whole, None, None),
+        (b"origin", short, short, short),
+        (b"strict-origin", short, short, None),
+        (b"origin-when-cross-origin", whole, short, short),
+        (b"strict-origin-when-cross-origin", whole, short, None),
+        (b"unsafe-url", whole, whole, whole),
+        (b"", whole, short, None),
+    ];
+    for (name, same, cross, downgrade) in table {
+        let policy = referrer::named(name);
+        assert!(policy.name() == name);
+        assert!(referrer::value(policy, &page, &url_of(b"https://a.test/x")).as_deref() == same);
+        assert!(referrer::value(policy, &page, &url_of(b"https://b.test/x")).as_deref() == cross);
+        assert!(referrer::value(policy, &page, &url_of(b"http://a.test/x")).as_deref() == downgrade);
+    }
+    // One that is too long is cut to its origin, and one that is no web page's is none.
+    let mut long = b"https://a.test/".to_vec();
+    long.resize(5000, b'x');
+    assert!(referrer::value(Policy::UnsafeUrl, &url_of(&long), &url_of(b"https://a.test/x")).as_deref() == short);
+    assert!(referrer::value(Policy::UnsafeUrl, &url_of(b"about:blank"), &url_of(b"https://a.test/x")).is_none());
+}
+
+#[partial]
+#[test]
+fn a_referrer_policy_is_read_from_a_header_and_a_meta_element() {
+    assert!(referrer::of_headers(&list(&[(b"referrer-policy", b"origin")])) == Policy::Origin);
+    // The last that is known, over every header of the name.
+    assert!(referrer::of_headers(&list(&[(b"Referrer-Policy", b"no-referrer, UNSAFE-URL ,unknown"), (b"Referrer-Policy", b"")])) == Policy::UnsafeUrl);
+    assert!(referrer::of_headers(&list(&[(b"Referrer-Policy", b"never, nonsense")])) == Policy::Empty && referrer::of_headers(&list(&[])) == Policy::Empty);
+    assert!(referrer::of_meta(b"never") == Policy::NoReferrer && referrer::of_meta(b"Always") == Policy::UnsafeUrl && referrer::of_meta(b"default") == Policy::StrictOriginWhenCrossOrigin
+        && referrer::of_meta(b"origin-when-crossorigin") == Policy::OriginWhenCrossOrigin && referrer::of_meta(b"origin") == Policy::Origin && referrer::of_meta(b"x") == Policy::Empty);
+}
+
+#[partial]
+#[test]
+fn a_redirect_may_change_the_referrer_policy() {
+    // The request's own policy comes before its client's, and a redirect's before both.
+    for (client_policy, own, given, wanted) in [
+        (Policy::Empty, Policy::Empty, b"".as_slice(), Some(b"https://a.test/page.html".as_slice())),
+        (Policy::NoReferrer, Policy::Empty, b"", None),
+        (Policy::NoReferrer, Policy::Origin, b"", Some(b"https://a.test/")),
+        (Policy::Empty, Policy::UnsafeUrl, b"no-referrer", None),
+        // What was not said before a redirect is not said after it.
+        (Policy::Empty, Policy::NoReferrer, b"origin", None),
+        (Policy::Empty, Policy::Origin, b"unsafe-url", Some(b"https://a.test/")),
+        (Policy::Empty, Policy::Origin, b"unknown", Some(b"https://a.test/")),
+    ] {
+        let mut h = host();
+        let mut from = client();
+        from.referrer_policy = client_policy;
+        let mut r = request(b"https://a.test/start");
+        r.referrer = Referrer::Url(url_of(b"https://a.test/page.html"));
+        r.referrer_policy = own;
+        let mut f = Fetcher::new(r, from);
+        let _ = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+        let next = f.received(&mut h.cache, &mut h.preflights, status(302, &[(b"Location", b"/end"), (b"Referrer-Policy", given)]), T, T);
+        assert!(header(&sent(&next).headers, b"Referer").as_deref() == wanted);
+    }
+}
+
+// The type of a data: URL is its MIME type parsed and written again, its default where it has none that parses.
+#[partial]
+#[test]
+fn a_data_url_has_its_type_as_a_mime_type_is_written() {
+    for (target, kind) in [
+        (b"data:,x".as_slice(), b"text/plain;charset=US-ASCII".as_slice()),
+        (b"data://test/,x", b"text/plain;charset=US-ASCII"),
+        (b"data:IMAGE/gif,x", b"image/gif"),
+        (b"data:text/plain;Charset=UTF-8,x", b"text/plain;charset=UTF-8"),
+        (b"data:;x=y;base64,eA", b"text/plain;x=y"),
+    ] {
+        let mut h = host();
+        let mut f = Fetcher::new(request(target), client());
+        let r = done(f.start(&mut h.cache, &mut h.preflights, T));
+        assert!(header(&r.headers, b"Content-Type") == Some(kind.to_vec()));
+    }
+}
+
+// "Append a request `Origin` header": a request that writes says its origin unless its policy hides it; a cors one always does.
+#[partial]
+#[test]
+fn a_referrer_policy_hides_the_origin_of_a_request_that_writes() {
+    let origin: &[u8] = b"https://a.test";
+    for (policy, mode, target, expected) in [
+        (Policy::NoReferrer, Mode::SameOrigin, b"https://a.test/x".as_slice(), b"null".as_slice()),
+        (Policy::NoReferrer, Mode::Cors, b"https://a.test/x", origin),
+        (Policy::SameOrigin, Mode::NoCors, b"https://b.test/x", b"null"),
+        (Policy::SameOrigin, Mode::NoCors, b"https://a.test/x", origin),
+        (Policy::StrictOrigin, Mode::NoCors, b"https://b.test/x", origin),
+        (Policy::UnsafeUrl, Mode::NoCors, b"https://b.test/x", origin),
+    ] {
+        let mut h = host();
+        let mut r = request(target);
+        r.unsafe_request = false;
+        r.method = Method::post();
+        r.mode = mode;
+        r.referrer_policy = policy;
+        let mut f = Fetcher::new(r, client());
+        let e = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+        assert!(header(&e.headers, b"Origin") == Some(expected.to_vec()));
+    }
+}
+
+// A blob: URL gives the part that Range asks for, and nothing for a range that does not parse or starts past its end.
+#[partial]
+#[test]
+fn a_blob_gives_the_range_that_is_asked_for() {
+    for (range, expected) in [
+        (b"bytes=2-4".as_slice(), Some((b"cde".as_slice(), b"bytes 2-4/6".as_slice()))),
+        (b"bytes=4-100000000000000000000", Some((b"ef", b"bytes 4-5/6"))),
+        (b"bytes = 3 -", Some((b"def", b"bytes 3-5/6"))),
+        (b"bytes=-2", Some((b"ef", b"bytes 4-5/6"))),
+        (b"bytes=-9", Some((b"abcdef", b"bytes 0-5/6"))),
+        (b"bytes=6-", None),
+        (b"bytes=0-1,3-", None),
+        (b"items=0-", None),
+    ] {
+        let mut h = host();
+        let mut r = request(b"blob:https://a.test/5e1b");
+        r.headers.append(b"Range", range);
+        let mut f = Fetcher::new(r, client());
+        let _ = f.start(&mut h.cache, &mut h.preflights, T);
+        let step = f.blob(&mut h.cache, &mut h.preflights, T, Some((b"abcdef".to_vec(), b"text/x".to_vec())));
+        match expected {
+            Some((body, place)) => {
+                let r = done(step);
+                assert!(r.status == 206 && r.visible_body() == Some(&body.to_vec()) && header(&r.headers, b"Content-Range") == Some(place.to_vec()));
+            }
+            None => assert!(failed(step) == Failure::Blob),
+        }
+    }
+}
+
+// A server that asks for Basic authentication is told what the URL says, once, and that is kept for its origin; without the URL's
+// credentials, across origins and with credentials left out nothing is said.
+#[partial]
+#[test]
+fn a_urls_credentials_answer_a_server_that_asks() {
+    let asks: [(&[u8], &[u8]); 1] = [(b"WWW-Authenticate", b"Basic realm=\"r\"")];
+    let mut h = host();
+    let mut r = request(b"https://me:p%40ss@a.test/x");
+    r.use_url_credentials = true;
+    let mut f = Fetcher::new(r.clone(), client());
+    let first = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+    assert!(header(&first.headers, b"Authorization").is_none());
+    let second = sent(&f.received(&mut h.cache, &mut h.preflights, status(401, &asks), T, T));
+    assert!(header(&second.headers, b"Authorization") == Some(b"Basic bWU6cEBzcw==".to_vec()));
+    assert!(done(f.received(&mut h.cache, &mut h.preflights, ok(&[], b"in"), T, T)).status == 200);
+    let Some(entry) = f.entry.take() else { panic!("an entry") };
+    // Refused again, it is not asked a third time.
+    let mut g = Fetcher::new(r.clone(), client());
+    let _ = g.start(&mut h.cache, &mut h.preflights, T);
+    let _ = g.received(&mut h.cache, &mut h.preflights, status(401, &asks), T, T);
+    assert!(done(g.received(&mut h.cache, &mut h.preflights, status(401, &asks), T, T)).status == 401 && g.entry.is_none());
+    // The entry goes with what is asked of its origin next, and only of it.
+    let mut known = client();
+    known.entries.push(entry);
+    let mut again = Fetcher::new(request(b"https://a.test/y"), known.clone());
+    assert!(header(&sent(&again.start(&mut h.cache, &mut h.preflights, T)).headers, b"Authorization") == Some(b"Basic bWU6cEBzcw==".to_vec()));
+    let mut other = request(b"https://b.test/y");
+    other.credentials = Credentials::Include;
+    let mut far = Fetcher::new(other, known.clone());
+    assert!(header(&sent(&far.start(&mut h.cache, &mut h.preflights, T)).headers, b"Authorization").is_none());
+    let mut quiet = request(b"https://a.test/y");
+    quiet.credentials = Credentials::Omit;
+    let mut omitted = Fetcher::new(quiet, known);
+    assert!(header(&sent(&omitted.start(&mut h.cache, &mut h.preflights, T)).headers, b"Authorization").is_none());
+}
+
+// A preflight that says a negative max-age is not kept (§4.9.2 lets an entry go at any time); one that says no number is, for 5 seconds.
+#[partial]
+#[test]
+fn a_preflight_with_a_negative_age_is_asked_for_again() {
+    for (age, again) in [(b"-1".as_slice(), true), (b"soon", false)] {
+        let mut h = host();
+        let mut put = request(b"https://b.test/r");
+        let Some(method) = Method::new(b"PUT") else { panic!("PUT") };
+        put.method = method;
+        let mut f = Fetcher::new(put.clone(), client());
+        let _ = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+        let allow: [(&[u8], &[u8]); 3] = [(b"Access-Control-Allow-Origin", b"https://a.test"), (b"Access-Control-Allow-Methods", b"PUT"), (b"Access-Control-Max-Age", age)];
+        let _ = sent(&f.received(&mut h.cache, &mut h.preflights, ok(&allow, b""), T, T));
+        let mut g = Fetcher::new(put, client());
+        assert!(sent(&g.start(&mut h.cache, &mut h.preflights, T + 1)).method.is(b"OPTIONS") == again);
+    }
+}
+
+// A reload is not answered by the cache, and what it brings is stored; a request that writes forgets the places its response names.
+#[partial]
+#[test]
+fn a_reload_is_stored_and_a_write_forgets_the_places_it_names() {
+    let mut h = host();
+    let fresh: [(&[u8], &[u8]); 1] = [(b"Cache-Control", b"max-age=600")];
+    let mut r = request(b"https://a.test/x");
+    r.cache = CacheMode::Reload;
+    let mut f = Fetcher::new(r, client());
+    let _ = sent(&f.start(&mut h.cache, &mut h.preflights, T));
+    let _ = done(f.received(&mut h.cache, &mut h.preflights, ok(&fresh, b"new"), T, T));
+    let mut g = Fetcher::new(request(b"https://a.test/x"), client());
+    assert!(done(g.start(&mut h.cache, &mut h.preflights, T)).visible_body() == Some(&b"new".to_vec()));
+    let mut post = request(b"https://a.test/write");
+    post.method = Method::post();
+    let mut w = Fetcher::new(post, client());
+    let _ = sent(&w.start(&mut h.cache, &mut h.preflights, T));
+    let _ = done(w.received(&mut h.cache, &mut h.preflights, ok(&[(b"Content-Location", b"/x")], b""), T, T));
+    let mut again = Fetcher::new(request(b"https://a.test/x"), client());
+    let _ = sent(&again.start(&mut h.cache, &mut h.preflights, T));
+    // A request for what is stored alone has a 504 when nothing is.
+    let mut alone = request(b"https://a.test/none");
+    alone.headers.append(b"Cache-Control", b"only-if-cached");
+    let mut k = Fetcher::new(alone, client());
+    assert!(done(k.start(&mut h.cache, &mut h.preflights, T)).status == 504);
+}

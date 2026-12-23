@@ -1,0 +1,667 @@
+//! The tests of fetch, Request and Response as scripts use them, over a network that the tests answer for.
+
+use crate::csp;
+use crate::fetch::Outcome;
+use crate::headers::List;
+use crate::line::{Line, now_ms};
+use crate::net;
+use crate::origin::Origin;
+use crate::window::{Step, Window, step, turn};
+use js::agent::Agent;
+use js::value::Value;
+use policy::url;
+use std::os::linux;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn page() -> Agent<Window> {
+    let Ok(at) = url::parse(b"https://page.test/dir/index.html?q#f", None) else { panic!("a URL") };
+    match Window::page(at, csp::List { policies: Vec::new(), self_origin: Origin::opaque() }, true) {
+        Ok(agent) => agent,
+        Err(_) => panic!("a page"),
+    }
+}
+
+/// Whether the script's completion value is true.
+#[unconfined]
+#[partial]
+fn holds(agent: &mut Agent<Window>, source: &[u8]) -> bool {
+    let Ok(unit) = agent.parse_script(source) else { panic!("the script parses") };
+    match agent.evaluate_script(unit) {
+        Ok(value) => value == Value::Boolean(true),
+        Err(_) => panic!("the script completes normally"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn collect(agent: &mut Agent<Window>) {
+    let roots = agent.trace_roots();
+    agent.heap.collect(&roots);
+}
+
+/// Steps the event loop until nothing is due, and answers each exchange: a path of /echo gives the request back, /none is
+/// a 404, /down fails, and any other gives its path. Each response allows every origin.
+#[unconfined]
+#[partial]
+fn settle(agent: &mut Agent<Window>) -> u32 {
+    let mut made: u32 = 0;
+    for _ in 0..1000 {
+        for (id, exchange) in &agent.host.net.take_exchanges() {
+            made = made.saturating_add(1);
+            let path = exchange.url.path.clone();
+            let mut headers = List::new();
+            headers.append(b"Content-Type", b"text/plain");
+            headers.append(b"Access-Control-Allow-Origin", b"*");
+            headers.append(b"X-Secret", b"1");
+            let mut body = path.clone();
+            if path == b"/echo" {
+                body = exchange.method.name().to_vec();
+                for name in [b"content-type".as_slice(), b"x-a"] {
+                    body.push(b'|');
+                    if let Some(value) = exchange.headers.get(name) {
+                        body.extend_from_slice(&value);
+                    }
+                }
+                body.push(b'|');
+                body.extend_from_slice(&exchange.body);
+            }
+            let outcome = if path == b"/down" {
+                Outcome::Failed
+            } else {
+                Outcome::Response { status: if path == b"/none" { 404 } else { 200 }, status_text: b"S".to_vec(), headers, body }
+            };
+            assert!(net::received(agent, *id, outcome, 100, 100).is_ok());
+        }
+        match step(agent) {
+            Ok(Step::Again) | Ok(Step::Wait(_)) => {}
+            Ok(Step::Idle) => return made,
+            _ => panic!("the step ends normally"),
+        }
+    }
+    panic!("the page settles")
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn fetch_gives_a_response_and_reads_its_body_once() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var got = []; fetch('x').then(async r => { got.push(r instanceof Response, r.status, r.ok, r.type, r.url, r.statusText, r.headers.get('x-secret'), await r.text(), r.bodyUsed); \
+        try { await r.text(); } catch (e) { got.push(e.name); } }); fetch('/none').then(r => got.push(r.ok)); fetch('/down').catch(e => got.push(e.name)); got.length === 0"));
+    assert!(settle(&mut a) == 3);
+    assert!(holds(&mut a, b"got.includes(false) && got.filter(x => x === 'TypeError').length === 2 && got.filter(x => typeof x === 'string' && x.startsWith('/dir')).join() === '/dir/x' \
+        && got.includes('https://page.test/dir/x') && got.includes('basic') && got.includes('S') && got.includes('1')"));
+    assert!(!a.host.net.is_busy());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_request_carries_its_method_headers_and_body() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var out = {}; var put = (k, p) => p.then(r => r.text()).then(t => { out[k] = t; }); \
+        put('text', fetch('/echo', { method: 'post', body: 'hi', headers: { 'X-A': '1' } })); put('form', fetch('/echo', { method: 'POST', body: new URLSearchParams('a=1 2') })); \
+        put('bytes', fetch(new Request('/echo', { method: 'PUT', body: new Uint8Array([97, 98]) }))); put('blob', fetch('/echo', { method: 'POST', body: new Blob(['b'], { type: 'x/y' }) })); true"));
+    settle(&mut a);
+    assert!(holds(&mut a, b"out.text === 'POST|text/plain;charset=UTF-8|1|hi' && out.form === 'POST|application/x-www-form-urlencoded;charset=UTF-8||a=1+2' && out.bytes === 'PUT|||ab' && out.blob === 'POST|x/y||b'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_cross_origin_response_shows_what_cors_allows() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var got = []; fetch('https://other.test/z').then(r => got.push(r.type, r.headers.get('x-secret'), r.headers.get('content-type'))); \
+        fetch('https://other.test/z', { mode: 'no-cors' }).then(async r => got.push(r.type, r.status, await r.text())); fetch('https://other.test/z', { mode: 'same-origin' }).catch(e => got.push(e.name)); \
+        fetch('http://other.test/z').catch(e => got.push('mixed ' + e.name)); true"));
+    settle(&mut a);
+    assert!(holds(&mut a, b"['cors', null, 'text/plain'].every(x => got.includes(x)) && got.includes('opaque') && got.includes(0) && got.includes('') && got.includes('TypeError') && got.includes('mixed TypeError')"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn requests_and_responses_are_made_and_refused_as_the_standard_says() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var q = new Request('a?b#c', { method: 'POST', body: 'x', credentials: 'include', cache: 'no-store', redirect: 'manual', referrer: '' }); \
+        q.url === 'https://page.test/dir/a?b#c' && q.method === 'POST' && q.mode === 'cors' && q.credentials === 'include' && q.cache === 'no-store' && q.redirect === 'manual' && q.referrer === '' \
+        && q.headers === q.headers && q.headers.get('content-type') === 'text/plain;charset=UTF-8' && new Request('/').referrer === 'about:client' && q.destination === '' \
+        && (() => { var c = q.clone(), n = new Request(q); return !c.bodyUsed && q.bodyUsed && !n.bodyUsed && n.method === 'POST' && c.headers !== q.headers; })()"));
+    assert!(holds(&mut a, b"function name1(f) { try { f(); } catch (e) { return e.name; } } ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'RangeError', 'TypeError', 'RangeError', 'TypeError'].join() === \
+        [() => new Request('//'), () => new Request('https://u:p@x.test/'), () => new Request('/', { method: 'TRACE' }), () => new Request('/', { body: 'x' }), () => new Request('/', { mode: 'navigate' }), \
+        () => new Response('', { status: 199 }), () => new Response('x', { status: 204 }), () => Response.redirect('/', 200), () => new Request(q)].map(name1).join()"));
+    assert!(holds(&mut a, b"var r = new Response('{\"a\":1}', { status: 201, statusText: 'Made', headers: { a: 'b' } }), got = []; r.status === 201 && r.type === 'default' && r.url === '' && r.headers.get('a') === 'b' \
+        && Response.error().type === 'error' && Response.redirect('/z').headers.get('location') === 'https://page.test/z' && Response.redirect('/z').status === 302 \
+        && (r.clone().json().then(x => got.push(x.a)), Response.json([1]).text().then(x => got.push(x)), new Response(new FormData()).formData().then(f => got.push([...f].length)), \
+        new Response('{').json().catch(e => got.push(e.name)), r.arrayBuffer().then(b => got.push(b.byteLength)), new Response().blob().then(b => got.push(b.size)), true)"));
+    assert!(holds(&mut a, b"[1, '[1]', 0, 'SyntaxError', 7].every(x => got.includes(x)) && got.length === 6"));
+}
+
+/// What the XMLHttpRequest tests begin with: `watch` logs the events of a request and of its upload, and `failure` gives
+/// the name of what a function throws.
+const WATCH: &[u8] = b"function watch(x, log) { x.onreadystatechange = () => log.push(x.readyState); \
+    for (const t of ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']) { x.addEventListener(t, e => log.push(t + e.loaded + '/' + e.total + e.lengthComputable)); } } \
+    function watch_upload(x, log) { for (const t of ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']) { x.upload['on' + t] = e => log.push('up ' + t + e.loaded); } } \
+    function failure(f) { try { f(); return ''; } catch (e) { return e.name; } } true";
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_fires_its_events_in_order_and_has_its_response() {
+    let mut a = page();
+    assert!(holds(&mut a, WATCH));
+    assert!(holds(&mut a, b"var log = [], x = new XMLHttpRequest(); watch(x, log); watch_upload(x, log); x.open('post', '/echo'); x.setRequestHeader('X-A', '1'); x.setRequestHeader('X-A', '2'); \
+        x.send('hi'); log.push('sent'); x.upload === x.upload && x.upload instanceof XMLHttpRequestUpload && x.status === 0 && x.responseText === '' && x.getResponseHeader('x-secret') === null"));
+    collect(&mut a);
+    settle(&mut a);
+    assert!(holds(&mut a, b"log.join() === '1,loadstart0/0false,up loadstart0,sent,up progress2,up load2,up loadend2,2,3,progress37/0false,4,load37/0false,loadend37/0false'"));
+    assert!(holds(&mut a, b"x.status === 200 && x.statusText === 'S' && x.responseURL === 'https://page.test/echo' && x.responseText === 'POST|text/plain;charset=UTF-8|1, 2|hi' \
+        && x.response === x.responseText && x.getResponseHeader('X-SECRET') === '1' \
+        && x.getAllResponseHeaders() === 'access-control-allow-origin: *\\r\\ncontent-type: text/plain\\r\\nx-secret: 1\\r\\n'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_gives_the_response_type_it_is_asked_for() {
+    let mut a = page();
+    assert!(holds(&mut a, WATCH));
+    assert!(holds(&mut a, b"var made = {}; for (const t of ['arraybuffer', 'blob', 'json', 'text']) { const x = made[t] = new XMLHttpRequest(); x.open('GET', '/12'); x.responseType = t; x.responseType = 'nosuch'; \
+        if (t === 'blob') x.overrideMimeType('a/b;c=d'); x.send(); } made.blob.response === null && made.text.response === ''"));
+    settle(&mut a);
+    assert!(holds(&mut a, b"var b = made.arraybuffer.response; b.byteLength === 3 && made.arraybuffer.response === b && made.blob.response.size === 3 && made.blob.response.type === 'a/b;c=d' \
+        && made.json.response === null && made.text.response === '/12' && failure(() => made.json.responseText) === 'InvalidStateError' && failure(() => { made.json.responseType = 'text'; }) === 'InvalidStateError' \
+        && failure(() => made.json.overrideMimeType('a/b')) === 'InvalidStateError'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_that_fails_or_is_aborted_or_reopened_says_so() {
+    let mut a = page();
+    assert!(holds(&mut a, WATCH));
+    assert!(holds(&mut a, b"var log = [], x = new XMLHttpRequest(); watch(x, log); x.open('GET', '/down'); x.send(); true"));
+    settle(&mut a);
+    assert!(holds(&mut a, b"log.join() === '1,loadstart0/0false,4,error0/0false,loadend0/0false' && x.status === 0 && x.responseURL === '' && x.getAllResponseHeaders() === ''"));
+    assert!(holds(&mut a, b"log.length = 0; x.open('GET', '/a'); x.send(); x.abort(); log.join() === '1,loadstart0/0false,4,abort0/0false,loadend0/0false' && x.readyState === 0"));
+    assert!(!a.host.net.is_busy());
+    // A handler that opens the request again drops what the first fetch still had to say.
+    assert!(holds(&mut a, b"var y = new XMLHttpRequest(), seen = []; y.onreadystatechange = () => { seen.push(y.readyState); if (y.readyState === 2 && seen.length === 2) { y.open('GET', '/second'); y.send(); } }; \
+        y.onload = () => seen.push(y.responseText); y.open('GET', '/first'); y.send(); true"));
+    settle(&mut a);
+    assert!(holds(&mut a, b"seen.join() === '1,2,1,2,3,4,/second'"));
+    assert!(holds(&mut a, b"var z = new XMLHttpRequest(); ['InvalidStateError', 'InvalidStateError', 'SyntaxError', 'SecurityError', 'SyntaxError', 'TypeError'].join() === [() => z.send(), () => z.setRequestHeader('a', 'b'), \
+        () => z.open('G T', '/'), () => z.open('TRACE', '/'), () => z.open('GET', 'http://['), () => z.open('GET')].map(failure).join() && z.readyState === 0"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_past_its_timeout_ends_with_a_timeout_event() {
+    let mut a = page();
+    assert!(holds(&mut a, WATCH));
+    assert!(holds(&mut a, b"var log = [], x = new XMLHttpRequest(); watch(x, log); x.open('GET', '/a'); x.timeout = 5; x.send(); x.timeout === 5"));
+    let mut taken = a.host.net.take_exchanges();
+    assert!(taken.len() == 1);
+    let mut waited = false;
+    for _ in 0..100_000_000 {
+        match step(&mut a) {
+            Ok(Step::Wait(_)) => waited = true,
+            Ok(Step::Again) => {}
+            Ok(Step::Idle) => break,
+            _ => panic!("the step ends normally"),
+        }
+    }
+    assert!(waited);
+    assert!(holds(&mut a, b"log.join() === '1,loadstart0/0false,4,timeout0/0false,loadend0/0false' && x.readyState === 4 && x.status === 0"));
+    // An answer that comes after it changes nothing.
+    let Some((id, _)) = taken.pop() else { panic!("an exchange") };
+    assert!(net::received(&mut a, id, Outcome::Response { status: 200, status_text: Vec::new(), headers: List::new(), body: b"late".to_vec() }, 100, 100).is_ok());
+    settle(&mut a);
+    assert!(holds(&mut a, b"log.length === 5 && x.responseText === ''"));
+}
+
+/// Steps the page until nothing is due, or until script says that it is done.
+#[unconfined]
+#[partial]
+fn wait_for(agent: &mut Agent<Window>, done: &[u8]) {
+    for _ in 0..100_000_000 {
+        match step(agent) {
+            Ok(Step::Wait(_)) | Ok(Step::Again) => {}
+            Ok(Step::Idle) => return,
+            _ => panic!("the step ends normally"),
+        }
+        if holds(agent, done) {
+            return;
+        }
+    }
+    panic!("the page gets there");
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_whose_timeout_changes_while_it_runs_is_held_to_the_new_one() {
+    let answer = || Outcome::Response { status: 200, status_text: Vec::new(), headers: List::new(), body: b"hi".to_vec() };
+    let mut a = page();
+    assert!(holds(&mut a, b"var log = []; function start(timeout) { var x = new XMLHttpRequest(); x.ontimeout = x.onload = x.onerror = e => log.push(e.type); x.open('GET', '/a'); x.timeout = timeout; x.send(); return x; } true"));
+    // An answer before the timeout, which then never comes.
+    assert!(holds(&mut a, b"var x = start(20), later = false; true"));
+    let Some((id, _)) = a.host.net.take_exchanges().pop() else { panic!("an exchange") };
+    assert!(net::received(&mut a, id, answer(), 0, 0).is_ok());
+    assert!(holds(&mut a, b"setTimeout(() => later = true, 40); true"));
+    wait_for(&mut a, b"later");
+    assert!(holds(&mut a, b"log.join() === 'load'"));
+    // To 0, which is none, and to a later one: the time of the first passes.
+    for changed in [b"x.timeout = 0; true".as_slice(), b"x.timeout = 100000; true"] {
+        assert!(holds(&mut a, b"log = []; later = false; x = start(10); setTimeout(() => later = true, 40); true"));
+        let Some((id, _)) = a.host.net.take_exchanges().pop() else { panic!("an exchange") };
+        assert!(holds(&mut a, changed));
+        wait_for(&mut a, b"later");
+        assert!(holds(&mut a, b"log.length === 0"));
+        assert!(net::received(&mut a, id, answer(), 0, 0).is_ok());
+        wait_for(&mut a, b"log.length > 0");
+        assert!(holds(&mut a, b"log.join() === 'load'"));
+    }
+    // To one, where there was none, and to one that has passed since the request began.
+    for first in [b"x = start(0); true".as_slice(), b"x = start(100000); true"] {
+        assert!(holds(&mut a, b"log = []; later = false; setTimeout(() => { x.timeout = 5; later = true; }, 20); true"));
+        assert!(holds(&mut a, first));
+        assert!(a.host.net.take_exchanges().len() == 1);
+        wait_for(&mut a, b"log.length > 0");
+        assert!(holds(&mut a, b"later && log.join() === 'timeout'"));
+    }
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_xhr_with_an_upload_listener_is_preflighted_across_origins() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var plain = new XMLHttpRequest(); plain.open('POST', 'https://other.test/z'); plain.send('x'); true"));
+    let simple = a.host.net.take_exchanges();
+    assert!(simple.len() == 1);
+    for (_, exchange) in &simple {
+        assert!(exchange.method.name() == b"POST");
+    }
+    assert!(holds(&mut a, b"var watched = new XMLHttpRequest(); watched.upload.onload = () => {}; watched.open('POST', 'https://other.test/z'); watched.send('x'); true"));
+    let preflight = a.host.net.take_exchanges();
+    assert!(preflight.len() == 1);
+    for (_, exchange) in &preflight {
+        assert!(exchange.method.name() == b"OPTIONS");
+    }
+}
+
+/// A pipe's reading and writing ends.
+#[unconfined]
+#[partial]
+fn pipe() -> (u32, u32) {
+    let mut ends = [0u8; 8];
+    assert!(linux::pipe2(&mut ends, 0) == 0);
+    let [a, b, c, d, e, f, g, h] = ends;
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+}
+
+/// Writes a frame of the network's to the pipe.
+#[unconfined]
+#[partial]
+fn answer(file: u32, body: &[u8]) {
+    let Some(framed) = wire::frame::frame(body) else { panic!("a frame") };
+    assert!(linux::write(file, &framed) == framed.len() as isize);
+}
+
+/// A frame of the network's about the request `id`.
+fn frame_of(kind: &[u8], id: u8, payload: &[&[u8]]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    for part in [b"{\"v\":1,\"kind\":\"".as_slice(), kind, b"\",\"id\":\"", &[id], b"\",\"generation\":\"0\",\"payload\":"] {
+        body.extend_from_slice(part);
+    }
+    for part in payload {
+        body.extend_from_slice(part);
+    }
+    body.push(b'}');
+    body
+}
+
+/// Answers the request `id`, a digit, with a head and one chunk, whose bytes are given in base64.
+#[unconfined]
+#[partial]
+fn answer_with(file: u32, id: u8, base64: &[u8]) {
+    answer(file, &frame_of(b"reply", id, &[b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":200,\"statusText\":\"Fine\",\"url\":\"https://page.test/dir/x\",\"headers\":[[\"X-A\",\"1\"],[\"Set-Cookie\",\"b=2\"]]}}"]));
+    answer(file, &frame_of(b"chunk", id, &[b"{\"sequence\":\"0\",\"bytes\":\"", base64, b"\",\"eof\":true}"]));
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    for at in 0..text.len() {
+        if let Some(rest) = text.get(at..) {
+            if rest.starts_with(part) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A page whose host gives it a line that reaches page.test, with the test's ends of it: where the page's requests are
+/// read, and where their answers are written.
+#[unconfined]
+#[partial]
+fn page_with_line() -> (Agent<Window>, u32, u32) {
+    let mut a = page();
+    let (requests, to_network) = pipe();
+    let (from_network, replies) = pipe();
+    let mut hosts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    hosts.push((b"page.test".to_vec(), b"127.0.0.1".to_vec()));
+    a.host.line = Some(Line::new(to_network, from_network, 0, hosts));
+    assert!(holds(&mut a, WATCH));
+    (a, requests, replies)
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_synchronous_xhr_waits_for_its_response() {
+    let (mut a, requests, replies) = page_with_line();
+    answer_with(replies, b'1', b"aGk=");
+    assert!(holds(&mut a, b"document.cookie = 'a=1'; var log = [], x = new XMLHttpRequest(); watch(x, log); x.open('POST', 'x', false); x.setRequestHeader('X-B', '3'); x.send('body'); \
+        log.push(x.status, x.statusText, x.responseText, x.getResponseHeader('x-a'), x.responseURL); log.join() === '1,4,load2/0false,loadend2/0false,200,Fine,hi,1,https://page.test/dir/x' && document.cookie === 'a=1; b=2'"));
+    let mut buffer = [0u8; 4096];
+    let count = linux::read(requests, &mut buffer);
+    assert!(count > 0);
+    let Some(sent) = buffer.get(..count as usize) else { panic!("a request") };
+    for part in [b"\"method\":\"POST\"".as_slice(), b"[\"X-B\",\"3\"]", b"[\"Cookie\",\"a=1\"]", b"\"body\":\"Ym9keQ==\"", b"\"addresses\":[\"127.0.0.1\"]"] {
+        assert!(contains(sent, part));
+    }
+    assert!(holds(&mut a, b"failure(() => { x.timeout = 5; }) === 'InvalidAccessError' && failure(() => { x.responseType = 'json'; }) === 'InvalidStateError' \
+        && (() => { var y = new XMLHttpRequest(); y.timeout = 5; return failure(() => y.open('GET', 'x', false)); })() === 'InvalidAccessError'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_synchronous_xhr_past_the_hosts_patience_is_a_network_error() {
+    let (mut a, _requests, _replies) = page_with_line();
+    let Some(line) = &mut a.host.line else { panic!("a line") };
+    line.patience = 30;
+    let Some(before) = now_ms() else { panic!("a clock") };
+    assert!(holds(&mut a, b"var log = [], x = new XMLHttpRequest(); watch(x, log); x.open('GET', 'x', false); failure(() => x.send()) === 'NetworkError' && x.readyState === 4 && x.status === 0 \
+        && x.responseText === '' && log.join() === '1'"));
+    let Some(after) = now_ms() else { panic!("a clock") };
+    assert!(after.saturating_sub(before) >= 30 && after.saturating_sub(before) < 10_000);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn an_answer_past_the_hosts_patience_is_not_the_next_requests() {
+    let (mut a, _requests, replies) = page_with_line();
+    let Some(line) = &mut a.host.line else { panic!("a line") };
+    line.patience = 30;
+    assert!(holds(&mut a, b"var x = new XMLHttpRequest(); x.open('GET', 'x', false); failure(() => x.send()) === 'NetworkError'"));
+    answer_with(replies, b'1', b"bGF0ZQ==");
+    answer_with(replies, b'2', b"aGk=");
+    assert!(holds(&mut a, b"x.open('GET', 'x', false); x.send(); x.responseText === 'hi'"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_synchronous_xhr_goes_only_where_the_host_lets_it() {
+    let (mut a, requests, _replies) = page_with_line();
+    assert!(holds(&mut a, b"['https://other.test/', 'https://notpage.test/', 'http://page.test/', 'https://169.254.1.1/'].every(u => { var x = new XMLHttpRequest(); x.open('GET', u, false); return failure(() => x.send()) === 'NetworkError'; })"));
+    let mut bare = page();
+    assert!(holds(&mut bare, WATCH));
+    assert!(holds(&mut bare, b"var x = new XMLHttpRequest(); x.open('GET', 'x', false); failure(() => x.send()) === 'NetworkError'"));
+    // Nothing was asked of the network.
+    let mut entry = [(requests % 256) as u8, 0, 0, 0, 1, 0, 0, 0];
+    assert!(requests < 256 && linux::poll(&mut entry, 1, 0) == 0);
+}
+
+// The network is told of what a page gives up, and a request that waits for room goes once what was given up has ended.
+#[test]
+#[unconfined]
+#[partial]
+fn a_page_cancels_what_it_gives_up_and_waits_for_the_room_that_leaves() {
+    let (mut a, requests, replies) = page_with_line();
+    assert!(holds(&mut a, b"var log = [], xs = []; for (let i = 0; i < 7; i++) { const x = new XMLHttpRequest(); x.open('GET', '/old' + i); x.send(); xs.push(x); } \
+        fetch('/new').then(r => r.text()).then(t => log.push(t)); true"));
+    assert!(turn(&mut a, 1).is_ok());
+    let mut buffer = [0u8; 16384];
+    let count = linux::read(requests, &mut buffer);
+    assert!(count > 0);
+    let Some(sent) = buffer.get(..count as usize) else { panic!("requests") };
+    assert!(contains(sent, b"/old6") && !contains(sent, b"/new"));
+    assert!(holds(&mut a, b"xs.forEach(x => x.abort()); true"));
+    let count = linux::read(requests, &mut buffer);
+    assert!(count > 0);
+    let Some(sent) = buffer.get(..count as usize) else { panic!("cancels") };
+    assert!(contains(sent, b"\"kind\":\"cancel\",\"id\":\"1\"") && contains(sent, b"\"kind\":\"cancel\",\"id\":\"7\"") && !contains(sent, b"/new"));
+    // None of the page's own exchanges is open, and it hears of the room all the same.
+    for id in [b'1', b'2', b'3', b'4', b'5', b'6', b'7'] {
+        answer(replies, &frame_of(b"reply", id, &[b"{\"ok\":false,\"error\":{\"code\":\"NETWORK_ERROR\",\"message\":\"\"}}"]));
+    }
+    answer_with(replies, b'8', b"aGk=");
+    for _ in 0..50 {
+        assert!(turn(&mut a, 5).is_ok());
+    }
+    assert!(holds(&mut a, b"log.join() === 'hi'") && !a.host.net.is_busy());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_page_makes_its_exchanges_over_its_line_while_script_waits_for_one() {
+    let (mut a, requests, replies) = page_with_line();
+    assert!(holds(&mut a, b"var got = []; fetch('one').then(r => r.text()).then(t => got.push('one ' + t)); fetch('two').then(r => r.text()).then(t => got.push('two ' + t)); fetch('/down').catch(e => got.push(e.name)); \
+        setTimeout(() => got.push('timer'), 1); got.length === 0"));
+    // The three are asked for at once, and the first turn of the page ends without an answer.
+    assert!(turn(&mut a, 20).is_ok());
+    let mut buffer = [0u8; 8192];
+    let count = linux::read(requests, &mut buffer);
+    assert!(count > 0);
+    let Some(sent) = buffer.get(..count as usize) else { panic!("requests") };
+    assert!(contains(sent, b"/dir/one") && contains(sent, b"/dir/two") && contains(sent, b"/down"));
+    // The answers to two of them come while script waits for a fourth.
+    answer_with(replies, b'2', b"dHdv");
+    answer(replies, &frame_of(b"reply", b'3', &[b"{\"ok\":false,\"error\":{\"code\":\"NETWORK_ERROR\",\"message\":\"\"}}"]));
+    answer_with(replies, b'4', b"aGk=");
+    assert!(holds(&mut a, b"var x = new XMLHttpRequest(); x.open('GET', 'x', false); x.send(); x.responseText === 'hi' && got.length === 0"));
+    answer_with(replies, b'1', b"b25l");
+    for _ in 0..1000 {
+        match turn(&mut a, 20) {
+            Ok(Step::Idle) => break,
+            Ok(_) => {}
+            Err(_) => panic!("the turn ends normally"),
+        }
+    }
+    assert!(holds(&mut a, b"got.length === 4 && ['one one', 'two two', 'TypeError', 'timer'].every(x => got.includes(x)) && got.indexOf('two two') < got.indexOf('one one')"));
+    assert!(!a.host.net.is_busy());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_response_that_is_not_believed_fails_alone() {
+    let (mut a, _requests, replies) = page_with_line();
+    answer(replies, &frame_of(b"reply", b'1', &[b"{\"ok\":true,\"streamed\":true,\"result\":{\"status\":1680,\"statusText\":\"\",\"url\":\"https://page.test/dir/x\",\"headers\":[]}}"]));
+    answer(replies, &frame_of(b"chunk", b'1', &[b"{\"sequence\":\"0\",\"bytes\":\"aGk=\",\"eof\":true}"]));
+    answer_with(replies, b'2', b"aGk=");
+    assert!(holds(&mut a, b"var x = new XMLHttpRequest(); x.open('GET', 'x', false); failure(() => x.send()) === 'NetworkError' && (x.open('GET', 'x', false), x.send(), x.responseText === 'hi')"));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_record_is_converted_as_it_is_read_and_a_request_has_no_window() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var seen = [], watched = record => new Proxy(record, { get(o, k) { if (typeof k === 'string') seen.push(k); return o[k]; } }); \
+        var fails = f => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }; \
+        fails(() => new Headers(watched({ a: '\\uffff', b: '1' }))) && seen.join() === 'a' && (seen = [], fails(() => new Headers(watched({ a: '1', '\\uffff': '2' })))) && seen.join() === 'a' \
+        && fails(() => new Request('/x', { window: 'w' })) && new Request('/x', { window: null }).url === 'https://page.test/x'"));
+}
+
+/// Gives each exchange its head, and its body only as `parts` says; the network fails after them unless `whole`.
+#[unconfined]
+#[partial]
+fn answer_in_parts(agent: &mut Agent<Window>, parts: &[&[u8]], whole: bool) {
+    for (id, _) in agent.host.net.take_exchanges() {
+        let mut headers = List::new();
+        headers.append(b"Content-Type", b"text/plain");
+        headers.append(b"Cache-Control", b"max-age=100");
+        assert!(net::takes_head(agent, id, 200, &[]));
+        // It came in no past of the page's clock, so the cache has it as fresh.
+        let now: u64 = 1 << 40;
+        let head = Outcome::Response { status: 200, status_text: b"OK".to_vec(), headers, body: Vec::new() };
+        assert!(net::head_received(agent, id, head, now, now).ok() == Some(true));
+        assert!(settle(agent) == 0);
+        for part in parts {
+            assert!(net::body_received(agent, id, part.to_vec()).is_ok());
+            assert!(settle(agent) == 0);
+        }
+        assert!(holds(agent, b"heads = log.length; true"));
+        assert!(net::body_finished(agent, id, whole).is_ok());
+        assert!(settle(agent) == 0);
+    }
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_response_comes_with_its_head_and_its_body_when_all_of_it_has() {
+    let source: &[u8] = b"var log = [], heads = 0; fetch('/slow').then(r => { log.push(r.status); var c = r.clone(); r.text().then(t => log.push(t), e => log.push(e.name)); \
+        c.arrayBuffer().then(b => log.push(b.byteLength), e => log.push(e.name)); log.push(r.bodyUsed); r.text().catch(e => log.push('again ' + e.name)); }); true";
+    let mut a = page();
+    assert!(holds(&mut a, source));
+    answer_in_parts(&mut a, &[b"ab", b"c"], true);
+    assert!(holds(&mut a, b"heads === 3 && log.join() === '200,true,again TypeError,abc,3'"));
+    // The cache has it whole.
+    assert!(holds(&mut a, b"log = []; fetch('/slow').then(r => r.text()).then(t => log.push(t)); true"));
+    assert!(settle(&mut a) == 0 && holds(&mut a, b"log.join() === 'abc'"));
+    // A body that the network cuts short is none: what reads it fails, and nothing is stored.
+    let mut b = page();
+    assert!(holds(&mut b, source));
+    answer_in_parts(&mut b, &[b"ab"], false);
+    assert!(holds(&mut b, b"heads === 3 && log.join() === '200,true,again TypeError,TypeError,TypeError'"));
+    assert!(holds(&mut b, b"fetch('/slow'); true") && settle(&mut b) == 1);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_request_tells_of_a_body_as_it_comes_and_never_the_same_twice() {
+    let source: &[u8] = b"var log = [], heads = 0, x = new XMLHttpRequest(); x.onreadystatechange = () => log.push(x.readyState + x.responseText); \
+        x.onprogress = e => log.push('p' + e.loaded); x.onload = () => log.push('load'); x.onerror = () => log.push('error'); x.open('GET', '/slow'); x.send(); true";
+    let mut a = page();
+    assert!(holds(&mut a, source));
+    answer_in_parts(&mut a, &[b"ab"], true);
+    assert!(holds(&mut a, b"log.join() === '1,2,3ab,p2,4ab,load'"));
+    let mut b = page();
+    assert!(holds(&mut b, source));
+    answer_in_parts(&mut b, &[b"ab"], false);
+    assert!(holds(&mut b, b"log.join() === '1,2,3ab,p2,4,error'"));
+}
+
+// What a server took once goes with each later request to it, though the head of the response that said so came before its body.
+#[test]
+#[unconfined]
+#[partial]
+fn credentials_that_a_server_took_go_with_the_next_request() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var log = [], heads = 0, x = new XMLHttpRequest(); x.open('GET', '/who', true, 'user', 'password'); x.onload = () => log.push(x.status + x.responseText); x.send(); true"));
+    assert!(step(&mut a).is_ok());
+    for (id, exchange) in a.host.net.take_exchanges() {
+        assert!(!exchange.headers.contains(b"Authorization"));
+        let mut headers = List::new();
+        headers.append(b"WWW-Authenticate", b"Basic realm=\"test\"");
+        assert!(net::received(&mut a, id, Outcome::Response { status: 401, status_text: Vec::new(), headers, body: Vec::new() }, 100, 100).is_ok());
+    }
+    answer_in_parts(&mut a, &[b"in"], true);
+    assert!(holds(&mut a, b"log.join() === '200in' && (fetch('/next'), true)"));
+    let next = a.host.net.take_exchanges();
+    assert!(next.len() == 1);
+    for (_, exchange) in next {
+        assert!(exchange.headers.get(b"Authorization") == Some(b"Basic dXNlcjpwYXNzd29yZA==".to_vec()));
+    }
+}
+
+/// Answers each exchange with this status, type and body.
+#[unconfined]
+#[partial]
+fn answer_as(agent: &mut Agent<Window>, status: u16, kind: &[u8], body: &[u8]) {
+    for (id, _) in agent.host.net.take_exchanges() {
+        let mut headers = List::new();
+        headers.append(b"Content-Type", kind);
+        assert!(net::received(agent, id, Outcome::Response { status, status_text: Vec::new(), headers, body: body.to_vec() }, 100, 100).is_ok());
+    }
+    assert!(settle(agent) == 0);
+}
+
+// Fetch §2.2.3: a null body status, and HEAD, have no body whatever the server sent: read, it is empty, and it is never used up.
+#[test]
+#[unconfined]
+#[partial]
+fn a_response_without_a_body_reads_as_empty() {
+    for (status, method) in [(204, b"GET".as_slice()), (205, b"POST"), (304, b"GET"), (200, b"HEAD")] {
+        let mut a = page();
+        let mut source = b"var got = []; fetch('/x', { method: '".to_vec();
+        source.extend_from_slice(method);
+        source.extend_from_slice(b"' }).then(async r => { got.push(await r.text(), (await r.arrayBuffer()).byteLength, r.bodyUsed) }); true");
+        assert!(holds(&mut a, &source));
+        answer_as(&mut a, status, b"text/plain", b"sent");
+        assert!(holds(&mut a, b"JSON.stringify(got) === '[\"\",0,false]'"));
+    }
+}
+
+// XHR §3.6.6, §3.6.10: the document of an HTML response asked for as one, its scripts not run; null for any other type, and an
+// InvalidStateError where the response type is neither.
+#[test]
+#[unconfined]
+#[partial]
+fn a_request_gives_an_html_response_as_a_document() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var ran = 0, x = new XMLHttpRequest(); x.open('GET', '/d/page.html'); x.responseType = 'document'; x.send(); x.responseXML === null && x.response === null"));
+    answer_as(&mut a, 200, b"text/html", b"<title>T</title><p id=p>\xc3\xa9<script>ran = 1; parent.ran = 1</script><a href=b>");
+    assert!(holds(&mut a, b"var d = x.responseXML; d instanceof Document && d === x.response && d === x.responseXML && d !== document && d.title === 'T' && d.getElementById('p').firstChild.data === '\\xe9' && ran === 0 \
+        && d.URL === 'https://page.test/d/page.html' && d.baseURI === d.URL && d.defaultView === null"));
+    for (kind, wish) in [(b"text/html".as_slice(), b"".as_slice()), (b"text/xml", b"document"), (b"text/plain", b"document")] {
+        let mut source = b"x = new XMLHttpRequest(); x.open('GET', '/e'); x.responseType = '".to_vec();
+        source.extend_from_slice(wish);
+        source.extend_from_slice(b"'; x.send(); true");
+        assert!(holds(&mut a, &source));
+        answer_as(&mut a, 200, kind, b"<x/>");
+        assert!(holds(&mut a, b"x.readyState === 4 && x.responseXML === null"));
+    }
+    assert!(holds(&mut a, b"x = new XMLHttpRequest(); x.open('GET', '/e'); x.responseType = 'json'; x.send(); try { x.responseXML; false } catch (e) { e.name === 'InvalidStateError' }"));
+}
+
+// window.stop(): what the page waits for from the network fails, in tasks; a request opened again meanwhile hears nothing of it.
+#[test]
+#[unconfined]
+#[partial]
+fn a_page_that_is_stopped_waits_for_nothing() {
+    let mut a = page();
+    assert!(holds(&mut a, b"var log = [], x = new XMLHttpRequest(), y = new XMLHttpRequest(); x.onerror = () => log.push('x'); y.onerror = y.onloadend = () => log.push('y'); x.open('GET', '/a'); x.send(); y.open('GET', '/b'); y.send(); \
+        fetch('/c').catch(e => log.push(e.name)); stop(); y.open('GET', '/d'); log.length === 0 && x.readyState === 1"));
+    assert!(settle(&mut a) == 0);
+    assert!(holds(&mut a, b"log.sort().join() === 'TypeError,x' && y.readyState === 1") && !a.host.net.is_busy());
+}
+
+// Fetch §4.4 step 3: a redirect status with no Location is the response, whatever the redirect mode follows.
+#[test]
+#[unconfined]
+#[partial]
+fn a_redirect_without_a_location_reaches_the_page_as_it_is() {
+    for status in [301, 302, 303, 307] {
+        let mut a = page();
+        assert!(holds(&mut a, b"var got = [], x = new XMLHttpRequest(); x.onload = () => got.push(x.status, x.responseText); x.open('GET', '/x'); x.send(); fetch('/y').then(async r => got.push(r.status, r.redirected, await r.text())); true"));
+        answer_as(&mut a, status, b"text/plain", b"here");
+        let mut source = b"got.length === 5 && got.filter(x => x === 'here').length === 2 && got.includes(false) && got.filter(x => x === ".to_vec();
+        for digit in [status / 100, status / 10 % 10, status % 10] {
+            source.push(b'0' + (digit % 10) as u8);
+        }
+        source.extend_from_slice(b").length === 2");
+        assert!(holds(&mut a, &source));
+    }
+}

@@ -1,0 +1,175 @@
+//! Subresource Integrity (deps.lock's `w3c-webappsec-subresource-integrity`): parsing integrity metadata, choosing
+//! the strongest of it, and checking a response's bytes against it (F08). A script or style sheet whose `integrity`
+//! attribute it fails is refused.
+
+use crate::base64;
+use crate::sha2::{self, Algorithm};
+use std::vec::Vec;
+
+/// One hash expression whose algorithm Flint knows: the algorithm, and the base64 value as written.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Metadata {
+    pub algorithm: Algorithm,
+    pub value: Vec<u16>,
+}
+
+const SPACE: u16 = 0x20;
+const QUESTION: u16 = 0x3f;
+const HYPHEN: u16 = 0x2d;
+
+/// The algorithm a token names, if its ASCII lowercase is one of the valid SRI hash algorithm tokens.
+fn algorithm(token: &[u16]) -> Option<Algorithm> {
+    if token.len() != 6 {
+        return None;
+    }
+    let mut lower: Vec<u8> = Vec::new();
+    for u in token.iter() {
+        let c = if *u >= 0x41 && *u <= 0x5a { *u + 0x20 } else { *u };
+        if c > 0x7f {
+            return None;
+        }
+        lower.push((c % 256) as u8);
+    }
+    if lower.as_slice() == b"sha256" {
+        Some(Algorithm::Sha256)
+    } else if lower.as_slice() == b"sha384" {
+        Some(Algorithm::Sha384)
+    } else if lower.as_slice() == b"sha512" {
+        Some(Algorithm::Sha512)
+    } else {
+        None
+    }
+}
+
+/// The index of an algorithm in the valid SRI hash algorithm token set: its strength.
+fn strength(a: Algorithm) -> u32 {
+    match a {
+        Algorithm::Sha256 => 0,
+        Algorithm::Sha384 => 1,
+        Algorithm::Sha512 => 2,
+    }
+}
+
+/// Whether the text is a base64-value of Content Security Policy's grammar (§2.3.1), which hash expressions have.
+fn is_hash_value(value: &[u16]) -> bool {
+    let mut padding = 0;
+    let mut any = false;
+    for &unit in value {
+        let digit = (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a) || (unit >= 0x30 && unit <= 0x39)
+            || unit == 0x2b || unit == 0x2f || unit == 0x2d || unit == 0x5f;
+        if unit == 0x3d && any && padding < 2 {
+            padding += 1;
+        } else if digit && padding == 0 {
+            any = true;
+        } else {
+            return false;
+        }
+    }
+    any
+}
+
+/// Where the first `delimiter` from `at` is, or `end`.
+fn find(units: &[u16], at: usize, end: usize, delimiter: u16) -> usize
+    requires { at ≤ end × end ≤ length units.now }
+    ensures { at ≤ result × result ≤ end }
+{
+    let mut p = at;
+    while p < end && units[p] != delimiter {
+        p += 1;
+    }
+    p
+}
+
+/// Parse metadata (§3.3.3): each item of `metadata` strictly split on spaces whose algorithm is a valid SRI hash
+/// algorithm token, with its value (what follows the first U+002D, before any U+003F options: a base64url value has others). An item
+/// that is no hash expression, its value not base64, says nothing.
+pub fn parse_metadata(metadata: &[u16]) -> Vec<Metadata> {
+    let mut result: Vec<Metadata> = Vec::new();
+    let end = metadata.len();
+    let mut start = 0;
+    while start <= end {
+        let item_end = find(metadata, start, end, SPACE);
+        // The item's expression, before any options.
+        let expression_end = find(metadata, start, item_end, QUESTION);
+        let algorithm_end = find(metadata, start, expression_end, HYPHEN);
+        let mut token: Vec<u16> = Vec::new();
+        for at in start..algorithm_end {
+            token.push(metadata[at]);
+        }
+        if let Some(a) = algorithm(&token) {
+            let mut value: Vec<u16> = Vec::new();
+            if algorithm_end < expression_end {
+                for at in algorithm_end + 1..expression_end {
+                    value.push(metadata[at]);
+                }
+            }
+            if is_hash_value(&value) {
+                result.push(Metadata { algorithm: a, value });
+            }
+        }
+        if item_end >= end {
+            break;
+        }
+        start = item_end + 1;
+    }
+    result
+}
+
+/// Get the strongest metadata (§3.3.4): the items whose algorithm is the strongest among `set`'s.
+pub fn strongest(set: &[Metadata]) -> Vec<Metadata> {
+    let mut best: u32 = 0;
+    for item in set.iter() {
+        if strength(item.algorithm) > best {
+            best = strength(item.algorithm);
+        }
+    }
+    let mut result: Vec<Metadata> = Vec::new();
+    for item in set.iter() {
+        if strength(item.algorithm) == best {
+            result.push(item.clone());
+        }
+    }
+    result
+}
+
+/// A base64 digit of a hash expression's value in base64's own alphabet: "-" is "+" and "_" is "/" in base64url's.
+fn plain_digit(unit: u16) -> u16 {
+    if unit == 0x2d { 0x2b } else if unit == 0x5f { 0x2f } else { unit }
+}
+
+/// `value` without the padding it ends with.
+fn unpadded(value: &[u16]) -> &[u16] {
+    let mut end: usize = 0;
+    for i in 0..value.len() {
+        if value[i] != 0x3d {
+            end = i.saturating_add(1);
+        }
+    }
+    value.get(..end).unwrap_or(value)
+}
+
+/// Do `bytes` match `metadata_list` (§3.3.5): true if it has no metadata Flint knows, or if the digest of `bytes` by the
+/// strongest algorithm it names is one of that algorithm's values. A value may be base64url and may lack its padding: the
+/// grammar it has from Content Security Policy allows both, and that the digest is the same is what web-platform-tests'
+/// fetch/api/basic/integrity.sub.any.js holds, where the pinned text compares the base64 as it is written.
+pub fn matches(bytes: &[u8], metadata_list: &[u16]) -> bool {
+    let parsed = parse_metadata(metadata_list);
+    if parsed.len() == 0 {
+        return true;
+    }
+    let chosen = strongest(&parsed);
+    for item in chosen.iter() {
+        let mut actual: Vec<u16> = Vec::new();
+        for &digit in &base64::encode(&sha2::digest(item.algorithm, bytes)) {
+            actual.push(digit as u16);
+        }
+        let mut given: Vec<u16> = Vec::new();
+        for &unit in unpadded(&item.value) {
+            given.push(plain_digit(unit));
+        }
+        if unpadded(&actual) == given.as_slice() {
+            return true;
+        }
+    }
+    false
+}

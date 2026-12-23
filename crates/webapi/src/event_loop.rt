@@ -1,0 +1,347 @@
+//! The event loop's scheduling (deps.lock's `whatwg-html`, §8.1.7 and §8.6–8.11): the queued tasks, setTimeout and
+//! setInterval's timers, and requestAnimationFrame's callbacks, as data that the page's host drives. The host reads
+//! its monotonic clock, asks `next` what to run, runs it with a microtask checkpoint, and waits when nothing is due.
+//!
+//! What became runnable first runs first, whichever kind it is, so neither a timer that sets itself again nor a
+//! stream of network tasks can hold the others back (F06: jobs run fairly). Times are microseconds of the
+//! monotonic clock.
+
+use js::module::Referrer;
+use js::value::Value;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+/// The timers a page may have pending (docs/specification.md §11).
+pub const MAX_TIMERS: usize = 256;
+
+/// The time between two rendering opportunities: 60 a second.
+pub const FRAME: u64 = 16_667;
+
+/// The resolution of the times script reads in a page that is not cross-origin isolated (High Resolution Time,
+/// "coarsen time").
+pub const RESOLUTION: u64 = 100;
+
+/// The nesting level beyond which a timer waits at least `CLAMPED` milliseconds (§8.6, "timer initialization steps").
+const NESTED: u32 = 5;
+const CLAMPED: u64 = 4;
+
+/// Why the loop takes no more of what it was given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimit;
+
+/// What a timer runs: a function with its arguments, or the string of a script.
+#[derive(Clone, Drop)]
+pub struct Handler {
+    pub callback: Value,
+    pub arguments: Vec<Value>,
+    /// The script or module that set the timer: what a string imports goes by its address and its fetch options (HTML §8.6).
+    pub script: Referrer,
+}
+
+#[derive(Drop)]
+struct Timer {
+    handle: i32,
+    handler: Handler,
+    /// The timeout script gave, in milliseconds.
+    timeout: u64,
+    repeat: bool,
+    level: u32,
+    due: u64,
+    /// The timer's place among everything the loop was given.
+    order: u64,
+    /// Its task is running: it is not due again until `finish_timer`.
+    running: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    /// The host's number for what the task does.
+    id: u64,
+    queued: u64,
+    order: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FrameCallback {
+    handle: u32,
+    callback: Value,
+}
+
+/// What the host does next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Run the queued task of this number, which is out of its queue.
+    Task(u64),
+    /// Run the timer of this handle: `start_timer`, its handler, a microtask checkpoint, `finish_timer`.
+    Timer(i32),
+    /// Update the rendering: `begin_frame`, then each callback it names.
+    Frame,
+    /// Nothing is due before this time.
+    Wait(u64),
+    /// Nothing is due until the host queues a task.
+    Idle,
+}
+
+#[derive(Drop)]
+pub struct EventLoop {
+    tasks: VecDeque<Task>,
+    timers: Vec<Timer>,
+    frames: Vec<FrameCallback>,
+    /// When the next rendering opportunity is.
+    next_frame: u64,
+    last_timer: i32,
+    last_frame: u32,
+    order: u64,
+    /// The nesting level of the timer whose task is running, 0 in any other task.
+    level: u32,
+}
+
+/// Whether what became runnable at `a` comes before what did at `b`; of two at one time, the one given first.
+fn before(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+impl EventLoop {
+    pub fn new() -> EventLoop {
+        EventLoop {
+            tasks: VecDeque::new(),
+            timers: Vec::new(),
+            frames: Vec::new(),
+            next_frame: 0,
+            last_timer: 0,
+            last_frame: 0,
+            order: 0,
+            level: 0,
+        }
+    }
+
+    /// Leaves the running timer's nesting level for as long as microtasks run (HTML §8.1.7.3 step 4: no task is running then): what
+    /// `resume` takes.
+    pub fn suspend(&mut self) -> u32 {
+        let level = self.level;
+        self.level = 0;
+        level
+    }
+
+    pub fn resume(&mut self, level: u32) {
+        self.level = level;
+    }
+
+    fn next_order(&mut self) -> u64 {
+        let order = self.order;
+        self.order = order.saturating_add(1);
+        order
+    }
+
+    /// Queues the host's task `id` at the time `now`.
+    pub fn queue(&mut self, id: u64, now: u64) {
+        let order = self.next_order();
+        self.tasks.push_back(Task { id, queued: now, order });
+    }
+
+    /// setTimeout, or setInterval when `repeat`: the timer's handle. A negative timeout is 0.
+    pub fn set_timer(&mut self, handler: Handler, timeout: i32, repeat: bool, now: u64) -> Result<i32, ResourceLimit> {
+        if self.timers.len() >= MAX_TIMERS || self.last_timer == i32::MAX {
+            return Err(ResourceLimit);
+        }
+        let handle = self.last_timer + 1;
+        self.last_timer = handle;
+        let timeout = if timeout < 0 { 0 } else { timeout as u64 };
+        let (due, level) = self.schedule(timeout, now);
+        let order = self.next_order();
+        self.timers.push(Timer { handle, handler, timeout, repeat, level, due, order, running: false });
+        Ok(handle)
+    }
+
+    /// When a timer set now is due, and its nesting level: one more than that of the task that sets it. The levels
+    /// past the clamp's all act alike, so they are not told apart.
+    fn schedule(&self, timeout: u64, now: u64) -> (u64, u32) {
+        let wait = if self.level > NESTED && timeout < CLAMPED { CLAMPED } else { timeout };
+        let level = if self.level > NESTED { self.level } else { self.level + 1 };
+        (now.saturating_add(wait.saturating_mul(1000)), level)
+    }
+
+    /// The index of the timer of `handle`.
+    fn timer_index(&self, handle: i32) -> Option<usize> {
+        let count = self.timers.len();
+        let mut i = 0;
+        while i < count {
+            if let Some(timer) = self.timers.get(i) {
+                if timer.handle == handle {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// clearTimeout and clearInterval, which are one method: a handle that names no timer is ignored.
+    pub fn clear_timer(&mut self, handle: i32) {
+        if let Some(i) = self.timer_index(handle) {
+            if i < self.timers.len() {
+                self.timers.remove(i);
+            }
+        }
+    }
+
+    /// Starts the task of the timer of `handle`: what it runs, or `None` if the timer was cleared.
+    pub fn start_timer(&mut self, handle: i32) -> Option<Handler> {
+        let i = self.timer_index(handle)?;
+        let timer = self.timers.get_mut(i)?;
+        timer.running = true;
+        self.level = timer.level;
+        Some(timer.handler.clone())
+    }
+
+    /// Ends the task of the timer of `handle`, however its handler completed: an interval that its handler did not
+    /// clear is set again from now, and a timeout is gone.
+    pub fn finish_timer(&mut self, handle: i32, now: u64) {
+        if let Some(i) = self.timer_index(handle) {
+            let (repeat, timeout) = match self.timers.get(i) {
+                Some(timer) => (timer.repeat, timer.timeout),
+                None => (false, 0),
+            };
+            if repeat {
+                let (due, level) = self.schedule(timeout, now);
+                let order = self.next_order();
+                if let Some(timer) = self.timers.get_mut(i) {
+                    timer.due = due;
+                    timer.level = level;
+                    timer.order = order;
+                    timer.running = false;
+                }
+            } else {
+                self.clear_timer(handle);
+            }
+        }
+        self.level = 0;
+    }
+
+    /// requestAnimationFrame: the callback's handle.
+    pub fn request_frame(&mut self, callback: Value) -> Result<u32, ResourceLimit> {
+        if self.last_frame == u32::MAX {
+            return Err(ResourceLimit);
+        }
+        let handle = self.last_frame + 1;
+        self.last_frame = handle;
+        self.frames.push(FrameCallback { handle, callback });
+        Ok(handle)
+    }
+
+    /// The index of the animation frame callback of `handle`.
+    fn frame_index(&self, handle: u32) -> Option<usize> {
+        let count = self.frames.len();
+        let mut i = 0;
+        while i < count {
+            if let Some(frame) = self.frames.get(i) {
+                if frame.handle == handle {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Takes the animation frame callback of `handle` out of the map: `None` if it was cancelled. This is
+    /// cancelAnimationFrame too.
+    pub fn take_frame(&mut self, handle: u32) -> Option<Value> {
+        let i = self.frame_index(handle)?;
+        if i < self.frames.len() {
+            Some(self.frames.remove(i).callback)
+        } else {
+            None
+        }
+    }
+
+    /// Starts a frame at `now` (§8.11 "run the animation frame callbacks"): the handles to run, in order, each taken
+    /// with `take_frame` when its turn comes. A callback requested meanwhile waits for the next frame.
+    pub fn begin_frame(&mut self, now: u64) -> Vec<u32> {
+        self.next_frame = now.saturating_add(FRAME - now % FRAME);
+        let mut handles: Vec<u32> = Vec::new();
+        for frame in &self.frames {
+            handles.push(frame.handle);
+        }
+        handles
+    }
+
+    /// What to run at `now`: of what is due, what became due first. A queued task it names is out of the queue.
+    pub fn next(&mut self, now: u64) -> Next {
+        // The timer that is due first, due or not.
+        let mut first: Option<(u64, u64)> = None;
+        let mut handle = 0;
+        for timer in &self.timers {
+            if !timer.running {
+                let at = (timer.due, timer.order);
+                let sooner = match first {
+                    Some(f) => before(at, f),
+                    None => true,
+                };
+                if sooner {
+                    first = Some(at);
+                    handle = timer.handle;
+                }
+            }
+        }
+        // A frame comes after what became due at the same time.
+        let frame = if self.frames.len() > 0 { Some((self.next_frame, u64::MAX)) } else { None };
+        let task = match self.tasks.front() {
+            Some(task) => Some((task.queued, task.order)),
+            None => None,
+        };
+        let mut chosen = Next::Idle;
+        let mut soonest: Option<(u64, u64)> = None;
+        if let Some(at) = first {
+            soonest = Some(at);
+            chosen = Next::Timer(handle);
+        }
+        if let Some(at) = frame {
+            let sooner = match soonest {
+                Some(s) => before(at, s),
+                None => true,
+            };
+            if sooner {
+                soonest = Some(at);
+                chosen = Next::Frame;
+            }
+        }
+        // A queued task is due whatever time it was queued at.
+        if let Some(at) = task {
+            let runs = match soonest {
+                Some(s) => before(at, s) || s.0 > now,
+                None => true,
+            };
+            if runs {
+                return match self.tasks.pop_front() {
+                    Some(task) => Next::Task(task.id),
+                    None => Next::Idle,
+                };
+            }
+        }
+        match soonest {
+            Some(at) => if at.0 > now { Next::Wait(at.0) } else { chosen },
+            None => Next::Idle,
+        }
+    }
+
+    /// The values the loop holds, which the collector keeps.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for timer in &self.timers {
+            out.push(timer.handler.callback);
+            for &argument in &timer.handler.arguments {
+                out.push(argument);
+            }
+        }
+        for frame in &self.frames {
+            out.push(frame.callback);
+        }
+    }
+}
+
+/// The time script reads at `now` in a page whose time origin is `origin` (performance.now and an animation frame's
+/// timestamp), in microseconds, coarsened to `RESOLUTION`.
+pub fn relative_time(now: u64, origin: u64) -> u64 {
+    let coarse = now - now % RESOLUTION;
+    coarse.saturating_sub(origin - origin % RESOLUTION)
+}

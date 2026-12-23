@@ -1,0 +1,1134 @@
+//! Content Security Policy Level 3 (deps.lock's `w3c-webappsec-csp`): parsing policies, and the checks F08 names:
+//! the fetch directives (`default-src`, `script-src`, `script-src-elem`, `script-src-attr`, `style-src`,
+//! `style-src-elem`, `style-src-attr`, `img-src`, `font-src`, `connect-src`, and the others a policy may name) on a
+//! request before it is made and on its response, the inline checks of scripts, styles, event handlers and
+//! `javascript:` URLs with their nonces and hashes, string compilation (`eval`), `base-uri` and `form-action`.
+//!
+//! Each check returns what it found: whether the thing is blocked, and which policy's directive it violated, so
+//! that the caller reports the violation. Report-only policies are checked and reported but block nothing.
+
+use crate::base64;
+use crate::text;
+use crate::sha2::{self, Algorithm};
+use crate::sri;
+use crate::origin::{host_text, Origin};
+use crate::request::Destination;
+use policy::host::Host;
+use policy::percent;
+use policy::url::{self, Url};
+use std::vec::Vec;
+
+/// A policy's disposition (§2.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    Enforce,
+    Report,
+}
+
+/// Where a policy came from (§2.2, its "source").
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Header,
+    Meta,
+}
+
+/// A directive (§2.3): its name in ASCII lowercase, and its value split on ASCII whitespace.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Directive {
+    pub name: Vec<u8>,
+    pub value: Vec<Vec<u8>>,
+}
+
+/// A policy (§2.2).
+#[derive(Clone, Drop)]
+pub struct Policy {
+    pub directives: Vec<Directive>,
+    pub disposition: Disposition,
+    pub delivery: Delivery,
+}
+
+/// A CSP list (§2.2): the policies a document or global has, and the origin `'self'` stands for.
+#[derive(Clone, Drop)]
+pub struct List {
+    pub policies: Vec<Policy>,
+    pub self_origin: Origin,
+}
+
+/// What the checks read of a request: its current URL, destination, cryptographic nonce and integrity metadata,
+/// whether the parser inserted its element, and how many redirects it has followed.
+#[derive(Clone, Drop)]
+pub struct Request {
+    pub url: Url,
+    pub destination: Destination,
+    pub nonce: Vec<u16>,
+    pub integrity: Vec<u16>,
+    pub parser_inserted: bool,
+    pub redirect_count: u32,
+}
+
+/// The kinds of inline behaviour (§4.2.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Inline {
+    Script,
+    ScriptAttribute,
+    Style,
+    StyleAttribute,
+    Navigation,
+}
+
+/// What the inline checks read of an element: its `nonce` attribute, whether it is nonceable (`is_nonceable`), and
+/// whether the parser inserted it.
+#[derive(Clone, Drop)]
+pub struct Element {
+    pub nonce: Option<Vec<u16>>,
+    pub nonceable: bool,
+    pub parser_inserted: bool,
+}
+
+/// A violation found: the index of the policy in its list, and the name of the directive it violated (for an
+/// inline or eval check, the effective directive's).
+#[derive(Clone, Drop)]
+pub struct Violation {
+    pub policy: usize,
+    pub directive: Vec<u8>,
+}
+
+/// The outcome of a check over a CSP list: whether it blocks, and every violation to report.
+#[derive(Clone, Drop)]
+pub struct Verdict {
+    pub blocked: bool,
+    pub violations: Vec<Violation>,
+}
+
+impl Verdict {
+    fn allowed() -> Verdict {
+        Verdict { blocked: false, violations: Vec::new() }
+    }
+
+    fn add(&mut self, list: &List, policy: usize, directive: &[u8]) {
+        let mut name: Vec<u8> = Vec::new();
+        name.extend_from_slice(directive);
+        self.violations.push(Violation { policy, directive: name });
+        if policy < list.policies.len() && list.policies[policy].disposition == Disposition::Enforce {
+            self.blocked = true;
+        }
+    }
+}
+
+// --- Text ----------------------------------------------------------------------------------------------------------
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+/// ASCII case-insensitive equality.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_ascii_whitespace(u: u16) -> bool {
+    u == 0x09 || u == 0x0a || u == 0x0c || u == 0x0d || u == 0x20
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+// --- Parsing -------------------------------------------------------------------------------------------------------
+
+/// Parse a serialized CSP (§2.2.1), given as UTF-16 units (a header's bytes isomorphic decoded, or a `meta`
+/// element's content). A policy delivered by `meta` loses its `report-uri`, `frame-ancestors` and `sandbox`
+/// directives, as HTML's `http-equiv` processing says.
+pub fn parse(serialized: &[u16], delivery: Delivery, disposition: Disposition) -> Policy {
+    let mut policy = Policy { directives: Vec::new(), disposition, delivery };
+    // The tokens between semicolons.
+    let mut tokens: Vec<Vec<u16>> = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    for u in serialized.iter() {
+        if *u == 0x3b {
+            tokens.push(current);
+            current = Vec::new();
+        } else {
+            current.push(*u);
+        }
+    }
+    tokens.push(current);
+    for token in tokens.iter() {
+        // Its words: the directive's name and its value, split on ASCII whitespace.
+        let mut words: Vec<Vec<u8>> = Vec::new();
+        let mut word: Vec<u8> = Vec::new();
+        let mut ascii = true;
+        for u in token.iter() {
+            if *u > 0x7f {
+                ascii = false;
+            } else if is_ascii_whitespace(*u) {
+                if word.len() > 0 {
+                    words.push(word);
+                    word = Vec::new();
+                }
+            } else {
+                word.push((*u % 128) as u8);
+            }
+        }
+        if word.len() > 0 {
+            words.push(word);
+        }
+        if !ascii || words.len() == 0 {
+            continue;
+        }
+        let mut name: Vec<u8> = Vec::new();
+        for b in words[0].iter() {
+            name.push(lower(*b));
+        }
+        let mut known = false;
+        for d in policy.directives.iter() {
+            if d.name == name {
+                known = true;
+            }
+        }
+        if known {
+            continue;
+        }
+        if delivery == Delivery::Meta
+            && (name.as_slice() == b"report-uri" || name.as_slice() == b"frame-ancestors" || name.as_slice() == b"sandbox")
+        {
+            continue;
+        }
+        let mut value: Vec<Vec<u8>> = Vec::new();
+        for i in 1..words.len() {
+            value.push(words[i].clone());
+        }
+        policy.directives.push(Directive { name, value });
+    }
+    policy
+}
+
+/// The directives that change what a document may run, which Flint does not implement: a document an enforced
+/// policy gives one of is refused (F08), rather than run with the directive ignored.
+const UNIMPLEMENTED: [&[u8]; 3] = [b"sandbox", b"require-trusted-types-for", b"trusted-types"];
+
+/// The first directive of an enforced `policy` that Flint does not implement and that would change what the
+/// document may run, if it has one.
+pub fn unimplemented(policy: &Policy) -> Option<Vec<u8>> {
+    if policy.disposition != Disposition::Enforce {
+        return None;
+    }
+    for d in policy.directives.iter() {
+        for name in UNIMPLEMENTED.iter() {
+            if d.name.as_slice() == *name {
+                return Some(d.name.clone());
+            }
+        }
+    }
+    None
+}
+
+impl Policy {
+    /// The policy as text (§2.2): its directives, in their order.
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for directive in &self.directives {
+            if out.len() > 0 {
+                out.extend_from_slice(b"; ");
+            }
+            out.extend_from_slice(&directive.name);
+            for value in &directive.value {
+                out.push(b' ');
+                out.extend_from_slice(value);
+            }
+        }
+        out
+    }
+
+    /// The directive named `name`, if the policy has one.
+    pub fn directive(&self, name: &[u8]) -> Option<&Directive> {
+        for d in self.directives.iter() {
+            if d.name.as_slice() == name {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn has(&self, name: &[u8]) -> bool {
+        self.directive(name).is_some()
+    }
+}
+
+// --- Source expressions --------------------------------------------------------------------------------------------
+
+/// Whether `s` is a base64-value: one or more of ALPHA, DIGIT, "+", "/", "-" and "_", then at most two "=".
+fn is_base64_value(s: &[u8]) -> bool {
+    let mut body = false;
+    // Whether one "=", and whether two, have been read.
+    let mut padded = false;
+    let mut padded_twice = false;
+    for b in s.iter() {
+        let c = *b;
+        if c == b'=' {
+            if padded_twice {
+                return false;
+            }
+            if padded {
+                padded_twice = true;
+            }
+            padded = true;
+        } else if !padded && (is_alpha(c) || is_digit(c) || c == b'+' || c == b'/' || c == b'-' || c == b'_') {
+            body = true;
+        } else {
+            return false;
+        }
+    }
+    body
+}
+
+/// The base64-value of a nonce-source expression, `'nonce-VALUE'`.
+fn nonce_value(expression: &[u8]) -> Option<Vec<u8>> {
+    let prefix = b"'nonce-";
+    if expression.len() < prefix.len() + 2 || expression[expression.len() - 1] != b'\'' {
+        return None;
+    }
+    if !same(&expression[0..prefix.len()], prefix) {
+        return None;
+    }
+    let value = &expression[prefix.len()..expression.len() - 1];
+    if !is_base64_value(value) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(value);
+    Some(out)
+}
+
+/// The algorithm and base64-value of a hash-source expression, `'ALGORITHM-VALUE'`.
+fn hash_value(expression: &[u8]) -> Option<(Algorithm, Vec<u8>)> {
+    // "'" + six letters + "-" + at least one character + "'".
+    if expression.len() < 10 || expression[0] != b'\'' || expression[expression.len() - 1] != b'\'' || expression[7] != b'-' {
+        return None;
+    }
+    let name = &expression[1..7];
+    let algorithm = if same(name, b"sha256") {
+        Algorithm::Sha256
+    } else if same(name, b"sha384") {
+        Algorithm::Sha384
+    } else if same(name, b"sha512") {
+        Algorithm::Sha512
+    } else {
+        return None;
+    };
+    let value = &expression[8..expression.len() - 1];
+    if !is_base64_value(value) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(value);
+    Some((algorithm, out))
+}
+
+/// A host-source expression's parts.
+#[derive(Clone, Drop)]
+struct HostSource {
+    scheme: Option<Vec<u8>>,
+    host: Vec<u8>,
+    port: Option<Vec<u8>>,
+    path: Vec<u8>,
+}
+
+/// What a source expression is, of the kinds URLs are matched against.
+#[derive(Clone, Drop)]
+enum Expression {
+    Star,
+    Scheme(Vec<u8>),
+    Host(HostSource),
+    SelfKeyword,
+    Other,
+}
+
+/// Whether `s` is a scheme (RFC 3986 §3.1): ALPHA, then ALPHA, DIGIT, "+", "-" or ".".
+fn is_scheme(s: &[u8]) -> bool {
+    if s.len() == 0 || !is_alpha(s[0]) {
+        return false;
+    }
+    for b in s.iter() {
+        let c = *b;
+        if !(is_alpha(c) || is_digit(c) || c == b'+' || c == b'-' || c == b'.') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `s` is a host-part: "*", or an optional "*." then labels of ALPHA, DIGIT and "-" joined by ".", with an
+/// optional final ".".
+fn is_host_part(s: &[u8]) -> bool {
+    if s == b"*" {
+        return true;
+    }
+    let start = if s.len() >= 2 && s[0] == b'*' && s[1] == b'.' { 2 } else { 0 };
+    // Whether the label being read has a character, and whether a label has ended.
+    let mut in_label = false;
+    let mut ended = false;
+    for i in start..s.len() {
+        let c = s[i];
+        if c == b'.' {
+            if !in_label {
+                // An empty label is allowed only as the final ".".
+                return i + 1 == s.len() && ended;
+            }
+            ended = true;
+            in_label = false;
+        } else if is_alpha(c) || is_digit(c) || c == b'-' {
+            in_label = true;
+        } else {
+            return false;
+        }
+    }
+    in_label || ended
+}
+
+/// Whether `c` may stand in a path-part: a pchar (RFC 3986 §3.3: unreserved, a percent sign, sub-delims but ";"
+/// and ",", ":" or "@") or "/".
+fn is_path_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == b'-' || c == b'.' || c == b'_' || c == b'~' || c == b'%' || c == b'!'
+        || c == b'$' || c == b'&' || c == b'\'' || c == b'(' || c == b')' || c == b'*' || c == b'+' || c == b'='
+        || c == b':' || c == b'@' || c == b'/'
+}
+
+fn copy(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(s);
+    out
+}
+
+/// Where the first `c` in `s` is, if anywhere.
+fn index_of(s: &[u8], c: u8) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Some i → i < length s.now }
+{
+    for i in 0..s.len() {
+        if s[i] == c {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Where the first `a` or `b` in `s` is, or its length.
+fn first_of(s: &[u8], a: u8, b: u8) -> usize
+    ensures { result ≤ length s.now }
+{
+    for i in 0..s.len() {
+        if s[i] == a || s[i] == b {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The kind of a source expression (§2.3.1).
+fn classify(expression: &[u8]) -> Expression {
+    if expression == b"*" {
+        return Expression::Star;
+    }
+    if same(expression, b"'self'") {
+        return Expression::SelfKeyword;
+    }
+    if expression.len() == 0 || expression[0] == b'\'' {
+        return Expression::Other;
+    }
+    // scheme-source: a scheme and ":".
+    if expression[expression.len() - 1] == b':' && is_scheme(&expression[0..expression.len() - 1]) {
+        return Expression::Scheme(copy(&expression[0..expression.len() - 1]));
+    }
+    // host-source: [scheme "://"] host-part [":" port-part] [path-part]. A scheme-part ends at the first ":" or
+    // "/", which must start "://".
+    let first = first_of(expression, b':', b'/');
+    let has_scheme = first + 3 <= expression.len() && expression[first] == b':' && expression[first + 1] == b'/'
+        && expression[first + 2] == b'/';
+    let mut scheme: Option<Vec<u8>> = None;
+    let mut rest: &[u8] = expression;
+    if has_scheme {
+        if !is_scheme(&expression[0..first]) {
+            return Expression::Other;
+        }
+        scheme = Some(copy(&expression[0..first]));
+        rest = &expression[first + 3..];
+    }
+    let path_start = match index_of(rest, b'/') {
+        Some(p) => p,
+        None => rest.len(),
+    };
+    let authority = &rest[0..path_start];
+    let path = &rest[path_start..];
+    let (host, port) = match index_of(authority, b':') {
+        Some(colon) => (&authority[0..colon], Some(&authority[colon + 1..])),
+        None => (authority, None),
+    };
+    if !is_host_part(host) {
+        return Expression::Other;
+    }
+    let port_text = match port {
+        Some(p) => {
+            let mut digits = p.len() > 0;
+            for b in p.iter() {
+                if !is_digit(*b) {
+                    digits = false;
+                }
+            }
+            if !(p == b"*" || digits) {
+                return Expression::Other;
+            }
+            Some(copy(p))
+        }
+        None => None,
+    };
+    for b in path.iter() {
+        if !is_path_char(*b) {
+            return Expression::Other;
+        }
+    }
+    Expression::Host(HostSource { scheme, host: copy(host), port: port_text, path: copy(path) })
+}
+
+// --- URL matching (§6.7.2) -----------------------------------------------------------------------------------------
+
+/// `scheme-part` matching (§6.7.2.7).
+fn scheme_part_match(a: &[u8], b: &[u8]) -> bool {
+    same(a, b) || (same(a, b"http") && same(b, b"https"))
+        || (same(a, b"ws") && (same(b, b"wss") || same(b, b"http") || same(b, b"https")))
+        || (same(a, b"wss") && same(b, b"https"))
+}
+
+/// `host-part` matching (§6.7.2.8).
+fn host_part_match(pattern: &[u8], host: &Option<Host>) -> bool {
+    let Some(Host::Domain(name)) = host else { return false };
+    if pattern == b"*" {
+        return true;
+    }
+    if pattern.len() >= 2 && pattern[0] == b'*' && pattern[1] == b'.' {
+        // The pattern without its "*", lowercased, must end the host.
+        let remaining = &pattern[1..];
+        if name.len() < remaining.len() {
+            return false;
+        }
+        return same(&name[name.len() - remaining.len()..], remaining);
+    }
+    same(pattern, name)
+}
+
+/// `port-part` matching (§6.7.2.9).
+fn port_part_match(input: &Option<Vec<u8>>, url: &Url) -> bool {
+    let wanted: Option<u32> = match input {
+        None => None,
+        Some(p) => {
+            if p.as_slice() == b"*" {
+                return true;
+            }
+            let mut n: u32 = 0;
+            for b in p.iter() {
+                // A number above any port matches none; it stops growing past 65536.
+                if n <= 65536 && *b >= b'0' && *b <= b'9' {
+                    n = n * 10 + (*b - b'0') as u32;
+                }
+            }
+            Some(n)
+        }
+    };
+    let port: Option<u32> = match url.port {
+        Some(p) => Some(p as u32),
+        None => None,
+    };
+    if wanted == port {
+        return true;
+    }
+    if url.port.is_none() {
+        let default: Option<u32> = match url::default_port(url.scheme.as_slice()) {
+            Some(p) => Some(p as u32),
+            None => None,
+        };
+        if wanted == default {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly split `s` on "/".
+fn segments(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    for b in s.iter() {
+        if *b == b'/' {
+            out.push(current);
+            current = Vec::new();
+        } else {
+            current.push(*b);
+        }
+    }
+    out.push(current);
+    out
+}
+
+/// `path-part` matching (§6.7.2.10).
+fn path_part_match(a: &[u8], b: &[u8]) -> bool {
+    if a.len() == 0 {
+        return true;
+    }
+    if a == b"/" && b.len() == 0 {
+        return true;
+    }
+    let exact = a[a.len() - 1] != b'/';
+    let mut list_a = segments(a);
+    let list_b = segments(b);
+    if list_a.len() > list_b.len() {
+        return false;
+    }
+    if exact && list_a.len() != list_b.len() {
+        return false;
+    }
+    if !exact {
+        list_a.pop();
+    }
+    for i in 0..list_a.len() {
+        if i >= list_b.len() || percent::decode(&list_a[i]) != percent::decode(&list_b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Does `url` match `expression` in `origin` with `redirect_count` (§6.7.2.6).
+fn url_matches_expression(url: &Url, expression: &[u8], origin: &Origin, redirect_count: u32) -> bool {
+    let scheme = url.scheme.as_slice();
+    let http = scheme == b"http" || scheme == b"https";
+    match classify(expression) {
+        Expression::Star => http || (origin.tuple && origin.scheme.as_slice() == scheme),
+        Expression::Scheme(s) => scheme_part_match(&s, scheme),
+        Expression::Host(h) => {
+            if let Some(s) = &h.scheme {
+                if !scheme_part_match(s, scheme) {
+                    return false;
+                }
+            }
+            if url.host.is_none() {
+                return false;
+            }
+            if h.scheme.is_none() && !(origin.tuple && scheme_part_match(&origin.scheme, scheme)) {
+                return false;
+            }
+            if !host_part_match(&h.host, &url.host) {
+                return false;
+            }
+            if !port_part_match(&h.port, url) {
+                return false;
+            }
+            if h.path.len() > 0 && redirect_count == 0 && !path_part_match(&h.path, url.path.as_slice()) {
+                return false;
+            }
+            true
+        }
+        Expression::SelfKeyword => {
+            if scheme == b"blob" {
+                return false;
+            }
+            let theirs = Origin::of(url);
+            if origin.same(&theirs) {
+                return true;
+            }
+            let secure = scheme == b"https" || scheme == b"wss";
+            let plain = origin.scheme.as_slice() == b"http" && (scheme == b"http" || scheme == b"ws");
+            origin.tuple && host_text(&origin.host) == host_text(&url.host) && origin.port == url.port && (secure || plain)
+        }
+        Expression::Other => false,
+    }
+}
+
+/// Does `url` match `list` in `origin` with `redirect_count` (§6.7.2.5).
+pub fn url_matches(url: &Url, list: &[Vec<u8>], origin: &Origin, redirect_count: u32) -> bool {
+    if list.len() == 0 {
+        return false;
+    }
+    if list.len() == 1 && same(&list[0], b"'none'") {
+        return false;
+    }
+    for expression in list.iter() {
+        if url_matches_expression(url, expression, origin, redirect_count) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does `nonce` match `list` (§6.7.2.2).
+fn nonce_matches(nonce: &[u16], list: &[Vec<u8>]) -> bool {
+    if nonce.len() == 0 {
+        return false;
+    }
+    for expression in list.iter() {
+        if let Some(value) = nonce_value(expression) {
+            if value.len() == nonce.len() {
+                let mut equal = true;
+                for i in 0..value.len() {
+                    if value[i] as u16 != nonce[i] {
+                        equal = false;
+                    }
+                }
+                if equal {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does `integrity` match `list` (§6.7.2.3): every item of the integrity metadata is one of the list's hash-sources.
+fn integrity_matches(integrity: &[u16], list: &[Vec<u8>]) -> bool {
+    let mut hashes: Vec<(Algorithm, Vec<u8>)> = Vec::new();
+    for expression in list.iter() {
+        if let Some(h) = hash_value(expression) {
+            hashes.push(h);
+        }
+    }
+    if hashes.len() == 0 {
+        return false;
+    }
+    let sources = sri::parse_metadata(integrity);
+    if sources.len() == 0 {
+        return false;
+    }
+    for source in sources.iter() {
+        let mut found = false;
+        for (algorithm, value) in hashes.iter() {
+            if *algorithm == source.algorithm && value.len() == source.value.len() {
+                let mut equal = true;
+                for i in 0..value.len() {
+                    if value[i] as u16 != source.value[i] {
+                        equal = false;
+                    }
+                }
+                if equal {
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_keyword(list: &[Vec<u8>], keyword: &[u8]) -> bool {
+    for expression in list.iter() {
+        if same(expression, keyword) {
+            return true;
+        }
+    }
+    false
+}
+
+// --- Directives (§6.8) ---------------------------------------------------------------------------------------------
+
+/// Whether a destination is script-like (Fetch).
+fn script_like(d: Destination) -> bool {
+    match d {
+        Destination::AudioWorklet | Destination::PaintWorklet | Destination::Script | Destination::ServiceWorker
+        | Destination::SharedWorker | Destination::Worker => true,
+        _ => false,
+    }
+}
+
+/// Get the effective directive for a request (§6.8.1).
+pub fn effective_directive(d: Destination) -> Option<&'static [u8]> {
+    match d {
+        Destination::Empty | Destination::Json | Destination::Text | Destination::WebIdentity => Some(b"connect-src"),
+        Destination::Manifest => Some(b"manifest-src"),
+        Destination::Object | Destination::Embed => Some(b"object-src"),
+        Destination::Frame | Destination::Iframe => Some(b"frame-src"),
+        Destination::Audio | Destination::Track | Destination::Video => Some(b"media-src"),
+        Destination::Font => Some(b"font-src"),
+        Destination::Image => Some(b"img-src"),
+        Destination::Style => Some(b"style-src-elem"),
+        Destination::Script | Destination::Xslt | Destination::AudioWorklet | Destination::PaintWorklet => {
+            Some(b"script-src-elem")
+        }
+        Destination::ServiceWorker | Destination::SharedWorker | Destination::Worker => Some(b"worker-src"),
+        Destination::Report => None,
+        Destination::Document => Some(b"connect-src"),
+    }
+}
+
+/// Get the effective directive for an inline check (§6.8.2).
+pub fn effective_inline_directive(t: Inline) -> &'static [u8] {
+    match t {
+        Inline::Script | Inline::Navigation => b"script-src-elem",
+        Inline::ScriptAttribute => b"script-src-attr",
+        Inline::Style => b"style-src-elem",
+        Inline::StyleAttribute => b"style-src-attr",
+    }
+}
+
+/// Get the fetch directive fallback list (§6.8.3).
+fn fallback_list(name: &[u8]) -> Vec<&'static [u8]> {
+    let mut out: Vec<&'static [u8]> = Vec::new();
+    if name == b"script-src-elem" {
+        out.push(b"script-src-elem");
+        out.push(b"script-src");
+    } else if name == b"script-src-attr" {
+        out.push(b"script-src-attr");
+        out.push(b"script-src");
+    } else if name == b"style-src-elem" {
+        out.push(b"style-src-elem");
+        out.push(b"style-src");
+    } else if name == b"style-src-attr" {
+        out.push(b"style-src-attr");
+        out.push(b"style-src");
+    } else if name == b"worker-src" {
+        out.push(b"worker-src");
+        out.push(b"child-src");
+        out.push(b"script-src");
+    } else if name == b"frame-src" {
+        out.push(b"frame-src");
+        out.push(b"child-src");
+    } else if name == b"connect-src" {
+        out.push(b"connect-src");
+    } else if name == b"manifest-src" {
+        out.push(b"manifest-src");
+    } else if name == b"object-src" {
+        out.push(b"object-src");
+    } else if name == b"media-src" {
+        out.push(b"media-src");
+    } else if name == b"font-src" {
+        out.push(b"font-src");
+    } else if name == b"img-src" {
+        out.push(b"img-src");
+    } else {
+        return out;
+    }
+    out.push(b"default-src");
+    out
+}
+
+/// Should fetch directive execute (§6.8.4): whether `directive` is the one of `policy` that decides for
+/// `effective`.
+fn should_execute(effective: Option<&[u8]>, directive: &[u8], policy: &Policy) -> bool {
+    let Some(name) = effective else { return false };
+    for fallback in fallback_list(name).iter() {
+        if *fallback == directive {
+            return true;
+        }
+        if policy.has(fallback) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The script directives' pre- or post-request check (§6.7.1), with `url` the request's current URL or the
+/// response's: whether it is allowed.
+fn script_check(request: &Request, url: &Url, list: &[Vec<u8>], origin: &Origin) -> bool {
+    if !script_like(request.destination) {
+        return true;
+    }
+    if nonce_matches(&request.nonce, list) || integrity_matches(&request.integrity, list) {
+        return true;
+    }
+    if contains_keyword(list, b"'strict-dynamic'") {
+        return !request.parser_inserted;
+    }
+    url_matches(url, list, origin, request.redirect_count)
+}
+
+/// A named directive's own pre- or post-request check with `list` as its value, once it executes: whether
+/// `request` (at `url`) is allowed.
+fn directive_check(name: &[u8], list: &[Vec<u8>], request: &Request, url: &Url, origin: &Origin) -> bool {
+    if name == b"script-src" || name == b"script-src-elem" {
+        return script_check(request, url, list, origin);
+    }
+    if name == b"style-src" || name == b"style-src-elem" {
+        return nonce_matches(&request.nonce, list) || url_matches(url, list, origin, request.redirect_count);
+    }
+    url_matches(url, list, origin, request.redirect_count)
+}
+
+/// The names of the directives whose pre- and post-request checks look at requests.
+const FETCH_DIRECTIVES: [&[u8]; 13] = [
+    b"child-src", b"connect-src", b"default-src", b"font-src", b"frame-src", b"img-src", b"manifest-src",
+    b"media-src", b"object-src", b"script-src", b"script-src-elem", b"style-src", b"style-src-elem",
+];
+
+/// A directive's pre- or post-request check (§6.1, §6.2, `default-src` §6.1.3 and `child-src` §6.1.1 deferring
+/// to the effective directive with their own value): whether `request` at `url` is allowed by `directive`.
+fn request_check(directive: &Directive, request: &Request, url: &Url, policy: &Policy, origin: &Origin) -> bool {
+    let name = directive.name.as_slice();
+    let mut fetch = name == b"worker-src";
+    for n in FETCH_DIRECTIVES.iter() {
+        if *n == name {
+            fetch = true;
+        }
+    }
+    if !fetch {
+        return true;
+    }
+    let effective = effective_directive(request.destination);
+    if !should_execute(effective, name, policy) {
+        return true;
+    }
+    let Some(target) = effective else { return true };
+    if name == b"default-src" || name == b"child-src" {
+        return directive_check(target, &directive.value, request, url, origin);
+    }
+    directive_check(name, &directive.value, request, url, origin)
+}
+
+/// Should `request` be blocked by Content Security Policy (§4.1.2): enforced policies only, since report-only
+/// ones are not checked before a request.
+pub fn should_block_request(list: &List, request: &Request) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        if policy.disposition == Disposition::Report {
+            continue;
+        }
+        // Does request violate policy (§6.7.2.1): the last directive whose check blocks it.
+        let mut violated: Option<Vec<u8>> = None;
+        for directive in policy.directives.iter() {
+            if !request_check(directive, request, &request.url, policy, &list.self_origin) {
+                violated = Some(directive.name.clone());
+            }
+        }
+        if let Some(name) = violated {
+            verdict.add(list, i, &name);
+        }
+    }
+    verdict
+}
+
+/// Report Content Security Policy violations for `request` (§4.1.1): the violations of report-only policies, which
+/// never block.
+pub fn report_request(list: &List, request: &Request) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        if policy.disposition == Disposition::Enforce {
+            continue;
+        }
+        let mut violated: Option<Vec<u8>> = None;
+        for directive in policy.directives.iter() {
+            if !request_check(directive, request, &request.url, policy, &list.self_origin) {
+                violated = Some(directive.name.clone());
+            }
+        }
+        if let Some(name) = violated {
+            verdict.add(list, i, &name);
+        }
+    }
+    verdict
+}
+
+/// Should the response at `response_url` to `request` be blocked by Content Security Policy (§4.1.3).
+pub fn should_block_response(list: &List, request: &Request, response_url: &Url) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        for directive in policy.directives.iter() {
+            if !request_check(directive, request, response_url, policy, &list.self_origin) {
+                verdict.add(list, i, &directive.name);
+            }
+        }
+    }
+    verdict
+}
+
+// --- Inline checks (§4.2.3, §6.7.3) --------------------------------------------------------------------------------
+
+/// Is an element nonceable (§6.7.3.1), given whether it has a `nonce` attribute, whether it is a `script`, whether its tag had an attribute twice, and its
+/// attributes' names and values: a script none of whose attributes holds "<link", "<script" or "<style" in its
+/// name or value, or any other element.
+pub fn is_nonceable(has_nonce: bool, is_script: bool, had_duplicate: bool, attributes: &[(Vec<u16>, Vec<u16>)]) -> bool {
+    if !has_nonce || had_duplicate {
+        return false;
+    }
+    if is_script {
+        for (name, value) in attributes.iter() {
+            if holds_markup(name) || holds_markup(value) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `text` holds an ASCII case-insensitive "<link", "<script" or "<style".
+fn holds_markup(text: &[u16]) -> bool {
+    let words: [&[u8]; 3] = [b"<link", b"<script", b"<style"];
+    for w in words.iter() {
+        if text.len() >= w.len() {
+            for start in 0..text.len() - w.len() + 1 {
+                let mut equal = true;
+                for k in 0..w.len() {
+                    let u = text[start + k];
+                    let c = if u >= 0x41 && u <= 0x5a { u + 32 } else { u };
+                    if c != w[k] as u16 {
+                        equal = false;
+                    }
+                }
+                if equal {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does a source list allow all inline behaviour of type `t` (§6.7.3.2).
+fn allows_all_inline(list: &[Vec<u8>], t: Inline) -> bool {
+    let mut allow = false;
+    for expression in list.iter() {
+        if nonce_value(expression).is_some() || hash_value(expression).is_some() {
+            return false;
+        }
+        let scripty = t == Inline::Script || t == Inline::ScriptAttribute || t == Inline::Navigation;
+        if scripty && same(expression, b"'strict-dynamic'") {
+            return false;
+        }
+        if same(expression, b"'unsafe-inline'") {
+            allow = true;
+        }
+    }
+    allow
+}
+
+/// Does `element` match `list` for type `t` and `source` (§6.7.3.3).
+fn element_matches(element: &Element, list: &[Vec<u8>], t: Inline, source: &[u16]) -> bool {
+    if allows_all_inline(list, t) {
+        return true;
+    }
+    let element_type = t == Inline::Script || t == Inline::Style;
+    if element_type && element.nonceable {
+        if let Some(nonce) = &element.nonce {
+            if nonce_matches(nonce, list) {
+                return true;
+            }
+        }
+    }
+    let unsafe_hashes = contains_keyword(list, b"'unsafe-hashes'");
+    if element_type || unsafe_hashes {
+        let bytes = text::utf8(source);
+        for expression in list.iter() {
+            if same(expression, b"'strict-dynamic'") && t == Inline::Script && !element.parser_inserted {
+                return true;
+            }
+            if let Some((algorithm, value)) = hash_value(expression) {
+                let actual = base64::encode(&sha2::digest(algorithm, &bytes));
+                // The expected value in base64, from base64url if it is that.
+                let mut expected: Vec<u8> = Vec::new();
+                for b in value.iter() {
+                    expected.push(if *b == b'-' { b'+' } else if *b == b'_' { b'/' } else { *b });
+                }
+                if actual == expected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The names of the directives with inline checks.
+const INLINE_DIRECTIVES: [&[u8]; 7] =
+    [b"default-src", b"script-src", b"script-src-elem", b"script-src-attr", b"style-src", b"style-src-elem", b"style-src-attr"];
+
+/// A directive's inline check (§6.1.3, §6.1.9 to §6.1.14): whether `directive` allows `element`'s inline behaviour.
+fn inline_check(directive: &Directive, element: &Element, t: Inline, policy: &Policy, source: &[u16]) -> bool {
+    let name = directive.name.as_slice();
+    let mut checks = false;
+    for n in INLINE_DIRECTIVES.iter() {
+        if *n == name {
+            checks = true;
+        }
+    }
+    if !checks {
+        return true;
+    }
+    let effective = effective_inline_directive(t);
+    if !should_execute(Some(effective), name, policy) {
+        return true;
+    }
+    element_matches(element, &directive.value, t, source)
+}
+
+/// Should `element`'s inline behaviour of type `t` with `source` be blocked by Content Security Policy (§4.2.3).
+/// Each violation names the effective directive for the check.
+pub fn should_block_inline(list: &List, element: &Element, t: Inline, source: &[u16]) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        for directive in policy.directives.iter() {
+            if !inline_check(directive, element, t, policy, source) {
+                verdict.add(list, i, effective_inline_directive(t));
+            }
+        }
+    }
+    verdict
+}
+
+/// EnsureCSPDoesNotBlockStringCompilation (§4.4.1), for `eval` and `Function`: each policy whose `script-src`, or
+/// else `default-src`, lacks `'unsafe-eval'` is violated. Trusted Types are outside the profile.
+pub fn should_block_eval(list: &List) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        let source_list = match policy.directive(b"script-src") {
+            Some(d) => Some(&d.value),
+            None => match policy.directive(b"default-src") {
+                Some(d) => Some(&d.value),
+                None => None,
+            },
+        };
+        if let Some(values) = source_list {
+            if !contains_keyword(values, b"'unsafe-eval'") {
+                verdict.add(list, i, b"script-src");
+            }
+        }
+    }
+    verdict
+}
+
+/// Is `base` allowed for the document (§6.3.1.1): each policy's `base-uri`, if it has one, must match it.
+pub fn should_block_base(list: &List, base: &Url) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        if let Some(d) = policy.directive(b"base-uri") {
+            if !url_matches(base, &d.value, &list.self_origin, 0) {
+                verdict.add(list, i, b"base-uri");
+                // An enforced policy's violation decides; no later policy is checked.
+                if policy.disposition == Disposition::Enforce {
+                    return verdict;
+                }
+            }
+        }
+    }
+    verdict
+}
+
+/// The `form-action` pre-navigation check (§6.4.1) of a form submission to `request`'s URL.
+pub fn should_block_form_submission(list: &List, request: &Request) -> Verdict {
+    let mut verdict = Verdict::allowed();
+    for (i, policy) in list.policies.iter().enumerate() {
+        if let Some(d) = policy.directive(b"form-action") {
+            if !url_matches(&request.url, &d.value, &list.self_origin, request.redirect_count) {
+                verdict.add(list, i, b"form-action");
+            }
+        }
+    }
+    verdict
+}

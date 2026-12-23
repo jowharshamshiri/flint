@@ -1,0 +1,399 @@
+//! The page's exchanges with the network: requests and their replies over the pair of descriptors that the page's host gives
+//! it, in `wire`'s frames and with `transport`'s payloads. Several are open at once, and script may wait for one of them (a
+//! synchronous XMLHttpRequest) while the others go on.
+//!
+//! Nothing here waits without an end: each wait is a `poll` that ends by the exchange's deadline, and the reads and
+//! writes answer at once (`RWF_NOWAIT`). The network is told of an exchange that is given up, and what it still says of it is
+//! dropped as it comes.
+
+use std::io::{self, Errno, IoSlice, IoSliceMut};
+use std::os::linux;
+use std::vec::Vec;
+use transport::exchange::{self, Fetch, Response};
+use wire::errors::Code;
+use wire::frame::Frames;
+use wire::ipc::{self, Channel, Event, Frame, Role};
+
+/// `RWF_NOWAIT`, and the offset of a call at the descriptor's own place.
+const NOWAIT: u32 = 8;
+const AT_CURSOR: usize = usize::MAX;
+
+const EINTR: u16 = 4;
+const EAGAIN: u16 = 11;
+const POLLIN: u8 = 1;
+const POLLOUT: u8 = 4;
+const CLOCK_MONOTONIC: u32 = 1;
+
+/// The most reads and writes of one exchange, each of at least a byte or after a wait.
+const MAX_ROUNDS: u32 = 1 << 24;
+
+/// The longest single wait, in milliseconds.
+const MAX_WAIT: u64 = 1_000_000;
+
+/// The most exchanges that the network makes at once, those given up among them until it has ended them.
+pub const MAX_OPEN: usize = 8;
+
+/// How long the host lets a script wait for one exchange, in milliseconds, unless it says otherwise.
+pub const PATIENCE: u64 = 30_000;
+
+/// How long the network may take to read that an exchange is given up, in milliseconds: it reads whenever it runs.
+const CANCEL_MS: u64 = 1_000;
+
+/// Why an exchange has no response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Timeout,
+    Network,
+    /// The network says why, by its code.
+    Refused(Code),
+}
+
+/// How an exchange ended: its response's head and its decoded body, or why there is none.
+pub type Ended = Result<(Response, Vec<u8>), Failure>;
+
+/// An exchange whose answer has not all come.
+#[derive(Drop)]
+struct Open {
+    id: u64,
+    head: Option<Response>,
+    /// The bytes that have come and were not taken, and how many have come in all.
+    body: Vec<u8>,
+    total: usize,
+    max_body: usize,
+}
+
+/// The page's side of the descriptors.
+#[derive(Drop)]
+pub struct Line {
+    /// Where requests are written, and where the frames that answer them are read.
+    requests: u32,
+    replies: u32,
+    channel: Channel,
+    frames: Frames,
+    open: Vec<Open>,
+    ended: Vec<(u64, Ended)>,
+    /// A request was cut short or a frame was no frame: what follows on the descriptors means nothing.
+    broken: bool,
+    /// The names that the host lets the page reach, each with its subdomains, and their address.
+    hosts: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How long a script waits for one exchange, in milliseconds.
+    pub patience: u64,
+}
+
+/// The monotonic clock in milliseconds, which a request's deadline is given in.
+#[unconfined]
+pub fn now_ms() -> Option<u64> {
+    let mut time = [0u8; 16];
+    if linux::read_clock(CLOCK_MONOTONIC, &mut time) != 0 {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = time;
+    let seconds = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let nanoseconds = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
+    Some(seconds.saturating_mul(1000).saturating_add(nanoseconds / 1_000_000))
+}
+
+/// Waits for `events` of the descriptor until the deadline at the latest; a wait may end early.
+#[unconfined]
+fn wait(file: u32, events: u8, deadline: u64) -> Result<(), Failure> {
+    let Some(now) = now_ms() else { return Err(Failure::Network) };
+    if now >= deadline {
+        return Err(Failure::Timeout);
+    }
+    let left = deadline.saturating_sub(now);
+    let milliseconds = (if left < MAX_WAIT { left } else { MAX_WAIT }) as u32;
+    let [a, b, c, d] = file.to_le_bytes();
+    let mut entry = [a, b, c, d, events, 0, 0, 0];
+    let answer = linux::wait_ready(&mut entry, 1, milliseconds);
+    if answer < 0 && answer != -(EINTR as isize) { Err(Failure::Network) } else { Ok(()) }
+}
+
+impl Line {
+    pub fn new(requests: u32, replies: u32, generation: u64, hosts: Vec<(Vec<u8>, Vec<u8>)>) -> Line {
+        Line { requests, replies, channel: Channel::new(Role::Network, generation), frames: Frames::new(), open: Vec::new(), ended: Vec::new(), broken: false, hosts, patience: PATIENCE }
+    }
+
+    /// The address of a name that the host lets the page reach.
+    pub fn address(&self, name: &[u8]) -> Option<Vec<u8>> {
+        for (domain, address) in &self.hosts {
+            let covers = name == domain.as_slice() || (name.len() > domain.len() && name.ends_with(domain)
+                && name.get(name.len().saturating_sub(domain.len()).saturating_sub(1)) == Some(&b'.'));
+            if covers {
+                return Some(address.clone());
+            }
+        }
+        None
+    }
+
+    /// Writes a whole frame.
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8], deadline: u64) -> Result<(), Failure> {
+        let mut at: usize = 0;
+        for _ in 0..MAX_ROUNDS {
+            let Some(rest) = bytes.get(at..) else { break };
+            if rest.len() == 0 {
+                return Ok(());
+            }
+            let failure = match io::write_ready(self.requests, &[IoSlice::new(rest)], AT_CURSOR, NOWAIT) {
+                Ok(0) => Failure::Network,
+                Ok(count) => {
+                    at = at.saturating_add(count);
+                    continue;
+                }
+                Err(Errno(code)) => if code == EAGAIN || code == EINTR {
+                    match wait(self.requests, POLLOUT, deadline) {
+                        Ok(()) => continue,
+                        Err(failure) => failure,
+                    }
+                } else {
+                    Failure::Network
+                },
+            };
+            self.broken = at > 0 || failure == Failure::Network;
+            return Err(failure);
+        }
+        self.broken = true;
+        Err(Failure::Network)
+    }
+
+    /// The next frame.
+    #[unconfined]
+    fn read(&mut self, deadline: u64) -> Result<Frame, Failure> {
+        for _ in 0..MAX_ROUNDS {
+            if let Some(body) = self.frames.next() {
+                return match ipc::parse(body) {
+                    Ok(frame) => Ok(frame),
+                    Err(_) => Err(Failure::Network),
+                };
+            }
+            let mut buffer = [0u8; 65536];
+            let got = {
+                let mut into = [IoSliceMut::new(&mut buffer)];
+                io::read_ready(self.replies, &mut into, AT_CURSOR, NOWAIT)
+            };
+            match got {
+                Ok(0) => return Err(Failure::Network),
+                Ok(count) => {
+                    let Some(bytes) = buffer.get(..count) else { return Err(Failure::Network) };
+                    if !self.frames.push(bytes) {
+                        return Err(Failure::Network);
+                    }
+                }
+                Err(Errno(code)) => {
+                    if code != EAGAIN && code != EINTR {
+                        return Err(Failure::Network);
+                    }
+                    wait(self.replies, POLLIN, deadline)?;
+                }
+            }
+        }
+        Err(Failure::Network)
+    }
+
+    /// Whether the network would make another exchange and this many beside it.
+    pub fn has_room(&self, beside: usize) -> bool {
+        self.channel.open_requests().saturating_add(beside) < MAX_OPEN
+    }
+
+    /// Whether an exchange is open or has ended and was not taken.
+    pub fn is_busy(&self) -> bool {
+        self.open.len() > 0 || self.ended.len() > 0
+    }
+
+    /// Starts an exchange, which there is room for: its number, which `take` gives the outcome of.
+    #[unconfined]
+    pub fn start(&mut self, fetch: &Fetch) -> Result<u64, Failure> {
+        if self.broken || !self.has_room(0) {
+            return Err(Failure::Network);
+        }
+        let Some((id, framed)) = self.channel.request(&exchange::fetch_payload(fetch)) else { return Err(Failure::Network) };
+        self.write(&framed, fetch.deadline_ms)?;
+        self.open.push(Open { id, head: None, body: Vec::new(), total: 0, max_body: fetch.max_body as usize });
+        Ok(id)
+    }
+
+    /// Gives the network its trust roots (PEM), as the host does once, before any exchange.
+    #[unconfined]
+    pub fn trust(&mut self, bundle: &[u8], deadline: u64) -> Result<(), Failure> {
+        let Some((id, framed)) = self.channel.request(&exchange::trust_payload(bundle)) else { return Err(Failure::Network) };
+        self.write(&framed, deadline)?;
+        let frame = self.read(deadline)?;
+        match self.channel.receive(&frame) {
+            Ok(Event::Reply { id: replied, ok, streamed: false }) => if replied == id && ok { Ok(()) } else { Err(refusal(&frame)) },
+            _ => Err(Failure::Network),
+        }
+    }
+
+    /// The outcome of an exchange, once it has ended.
+    pub fn take(&mut self, id: u64) -> Option<Ended> {
+        let mut at: usize = 0;
+        for (ended, _) in &self.ended {
+            if *ended == id {
+                break;
+            }
+            at = at.saturating_add(1);
+        }
+        if at < self.ended.len() { Some(self.ended.remove(at).1) } else { None }
+    }
+
+    /// The head of an exchange's response, if it has come and the exchange has not ended.
+    pub fn head(&self, id: u64) -> Option<&Response> {
+        for open in &self.open {
+            if open.id == id {
+                return open.head.as_ref();
+            }
+        }
+        None
+    }
+
+    /// Takes what has come of an exchange's body since it was last taken; the end of the exchange gives the rest.
+    pub fn take_bytes(&mut self, id: u64) -> Vec<u8> {
+        match self.find(id) {
+            Some(open) => std::mem::replace(&mut open.body, Vec::new()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Gives an exchange up: the network is told to end it, and what it still says of it is dropped.
+    #[unconfined]
+    pub fn abandon(&mut self, id: u64) {
+        let known = self.open.len();
+        self.open.retain(|open| open.id != id);
+        self.ended.retain(|ended| ended.0 != id);
+        if self.open.len() < known && !self.broken {
+            let told = match (self.channel.cancel(id), now_ms()) {
+                (Some(framed), Some(now)) => self.write(&framed, now.saturating_add(CANCEL_MS)),
+                _ => Err(Failure::Network),
+            };
+            if told.is_err() {
+                self.broken = true;
+            }
+        }
+    }
+
+    /// Gives every exchange up.
+    #[unconfined]
+    pub fn abandon_all(&mut self) {
+        let open: Vec<u64> = self.open.iter().map(|open| open.id).collect();
+        for &id in &open {
+            self.abandon(id);
+        }
+        self.ended = Vec::new();
+    }
+
+    /// Reads one frame, waiting for it until the deadline at the latest: whether one came. A line that breaks ends every
+    /// exchange that is open.
+    #[unconfined]
+    pub fn pump(&mut self, deadline: u64) -> bool {
+        if self.broken {
+            return false;
+        }
+        let heard = match self.read(deadline) {
+            Ok(frame) => self.hear(&frame),
+            Err(failure) => Err(failure),
+        };
+        match heard {
+            Ok(()) => true,
+            Err(Failure::Timeout) => false,
+            Err(_) => {
+                self.broken = true;
+                let open = std::mem::replace(&mut self.open, Vec::new());
+                for given in &open {
+                    self.ended.push((given.id, Err(Failure::Network)));
+                }
+                false
+            }
+        }
+    }
+
+    /// Makes one exchange and waits for it, until the request's deadline. The others that are open go on meanwhile.
+    #[unconfined]
+    pub fn exchange(&mut self, fetch: &Fetch) -> Ended {
+        for _ in 0..MAX_ROUNDS {
+            if self.has_room(0) || !self.pump(fetch.deadline_ms) {
+                break;
+            }
+        }
+        if !self.has_room(0) {
+            return Err(Failure::Timeout);
+        }
+        let id = self.start(fetch)?;
+        for _ in 0..MAX_ROUNDS {
+            if let Some(ended) = self.take(id) {
+                return ended;
+            }
+            if !self.pump(fetch.deadline_ms) && !self.broken {
+                self.abandon(id);
+                return Err(Failure::Timeout);
+            }
+        }
+        self.abandon(id);
+        Err(Failure::Network)
+    }
+
+    /// Takes a frame: it is of an exchange that is open, or of one that was given up.
+    fn hear(&mut self, frame: &Frame) -> Result<(), Failure> {
+        let Ok(event) = self.channel.receive(frame) else { return Err(Failure::Network) };
+        let (id, ended) = match event {
+            Event::Reply { id, ok, streamed } => {
+                let Some(open) = self.find(id) else { return Ok(()) };
+                if !ok {
+                    (id, Err(refusal(frame)))
+                } else {
+                    // A head that the server made and that is not believed ends its own exchange: the line is as good as before,
+                    // and what follows of the exchange is dropped.
+                    match exchange::response(frame) {
+                        Ok(response) => {
+                            if streamed {
+                                open.head = Some(response);
+                                return Ok(());
+                            }
+                            (id, Ok((response, Vec::new())))
+                        }
+                        Err(exchange::Unbelievable::Headers) => (id, Err(Failure::Refused(Code::ResourceLimit))),
+                        Err(exchange::Unbelievable::Malformed) => (id, Err(Failure::Refused(Code::NetworkError))),
+                    }
+                }
+            }
+            Event::Chunk { id, length: _, eof, failed } => {
+                let Some(open) = self.find(id) else { return Ok(()) };
+                let Some(bytes) = exchange::chunk_bytes(frame) else { return Err(Failure::Network) };
+                open.total = open.total.saturating_add(bytes.len());
+                if open.total > open.max_body {
+                    (id, Err(Failure::Refused(Code::ResourceLimit)))
+                } else {
+                    open.body.extend_from_slice(&bytes);
+                    if !eof {
+                        return Ok(());
+                    }
+                    let body = std::mem::replace(&mut open.body, Vec::new());
+                    match open.head.take() {
+                        Some(head) => (id, if failed { Err(refusal(frame)) } else { Ok((head, body)) }),
+                        None => return Err(Failure::Network),
+                    }
+                }
+            }
+            Event::Fatal { code: _ } => return Err(Failure::Network),
+        };
+        self.open.retain(|open| open.id != id);
+        self.ended.push((id, ended));
+        Ok(())
+    }
+
+    fn find(&mut self, id: u64) -> Option<&mut Open> {
+        for open in &mut self.open {
+            if open.id == id {
+                return Some(open);
+            }
+        }
+        None
+    }
+}
+
+/// Why the network refused an exchange, by its frame.
+fn refusal(frame: &Frame) -> Failure {
+    match exchange::failure(frame) {
+        Some(code) => Failure::Refused(code),
+        None => Failure::Network,
+    }
+}

@@ -1,0 +1,442 @@
+//! location and history (HTML §7.2.4, §7.2.5 and §7.4): the entries of the page's own document, the changes between them
+//! that keep the document (a fragment, pushState, going back), and the navigations that leave it, which are the page's
+//! host's to do.
+
+use crate::clone;
+use crate::events::{self, WINDOW_TARGET};
+use crate::exception;
+use crate::interfaces::*;
+use crate::origin::Origin;
+use crate::realm::Interfaces;
+use crate::reflect::base_url;
+use crate::text as units;
+use crate::window::{Window, text};
+use dom::events::Target;
+use js::agent::{Abrupt, Agent, Completion};
+use js::atom::Key;
+use js::builtins::argument;
+use js::number::to_int32;
+use js::property::{Property, Slot};
+use js::realm::Intrinsic;
+use js::value::{Value, from_u64};
+use policy::url::{self, Url};
+use session::history::MAX_ENTRIES;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+/// The numbers of the page's own tasks in its event loop, above any of its host's.
+pub const OWN_TASK: u64 = 1 << 63;
+
+/// The navigations that a page asks for and its host has not taken yet, at most.
+const MAX_NAVIGATIONS: usize = 100;
+
+/// A navigation that leaves the page's document, or loads it again.
+#[derive(Clone, Drop)]
+pub enum Navigation {
+    /// To a URL, whose entry replaces the current one or comes after it.
+    To { url: Url, replace: bool },
+    Reload,
+    /// To the entry this many from the current one, which is of another document.
+    Traverse(i32),
+}
+
+/// A task of the page's own.
+#[derive(Clone, Drop)]
+enum Task {
+    Traverse(i32),
+    HashChange { old: Vec<u8>, new: Vec<u8> },
+}
+
+#[derive(Clone, Drop)]
+struct Entry {
+    url: Url,
+    state: Value,
+}
+
+/// The page's history: its document's entries, and the objects that show them.
+#[derive(Drop)]
+pub struct History {
+    entries: Vec<Entry>,
+    index: usize,
+    /// The session's entries of other documents, before these and after.
+    before: usize,
+    after: usize,
+    manual: bool,
+    tasks: VecDeque<Task>,
+    navigations: Vec<Navigation>,
+    location: Value,
+    object: Value,
+}
+
+impl History {
+    /// The history of a document at `url`, its entry between the session's others.
+    pub fn new(url: &Url, before: usize, after: usize) -> History {
+        let mut entries: Vec<Entry> = Vec::new();
+        entries.push(Entry { url: url.clone(), state: Value::Null });
+        History {
+            entries,
+            index: 0,
+            before,
+            after,
+            manual: false,
+            tasks: VecDeque::new(),
+            navigations: Vec::new(),
+            location: Value::Undefined,
+            object: Value::Undefined,
+        }
+    }
+
+    fn state(&self) -> Value {
+        match self.entries.get(self.index) {
+            Some(entry) => entry.state,
+            None => Value::Null,
+        }
+    }
+
+    fn length(&self) -> usize {
+        self.before.saturating_add(self.entries.len()).saturating_add(self.after)
+    }
+
+    /// Adds an entry after the current one, in place of those after it, or puts it in the current one's place.
+    fn add(&mut self, entry: Entry, replace: bool) {
+        if replace {
+            if let Some(slot) = self.entries.get_mut(self.index) {
+                *slot = entry;
+            }
+            return;
+        }
+        self.entries.truncate(self.index.saturating_add(1));
+        self.after = 0;
+        self.entries.push(entry);
+        // The session keeps at most so many; the oldest goes.
+        if self.length() > MAX_ENTRIES {
+            if self.before > 0 {
+                self.before -= 1;
+            } else if self.entries.len() > 0 {
+                self.entries.remove(0);
+            }
+        }
+        self.index = self.entries.len().saturating_sub(1);
+    }
+
+    /// The navigations asked for since the host last took them.
+    pub fn take_navigations(&mut self) -> Vec<Navigation> {
+        std::mem::replace(&mut self.navigations, Vec::new())
+    }
+
+    fn navigate(&mut self, navigation: Navigation) {
+        if self.navigations.len() < MAX_NAVIGATIONS {
+            self.navigations.push(navigation);
+        }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.push(self.location);
+        out.push(self.object);
+        for entry in &self.entries {
+            out.push(entry.state);
+        }
+    }
+}
+
+/// Makes location and history. location's own properties leave no way to change what it converts to (§7.2.4).
+#[unconfined]
+pub fn install(agent: &mut Agent<Window>) -> Completion<()> {
+    let prototype = agent.host.interfaces.prototype(I_LOCATION);
+    let own = agent.host.interfaces.own_properties(I_LOCATION);
+    let location = Interfaces::create(agent, I_LOCATION, 0, prototype, &own)?;
+    agent.host.history.location = location;
+    let (Value::Object(o), Value::Object(plain)) = (location, agent.intrinsic(Intrinsic::ObjectPrototype)) else {
+        return Err(Abrupt::Defect);
+    };
+    let value_of = agent.key(b"valueOf")?;
+    let inherited = match agent.heap.object(plain) {
+        Some(object) => object.properties.get(value_of),
+        None => None,
+    };
+    // Its prototype and its extensibility are not script's to change (§7.2.4 [[SetPrototypeOf]], [[PreventExtensions]]).
+    if let Some(object) = agent.heap.object_mut(o) {
+        object.fixed = true;
+    }
+    let Some(Property { slot: Slot::Data(function, _), .. }) = inherited else { return Err(Abrupt::Defect) };
+    let hidden = |value: Value| Property { slot: Slot::Data(value, false), enumerable: false, configurable: false };
+    agent.put_own(o, value_of, hidden(function))?;
+    let Value::Symbol(symbol) = agent.intrinsic(Intrinsic::SymbolToPrimitive) else { return Err(Abrupt::Defect) };
+    agent.put_own(o, Key::Symbol(symbol), hidden(Value::Undefined))?;
+    let prototype = agent.host.interfaces.prototype(I_HISTORY);
+    agent.host.history.object = Interfaces::create(agent, I_HISTORY, 0, prototype, &[])?;
+    Ok(())
+}
+
+/// Queues a task of the page's own.
+#[unconfined]
+fn queue(agent: &mut Agent<Window>, task: Task) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    agent.host.history.tasks.push_back(task);
+    agent.host.events.queue(OWN_TASK, now);
+    Ok(())
+}
+
+/// Whether two URLs differ in no more than their fragments.
+fn same_document(a: &Url, b: &Url) -> bool {
+    a.serialize(false) == b.serialize(false)
+}
+
+/// Navigates to `to` (§7.4.2): within the document if only the fragment changes and there is one, or else by the host.
+#[unconfined]
+fn navigate(agent: &mut Agent<Window>, to: Url, replace: bool, budget: u32) -> Completion<()> {
+    let current = agent.host.url.clone();
+    // A page at the URL it goes to is loaded again in its entry's place.
+    let same = to.serialize(true) == current.serialize(true);
+    if to.fragment.is_none() || !same_document(&to, &current) {
+        // A script URL navigates nowhere (docs/specification.md §9 F14).
+        if to.scheme != b"javascript" {
+            agent.host.history.navigate(Navigation::To { url: to, replace: replace || same });
+        }
+        return Ok(());
+    }
+    agent.host.history.add(Entry { url: to.clone(), state: Value::Null }, replace || same);
+    agent.host.url = to.clone();
+    fire_popstate(agent, budget)?;
+    if !same {
+        queue(agent, Task::HashChange { old: current.serialize(true), new: to.serialize(true) })?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn fire_popstate(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let state = agent.host.history.state();
+    events::fire(agent, Target::Host(WINDOW_TARGET), None, b"popstate", I_POP_STATE_EVENT, (false, false),
+        &[(POP_STATE_EVENT_STATE, state)], budget)?;
+    Ok(())
+}
+
+/// Runs the page's own task that is next.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    match agent.host.history.tasks.pop_front() {
+        Some(Task::Traverse(delta)) => traverse(agent, delta, budget),
+        Some(Task::HashChange { old, new }) => hash_change(agent, &old, &new, budget),
+        None => Err(Abrupt::Defect),
+    }
+}
+
+#[unconfined]
+fn hash_change(agent: &mut Agent<Window>, old: &[u8], new: &[u8], budget: u32) -> Completion<()> {
+    let old_url = agent.string(&units::units(old))?;
+    agent.roots.push(old_url);
+    let new_url = agent.string(&units::units(new));
+    agent.roots.pop();
+    events::fire(agent, Target::Host(WINDOW_TARGET), None, b"hashchange", I_HASH_CHANGE_EVENT, (false, false),
+        &[(HASH_CHANGE_EVENT_OLD_URL, old_url), (HASH_CHANGE_EVENT_NEW_URL, new_url?)], budget)?;
+    Ok(())
+}
+
+/// Goes `delta` entries forward or back (§7.4.3), nowhere past either end.
+#[unconfined]
+fn traverse(agent: &mut Agent<Window>, delta: i32, budget: u32) -> Completion<()> {
+    let history = &agent.host.history;
+    let place = history.before.saturating_add(history.index);
+    let distance = delta.unsigned_abs() as usize;
+    let to = if delta < 0 {
+        match place.checked_sub(distance) {
+            Some(to) => to,
+            None => return Ok(()),
+        }
+    } else {
+        place.saturating_add(distance)
+    };
+    if to >= history.length() {
+        return Ok(());
+    }
+    // The entries of other documents are the host's.
+    let within = match to.checked_sub(history.before) {
+        Some(within) => within,
+        None => history.entries.len(),
+    };
+    if within >= history.entries.len() {
+        agent.host.history.navigate(Navigation::Traverse(delta));
+        return Ok(());
+    }
+    agent.host.history.index = within;
+    let Some(entry) = agent.host.history.entries.get(within) else { return Err(Abrupt::Defect) };
+    let url = entry.url.clone();
+    let old = std::mem::replace(&mut agent.host.url, url.clone());
+    fire_popstate(agent, budget)?;
+    if old.fragment != url.fragment {
+        hash_change(agent, &old.serialize(true), &url.serialize(true), budget)?;
+    }
+    Ok(())
+}
+
+/// Whether a document at `from` may take the URL `to` (§7.4.4 "can have its URL rewritten").
+fn may_become(from: &Url, to: &Url) -> bool {
+    if from.scheme != to.scheme || from.username != to.username || from.password != to.password || from.port != to.port
+        || Origin::of(from).serialize() != Origin::of(to).serialize()
+    {
+        return false;
+    }
+    if to.scheme == b"http" || to.scheme == b"https" {
+        return true;
+    }
+    from.path == to.path && (to.scheme == b"file" || from.query == to.query)
+}
+
+/// `pushState` and `replaceState` (§7.2.5).
+#[unconfined]
+fn set_state(agent: &mut Agent<Window>, arguments: &[Value], replace: bool, budget: u32) -> Completion<Value> {
+    let given = argument(arguments, 2);
+    let relative = if given.is_nullish() { None } else { Some(units::utf8(&text(agent, given, budget)?)) };
+    let state = clone::clone(agent, argument(arguments, 0), budget)?;
+    let mut to = agent.host.url.clone();
+    if let Some(written) = relative {
+        if written.len() > 0 {
+            let document = agent.host.nodes.document;
+            let base = base_url(agent, document)?;
+            let parsed = url::parse(&written, Some(&base)).ok();
+            match parsed {
+                Some(url) => if may_become(&agent.host.url, &url) { to = url } else { return Err(insecure(agent)) },
+                None => return Err(insecure(agent)),
+            }
+        }
+    }
+    agent.host.history.add(Entry { url: to.clone(), state }, replace);
+    agent.host.url = to;
+    Ok(Value::Undefined)
+}
+
+#[unconfined]
+fn insecure(agent: &mut Agent<Window>) -> Abrupt {
+    exception::throw(agent, b"SecurityError", b"The document cannot have this URL")
+}
+
+/// The members of History.
+#[unconfined]
+fn history_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let first = argument(arguments, 0);
+    match id {
+        HISTORY_LENGTH => Ok(Value::Number(from_u64(agent.host.history.length() as u64))),
+        HISTORY_STATE => Ok(agent.host.history.state()),
+        HISTORY_SCROLL_RESTORATION => agent.ascii(if agent.host.history.manual { b"manual" } else { b"auto" }),
+        SET_HISTORY_SCROLL_RESTORATION => {
+            let mode = text(agent, first, budget)?;
+            // A value that is no member of the enumeration is ignored.
+            if dom::name::is(&mode, b"manual") {
+                agent.host.history.manual = true;
+            } else if dom::name::is(&mode, b"auto") {
+                agent.host.history.manual = false;
+            }
+            Ok(Value::Undefined)
+        }
+        HISTORY_GO | HISTORY_BACK | HISTORY_FORWARD => {
+            let delta = if id == HISTORY_BACK {
+                -1
+            } else if id == HISTORY_FORWARD {
+                1
+            } else {
+                to_int32(agent.to_number(first, budget)?)
+            };
+            if id == HISTORY_GO && delta == 0 {
+                agent.host.history.navigate(Navigation::Reload);
+            } else {
+                queue(agent, Task::Traverse(delta))?;
+            }
+            Ok(Value::Undefined)
+        }
+        HISTORY_PUSH_STATE => set_state(agent, arguments, false, budget),
+        HISTORY_REPLACE_STATE => set_state(agent, arguments, true, budget),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// The members of Location.
+#[unconfined]
+fn location_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let mut current = agent.host.url.clone();
+    let read = match id {
+        LOCATION_HREF | LOCATION_TO_STRING => Some(current.serialize(true)),
+        LOCATION_ORIGIN => Some(agent.host.origin()),
+        LOCATION_PROTOCOL => Some(current.protocol()),
+        LOCATION_HOST => Some(current.host_and_port()),
+        LOCATION_HOSTNAME => Some(current.hostname()),
+        LOCATION_PORT => Some(current.port_text()),
+        LOCATION_PATHNAME => Some(current.path.clone()),
+        LOCATION_SEARCH => Some(current.search()),
+        LOCATION_HASH => Some(current.hash()),
+        _ => None,
+    };
+    if let Some(written) = read {
+        return agent.string(&units::units(&written));
+    }
+    if id == LOCATION_RELOAD {
+        agent.host.history.navigate(Navigation::Reload);
+        return Ok(Value::Undefined);
+    }
+    let given = units::utf8(&text(agent, argument(arguments, 0), budget)?);
+    match id {
+        SET_LOCATION_HREF | LOCATION_ASSIGN | LOCATION_REPLACE => {
+            let document = agent.host.nodes.document;
+            let base = base_url(agent, document)?;
+            match url::parse(&given, Some(&base)) {
+                Ok(to) => navigate(agent, to, id == LOCATION_REPLACE, budget)?,
+                Err(_) => return Err(exception::throw(agent, b"SyntaxError", b"The URL does not parse")),
+            }
+            return Ok(Value::Undefined);
+        }
+        SET_LOCATION_HASH => {
+            let before = current.fragment.clone();
+            // The setter's "#" alone is an empty fragment, not none.
+            let mut written: Vec<u8> = Vec::new();
+            written.push(b'#');
+            if given.first() == Some(&b'#') {
+                written.clear();
+            }
+            written.extend_from_slice(&given);
+            let Ok(to) = url::parse(&written, Some(&current)) else { return Err(Abrupt::Defect) };
+            if to.fragment.clone().unwrap_or(Vec::new()) != before.unwrap_or(Vec::new()) {
+                navigate(agent, to, false, budget)?;
+            }
+            return Ok(Value::Undefined);
+        }
+        SET_LOCATION_PROTOCOL => {
+            current.set_protocol(&given);
+            if current.scheme != b"http" && current.scheme != b"https" {
+                return Ok(Value::Undefined);
+            }
+        }
+        SET_LOCATION_HOST => current.set_host(&given, false),
+        SET_LOCATION_HOSTNAME => current.set_host(&given, true),
+        SET_LOCATION_PORT => current.set_port(&given),
+        SET_LOCATION_PATHNAME => current.set_pathname(&given),
+        SET_LOCATION_SEARCH => current.set_search(&given),
+        _ => return Err(Abrupt::Defect),
+    }
+    navigate(agent, current, false, budget)?;
+    Ok(Value::Undefined)
+}
+
+/// The members of location, history and the attributes that give them; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    if id == WINDOW_LOCATION {
+        return Ok(Some(agent.host.history.location));
+    }
+    if id == WINDOW_HISTORY {
+        return Ok(Some(agent.host.history.object));
+    }
+    let Some((class, _)) = agent.platform_object(this) else { return Ok(None) };
+    if class == I_LOCATION as u32 {
+        return Ok(Some(location_member(agent, id, arguments, budget)?));
+    }
+    if class == I_HISTORY as u32 {
+        return Ok(Some(history_member(agent, id, arguments, budget)?));
+    }
+    Ok(None)
+}
+
+/// `document.location`: null for a document that is not the page's own.
+#[unconfined]
+pub fn of_document(agent: &Agent<Window>, document: usize) -> Value {
+    if document == agent.host.nodes.document { agent.host.history.location } else { Value::Null }
+}

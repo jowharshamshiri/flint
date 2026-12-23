@@ -148,7 +148,7 @@ and the supervisor keeps which document asked for each request.
 |---|---|
 | `{"trust":{"bundle":BASE64}}` | `{}`: the trust roots for every HTTPS connection (sent once, at start) |
 | `{"resolve":{"host":NAME}}` | `{"addresses":[...]}`: 1 to 32 IPv4 and IPv6 addresses |
-| `{"fetch":{sourceOrigin, url, method, headers, body, destination, redirectCount, deadlineMs, addresses, maxBodyBytes}}` | `{"status","url","headers"}`, streamed: the decoded body follows as chunks |
+| `{"fetch":{sourceOrigin, url, method, headers, body, destination, redirectCount, deadlineMs, addresses, maxBodyBytes}}` | `{"status","statusText","url","headers"}`, streamed: the decoded body follows as chunks; `statusText` is the status line's reason phrase, empty for HTTP/2. In `headers`, both ways, and `statusText`, each byte is one code point, U+0000 to U+00FF. The method is any token that is not a forbidden method, sent as given; a request whose method is not idempotent never goes over a reused connection, so it is never sent twice; an idempotent one that the reused connection fails before any response goes once more, on a fresh connection. The reply goes as soon as the head has come, and each chunk as its bytes do |
 | `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","openPasswd","exec","bind"}`, each a system call's answer |
 
 A failure before the response is a reply with `ok` false; after it, the last chunk's `error`. `cancel` ends a fetch
@@ -199,7 +199,7 @@ that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trus
 | `config` | `validate(&[u8]) -> Result<Config, Problem>`, `Problem {field, message}`; `is_pem_bundle`; the §8.1 limits and defaults |
 | `envelope` | `parse(line, &mut Recent) -> Result<Request, Rejection>`; `Method`; `Recent` (the 1024-id window); `Lines`; `success`, `failure`, `ready`, `diagnostic` |
 | `frame` | `header`, `body_length`, `frame`, `Frames`, `MAX_BODY` |
-| `ipc` | `parse(body) -> Result<Frame, Violation>`; `Channel {request, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
+| `ipc` | `parse(body) -> Result<Frame, Violation>`; `Channel {request, cancel, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
 
 Its `#[test]` functions run with `scripts/bazel test //crates/wire:wire_test`; the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
@@ -211,7 +211,7 @@ cases, the lifecycle's signals, and isolation).
 
 | Module | Public interface |
 |---|---|
-| `url` | `parse(input, base: Option<&Url>) -> Result<Url, Failure>` (the WHATWG basic URL parser, no state override); `Url {scheme, username, password, host, port, opaque_path, path, query, fragment}`; `serialize(fragment)`, `origin()` (tuple origins; a blob URL's inner origin), `effective_port`, `is_special`, `has_credentials`; `is_special`, `default_port`, `push_decimal` |
+| `url` | `parse(input, base: Option<&Url>) -> Result<Url, Failure>` (the WHATWG basic URL parser); `Url {scheme, username, password, host, port, opaque_path, path, query, fragment}`; `serialize(fragment)`, `origin()` (tuple origins; a blob URL's inner origin), `effective_port`, `is_special`, `has_credentials`, `cannot_have_credentials_or_port`; the URL API's setters, the parser run with a state override (`set_protocol`, `set_username`, `set_password`, `set_host(value, hostname)`, `set_port`, `set_pathname`, `set_search`, `set_hash`) and getters (`protocol`, `hostname`, `host_and_port`, `port_text`, `search`, `hash`); `is_special`, `default_port`, `push_decimal` |
 | `host` | `parse(text, special) -> Result<Host, Failure>`; `Host {Domain, Ipv4, Ipv6, Opaque, Empty}`, `serialize`; `push_ipv4` |
 | `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0 (`unicode.rt`, generated from deps.lock by `tables/generate.py`) |
 | `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
@@ -220,7 +220,7 @@ cases, the lifecycle's signals, and isolation).
 | `data` | `process(&Url) -> Result<DataUrl, DataError>`: the Fetch Standard's data: URL processor, a subresource's `DataUrl {mime, body}` with percent-decoding and forgiving-base64 (`forgiving_base64`); `DataError {NotData, NoComma, Base64, TooLarge}`, a body over `MAX_BODY` (16 MiB, §11's decoded resource) refused. Navigating to a data: URL stays refused by `allow`. |
 
 Tests: `//crates/policy:policy_test`, `//crates/policy:unicode_tables_test`, and `//tests/url:url_test` (WPT's
-urltestdata.json, toascii.json and IdnaTestV2 cases).
+urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
 ## The `transport` crate
 
@@ -229,9 +229,10 @@ mean, and where requests may connect.
 
 | Module | Public interface |
 |---|---|
-| `exchange` | `Fetch`, `fetch_payload`, `resolve_payload`, `trust_payload`; `response(frame) -> Result<Response, Unbelievable>`, `Response {status, url, headers}`, `failure(frame)`, `chunk_bytes(frame)`, `resolved(frame)`, `address_of`, `address_text`; `Method`, `Destination`, `Header`; `MAX_HEADER_BYTES` (64 KiB), `MAX_BODY_BYTES` (16 MiB) |
+| `exchange` | `Fetch`, `fetch_payload`, `resolve_payload`, `trust_payload`; `response(frame) -> Result<Response, Unbelievable>`, `Response {status, status_text, url, headers}`, `failure(frame)`, `chunk_bytes(frame)`, `resolved(frame)`, `address_of`, `address_text`; `Method {new, get, head, post, options, name, is, is_safe}` (an HTTP token of at most 64 bytes, never CONNECT, TRACE or TRACK), `Destination`, `Header`; `MAX_HEADER_BYTES` (64 KiB), `MAX_BODY_BYTES` (16 MiB) |
 | `route` | `route(url) -> Option<Route>` (`Literal` or `Resolve`), `permitted(host, addresses)` (all or none), `header`, `same_name`, `is_redirect`, `redirect_method`, `MAX_REDIRECTS` (10) |
 | `base64` | `decode` (canonical, padded), `push` |
+| `cache` | `Cache {new(limit, generation), begin, lookup -> Lookup, store, freshen, invalidate, bytes}`, `Lookup {Miss, Fresh, Stale}` (a stale entry with its validators, if any, and its response, which force-cache and only-if-cached may serve), `http_date`: the bounded memory cache of one page (D13), RFC 9111's private cache keyed by generation, origin and URL, within a byte limit |
 
 Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:helper_test`.
 
@@ -262,7 +263,7 @@ a released one, gives `Exception::Stale`. Every operation returns its result or 
 | Module | Public interface |
 |---|---|
 | `name` | `DomString` (UTF-16 units), `Namespace` and the namespace URLs, name validation (`validate_and_extract`, `is_valid_element_local_name`, ...), ASCII case helpers, `sum_capped` |
-| `node` | `Dom {new, live, node, element, create_document, create_element, create_text, create_comment, create_processing_instruction, ...}`, `Node`, `Kind`, `Element`, `Attribute`, `Document`, `Mode` (quirks), `Exception`, the `nodeType` constants, tree navigation (`first_child`, `next_sibling`, `following`, `subtree`, `document_element`, ...) |
+| `node` | `Dom {new, live, node, element, create_document, create_element, create_text, create_comment, create_processing_instruction, ...}`, `Node`, `Kind`, `Element` (its `script`, a `ScriptState {already_started, parser_inserted, force_async}`, is a script element's flags, which `set_script_state` sets and a clone takes "already started" from), `Attribute`, `Document`, `Mode` (quirks), `Exception`, the `nodeType` constants, tree navigation (`first_child`, `next_sibling`, `following`, `subtree`, `document_element`, ...) |
 | `mutate` | `pre_insert`, `append_child`, `insert`, `remove`, `replace`, `replace_all`, `move_before`, `adopt`, `adopt_node`; `Effect` (inserted, connected, removed, moved, children changed, adopted), which `take_effects` hands the host for its own steps; `children_parsed` |
 | `attr` | Attr nodes, made on demand for an element's attributes: `get_attribute_node(_ns)`, `set_attribute_node`, `remove_attribute_node`, `set_attr_value` |
 | `content` | attributes (`get_attribute(_ns)`, `set_attribute(_ns)`, `remove_attribute(_ns)`, `toggle_attribute`, `attribute_names`), character data (`replace_data`, `substring_data`, `split_text`), `text_content`, `set_text_content`, `normalize`, `clone_node` |
@@ -270,8 +271,8 @@ a released one, gives `Exception::Stale`. Every operation returns its result or 
 | `tokens` | DOMTokenList (`token_set`, `token_add`, `token_remove`, `token_toggle`, `token_replace`, `token_contains`) and dataset (`dataset`, `dataset_set`, `dataset_delete`, `dataset_name`) |
 | `api` | creation methods (`create_element_checked`, `create_element_ns`, `create_attribute(_ns)`, `create_document_type`, `create_html_document`, `create_xml_document`, `import_node`) and the ParentNode and ChildNode methods (`prepend`, `append`, `replace_children`, `before`, `after`, `replace_with`, `remove_self`, `insert_adjacent`, `move_before_method`) |
 | `observe` | `Observers {create_observer, observe, disconnect, take_records}`, `Options`, `Record`, `RecordKind`: MutationObserver records, queued by the mutation algorithms |
-| `traversal` | NodeIterator (`create_node_iterator`, `traverse_iterator`, live pointer adjustment on removal) and TreeWalker (`walker_parent`, `walker_children`, `walker_siblings`, `walker_previous`, `walker_next`) over a `Filter` |
-| `events` | `Event`, `Listeners {add_event_listener, remove_event_listener, ...}`, `dispatch` over a `Host`, which runs listener callbacks: capture, target and bubble phases, `composedPath`, cancellation, passive listeners |
+| `traversal` | NodeIterator (`create_node_iterator`, `iterate(iterator, next, answer) -> Step`, live pointer adjustment on removal) and TreeWalker (`Walk {start(dom, walker, Motion), next(dom, walker, answer) -> Step}`), each giving the host one node to filter at a time (`Step::Filter(node)`) until it is `Done(node or none)`; `shows`, `STEP_LIMIT` |
+| `events` | `Event`, `Target`, `Listener`, `Dom {add_event_listener, remove_event_listener, all_listeners, ...}`, `Dispatch {start(dom, event, target, window, shown), next(dom, event) -> Option<Listener>}`, which gives the host each listener to call in turn: capture, target and bubble phases, `composedPath`, cancellation, passive and `once` listeners, legacy event types |
 | `pi` | a processing instruction's pseudo-attributes (W3C's xml-stylesheet rules): `pi_get_attribute`, `pi_set_attribute`, `pi_remove_attribute`, `pi_toggle_attribute`, `pi_attribute_names` |
 
 The node kinds are those of §7 (Document, Element, Text, Comment, DocumentType, DocumentFragment) and two more that
@@ -294,13 +295,14 @@ actions in order (F03, §6's HTML contract). It builds the tree in a `dom::node:
 | `tokenizer` | `Tokenizer {new, next_token, step, set_last_start_tag}`, `Token`, `Tag`, `Attribute`, `Doctype`, `State`; `Stuck`, when the tokenizer outruns `Input::steps_bound` (a defect, reported as `Exception::Corrupt`) |
 | `tree` | `TreeBuilder` (the stack of open elements, the list of active formatting elements, the insertion modes' shared algorithms, the adoption agency), `Mode`, `Tok`, `Flow`; `NESTING` (16), the budget of nested "using the rules for" steps |
 | `modes` | `TreeBuilder::process`: the tree construction dispatcher, every insertion mode and foreign content (SVG, MathML) |
-| `parser` | `Parser {for_document, feed, end, run, run_nested, script_done, can_write, write, is_stopped}`, `Yield {NeedInput, Script, Done}`; `parse_fragment` (the fragment parsing algorithm); `code_points` |
+| `parser` | `Parser {for_document, script_created, feed, end, run, run_nested, script_done, can_write, write, close_script_created, is_script_created, is_stopped}`, `Yield {NeedInput, Script, Done}`; `parse_fragment` (the fragment parsing algorithm); `code_points` |
 | `markup` | HTML serialization (`serialize_children`, `fragment_serialize`), `inner_html`, `outer_html`, `set_inner_html`, `set_outer_html`, `insert_adjacent_html`, `parse_html_unsafe` |
 | `elements` | `Elements {new, process, run_microtasks, selectedness}`: the steps of select, option and selectedcontent that change the tree, run over the DOM's effects |
 
 A host drives a document's parse as navigation does: `feed` the bytes, `end`, then `run` until `Done`. At
 `Script(element)` it prepares the script, which may call `write` (document.write) and `run_nested` to parse what was
-written at the insertion point, then calls `script_done`. Nesting past `dom::node::MAX_DEPTH` stops the parse with
+written at the insertion point, then calls `script_done`. document.open makes a `script_created` parser, whose input takes writes at its end until
+document.close puts an explicit EOF there with `close_script_created`. Nesting past `dom::node::MAX_DEPTH` stops the parse with
 `ResourceLimit`.
 
 Tests: `//crates/html:html_test` (T01's ordering, document.write, input split at every byte, decoding, fragments,
@@ -376,7 +378,7 @@ normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md
 | `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
 | `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
 | `js_math` | the Math functions on double bits, typed array float conversions, `sum_precise`, `Random` |
-| `js` | `Agent<C: Clock>`, made by `Agent::new(clock)`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; the trait `Clock` (`now() -> Option<i64>`, milliseconds since the epoch), which Date.now, `new Date()` and `Date()` read at each call (§21.4.3.1, F06), a clock that cannot be read stopping the task with `Defect`: the host gives a real clock (the Test262 runner's `RealClock`, from `SystemTime::checked_now`), a unit test a `FixedClock`, so the crate itself stays confined; `install_test262_host()` (Test262's `print` and `$262`, for a Test262 runner only) and `take_printed()`; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
+| `js` | `Agent<H: Host>`, made by `Agent::new(host)`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; the trait `Host`, which is a `Clock` with `call(agent, id, function, this, arguments, new_target, budget)`, run for each function made with `Builtin::Host(id)` or `Builtin::HostConstructor(id)`, `trace(out: &mut Roots)`, the values it keeps for the collector (`values` always, and each of `links` while the object beside it lives; `heap.take_freed()` then gives the platform objects that collections freed), and `may_compile(source) -> bool`, asked before eval or Function compiles a string, an EvalError if not (§19.2.1.2); `Kind::Platform {class, handle}`, a host's object, read by `platform_object(value)`; the trait `Clock` (`now() -> Option<i64>`, milliseconds since the epoch), which Date.now, `new Date()` and `Date()` read at each call (§21.4.3.1, F06), a clock that cannot be read stopping the task with `Defect`: the host gives a real clock (the Test262 runner's, from `SystemTime::checked_now`), a unit test a fixed one, so the crate itself stays confined; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
 
 ### Implementation-defined behaviour
 
@@ -425,6 +427,96 @@ and Test262's URI tests, which decode every four-byte UTF-8 sequence one call at
 by the 64 instructions for the same reason: a match pays in proportion to the instructions it runs, backtracking
 included, and Test262's property-escape and character-class-escape tests, which match patterns against every code
 point, fit. §11's wall-clock deadline stays authoritative over the fuel.
+
+## The `webapi` crate
+
+`crates/webapi` is `#![total]` and proved: the bindings of the DOM, fetch, timers and storage to a page's
+JavaScript realm (F06–F08, F14). `Window` is the engine's host in a page: its functions are unconfined, since they read
+the monotonic clock and the time of day, and every call of them ends, script they call back into running on the
+activations that are left (`proofs/Invariants/Window.antt`).
+
+| Module | Public interface |
+|---|---|
+| `base64` | `encode(bytes) -> Vec<u8>`: padded base64 (RFC 4648 §4); `btoa(units)`, `atob(units)` (none for an InvalidCharacterError): HTML §8.4 |
+| `blob` | `Blob {bytes, kind, new(parts, type, native), slice(start, end, content_type), size}`, `File {blob, name, last_modified}`, `Part`, `normalize_type`, `native_line_endings`, `Store {new, add(origin, generation, uuid, blob) -> url, resolve(url), revoke(url, origin), unload(generation), bytes}`, `MAX_BLOB_BYTES` (16 MiB, for one blob and for a page's store): Blob, File and blob URLs (File API §3, §4, §8) |
+| `body` | `FormData {new, append, delete, get, get_all, has, set}`, `Entry`, `Value`, `Given`, `create_entry(name, value, filename, now)`, `multipart(entries, boundary)`, `crlf`, `scalar`; `Init`, `extract(init, boundary) -> Extracted {bytes, kind}`; `parse_multipart(bytes, boundary, now)`, `form_data_of(bytes, mime_type, now)`, `utf8_decode`: FormData's entry list (XHR §5), the multipart/form-data encoding (HTML §4.10.21.8), extracting a body with type (Fetch §5.2), and the Body mixin's formData() and text() (Fetch §5) |
+| `clone` | `clone(agent, value, budget)`: structured cloning within a page (HTML §2.7) |
+| `collections` | `List`, `Lists`, `install(agent)`, `list(agent, List) -> Value`, `platform(agent, value) -> Option<(class, handle)>`, `trap`, `member`, `of_node`: NodeList, HTMLCollection, NamedNodeMap, DOMTokenList and DOMStringMap, each an engine Proxy whose handler is the host's own, so that their indexed and named properties are live (Web IDL §3.9) |
+| `console` | `Console`, `member`: console's functions, which write text to the page's messages (Console §1) |
+| `construct` | `request_url`, `referrer -> ReferrerInit`, `mode`, `cache`, `method`, `no_cors_method`, `body`, `response_init`, `redirect_status`, `is_reason_phrase`, each a `Thrown` (TypeError or RangeError) when it fails: the checks of the Request and Response constructors (Fetch §5.4, §5.5) |
+| `cors` | `needs_preflight`, `preflight_headers`, `preflight_allows -> Option<Allowance {methods, header_names, max_age}>`, `check(response_headers, origin, Credentials)`, `exposed_names`, `basic_filtered`, `cors_filtered`: the CORS protocol (§3.2, §4.9, §4.10) |
+| `crypto` | `uuid(random) -> Vec<u8>`, `random_values_allowed(ArrayKind, byte_length) -> Result<(), Refusal>`, `MAX_RANDOM_BYTES` (65536): randomUUID and getRandomValues (Web Cryptography §10.1) |
+| `csp` | `parse(units, Delivery, Disposition) -> Policy`, `List {policies, self_origin}`, `unimplemented(policy)`; `report_request` (report-only policies' violations), `should_block_request`, `should_block_response`, `should_block_inline`, `should_block_eval`, `should_block_base`, `should_block_form_submission`, each a `Verdict {blocked, violations}`; `is_nonceable`, `url_matches`, `effective_directive`: Content Security Policy Level 3's checks for the directives F08 names |
+| `cssom` | `Styles {attach(element, sheet, url, origin_clean, title, alternate), import, detach, used, ...}`, `PageSheet`, `Declarations`, `Used`, `sheet_object(agent, number)`, `module_sheet(agent, source, base)`, `property`, `is_styles`, `member`, `of_node`: the page's style sheets and which of them count, their rules and declarations as script sees them, the sheets a document adopts, and getComputedStyle, over `css` (CSSOM §6, §7) |
+| `details` | `Details`, `changed(agent, element)`, `run_task`, `TOGGLE_TASK`: the toggle event of a `details` element (HTML §4.11.1) |
+| `dynamic` | `Document {xml, throw_counter, ignore_destructive_writes, unload_counter, active_parser_aborted}`; `open -> Open`, `write -> Write`, `close -> Close`, each or a `Refusal` (InvalidStateError, SecurityError), and `text`: dynamic markup insertion's decisions (HTML §8.4) |
+| `encoding` | `Decoder {new(fatal, ignore_bom), decode(bytes, stream) -> Option<Vec<u16>>}`, `encode`, `encode_into(source, capacity) -> (bytes, read)`: TextDecoder and TextEncoder for UTF-8 (Encoding §4.2, §7) |
+| `encodings` | `LABELS`: the Encoding Standard's labels, generated |
+| `event_loop` | `EventLoop {new, queue(id, now), set_timer(Handler, timeout, repeat, now), clear_timer, start_timer, finish_timer, request_frame, take_frame, begin_frame, next(now) -> Next, trace}`, `Next` (`Task(id)`, `Timer(handle)`, `Frame`, `Wait(until)`, `Idle`), `relative_time(now, origin)`, `MAX_TIMERS` (256), `FRAME`, `RESOLUTION` (100 microseconds): the queued tasks, timers and animation frame callbacks, what became due first running first (HTML §8.1.7, §8.6, §8.11) |
+| `events` | `Events`, `member`, `create_event`, `fire(agent, target, shown, type, interface, (bubbles, cancelable), values, budget) -> bool`, `handler(agent, receiver, place, new)`, `body(dom, document)`, `WINDOW_TARGET`: the Event interfaces and their dictionaries, EventTarget, event handler attributes, and firing an event at a node or at an object of the page's (DOM §2, HTML §8.1.8) |
+| `exception` | `throw(agent, name, message) -> Abrupt`, `quota_exceeded(agent, message) -> Abrupt`, `construct`, `attribute`, `code(name)`: DOMException and QuotaExceededError (Web IDL §2.8, §3.14) |
+| `fetch` | `Fetcher {new(Request, Client), start, received(cache, preflights, Outcome, request_time, response_time), takes_head, head, body_came, blob, violations, entry}` and the `Step` it asks of its host (`Send(Exchange)`, `Blob(url)`, `Done(Response)`); `Request` (method, URL list as `url` and `earlier`, headers, body, origin, destination, `Mode`, credentials, `RedirectMode`, `CacheMode`, `Referrer`, the use-CORS-preflight and unsafe-request flags, integrity, nonce, `Tainting`), `Client {origin, csp, generation, accept_language, referrer_policy, entries}`, `Response {kind: Kind, failure: Option<Failure>, status, status_message, url_list, headers, body, exposed}` and what a script sees of it (`visible_status`, `visible_status_message`, `visible_url`, `visible_headers`, `visible_body`, `redirected`), `Outcome`, `PreflightCache`, `is_bad_port`, `is_script_like`, `is_null_body_status`, `MAX_REDIRECTS` (20): Fetch's main fetch, scheme fetch, HTTP fetch, HTTP-redirect fetch, HTTP-network-or-cache fetch and CORS-preflight fetch (§4), with the page's memory cache (D13) |
+| `files` | `member`, `blob_of(agent, value)`, `blob_object`, `entry_value(agent, handle, index, budget)`, `fulfilled(agent, value)`: Blob, File, FormData and blob URLs as scripts see them |
+| `headers` | `List {new, contains, get, get_decode_split, append, delete, set, combine, sort_and_combine}`, `decode_split`, `normalize`, `is_name`, `is_value`, `extract_mime_type`, `extract_token_list -> Extracted`, `extract_seconds`, `parse_range`; the method rules (`is_cors_safelisted_method`, `is_forbidden_method`, `normalize_method`); and the guards (`is_forbidden_request_header`, `is_forbidden_response_header_name`, `is_cors_safelisted_request_header`, `cors_unsafe_request_header_names`, `is_no_cors_safelisted_request_header`, `is_cors_safelisted_response_header_name` and the rest); `Headers {new(Guard), append, delete, get, get_set_cookie, has, set, pairs}` with `Guard` and `Thrown`: Fetch's header lists (§2.2.2) and Headers objects (§5.1) |
+| `history` | `History {new(url, before, after), take_navigations -> Vec<Navigation>}`, `Navigation` (`To {url, replace}`, `Reload`, `Traverse(delta)`), `member`, `run_task`, `OWN_TASK`: location and history: what keeps the document is done here (fragments, pushState, going back, with popstate and hashchange), and what leaves it is given to the page's host (HTML §7.2, §7.4) |
+| `html_api` | `Implementations`, `without_node`, `of_node`: what Document, DOMImplementation and HTML's elements add to the node tree's members |
+| `hyperlink` | `member(agent, id, element, arguments, budget)`: the parts of the URL of an `a` or `area` element (HTML §4.6.3) |
+| `importmap` | `parse(units, base) -> Result<ImportMap, Error>`, `empty`, `merge(old, new, resolved)`, `resolve(map, base, specifier, resolved) -> Result<Url, Error>`, `resolve_url_like`, `integrity`, `Resolution`: import maps (HTML §8.1.5.3) |
+| `interfaces` | `INTERFACES`, `MEMBERS`, `FUNCTIONS` and the tables and constants beside them: the page's Web IDL interfaces, which `tables/generate.py` writes from the profile |
+| `json` | `parse(units) -> Option<Document>`, `Document {nodes, node, member}`, `Node {kind, string, keys, children}`: JSON parsed to an Infra value as JSON.parse reads it |
+| `line` | `Line {new(requests, replies, generation, hosts), trust(bundle, deadline), start(fetch) -> id, pump(deadline), take(id) -> Option<Ended>, head(id), take_bytes(id), abandon(id), which cancels it, abandon_all, exchange(fetch) -> Ended, has_room, address(name), patience}`, `Ended`, `Failure` (`Timeout`, `Network`, `Refused(code)`), `now_ms`, `PATIENCE` (30 s), `MAX_OPEN` (8): the page's exchanges with the network over a pair of descriptors that its host gives it, in `wire`'s frames with `transport`'s payloads. Several are open at once, and script may wait for one until its deadline (a synchronous XMLHttpRequest). `hosts` are the names the page may reach, each with its subdomains, and their addresses |
+| `markup` | `member(agent, id, node, arguments, budget)`, `parse_unsafe`: querySelector, querySelectorAll, closest and matches over `css`'s selectors, and innerHTML, outerHTML, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe over `html`'s fragment parser (DOM §4.2.6, HTML §8.5) |
+| `mime` | `parse(units) -> Option<MimeType>`, `parse_bytes(bytes)`, `MimeType {kind, subtype, parameters, essence, parameter, serialize, is_javascript, is_json}`, `is_javascript_essence_match`, `is_token`: the MIME Sniffing Standard's MIME types (§4) |
+| `mixed` | `prohibits(client)`, `upgrade(url, Destination, from_image_set, client) -> bool`, `should_block_request`, `should_block_response`: Mixed Content (§4) |
+| `modules` | `Modules`, `Origins` (what a script was fetched with), `answer_requests`, `fetch_script`, `inline_script`, `preload`, `arrived`, `settled`, `resolve`, `register`, `origins_of(agent, referrer)`: the page's module map and import map, and the engine's loads of modules; a script element has a module of the map only where the page's policies allow it (HTML §8.1.4, §8.1.5) |
+| `net` | `Net {new(generation), take_exchanges -> Vec<(id, Exchange)>, is_busy, cache, preflights}`, `begin(agent, request, Goal)`, `run_now(agent, request) -> Response`, `drive(agent, longest)`, which makes the page's exchanges over its line, `terminate(agent, id)`, `stop(agent)`, `received(agent, id, outcome, request_time, response_time)`, or in parts `takes_head`, `head_received`, `body_received` and `body_finished`, `is_refused(agent, request)` (whether the policies refuse what needs no fetch), `member`, `extracted`, `CACHE_BYTES` (16 MiB), `MAX_FETCHES` (512): fetch, Request and Response as scripts see them; the page's host makes each exchange and gives its outcome, and a fetch ends in a task of the page's own (Fetch §5) |
+| `node_api` | `member(agent, id, this, arguments, new_target, budget)`: the methods and attributes of a page's nodes, by their numbers in `interfaces` (DOM §4) |
+| `nodes` | `Nodes {dom, document, elements, new, release_if_unseen(node), trace}`, `object(agent, node) -> Value`, `object_or_null`, `constructed`, `node_of(agent, value) -> Option<NodeId>`, `failed(agent, exception) -> Abrupt`: the page's node store and the one script object of each node, those of a tree living and freed together, and its nodes released with them |
+| `observers` | `Observers`, `member`, `notify(agent, budget)`: MutationObserver and MutationRecord, and the microtask that gives each observer its records (DOM §4.3) |
+| `origin` | `Origin {tuple, scheme, host, port}`, `of(url)`, `opaque`, `same`, `serialize`, `is_potentially_trustworthy`; `same_site`, `schemelessly_same_site`; `url_is_potentially_trustworthy`: origins, sites and Secure Contexts' trust (§3) |
+| `page` | `Objects`, `install`, `member`, `random_uuid`, `LANGUAGE`: navigator, screen, crypto and the Window's own attributes |
+| `realm` | `Interfaces {none, install(agent, secure), prototype(place), object(place), own_properties(place), create(agent, place, handle, prototype, own), inherits(place, ancestor), trace}`: the interfaces made in a realm, over any host (Web IDL §3.7) |
+| `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_headers(list)`, `value(policy, from, to) -> Option<Vec<u8>>`: the referrer policies and the `Referer` that each gives (Referrer Policy §3, §8) |
+| `reflect` | `attribute(agent, receiver, place, kind, flags, new, budget)`, `base_url(agent, node) -> Url`, `base_uri`, `document_url`: attributes that reflect content attributes, and a document's URL and base URL (HTML §2.4, §2.6.1) |
+| `request` | `Destination`: Fetch's request destinations |
+| `resources` | `Resources {take_decodes -> Vec<Decode>, take_fonts, has_decodes, delays_load, blocks_scripts, ...}`, `appeared`, `connected`, `disconnected`, `attribute_changed`, `children_changed`, `decoded(agent, number, size)`, `arrived`, `run_task`, `ELEMENT_TASK`: what elements load beside scripts (images, style sheets with their imports, fonts, prefetches and preloads) and their events (HTML §4.2.4, §4.8.4) |
+| `script` | `kind(type, language) -> Option<Kind>` (`Classic`, `Module`, `ImportMap`, `SpeculationRules`), `cors_setting(crossorigin) -> CorsSetting`, `classic_request`, `module_credentials`, `placement(Element) -> Placement` (`AsSoonAsPossible`, `InOrder`, `WhenParsingFinished`, `ParsingBlocking`, `BlockedByStyleSheet`, `Immediately`): preparing a script element (HTML §4.12.1.1) |
+| `scripting` | `Scripting`, `Content`, `Readiness`, `open(agent)`, `feed(agent, bytes)`, `end`, `halt`, `prepare`, `arrive`, `changed`, `meta_policy`, `run_task`, `PARSE_TASK`: a document's scripts as its page loads: the parser, when each script runs, document.write, and policies in `meta` elements (HTML §4.12.1, §8.4, §13.2.6) |
+| `sha2` | `digest(Algorithm, data) -> Vec<u8>`, `Algorithm {Sha256, Sha384, Sha512}` and its `length()`: FIPS 180-4's digests, for Subresource Integrity |
+| `sources` | `Written {url, line, column, muted}`, `Shown`, `Sources`, `here(agent)`, `of_error`, `refused`: where the page's scripts were written, which reports and violations show |
+| `srcset` | `parse(units) -> Vec<Candidate>`, `source_size`, `select -> Chosen`, `is_supported_type`: which image an `img` element shows (HTML §4.8.4.3) |
+| `sri` | `parse_metadata(units) -> Vec<Metadata>`, `strongest(set)`, `matches(bytes, metadata) -> bool`: Subresource Integrity's checks (§3.3) |
+| `storage` | `area(agent, Area)`, `member`, `set`, `cookie(agent, document, new, budget)`: localStorage, sessionStorage and document.cookie, over the page's `storage` and `jar`, `session`'s own (HTML §12.2, §3.1.4) |
+| `text` | `utf8(units)`, `units(bytes)`: UTF-16 strings and UTF-8; `whole(units)`, `units_of_whole(bytes)`: a string and the bytes that keep it whole, its lone surrogates too |
+| `things` | `Things`, `Thing`, `make`, `new_headers`, `byte_string`, `member`, `next`: URL, URLSearchParams, TextEncoder, TextDecoder and Headers as scripts see them, with their iterators |
+| `traversal` | `Traversers`, `create`, `member`: NodeIterator and TreeWalker, whose filters are script (DOM §6) |
+| `urlencoded` | `parse(bytes)`, `serialize(pairs)`, `SearchParams {list, from_string, append, delete, get, get_all, has, set, sort, serialize}`: application/x-www-form-urlencoded and URLSearchParams' list (URL §5, §6.2) |
+| `violations` | `Noted`, `Resource`, `report_first(agent, budget)`: what the page's policies refused, as `securitypolicyviolation` events (CSP §5) |
+| `window` | `Window {page(url, policies, secure) -> Agent<Window>, elapsed, log, take_messages}`, `step(agent) -> Step` (`Again`, `Task(id)`, `Wait(microseconds)`, `Idle`), `report(agent, error, budget)`, which fires an error event at the Window before it writes to the console, `Message {error, text}`, `MAX_MESSAGES` (1000), `MAX_MESSAGE`: the page's Window as the engine's host, a step of its event loop with its microtask checkpoint, and the console that a script's errors reach |
+| `xhr` | `Xhr {new, open, set_request_header, set_timeout, set_with_credentials, set_response_type, override_mime_type, final_mime_type, send -> (fetch::Request, events), still_sending, request_body_sent, headers_received, after_headers, body_chunk, end_of_body, request_error, abort, after_abort, get_response_header, get_all_response_headers}`, `State`, `Event`, `Target`, `Progress`, `Failure`, `Thrown`: XMLHttpRequest's state and the events each step fires, in order, with the bindings asking again where a handler may have reopened or aborted it (XHR §3) |
+| `xhr_api` | `Requests`, `member`, `finish`, `time_out`: XMLHttpRequest and its upload object as scripts see them, over the page's fetches; a synchronous one waits on the page's `line`, and without a line is a network error |
+
+Tests: `//crates/webapi:webapi_test` (`src/fetch_tests.rt` drives the fetch machine as a host would; `src/data_tests.rt` covers blobs, blob URLs, FormData, bodies, crypto, Headers objects, atob and btoa, the Request and Response constructors' checks, dynamic markup insertion's decisions, XMLHttpRequest's state and events, and script elements' preparation; `src/event_loop_tests.rt` covers what runs next, `src/realm_tests.rt` the interfaces as scripts see them, `src/node_tests.rt` nodes as scripts see them, `src/events_tests.rt` events and their targets, and `src/window_tests.rt` scripts with timers, frames, microtasks, errors and policies in a page), whose MIME type cases (`src/mime_tests.rt`) `tables/mime_cases.py` writes from
+WPT's `mimesniff/mime-types/resources` data, and whose import map cases (`src/importmap_tests.rt`)
+`tables/importmap_cases.py` writes from WPT's `import-maps/data-driven/resources`, and whose urlencoded parser cases
+(`src/urlencoded_tests.rt`) `tables/urlencoded_cases.py` writes from WPT's `url/urlencoded-parser.any.js`.
+`tables/idl.py` parses Web IDL, from which the bindings' tables are generated; `//crates/webapi:idl_test` checks it on
+every form of the grammar and on every IDL file of the WPT snapshot's `interfaces/`.
+`tables/profile.json` is Flint's profile of the interfaces (F07: what it leaves out is absent): the IDL files read, the
+interfaces kept with their members, the types dropped from unions and the dictionary fields left out. `tables/bindings.py`
+applies it to the IDL and checks that it is whole; `//crates/webapi:bindings_test` checks the model and each rule.
+`tables/generate.py` writes `src/interfaces.rt` from both; `//crates/webapi:generate_test` checks its rows and what it
+refuses, and `//crates/webapi:interfaces_test` that the file is what they generate.
+
+The webapi runner, `tests/webapi` (docs/conformance.md), runs WPT's pages against WPT's own server through the network
+helper; `//tests/webapi:network_test` checks its exchanges: both test hosts and a subdomain over HTTP and HTTPS, a
+Python handler, wptserve's pipes, a redirect left to the caller, TLS host verification, and names outside the test
+server's refused before anything is sent. `//tests/webapi:fetch_test` runs fetches as a page makes them through the
+`fetch` machine with the runner as its host (the helper, a cookie jar, the page's memory cache and preflight cache):
+CORS responses and checks, preflights and their cache, redirects, opaque responses, credentials, the memory cache
+within one page and not across pages, integrity, mixed content and data: URLs.
+`tests/webapi/gate.py` selects the gate's cases from the frozen manifest and gives each the URL WPT's own manifest code
+says it loads at (`//tests/webapi:gate_test`).
 
 ## The `layout` crate
 

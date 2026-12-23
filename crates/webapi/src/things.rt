@@ -1,0 +1,906 @@
+//! The page's value objects as scripts see them: URL and URLSearchParams (URL Standard §6), TextEncoder and TextDecoder
+//! (Encoding §7), and Headers (Fetch §5.1), with the iterators of those that are iterable (Web IDL §3.7.10). What each
+//! does is its own module's; here are its object, its arguments and its results.
+
+use crate::blob::Blob;
+use crate::body::{self, FormData};
+use crate::encoding::{self, Decoder};
+use crate::events::{member_flag, member_value};
+use crate::files::entry_value;
+use crate::headers::{Guard, Headers, List, Thrown};
+use crate::interfaces::*;
+use crate::net::{RequestState, ResponseState};
+use crate::nodes::forget_freed;
+use crate::realm::{ITERATOR_NEXT, Interfaces};
+use crate::text as units;
+use crate::urlencoded::{self, SearchParams};
+use crate::window::{Window, text};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtin::Builtin;
+use js::builtins::argument;
+use js::convert::{is_callable, to_boolean};
+use js::heap::Roots;
+use js::object::Kind;
+use js::property::{Property, Slot};
+use js::realm::{ErrorKind, Intrinsic};
+use js::value::{Ref, Value, from_u64};
+use policy::url::{self, Url};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The class of the iterators of iterable interfaces, above every interface's.
+pub const ITERATOR_CLASS: u32 = 0x1000;
+
+/// What an iterator gives of each pair.
+const ENTRIES: u8 = 0;
+const KEYS: u8 = 1;
+const VALUES: u8 = 2;
+
+/// The labels of UTF-8 (Encoding §4.2), the one encoding the profile has.
+const UTF8_LABELS: [&[u8]; 6] = [b"unicode-1-1-utf-8", b"unicode11utf8", b"unicode20utf8", b"utf-8", b"utf8", b"x-unicode20utf8"];
+
+/// What an object is.
+#[derive(Clone, Drop)]
+pub enum Thing {
+    /// A URL, and the handle of its URLSearchParams.
+    Url(Url, u64),
+    /// URLSearchParams, and the handle of the URL they are of.
+    Params(SearchParams, Option<u64>),
+    Encoder,
+    Decoder(Decoder, bool, bool),
+    Headers(Headers),
+    /// A Blob, and for a File its name and when it last changed.
+    Blob(Blob, Option<(Vec<u16>, i64)>),
+    Form(FormData),
+    Request(RequestState),
+    Response(ResponseState),
+    /// An iterator over the pairs of the thing `of`, at `index`.
+    Iterator { of: u64, kind: u8, index: usize },
+}
+
+#[derive(Drop)]
+struct Entry {
+    thing: Thing,
+    object: Ref,
+    /// The object it holds: a URL's URLSearchParams and theirs, or what an iterator goes over.
+    holds: Value,
+}
+
+/// The page's value objects, by their handles.
+#[derive(Drop)]
+pub struct Things {
+    entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    /// The prototype objects of the iterators, by their interface.
+    iterators: Vec<(u8, Value)>,
+}
+
+/// Whether the objects of the interface at `class` are things.
+pub fn is_thing(class: u32) -> bool {
+    class == I_URL as u32 || class == I_URL_SEARCH_PARAMS as u32 || class == I_TEXT_ENCODER as u32
+        || class == I_TEXT_DECODER as u32 || class == I_HEADERS as u32 || class == I_BLOB as u32
+        || class == I_FILE as u32 || class == I_FORM_DATA as u32 || class == I_REQUEST as u32 || class == I_RESPONSE as u32
+        || class == ITERATOR_CLASS
+}
+
+impl Things {
+    pub fn new() -> Things {
+        Things { entries: Vec::new(), free: Vec::new(), iterators: Vec::new() }
+    }
+
+    fn entry(&self, handle: u64) -> Option<&Entry> {
+        match self.entries.get(handle as usize) {
+            Some(Some(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn entry_mut(&mut self, handle: u64) -> Option<&mut Entry> {
+        match self.entries.get_mut(handle as usize) {
+            Some(Some(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// The thing of `handle`.
+    pub fn thing(&self, handle: u64) -> Option<&Thing> {
+        match self.entry(handle) {
+            Some(entry) => Some(&entry.thing),
+            None => None,
+        }
+    }
+
+    /// The object that the thing of `handle` holds.
+    pub fn held(&self, handle: u64) -> Value {
+        match self.entry(handle) {
+            Some(entry) => entry.holds,
+            None => Value::Undefined,
+        }
+    }
+
+    /// Marks the body of a Request or Response as read.
+    pub fn use_body(&mut self, handle: u64) {
+        if let Some(entry) = self.entry_mut(handle) {
+            match &mut entry.thing {
+                Thing::Request(state) => state.used = true,
+                Thing::Response(state) => state.used = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Gives each Response of a fetch whose body has come that body, or none if the network failed.
+    pub fn body_came(&mut self, fetch: u64, body: Option<&[u8]>) {
+        for slot in &mut self.entries {
+            if let Some(entry) = slot {
+                if let Thing::Response(state) = &mut entry.thing {
+                    if state.response.arriving == Some(fetch) {
+                        state.response.arriving = None;
+                        match body {
+                            Some(bytes) => state.response.body = Some(bytes.to_vec()),
+                            None => state.response.broken = true,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives the Headers of the Response `handle` this list.
+    pub fn set_headers_of(&mut self, handle: u64, list: List) {
+        let headers = match self.thing(handle) {
+            Some(Thing::Response(state)) => state.headers,
+            _ => return,
+        };
+        if let Some(entry) = self.entry_mut(headers) {
+            if let Thing::Headers(held) = &mut entry.thing {
+                held.list = list;
+            }
+        }
+    }
+
+    /// The FormData of `handle`.
+    pub fn form_mut(&mut self, handle: u64) -> Option<&mut FormData> {
+        match self.entry_mut(handle) {
+            Some(entry) => match &mut entry.thing {
+                Thing::Form(form) => Some(form),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Forgets the thing whose object a collection freed.
+    pub fn forget(&mut self, handle: u64) {
+        let index = handle as usize;
+        if let Some(slot) = self.entries.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// The collector's roots: each thing holds the object it is about.
+    pub fn trace(&self, out: &mut Roots) {
+        for &(_, prototype) in &self.iterators {
+            out.values.push(prototype);
+        }
+        for slot in &self.entries {
+            if let Some(entry) = slot {
+                out.links.push((entry.object, entry.holds));
+                if let Thing::Form(form) = &entry.thing {
+                    for held in &form.entries {
+                        if let Some(object) = held.object {
+                            out.links.push((entry.object, Value::Object(object)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The object of a new thing, whose class is `class` and whose prototype `prototype`: its handle and itself.
+#[unconfined]
+pub fn add(agent: &mut Agent<Window>, class: u32, prototype: Value, thing: Thing, holds: Value) -> Completion<(u64, Value)> {
+    forget_freed(agent)?;
+    let handle = match agent.host.things.free.pop() {
+        Some(handle) => handle,
+        None => {
+            agent.host.things.entries.push(None);
+            agent.host.things.entries.len().saturating_sub(1)
+        }
+    };
+    let object = agent.object(Kind::Platform { class, handle: handle as u64 }, prototype)?;
+    if let Some(slot) = agent.host.things.entries.get_mut(handle) {
+        *slot = Some(Entry { thing, object, holds });
+    }
+    Ok((handle as u64, Value::Object(object)))
+}
+
+/// A new object of the interface at `place`, for a constructor's new.target or, without one, of the interface's own.
+#[unconfined]
+pub fn make(agent: &mut Agent<Window>, place: u8, thing: Thing, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.interfaces.prototype(place) };
+    let (_, object) = add(agent, place as u32, prototype, thing, Value::Undefined)?;
+    Ok(object)
+}
+
+/// A `USVString` argument as UTF-8.
+#[unconfined]
+fn utf8(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u8>> {
+    Ok(units::utf8(&text(agent, value, budget)?))
+}
+
+/// A `USVString` argument.
+#[unconfined]
+fn scalar(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u16>> {
+    Ok(body::scalar(&text(agent, value, budget)?))
+}
+
+/// A `ByteString` argument: a character above U+00FF is a TypeError.
+#[unconfined]
+pub fn byte_string(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Vec<u8>> {
+    let given = text(agent, value, budget)?;
+    let mut out: Vec<u8> = Vec::new();
+    for &unit in &given {
+        if unit > 0xFF {
+            return Err(agent.type_error(b"The string has a character above U+00FF"));
+        }
+        out.push((unit % 0x100) as u8);
+    }
+    Ok(out)
+}
+
+/// A string of bytes, each a character.
+#[unconfined]
+fn latin1(agent: &mut Agent<Window>, bytes: &[u8]) -> Completion<Value> {
+    agent.ascii(bytes)
+}
+
+/// The pairs a `sequence<sequence<T>>` or `record<T, T>` argument has; each is rooted until the caller lets go. A record's are
+/// strings, each converted as it is read, to ByteStrings if `bytes`; a sequence's are not converted yet.
+#[unconfined]
+fn pairs_of(agent: &mut Agent<Window>, given: Value, bytes: bool, budget: u32) -> Completion<Vec<(Value, Value)>> {
+    let mut out: Vec<(Value, Value)> = Vec::new();
+    let Value::Object(o) = given else { return Err(agent.type_error(b"The value is no object")) };
+    let Value::Symbol(symbol) = agent.intrinsic(Intrinsic::SymbolIterator) else { return Err(Abrupt::Defect) };
+    let method = agent.get_method(given, js::atom::Key::Symbol(symbol), budget)?;
+    if method == Value::Undefined {
+        let mut places: HashMap<Vec<u16>, usize> = HashMap::new();
+        for &key in &agent.own_property_keys(o, budget)? {
+            let Some(own) = agent.get_own_property(o, key, budget)? else { continue };
+            if !own.enumerable {
+                continue;
+            }
+            let name = agent.key_value(key)?;
+            agent.roots.push(name);
+            let name = agent.to_string(name, budget)?;
+            agent.roots.push(name);
+            if bytes {
+                byte_string(agent, name, budget)?;
+            }
+            let value = agent.get(o, key, given, budget)?;
+            agent.roots.push(value);
+            let value = agent.to_string(value, budget)?;
+            agent.roots.push(value);
+            if bytes {
+                byte_string(agent, value, budget)?;
+            }
+            // Two keys may be one once converted: the later value takes the earlier one's place.
+            let key = scalar(agent, name, budget)?;
+            match places.get(&key).copied() {
+                Some(at) => if let Some(entry) = out.get_mut(at) {
+                    entry.1 = value;
+                },
+                None => {
+                    places.insert(key, out.len());
+                    out.push((name, value));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let rows = agent.iterable_to_list(given, budget)?;
+    agent.roots.extend_from_slice(&rows);
+    for &row in &rows {
+        if !row.is_object() {
+            return Err(agent.type_error(b"An item is no pair"));
+        }
+        let pair = agent.iterable_to_list(row, budget)?;
+        agent.roots.extend_from_slice(&pair);
+        if pair.len() != 2 {
+            return Err(agent.type_error(b"An item is no pair"));
+        }
+        out.push((argument(&pair, 0), argument(&pair, 1)));
+    }
+    Ok(out)
+}
+
+// ---- URL and URLSearchParams
+
+/// `new URL(url, base)`, or None if it does not parse.
+#[unconfined]
+fn parse_url(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Option<Url>> {
+    let given = utf8(agent, argument(arguments, 0), budget)?;
+    let base = match argument(arguments, 1) {
+        Value::Undefined => None,
+        value => {
+            let written = utf8(agent, value, budget)?;
+            match url::parse(&written, None) {
+                Ok(base) => Some(base),
+                Err(_) => return Ok(None),
+            }
+        }
+    };
+    Ok(url::parse(&given, base.as_ref()).ok())
+}
+
+/// The object of a URL and that of its URLSearchParams.
+#[unconfined]
+fn url_object(agent: &mut Agent<Window>, given: Url, prototype: Value) -> Completion<Value> {
+    let query = match &given.query {
+        Some(query) => urlencoded::parse(query),
+        None => Vec::new(),
+    };
+    let (handle, object) = add(agent, I_URL as u32, prototype, Thing::Url(given, 0), Value::Undefined)?;
+    agent.roots.push(object);
+    let own = agent.host.interfaces.prototype(I_URL_SEARCH_PARAMS);
+    let made = add(agent, I_URL_SEARCH_PARAMS as u32, own, Thing::Params(SearchParams { list: query }, Some(handle)), object);
+    agent.roots.pop();
+    let (params, params_object) = made?;
+    if let Some(entry) = agent.host.things.entry_mut(handle) {
+        entry.holds = params_object;
+        if let Thing::Url(_, slot) = &mut entry.thing {
+            *slot = params;
+        }
+    }
+    Ok(object)
+}
+
+/// The members of the URL `handle`.
+#[unconfined]
+fn url_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let (current, params, holds) = match agent.host.things.entry(handle) {
+        Some(entry) => match &entry.thing {
+            Thing::Url(url, params) => (url.clone(), *params, entry.holds),
+            _ => return Err(Abrupt::Defect),
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    let read = match id {
+        URL_HREF | URL_TO_STRING | URL_TO_JSON => Some(current.serialize(true)),
+        URL_ORIGIN => Some(match current.origin() {
+            Some(origin) => origin,
+            None => b"null".to_vec(),
+        }),
+        URL_PROTOCOL => Some(current.protocol()),
+        URL_USERNAME => Some(current.username.clone()),
+        URL_PASSWORD => Some(current.password.clone()),
+        URL_HOST => Some(current.host_and_port()),
+        URL_HOSTNAME => Some(current.hostname()),
+        URL_PORT => Some(current.port_text()),
+        URL_PATHNAME => Some(current.path.clone()),
+        URL_SEARCH => Some(current.search()),
+        URL_HASH => Some(current.hash()),
+        _ => None,
+    };
+    if let Some(written) = read {
+        return agent.string(&units::units(&written));
+    }
+    if id == URL_SEARCH_PARAMS {
+        return Ok(holds);
+    }
+    let given = utf8(agent, argument(arguments, 0), budget)?;
+    let mut changed = current;
+    match id {
+        SET_URL_HREF => match url::parse(&given, None) {
+            Ok(parsed) => changed = parsed,
+            Err(_) => return Err(agent.type_error(b"The URL does not parse")),
+        },
+        SET_URL_PROTOCOL => changed.set_protocol(&given),
+        SET_URL_USERNAME => changed.set_username(&given),
+        SET_URL_PASSWORD => changed.set_password(&given),
+        SET_URL_HOST => changed.set_host(&given, false),
+        SET_URL_HOSTNAME => changed.set_host(&given, true),
+        SET_URL_PORT => changed.set_port(&given),
+        SET_URL_PATHNAME => changed.set_pathname(&given),
+        SET_URL_SEARCH => changed.set_search(&given),
+        SET_URL_HASH => changed.set_hash(&given),
+        _ => return Err(Abrupt::Defect),
+    }
+    if id == SET_URL_HREF || id == SET_URL_SEARCH {
+        let list = match &changed.query {
+            Some(query) => urlencoded::parse(query),
+            None => Vec::new(),
+        };
+        if let Some(entry) = agent.host.things.entry_mut(params) {
+            if let Thing::Params(held, _) = &mut entry.thing {
+                held.list = list;
+            }
+        }
+    }
+    if let Some(entry) = agent.host.things.entry_mut(handle) {
+        if let Thing::Url(held, _) = &mut entry.thing {
+            *held = changed;
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// `new URLSearchParams(init)`.
+#[unconfined]
+fn new_params(agent: &mut Agent<Window>, init: Value, budget: u32) -> Completion<SearchParams> {
+    if init == Value::Undefined {
+        return Ok(SearchParams { list: Vec::new() });
+    }
+    if !init.is_object() {
+        return Ok(SearchParams::from_string(&scalar(agent, init, budget)?));
+    }
+    let base = agent.roots.len();
+    let made = params_from_pairs(agent, init, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `new_params`' steps for an object, what it reads rooted.
+#[unconfined]
+fn params_from_pairs(agent: &mut Agent<Window>, init: Value, budget: u32) -> Completion<SearchParams> {
+    let mut params = SearchParams { list: Vec::new() };
+    for &(name, value) in &pairs_of(agent, init, false, budget)? {
+        let name = scalar(agent, name, budget)?;
+        let value = scalar(agent, value, budget)?;
+        params.append(&name, &value);
+    }
+    Ok(params)
+}
+
+/// The members of the URLSearchParams `handle`, but those of an iterable.
+#[unconfined]
+fn params_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let mut name: Vec<u16> = Vec::new();
+    let mut value: Option<Vec<u16>> = None;
+    if arguments.len() > 0 {
+        name = scalar(agent, argument(arguments, 0), budget)?;
+        if argument(arguments, 1) != Value::Undefined || id == URL_SEARCH_PARAMS_APPEND || id == URL_SEARCH_PARAMS_SET {
+            value = Some(scalar(agent, argument(arguments, 1), budget)?);
+        }
+    }
+    let (mut params, of) = match agent.host.things.thing(handle) {
+        Some(Thing::Params(params, of)) => (params.clone(), *of),
+        _ => return Err(Abrupt::Defect),
+    };
+    match id {
+        URL_SEARCH_PARAMS_SIZE => return Ok(Value::Number(from_u64(params.list.len() as u64))),
+        URL_SEARCH_PARAMS_GET => {
+            return match params.get(&name) {
+                Some(found) => agent.string(&found),
+                None => Ok(Value::Null),
+            };
+        }
+        URL_SEARCH_PARAMS_GET_ALL => return crate::node_api::strings(agent, &params.get_all(&name), budget),
+        URL_SEARCH_PARAMS_HAS => return Ok(Value::Boolean(params.has(&name, value.as_deref()))),
+        URL_SEARCH_PARAMS_TO_STRING => return latin1(agent, &params.serialize()),
+        URL_SEARCH_PARAMS_APPEND => if let Some(given) = &value { params.append(&name, given) },
+        URL_SEARCH_PARAMS_SET => if let Some(given) = &value { params.set(&name, given) },
+        URL_SEARCH_PARAMS_DELETE => params.delete(&name, value.as_deref()),
+        URL_SEARCH_PARAMS_SORT => params.sort(),
+        _ => return Err(Abrupt::Defect),
+    }
+    // The update steps: the URL's query follows its URLSearchParams.
+    if let Some(url) = of {
+        let written = params.serialize();
+        if let Some(entry) = agent.host.things.entry_mut(url) {
+            if let Thing::Url(held, _) = &mut entry.thing {
+                held.query = if written.len() == 0 { None } else { Some(written) };
+            }
+        }
+    }
+    if let Some(entry) = agent.host.things.entry_mut(handle) {
+        if let Thing::Params(held, _) = &mut entry.thing {
+            *held = params;
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+// ---- Text encoding
+
+/// `new TextDecoder(label, options)`.
+#[unconfined]
+fn new_decoder(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Thing> {
+    let label = match argument(arguments, 0) {
+        Value::Undefined => b"utf-8".to_vec(),
+        given => utf8(agent, given, budget)?,
+    };
+    let options = argument(arguments, 1);
+    match options {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The options are no object")),
+    }
+    let fatal = member_flag(agent, options, b"fatal", budget)? == Some(true);
+    let ignore_bom = member_flag(agent, options, b"ignoreBOM", budget)? == Some(true);
+    let trimmed = label.trim_ascii().to_ascii_lowercase();
+    for &known in &UTF8_LABELS {
+        if trimmed.as_slice() == known {
+            return Ok(Thing::Decoder(Decoder::new(fatal, ignore_bom), fatal, ignore_bom));
+        }
+    }
+    Err(agent.error(ErrorKind::Range, b"The page has no such encoding"))
+}
+
+/// The members of the TextDecoder `handle`.
+#[unconfined]
+fn decoder_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let (fatal, ignore_bom) = match agent.host.things.thing(handle) {
+        Some(Thing::Decoder(_, fatal, ignore_bom)) => (*fatal, *ignore_bom),
+        _ => return Err(Abrupt::Defect),
+    };
+    match id {
+        TEXT_DECODER_ENCODING => return agent.ascii(b"utf-8"),
+        TEXT_DECODER_FATAL => return Ok(Value::Boolean(fatal)),
+        TEXT_DECODER_IGNORE_BOM => return Ok(Value::Boolean(ignore_bom)),
+        _ => {}
+    }
+    let given = argument(arguments, 0);
+    if given != Value::Undefined && agent.bytes_of(given)?.is_none() {
+        return Err(agent.type_error(b"The input is no buffer or view"));
+    }
+    let options = argument(arguments, 1);
+    match options {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The options are no object")),
+    }
+    let stream = member_flag(agent, options, b"stream", budget)? == Some(true);
+    let bytes = match agent.bytes_of(given)? {
+        Some(bytes) => bytes,
+        None => Vec::new(),
+    };
+    agent.charge_text(bytes.len() as u64)?;
+    let decoded = match agent.host.things.entry_mut(handle) {
+        Some(entry) => match &mut entry.thing {
+            Thing::Decoder(decoder, _, _) => decoder.decode(&bytes, stream),
+            _ => return Err(Abrupt::Defect),
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    match decoded {
+        Some(written) => agent.string(&written),
+        None => Err(agent.type_error(b"The bytes are not UTF-8")),
+    }
+}
+
+/// The members of TextEncoder.
+#[unconfined]
+fn encoder_member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    match id {
+        TEXT_ENCODER_ENCODING => agent.ascii(b"utf-8"),
+        TEXT_ENCODER_ENCODE => {
+            let given = match argument(arguments, 0) {
+                Value::Undefined => Vec::new(),
+                value => text(agent, value, budget)?,
+            };
+            agent.charge_text(given.len() as u64)?;
+            agent.new_byte_array(&encoding::encode(&given))
+        }
+        TEXT_ENCODER_ENCODE_INTO => {
+            let given = text(agent, argument(arguments, 0), budget)?;
+            let destination = argument(arguments, 1);
+            let is_bytes = match destination {
+                Value::Object(o) => match agent.typed_array_of(o) {
+                    Some(slots) => slots.element == js::builtins::buffer::ElementType::Uint8,
+                    None => false,
+                },
+                _ => false,
+            };
+            if !is_bytes {
+                return Err(agent.type_error(b"The destination is no Uint8Array"));
+            }
+            agent.charge_text(given.len() as u64)?;
+            let capacity = match agent.bytes_of(destination)? {
+                Some(bytes) => bytes.len(),
+                None => 0,
+            };
+            let (written, read) = encoding::encode_into(&given, capacity);
+            agent.write_bytes(destination, &written)?;
+            let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+            let result = agent.object(Kind::Ordinary, prototype)?;
+            let read_key = agent.key(b"read")?;
+            agent.put_own(result, read_key, Property::plain(Value::Number(from_u64(read as u64))))?;
+            let written_key = agent.key(b"written")?;
+            agent.put_own(result, written_key, Property::plain(Value::Number(from_u64(written.len() as u64))))?;
+            Ok(Value::Object(result))
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+// ---- Headers
+
+/// The TypeError of what a Headers method refused.
+#[unconfined]
+fn refused(agent: &mut Agent<Window>, why: Thrown) -> Abrupt {
+    match why {
+        Thrown::InvalidName => agent.type_error(b"The header's name is not one"),
+        Thrown::InvalidValue => agent.type_error(b"The header's value is not one"),
+        Thrown::Immutable => agent.type_error(b"The headers cannot change"),
+    }
+}
+
+/// "Fill" a header list with a HeadersInit (Fetch §5.1); what it reads is rooted until the caller lets go.
+#[unconfined]
+fn filled(agent: &mut Agent<Window>, init: Value, guard: Guard, budget: u32) -> Completion<Headers> {
+    let mut headers = Headers::new(guard);
+    if init == Value::Undefined {
+        return Ok(headers);
+    }
+    for &(name, value) in &pairs_of(agent, init, true, budget)? {
+        let name = byte_string(agent, name, budget)?;
+        let value = byte_string(agent, value, budget)?;
+        if let Err(why) = headers.append(&name, &value) {
+            return Err(refused(agent, why));
+        }
+    }
+    Ok(headers)
+}
+
+/// A header list with this guard that a HeadersInit fills.
+#[unconfined]
+pub fn new_headers(agent: &mut Agent<Window>, init: Value, guard: Guard, budget: u32) -> Completion<Headers> {
+    let base = agent.roots.len();
+    let made = filled(agent, init, guard, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// The members of the Headers `handle`, but those of an iterable.
+#[unconfined]
+fn headers_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let mut name: Vec<u8> = Vec::new();
+    let mut value: Vec<u8> = Vec::new();
+    if id != HEADERS_GET_SET_COOKIE {
+        name = byte_string(agent, argument(arguments, 0), budget)?;
+    }
+    if id == HEADERS_APPEND || id == HEADERS_SET {
+        value = byte_string(agent, argument(arguments, 1), budget)?;
+    }
+    let outcome = match agent.host.things.entry_mut(handle) {
+        Some(entry) => match &mut entry.thing {
+            Thing::Headers(headers) => match id {
+                HEADERS_APPEND => headers.append(&name, &value),
+                HEADERS_SET => headers.set(&name, &value),
+                HEADERS_DELETE => headers.delete(&name),
+                _ => Ok(()),
+            },
+            _ => return Err(Abrupt::Defect),
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    if let Err(why) = outcome {
+        return Err(refused(agent, why));
+    }
+    let Some(Thing::Headers(headers)) = agent.host.things.thing(handle) else { return Err(Abrupt::Defect) };
+    match id {
+        HEADERS_APPEND | HEADERS_SET | HEADERS_DELETE => Ok(Value::Undefined),
+        HEADERS_HAS => match headers.has(&name) {
+            Ok(has) => Ok(Value::Boolean(has)),
+            Err(why) => Err(refused(agent, why)),
+        },
+        HEADERS_GET => match headers.get(&name) {
+            Ok(Some(found)) => latin1(agent, &found),
+            Ok(None) => Ok(Value::Null),
+            Err(why) => Err(refused(agent, why)),
+        },
+        HEADERS_GET_SET_COOKIE => {
+            let mut list: Vec<Vec<u16>> = Vec::new();
+            for cookie in &headers.get_set_cookie() {
+                let mut written: Vec<u16> = Vec::new();
+                for &byte in cookie {
+                    written.push(byte as u16);
+                }
+                list.push(written);
+            }
+            crate::node_api::strings(agent, &list, budget)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+// ---- Iterables
+
+/// The pair at `index` of an iterable thing, None past its end. Each value is rooted until the caller lets
+/// go.
+#[unconfined]
+fn pair(agent: &mut Agent<Window>, handle: u64, index: usize, budget: u32) -> Completion<Option<(Value, Value)>> {
+    let (name, value) = match agent.host.things.thing(handle) {
+        Some(Thing::Form(form)) => match form.entries.get(index) {
+            Some(entry) => (entry.name.clone(), None),
+            None => return Ok(None),
+        },
+        Some(Thing::Params(params, _)) => match params.list.get(index) {
+            Some((name, value)) => (name.clone(), Some(value.clone())),
+            None => return Ok(None),
+        },
+        Some(Thing::Headers(headers)) => match headers.pairs().headers.get(index) {
+            Some((name, value)) => {
+                let (mut wide_name, mut wide_value): (Vec<u16>, Vec<u16>) = (Vec::new(), Vec::new());
+                for &byte in name {
+                    wide_name.push(byte as u16);
+                }
+                for &byte in value {
+                    wide_value.push(byte as u16);
+                }
+                (wide_name, Some(wide_value))
+            }
+            None => return Ok(None),
+        },
+        _ => return Err(Abrupt::Defect),
+    };
+    let name = agent.string(&name)?;
+    agent.roots.push(name);
+    let value = match value {
+        Some(units) => agent.string(&units)?,
+        None => match entry_value(agent, handle, index, budget)? {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+    };
+    agent.roots.push(value);
+    Ok(Some((name, value)))
+}
+
+/// `forEach(callback, thisArg)`, which sees what the callback changes.
+#[unconfined]
+fn for_each(agent: &mut Agent<Window>, this: Value, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let callback = argument(arguments, 0);
+    if !is_callable(&agent.heap, callback) {
+        return Err(agent.type_error(b"The callback is not a function"));
+    }
+    for index in 0..usize::MAX {
+        agent.charge(1)?;
+        let base = agent.roots.len();
+        let found = pair(agent, handle, index, budget);
+        let outcome = match found {
+            Ok(Some((name, value))) => match agent.call(callback, argument(arguments, 1), &[value, name, this], budget) {
+                Ok(_) => Ok(true),
+                Err(abrupt) => Err(abrupt),
+            },
+            Ok(None) => Ok(false),
+            Err(abrupt) => Err(abrupt),
+        };
+        agent.roots.truncate(base);
+        if !outcome? {
+            break;
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// The prototype object of the iterators of the interface at `place` (Web IDL §3.7.10.2).
+#[unconfined]
+fn iterator_prototype(agent: &mut Agent<Window>, place: u8) -> Completion<Value> {
+    for &(interface, prototype) in &agent.host.things.iterators {
+        if interface == place {
+            return Ok(prototype);
+        }
+    }
+    let above = agent.intrinsic(Intrinsic::IteratorPrototype);
+    let prototype = agent.object(Kind::Ordinary, above)?;
+    let next = agent.builtin_function(Builtin::Host(ITERATOR_NEXT), &[], 0, b"next")?;
+    let next_key = agent.key(b"next")?;
+    agent.put_own(prototype, next_key, Property::plain(next))?;
+    let mut name: Vec<u8> = Vec::new();
+    if let Some(&(interface, _, _, _, _, _, _)) = INTERFACES.get(place as usize) {
+        name.extend_from_slice(interface);
+    }
+    name.extend_from_slice(b" Iterator");
+    let tag = agent.ascii(&name)?;
+    let Value::Symbol(symbol) = agent.intrinsic(Intrinsic::SymbolToStringTag) else { return Err(Abrupt::Defect) };
+    agent.put_own(prototype, js::atom::Key::Symbol(symbol), Property { slot: Slot::Data(tag, false), enumerable: false, configurable: true })?;
+    agent.host.things.iterators.push((place, Value::Object(prototype)));
+    Ok(Value::Object(prototype))
+}
+
+/// `next()` of an iterator.
+#[unconfined]
+pub fn next(agent: &mut Agent<Window>, this: Value, budget: u32) -> Completion<Value> {
+    let Some((ITERATOR_CLASS, handle)) = agent.platform_object(this) else {
+        return Err(agent.type_error(b"Illegal invocation"));
+    };
+    let Some(&Thing::Iterator { of, kind, index }) = agent.host.things.thing(handle) else { return Err(Abrupt::Defect) };
+    let base = agent.roots.len();
+    let given = next_steps(agent, handle, of, kind, index, budget);
+    agent.roots.truncate(base);
+    given
+}
+
+/// `next`'s steps, what it makes rooted until it returns.
+#[unconfined]
+fn next_steps(agent: &mut Agent<Window>, handle: u64, of: u64, kind: u8, index: usize, budget: u32) -> Completion<Value> {
+    let Some((name, value)) = pair(agent, of, index, budget)? else { return agent.iter_result(Value::Undefined, true) };
+    if let Some(entry) = agent.host.things.entry_mut(handle) {
+        if let Thing::Iterator { index: at, .. } = &mut entry.thing {
+            *at = index.saturating_add(1);
+        }
+    }
+    let given = match kind {
+        KEYS => name,
+        VALUES => value,
+        _ => agent.create_array_from_list(&[name, value], budget)?,
+    };
+    agent.roots.push(given);
+    agent.iter_result(given, false)
+}
+
+/// The kind of iterator that a member of an iterable interface makes, None for another member.
+fn iterates(id: u32) -> Option<u8> {
+    match id {
+        URL_SEARCH_PARAMS_ENTRIES | HEADERS_ENTRIES | FORM_DATA_ENTRIES => Some(ENTRIES),
+        URL_SEARCH_PARAMS_KEYS | HEADERS_KEYS | FORM_DATA_KEYS => Some(KEYS),
+        URL_SEARCH_PARAMS_VALUES | HEADERS_VALUES | FORM_DATA_VALUES => Some(VALUES),
+        _ => None,
+    }
+}
+
+// ---- Members
+
+/// The constructors, static functions and members of these interfaces; None if `id` is of another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    match id {
+        NEW_URL => {
+            let Some(parsed) = parse_url(agent, arguments, budget)? else {
+                return Err(agent.type_error(b"The URL does not parse"));
+            };
+            let given = member_value(agent, new_target, b"prototype", budget)?;
+            let prototype = if given.is_object() { given } else { agent.host.interfaces.prototype(I_URL) };
+            return Ok(Some(url_object(agent, parsed, prototype)?));
+        }
+        STATIC_URL_PARSE => {
+            let Some(parsed) = parse_url(agent, arguments, budget)? else { return Ok(Some(Value::Null)) };
+            let prototype = agent.host.interfaces.prototype(I_URL);
+            return Ok(Some(url_object(agent, parsed, prototype)?));
+        }
+        STATIC_URL_CAN_PARSE => return Ok(Some(Value::Boolean(parse_url(agent, arguments, budget)?.is_some()))),
+        NEW_URL_SEARCH_PARAMS => {
+            let params = new_params(agent, first, budget)?;
+            return Ok(Some(make(agent, I_URL_SEARCH_PARAMS, Thing::Params(params, None), new_target, budget)?));
+        }
+        NEW_TEXT_ENCODER => return Ok(Some(make(agent, I_TEXT_ENCODER, Thing::Encoder, new_target, budget)?)),
+        NEW_TEXT_DECODER => {
+            let decoder = new_decoder(agent, arguments, budget)?;
+            return Ok(Some(make(agent, I_TEXT_DECODER, decoder, new_target, budget)?));
+        }
+        NEW_HEADERS => {
+            let headers = new_headers(agent, first, Guard::None, budget)?;
+            return Ok(Some(make(agent, I_HEADERS, Thing::Headers(headers), new_target, budget)?));
+        }
+        _ => {}
+    }
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if !is_thing(class) || class == ITERATOR_CLASS {
+        return Ok(None);
+    }
+    if let Some(kind) = iterates(id) {
+        let prototype = iterator_prototype(agent, (class % 0x100) as u8)?;
+        let (_, object) = add(agent, ITERATOR_CLASS, prototype, Thing::Iterator { of: handle, kind, index: 0 }, this)?;
+        return Ok(Some(object));
+    }
+    if id == URL_SEARCH_PARAMS_FOR_EACH || id == HEADERS_FOR_EACH || id == FORM_DATA_FOR_EACH {
+        return Ok(Some(for_each(agent, this, handle, arguments, budget)?));
+    }
+    let value = if class == I_URL as u32 {
+        url_member(agent, id, handle, arguments, budget)?
+    } else if class == I_URL_SEARCH_PARAMS as u32 {
+        params_member(agent, id, handle, arguments, budget)?
+    } else if class == I_TEXT_ENCODER as u32 {
+        encoder_member(agent, id, arguments, budget)?
+    } else if class == I_TEXT_DECODER as u32 {
+        decoder_member(agent, id, handle, arguments, budget)?
+    } else {
+        headers_member(agent, id, handle, arguments, budget)?
+    };
+    Ok(Some(value))
+}

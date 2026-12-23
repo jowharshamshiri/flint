@@ -1,0 +1,1120 @@
+//! A document's scripts as its page loads and after (HTML §4.12.1.1 "prepare" and "execute the script element", §13.2.6.4.8
+//! the parser's script end tag, §13.2.7 "the end", §8.4.3 document.write): `script` says what a script element is and where
+//! it waits, and this module fetches the scripts, runs them in their order, and fires the document's events.
+//!
+//! The page's host gives the document's bytes with `feed` and `end`. The parser runs in tasks of the page's own
+//! (`PARSE_TASK`), until it has no more input or waits for a script; what loading does once parsing stops is one step a
+//! task.
+
+use crate::body::utf8_decode;
+use crate::cors::Credentials;
+use crate::csp::{self, Delivery, Disposition, Inline};
+use crate::dynamic;
+use crate::encoding::{self, Declared};
+use crate::events::{WINDOW_TARGET, fire};
+use crate::exception;
+use crate::fetch::{Kind as ResponseKind, Referrer, Request, Response};
+use crate::interfaces::*;
+use crate::modules::{self, Origins};
+use crate::net::{self, Goal};
+use crate::node_api;
+use crate::nodes::{self, done, failed};
+use crate::origin::Origin;
+use crate::realm::REPORT;
+use crate::referrer;
+use crate::reflect::{base_url, referrer_policy};
+use crate::request::Destination;
+use crate::script::{self, Kind, Placement};
+use crate::sources::{self, Written};
+use crate::text as units;
+use crate::violations::Resource;
+use crate::window::{Window, checkpoint, report, text};
+use dom::events::Target;
+use dom::name;
+use dom::node::{Dom, Exception, NodeId, ScriptState};
+use html::parser::{Parser, Yield};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtin::Builtin;
+use js::realm::Intrinsic;
+use js::value::Value;
+use policy::url::{self, Url};
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+
+/// The number of the tasks that run the page's parser and the steps of its load, in the page's event loop.
+pub const PARSE_TASK: u64 = (1 << 63) + 2;
+
+/// The most scripts that one run of the parser stops at; each costs a step of the task's fuel too, of which there are fewer.
+const MAX_SCRIPTS: u32 = u32::MAX;
+
+/// document.readyState.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Loading,
+    Interactive,
+    Complete,
+}
+
+/// How far the document's load has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// No bytes were given yet.
+    Empty,
+    Parsing,
+    /// Parsing stopped: the scripts that waited for it run.
+    Deferred,
+    /// DOMContentLoaded is due.
+    ContentLoaded,
+    /// The document waits for the scripts that delay its load event.
+    Waiting,
+    Loaded,
+}
+
+/// What a script element runs.
+#[derive(Clone, Drop)]
+pub enum Content {
+    /// Its response has not come.
+    Loading,
+    /// It has none: its error event is due.
+    Failed,
+    Classic(Vec<u8>, Origins),
+    /// A module, whose graph has loaded.
+    Module(u32),
+    /// An import map's text, and the base URL of its document.
+    ImportMap(Vec<u16>, Url),
+    /// It throws this when it runs: its source, or a module's that it imports, does not parse.
+    Throws(Value),
+}
+
+/// A script element that was prepared and has not run.
+#[derive(Clone, Drop)]
+struct Pending {
+    element: NodeId,
+    /// The element's object, which lives until the script has run.
+    object: Value,
+    placement: Placement,
+    external: bool,
+    content: Content,
+}
+
+/// The page's parser and scripts.
+#[derive(Drop)]
+pub struct Scripting {
+    parser: Option<Parser>,
+    stage: Stage,
+    pub readiness: Readiness,
+    /// A `PARSE_TASK` is queued.
+    queued: bool,
+    scripts: HashMap<u64, Pending>,
+    next: u64,
+    /// The pending parsing-blocking script.
+    blocking: Option<u64>,
+    /// The scripts that run when the document has finished parsing, and those that run in order as soon as possible.
+    deferred: VecDeque<u64>,
+    in_order: VecDeque<u64>,
+    /// The scripts that became ready where none could run: a task goes on with each.
+    due: VecDeque<u64>,
+    /// document.currentScript.
+    current: Option<NodeId>,
+    /// The scripts running that the parser runs: only they may write to it.
+    writers: u32,
+    ignore_destructive_writes: u32,
+    /// The steps of what the parser did to the tree are running, not those of a script's operation.
+    pub by_parser: bool,
+    /// The line and the column of the text of the script element that the parser has just read, until it is prepared.
+    place: Option<(u32, u32)>,
+    /// The document is UTF-8 whatever its markup says.
+    certain: bool,
+    /// The encoding of a document that Flint does not decode: it is not parsed (F03).
+    refused: Option<&'static [u8]>,
+}
+
+impl Scripting {
+    pub fn new() -> Scripting {
+        Scripting {
+            parser: None,
+            stage: Stage::Empty,
+            readiness: Readiness::Complete,
+            queued: false,
+            scripts: HashMap::new(),
+            next: 0,
+            blocking: None,
+            deferred: VecDeque::new(),
+            in_order: VecDeque::new(),
+            due: VecDeque::new(),
+            current: None,
+            writers: 0,
+            ignore_destructive_writes: 0,
+            by_parser: false,
+            place: None,
+            certain: false,
+            refused: None,
+        }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for (_, pending) in &self.scripts {
+            out.push(pending.object);
+            if let Content::Throws(error) = pending.content {
+                out.push(error);
+            }
+        }
+    }
+
+    /// Where the parser read the text of the `script` or `style` element that it is in: its line and column.
+    pub fn text_place(&self) -> Option<(u32, u32)> {
+        match &self.parser {
+            Some(parser) => Some(parser.text_place),
+            None => None,
+        }
+    }
+
+    /// Whether the document's load event has fired, or no document was given.
+    pub fn is_loaded(&self) -> bool {
+        self.stage == Stage::Loaded || self.stage == Stage::Empty
+    }
+
+    /// The encoding that the document declares and Flint does not decode: the page's host gives its user this in place of the
+    /// document (F03).
+    pub fn refused(&self) -> Option<&'static [u8]> {
+        self.refused
+    }
+
+    fn is_ready(&self, number: u64) -> bool {
+        match self.scripts.get(&number) {
+            Some(pending) => !matches!(pending.content, Content::Loading),
+            None => false,
+        }
+    }
+}
+
+// ---- The host's side
+
+/// Says what the response of the page's document says of its encoding: its Content-Type, and the first bytes of its body. This
+/// comes before any `feed`; a document in an encoding other than UTF-8 is refused (`Scripting::refused`).
+pub fn open(host: &mut Window, content_type: Option<&[u8]>, start: &[u8]) {
+    match encoding::declared(content_type, start) {
+        Declared::Certain => host.scripting.certain = true,
+        Declared::Tentative => {}
+        Declared::Unsupported(name) => host.scripting.refused = Some(name),
+    }
+}
+
+/// Gives the page more of its document's bytes.
+#[unconfined]
+pub fn feed(agent: &mut Agent<Window>, bytes: &[u8]) -> Completion<()> {
+    let document = agent.host.nodes.document;
+    let scripting = &mut agent.host.scripting;
+    if scripting.refused.is_some() {
+        return Ok(());
+    }
+    if scripting.stage == Stage::Empty {
+        scripting.stage = Stage::Parsing;
+        scripting.readiness = Readiness::Loading;
+        scripting.parser = Some(Parser::for_document(document, true));
+        agent.host.nodes.parsing = true;
+    }
+    if let Some(parser) = &mut agent.host.scripting.parser {
+        parser.feed(bytes);
+    }
+    parse_later(agent)
+}
+
+/// Says that the document's bytes have ended.
+#[unconfined]
+pub fn end(agent: &mut Agent<Window>) -> Completion<()> {
+    feed(agent, b"")?;
+    if let Some(parser) = &mut agent.host.scripting.parser {
+        parser.end();
+    }
+    Ok(())
+}
+
+/// Queues the task that goes on with the parser and the load, unless it is queued.
+#[unconfined]
+pub fn parse_later(agent: &mut Agent<Window>) -> Completion<()> {
+    if !agent.host.scripting.queued {
+        agent.host.scripting.queued = true;
+        let now = agent.host.elapsed()?;
+        agent.host.events.queue(PARSE_TASK, now);
+    }
+    Ok(())
+}
+
+// ---- The parser and the load
+
+/// The steps of a `PARSE_TASK`.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    agent.host.scripting.queued = false;
+    if let Some(number) = agent.host.scripting.due.pop_front() {
+        // The rest of what is due comes in tasks after this one.
+        parse_later(agent)?;
+        return ready_now(agent, number, budget);
+    }
+    match agent.host.scripting.stage {
+        Stage::Parsing => parse(agent, budget),
+        Stage::Deferred => run_deferred(agent, budget),
+        Stage::ContentLoaded => {
+            agent.host.scripting.stage = Stage::Waiting;
+            let document = agent.host.nodes.document;
+            fire(agent, Target::Node(document), None, b"DOMContentLoaded", I_EVENT, (true, false), &[], budget)?;
+            load_if_done(agent)
+        }
+        Stage::Waiting => load(agent, budget),
+        Stage::Empty | Stage::Loaded => Ok(()),
+    }
+}
+
+/// Runs the parser until it waits for input or for a script, or stops.
+#[unconfined]
+fn parse(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    for _ in 0..MAX_SCRIPTS {
+        agent.charge(1)?;
+        if let Some(number) = agent.host.scripting.blocking {
+            if !agent.host.scripting.is_ready(number) || agent.host.resources.blocks_scripts() {
+                return Ok(());
+            }
+            agent.host.scripting.blocking = None;
+            let resumed = match &mut agent.host.scripting.parser {
+                Some(parser) => parser.begin_script(),
+                None => return Err(Abrupt::Defect),
+            };
+            done!(agent, resumed);
+            write_while(agent, number, budget)?;
+            if agent.host.scripting.parser.is_none() {
+                return Ok(());
+            }
+            script_done(agent)?;
+            continue;
+        }
+        let yielded = run_parser(agent, false)?;
+        if refuses(agent)? {
+            return Ok(());
+        }
+        match yielded {
+            Yield::NeedInput => return settle_parsed(agent, budget),
+            Yield::Script(element) => {
+                settle_parsed(agent, budget)?;
+                end_tag(agent, element, budget)?;
+                if agent.host.scripting.parser.is_none() {
+                    return Ok(());
+                }
+            }
+            Yield::Done => {
+                settle_parsed(agent, budget)?;
+                return stop(agent, budget);
+            }
+        }
+    }
+    Err(Abrupt::Fuel)
+}
+
+/// Whether a `meta` element that the parser met declares an encoding that Flint does not decode: the document goes no further,
+/// and none of the scripts after the element runs.
+#[unconfined]
+fn refuses(agent: &mut Agent<Window>) -> Completion<bool> {
+    if agent.host.scripting.certain {
+        return Ok(false);
+    }
+    let mut label: Vec<u8> = Vec::new();
+    if let Some(parser) = &agent.host.scripting.parser {
+        if let Some(declared) = &parser.declared_encoding {
+            for &c in declared {
+                // What is not ASCII is in no label.
+                label.push(u8::try_from(c).unwrap_or(0xff));
+            }
+        }
+    }
+    let Some(name) = encoding::refused(&label) else { return Ok(false) };
+    agent.host.scripting.refused = Some(name);
+    agent.host.scripting.parser = None;
+    agent.host.scripting.stage = Stage::Loaded;
+    done!(agent, agent.host.nodes.parsed());
+    Ok(true)
+}
+
+/// The steps of what the parser did to the tree.
+#[unconfined]
+fn settle_parsed(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    agent.host.scripting.by_parser = true;
+    let settled = node_api::settle(agent, budget);
+    agent.host.scripting.by_parser = false;
+    settled
+}
+
+/// Runs the parser, or its nested run over what document.write inserted.
+#[unconfined]
+fn run_parser(agent: &mut Agent<Window>, nested: bool) -> Completion<Yield> {
+    let host = &mut agent.host;
+    let Some(parser) = &mut host.scripting.parser else { return Err(Abrupt::Defect) };
+    let ran = if nested {
+        parser.run_nested(&mut host.nodes.dom, &mut host.nodes.elements)
+    } else {
+        parser.run(&mut host.nodes.dom, &mut host.nodes.elements)
+    };
+    Ok(done!(agent, ran))
+}
+
+#[unconfined]
+fn script_done(agent: &mut Agent<Window>) -> Completion<()> {
+    let ended = match &mut agent.host.scripting.parser {
+        Some(parser) => parser.script_done(),
+        None => return Err(Abrupt::Defect),
+    };
+    Ok(done!(agent, ended))
+}
+
+/// A script end tag (§13.2.6.4.8): the script is prepared, which runs an inline one.
+#[unconfined]
+fn end_tag(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    let done = checkpoint(agent, budget);
+    survive(agent, done)?;
+    let writers = agent.host.scripting.writers;
+    agent.host.scripting.writers = writers.saturating_add(1);
+    if let Some(parser) = &agent.host.scripting.parser {
+        agent.host.scripting.place = Some(parser.text_place);
+    }
+    let prepared = prepare(agent, element, budget);
+    agent.host.scripting.place = None;
+    agent.host.scripting.writers = writers;
+    prepared?;
+    // The script may have stopped the page.
+    if agent.host.scripting.parser.is_none() { Ok(()) } else { script_done(agent) }
+}
+
+/// Runs a script that the parser waited for, which may write to the parser.
+#[unconfined]
+fn write_while(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    let writers = agent.host.scripting.writers;
+    agent.host.scripting.writers = writers.saturating_add(1);
+    let ran = execute(agent, number, budget);
+    agent.host.scripting.writers = writers;
+    ran
+}
+
+/// window.stop() (§7.5.9 "stop loading", §13.2.8 "abort a parser"): nothing that the page waits for comes any more, and a document
+/// that was being parsed ends where it is, complete and without a load event.
+#[unconfined]
+pub fn halt(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    crate::net::stop(agent)?;
+    let scripting = &mut agent.host.scripting;
+    if scripting.parser.is_none() {
+        return Ok(());
+    }
+    scripting.parser = None;
+    scripting.stage = Stage::Loaded;
+    scripting.scripts.clear();
+    scripting.blocking = None;
+    scripting.deferred.clear();
+    scripting.in_order.clear();
+    scripting.due.clear();
+    done!(agent, agent.host.nodes.parsed());
+    ready(agent, Readiness::Interactive, budget)?;
+    ready(agent, Readiness::Complete, budget)
+}
+
+/// Parsing stops (§13.2.7): the document is interactive.
+#[unconfined]
+fn stop(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    agent.host.scripting.parser = None;
+    agent.host.scripting.stage = Stage::Deferred;
+    done!(agent, agent.host.nodes.parsed());
+    ready(agent, Readiness::Interactive, budget)?;
+    run_deferred(agent, budget)
+}
+
+/// Sets document.readyState and says so.
+#[unconfined]
+fn ready(agent: &mut Agent<Window>, readiness: Readiness, budget: u32) -> Completion<()> {
+    agent.host.scripting.readiness = readiness;
+    let document = agent.host.nodes.document;
+    fire(agent, Target::Node(document), None, b"readystatechange", I_EVENT, (false, false), &[], budget)?;
+    Ok(())
+}
+
+/// Runs the scripts that waited for parsing to stop, in their order; DOMContentLoaded comes after the last, in a task.
+#[unconfined]
+fn run_deferred(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    for _ in 0..MAX_SCRIPTS {
+        let Some(&number) = agent.host.scripting.deferred.front() else { break };
+        agent.charge(1)?;
+        if !agent.host.scripting.is_ready(number) || agent.host.resources.blocks_scripts() {
+            return Ok(());
+        }
+        agent.host.scripting.deferred.pop_front();
+        execute(agent, number, budget)?;
+        checkpoint(agent, budget)?;
+    }
+    agent.host.scripting.stage = Stage::ContentLoaded;
+    parse_later(agent)
+}
+
+/// Goes on to the load event once nothing delays it.
+#[unconfined]
+pub fn load_if_done(agent: &mut Agent<Window>) -> Completion<()> {
+    if agent.host.scripting.stage == Stage::Waiting && !is_delayed(&agent.host) { parse_later(agent) } else { Ok(()) }
+}
+
+/// Whether something delays the document's load event: a script, an image or a style sheet.
+fn is_delayed(host: &Window) -> bool {
+    host.scripting.scripts.len() > 0 || host.resources.delays_load()
+}
+
+/// The document has loaded (§13.2.7 steps 9 to 11).
+#[unconfined]
+fn load(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if is_delayed(&agent.host) {
+        return Ok(());
+    }
+    agent.host.scripting.stage = Stage::Loaded;
+    ready(agent, Readiness::Complete, budget)?;
+    let document = Target::Node(agent.host.nodes.document);
+    let window = Target::Host(WINDOW_TARGET);
+    fire(agent, window, Some(document), b"load", I_EVENT, (false, false), &[], budget)?;
+    let persisted = [(PAGE_TRANSITION_EVENT_PERSISTED, Value::Boolean(false))];
+    fire(agent, window, Some(document), b"pageshow", I_PAGE_TRANSITION_EVENT, (true, true), &persisted, budget)?;
+    Ok(())
+}
+
+// ---- A script element
+
+pub fn attribute(agent: &Agent<Window>, element: NodeId, local: &[u8]) -> Result<Option<Vec<u16>>, Exception> {
+    agent.host.nodes.dom.attribute_value(element, local)
+}
+
+/// The script's `event` and `for` attributes name nothing but the window's load (§4.12.1.1 step 20).
+fn is_for_load(event: &[u16], target: &[u16]) -> bool {
+    let target = trimmed(target);
+    let event = trimmed(event);
+    name::equal_ignoring_ascii_case(&target, &name::ascii(b"window"))
+        && (name::equal_ignoring_ascii_case(&event, &name::ascii(b"onload")) || name::equal_ignoring_ascii_case(&event, &name::ascii(b"onload()")))
+}
+
+fn trimmed(text: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut spaces: Vec<u16> = Vec::new();
+    for &unit in text {
+        if name::is_ascii_whitespace(unit) {
+            if out.len() > 0 {
+                spaces.push(unit);
+            }
+        } else {
+            out.extend_from_slice(&spaces);
+            spaces.clear();
+            out.push(unit);
+        }
+    }
+    out
+}
+
+/// The CSP checks' view of a `script` or `style` element. The white space around a nonce is not of it.
+pub fn csp_element(agent: &Agent<Window>, element: NodeId, parser_inserted: bool) -> Result<csp::Element, Exception> {
+    let nonce = match agent.host.nodes.dom.nonce(element)? {
+        Some(given) => Some(trimmed(&given)),
+        None => None,
+    };
+    let data = agent.host.nodes.dom.element(element)?;
+    let mut attributes: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    for given in &data.attributes {
+        attributes.push((given.local.clone(), given.value.clone()));
+    }
+    let nonceable = csp::is_nonceable(nonce.is_some(), data.is_script(), data.duplicate_attribute, &attributes);
+    Ok(csp::Element { nonce, nonceable, parser_inserted })
+}
+
+/// The nonce that a script element's requests carry: none for one that is not nonceable, whose nonce allows nothing (Content Security
+/// Policy §6.7.3.1).
+fn usable_nonce(view: &csp::Element) -> Vec<u16> {
+    match &view.nonce {
+        Some(nonce) if view.nonceable => nonce.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// What preparing reads of an element.
+#[derive(Drop)]
+struct Read {
+    state: ScriptState,
+    source: Vec<u16>,
+    src: Option<Vec<u16>>,
+    kind: Option<Kind>,
+    connected: bool,
+    in_page: bool,
+}
+
+/// The address of a script element's script: its `src`, or for an SVG one its `href`, or else its `xlink:href` (SVG 2 §16.1.1).
+fn address(dom: &Dom, element: NodeId) -> Result<Option<Vec<u16>>, Exception> {
+    if dom.element(element)?.namespace.is_html() {
+        return dom.attribute_value(element, b"src");
+    }
+    match dom.attribute_value(element, b"href")? {
+        Some(given) => Ok(Some(given)),
+        None => dom.get_attribute_ns(element, Some(&name::ascii(name::XLINK_NS)), &name::ascii(b"href")),
+    }
+}
+
+fn read(agent: &Agent<Window>, element: NodeId) -> Result<Read, Exception> {
+    let dom = &agent.host.nodes.dom;
+    let kind = script::kind(attribute(agent, element, b"type")?.as_deref(), attribute(agent, element, b"language")?.as_deref());
+    Ok(Read {
+        state: dom.element(element)?.script,
+        source: dom.child_text_content(element)?,
+        src: address(dom, element)?,
+        kind,
+        connected: dom.is_connected(element)?,
+        in_page: dom.node_document(element)? == agent.host.nodes.document,
+    })
+}
+
+/// "Prepare the script element" (§4.12.1.1).
+#[unconfined]
+pub fn prepare(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    let read = done!(agent, read(agent, element));
+    if read.state.already_started || (read.src.is_none() && read.source.len() == 0) || !read.connected {
+        return forget_parser(agent, element, read.state);
+    }
+    let Some(kind) = read.kind else { return forget_parser(agent, element, read.state) };
+    let started = ScriptState { already_started: true, ..read.state };
+    done!(agent, agent.host.nodes.dom.set_script_state(element, started));
+    if !read.in_page || kind == Kind::SpeculationRules {
+        return Ok(());
+    }
+    let classic = kind == Kind::Classic;
+    if classic && done!(agent, attribute(agent, element, b"nomodule")).is_some() {
+        return Ok(());
+    }
+    let view = done!(agent, csp_element(agent, element, read.state.parser_inserted));
+    // The text of an element of the parser's is where the parser read it, and that of one that script made at its beginning.
+    let (line, column) = agent.host.scripting.place.take().unwrap_or((1, 1));
+    let inline = Written { url: agent.host.url.clone(), line, column, muted: false };
+    let mut blocked = false;
+    if read.src.is_none() {
+        let verdict = csp::should_block_inline(&agent.host.policies, &view, Inline::Script, &read.source);
+        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Script), Resource::Inline, &read.source, Some(element), Some(inline.first()));
+        blocked = verdict.blocked;
+    }
+    if blocked {
+        agent.host.log_error(b"The page's Content Security Policy blocks an inline script");
+        return Ok(());
+    }
+    if classic {
+        let event = done!(agent, attribute(agent, element, b"event"));
+        let target = done!(agent, attribute(agent, element, b"for"));
+        if let (Some(event), Some(target)) = (event, target) {
+            if !is_for_load(&event, &target) {
+                return Ok(());
+            }
+        }
+    }
+    let placed = script::Element {
+        kind,
+        has_src: read.src.is_some(),
+        async_attribute: done!(agent, attribute(agent, element, b"async")).is_some(),
+        defer_attribute: done!(agent, attribute(agent, element, b"defer")).is_some(),
+        force_async: read.state.force_async,
+        parser_inserted: read.state.parser_inserted,
+        style_sheet_blocking: agent.host.resources.blocks_scripts(),
+        outermost: true,
+    };
+    let object = nodes::object(agent, element)?;
+    let number = agent.host.scripting.next;
+    agent.host.scripting.next = number.saturating_add(1);
+    let mut pending = Pending { element, object, placement: script::placement(placed), external: read.src.is_some(), content: Content::Loading };
+    let base = base_url(agent, element)?;
+    let setting = script::cors_setting(done!(agent, attribute(agent, element, b"crossorigin")).as_deref());
+    let mut origins = Origins {
+        base: base.clone(),
+        // What it imports is fetched as a module's imports are, whatever kind it is itself (HTML §8.1.4.1).
+        credentials: script::module_credentials(setting),
+        nonce: usable_nonce(&view),
+        parser_inserted: read.state.parser_inserted,
+        referrer_policy: done!(agent, referrer_policy(&agent.host.nodes.dom, element)),
+        written: inline.clone(),
+    };
+    let Some(src) = read.src else {
+        if kind == Kind::Module {
+            wait(agent, number, pending);
+            return modules::inline_script(agent, number, &read.source, origins);
+        }
+        pending.content = if kind == Kind::ImportMap {
+            Content::ImportMap(read.source, base)
+        } else {
+            Content::Classic(units::utf8(&read.source), origins)
+        };
+        if pending.placement == Placement::BlockedByStyleSheet {
+            // A style sheet that blocks scripts comes first.
+            wait(agent, number, pending);
+            return Ok(());
+        }
+        agent.host.scripting.scripts.insert(number, pending);
+        return execute(agent, number, budget);
+    };
+    // An import map is inline alone (§4.12.1.1 step 31.1).
+    let target = if src.len() == 0 || kind == Kind::ImportMap { None } else { url::parse(&units::utf8(&src), Some(&base)).ok() };
+    let Some(target) = target else {
+        // Its error event fires in a task, and nothing waits for it.
+        pending.placement = Placement::AsSoonAsPossible;
+        pending.content = Content::Failed;
+        agent.host.scripting.scripts.insert(number, pending);
+        agent.host.scripting.due.push_back(number);
+        return parse_later(agent);
+    };
+    if kind == Kind::Module {
+        wait(agent, number, pending);
+        let integrity = done!(agent, attribute(agent, element, b"integrity"));
+        origins.base = target.clone();
+        origins.written = Written::file(target.clone(), false);
+        return modules::fetch_script(agent, number, target, integrity, origins);
+    }
+    wait(agent, number, pending);
+    let request = done!(agent, request_of(agent, element, target, &view));
+    net::begin(agent, request, Goal::Script { number })
+}
+
+/// Puts a script that is not ready where it waits.
+#[unconfined]
+fn wait(agent: &mut Agent<Window>, number: u64, pending: Pending) {
+    let scripting = &mut agent.host.scripting;
+    match pending.placement {
+        Placement::ParsingBlocking | Placement::BlockedByStyleSheet => scripting.blocking = Some(number),
+        Placement::WhenParsingFinished => scripting.deferred.push_back(number),
+        Placement::InOrder => scripting.in_order.push_back(number),
+        _ => {}
+    }
+    scripting.scripts.insert(number, pending);
+}
+
+/// An element that is not started yet has no parser any more, and is async unless it says otherwise.
+#[unconfined]
+fn forget_parser(agent: &mut Agent<Window>, element: NodeId, state: ScriptState) -> Completion<()> {
+    if state.already_started || !state.parser_inserted {
+        return Ok(());
+    }
+    let is_async = done!(agent, attribute(agent, element, b"async")).is_some();
+    let freed = ScriptState { already_started: false, parser_inserted: false, force_async: !is_async };
+    Ok(done!(agent, agent.host.nodes.dom.set_script_state(element, freed)))
+}
+
+/// The request of a classic script (§8.1.4.2).
+fn request_of(agent: &Agent<Window>, element: NodeId, target: Url, view: &csp::Element) -> Result<Request, Exception> {
+    let setting = script::cors_setting(attribute(agent, element, b"crossorigin")?.as_deref());
+    let mut request = Request::new(target, Origin::of(&agent.host.url));
+    let (mode, credentials) = script::classic_request(setting);
+    request.mode = mode;
+    request.credentials = credentials;
+    request.destination = Destination::Script;
+    request.referrer = Referrer::Url(agent.host.url.clone());
+    request.integrity = attribute(agent, element, b"integrity")?.unwrap_or(Vec::new());
+    request.nonce = usable_nonce(view);
+    request.referrer_policy = referrer_policy(&agent.host.nodes.dom, element)?;
+    request.parser_inserted = view.parser_inserted;
+    Ok(request)
+}
+
+/// The response of a script's request: the script is ready.
+#[unconfined]
+pub fn loaded(agent: &mut Agent<Window>, number: u64, response: &Response, budget: u32) -> Completion<()> {
+    let element = match agent.host.scripting.scripts.get(&number) {
+        Some(pending) => pending.element,
+        // The page was stopped.
+        None => return Ok(()),
+    };
+    let setting = script::cors_setting(done!(agent, attribute(agent, element, b"crossorigin")).as_deref());
+    let view = done!(agent, csp_element(agent, element, false));
+    let options = Origins {
+        base: agent.host.url.clone(),
+        credentials: script::module_credentials(setting),
+        nonce: usable_nonce(&view),
+        parser_inserted: false,
+        referrer_policy: done!(agent, referrer_policy(&agent.host.nodes.dom, element)),
+        written: Written::file(agent.host.url.clone(), false),
+    };
+    let content = content_of(response, options);
+    if let Some(pending) = agent.host.scripting.scripts.get_mut(&number) {
+        pending.content = content;
+    }
+    ready_now(agent, number, budget)
+}
+
+/// Says what a script runs, now that it is known; a task goes on with it.
+#[unconfined]
+pub fn arrive(agent: &mut Agent<Window>, number: u64, content: Content) -> Completion<()> {
+    match agent.host.scripting.scripts.get_mut(&number) {
+        Some(pending) => pending.content = content,
+        None => return Err(Abrupt::Defect),
+    }
+    agent.host.scripting.due.push_back(number);
+    parse_later(agent)
+}
+
+/// Goes on with a script that is ready, in a task: it runs, or what waited for it does.
+#[unconfined]
+fn ready_now(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    let placement = match agent.host.scripting.scripts.get(&number) {
+        Some(pending) => pending.placement,
+        // It ran with those before it.
+        None => return Ok(()),
+    };
+    match placement {
+        Placement::ParsingBlocking | Placement::BlockedByStyleSheet | Placement::WhenParsingFinished => return parse_later(agent),
+        Placement::InOrder => {
+            for _ in 0..MAX_SCRIPTS {
+                let Some(&first) = agent.host.scripting.in_order.front() else { break };
+                agent.charge(1)?;
+                if !agent.host.scripting.is_ready(first) {
+                    break;
+                }
+                agent.host.scripting.in_order.pop_front();
+                execute(agent, first, budget)?;
+                checkpoint(agent, budget)?;
+            }
+        }
+        _ => execute(agent, number, budget)?,
+    }
+    load_if_done(agent)
+}
+
+/// A script's source from its response: none for a network error or a status that is not ok. What it imports is fetched with its
+/// `options`.
+fn content_of(response: &Response, options: Origins) -> Content {
+    if response.is_error() || response.status < 200 || response.status > 299 {
+        return Content::Failed;
+    }
+    let mut origins = options;
+    if let Some(url) = response.url_list.last() {
+        origins.base = url.clone();
+    }
+    let muted = response.kind == ResponseKind::Opaque;
+    origins.written = Written::file(origins.base.clone(), muted);
+    if muted {
+        // The address that a script of another origin came from is not told, by what it imports either (§8.1.4.4).
+        let Ok(blank) = url::parse(b"about:blank", None) else { return Content::Failed };
+        origins.base = blank;
+    }
+    match &response.body {
+        Some(bytes) => Content::Classic(units::utf8(&utf8_decode(bytes)), origins),
+        None => Content::Classic(Vec::new(), origins),
+    }
+}
+
+/// "Execute the script element" (§4.12.1.1).
+#[unconfined]
+fn execute(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    let Some(pending) = agent.host.scripting.scripts.remove(&number) else { return Err(Abrupt::Defect) };
+    let element = pending.element;
+    let base = agent.roots.len();
+    agent.roots.push(pending.object);
+    let document = agent.host.nodes.dom.node_document(element);
+    let ran = if done!(agent, document) != agent.host.nodes.document {
+        Ok(())
+    } else {
+        match &pending.content {
+            Content::Loading => Err(Abrupt::Defect),
+            Content::Failed => say(agent, element, b"error", budget),
+            Content::Classic(source, origins) => run_classic(agent, element, source, origins, pending.external, budget),
+            Content::Module(m) => run_module(agent, element, *m, pending.external, budget),
+            Content::ImportMap(source, base) => match modules::register(agent, source, base) {
+                Err(Abrupt::Throw(error)) => report(agent, error, budget),
+                other => other,
+            },
+            Content::Throws(error) => match report(agent, *error, budget) {
+                Ok(()) => if pending.external { say(agent, element, b"load", budget) } else { Ok(()) },
+                limit => limit,
+            },
+        }
+    };
+    if base <= agent.roots.len() {
+        agent.roots.truncate(base);
+    }
+    survive(agent, ran)
+}
+
+/// A script that runs out of steps is stopped and reported, and the page goes on as in a new task, unless other script is
+/// waiting for it.
+#[unconfined]
+fn survive(agent: &mut Agent<Window>, ran: Completion<()>) -> Completion<()> {
+    match ran {
+        Err(Abrupt::Fuel) => if agent.frames.len() == 0 {
+            agent.host.log_error(b"A script ran past the page's limit of steps and was stopped");
+            agent.begin_task();
+            Ok(())
+        } else {
+            Err(Abrupt::Fuel)
+        },
+        other => other,
+    }
+}
+
+/// Fires an event that says how a script element's script came out.
+#[unconfined]
+fn say(agent: &mut Agent<Window>, element: NodeId, event: &[u8], budget: u32) -> Completion<()> {
+    fire(agent, Target::Node(element), None, event, I_EVENT, (false, false), &[], budget)?;
+    Ok(())
+}
+
+#[unconfined]
+fn run_classic(agent: &mut Agent<Window>, element: NodeId, source: &[u8], origins: &Origins, external: bool, budget: u32) -> Completion<()> {
+    let before = agent.host.scripting.current;
+    let ignored = agent.host.scripting.ignore_destructive_writes;
+    agent.host.scripting.current = Some(element);
+    if external {
+        agent.host.scripting.ignore_destructive_writes = ignored.saturating_add(1);
+    }
+    let outcome = evaluate(agent, source, origins, budget);
+    agent.host.scripting.current = before;
+    agent.host.scripting.ignore_destructive_writes = ignored;
+    outcome?;
+    checkpoint(agent, budget)?;
+    if external { say(agent, element, b"load", budget) } else { Ok(()) }
+}
+
+/// Runs a module script (§8.1.4.4): document.currentScript is null meanwhile, and what the module throws is reported,
+/// whenever it does.
+#[unconfined]
+fn run_module(agent: &mut Agent<Window>, element: NodeId, m: u32, external: bool, budget: u32) -> Completion<()> {
+    let before = agent.host.scripting.current;
+    let ignored = agent.host.scripting.ignore_destructive_writes;
+    agent.host.scripting.current = None;
+    agent.host.scripting.ignore_destructive_writes = ignored.saturating_add(1);
+    let outcome = evaluate_module(agent, m, budget);
+    agent.host.scripting.current = before;
+    agent.host.scripting.ignore_destructive_writes = ignored;
+    outcome?;
+    checkpoint(agent, budget)?;
+    if external { say(agent, element, b"load", budget) } else { Ok(()) }
+}
+
+#[unconfined]
+fn evaluate_module(agent: &mut Agent<Window>, m: u32, budget: u32) -> Completion<()> {
+    match agent.link(m) {
+        Ok(()) => {}
+        Err(Abrupt::Throw(error)) => return report(agent, error, budget),
+        Err(limit) => return Err(limit),
+    }
+    let promise = agent.evaluate(m, budget)?;
+    agent.roots.push(promise);
+    let refused = agent.builtin_function(Builtin::Host(REPORT), &[], 1, b"")?;
+    agent.promise_then(promise, Value::Undefined, refused, (Value::Undefined, Value::Undefined, Value::Undefined))
+}
+
+/// Runs a classic script (§8.1.4.4): what it throws is reported, and ends nothing else.
+#[unconfined]
+fn evaluate(agent: &mut Agent<Window>, source: &[u8], origins: &Origins, budget: u32) -> Completion<()> {
+    // What it throws is reported before "clean up after running script": the handlers that hear of it are no checkpoint.
+    let running = agent.host.running;
+    agent.host.running = running.saturating_add(1);
+    let ended = evaluate_steps(agent, source, origins, budget);
+    agent.host.running = running;
+    ended
+}
+
+#[unconfined]
+fn evaluate_steps(agent: &mut Agent<Window>, source: &[u8], origins: &Origins, budget: u32) -> Completion<()> {
+    let outcome = match agent.parse_script(source) {
+        Ok(unit) => {
+            agent.host.modules.note_script(unit, origins.clone());
+            agent.host.sources.note(unit, origins.written.clone());
+            let global = agent.intrinsic(Intrinsic::GlobalEnvironment);
+            let frame = agent.top_frame(unit, global, global, global)?;
+            agent.run_frame(frame, budget)
+        }
+        Err(abrupt) => {
+            if let Abrupt::Throw(error) = abrupt {
+                sources::refused(agent, error, &origins.written, source);
+            }
+            Err(abrupt)
+        }
+    };
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(Abrupt::Throw(error)) => report(agent, error, budget),
+        Err(limit) => Err(limit),
+    }
+}
+
+/// A `meta` that gives the page a policy (HTML §4.2.5.3): it is one in the head, and adds to those the page has.
+#[unconfined]
+pub fn meta_policy(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let is_meta = match agent.host.nodes.dom.node(element) {
+        Ok(node) => node.is_html_element(b"meta") && node.document == agent.host.nodes.document,
+        Err(_) => false,
+    };
+    if !is_meta {
+        return Ok(());
+    }
+    let given = done!(agent, attribute(agent, element, b"name")).unwrap_or(Vec::new());
+    if name::equal_ignoring_ascii_case(&given, &name::ascii(b"referrer")) {
+        // The last that names a policy counts (HTML §4.2.5.1).
+        let content = done!(agent, attribute(agent, element, b"content")).unwrap_or(Vec::new());
+        agent.host.referrer_policy = referrer::of_meta(&units::utf8(&content)).or(agent.host.referrer_policy);
+    }
+    let equivalent = done!(agent, attribute(agent, element, b"http-equiv")).unwrap_or(Vec::new());
+    if !name::equal_ignoring_ascii_case(&equivalent, &name::ascii(b"content-security-policy")) {
+        return Ok(());
+    }
+    let mut in_head = false;
+    let mut at = done!(agent, agent.host.nodes.dom.node(element).map(|node| node.parent));
+    for _ in 0..agent.host.nodes.dom.capacity() {
+        let Some(id) = at else { break };
+        let (head, parent) = done!(agent, agent.host.nodes.dom.node(id).map(|node| (node.is_html_element(b"head"), node.parent)));
+        if head {
+            in_head = true;
+            break;
+        }
+        at = parent;
+    }
+    let Some(content) = done!(agent, attribute(agent, element, b"content")) else { return Ok(()) };
+    if in_head && content.len() > 0 {
+        let policy = csp::parse(&content, Delivery::Meta, Disposition::Enforce);
+        agent.host.policies.policies.push(policy);
+    }
+    Ok(())
+}
+
+/// Hides the nonce of an element that is in the page's document now, where a header gave the document a policy (§3.2.6.3): its
+/// markup shows none, and script reads it of the element alone.
+#[unconfined]
+pub fn hide_nonce(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let mut by_header = false;
+    for policy in &agent.host.policies.policies {
+        if policy.delivery == Delivery::Header {
+            by_header = true;
+        }
+    }
+    let known = match agent.host.nodes.dom.node(element) {
+        Ok(node) => node.is_element() && node.document == agent.host.nodes.document,
+        Err(_) => false,
+    };
+    if by_header && known {
+        done!(agent, agent.host.nodes.dom.hide_nonce(element));
+    }
+    Ok(())
+}
+
+/// What a script element does when script changes it: one that is connected, by its insertion, an address (`src`, or `href` of an SVG one) or its
+/// first text, is prepared (§4.12.1), and an `async` attribute that it gets ends "force async".
+#[unconfined]
+pub fn changed(agent: &mut Agent<Window>, element: NodeId, attribute_changed: Option<(&[u16], bool, bool)>, budget: u32) -> Completion<()> {
+    let (state, source) = match agent.host.nodes.dom.node(element) {
+        Ok(node) => match node.element() {
+            Some(e) if e.is_script() => (e.script, if e.namespace.is_html() { b"src".as_slice() } else { b"href" }),
+            _ => return Ok(()),
+        },
+        // It was released since.
+        Err(_) => return Ok(()),
+    };
+    if let Some((local, _, has)) = attribute_changed {
+        if name::is(local, b"async") && has {
+            return Ok(done!(agent, agent.host.nodes.dom.set_script_state(element, ScriptState { force_async: false, ..state })));
+        }
+        if !name::is(local, source) || !has {
+            return Ok(());
+        }
+    }
+    if state.already_started || state.parser_inserted {
+        return Ok(());
+    }
+    prepare(agent, element, budget)
+}
+
+// ---- The document's members
+
+/// The members of Document about its parser and scripts; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    if id != DOCUMENT_READY_STATE && id != DOCUMENT_CURRENT_SCRIPT && id != DOCUMENT_OPEN && id != DOCUMENT_CLOSE
+        && id != DOCUMENT_WRITE && id != DOCUMENT_WRITELN
+    {
+        return Ok(None);
+    }
+    let Some(node) = nodes::node_of(agent, this) else { return Err(Abrupt::Defect) };
+    let in_page = node == agent.host.nodes.document;
+    let value = match id {
+        DOCUMENT_READY_STATE => {
+            let readiness = if in_page { agent.host.scripting.readiness } else { Readiness::Complete };
+            agent.ascii(match readiness {
+                Readiness::Loading => b"loading",
+                Readiness::Interactive => b"interactive",
+                Readiness::Complete => b"complete",
+            })?
+        }
+        DOCUMENT_CURRENT_SCRIPT => match agent.host.scripting.current {
+            Some(element) if in_page => nodes::object(agent, element)?,
+            _ => Value::Null,
+        },
+        _ => {
+            let mut texts: Vec<Vec<u16>> = Vec::new();
+            if id == DOCUMENT_WRITE || id == DOCUMENT_WRITELN {
+                for &given in arguments {
+                    texts.push(text(agent, given, budget)?);
+                }
+            }
+            insert(agent, id, node, this, &texts, budget)?
+        }
+    };
+    Ok(Some(value))
+}
+
+/// document.open, close, write and writeln (§8.4): a script that the parser runs writes to it, and what would open the
+/// document is no part of the profile.
+#[unconfined]
+fn insert(agent: &mut Agent<Window>, id: u32, node: NodeId, this: Value, texts: &[Vec<u16>], budget: u32) -> Completion<Value> {
+    let xml = !done!(agent, agent.host.nodes.dom.document_data(node).map(|document| document.html));
+    let in_page = node == agent.host.nodes.document;
+    let scripting = &agent.host.scripting;
+    let state = dynamic::Document {
+        xml,
+        throw_counter: 0,
+        ignore_destructive_writes: if in_page { scripting.ignore_destructive_writes } else { 0 },
+        unload_counter: 0,
+        active_parser_aborted: false,
+    };
+    let writers = if in_page { scripting.writers } else { 0 };
+    let decided = if id == DOCUMENT_OPEN {
+        dynamic::open(state, true, writers).map(|opened| opened == dynamic::Open::Open)
+    } else if id == DOCUMENT_CLOSE {
+        dynamic::close(state, false).map(|_| false)
+    } else {
+        dynamic::write(state, writers > 0).map(|written| written == dynamic::Write::OpenThenInsert)
+    };
+    match decided {
+        Ok(false) => {}
+        Ok(true) => return Err(exception::throw(agent, b"NotSupportedError", b"A document that is not being parsed cannot be written to")),
+        Err(dynamic::Refusal::InvalidState) => return Err(exception::throw(agent, b"InvalidStateError", b"The document is an XML document")),
+        Err(dynamic::Refusal::Security) => return Err(exception::throw(agent, b"SecurityError", b"The document is of another origin")),
+    }
+    if id == DOCUMENT_OPEN {
+        return Ok(this);
+    }
+    if id == DOCUMENT_CLOSE || writers == 0 {
+        return Ok(Value::Undefined);
+    }
+    let written = dynamic::text(texts, id == DOCUMENT_WRITELN);
+    let inserted = match &mut agent.host.scripting.parser {
+        Some(parser) => parser.write(&written),
+        None => return Err(Abrupt::Defect),
+    };
+    done!(agent, inserted);
+    write_steps(agent, budget)?;
+    Ok(Value::Undefined)
+}
+
+/// Runs the parser over what was written, up to the insertion point, unless it waits for a script.
+#[unconfined]
+fn write_steps(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    for _ in 0..MAX_SCRIPTS {
+        agent.charge(1)?;
+        if agent.host.scripting.blocking.is_some() {
+            return Ok(());
+        }
+        match run_parser(agent, true)? {
+            Yield::Script(element) => {
+                settle_parsed(agent, budget)?;
+                end_tag(agent, element, budget)?;
+            }
+            Yield::NeedInput | Yield::Done => return settle_parsed(agent, budget),
+        }
+    }
+    Err(Abrupt::Fuel)
+}

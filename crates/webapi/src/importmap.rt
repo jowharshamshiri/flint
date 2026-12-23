@@ -1,0 +1,412 @@
+//! Import maps (HTML §8.1.5.3): parsing an import map string, merging it into a page's map, and resolving module
+//! specifiers through it (F08). Strings are JavaScript's UTF-16 code units, compared as such; a URL is parsed from
+//! a string's UTF-8 encoding.
+
+use crate::json::{self, Kind};
+use crate::text;
+use policy::url::{self, Url};
+use std::vec::Vec;
+
+/// A module specifier map: specifier keys, each mapped to a URL or to null, sorted in descending code unit order.
+pub type SpecifierMap = Vec<(Vec<u16>, Option<Url>)>;
+
+/// An import map (§8.1.5.3).
+#[derive(Clone, Drop)]
+pub struct ImportMap {
+    pub imports: SpecifierMap,
+    /// Scope prefixes (serialized URLs), each with its specifier map, sorted in descending code unit order.
+    pub scopes: Vec<(Vec<u16>, SpecifierMap)>,
+    /// Serialized URLs and the integrity metadata given for them.
+    pub integrity: Vec<(Vec<u16>, Vec<u16>)>,
+}
+
+/// A specifier resolution record: a specifier resolved before, with the serialized base URL it was resolved against
+/// and whether it was bare or a special URL ("specifier as a URL" null or special).
+#[derive(Clone, Drop)]
+pub struct Resolution {
+    pub serialized_base: Vec<u16>,
+    pub specifier: Vec<u16>,
+    pub bare_or_special: bool,
+}
+
+/// Why an import map or a resolution failed: the exception it throws.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// A SyntaxError: the import map string is not JSON.
+    Syntax,
+    /// A TypeError, and why.
+    Type(Vec<u8>),
+}
+
+fn type_error(why: &[u8]) -> Error {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(why);
+    Error::Type(text)
+}
+
+/// An empty import map.
+pub fn empty() -> ImportMap {
+    ImportMap { imports: Vec::new(), scopes: Vec::new(), integrity: Vec::new() }
+}
+
+fn units_of(bytes: &[u8]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for b in bytes.iter() {
+        out.push(*b as u16);
+    }
+    out
+}
+
+/// The serialization of `url`, as code units.
+pub fn serialized(url: &Url) -> Vec<u16> {
+    units_of(&url.serialize(true))
+}
+
+/// URL-parses `input` against `base`.
+fn parse_url(input: &[u16], base: Option<&Url>) -> Option<Url> {
+    match url::parse(&text::utf8(input), base) {
+        Ok(u) => Some(u),
+        Err(_) => None,
+    }
+}
+
+fn starts_with(s: &[u16], prefix: &[u16]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with_slash(s: &[u16]) -> bool {
+    s.len() > 0 && s[s.len() - 1] == 0x2f
+}
+
+/// Whether `a` is code unit less than `b`.
+fn less(a: &[u16], b: &[u16]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+/// Resolve a URL-like module specifier (§8.1.5.3): a specifier starting "/", "./" or "../" against `base`, or any
+/// other that parses as a URL on its own; else `None`.
+pub fn resolve_url_like(specifier: &[u16], base: &Url) -> Option<Url> {
+    if starts_with(specifier, &units_of(b"/")) || starts_with(specifier, &units_of(b"./"))
+        || starts_with(specifier, &units_of(b"../"))
+    {
+        return parse_url(specifier, Some(base));
+    }
+    parse_url(specifier, None)
+}
+
+/// Normalize a specifier key (§8.1.5.3): `None` for the empty string, the serialization of a URL-like key, or the
+/// key itself.
+fn normalize_key(key: &[u16], base: &Url) -> Option<Vec<u16>> {
+    if key.len() == 0 {
+        return None;
+    }
+    match resolve_url_like(key, base) {
+        Some(u) => Some(serialized(&u)),
+        None => {
+            let mut out: Vec<u16> = Vec::new();
+            out.extend_from_slice(key);
+            Some(out)
+        }
+    }
+}
+
+/// Sets `key` in an ordered map to `value`, keeping a key already there in its place.
+fn set<V: Clone + Drop>(map: &mut Vec<(Vec<u16>, V)>, key: Vec<u16>, value: V) {
+    for entry in map.iter_mut() {
+        if entry.0 == key {
+            entry.1 = value;
+            return;
+        }
+    }
+    map.push((key, value));
+}
+
+/// The entries of `map` sorted in descending code unit order of their keys.
+fn descending<V: Clone + Drop>(map: Vec<(Vec<u16>, V)>) -> Vec<(Vec<u16>, V)> {
+    let mut out: Vec<(Vec<u16>, V)> = Vec::new();
+    for entry in map.iter() {
+        let mut next: Vec<(Vec<u16>, V)> = Vec::new();
+        let mut placed = false;
+        for o in out.iter() {
+            if !placed && less(&o.0, &entry.0) {
+                next.push(entry.clone());
+                placed = true;
+            }
+            next.push(o.clone());
+        }
+        if !placed {
+            next.push(entry.clone());
+        }
+        out = next;
+    }
+    out
+}
+
+/// Sort and normalize a module specifier map (§8.1.5.3), from map node `index` of `doc`.
+fn sort_and_normalize(doc: &json::Document, index: usize, base: &Url) -> SpecifierMap {
+    let mut normalized: SpecifierMap = Vec::new();
+    let Some(node) = doc.node(index) else { return normalized };
+    for i in 0..node.keys.len() {
+        if i >= node.children.len() {
+            break;
+        }
+        let key = &node.keys[i];
+        let Some(normalized_key) = normalize_key(key, base) else { continue };
+        let value = match doc.node(node.children[i]) {
+            Some(v) => v,
+            None => continue,
+        };
+        if value.kind != Kind::String {
+            set(&mut normalized, normalized_key, None);
+            continue;
+        }
+        let Some(address) = resolve_url_like(&value.string, base) else {
+            set(&mut normalized, normalized_key, None);
+            continue;
+        };
+        if ends_with_slash(key) && !ends_with_slash(&serialized(&address)) {
+            set(&mut normalized, normalized_key, None);
+            continue;
+        }
+        set(&mut normalized, normalized_key, Some(address));
+    }
+    descending(normalized)
+}
+
+fn kind_of(doc: &json::Document, index: usize) -> Option<Kind> {
+    match doc.node(index) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+/// Parse an import map string (§8.1.5.3) against `base`.
+pub fn parse(input: &[u16], base: &Url) -> Result<ImportMap, Error> {
+    let Some(doc) = json::parse(input) else { return Err(Error::Syntax) };
+    let root = 0;
+    match doc.node(root) {
+        Some(n) if n.kind == Kind::Map => {}
+        _ => return Err(type_error(b"the top-level value of an import map needs to be a JSON object")),
+    }
+    let mut map = empty();
+    if let Some(imports) = doc.member(root, &units_of(b"imports")) {
+        if kind_of(&doc, imports) != Some(Kind::Map) {
+            return Err(type_error(b"the value for the \"imports\" top-level key needs to be a JSON object"));
+        }
+        map.imports = sort_and_normalize(&doc, imports, base);
+    }
+    if let Some(scopes) = doc.member(root, &units_of(b"scopes")) {
+        let Some(node) = doc.node(scopes) else { return Err(type_error(b"scopes")) };
+        if node.kind != Kind::Map {
+            return Err(type_error(b"the value for the \"scopes\" top-level key needs to be a JSON object"));
+        }
+        let mut normalized: Vec<(Vec<u16>, SpecifierMap)> = Vec::new();
+        for i in 0..node.keys.len() {
+            if i >= node.children.len() {
+                break;
+            }
+            let child = node.children[i];
+            if kind_of(&doc, child) != Some(Kind::Map) {
+                return Err(type_error(b"the value of a scope needs to be a JSON object"));
+            }
+            let Some(prefix) = parse_url(&node.keys[i], Some(base)) else { continue };
+            set(&mut normalized, serialized(&prefix), sort_and_normalize(&doc, child, base));
+        }
+        map.scopes = descending(normalized);
+    }
+    if let Some(integrity) = doc.member(root, &units_of(b"integrity")) {
+        let Some(node) = doc.node(integrity) else { return Err(type_error(b"integrity")) };
+        if node.kind != Kind::Map {
+            return Err(type_error(b"the value for the \"integrity\" top-level key needs to be a JSON object"));
+        }
+        for i in 0..node.keys.len() {
+            if i >= node.children.len() {
+                break;
+            }
+            let Some(resolved) = resolve_url_like(&node.keys[i], base) else { continue };
+            let Some(value) = doc.node(node.children[i]) else { continue };
+            if value.kind != Kind::String {
+                continue;
+            }
+            set(&mut map.integrity, serialized(&resolved), value.string.clone());
+        }
+    }
+    Ok(map)
+}
+
+/// Resolve an imports match (§8.1.5.3) of `normalized` (with `as_url` the specifier as a URL) in `map`.
+fn imports_match(normalized: &[u16], as_url: &Option<Url>, map: &SpecifierMap) -> Result<Option<Url>, Error> {
+    let special = match as_url {
+        None => true,
+        Some(u) => url::is_special(u.scheme.as_slice()),
+    };
+    for (key, result) in map.iter() {
+        if key.as_slice() == normalized {
+            return match result {
+                Some(u) => Ok(Some(u.clone())),
+                None => Err(type_error(b"the resolution of the specifier was blocked by a null entry")),
+            };
+        }
+        if ends_with_slash(key) && key.len() <= normalized.len() && starts_with(normalized, key) && special {
+            let Some(prefix_url) = result else {
+                return Err(type_error(b"the resolution of the specifier was blocked by a null entry"));
+            };
+            let after = &normalized[key.len()..];
+            let Some(resolved) = parse_url(after, Some(prefix_url)) else {
+                return Err(type_error(b"the part of the specifier after its prefix could not be parsed as a URL"));
+            };
+            if !starts_with(&serialized(&resolved), &serialized(prefix_url)) {
+                return Err(type_error(b"the resolution of the specifier backtracked above its prefix"));
+            }
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve a module specifier (§8.1.5.3) through `map`, against `base`, recording it in `resolved` (the page's
+/// resolved module set): the URL, or the TypeError for a bare specifier that nothing maps.
+pub fn resolve(map: &ImportMap, base: &Url, specifier: &[u16], resolved: &mut Vec<Resolution>) -> Result<Url, Error> {
+    let serialized_base = serialized(base);
+    let as_url = resolve_url_like(specifier, base);
+    let normalized = match &as_url {
+        Some(u) => serialized(u),
+        None => {
+            let mut s: Vec<u16> = Vec::new();
+            s.extend_from_slice(specifier);
+            s
+        }
+    };
+    let mut result: Option<Url> = None;
+    for (prefix, scope_imports) in map.scopes.iter() {
+        if *prefix == serialized_base || (ends_with_slash(prefix) && starts_with(&serialized_base, prefix)) {
+            if let Some(u) = imports_match(&normalized, &as_url, scope_imports)? {
+                result = Some(u);
+                break;
+            }
+        }
+    }
+    if result.is_none() {
+        result = imports_match(&normalized, &as_url, &map.imports)?;
+    }
+    if result.is_none() {
+        result = as_url.clone();
+    }
+    match result {
+        Some(u) => {
+            let bare_or_special = match &as_url {
+                None => true,
+                Some(a) => url::is_special(a.scheme.as_slice()),
+            };
+            resolved.push(Resolution { serialized_base, specifier: normalized, bare_or_special });
+            Ok(u)
+        }
+        None => Err(type_error(b"the specifier was bare, and the import map did not remap it")),
+    }
+}
+
+/// Merge module specifier maps (§8.1.5.3): `old` with each entry of `new` whose specifier it lacks.
+fn merge_maps(new: &SpecifierMap, old: &SpecifierMap) -> SpecifierMap {
+    let mut merged = old.clone();
+    for (specifier, value) in new.iter() {
+        let mut present = false;
+        for (s, _) in old.iter() {
+            if s == specifier {
+                present = true;
+            }
+        }
+        if !present {
+            merged.push((specifier.clone(), value.clone()));
+        }
+    }
+    descending(merged)
+}
+
+/// Whether a rule for `key` would change how `record` was resolved.
+fn affects(key: &[u16], record: &Resolution) -> bool {
+    *key == record.specifier || (ends_with_slash(key) && starts_with(&record.specifier, key) && record.bare_or_special)
+}
+
+/// Merge existing and new import maps (§8.1.5.3): `new` joins `old`, without any rule that would change how a
+/// specifier in `resolved` was already resolved, nor any it already has.
+pub fn merge(old: &mut ImportMap, new: &ImportMap, resolved: &[Resolution]) {
+    for (prefix, scope_imports) in new.scopes.iter() {
+        let mut kept: SpecifierMap = Vec::new();
+        for (key, value) in scope_imports.iter() {
+            let mut ignored = false;
+            for record in resolved.iter() {
+                let in_scope = *prefix == record.serialized_base
+                    || (ends_with_slash(prefix) && starts_with(&record.serialized_base, prefix));
+                if in_scope && affects(key, record) {
+                    ignored = true;
+                }
+            }
+            if !ignored {
+                kept.push((key.clone(), value.clone()));
+            }
+        }
+        let mut found = false;
+        for entry in old.scopes.iter_mut() {
+            if entry.0 == *prefix {
+                entry.1 = merge_maps(&kept, &entry.1);
+                found = true;
+            }
+        }
+        if !found {
+            old.scopes.push((prefix.clone(), kept));
+        }
+    }
+    old.scopes = descending(old.scopes.clone());
+    for (u, metadata) in new.integrity.iter() {
+        let mut present = false;
+        for (k, _) in old.integrity.iter() {
+            if k == u {
+                present = true;
+            }
+        }
+        if !present {
+            old.integrity.push((u.clone(), metadata.clone()));
+        }
+    }
+    let mut imports: SpecifierMap = Vec::new();
+    for (specifier, value) in new.imports.iter() {
+        let mut ignored = false;
+        for record in resolved.iter() {
+            // The pinned text drops a rule whose key starts with the resolved specifier. The other direction, a rule that would change
+            // how it was resolved, the text has only for a scope's rules: here it comes from the frozen cases of web-platform-tests'
+            // import-maps/not-overridden/ and import-maps/multiple-import-maps/.
+            if starts_with(specifier, &record.specifier) || affects(specifier, record) {
+                ignored = true;
+            }
+        }
+        if !ignored {
+            imports.push((specifier.clone(), value.clone()));
+        }
+    }
+    old.imports = merge_maps(&imports, &old.imports);
+}
+
+/// Resolve a module integrity metadata (§8.1.5.3): the integrity metadata the map gives `url`, or the empty string.
+pub fn integrity(map: &ImportMap, url: &Url) -> Vec<u16> {
+    let s = serialized(url);
+    for (k, v) in map.integrity.iter() {
+        if *k == s {
+            return v.clone();
+        }
+    }
+    Vec::new()
+}

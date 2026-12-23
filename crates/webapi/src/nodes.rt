@@ -1,0 +1,401 @@
+//! The script objects of a page's nodes (DOM Standard §4, Web IDL §3.8): the page's node store, the one platform object
+//! of each node that script has seen, and which of them live together.
+//!
+//! A node's object is made when script first sees the node, and is the same object from then on. It carries what script
+//! puts on it, so it lives while script can reach the node: through any object of the node's tree, or, for the tree
+//! of the page's document, for as long as the page.
+
+use crate::collections;
+use crate::cssom;
+use crate::exception;
+use crate::interfaces::{
+    I_HTML_ANCHOR_ELEMENT, I_HTML_AREA_ELEMENT,
+    I_ATTR, I_COMMENT, I_DOCUMENT, I_DOCUMENT_FRAGMENT, I_DOCUMENT_TYPE, I_ELEMENT, I_EVENT, I_EVENT_TARGET, I_HTML_BASE_ELEMENT, I_HTML_BODY_ELEMENT,
+    I_HTML_DIV_ELEMENT, I_HTML_ELEMENT, I_HTML_HEADING_ELEMENT, I_HTML_HEAD_ELEMENT, I_HTML_HTML_ELEMENT, I_HTML_IMAGE_ELEMENT, I_HTML_LINK_ELEMENT,
+    I_HTML_PICTURE_ELEMENT, I_HTML_SOURCE_ELEMENT,
+    I_HTML_META_ELEMENT, I_HTML_PARAGRAPH_ELEMENT, I_HTML_SCRIPT_ELEMENT, I_HTML_SPAN_ELEMENT, I_HTML_STYLE_ELEMENT,
+    I_HTML_TEMPLATE_ELEMENT, I_HTML_TITLE_ELEMENT, I_HTML_UNKNOWN_ELEMENT, I_MATH_ML_ELEMENT, I_MUTATION_OBSERVER, I_MUTATION_RECORD, I_NODE, I_NODE_ITERATOR, I_PROCESSING_INSTRUCTION, I_TEXT,
+    I_SVG_ELEMENT, I_SVG_SCRIPT_ELEMENT, I_TREE_WALKER, I_XML_DOCUMENT,
+};
+use crate::realm::Interfaces;
+use crate::things;
+use crate::window::Window;
+use dom::events::Target;
+use dom::name::{self, Namespace};
+use dom::node::{Document, Dom, Element, Exception, Kind, NodeId};
+use html::elements::Elements;
+use js::agent::{Abrupt, Agent, Completion};
+use js::heap::Roots;
+use js::value::{Ref, Value};
+use policy::url::Url;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The HTML elements with an interface of their own in the profile (HTML §3.2.2, "element interface").
+const INTERFACES: [(&[u8], u8); 24] = [
+    (b"a", I_HTML_ANCHOR_ELEMENT),
+    (b"area", I_HTML_AREA_ELEMENT),
+    (b"base", I_HTML_BASE_ELEMENT),
+    (b"body", I_HTML_BODY_ELEMENT),
+    (b"div", I_HTML_DIV_ELEMENT),
+    (b"h1", I_HTML_HEADING_ELEMENT),
+    (b"h2", I_HTML_HEADING_ELEMENT),
+    (b"h3", I_HTML_HEADING_ELEMENT),
+    (b"h4", I_HTML_HEADING_ELEMENT),
+    (b"h5", I_HTML_HEADING_ELEMENT),
+    (b"h6", I_HTML_HEADING_ELEMENT),
+    (b"head", I_HTML_HEAD_ELEMENT),
+    (b"html", I_HTML_HTML_ELEMENT),
+    (b"img", I_HTML_IMAGE_ELEMENT),
+    (b"link", I_HTML_LINK_ELEMENT),
+    (b"meta", I_HTML_META_ELEMENT),
+    (b"p", I_HTML_PARAGRAPH_ELEMENT),
+    (b"picture", I_HTML_PICTURE_ELEMENT),
+    (b"script", I_HTML_SCRIPT_ELEMENT),
+    (b"source", I_HTML_SOURCE_ELEMENT),
+    (b"span", I_HTML_SPAN_ELEMENT),
+    (b"style", I_HTML_STYLE_ELEMENT),
+    (b"template", I_HTML_TEMPLATE_ELEMENT),
+    (b"title", I_HTML_TITLE_ELEMENT),
+];
+
+/// The other elements the HTML Standard defines, whose objects are HTMLElements: those it gives that interface, and
+/// those whose own interface the profile leaves out.
+const KNOWN: [&[u8]; 109] = [
+    b"abbr", b"acronym", b"address", b"article", b"aside", b"audio", b"b", b"basefont", b"bdi", b"bdo", b"big",
+    b"blockquote", b"br", b"button", b"canvas", b"caption", b"center", b"cite", b"code", b"col", b"colgroup", b"data",
+    b"datalist", b"dd", b"del", b"details", b"dfn", b"dialog", b"dir", b"dl", b"dt", b"em", b"embed", b"fieldset",
+    b"figcaption", b"figure", b"font", b"footer", b"form", b"frame", b"frameset", b"header", b"hgroup", b"hr", b"i",
+    b"iframe", b"input", b"ins", b"kbd", b"label", b"legend", b"li", b"listing", b"main", b"map", b"mark", b"marquee",
+    b"menu", b"meter", b"nav", b"nobr", b"noembed", b"noframes", b"noscript", b"object", b"ol", b"optgroup", b"option",
+    b"output", b"param", b"plaintext", b"pre", b"progress", b"q", b"rb", b"rp", b"rt", b"rtc", b"ruby", b"s",
+    b"samp", b"search", b"section", b"select", b"selectedcontent", b"slot", b"small", b"strike", b"strong", b"sub",
+    b"summary", b"sup", b"table", b"tbody", b"td", b"textarea", b"tfoot", b"th", b"thead", b"time", b"tr", b"track", b"tt",
+    b"u", b"ul", b"var", b"video", b"wbr", b"xmp",
+];
+
+/// The page's nodes and the objects script has of them.
+#[derive(Drop)]
+pub struct Nodes {
+    pub dom: Dom,
+    /// The page's document.
+    pub document: NodeId,
+    /// What HTML's elements keep beside the tree.
+    pub elements: Elements,
+    /// Each node's object, by the node's id, once it has one.
+    pub objects: Vec<Option<Ref>>,
+    /// The page's parser is at work: it may hold any node, so none is released until it stops.
+    pub parsing: bool,
+    /// The nodes whose trees are looked at again then.
+    held: Vec<NodeId>,
+    /// The documents that requests made of their responses, and the URLs these came from.
+    pub addresses: Vec<(NodeId, Url)>,
+}
+
+impl Nodes {
+    /// A store whose document is an empty HTML document.
+    pub fn new() -> Result<Nodes, Exception> {
+        let mut dom = Dom::new();
+        let document = dom.create_document(true, b"text/html")?;
+        Ok(Nodes { dom, document, elements: Elements::new(), objects: Vec::new(), parsing: false, held: Vec::new(), addresses: Vec::new() })
+    }
+
+    fn object(&self, id: NodeId) -> Option<Ref> {
+        match self.objects.get(id) {
+            Some(&object) => object,
+            None => None,
+        }
+    }
+
+    fn set_object(&mut self, id: NodeId, object: Option<Ref>) {
+        if id >= self.objects.len() && object.is_some() {
+            self.objects.resize(id.saturating_add(1), None);
+        }
+        if let Some(slot) = self.objects.get_mut(id) {
+            *slot = object;
+        }
+    }
+
+    /// Releases the tree that `node` is in, if it is no document's and script has no object of any of its nodes: script
+    /// cannot reach it again.
+    pub fn release_if_unseen(&mut self, node: NodeId) -> Result<(), Exception> {
+        if self.parsing {
+            self.held.push(node);
+            return Ok(());
+        }
+        // An earlier one of the same tree may have released it.
+        if self.dom.node(node).is_err() {
+            return Ok(());
+        }
+        let root = self.dom.holder(node)?;
+        if self.dom.node(root)?.is_document() || self.is_seen(root)? {
+            return Ok(());
+        }
+        self.dom.release_whole(root)
+    }
+
+    /// The page's parser has stopped: releases what was held for it.
+    pub fn parsed(&mut self) -> Result<(), Exception> {
+        self.parsing = false;
+        let held = std::mem::replace(&mut self.held, Vec::new());
+        for &node in &held {
+            self.release_if_unseen(node)?;
+        }
+        Ok(())
+    }
+
+    /// Whether script has an object of a node of the tree that `root` holds, its elements' Attr nodes and its templates'
+    /// contents among them.
+    fn is_seen(&self, root: NodeId) -> Result<bool, Exception> {
+        let mut work: Vec<NodeId> = Vec::new();
+        work.push(root);
+        // Each step looks at one node.
+        for _ in 0..self.dom.capacity() {
+            let Some(id) = work.pop() else { return Ok(false) };
+            if self.object(id).is_some() {
+                return Ok(true);
+            }
+            let node = self.dom.node(id)?;
+            work.extend_from_slice(&node.children);
+            if let Kind::Element(element) = &node.kind {
+                for attribute in &element.attributes {
+                    if let Some(attr) = attribute.node {
+                        work.push(attr);
+                    }
+                }
+                if let Some(contents) = element.template_contents {
+                    work.push(contents);
+                }
+            }
+        }
+        if work.len() == 0 { Ok(false) } else { Err(Exception::Corrupt) }
+    }
+
+    /// The collector's roots: the objects of the page's document tree live with the page, and those of any other tree
+    /// while script holds one of them. A node's object holds its node document's too, which `ownerDocument` reaches.
+    pub fn trace(&self, out: &mut Roots) {
+        // The object that stands for each other tree, which its other objects link to and from.
+        let mut trees: HashMap<NodeId, Ref> = HashMap::new();
+        let mut id: NodeId = 0;
+        for &object in &self.objects {
+            if let Some(o) = object {
+                match self.dom.holder(id) {
+                    Ok(root) => {
+                        if root == self.document {
+                            out.values.push(Value::Object(o));
+                        } else {
+                            match trees.get(&root) {
+                                Some(&first) => {
+                                    out.links.push((first, Value::Object(o)));
+                                    out.links.push((o, Value::Object(first)));
+                                }
+                                None => {
+                                    trees.insert(root, o);
+                                }
+                            }
+                        }
+                    }
+                    // A node whose tree cannot be walked keeps its object.
+                    Err(_) => out.values.push(Value::Object(o)),
+                }
+                if let Ok(node) = self.dom.node(id) {
+                    if let Some(document) = self.object(node.document) {
+                        out.links.push((o, Value::Object(document)));
+                    }
+                    // A document holds the one that owns its templates' contents.
+                    if let Kind::Document(Document { template_owner: Some(owner), .. }) = &node.kind {
+                        if let Some(owner_object) = self.object(*owner) {
+                            out.links.push((o, Value::Object(owner_object)));
+                        }
+                    }
+                }
+            }
+            id = id.saturating_add(1);
+        }
+    }
+}
+
+/// Whether `name` is a valid custom element name, as far as an element's interface asks: it starts with a lower case
+/// letter, holds no upper case one, and has a hyphen (HTML §4.13.3).
+fn is_custom_name(local: &[u16]) -> bool {
+    let mut hyphen = false;
+    let mut first = true;
+    for &unit in local {
+        if first && !(unit >= 0x61 && unit <= 0x7A) {
+            return false;
+        }
+        first = false;
+        if unit >= 0x41 && unit <= 0x5A {
+            return false;
+        }
+        if unit == 0x2D {
+            hyphen = true;
+        }
+    }
+    hyphen
+}
+
+/// The interface of an element (HTML §3.2.2; SVG 2 §4.5; MathML Core §2.2; DOM §4.9 for one of another namespace).
+fn element_interface(element: &Element) -> u8 {
+    match element.namespace {
+        Namespace::Html => {}
+        Namespace::Svg => return if element.is_script() { I_SVG_SCRIPT_ELEMENT } else { I_SVG_ELEMENT },
+        Namespace::MathMl => return I_MATH_ML_ELEMENT,
+        _ => return I_ELEMENT,
+    }
+    for &(local, interface) in &INTERFACES {
+        if name::is(&element.local, local) {
+            return interface;
+        }
+    }
+    for &local in &KNOWN {
+        if name::is(&element.local, local) {
+            return I_HTML_ELEMENT;
+        }
+    }
+    if is_custom_name(&element.local) { I_HTML_ELEMENT } else { I_HTML_UNKNOWN_ELEMENT }
+}
+
+/// The interface of a node, None if it was released.
+fn interface(kind: &Kind) -> Option<u8> {
+    match kind {
+        Kind::Document(document) => Some(if document.html { I_DOCUMENT } else { I_XML_DOCUMENT }),
+        Kind::Doctype { .. } => Some(I_DOCUMENT_TYPE),
+        Kind::Element(element) => Some(element_interface(element)),
+        Kind::Text(_) => Some(I_TEXT),
+        Kind::Comment(_) => Some(I_COMMENT),
+        Kind::ProcessingInstruction { .. } => Some(I_PROCESSING_INSTRUCTION),
+        Kind::Fragment { .. } => Some(I_DOCUMENT_FRAGMENT),
+        Kind::Attr { .. } => Some(I_ATTR),
+        Kind::Released => None,
+    }
+}
+
+/// Forgets the objects of nodes that collections freed, whose cells may hold something else by now, and releases their
+/// trees: the objects of a tree are freed together, so script holds none of its nodes.
+#[unconfined]
+pub fn forget_freed(agent: &mut Agent<Window>) -> Completion<()> {
+    let freed = agent.heap.take_freed();
+    for &(class, handle) in &freed {
+        if Interfaces::inherits(class as usize, I_NODE as usize) {
+            agent.host.nodes.set_object(handle as usize, None);
+            agent.host.implementations.forget(handle as usize);
+            agent.host.targets.forget_handlers(Target::Node(handle as usize));
+            agent.host.resources.forget(handle as usize);
+            agent.host.details.forget(handle as usize);
+        } else if Interfaces::inherits(class as usize, I_EVENT as usize) {
+            agent.host.targets.forget(handle);
+        } else if Interfaces::inherits(class as usize, I_EVENT_TARGET as usize) {
+            agent.host.nodes.dom.remove_all_event_listeners(Target::Host(handle));
+            agent.host.targets.forget_target(handle);
+            agent.host.requests.forget(handle);
+        } else if class == I_MUTATION_OBSERVER as u32 {
+            done!(agent, agent.host.nodes.dom.disconnect(handle as usize));
+            agent.host.observers.forget_observer(handle);
+        } else if class == I_NODE_ITERATOR as u32 {
+            agent.host.nodes.dom.drop_node_iterator(handle as usize);
+            agent.host.traversers.forget_iterator(handle);
+        } else if class == I_TREE_WALKER as u32 {
+            agent.host.traversers.forget_walker(handle);
+        } else if class == I_MUTATION_RECORD as u32 {
+            agent.host.observers.forget_record(handle);
+        } else if things::is_thing(class) {
+            agent.host.things.forget(handle);
+        } else if cssom::is_styles(class) {
+            agent.host.styles.forget(class, handle);
+        } else if collections::is_list(class) {
+            agent.host.lists.forget(handle);
+        }
+    }
+    for &(class, handle) in &freed {
+        if agent.host.nodes.parsing && Interfaces::inherits(class as usize, I_NODE as usize) {
+            agent.host.nodes.held.push(handle as usize);
+            continue;
+        }
+        // The tree of an earlier one may have been this one's too.
+        if Interfaces::inherits(class as usize, I_NODE as usize) && agent.host.nodes.dom.node(handle as usize).is_ok() {
+            let released = match agent.host.nodes.dom.holder(handle as usize) {
+                Ok(root) => if root == agent.host.nodes.document { Ok(()) } else { agent.host.nodes.dom.release_tree(root) },
+                Err(error) => Err(error),
+            };
+            done!(agent, released);
+        }
+    }
+    Ok(())
+}
+
+/// The object of the node `id`, made if it has none. `prototype` is that of a constructor's new.target, if it gave one.
+#[unconfined]
+fn object_with(agent: &mut Agent<Window>, id: NodeId, prototype: Option<Value>) -> Completion<Value> {
+    forget_freed(agent)?;
+    if let Some(o) = agent.host.nodes.object(id) {
+        return Ok(Value::Object(o));
+    }
+    let place = match agent.host.nodes.dom.node(id) {
+        Ok(node) => interface(&node.kind),
+        Err(_) => None,
+    };
+    let Some(place) = place else { return Err(Abrupt::Defect) };
+    let own = agent.host.interfaces.own_properties(place);
+    let above = match prototype {
+        Some(given) => given,
+        None => agent.host.interfaces.prototype(place),
+    };
+    let made = Interfaces::create(agent, place, id as u64, above, &own)?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    agent.host.nodes.set_object(id, Some(o));
+    Ok(made)
+}
+
+/// The object of the node `id`.
+#[unconfined]
+pub fn object(agent: &mut Agent<Window>, id: NodeId) -> Completion<Value> {
+    object_with(agent, id, None)
+}
+
+/// The object of a node, or null.
+#[unconfined]
+pub fn object_or_null(agent: &mut Agent<Window>, id: Option<NodeId>) -> Completion<Value> {
+    match id {
+        Some(id) => object(agent, id),
+        None => Ok(Value::Null),
+    }
+}
+
+/// The object of a node that a constructor made, with new.target's prototype.
+#[unconfined]
+pub fn constructed(agent: &mut Agent<Window>, id: NodeId, new_target: Value, budget: u32) -> Completion<Value> {
+    let Value::Object(target) = new_target else { return Err(Abrupt::Defect) };
+    let key = agent.key(b"prototype")?;
+    let given = agent.get(target, key, new_target, budget)?;
+    object_with(agent, id, if given.is_object() { Some(given) } else { None })
+}
+
+/// The node of a value, if it is a node's object.
+#[unconfined]
+pub fn node_of(agent: &Agent<Window>, value: Value) -> Option<NodeId> {
+    let (class, handle) = agent.platform_object(value)?;
+    if Interfaces::inherits(class as usize, I_NODE as usize) { Some(handle as usize) } else { None }
+}
+
+/// The completion that throws what a DOM operation failed with. A limit of the store ends the page, as the heap's does,
+/// and an id or a tree that does not hold is a defect of the host.
+#[unconfined]
+pub fn failed(agent: &mut Agent<Window>, error: Exception) -> Abrupt {
+    match error {
+        Exception::ResourceLimit => Abrupt::Heap,
+        Exception::Stale | Exception::Corrupt => Abrupt::Defect,
+        other => exception::throw(agent, other.name(), b"The operation is not allowed on these nodes"),
+    }
+}
+
+/// The value of a DOM operation; one that failed ends the function with what it throws.
+macro_rules! done {
+    ($agent:expr, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => return Err(crate::nodes::failed($agent, error)),
+        }
+    };
+}
+pub(crate) use done;

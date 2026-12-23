@@ -1,0 +1,432 @@
+//! Making a page's Web IDL interfaces (deps.lock's `whatwg-webidl`, §3.7, §3.11.1 and §3.13.1) in its realm from the
+//! tables of `interfaces`: interface objects and prototype objects, namespace objects, constants, operations and
+//! accessors.
+//!
+//! A function made here is a function of the agent's host: its number is one of `interfaces`' constants, or one of the
+//! shared functions below, which each close over what they serve (a member's place in `MEMBERS`). What a function does,
+//! and the check of its `this`, are the host's (`Host::call`).
+
+use crate::interfaces::{
+    ATTRIBUTE, CALLBACK, CONSTANT, FORWARDED, GLOBAL, HANDLER, INDEXED_GETTER, INTERFACES, ITERATOR, I_DOM_EXCEPTION, MEMBERS,
+    NAMESPACE, OPERATION, REFLECTED, REPLACEABLE, SECURE_CONTEXT, STATIC, STRINGIFIER, UNFORGEABLE, UNSCOPABLE, VALUES,
+    WINDOW_ALIASES,
+};
+use js::agent::{Abrupt, Agent, Completion, Host};
+use js::atom::Key;
+use js::builtin::Builtin;
+use js::object::Kind;
+use js::property::{Property, Slot};
+use js::realm::Intrinsic;
+use js::value::{Ref, Value, from_u32};
+use std::vec::Vec;
+
+/// The shared functions, numbered above every function of the tables.
+pub const SHARED: u32 = 0x1_0000;
+/// The interface object of an interface without a constructor, called or constructed: a TypeError.
+pub const ILLEGAL_CONSTRUCTOR: u32 = SHARED;
+/// An event handler attribute's getter and setter.
+pub const GET_HANDLER: u32 = SHARED + 1;
+pub const SET_HANDLER: u32 = SHARED + 2;
+/// A reflecting attribute's getter and setter.
+pub const GET_REFLECTED: u32 = SHARED + 3;
+pub const SET_REFLECTED: u32 = SHARED + 4;
+/// The setter of a [Replaceable] attribute, and of a [PutForwards] one.
+pub const REPLACE: u32 = SHARED + 5;
+pub const PUT_FORWARDS: u32 = SHARED + 6;
+/// A microtask that queueMicrotask queued: it closes over its callback.
+pub const RUN_MICROTASK: u32 = SHARED + 7;
+/// The microtask that notifies the mutation observers.
+pub const NOTIFY: u32 = SHARED + 8;
+/// `next` of the iterators of iterable interfaces.
+pub const ITERATOR_NEXT: u32 = SHARED + 9;
+/// A module script's graph has loaded, or failed: they close over the script's number and its module.
+pub const GRAPH_LOADED: u32 = SHARED + 10;
+pub const GRAPH_FAILED: u32 = SHARED + 11;
+/// `import.meta.resolve`, which closes over its module.
+pub const META_RESOLVE: u32 = SHARED + 12;
+/// Reports the exception it is given: what a module's evaluation threw.
+pub const REPORT: u32 = SHARED + 13;
+/// The microtask of an `img` element's update, which closes over the update's number.
+pub const UPDATE_IMAGE: u32 = SHARED + 14;
+/// The `Image` constructor.
+pub const NEW_IMAGE: u32 = SHARED + 15;
+// The numbers from SHARED + 16 to SHARED + 23 are those of the lists' handler (`collections`).
+/// The getter and setter of a CSS property's attribute, which close over its name.
+pub const GET_PROPERTY: u32 = SHARED + 24;
+pub const SET_PROPERTY: u32 = SHARED + 25;
+
+/// A property that every object of an interface has as its own ([LegacyUnforgeable], §3.7.6 and §3.7.7), the function of an
+/// operation or accessor being one for the realm.
+#[derive(Clone, Copy)]
+struct Unforgeable {
+    interface: usize,
+    key: Key,
+    property: Property,
+}
+
+/// The interfaces of a realm, by their places in `INTERFACES`.
+#[derive(Drop)]
+pub struct Interfaces {
+    /// Each interface's prototype object; undefined for a namespace or a callback interface.
+    prototypes: Vec<Value>,
+    /// Each interface's interface object, namespace object or legacy callback interface object; undefined for a
+    /// callback interface without constants, which has none.
+    objects: Vec<Value>,
+    unforgeables: Vec<Unforgeable>,
+}
+
+/// "get " or "set " and a name.
+fn prefixed(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(name);
+    out
+}
+
+fn has(flags: u16, flag: u16) -> bool {
+    flags & flag != 0
+}
+
+fn is(flags: u8, flag: u8) -> bool {
+    flags & flag != 0
+}
+
+/// The key of a well-known symbol.
+fn symbol<H: Host>(agent: &Agent<H>, which: Intrinsic) -> Completion<Key>
+    total_if { ⊤ }
+{
+    match agent.intrinsic(which) {
+        Value::Symbol(s) => Ok(Key::Symbol(s)),
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// Where the property of a member goes.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The interface's place in `INTERFACES`.
+    interface: usize,
+    /// The interface object: constants and static members.
+    object: Ref,
+    /// The prototype object, the global object for a [Global] interface's members, or a namespace object.
+    target: Ref,
+    /// The object of @@unscopables, once it is made.
+    unscopables: Option<Ref>,
+}
+
+impl Interfaces {
+    /// The interfaces of a realm that has none yet.
+    pub fn none() -> Interfaces {
+        Interfaces { prototypes: Vec::new(), objects: Vec::new(), unforgeables: Vec::new() }
+    }
+
+    /// Makes every interface of the tables on the current realm's global object, which becomes the object of the
+    /// [Global] interface, with handle 0. The members of `secure` contexts alone are left out of any
+    /// other.
+    pub fn install<H: Host>(agent: &mut Agent<H>, secure: bool) -> Completion<Interfaces>
+        total_if { ⊤ }
+    {
+        let mut made = Interfaces::none();
+        let Value::Object(global) = agent.intrinsic(Intrinsic::GlobalObject) else { return Err(Abrupt::Defect) };
+        let mut place: u32 = 0;
+        for &(name, parent, constructor, length, first, count, flags) in &INTERFACES {
+            made.interface(agent, global, place, (name, parent, constructor, length, flags))?;
+            made.members(agent, global, place as usize, (first, count, flags), secure)?;
+            place = place.saturating_add(1);
+        }
+        for &(alias, interface) in &WINDOW_ALIASES {
+            let object = made.object(interface);
+            agent.install_global(alias, object)?;
+        }
+        Ok(made)
+    }
+
+    /// The prototype object of the interface at `place`, undefined if it has none.
+    pub fn prototype(&self, place: u8) -> Value {
+        match self.prototypes.get(place as usize) {
+            Some(&value) => value,
+            None => Value::Undefined,
+        }
+    }
+
+    /// The interface object of the interface at `place`, undefined if it has none.
+    pub fn object(&self, place: u8) -> Value {
+        match self.objects.get(place as usize) {
+            Some(&value) => value,
+            None => Value::Undefined,
+        }
+    }
+
+    /// Makes the interface's object and prototype object, and the global property that names it.
+    fn interface<H: Host>(&mut self, agent: &mut Agent<H>, global: Ref, place: u32, entry: (&[u8], u8, u32, u32, u16))
+        -> Completion<()>
+        total_if { ⊤ }
+    {
+        let (name, parent, constructor, length, flags) = entry;
+        let tag = symbol(agent, Intrinsic::SymbolToStringTag)?;
+        let tag_value = agent.ascii(name)?;
+        let tag_property = Property { slot: Slot::Data(tag_value, false), enumerable: false, configurable: true };
+        if has(flags, NAMESPACE) {
+            let base = agent.intrinsic(Intrinsic::ObjectPrototype);
+            // console's prototype is an empty object of its own (Console Standard §1).
+            let between = agent.object(Kind::Ordinary, base)?;
+            let namespace = agent.object(Kind::Ordinary, Value::Object(between))?;
+            agent.put_own(namespace, tag, tag_property)?;
+            agent.install_global(name, Value::Object(namespace))?;
+            self.prototypes.push(Value::Undefined);
+            self.objects.push(Value::Object(namespace));
+            return Ok(());
+        }
+        // The function of an interface with a constructor constructs; any other's refuses to.
+        let id = if constructor == 0 { ILLEGAL_CONSTRUCTOR } else { constructor };
+        if has(flags, CALLBACK) {
+            if !Interfaces::has_constants(place as usize) {
+                self.prototypes.push(Value::Undefined);
+                self.objects.push(Value::Undefined);
+                return Ok(());
+            }
+            let object = agent.builtin_function(Builtin::Host(id), &[], length, name)?;
+            agent.install_global(name, object)?;
+            self.prototypes.push(Value::Undefined);
+            self.objects.push(object);
+            return Ok(());
+        }
+        let (above, constructor_above) = if parent == 0 {
+            let base = if place == I_DOM_EXCEPTION as u32 { Intrinsic::ErrorPrototype } else { Intrinsic::ObjectPrototype };
+            (agent.intrinsic(base), agent.intrinsic(Intrinsic::FunctionPrototype))
+        } else {
+            (self.prototype(parent - 1), self.object(parent - 1))
+        };
+        let prototype = agent.object(Kind::Ordinary, above)?;
+        agent.put_own(prototype, tag, tag_property)?;
+        let object = agent.builtin_function(Builtin::HostConstructor(id), &[], length, name)?;
+        let Value::Object(o) = object else { return Err(Abrupt::Defect) };
+        match agent.heap.object_mut(o) {
+            Some(function) => function.prototype = constructor_above,
+            None => return Err(Abrupt::Defect),
+        }
+        let prototype_key = agent.key(b"prototype")?;
+        agent.put_own(o, prototype_key, Property::fixed(Value::Object(prototype)))?;
+        let constructor_key = agent.key(b"constructor")?;
+        agent.put_own(prototype, constructor_key, Property::method(object))?;
+        agent.install_global(name, object)?;
+        if has(flags, GLOBAL) {
+            match agent.heap.object_mut(global) {
+                Some(window) => {
+                    window.kind = Kind::Platform { class: place, handle: 0 };
+                    window.prototype = Value::Object(prototype);
+                }
+                None => return Err(Abrupt::Defect),
+            }
+        }
+        self.prototypes.push(Value::Object(prototype));
+        self.objects.push(object);
+        Ok(())
+    }
+
+    /// Whether the interface at `place` has constants.
+    fn has_constants(place: usize) -> bool {
+        let Some(&(_, _, _, _, first, count, _)) = INTERFACES.get(place) else { return false };
+        for &(_, kind, _, _, _) in MEMBERS.iter().skip(first as usize).take(count as usize) {
+            if kind == CONSTANT {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Defines the members of the interface at `place`.
+    fn members<H: Host>(&mut self, agent: &mut Agent<H>, global: Ref, place: usize, entry: (u32, u32, u16), secure: bool)
+        -> Completion<()>
+        total_if { ⊤ }
+    {
+        let (first, count, flags) = entry;
+        let Some(&Value::Object(object)) = self.objects.get(place) else { return Ok(()) };
+        let target = if has(flags, GLOBAL) {
+            global
+        } else {
+            match self.prototypes.get(place) {
+                Some(&Value::Object(prototype)) => prototype,
+                _ => object,
+            }
+        };
+        let mut at = Place { interface: place, object, target, unscopables: None };
+        let mut index: u32 = first;
+        for &(name, kind, a, b, member_flags) in MEMBERS.iter().skip(first as usize).take(count as usize) {
+            let callable = has(flags, CALLBACK) && kind != CONSTANT;
+            if !callable && (secure || !is(member_flags, SECURE_CONTEXT)) {
+                self.member(agent, &mut at, index, (name, kind, a, b, member_flags))?;
+            }
+            index = index.saturating_add(1);
+        }
+        if has(flags, INDEXED_GETTER) {
+            Interfaces::array_methods(agent, target, has(flags, VALUES))?;
+        }
+        Ok(())
+    }
+
+    /// Defines one member, which is at `index` of `MEMBERS`.
+    fn member<H: Host>(&mut self, agent: &mut Agent<H>, at: &mut Place, index: u32, member: (&[u8], u8, u32, u32, u8))
+        -> Completion<()>
+        total_if { ⊤ }
+    {
+        let (name, kind, a, b, flags) = member;
+        let key = agent.key(name)?;
+        let shared = [Value::Number(from_u32(index))];
+        if kind == CONSTANT {
+            let constant = Property { slot: Slot::Data(Value::Number(from_u32(a)), false), enumerable: true, configurable: false };
+            agent.put_own(at.object, key, constant)?;
+            if at.target != at.object {
+                agent.put_own(at.target, key, constant)?;
+            }
+            return Ok(());
+        }
+        let forgeable = !is(flags, UNFORGEABLE);
+        let slot = if kind == OPERATION || kind == STRINGIFIER {
+            let length = if kind == OPERATION { b } else { 0 };
+            Slot::Data(agent.builtin_function(Builtin::Host(a), &[], length, name)?, forgeable)
+        } else {
+            let (getter, setter, captured): (u32, u32, &[Value]) = if kind == ATTRIBUTE {
+                (a, b, &[])
+            } else if kind == HANDLER {
+                (GET_HANDLER, SET_HANDLER, &shared)
+            } else if kind == REFLECTED {
+                (GET_REFLECTED, SET_REFLECTED, &shared)
+            } else if kind == REPLACEABLE {
+                (a, REPLACE, &shared)
+            } else if kind == FORWARDED {
+                (a, PUT_FORWARDS, &shared)
+            } else {
+                return Err(Abrupt::Defect);
+            };
+            let get = agent.builtin_function(Builtin::Host(getter), captured, 0, &prefixed(b"get ", name))?;
+            let set = if setter == 0 {
+                Value::Undefined
+            } else {
+                agent.builtin_function(Builtin::Host(setter), captured, 1, &prefixed(b"set ", name))?
+            };
+            Slot::Accessor(get, set)
+        };
+        let property = Property { slot, enumerable: true, configurable: forgeable };
+        if is(flags, STATIC) {
+            return agent.put_own(at.object, key, property);
+        }
+        if !forgeable {
+            self.unforgeables.push(Unforgeable { interface: at.interface, key, property });
+            // The one object of a [Global] interface is made already.
+            let Value::Object(global) = agent.intrinsic(Intrinsic::GlobalObject) else { return Err(Abrupt::Defect) };
+            if at.target == global {
+                return agent.put_own(global, key, property);
+            }
+            return Ok(());
+        }
+        agent.put_own(at.target, key, property)?;
+        if is(flags, ITERATOR) {
+            if let Slot::Data(function, _) = slot {
+                let iterator = symbol(agent, Intrinsic::SymbolIterator)?;
+                agent.put_own(at.target, iterator, Property::method(function))?;
+            }
+        }
+        if is(flags, UNSCOPABLE) {
+            let list = match at.unscopables {
+                Some(list) => list,
+                None => {
+                    let list = agent.object(Kind::Ordinary, Value::Null)?;
+                    let unscopables = symbol(agent, Intrinsic::SymbolUnscopables)?;
+                    agent.put_own(at.target, unscopables,
+                        Property { slot: Slot::Data(Value::Object(list), false), enumerable: false, configurable: true })?;
+                    at.unscopables = Some(list);
+                    list
+                }
+            };
+            agent.put_own(list, key, Property::plain(Value::Boolean(true)))?;
+        }
+        Ok(())
+    }
+
+    /// Defines Array.prototype's @@iterator on the prototype object of an interface with indexed properties, and, if it
+    /// is `iterable`, its entries, keys, values and forEach (§3.7.9).
+    fn array_methods<H: Host>(agent: &mut Agent<H>, target: Ref, iterable: bool) -> Completion<()>
+        total_if { ⊤ }
+    {
+        let Value::Object(array) = agent.intrinsic(Intrinsic::ArrayPrototype) else { return Err(Abrupt::Defect) };
+        let names: [&[u8]; 4] = [b"values", b"entries", b"keys", b"forEach"];
+        for &name in &names {
+            let key = agent.key(name)?;
+            let found = match agent.heap.object(array) {
+                Some(object) => object.properties.get(key),
+                None => None,
+            };
+            let Some(Property { slot: Slot::Data(function, _), .. }) = found else { return Err(Abrupt::Defect) };
+            if name == b"values" {
+                let iterator = symbol(agent, Intrinsic::SymbolIterator)?;
+                agent.put_own(target, iterator, Property::method(function))?;
+            }
+            if iterable {
+                agent.put_own(target, key, Property::plain(function))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The properties that every object of the interface at `place` has as its own.
+    pub fn own_properties(&self, place: u8) -> Vec<(Key, Property)> {
+        let mut own: Vec<(Key, Property)> = Vec::new();
+        for entry in &self.unforgeables {
+            if Interfaces::inherits(place as usize, entry.interface) {
+                own.push((entry.key, entry.property));
+            }
+        }
+        own
+    }
+
+    /// A platform object of the interface at `place` with the host's `handle`, its prototype `prototype` (the
+    /// interface's own unless a constructor's new.target gave another), and the `own_properties` of its interface.
+    pub fn create<H: Host>(agent: &mut Agent<H>, place: u8, handle: u64, prototype: Value, own: &[(Key, Property)])
+        -> Completion<Value>
+        total_if { ⊤ }
+    {
+        let o = agent.object(Kind::Platform { class: place as u32, handle }, prototype)?;
+        for &(key, property) in own {
+            agent.put_own(o, key, property)?;
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// Whether the interface at `place` is the one at `ancestor` or inherits from it: the check of a platform
+    /// object's class ("implements").
+    pub fn inherits(place: usize, ancestor: usize) -> bool {
+        // An interface comes after the one it inherits from, so the chain is no longer than the table.
+        let mut at = place;
+        for _ in &INTERFACES {
+            if at == ancestor {
+                return true;
+            }
+            match INTERFACES.get(at) {
+                Some(&(_, parent, _, _, _, _, _)) => {
+                    if parent == 0 {
+                        return false;
+                    }
+                    at = (parent - 1) as usize;
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The values the interfaces hold, which the collector keeps though a script deletes the properties that name them.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.extend_from_slice(&self.prototypes);
+        out.extend_from_slice(&self.objects);
+        for entry in &self.unforgeables {
+            match entry.property.slot {
+                Slot::Data(value, _) => out.push(value),
+                Slot::Accessor(getter, setter) => {
+                    out.push(getter);
+                    out.push(setter);
+                }
+            }
+        }
+    }
+}

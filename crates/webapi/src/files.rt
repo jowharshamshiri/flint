@@ -1,0 +1,360 @@
+//! Blob, File and FormData as scripts see them (File API §3, §4, §8; XHR §5), and blob URLs.
+
+use crate::blob::{Blob, File, MAX_BLOB_BYTES, Part};
+use crate::body::{self, FormData, Given};
+use crate::collections;
+use crate::events::member_value;
+use crate::exception;
+use crate::interfaces::*;
+use crate::text as units;
+use crate::things::{Thing, make};
+use crate::window::{Window, text};
+use js::agent::{Abrupt, Agent, Clock, Completion};
+use js::builtins::argument;
+use js::number::{less_than, multiply, subtract};
+use js::value::{Value, from_i64, from_u64, is_nan, to_i64_exact};
+use policy::url;
+use std::vec::Vec;
+
+/// The most parts of a Blob: more would pass its 16 MiB, but for empty ones.
+const MAX_PARTS: u32 = 1 << 24;
+
+/// The Blob, or File, that a value is; None if it is neither.
+#[unconfined]
+pub fn blob_of(agent: &Agent<Window>, value: Value) -> Option<(Blob, Option<(Vec<u16>, i64)>)> {
+    let (class, handle) = agent.platform_object(value)?;
+    if class != I_BLOB as u32 && class != I_FILE as u32 {
+        return None;
+    }
+    match agent.host.things.thing(handle) {
+        Some(Thing::Blob(blob, file)) => Some((blob.clone(), file.clone())),
+        _ => None,
+    }
+}
+
+/// An object of a Blob.
+#[unconfined]
+pub fn blob_object(agent: &mut Agent<Window>, blob: Blob, budget: u32) -> Completion<Value> {
+    make(agent, I_BLOB, Thing::Blob(blob, None), Value::Undefined, budget)
+}
+
+/// An object of a File.
+#[unconfined]
+fn file_object(agent: &mut Agent<Window>, file: File, budget: u32) -> Completion<Value> {
+    make(agent, I_FILE, Thing::Blob(file.blob, Some((file.name, file.last_modified))), Value::Undefined, budget)
+}
+
+/// `new Blob(parts, options)`; what it reads is rooted until the caller lets go.
+#[unconfined]
+fn construct_steps(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Blob> {
+    let given = argument(arguments, 0);
+    let mut parts: Vec<Part> = Vec::new();
+    if given != Value::Undefined {
+        if !given.is_object() {
+            return Err(agent.type_error(b"The parts are no sequence"));
+        }
+        // Each part is converted before the next is asked for, as a sequence's items are (Web IDL §3.2.21).
+        let (iterator, next) = agent.get_iterator(given, budget)?;
+        agent.roots.push(iterator);
+        agent.roots.push(next);
+        for _ in 0..MAX_PARTS {
+            agent.charge(1)?;
+            let Some(value) = agent.iterator_step(iterator, next, budget)? else { break };
+            agent.roots.push(value);
+            let part = if let Some((blob, _)) = blob_of(agent, value) {
+                Part::Blob(blob)
+            } else if let Some(bytes) = agent.bytes_of(value)? {
+                Part::Bytes(bytes)
+            } else {
+                Part::Text(text(agent, value, budget)?)
+            };
+            parts.push(part);
+        }
+    }
+    let options = argument(arguments, 1);
+    match options {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The options are no object")),
+    }
+    let mut native = false;
+    let endings = member_value(agent, options, b"endings", budget)?;
+    if endings != Value::Undefined {
+        let written = units::utf8(&text(agent, endings, budget)?);
+        native = written.as_slice() == b"native";
+        if !native && written.as_slice() != b"transparent" {
+            return Err(agent.type_error(b"The endings are not transparent or native"));
+        }
+    }
+    let kind = member_value(agent, options, b"type", budget)?;
+    let kind = if kind == Value::Undefined { Vec::new() } else { text(agent, kind, budget)? };
+    match Blob::new(&parts, &kind, native) {
+        Some(blob) => Ok(blob),
+        None => Err(exception::quota_exceeded(agent, b"The Blob is larger than 16 MiB, the most a page may have")),
+    }
+}
+
+/// A `[Clamp] long long` argument, None if it is left out.
+#[unconfined]
+fn position(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Option<i64>> {
+    if value == Value::Undefined {
+        return Ok(None);
+    }
+    let number = agent.to_number(value, budget)?;
+    if is_nan(number) {
+        return Ok(Some(0));
+    }
+    // A Blob holds far less than what a rounded double tells apart, so what lies beyond it is its end.
+    let bound = MAX_BLOB_BYTES as i64 + 1;
+    if less_than(number, from_i64(-bound)) == Some(true) {
+        return Ok(Some(-bound));
+    }
+    if less_than(from_i64(bound), number) == Some(true) {
+        return Ok(Some(bound));
+    }
+    let whole = agent.to_integer_or_infinity(Value::Number(number), budget)?;
+    let Some(exact) = to_i64_exact(whole) else { return Err(Abrupt::Defect) };
+    // To the nearest integer, and of two to the even one (Web IDL §3.2.4.9): the integer is cut towards zero, so twice what
+    // is left says which way.
+    let twice = multiply(subtract(number, whole), from_i64(2));
+    let odd = exact % 2 != 0;
+    let up = less_than(from_i64(1), twice) == Some(true) || (odd && twice == from_i64(1));
+    let down = less_than(twice, from_i64(-1)) == Some(true) || (odd && twice == from_i64(-1));
+    Ok(Some(if up { exact.saturating_add(1) } else if down { exact.saturating_sub(1) } else { exact }))
+}
+
+/// A promise already fulfilled with `value`.
+#[unconfined]
+pub fn fulfilled(agent: &mut Agent<Window>, value: Value) -> Completion<Value> {
+    agent.roots.push(value);
+    let promise = agent.new_promise();
+    agent.roots.pop();
+    let promise = promise?;
+    agent.settle(promise, value, false)?;
+    Ok(promise)
+}
+
+/// The members of Blob and File; None if `id` is of another interface.
+#[unconfined]
+fn blob_member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let Some((blob, file)) = blob_of(agent, this) else { return Ok(None) };
+    let value = match id {
+        BLOB_SIZE => Value::Number(from_u64(blob.size() as u64)),
+        BLOB_TYPE => agent.ascii(&blob.kind)?,
+        BLOB_SLICE => {
+            let start = position(agent, argument(arguments, 0), budget)?;
+            let end = position(agent, argument(arguments, 1), budget)?;
+            let kind = match argument(arguments, 2) {
+                Value::Undefined => None,
+                given => Some(text(agent, given, budget)?),
+            };
+            let part = blob.slice(start, end, kind.as_deref());
+            blob_object(agent, part, budget)?
+        }
+        BLOB_TEXT => {
+            agent.charge_text(blob.size() as u64)?;
+            let decoded = agent.string(&body::utf8_decode(&blob.bytes))?;
+            fulfilled(agent, decoded)?
+        }
+        BLOB_ARRAY_BUFFER => {
+            let buffer = agent.new_byte_buffer(&blob.bytes)?;
+            fulfilled(agent, buffer)?
+        }
+        BLOB_BYTES => {
+            let array = agent.new_byte_array(&blob.bytes)?;
+            fulfilled(agent, array)?
+        }
+        FILE_NAME => match file {
+            Some((name, _)) => agent.string(&name)?,
+            None => return Err(Abrupt::Defect),
+        },
+        FILE_LAST_MODIFIED => match file {
+            Some((_, time)) => Value::Number(from_i64(time)),
+            None => return Err(Abrupt::Defect),
+        },
+        _ => return Err(Abrupt::Defect),
+    };
+    Ok(Some(value))
+}
+
+/// The value of the entry at `index` of the FormData `handle` as script has it, None past its end: a string, or the one
+/// File object of the entry.
+#[unconfined]
+pub fn entry_value(agent: &mut Agent<Window>, handle: u64, index: usize, budget: u32) -> Completion<Option<Value>> {
+    let entry = match agent.host.things.form_mut(handle) {
+        Some(form) => match form.entries.get(index) {
+            Some(entry) => entry.clone(),
+            None => return Ok(None),
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    let file = match entry.value {
+        body::Value::Text(units) => return Ok(Some(agent.string(&units)?)),
+        body::Value::File(file) => file,
+    };
+    if let Some(object) = entry.object {
+        return Ok(Some(Value::Object(object)));
+    }
+    let made = file_object(agent, file, budget)?;
+    if let (Value::Object(o), Some(form)) = (made, agent.host.things.form_mut(handle)) {
+        if let Some(kept) = form.entries.get_mut(index) {
+            kept.object = Some(o);
+        }
+    }
+    Ok(Some(made))
+}
+
+/// The indices of a FormData's entries of a name.
+fn indices(form: &FormData, name: &[u16]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut index: usize = 0;
+    for entry in &form.entries {
+        if entry.name.as_slice() == name {
+            out.push(index);
+        }
+        index = index.saturating_add(1);
+    }
+    out
+}
+
+/// The members of the FormData `handle`, but those of an iterable.
+#[unconfined]
+fn form_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let name = body::scalar(&text(agent, argument(arguments, 0), budget)?);
+    let mut entry: Option<body::Entry> = None;
+    if id == FORM_DATA_APPEND || id == FORM_DATA_SET {
+        let value = argument(arguments, 1);
+        let given = match blob_of(agent, value) {
+            Some((blob, Some((file_name, last_modified)))) => Given::File(File { blob, name: file_name, last_modified }),
+            Some((blob, None)) => Given::Blob(blob),
+            None => {
+                if arguments.len() > 2 {
+                    return Err(agent.type_error(b"The value is no Blob, so it has no filename"));
+                }
+                Given::Text(text(agent, value, budget)?)
+            }
+        };
+        let filename = match argument(arguments, 2) {
+            Value::Undefined => None,
+            given => Some(text(agent, given, budget)?),
+        };
+        let Some(now) = agent.host.now() else { return Err(Abrupt::Defect) };
+        // A File given no other name is the entry's value itself.
+        let same = match given {
+            Given::File(_) => filename.is_none(),
+            _ => false,
+        };
+        let mut new = body::create_entry(&name, given, filename.as_deref(), now);
+        if same {
+            if let Value::Object(o) = value {
+                new.object = Some(o);
+            }
+        }
+        entry = Some(new);
+    }
+    let Some(form) = agent.host.things.form_mut(handle) else { return Err(Abrupt::Defect) };
+    match id {
+        FORM_DATA_APPEND => {
+            if let Some(new) = entry {
+                form.append(new);
+            }
+            Ok(Value::Undefined)
+        }
+        FORM_DATA_SET => {
+            if let Some(new) = entry {
+                form.set(new);
+            }
+            Ok(Value::Undefined)
+        }
+        FORM_DATA_DELETE => {
+            form.delete(&name);
+            Ok(Value::Undefined)
+        }
+        FORM_DATA_HAS => Ok(Value::Boolean(form.has(&name))),
+        FORM_DATA_GET => match indices(form, &name).first() {
+            Some(&index) => match entry_value(agent, handle, index, budget)? {
+                Some(value) => Ok(value),
+                None => Err(Abrupt::Defect),
+            },
+            None => Ok(Value::Null),
+        },
+        FORM_DATA_GET_ALL => {
+            let found = indices(form, &name);
+            let base = agent.roots.len();
+            let made = values(agent, handle, &found, budget);
+            agent.roots.truncate(base);
+            made
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
+
+/// An Array of the values of the FormData's entries at these indices, each rooted until the array holds it.
+#[unconfined]
+fn values(agent: &mut Agent<Window>, handle: u64, found: &[usize], budget: u32) -> Completion<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for &index in found {
+        let Some(made) = entry_value(agent, handle, index, budget)? else { return Err(Abrupt::Defect) };
+        agent.roots.push(made);
+        out.push(made);
+    }
+    agent.create_array_from_list(&out, budget)
+}
+
+/// The constructors, static functions and members of these interfaces; None if `id` is of another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    match id {
+        NEW_BLOB => {
+            let base = agent.roots.len();
+            let built = construct_steps(agent, arguments, budget);
+            agent.roots.truncate(base);
+            return Ok(Some(make(agent, I_BLOB, Thing::Blob(built?, None), new_target, budget)?));
+        }
+        NEW_FORM_DATA => {
+            // The form elements that it would read are out of the profile.
+            if first != Value::Undefined {
+                return Err(agent.type_error(b"The form is no HTMLFormElement"));
+            }
+            return Ok(Some(make(agent, I_FORM_DATA, Thing::Form(FormData::new()), new_target, budget)?));
+        }
+        STATIC_URL_CREATE_OBJECT_URL => {
+            let Some((blob, _)) = blob_of(agent, first) else { return Err(agent.type_error(b"The object is no Blob")) };
+            let random = crate::page::random_uuid(agent)?;
+            let origin = agent.host.origin();
+            let generation = agent.host.generation;
+            return match agent.host.blobs.add(&origin, generation, &random, blob) {
+                Some(made) => Ok(Some(agent.ascii(&made)?)),
+                None => Err(exception::quota_exceeded(agent, b"The page's blob URLs hold 16 MiB, the most they may")),
+            };
+        }
+        STATIC_URL_REVOKE_OBJECT_URL => {
+            let given = units::utf8(&text(agent, first, budget)?);
+            let named = match url::parse(&given, None) {
+                // A URL with a fragment names no entry: the store has them without (§8.3.3).
+                Ok(parsed) => if parsed.fragment.is_some() { None } else { Some(parsed) },
+                Err(_) => None,
+            };
+            if let Some(named) = named {
+                // An import() made before has the URL's blob already (File API §8.3.2: a URL's entry is its own from when it is parsed).
+                crate::modules::answer_requests(agent)?;
+                let origin = agent.host.origin();
+                agent.host.blobs.revoke(&named, &origin);
+            }
+            return Ok(Some(Value::Undefined));
+        }
+        _ => {}
+    }
+    if let Some(value) = blob_member(agent, id, this, arguments, budget)? {
+        return Ok(Some(value));
+    }
+    match collections::platform(agent, this) {
+        Some((class, handle)) => if class == I_FORM_DATA as u32 && id != FORM_DATA_ENTRIES && id != FORM_DATA_KEYS
+            && id != FORM_DATA_VALUES && id != FORM_DATA_FOR_EACH
+        {
+            return Ok(Some(form_member(agent, id, handle, arguments, budget)?));
+        },
+        None => {}
+    }
+    Ok(None)
+}

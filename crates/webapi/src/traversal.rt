@@ -1,0 +1,312 @@
+//! NodeIterator and TreeWalker as scripts see them (DOM Standard §6), whose filters are script.
+
+use crate::events::member_value;
+use crate::interfaces::*;
+use crate::node_api::node_argument;
+use crate::nodes::{done, failed, forget_freed, object, object_or_null};
+use crate::realm::Interfaces;
+use crate::window::Window;
+use dom::node::{Dom, Exception, NodeId};
+use dom::traversal::{FilterResult, Motion, STEP_LIMIT, Step, Walk, Walker, shows};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::is_callable;
+use js::heap::Roots;
+use js::number::to_uint32;
+use js::value::{Ref, Value, from_u32};
+use std::vec::Vec;
+
+/// The TreeWalker methods that move it.
+const MOTIONS: [(u32, Motion); 7] = [
+    (TREE_WALKER_PARENT_NODE, Motion::ParentNode),
+    (TREE_WALKER_FIRST_CHILD, Motion::FirstChild),
+    (TREE_WALKER_LAST_CHILD, Motion::LastChild),
+    (TREE_WALKER_PREVIOUS_SIBLING, Motion::PreviousSibling),
+    (TREE_WALKER_NEXT_SIBLING, Motion::NextSibling),
+    (TREE_WALKER_PREVIOUS_NODE, Motion::PreviousNode),
+    (TREE_WALKER_NEXT_NODE, Motion::NextNode),
+];
+
+/// What both traversers have.
+#[derive(Clone, Copy)]
+struct Traverser {
+    object: Ref,
+    /// The filter, an object, or null.
+    filter: Value,
+    /// The filter is running: the traverser is not to be used from it.
+    active: bool,
+}
+
+/// The page's traversers: its iterators by the store's ids, and its walkers.
+#[derive(Drop)]
+pub struct Traversers {
+    iterators: Vec<Option<Traverser>>,
+    walkers: Vec<Option<(Traverser, Walker)>>,
+    free: Vec<usize>,
+}
+
+impl Traversers {
+    pub fn new() -> Traversers {
+        Traversers { iterators: Vec::new(), walkers: Vec::new(), free: Vec::new() }
+    }
+
+    fn iterator(&self, handle: u64) -> Option<Traverser> {
+        match self.iterators.get(handle as usize) {
+            Some(&iterator) => iterator,
+            None => None,
+        }
+    }
+
+    fn walker(&self, handle: u64) -> Option<(Traverser, Walker)> {
+        match self.walkers.get(handle as usize) {
+            Some(&walker) => walker,
+            None => None,
+        }
+    }
+
+    /// Forgets the iterator whose object a collection freed.
+    pub fn forget_iterator(&mut self, handle: u64) {
+        if let Some(slot) = self.iterators.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Forgets the walker whose object a collection freed.
+    pub fn forget_walker(&mut self, handle: u64) {
+        let index = handle as usize;
+        if let Some(slot) = self.walkers.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// The collector's roots: a traverser holds its filter and the nodes it is at.
+    pub fn trace(&self, dom: &Dom, objects: &[Option<Ref>], out: &mut Roots) {
+        let mut id: usize = 0;
+        for slot in &self.iterators {
+            if let Some(iterator) = slot {
+                out.links.push((iterator.object, iterator.filter));
+                if let Ok((root, reference, _)) = dom.node_iterator_state(id) {
+                    link(iterator.object, root, objects, out);
+                    link(iterator.object, reference.node, objects, out);
+                }
+            }
+            id = id.saturating_add(1);
+        }
+        for slot in &self.walkers {
+            if let Some((traverser, walker)) = slot {
+                out.links.push((traverser.object, traverser.filter));
+                link(traverser.object, walker.root, objects, out);
+                link(traverser.object, walker.current, objects, out);
+            }
+        }
+    }
+}
+
+/// `holder` keeps the object of `node`, if it has one.
+fn link(holder: Ref, node: NodeId, objects: &[Option<Ref>], out: &mut Roots) {
+    if let Some(&Some(object)) = objects.get(node) {
+        out.links.push((holder, Value::Object(object)));
+    }
+}
+
+/// `createNodeIterator` and `createTreeWalker` (§4.5).
+#[unconfined]
+pub fn create(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let root = node_argument(agent, argument(arguments, 0))?;
+    let what_to_show = match argument(arguments, 1) {
+        Value::Undefined => u32::MAX,
+        given => to_uint32(agent.to_number(given, budget)?),
+    };
+    let filter = match argument(arguments, 2) {
+        Value::Undefined | Value::Null => Value::Null,
+        Value::Object(o) => Value::Object(o),
+        _ => return Err(agent.type_error(b"The filter is no object")),
+    };
+    forget_freed(agent)?;
+    if id == DOCUMENT_CREATE_NODE_ITERATOR {
+        let iterator = done!(agent, agent.host.nodes.dom.create_node_iterator(root, what_to_show));
+        let prototype = agent.host.interfaces.prototype(I_NODE_ITERATOR);
+        let made = Interfaces::create(agent, I_NODE_ITERATOR, iterator as u64, prototype, &[])?;
+        let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+        if iterator >= agent.host.traversers.iterators.len() {
+            agent.host.traversers.iterators.resize(iterator.saturating_add(1), None);
+        }
+        if let Some(slot) = agent.host.traversers.iterators.get_mut(iterator) {
+            *slot = Some(Traverser { object: o, filter, active: false });
+        }
+        return Ok(made);
+    }
+    let handle = match agent.host.traversers.free.pop() {
+        Some(handle) => handle,
+        None => {
+            agent.host.traversers.walkers.push(None);
+            agent.host.traversers.walkers.len().saturating_sub(1)
+        }
+    };
+    let prototype = agent.host.interfaces.prototype(I_TREE_WALKER);
+    let made = Interfaces::create(agent, I_TREE_WALKER, handle as u64, prototype, &[])?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.traversers.walkers.get_mut(handle) {
+        *slot = Some((Traverser { object: o, filter, active: false }, Walker { root, current: root, what_to_show }));
+    }
+    Ok(made)
+}
+
+/// "Filter" a node (§6): what the traverser's filter gives for it. The caller marks the traverser active around it.
+#[unconfined]
+fn filtered(agent: &mut Agent<Window>, filter: Value, what_to_show: u32, node: NodeId, budget: u32) -> Completion<FilterResult> {
+    agent.charge(1)?;
+    if !done!(agent, shows(&agent.host.nodes.dom, what_to_show, node)) {
+        return Ok(FilterResult::Skip);
+    }
+    if filter == Value::Null {
+        return Ok(FilterResult::Accept);
+    }
+    let shown = object(agent, node)?;
+    // A function is the filter itself, called without a this; any other object has an acceptNode.
+    let (function, this) = if is_callable(&agent.heap, filter) {
+        (filter, Value::Undefined)
+    } else {
+        let operation = member_value(agent, filter, b"acceptNode", budget)?;
+        if !is_callable(&agent.heap, operation) {
+            return Err(agent.type_error(b"The filter's acceptNode is no function"));
+        }
+        (operation, filter)
+    };
+    let returned = agent.call(function, this, &[shown], budget)?;
+    Ok(match to_uint32(agent.to_number(returned, budget)?) % 0x1_0000 {
+        1 => FilterResult::Accept,
+        2 => FilterResult::Reject,
+        _ => FilterResult::Skip,
+    })
+}
+
+/// `nextNode()` when `next`, `previousNode()` otherwise.
+#[unconfined]
+fn iterate(agent: &mut Agent<Window>, handle: u64, next: bool, budget: u32) -> Completion<Value> {
+    let Some(iterator) = agent.host.traversers.iterator(handle) else { return Err(Abrupt::Defect) };
+    if iterator.active {
+        return Err(failed(agent, Exception::InvalidState));
+    }
+    let id = handle as usize;
+    let (_, _, what_to_show) = done!(agent, agent.host.nodes.dom.node_iterator_state(id));
+    let mut answer: Option<(NodeId, FilterResult)> = None;
+    for _ in 0..STEP_LIMIT {
+        let node = match done!(agent, agent.host.nodes.dom.iterate(id, next, answer)) {
+            Step::Done(found) => return object_or_null(agent, found),
+            Step::Filter(node) => node,
+        };
+        set_active(agent, handle, true, true);
+        let result = filtered(agent, iterator.filter, what_to_show, node, budget);
+        set_active(agent, handle, true, false);
+        match result {
+            Ok(given) => answer = Some((node, given)),
+            Err(abrupt) => {
+                done!(agent, agent.host.nodes.dom.end_iterate(id));
+                return Err(abrupt);
+            }
+        }
+    }
+    Err(failed(agent, Exception::ResourceLimit))
+}
+
+/// Runs one of a TreeWalker's methods.
+#[unconfined]
+fn walk(agent: &mut Agent<Window>, handle: u64, motion: Motion, budget: u32) -> Completion<Value> {
+    let Some((traverser, mut walker)) = agent.host.traversers.walker(handle) else { return Err(Abrupt::Defect) };
+    if traverser.active {
+        return Err(failed(agent, Exception::InvalidState));
+    }
+    let (mut walking, mut step) = done!(agent, Walk::start(&agent.host.nodes.dom, &walker, motion));
+    for _ in 0..STEP_LIMIT {
+        let node = match step {
+            Step::Done(None) => return Ok(Value::Null),
+            Step::Done(Some(found)) => {
+                set_current(agent, handle, found);
+                return object(agent, found);
+            }
+            Step::Filter(node) => node,
+        };
+        set_active(agent, handle, false, true);
+        let result = filtered(agent, traverser.filter, walker.what_to_show, node, budget);
+        set_active(agent, handle, false, false);
+        let given = result?;
+        // The filter may have set the walker's current node.
+        if let Some((_, now)) = agent.host.traversers.walker(handle) {
+            walker.current = now.current;
+        }
+        step = done!(agent, walking.next(&agent.host.nodes.dom, &mut walker, given));
+    }
+    Err(failed(agent, Exception::ResourceLimit))
+}
+
+#[unconfined]
+fn set_active(agent: &mut Agent<Window>, handle: u64, iterator: bool, active: bool) {
+    if iterator {
+        if let Some(Some(found)) = agent.host.traversers.iterators.get_mut(handle as usize) {
+            found.active = active;
+        }
+    } else if let Some(Some((found, _))) = agent.host.traversers.walkers.get_mut(handle as usize) {
+        found.active = active;
+    }
+}
+
+#[unconfined]
+fn set_current(agent: &mut Agent<Window>, handle: u64, node: NodeId) {
+    if let Some(Some((_, walker))) = agent.host.traversers.walkers.get_mut(handle as usize) {
+        walker.current = node;
+    }
+}
+
+/// The members of NodeIterator and TreeWalker; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let Some((class, handle)) = agent.platform_object(this) else { return Ok(None) };
+    if class == I_NODE_ITERATOR as u32 {
+        return Ok(Some(iterator_member(agent, id, handle, budget)?));
+    }
+    if class != I_TREE_WALKER as u32 {
+        return Ok(None);
+    }
+    for &(method, motion) in &MOTIONS {
+        if id == method {
+            return Ok(Some(walk(agent, handle, motion, budget)?));
+        }
+    }
+    let Some((traverser, walker)) = agent.host.traversers.walker(handle) else { return Err(Abrupt::Defect) };
+    let value = match id {
+        TREE_WALKER_ROOT => object(agent, walker.root)?,
+        TREE_WALKER_CURRENT_NODE => object(agent, walker.current)?,
+        TREE_WALKER_WHAT_TO_SHOW => Value::Number(from_u32(walker.what_to_show)),
+        TREE_WALKER_FILTER => traverser.filter,
+        SET_TREE_WALKER_CURRENT_NODE => {
+            let node = node_argument(agent, argument(arguments, 0))?;
+            set_current(agent, handle, node);
+            Value::Undefined
+        }
+        _ => return Err(Abrupt::Defect),
+    };
+    Ok(Some(value))
+}
+
+/// The members of the NodeIterator `handle`.
+#[unconfined]
+fn iterator_member(agent: &mut Agent<Window>, id: u32, handle: u64, budget: u32) -> Completion<Value> {
+    if id == NODE_ITERATOR_NEXT_NODE || id == NODE_ITERATOR_PREVIOUS_NODE {
+        return iterate(agent, handle, id == NODE_ITERATOR_NEXT_NODE, budget);
+    }
+    let Some(iterator) = agent.host.traversers.iterator(handle) else { return Err(Abrupt::Defect) };
+    let (root, reference, what_to_show) = done!(agent, agent.host.nodes.dom.node_iterator_state(handle as usize));
+    match id {
+        NODE_ITERATOR_ROOT => object(agent, root),
+        NODE_ITERATOR_REFERENCE_NODE => object(agent, reference.node),
+        NODE_ITERATOR_POINTER_BEFORE_REFERENCE_NODE => Ok(Value::Boolean(reference.before)),
+        NODE_ITERATOR_WHAT_TO_SHOW => Ok(Value::Number(from_u32(what_to_show))),
+        NODE_ITERATOR_FILTER => Ok(iterator.filter),
+        // It does nothing (§6.1).
+        NODE_ITERATOR_DETACH => Ok(Value::Undefined),
+        _ => Err(Abrupt::Defect),
+    }
+}

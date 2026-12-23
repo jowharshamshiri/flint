@@ -1,0 +1,659 @@
+//! XMLHttpRequest and its upload object as scripts see them (deps.lock's `whatwg-xhr`, §3): the objects, the events that
+//! `xhr`'s machine says to fire, and the page's fetches behind them.
+//!
+//! A handler of any event may open, send or abort the request again. A request's fetch is known by its number, so what a
+//! fetch still has to say after its request went on to another is dropped.
+
+use crate::blob::Blob;
+use crate::body::{Extracted, utf8_decode};
+use crate::events::{fire, member_value};
+use crate::exception;
+use crate::fetch::Response;
+use crate::files::{blob_object, blob_of};
+use crate::interfaces::*;
+use crate::mime;
+use crate::net::{self, Goal, Net};
+use crate::nodes::{done, failed, forget_freed, object};
+use crate::origin::Origin;
+use crate::realm::Interfaces;
+use crate::reflect::base_url;
+use crate::text as units;
+use crate::things::byte_string;
+use crate::window::{Window, text};
+use crate::xhr::{Event, Failure, Progress, State, Target as Place, Thrown, Xhr};
+use dom::events::Target;
+use html::markup::fragment_serialize;
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::builtins::json::JsonFn;
+use js::convert::to_boolean;
+use js::heap::Roots;
+use js::number::to_uint32;
+use js::value::{Ref, Value, from_u32, from_u64};
+use policy::url;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The least time between two events that tell of a body as it comes, in microseconds (§3.5.6: "roughly 50ms").
+const CHUNK_PACE: u64 = 50_000;
+
+/// One request, with what it holds of the page's.
+#[derive(Drop)]
+struct Entry {
+    machine: Xhr,
+    object: Ref,
+    /// Its upload object, and that object's number among the page's event targets.
+    upload: Value,
+    upload_number: u64,
+    /// The number of its fetch, while one is under way.
+    fetch: Option<u64>,
+    /// When its fetch began, in microseconds since the page did.
+    began: u64,
+    /// The length that its response said, and when an event last told of its body, in microseconds since the page began.
+    /// The blob that the URL it was opened with had then.
+    blob: Option<(Vec<u8>, Vec<u8>)>,
+    length: u64,
+    /// Its response has a body.
+    has_body: bool,
+    told: Option<u64>,
+    /// The object `response` gave, which it gives again.
+    response: Value,
+}
+
+/// The page's XMLHttpRequests, by their numbers among its event targets.
+#[derive(Drop)]
+pub struct Requests {
+    entries: HashMap<u64, Entry>,
+}
+
+impl Requests {
+    pub fn new() -> Requests {
+        Requests { entries: HashMap::new() }
+    }
+
+    /// Forgets the request whose object a collection freed.
+    pub fn forget(&mut self, number: u64) {
+        self.entries.remove(&number);
+    }
+
+    /// The collector's roots: a request holds its upload object and its response.
+    pub fn trace(&self, out: &mut Roots) {
+        for (_, entry) in &self.entries {
+            out.links.push((entry.object, entry.upload));
+            out.links.push((entry.object, entry.response));
+        }
+    }
+
+    /// The request whose timeout ends first, and when, in microseconds since the page began. One whose response is
+    /// here already does not time out.
+    pub fn next_timeout(&self, net: &Net) -> Option<(u64, u64)> {
+        let mut first: Option<(u64, u64)> = None;
+        for (&number, entry) in &self.entries {
+            let Some(fetch) = entry.fetch else { continue };
+            if entry.machine.timeout == 0 || net.has_ended(fetch) {
+                continue;
+            }
+            let ends = entry.began.saturating_add((entry.machine.timeout as u64).saturating_mul(1000));
+            let sooner = match first {
+                // Two that end together end in the order of their numbers.
+                Some((other, at)) => ends < at || (ends == at && number < other),
+                None => true,
+            };
+            if sooner {
+                first = Some((number, ends));
+            }
+        }
+        first
+    }
+
+    /// Whether the request's fetch is still the one of this number.
+    fn runs(&self, number: u64, fetch: u64) -> bool {
+        match self.entries.get(&number) {
+            Some(entry) => entry.fetch == Some(fetch),
+            None => false,
+        }
+    }
+}
+
+/// The request of this number.
+macro_rules! request {
+    ($agent:expr, $number:expr) => {
+        match $agent.host.requests.entries.get_mut(&$number) {
+            Some(entry) => entry,
+            None => return Err(Abrupt::Defect),
+        }
+    };
+}
+
+/// The value, or the exception that the machine's step throws.
+macro_rules! step {
+    ($agent:expr, $given:expr) => {
+        match $given {
+            Ok(value) => value,
+            Err(why) => return Err(thrown($agent, why)),
+        }
+    };
+}
+
+#[unconfined]
+fn thrown(agent: &mut Agent<Window>, why: Thrown) -> Abrupt {
+    match why {
+        Thrown::InvalidState => exception::throw(agent, b"InvalidStateError", b"The request's state does not allow this"),
+        Thrown::Syntax => exception::throw(agent, b"SyntaxError", b"The method, URL or header is not valid"),
+        Thrown::Security => exception::throw(agent, b"SecurityError", b"The method is forbidden"),
+        Thrown::InvalidAccess => exception::throw(agent, b"InvalidAccessError", b"A synchronous request cannot have a timeout or a response type"),
+        Thrown::Network => exception::throw(agent, b"NetworkError", b"The request failed"),
+        Thrown::Abort => exception::throw(agent, b"AbortError", b"The request was aborted"),
+        Thrown::Timeout => exception::throw(agent, b"TimeoutError", b"The request timed out"),
+    }
+}
+
+// ---- Events
+
+fn name_of(kind: Progress) -> &'static [u8] {
+    match kind {
+        Progress::LoadStart => b"loadstart",
+        Progress::Progress => b"progress",
+        Progress::Abort => b"abort",
+        Progress::Error => b"error",
+        Progress::Load => b"load",
+        Progress::Timeout => b"timeout",
+        Progress::LoadEnd => b"loadend",
+    }
+}
+
+/// Fires these events in their order.
+#[unconfined]
+fn fire_all(agent: &mut Agent<Window>, number: u64, events: &[Event], budget: u32) -> Completion<()> {
+    for &event in events {
+        match event {
+            Event::ReadyStateChange => {
+                fire(agent, Target::Host(number), None, b"readystatechange", I_EVENT, (false, false), &[], budget)?;
+            }
+            Event::Progress { target, kind, transmitted, length } => {
+                let at = match target {
+                    Place::Xhr => number,
+                    Place::Upload => request!(agent, number).upload_number,
+                };
+                let values = [
+                    (PROGRESS_EVENT_LENGTH_COMPUTABLE, Value::Boolean(length != 0)),
+                    (PROGRESS_EVENT_LOADED, Value::Number(from_u64(transmitted))),
+                    (PROGRESS_EVENT_TOTAL, Value::Number(from_u64(length))),
+                ];
+                fire(agent, Target::Host(at), None, name_of(kind), I_PROGRESS_EVENT, (false, false), &values, budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- The fetch
+
+/// Ends the fetch of a request that goes on to something else.
+#[unconfined]
+fn terminate(agent: &mut Agent<Window>, number: u64) -> Completion<()> {
+    if let Some(fetch) = request!(agent, number).fetch.take() {
+        net::terminate(agent, fetch);
+    }
+    Ok(())
+}
+
+/// The length that progress events tell of a response: its Content-Length, or 0 of one with a Content-Encoding, whose length is not
+/// that of what is received.
+fn length_of(response: &Response) -> u64 {
+    if response.headers.contains(b"Content-Encoding") { 0 } else { response.visible_headers().content_length() }
+}
+
+/// The response of a request's fetch, `fetch` being that fetch's number, its body with it (§3.5.6's processRequestEndOfBody,
+/// processResponse and what follows).
+#[unconfined]
+pub fn finish(agent: &mut Agent<Window>, number: u64, fetch: u64, response: Response, budget: u32) -> Completion<()> {
+    response_came(agent, number, fetch, &response, budget)?;
+    if let Some(bytes) = response.visible_body() {
+        if bytes.len() > 0 {
+            bytes_came(agent, number, fetch, bytes, budget)?;
+        }
+    }
+    body_ended(agent, number, fetch, true, budget)
+}
+
+/// The response of a request's fetch without its body.
+#[unconfined]
+pub fn response_came(agent: &mut Agent<Window>, number: u64, fetch: u64, response: &Response, budget: u32) -> Completion<()> {
+    if !agent.host.requests.runs(number, fetch) {
+        return Ok(());
+    }
+    if response.is_error() {
+        return fail(agent, number, Failure::Error, budget);
+    }
+    let entry = request!(agent, number);
+    if !entry.machine.upload_complete {
+        let sent = entry.machine.request_body_sent();
+        fire_all(agent, number, &sent, budget)?;
+        if !agent.host.requests.runs(number, fetch) {
+            return Ok(());
+        }
+    }
+    let entry = request!(agent, number);
+    entry.length = length_of(response);
+    entry.has_body = response.visible_body().is_some();
+    entry.told = None;
+    let arrived = entry.machine.headers_received(response.visible_status(), response.visible_status_message(), response.visible_headers(),
+                                                 response.visible_url().cloned());
+    fire_all(agent, number, &arrived, budget)
+}
+
+/// Bytes of the body of a request's response.
+#[unconfined]
+pub fn bytes_came(agent: &mut Agent<Window>, number: u64, fetch: u64, bytes: &[u8], budget: u32) -> Completion<()> {
+    if !agent.host.requests.runs(number, fetch) {
+        return Ok(());
+    }
+    agent.charge_text(bytes.len() as u64)?;
+    let now = agent.host.elapsed()?;
+    let entry = request!(agent, number);
+    let due = match entry.told {
+        Some(at) => now >= at.saturating_add(CHUNK_PACE),
+        None => true,
+    };
+    if due {
+        entry.told = Some(now);
+    }
+    let chunk = entry.machine.body_chunk(bytes, entry.length, due);
+    fire_all(agent, number, &chunk, budget)
+}
+
+/// The end of the body of a request's response: all of it came, or the network failed.
+#[unconfined]
+pub fn body_ended(agent: &mut Agent<Window>, number: u64, fetch: u64, whole: bool, budget: u32) -> Completion<()> {
+    if !agent.host.requests.runs(number, fetch) {
+        return Ok(());
+    }
+    if !whole {
+        return fail(agent, number, Failure::Error, budget);
+    }
+    let entry = request!(agent, number);
+    entry.fetch = None;
+    let ended = entry.machine.end_of_body(entry.length);
+    fire_all(agent, number, &ended, budget)
+}
+
+/// The response of a synchronous request (§3.5.6 step 12): script sees it whole, so no event says how it came.
+#[unconfined]
+fn finish_now(agent: &mut Agent<Window>, number: u64, response: Response, budget: u32) -> Completion<()> {
+    if response.is_error() {
+        return fail(agent, number, Failure::Error, budget);
+    }
+    let headers = response.visible_headers();
+    let length = length_of(&response);
+    let received = response.visible_body().map(|bytes| bytes.len()).unwrap_or(0);
+    agent.charge_text(received as u64)?;
+    request!(agent, number).has_body = response.visible_body().is_some();
+    let machine = &mut request!(agent, number).machine;
+    machine.request_body_sent();
+    machine.headers_received(response.visible_status(), response.visible_status_message(), headers, response.visible_url().cloned());
+    if let Some(bytes) = response.visible_body() {
+        machine.body_chunk(bytes, length, true);
+    }
+    let ended = machine.end_of_body(length);
+    fire_all(agent, number, &ended, budget)
+}
+
+/// The request error steps (§3.6.2), which a synchronous request throws and an asynchronous one tells its handlers;
+/// its fetch ends.
+#[unconfined]
+fn fail(agent: &mut Agent<Window>, number: u64, failure: Failure, budget: u32) -> Completion<()> {
+    terminate(agent, number)?;
+    let entry = request!(agent, number);
+    entry.response = Value::Undefined;
+    let events = step!(agent, entry.machine.request_error(failure));
+    fire_all(agent, number, &events, budget)
+}
+
+/// Ends a request whose timeout passed.
+#[unconfined]
+pub fn time_out(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    let entry = request!(agent, number);
+    entry.machine.timed_out = true;
+    let object = entry.object;
+    agent.roots.push(Value::Object(object));
+    let ended = fail(agent, number, Failure::Timeout, budget);
+    agent.roots.pop();
+    ended
+}
+
+// ---- The methods
+
+/// `new XMLHttpRequest()`, with its upload object.
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.interfaces.prototype(I_XML_HTTP_REQUEST) };
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let made = Interfaces::create(agent, I_XML_HTTP_REQUEST, number, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    let upload_number = agent.host.targets.new_target();
+    let own = agent.host.interfaces.prototype(I_XML_HTTP_REQUEST_UPLOAD);
+    agent.roots.push(made);
+    let second = Interfaces::create(agent, I_XML_HTTP_REQUEST_UPLOAD, upload_number, own, &[]);
+    agent.roots.pop();
+    let upload = second?;
+    let Value::Object(upload_object) = upload else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(upload_number, upload_object);
+    agent.host.requests.entries.insert(number, Entry {
+        machine: Xhr::new(),
+        object,
+        upload,
+        upload_number,
+        fetch: None,
+        began: 0,
+        blob: None,
+        length: 0,
+        has_body: false,
+        told: None,
+        response: Value::Undefined,
+    });
+    Ok(made)
+}
+
+/// open() (§3.5.1). Without the third argument the request is asynchronous.
+#[unconfined]
+fn open(agent: &mut Agent<Window>, number: u64, arguments: &[Value], budget: u32) -> Completion<()> {
+    let method = byte_string(agent, argument(arguments, 0), budget)?;
+    let written = units::utf8(&text(agent, argument(arguments, 1), budget)?);
+    let asynchronous = arguments.len() < 3 || to_boolean(&agent.heap, argument(arguments, 2));
+    let mut secrets: [Option<Vec<u8>>; 2] = [None, None];
+    let mut at: usize = 3;
+    for slot in &mut secrets {
+        let given = argument(arguments, at);
+        if !given.is_nullish() {
+            *slot = Some(units::utf8(&text(agent, given, budget)?));
+        }
+        at = at.saturating_add(1);
+    }
+    let document = agent.host.nodes.document;
+    let base = base_url(agent, document)?;
+    let mut parsed = url::parse(&written, Some(&base)).ok();
+    if let Some(target) = &mut parsed {
+        if target.host.is_some() {
+            let [username, password] = &secrets;
+            if let Some(username) = username {
+                target.set_username(username);
+            }
+            if let Some(password) = password {
+                target.set_password(password);
+            }
+        }
+    }
+    let blob = parsed.as_ref().and_then(|target| net::blob_of_url(&agent.host, target));
+    let entry = request!(agent, number);
+    let events = step!(agent, entry.machine.open(&method, parsed, asynchronous, true));
+    entry.response = Value::Undefined;
+    entry.blob = blob;
+    terminate(agent, number)?;
+    fire_all(agent, number, &events, budget)
+}
+
+/// The body that send() is given and whether it is text, whose charset is the request's to say.
+#[unconfined]
+fn body_of(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<(Option<Extracted>, bool)> {
+    if value.is_nullish() {
+        return Ok((None, false));
+    }
+    if let Some((class, handle)) = agent.platform_object(value) {
+        if Interfaces::inherits(class as usize, I_DOCUMENT as usize) {
+            let markup = done!(agent, fragment_serialize(&agent.host.nodes.dom, handle as usize, true));
+            let bytes = units::utf8(&markup);
+            agent.charge_text(bytes.len() as u64)?;
+            return Ok((Some(Extracted { bytes, kind: Some(b"text/html;charset=UTF-8".to_vec()) }), true));
+        }
+    }
+    let is_text = match agent.platform_object(value) {
+        Some((class, _)) => class == I_URL_SEARCH_PARAMS as u32 || !net::is_body_object(agent, value)?,
+        None => !net::is_body_object(agent, value)?,
+    };
+    Ok((Some(net::extracted(agent, value, budget)?), is_text))
+}
+
+/// send() (§3.5.6).
+#[unconfined]
+fn send(agent: &mut Agent<Window>, number: u64, object: Value, given: Value, budget: u32) -> Completion<()> {
+    let entry = request!(agent, number);
+    if entry.machine.state != State::Opened || entry.machine.send_invoked {
+        return Err(thrown(agent, Thrown::InvalidState));
+    }
+    let upload = Target::Host(entry.upload_number);
+    let (body, is_text) = body_of(agent, given, budget)?;
+    let mut listens = false;
+    for (target, listeners) in agent.host.nodes.dom.all_listeners() {
+        if *target == upload && listeners.len() > 0 {
+            listens = true;
+        }
+    }
+    let origin = Origin::of(&agent.host.url);
+    let mut sent = step!(agent, request!(agent, number).machine.send(body, is_text, listens, origin));
+    sent.0.referrer = crate::fetch::Referrer::Url(agent.host.url.clone());
+    sent.0.use_url_credentials = sent.0.url.has_credentials();
+    sent.0.blob = request!(agent, number).blob.clone();
+    let (made, events) = sent;
+    fire_all(agent, number, &events, budget)?;
+    let entry = request!(agent, number);
+    // A handler of loadstart may have opened the request again and sent it: that one goes on.
+    if !entry.machine.still_sending() || entry.fetch.is_some() {
+        return Ok(());
+    }
+    if request!(agent, number).machine.synchronous {
+        let arrived = net::run_now(agent, made)?;
+        return finish_now(agent, number, arrived, budget);
+    }
+    let began = agent.host.elapsed()?;
+    let fetch = agent.host.net.next_number();
+    let entry = request!(agent, number);
+    entry.began = began;
+    entry.fetch = Some(fetch);
+    net::begin(agent, made, Goal::Xhr { object, number })
+}
+
+/// abort() (§3.5.7).
+#[unconfined]
+fn abort(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    terminate(agent, number)?;
+    let entry = request!(agent, number);
+    let events = step!(agent, entry.machine.abort());
+    entry.response = Value::Undefined;
+    fire_all(agent, number, &events, budget)?;
+    request!(agent, number).machine.after_abort();
+    Ok(())
+}
+
+// ---- The response
+
+/// The text response (§3.6.6), once its body arrives.
+#[unconfined]
+fn response_text(agent: &mut Agent<Window>, number: u64) -> Completion<Value> {
+    let machine = &request!(agent, number).machine;
+    if machine.state != State::Loading && machine.state != State::Done {
+        return agent.ascii(b"");
+    }
+    let decoded = utf8_decode(&machine.received);
+    agent.string(&decoded)
+}
+
+/// `response` (§3.6.9). XML and HTML documents are no part of the profile, so a document response is null.
+#[unconfined]
+fn response(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<Value> {
+    let entry = request!(agent, number);
+    let kind = entry.machine.response_type.clone();
+    if kind.len() == 0 || kind.as_slice() == b"text" {
+        return response_text(agent, number);
+    }
+    if entry.machine.state != State::Done || entry.machine.failed {
+        return Ok(Value::Null);
+    }
+    if entry.response != Value::Undefined {
+        return Ok(entry.response);
+    }
+    let bytes = entry.machine.received.clone();
+    let mime = entry.machine.final_mime_type();
+    agent.charge_text(bytes.len() as u64)?;
+    let made = if kind.as_slice() == b"arraybuffer" {
+        agent.new_byte_buffer(&bytes)?
+    } else if kind.as_slice() == b"blob" {
+        blob_object(agent, Blob { bytes, kind: mime }, budget)?
+    } else if kind.as_slice() == b"json" {
+        let source = agent.string(&utf8_decode(&bytes))?;
+        match agent.call_json(JsonFn::Parse, &[source], budget) {
+            Ok(value) => value,
+            Err(Abrupt::Throw(_)) => Value::Null,
+            Err(abrupt) => return Err(abrupt),
+        }
+    } else {
+        return document_response(agent, number);
+    };
+    request!(agent, number).response = made;
+    Ok(made)
+}
+
+/// "Set a document response" (§3.6.6), once: the document of an HTML response that was asked for as one, its scripts not run. Null for
+/// any other: a response is HTML by its final MIME type, and XML documents are outside Flint's profile (docs/conformance.md).
+#[unconfined]
+fn document_response(agent: &mut Agent<Window>, number: u64) -> Completion<Value> {
+    let entry = request!(agent, number);
+    if entry.response != Value::Undefined {
+        return Ok(entry.response);
+    }
+    let is_html = match mime::parse_bytes(&entry.machine.final_mime_type()) {
+        Some(kind) => kind.essence().as_slice() == b"text/html",
+        None => false,
+    };
+    if !entry.has_body || !is_html || entry.machine.response_type.as_slice() != b"document" {
+        return Ok(Value::Null);
+    }
+    let markup = utf8_decode(&entry.machine.received);
+    let address = entry.machine.response_url.clone();
+    agent.charge(markup.len() as u64)?;
+    let nodes = &mut agent.host.nodes;
+    let document = done!(agent, html::markup::parse_html_unsafe(&mut nodes.dom, &mut nodes.elements, &markup));
+    if let Some(address) = address {
+        agent.host.nodes.addresses.push((document, address));
+    }
+    let made = object(agent, document)?;
+    request!(agent, number).response = made;
+    Ok(made)
+}
+
+/// `responseXML` (§3.6.10).
+#[unconfined]
+fn response_xml(agent: &mut Agent<Window>, number: u64) -> Completion<Value> {
+    let machine = &request!(agent, number).machine;
+    if machine.response_type.len() > 0 && machine.response_type.as_slice() != b"document" {
+        return Err(exception::throw(agent, b"InvalidStateError", b"The response type is no document"));
+    }
+    if machine.state != State::Done || machine.failed { Ok(Value::Null) } else { document_response(agent, number) }
+}
+
+/// The constructor and members of XMLHttpRequest; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id < NEW_XML_HTTP_REQUEST || id > XML_HTTP_REQUEST_RESPONSE_XML {
+        return Ok(None);
+    }
+    if id == NEW_XML_HTTP_REQUEST {
+        return Ok(Some(construct(agent, new_target, budget)?));
+    }
+    let Some((_, number)) = agent.platform_object(this) else { return Err(Abrupt::Defect) };
+    let first = argument(arguments, 0);
+    let value = match id {
+        XML_HTTP_REQUEST_READY_STATE => {
+            let state: u32 = match request!(agent, number).machine.state {
+                State::Unsent => 0,
+                State::Opened => 1,
+                State::HeadersReceived => 2,
+                State::Loading => 3,
+                State::Done => 4,
+            };
+            Value::Number(from_u32(state))
+        }
+        XML_HTTP_REQUEST_OPEN => {
+            open(agent, number, arguments, budget)?;
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_SET_REQUEST_HEADER => {
+            let name = byte_string(agent, first, budget)?;
+            let given = byte_string(agent, argument(arguments, 1), budget)?;
+            step!(agent, request!(agent, number).machine.set_request_header(&name, &given));
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_TIMEOUT => Value::Number(from_u32(request!(agent, number).machine.timeout)),
+        SET_XML_HTTP_REQUEST_TIMEOUT => {
+            let given = to_uint32(agent.to_number(first, budget)?);
+            step!(agent, request!(agent, number).machine.set_timeout(given, true));
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_WITH_CREDENTIALS => Value::Boolean(request!(agent, number).machine.with_credentials),
+        SET_XML_HTTP_REQUEST_WITH_CREDENTIALS => {
+            let given = to_boolean(&agent.heap, first);
+            step!(agent, request!(agent, number).machine.set_with_credentials(given));
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_UPLOAD => request!(agent, number).upload,
+        XML_HTTP_REQUEST_SEND => {
+            send(agent, number, this, first, budget)?;
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_ABORT => {
+            abort(agent, number, budget)?;
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_RESPONSE_URL => {
+            let written = match &request!(agent, number).machine.response_url {
+                Some(url) => url.serialize(false),
+                None => Vec::new(),
+            };
+            agent.ascii(&written)?
+        }
+        XML_HTTP_REQUEST_STATUS => Value::Number(from_u32(request!(agent, number).machine.status as u32)),
+        XML_HTTP_REQUEST_STATUS_TEXT => {
+            let written = request!(agent, number).machine.status_text.clone();
+            agent.ascii(&written)?
+        }
+        XML_HTTP_REQUEST_GET_RESPONSE_HEADER => {
+            let name = byte_string(agent, first, budget)?;
+            match request!(agent, number).machine.get_response_header(&name) {
+                Some(found) => agent.ascii(&found)?,
+                None => Value::Null,
+            }
+        }
+        XML_HTTP_REQUEST_GET_ALL_RESPONSE_HEADERS => {
+            let written = request!(agent, number).machine.get_all_response_headers();
+            agent.ascii(&written)?
+        }
+        XML_HTTP_REQUEST_OVERRIDE_MIME_TYPE => {
+            let given = text(agent, first, budget)?;
+            step!(agent, request!(agent, number).machine.override_mime_type(&given));
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_RESPONSE_TYPE => {
+            let written = request!(agent, number).machine.response_type.clone();
+            agent.ascii(&written)?
+        }
+        SET_XML_HTTP_REQUEST_RESPONSE_TYPE => {
+            let given = units::utf8(&text(agent, first, budget)?);
+            step!(agent, request!(agent, number).machine.set_response_type(&given, true));
+            Value::Undefined
+        }
+        XML_HTTP_REQUEST_RESPONSE => response(agent, number, budget)?,
+        XML_HTTP_REQUEST_RESPONSE_XML => response_xml(agent, number)?,
+        XML_HTTP_REQUEST_RESPONSE_TEXT => {
+            let kind = &request!(agent, number).machine.response_type;
+            if kind.len() > 0 && kind.as_slice() != b"text" {
+                return Err(exception::throw(agent, b"InvalidStateError", b"The response type is not text"));
+            }
+            response_text(agent, number)?
+        }
+        _ => return Err(Abrupt::Defect),
+    };
+    Ok(Some(value))
+}

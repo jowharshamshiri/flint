@@ -1,0 +1,228 @@
+//! Blobs and blob URLs (deps.lock's `w3c-fileapi`, §3, §8): a Blob's bytes and type, made from parts and sliced;
+//! and a page's blob URL store, whose entries a fetch of a blob: URL reads. Blobs are bounded internal resources
+//! (F14): none holds more than `MAX_BLOB_BYTES`, nor does a page's store hold more in all.
+
+use crate::text;
+use policy::url::Url;
+use std::vec::Vec;
+
+/// The most bytes of one blob, and of all the blobs of one page's store: §11's limit on a decoded resource.
+pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+/// A Blob (§3): its bytes and its type, which is lowercase ASCII or empty.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Blob {
+    pub bytes: Vec<u8>,
+    pub kind: Vec<u8>,
+}
+
+/// A File (§4): a Blob with a name and a last-modified time, in milliseconds since the epoch.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct File {
+    pub blob: Blob,
+    pub name: Vec<u16>,
+    pub last_modified: i64,
+}
+
+/// One part of a Blob's constructor (§3.1): a string, the bytes of a buffer source, or a Blob.
+#[derive(Clone, Drop)]
+pub enum Part {
+    Text(Vec<u16>),
+    Bytes(Vec<u8>),
+    Blob(Blob),
+}
+
+/// A type as the Blob constructor and slice take it (§3.1, §3.3.1): empty if it has a character outside U+0020 to
+/// U+007E, and ASCII-lowercased otherwise.
+pub fn normalize_type(units: &[u16]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &u in units {
+        if u < 0x20 || u > 0x7e {
+            return Vec::new();
+        }
+        let b = (u % 256) as u8;
+        out.push(b.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Convert line endings to native (§3.1.1): every CR, CR LF and LF becomes the platform's newline, LF on Linux.
+pub fn native_line_endings(units: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut after_cr = false;
+    for &u in units {
+        if u == 0x0d {
+            out.push(0x0a);
+            after_cr = true;
+            continue;
+        }
+        if u == 0x0a && after_cr {
+            after_cr = false;
+            continue;
+        }
+        after_cr = false;
+        out.push(u);
+    }
+    out
+}
+
+impl Blob {
+    /// An empty Blob.
+    pub fn empty() -> Blob {
+        Blob { bytes: Vec::new(), kind: Vec::new() }
+    }
+
+    /// The Blob constructor (§3.1): its parts' bytes in order, strings UTF-8 encoded (after converting their line
+    /// endings, for `native` endings), and the normalized type; none if it would hold more than `MAX_BLOB_BYTES`.
+    pub fn new(parts: &[Part], kind: &[u16], native: bool) -> Option<Blob> {
+        let mut bytes: Vec<u8> = Vec::new();
+        for part in parts.iter() {
+            let piece = match part {
+                Part::Text(units) => {
+                    if native {
+                        text::utf8(&native_line_endings(units))
+                    } else {
+                        text::utf8(units)
+                    }
+                }
+                Part::Bytes(b) => b.clone(),
+                Part::Blob(b) => b.bytes.clone(),
+            };
+            if piece.len() > MAX_BLOB_BYTES || bytes.len() > MAX_BLOB_BYTES - piece.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&piece);
+        }
+        Some(Blob { bytes, kind: normalize_type(kind) })
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Slice blob (§3.3.1): the bytes from `start` up to `end`, either counting back from the end when negative and
+    /// clamped to the blob, and the normalized `content_type`, empty when none is given.
+    pub fn slice(&self, start: Option<i64>, end: Option<i64>, content_type: Option<&[u16]>) -> Blob {
+        let size = self.bytes.len();
+        let from = relative(start, 0, size);
+        let to = relative(end, size, size);
+        let mut bytes: Vec<u8> = Vec::new();
+        if from < to && to <= size {
+            bytes.extend_from_slice(&self.bytes[from..to]);
+        }
+        let kind = match content_type {
+            Some(t) => normalize_type(t),
+            None => Vec::new(),
+        };
+        Blob { bytes, kind }
+    }
+}
+
+/// A slice's position: `fallback` when none is given, from the end when negative (at least 0), and at most `size`.
+fn relative(position: Option<i64>, fallback: usize, size: usize) -> usize {
+    match position {
+        None => fallback,
+        Some(p) => {
+            if p < 0 {
+                let back = p.unsigned_abs();
+                if back >= size as u64 { 0 } else { size - back as usize }
+            } else {
+                let forward = p as u64;
+                if forward >= size as u64 { size } else { forward as usize }
+            }
+        }
+    }
+}
+
+/// One entry of the blob URL store (§8.3): the URL, as serialized without its fragment, the Blob, the serialized
+/// origin of the page that made it, and that page's generation.
+#[derive(Clone, Drop)]
+struct Entry {
+    url: Vec<u8>,
+    blob: Blob,
+    origin: Vec<u8>,
+    generation: u64,
+}
+
+/// The blob URL store of one page process.
+#[derive(Clone, Drop)]
+pub struct Store {
+    entries: Vec<Entry>,
+    bytes: usize,
+}
+
+impl Store {
+    pub fn new() -> Store {
+        Store { entries: Vec::new(), bytes: 0 }
+    }
+
+    /// Adds an entry for `blob` (§8.3 "add an entry to the blob URL store"), made by a page of `origin` (its ASCII
+    /// serialization, which for an opaque origin is `null`) and `generation`, under `uuid`, a fresh UUID's string
+    /// (`crypto::uuid`): the new blob URL, or none if the store would hold more than `MAX_BLOB_BYTES`.
+    pub fn add(&mut self, origin: &[u8], generation: u64, uuid: &[u8], blob: Blob) -> Option<Vec<u8>> {
+        if blob.bytes.len() > MAX_BLOB_BYTES || self.bytes > MAX_BLOB_BYTES - blob.bytes.len() {
+            return None;
+        }
+        let mut url: Vec<u8> = Vec::new();
+        url.extend_from_slice(b"blob:");
+        url.extend_from_slice(origin);
+        url.push(b'/');
+        url.extend_from_slice(uuid);
+        self.bytes += blob.bytes.len();
+        let mut owned_origin: Vec<u8> = Vec::new();
+        owned_origin.extend_from_slice(origin);
+        self.entries.push(Entry { url: url.clone(), blob, origin: owned_origin, generation });
+        Some(url)
+    }
+
+    /// Resolve a blob URL (§8.4): the Blob of the entry for `url` without its fragment, if there is one.
+    pub fn resolve(&self, url: &Url) -> Option<Blob> {
+        if url.scheme.as_slice() != b"blob" {
+            return None;
+        }
+        let key = url.serialize(false);
+        for e in self.entries.iter() {
+            if e.url == key {
+                return Some(e.blob.clone());
+            }
+        }
+        None
+    }
+
+    /// URL.revokeObjectURL (§8.5.2): removes the entry for `url`, if a page of `origin` made it.
+    pub fn revoke(&mut self, url: &Url, origin: &[u8]) {
+        if url.scheme.as_slice() != b"blob" {
+            return;
+        }
+        let key = url.serialize(false);
+        let mut kept: Vec<Entry> = Vec::new();
+        let mut bytes: usize = 0;
+        for e in self.entries.iter() {
+            if !(e.url == key && e.origin.as_slice() == origin) {
+                bytes = bytes.saturating_add(e.blob.bytes.len());
+                kept.push(e.clone());
+            }
+        }
+        self.entries = kept;
+        self.bytes = bytes;
+    }
+
+    /// The unloading document cleanup steps (§8.6): every entry that the page of `generation` made is removed.
+    pub fn unload(&mut self, generation: u64) {
+        let mut kept: Vec<Entry> = Vec::new();
+        let mut bytes: usize = 0;
+        for e in self.entries.iter() {
+            if e.generation != generation {
+                bytes = bytes.saturating_add(e.blob.bytes.len());
+                kept.push(e.clone());
+            }
+        }
+        self.entries = kept;
+        self.bytes = bytes;
+    }
+
+    /// How many bytes the store's blobs hold.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
