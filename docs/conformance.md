@@ -174,6 +174,10 @@ python3 -I tests/profiles/wpt/generate.py WPT tests/profiles/wpt/NAME.rules.json
 where `python3` is deps.lock's Python (`@python`) and `WPT` the root of the snapshot. §14 allows removing a case
 from the profile only to correct an inclusion that was objectively wrong, never because the case fails.
 
+The build keeps only some of the snapshot's files (`bazel/locked.bzl`). `//tests/profiles/wpt:snapshot_files_test` holds that they are
+enough: every file of WPT that an included case's page names, or a script, style sheet or page that it names in turn, is there. A page
+whose helper is missing runs without it, and may still pass.
+
 ### The page gate
 
 The cases that run at `page`, of the three manifests html-dom.json, css.json and webapi.json, are `//tests/page:wpt_test`: each is a

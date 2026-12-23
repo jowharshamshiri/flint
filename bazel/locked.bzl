@@ -15,6 +15,10 @@ def _entry(lock, name):
 def _members_impl(rctx):
     # The snapshot is a tar of the commit's tree; only the members named are kept.
     rctx.download(url = rctx.attr.url, sha256 = rctx.attr.sha256, output = "snapshot.tar")
+    if rctx.attr.listing:
+        listed = rctx.execute(["sh", "-c", "tar -tf snapshot.tar | grep -v '/$' > \"$0\"", rctx.attr.listing])
+        if listed.return_code != 0:
+            fail("could not list the snapshot of {}: {}".format(rctx.attr.url, listed.stderr))
     result = rctx.execute(["tar", "-xf", "snapshot.tar"] + rctx.attr.members)
     rctx.delete("snapshot.tar")
     if result.return_code != 0:
@@ -31,6 +35,8 @@ snapshot_members = repository_rule(
         "url": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
         "members": attr.string_list(mandatory = True),
+        # A file to write the path of every file of the snapshot to, kept or not, a line each.
+        "listing": attr.string(),
         # The BUILD file of the repository; by default every member is exported and grouped as :files.
         "build_file_content": attr.string(),
     },
@@ -112,6 +118,8 @@ def _locked_impl(mctx):
         name = "wpt",
         url = wpt["url"],
         sha256 = wpt["sha256"],
+        # What //tests/profiles/wpt:snapshot_files_test holds the members to.
+        listing = "wpt.files",
         members = [
             "wpt/url/resources/urltestdata.json",
             "wpt/url/resources/setters_tests.json",
@@ -198,15 +206,24 @@ def _locked_impl(mctx):
             # The helper scripts in other folders that those pages load.
             "wpt/html/anonymous-iframe/resources/common.js",
             "wpt/html/browsers/browsing-the-web/remote-context-helper/resources",
-            "wpt/html/canvas/resources/canvas-tests.js",
+            "wpt/html/canvas/resources",
             "wpt/html/cross-origin-embedder-policy/credentialless/resources/common.js",
             "wpt/html/dom/new-harness.js",
             "wpt/html/dom/original-harness.js",
             "wpt/html/dom/reflection.js",
+            "wpt/html/infrastructure/urls/terminology-0/resources/echo-referrer-text.py",
             "wpt/html/resources",
+            "wpt/html/semantics/forms/form-submission-0/resources/targetted-form.js",
             "wpt/preload/resources",
             "wpt/reporting/resources",
+            "wpt/service-workers/service-worker/resources/empty-worker.js",
+            "wpt/service-workers/service-worker/resources/fetch-access-control.py",
             "wpt/service-workers/service-worker/resources/test-helpers.sub.js",
+            "wpt/css/css-scroll-snap/support/common.js",
+            "wpt/css/css-transitions/support/helper.js",
+            "wpt/wai-aria/scripts/aria-utils.js",
+            "wpt/web-animations/resources/timing-utils.js",
+            "wpt/web-animations/testcommon.js",
             "wpt/tools/localpaths.py",
             "wpt/tools/serve",
             "wpt/tools/third_party/h2/src",
@@ -216,6 +233,7 @@ def _locked_impl(mctx):
             "wpt/tools/wptserve",
             # What the server's own handlers import and serve.
             "wpt/cookiestore/resources/cookie_helper.py",
+            "wpt/media/1x1-green.png",
             "wpt/media/sine440.mp3",
             "wpt/tools/wpt/__init__.py",
             "wpt/tools/wpt/utils.py",
