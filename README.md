@@ -12,6 +12,9 @@ input and output, one JSON object a line.
 - A session loads only the origins that its configuration allows, and keeps cookies and storage in memory unless the
   application exports them.
 
+Flint is a rattle can: a package for Rattle, described by its [`rack.toml`](rack.toml). Rack, the build tool for rattle
+cans, does not build Flint yet: the build is the one under [Build](#build).
+
 ## Build
 
 `scripts/bootstrap.sh` sets up the pinned toolchain and acquires every input by its SHA-256. It needs the tools that
