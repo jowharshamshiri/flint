@@ -454,6 +454,12 @@ def main():
     glyphs = result.get("glyphs", [])
     check(len(glyphs) == 2 and all(g["advance"] == size and g["glyphId"] != "0" for g in glyphs),
           "shapeText of the WOFF font: two ideographs of 1 em, neither .notdef")
+    # A variation selector is covered with the character before it (cmap format 14).
+    result, _ = helper.job({"loadFont": {"bytes": b64(wpt("css/css-fonts/resources/vs/STIXTwoMath-Regular_with-cmap14-subset.ttf"))}})
+    math = result.get("font", {}).get("fontId")
+    result, _ = helper.job({"covers": {"fontId": math, "codePoints": [0x2205, 0xfe00, 0x2205, 0xfe01, 0xfe00]}})
+    check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x01\x01\x00\x00", "covers: the font has U+2205 with U+FE00 and not with U+FE01")
+    helper.job({"unloadFont": {"fontId": math}})
     # Context: U+0639 ARABIC LETTER AIN alone takes its isolated form; with the same letter before and after it as
     # context, which gives no glyphs, its medial form.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/noto/NotoNaskhArabic-regular.woff2"))}})

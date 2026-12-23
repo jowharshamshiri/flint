@@ -1,7 +1,7 @@
 """font::helper::Helper against the codec helper (docs/specification.md F10, F11): face selection, metrics, shaping,
 glyph coverage, bidi levels and line breaks as layout gets them, in layout units (1/64 px, y down).
 
-    client_test.py CLIENT CODEC FONT AHEM
+    client_test.py CLIENT CODEC FONT AHEM VARIABLE STYLED PLAIN_MATH VARIED_MATH
 
 CLIENT is tests/font's font_client; CODEC the codec helper, started with the folder of FONT (one of the bundled
 fonts); AHEM is WPT's Ahem.ttf. The expectations are Ahem's design (every glyph a square of 1 em, 0.8 em above the
@@ -22,7 +22,7 @@ def check(condition, what):
 
 
 def main():
-    client, codec, font, ahem, variable, styled = sys.argv[1:7]
+    client, codec, font, ahem, variable, styled, plain_math, varied_math = sys.argv[1:9]
     jobs_read, jobs_write = os.pipe()
     replies_read, replies_write = os.pipe()
     helper = subprocess.Popen([codec, os.path.dirname(os.path.abspath(font))], stdin=jobs_read,
@@ -38,7 +38,7 @@ def main():
         os.close(100)
         os.close(101)
 
-    run = subprocess.run([client, ahem, variable, styled], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
+    run = subprocess.run([client, ahem, variable, styled, plain_math, varied_math], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
     os.close(jobs_write)
     os.close(replies_read)
     check(run.returncode == 0, "the client ends with 0")
@@ -75,9 +75,12 @@ def main():
     check(len(vf) == 6 and vf[0] != vf[1] and vf[0] != vf[2] and vf[3] == vf[0] and len(set(vf)) == 5,
           f"variations: each set of axis values is one instance, made once ({vf})")
     ss = got.get("select-style", [])
-    check(len(ss) == 10 and ss[4:] == [ss[2], ss[1], ss[0], ss[0], ss[0], ss[3]],
-          f"style matching: italic takes the italic face, oblique 20deg the oblique one, oblique 5deg, -5deg and "
-          f"normal the normal one; with no italic face, italic takes the oblique one ({ss})")
+    check(len(ss) == 10 and ss[4:] == [ss[2], ss[1], ss[1], ss[0], ss[0], ss[3]],
+          f"style matching: italic takes the italic face, oblique 20deg and 5deg the oblique one, as 0deg is no angle "
+          f"above 0, oblique -5deg and normal the normal one; with no italic face, italic takes the oblique one ({ss})")
+    sv = got.get("select-variation", [])
+    check(len(sv) == 10 and sv[2:] == [sv[0], 1, sv[1], 2, sv[0], 2, sv[1], 2],
+          f"a character with a variation selector comes from the font that has the two; a selector that none has is ignored ({sv})")
     sa = got.get("style-axes", [])
     masks = [tuple(sa[k:k + 4]) for k in range(0, len(sa), 4)]
     check(len(masks) == 6 and all(m[2] > 0 for m in masks) and masks[1] != masks[0] and masks[2] != masks[0] and

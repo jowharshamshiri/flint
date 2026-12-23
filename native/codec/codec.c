@@ -20,7 +20,8 @@
 //   fontMetrics {fontId, size, variations}        → metrics, the font's metrics at a size
 //   fontFeatures {fontId}                         → features, the GSUB feature tags the font lists
 //   fontAxes {fontId}                             → axes, the variation axis tags the font's fvar lists
-//   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for
+//   covers {fontId, codePoints}                   → covers, which code points the font has a glyph for, a variation
+//                                                   selector with the one before it
 //   shapeText {fontId, size, codePoints, before, after, direction, script, language, features, variations}
 //                                                 → glyphs, HarfBuzz's glyphs for a run of one font and direction
 //   rasterGlyph {fontId, glyphId, size, x, variations}
@@ -1103,7 +1104,13 @@ static void serve_font_features(uint64_t id, const struct json *job) {
   free(r.bytes);
 }
 
-// Which of the code points the font maps to a glyph: one byte each, 1 or 0.
+// Whether a code point is a variation selector (Unicode 23.4).
+static bool is_variation_selector(uint32_t point) {
+  return (point >= 0xfe00 && point <= 0xfe0f) || (point >= 0xe0100 && point <= 0xe01ef);
+}
+
+// Which of the code points the font maps to a glyph: one byte each, 1 or 0. A variation selector after another code point is mapped
+// where the font has a glyph for the two as a sequence (cmap format 14).
 static void serve_covers(uint64_t id, const struct json *job) {
   static const char *const names[] = {"fontId", "codePoints", NULL};
   only(job, names, "covers");
@@ -1123,7 +1130,11 @@ static void serve_covers(uint64_t id, const struct json *job) {
   if (covered == NULL) quit(4, "out of memory");
   for (size_t i = 0; i < count; i++) {
     hb_codepoint_t glyph;
-    covered[i] = hb_font_get_nominal_glyph(f->shaper, points[i], &glyph) ? 1 : 0;
+    if (i > 0 && is_variation_selector(points[i])) {
+      covered[i] = hb_font_get_variation_glyph(f->shaper, points[i - 1], points[i], &glyph) ? 1 : 0;
+    } else {
+      covered[i] = hb_font_get_nominal_glyph(f->shaper, points[i], &glyph) ? 1 : 0;
+    }
   }
   free(points);
   struct text r = {0};
