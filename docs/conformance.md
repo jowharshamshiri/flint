@@ -678,14 +678,14 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 131 interfaces:
+page's scripts. It keeps 132 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
   `Text`, `Comment`, `ProcessingInstruction`), its collections (`NodeList`, `HTMLCollection`, `DOMTokenList`),
   `MutationObserver` and `MutationRecord`, `NodeIterator`, `TreeWalker` and `NodeFilter`.
 - HTML: `HTMLElement` and the simple element interfaces (`html`, `head`, `title`, `base`, `link`, `meta`, `style`,
-  `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, unknown elements, and `script`), `DOMStringMap`, `Window`,
+  `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, `iframe`, unknown elements, and `script`), `DOMStringMap`, `Window`,
   `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
   `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
 - Input: `UIEvent`, `FocusEvent`, `MouseEvent`, `PointerEvent` (without coalesced and predicted events and the angles),
@@ -702,12 +702,20 @@ page's scripts. It keeps 131 interfaces:
 - SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
   An SVG `script` element runs as one of HTML does.
 - CSSOM: the style sheets, their rules and the declarations of a rule, a `style` attribute and `getComputedStyle`.
-- `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the no-ancestor members
-  (`top`, `parent`, `frames`, `length`, `opener`, `frameElement`), timers, animation frames, `queueMicrotask`,
+- `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the members that reach
+  other windows (`top`, `parent`, `frames`, `length`, `frameElement`, and `opener`, which is null), timers, animation frames, `queueMicrotask`,
   `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
 - The rest: `console`, `Performance` (`now`, `timeOrigin`, `toJSON`), `Crypto` (without `subtle`), `URL`,
   `URLSearchParams`, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, `Headers`, `Request`, `Response`,
   `XMLHttpRequest` and its event targets, `ProgressEvent`, `DOMException` and `QuotaExceededError`.
+
+An `iframe` shows a document of the page's own origin in a window of its own, whose realm is another of the page's agent: from an
+address, `srcdoc`, a `javascript:` or `blob:` URL, or empty. The page and its frames have one event loop and one session history.
+A document of another origin is blocked (F14), and so are those whose origin is opaque: a `data:` URL's, and one in a `sandbox`
+without `allow-same-origin`. It is not fetched, or not shown where a redirect leads to it; the frame has an empty document in its
+place, `contentDocument` is null, and the element's `load` event fires. The same goes for a document that `frame-src`,
+`frame-ancestors` or `X-Frame-Options` keeps out. A `sandbox` without `allow-scripts` runs none. A page has at most 256 frames, 16
+deep. `object`, `embed` and `frame` show no document.
 
 `innerText` gives the text of an element that is rendered as it is (HTML §3.2.7): white space collapsed, hidden text left out, line
 breaks where blocks, `br` and rows are, and tabs between cells. Text that `::first-line` or `::first-letter` changes is as it is without
