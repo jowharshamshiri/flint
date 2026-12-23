@@ -10,12 +10,75 @@ import os
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 from input_test import Page  # noqa: E402
 
+# Ways in which a style sheet might send an attribute's value (CSS Values 5, "attr() security"): of each, the style of an element whose
+# data-x holds an address and data-u a url() of it, and further rules, where & is the element. Those named "ok" load an address of the sheet's own.
+ROUTES = {
+    "ok-url": ("background-image: url(/hit/ok-url)", ""),
+    "ok-set": ("background-image: image-set('/hit/ok-set' 1x)", ""),
+    "ok-beside": ("background: linear-gradient(attr(data-c type(<color>)), red), url(/hit/ok-beside)", ""),
+    "ok-font": ("font-family: ok-font", "@font-face { font-family: ok-font; src: url(/hit/ok-font) }"),
+    "ok-import": ("", "@import '/hit/ok-import';"),
+    "ok-later": ("", "&.go { background-image: url(/hit/ok-later) }"),
+    "src": ("background-image: src(attr(data-x))", ""),
+    "url-type": ("background-image: attr(data-u type(<url>))", ""),
+    "image-type": ("background-image: attr(data-u type(<image>))", ""),
+    "any-type": ("background-image: attr(data-u type(*))", ""),
+    "beside": ("background-image: linear-gradient(red, red), attr(data-u type(*))", ""),
+    "set": ("background-image: image-set(attr(data-x) 1x)", ""),
+    "set-type": ("background-image: image-set(attr(data-x type(<string>)) 1x)", ""),
+    "set-bare": ("background-image: image-set(attr(data-x))", ""),
+    "set-alias": ("background-image: -webkit-image-set(attr(data-x) 1x)", ""),
+    "set-later": ("background-image: image-set(linear-gradient(red, red) 9x, attr(data-x) 1x)", ""),
+    "set-chosen": ("background-image: image-set(url('/hit/set-chosen?1') attr(data-n x), url('/hit/set-chosen?2') 2x)", ""),
+    "set-chosen-type": ("background-image: image-set(url('/hit/set-chosen-type?1') type(attr(data-t)), url('/hit/set-chosen-type?2') 2x)", ""),
+    "image": ("background-image: image(attr(data-x))", ""),
+    "cross-fade": ("background-image: cross-fade(attr(data-u type(<image>)), red)", ""),
+    "cross-fade-set": ("background-image: cross-fade(image-set(attr(data-x) 1x), red)", ""),
+    "variable": ("--s: attr(data-x); background-image: image-set(var(--s) 1x)", ""),
+    "variable-chain": ("--s: attr(data-u type(*)); --t: var(--s); --r: var(--none, var(--t)); background-image: var(--r)", ""),
+    "fallback": ("background-image: var(--none, attr(data-u type(*)))", ""),
+    "attribute-fallback": ("background-image: image-set(attr(data-none type(<number>), attr(data-x)) 1x)", ""),
+    "attribute-chain": ("background-image: attr(data-v type(*))", ""),
+    "named": ("--n: data-u type(*); background-image: attr(var(--n))", ""),
+    "shorthand": ("background: image-set(attr(data-x) 1x) no-repeat red", ""),
+    "shorthand-variable": ("--s: attr(data-u type(*)); background: var(--s) no-repeat", ""),
+    "border": ("border: 5px solid; border-image: image-set(attr(data-x) 1x) 5", ""),
+    "border-source": ("border: 5px solid; border-image-source: attr(data-u type(*))", ""),
+    "list": ("display: list-item; list-style-image: image-set(attr(data-x) 1x)", ""),
+    "list-shorthand": ("display: list-item; list-style: attr(data-u type(*)) inside", ""),
+    "content": ("", "&::before { content: image-set(attr(data-x) 1x) }"),
+    "content-any": ("", "&::before { content: attr(data-u type(*)) }"),
+    "before": ("", "&::before { content: 'a'; display: block; background-image: attr(data-u type(*)) }"),
+    "cursor": ("cursor: attr(data-u type(*)), auto", ""),
+    "svg": ("fill: attr(data-u type(*)); filter: attr(data-u type(*)); clip-path: attr(data-u type(*))", ""),
+    "child": ("--s: attr(data-u type(*))", "&>i { display: block; background-image: var(--s) }"),
+    "child-inherits": ("--s: attr(data-x)", "&>i { --s: inherit; display: block; background-image: image-set(var(--s) 1x) }"),
+    "keyframes": ("animation: keyframes 9s infinite", "@keyframes keyframes { from, to { background-image: attr(data-u type(*)) } }"),
+    "keyframes-variable": ("background-image: image-set(var(--s) 1x); animation: keyframes-variable 9s infinite", "@keyframes keyframes-variable { from, to { --s: attr(data-x) } }"),
+    "transition-from": ("", "& { --w: attr(data-u type(*)); background-image: var(--w); transition: --w 100s allow-discrete } &.go { --w: none }"),
+    "transition-to": ("", "& { --w: none; background-image: var(--w); transition: --w 1ms allow-discrete } &.go { --w: attr(data-u type(*)) }"),
+    "import": ("", "@import attr(data-x);"),
+    "import-url": ("", "@import url(attr(data-x));"),
+    "import-src": ("", "@import src(attr(data-x));"),
+    "import-any": ("", "@import attr(data-u type(*));"),
+    "font": ("font-family: font", "@font-face { font-family: font; src: attr(data-u type(*)) }"),
+    "font-src": ("font-family: font-src", "@font-face { font-family: font-src; src: src(attr(data-x)) }"),
+    "font-variable": ("font-family: font-variable; --s: attr(data-u type(*))", "@font-face { font-family: font-variable; src: var(--s) }"),
+}
+# The root has the attributes too, which a rule without an element might take them from.
+SECRETS = "data-x='/hit/%s?x' data-u='url(/hit/%s?u)' data-v='attr(data-u type(*))' data-c=red data-n=1 data-t=image/png"
+REQUESTED = set()
+
 PAGES = {
+    "/routes": "<!doctype html><html " + SECRETS % ("root", "root") + "><style>div { width: 20px; height: 20px }</style>"
+    + "".join(f"<style>{rules.replace('&', '#' + name)}</style>" for name, (_, rules) in ROUTES.items())
+    + "".join(f'<div id={name} {SECRETS % (name, name)} style="{style}">t<i>i</i></div>' for name, (style, _) in ROUTES.items()),
     "/used": """<!doctype html><style>
 body { margin: 0; width: 800px } #a { width: 50%; height: auto; padding: 5% 10px; margin: 0 auto; border: 3px solid }
 #b { box-sizing: border-box; width: 25%; padding: 10px; height: 60px } #in { width: 10px; margin: 1px 2px }
@@ -50,6 +113,7 @@ const ends = type => new Promise(r => document.addEventListener(type, () => r(),
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        REQUESTED.add(self.path)
         body = PAGES.get(self.path, "").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -261,13 +325,29 @@ return getComputedStyle(a).getPropertyValue(property); }""")["value"]
 a.style.transition = 'background-color 1e7s -5e6s linear'; a.style.backgroundColor = 'rgb(0, 200, 0)'; return getComputedStyle(a).backgroundColor; }""", "rgb(0, 150, 0)", "currentcolor is the color there")
 
 
+def routes(page):
+    page.flint.ask("navigate", url=page.origin + "/routes")
+    page.run("() => { for (const e of document.querySelectorAll('div')) { e.offsetTop; e.classList.add('go') } }")
+    # What a change of styles uses is asked for as the page is next rendered.
+    deadline = time.monotonic() + 10
+    while "/hit/ok-later" not in REQUESTED and time.monotonic() < deadline:
+        page.flint.ask("screenshot")
+    for _ in range(3):
+        page.run("() => new Promise(done => setTimeout(done, 50))")
+        page.flint.ask("screenshot")
+    hits = {path for path in REQUESTED if path.startswith("/hit/")}
+    own = {f"/hit/{name}" for name in ROUTES if name.startswith("ok-")}
+    check(own <= hits, "a style sheet's own addresses load, beside an attribute's color too", sorted(own - hits))
+    check(hits <= own, "no request holds an attribute's value, nor tells it by which address it is for", sorted(hits - own))
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many, between]:
+        for part in [used, text, long, motion, rules, sheets, alternate, pseudo, many, between, routes]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

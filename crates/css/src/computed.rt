@@ -11,7 +11,7 @@
 
 use crate::attr::Attributes;
 use crate::calc::{self, Calc, CalcType, Resolve};
-use crate::cascade::{self, Cascaded, Custom};
+use crate::cascade::{self, Cascaded, Custom, Scope};
 use crate::color::Color;
 use crate::decl::Name;
 use crate::parse::Stream;
@@ -29,6 +29,8 @@ pub struct Style {
     pub values: Vec<Value>,
     /// The computed custom properties.
     pub customs: Vec<Custom>,
+    /// The element's attributes, by place, that depend on themselves through a custom property: no attr() takes them in.
+    pub attribute_cycles: Vec<usize>,
     /// The computed `font-size` in px, and the root element's.
     pub font_size: Num,
     pub root_font_size: Num,
@@ -113,6 +115,7 @@ pub fn initial_style() -> Style {
     let mut s = Style {
         values: props::initials(),
         customs: Vec::new(),
+        attribute_cycles: Vec::new(),
         font_size: Num::of_int(MEDIUM),
         root_font_size: Num::of_int(MEDIUM),
         size_keyword: Some((MEDIUM_KEYWORD, Num::of_int(1))),
@@ -279,10 +282,11 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
         Some(initial_parent) => initial_parent,
         None => parent,
     };
-    let customs = cascade::compute_customs(cascaded, &parent.customs, attrs);
+    let own = cascade::compute_customs(cascaded, &parent.customs, attrs, Vec::new());
     let mut s = Style {
         values: Vec::new(),
-        customs,
+        customs: own.customs,
+        attribute_cycles: own.cycles,
         font_size: parent.font_size,
         root_font_size: parent.root_font_size,
         size_keyword: parent.size_keyword,
@@ -299,7 +303,7 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
     let mut inherit_flags: Vec<bool> = Vec::new();
     let mut k: usize = 0;
     while k < props::COUNT {
-        let (v, inherit) = specified_value(k, cascaded, &s.customs, attrs, initials);
+        let (v, inherit) = specified_value(k, cascaded, &s, attrs, initials);
         specified.push(v);
         inherit_flags.push(inherit);
         s.values.push(Value::new());
@@ -371,7 +375,7 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
 /// The specified value of longhand `i` after defaulting and var() substitution, and whether it is inherited
 /// (true: take the parent's computed value).
 /// `initials` are every property's initial value, by id.
-fn specified_value(i: usize, cascaded: &Cascaded, customs: &[Custom], attrs: &Attributes, initials: &[Value]) -> (Value, bool) {
+fn specified_value(i: usize, cascaded: &Cascaded, style: &Style, attrs: &Attributes, initials: &[Value]) -> (Value, bool) {
     let inherited = match props::prop(i) {
         Some(p) => p.inherited,
         None => false,
@@ -396,7 +400,7 @@ fn specified_value(i: usize, cascaded: &Cascaded, customs: &[Custom], attrs: &At
     for _ in 0..cascade::MAX_ROLLBACKS + 1 {
         let Specified::Pending { text: t, shorthand, ns } = &resolved else { break };
         // Invalid at computed-value time: as `unset`.
-        resolved = substitute_and_parse(i, t, *shorthand, ns, customs, attrs).unwrap_or(Specified::Wide(Wide::Unset));
+        resolved = substitute_and_parse(i, t, *shorthand, ns, style, attrs).unwrap_or(Specified::Wide(Wide::Unset));
         let Specified::Wide(word) = &resolved else { break };
         let Some((under, further)) = back.as_ref().and_then(|back| back.by(*word)) else { break };
         resolved = under;
@@ -419,10 +423,13 @@ fn initial_of(initials: &[Value], i: usize) -> Value {
     }
 }
 
-/// A var()-holding value of longhand `i` (declared through `shorthand` if any), substituted and parsed.
-fn substitute_and_parse(i: usize, value: &[u32], shorthand: Option<usize>, ns: &Namespaces, customs: &[Custom], attrs: &Attributes) -> Option<Specified> {
-    let substituted = cascade::substitute(value, customs, ns, attrs)?;
-    let s = Stream::new(&substituted.text);
+/// A var()-holding value of longhand `i` (declared through `shorthand` if any), substituted from the custom properties of `style` and
+/// parsed.
+fn substitute_and_parse(i: usize, value: &[u32], shorthand: Option<usize>, ns: &Namespaces, style: &Style, attrs: &Attributes) -> Option<Specified> {
+    let scope = Scope { customs: &style.customs, ns, attrs, cycles: &style.attribute_cycles };
+    let substituted = cascade::substitute(value, &scope)?;
+    let mut s = Stream::new(&substituted.text);
+    s.tainted = substituted.tainted;
     let n = s.len();
     let found = match shorthand {
         Some(sid) => shorthand::expand(sid, &s, 0, n, false, ns)?.into_iter().find(|(lid, _)| *lid == i)?.1,
@@ -430,8 +437,6 @@ fn substitute_and_parse(i: usize, value: &[u32], shorthand: Option<usize>, ns: &
     };
     match &found {
         Specified::Pending { .. } => None,
-        // What an attribute had a part in makes no URL.
-        Specified::Value(v) if substituted.tainted && v.parts.iter().any(|part| matches!(part, Cv::Url(_))) => None,
         _ => Some(found),
     }
 }
@@ -525,6 +530,7 @@ fn absolutize(v: &Value, r: &Resolve) -> Value {
             Cv::Dimension(n, u) => match values::dimension_of(*u) {
                 Dimension::Length => out.parts.push(Cv::Dimension(calc::length_px(*n, *u, r), Unit::Px)),
                 Dimension::Time => out.parts.push(Cv::Dimension(values::canonical_amount(*n, *u).unwrap_or(*n), Unit::S)),
+                Dimension::Resolution => out.parts.push(Cv::Dimension(values::canonical_amount(*n, *u).unwrap_or(*n), Unit::Dppx)),
                 _ => out.parts.push(c.clone()),
             },
             Cv::Color(col) => {
@@ -632,7 +638,7 @@ pub fn compute_declared(i: usize, v: Value, style: &Style, parent: &Style, viewp
 /// to.
 pub fn compute_keyframe(i: usize, d: &Specified, style: &Style, parent: &Style, viewport: &Viewport, attrs: &Attributes) -> Option<Value> {
     let resolved = match d {
-        Specified::Pending { text: t, shorthand, ns } => substitute_and_parse(i, t, *shorthand, ns, &style.customs, attrs).unwrap_or(Specified::Wide(Wide::Unset)),
+        Specified::Pending { text: t, shorthand, ns } => substitute_and_parse(i, t, *shorthand, ns, style, attrs).unwrap_or(Specified::Wide(Wide::Unset)),
         other => other.clone(),
     };
     let inherited = match props::prop(i) {
@@ -863,6 +869,8 @@ fn gradients_in(v: &Value, from: usize, to: usize, r: &Resolve, out: &mut Value,
         let conic = text::contains(name, &text::ascii(b"conic-gradient"));
         if conic || text::contains(name, &text::ascii(b"radial-gradient")) {
             gradient_of(v, i + 1, end, conic, r, out);
+        } else if depth > 0 && text::is(name, b"image-set") {
+            image_set_of(v, i + 1, end, r, out, depth - 1);
         } else if depth > 0 {
             gradients_in(v, i + 1, end, r, out, depth - 1);
         }
@@ -871,6 +879,40 @@ fn gradients_in(v: &Value, from: usize, to: usize, r: &Resolve, out: &mut Value,
             *len = held;
         }
         i = end;
+    }
+}
+
+/// The options `from..to` of an image-set(), computed, onto `out`: each image with its resolution, 1dppx where none is given, and
+/// then its type (CSS Images 4 §2.2).
+fn image_set_of(v: &Value, from: usize, to: usize, r: &Resolve, out: &mut Value, depth: usize) {
+    let span = |at: usize| match v.parts.get(at) {
+        Some(Cv::Function { len, .. }) => len.saturating_add(1),
+        _ => 1,
+    };
+    let mut i = from;
+    while i < to {
+        let image = i.saturating_add(span(i)).min(to);
+        gradients_in(v, i, image, r, out, depth);
+        let mut resolution = Cv::Dimension(Num::of_int(1), Unit::Dppx);
+        let mut kind: (usize, usize) = (image, image);
+        i = image;
+        while i < to {
+            let end = i.saturating_add(span(i)).min(to);
+            match v.parts.get(i) {
+                Some(Cv::Comma) | None => break,
+                Some(Cv::Function { .. }) => kind = (i, end),
+                Some(given) => resolution = given.clone(),
+            }
+            i = end;
+        }
+        out.parts.push(resolution);
+        for part in v.parts.get(kind.0..kind.1).unwrap_or(&[]) {
+            out.parts.push(part.clone());
+        }
+        if i < to {
+            out.parts.push(Cv::Comma);
+            i += 1;
+        }
     }
 }
 
