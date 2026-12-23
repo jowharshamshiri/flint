@@ -43,6 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def state(page):
     page.same("() => [$('c').getContext('2d') === c, c.canvas === $('c'), $('c').getContext('webgl'), c instanceof CanvasRenderingContext2D, Object.prototype.toString.call(c)]",
               [True, True, None, True, "[object CanvasRenderingContext2D]"], "an element has one context, for 2d alone")
+    page.same("""() => { const e = document.createElement('canvas'); let inner, read = 0; const outer = e.getContext('2d', { get alpha() { read++; inner = e.getContext('2d'); return false; } });
+        inner.canvas.width = 1; return [outer === inner, e.getContext('2d') === outer, read]; }""", [True, True, 1], "a context asked for while its options are read is the element's")
     page.same("() => [c.fillStyle, c.strokeStyle, c.lineWidth, c.lineCap, c.lineJoin, c.miterLimit, c.globalAlpha, c.font, c.textAlign, c.textBaseline, c.direction, c.getLineDash()]",
               ["#000000", "#000000", 1, "butt", "miter", 10, 1, "10px sans-serif", "start", "alphabetic", "inherit", []], "its state begins as the standard says")
     page.same("""() => { fresh(); c.save(); c.fillStyle = 'rgb(255 0 0 / 0.5)'; c.strokeStyle = 'hsl(120 100% 50%)'; c.lineWidth = 2.5; c.lineWidth = -1; c.lineWidth = NaN; c.globalAlpha = 2;
@@ -88,6 +90,8 @@ def text(page):
         return [near(m.emHeightAscent + m.emHeightDescent, 40), near(m.emHeightAscent / 40, m.fontBoundingBoxAscent / (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent)), m.alphabeticBaseline, m.hangingBaseline > 20,
                 near(m.ideographicBaseline, -m.fontBoundingBoxDescent), near(top.emHeightAscent, 0), near(top.alphabeticBaseline, -m.emHeightAscent), near(middle.emHeightAscent, 20), near(bottom.emHeightDescent, 0)]; }""",
               [True, True, 0, True, True, True, True, True, True], "text's metrics have the em square and the baselines")
+    page.same("""() => { const e = document.createElement('canvas'), d = e.getContext('2d'); d.font = '20px sans-serif'; const left = () => Math.round(d.measureText('xx').actualBoundingBoxLeft);
+        const before = left(); e.dir = 'rtl'; return [before <= 0, left() > 10]; }""", [True, True], "a canvas in no document has the direction of its dir attribute")
     page.same("""() => { fresh(); c.font = '20px sans-serif'; const m = c.measureText('Hello'), twice = c.measureText('HelloHello'); c.fillText('Hello', 5, 30);
         const drawn = c.getImageData(0, 0, 100, 50); let x0 = 99, x1 = 0, y1 = 0; for (let y = 0; y < 50; y++) for (let x = 0; x < 100; x++) if (drawn.data[(y * 100 + x) * 4 + 3] > 40) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
         return [m instanceof TextMetrics, m.width > 35 && m.width < 60, Math.abs(twice.width - 2 * m.width) < 1, x0 >= 5 && x0 <= 9, x1 > 5 + m.width - 5 && x1 <= 5 + m.width + 1, y1 >= 28 && y1 <= 30, m.fontBoundingBoxAscent > 10, c.measureText('').width]; }""",
