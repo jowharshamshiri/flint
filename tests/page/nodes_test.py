@@ -65,6 +65,15 @@ def observers(page):
         await new Promise(r => setTimeout(r)); return seen; }""", ["A2", "B3", "promise", "A1"], "observers are told in one microtask, and of what one of them does in the next")
 
 
+def listeners(page):
+    page.flint.ask("navigate", url=page.origin + "/observers")
+    page.same("""() => [window, document, document.body, new EventTarget, performance, $('d')].map(target => { target.addEventListener('wheel', e => e.preventDefault());
+        const e = new Event('wheel', { cancelable: true }); target.dispatchEvent(e); return e.defaultPrevented; })""", [False, False, False, True, True, True],
+              "a wheel listener is passive by default on a window and its document alone")
+    page.same("""() => ['text/HTML', 'application/xhtml+xml', 'text/xml'].map(encoding => { const e = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'annotation-xml');
+        e.setAttribute('encoding', encoding); e.innerHTML = '<style><img></style>'; return e.childNodes.length; })""", [1, 1, 2], "and markup set in an annotation-xml is HTML by its encoding")
+
+
 def focus(page):
     page.flint.ask("navigate", url=page.origin + "/focus")
     after = "async () => { const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r))); const at = () => document.activeElement.id || document.activeElement.localName; %s }"
@@ -115,7 +124,7 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [names, observers, focus, owners, tables, blocked]:
+        for part in [names, observers, listeners, focus, owners, tables, blocked]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

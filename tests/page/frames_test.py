@@ -227,12 +227,27 @@ def blocked(page):
     page.same("() => [f.contentDocument, said]", [None, [["frame-src", page.origin + "/inner"]]], "frame-src keeps a frame out, and says so")
 
 
+def realms(page):
+    page.go("/empty")
+    page.same("""async () => { const f = document.body.appendChild(document.createElement('iframe')), w = f.contentWindow, heard = [];
+        for (const [name, of] of [['page', window], ['frame', w]]) for (const type of ['unhandledrejection', 'rejectionhandled']) of.addEventListener(type, e => { heard.push(name + ' ' + type + ' ' + e.reason); e.preventDefault(); });
+        const rest = () => new Promise(r => setTimeout(r, 20));
+        const p = w.Promise.reject(1); Promise.reject(2); w.eval('Promise.reject(3)'); let no; new w.Promise((_, reject) => { no = reject; }); await rest(); no(4); await rest(); p.catch(() => {}); await rest();
+        return heard; }""", ["frame unhandledrejection 1", "frame unhandledrejection 3", "page unhandledrejection 2", "frame unhandledrejection 4", "frame rejectionhandled 1"],
+              "a rejection is the window's to hear of whose code rejected, or handled, the promise")
+    page.same("""() => { const f = document.body.appendChild(document.createElement('iframe')), w = f.contentWindow, seen = [];
+        for (const [name, of] of [['page', window], ['frame', w]]) of.addEventListener('error', e => { seen.push(name, e.error.constructor === of.TypeError); e.preventDefault(); });
+        const { proxy, revoke } = w.Proxy.revocable(() => {}, {}); revoke(); const target = new EventTarget; target.addEventListener('x', proxy); target.dispatchEvent(new Event('x'));
+        const walker = document.createTreeWalker(document.body, 1, proxy); try { walker.firstChild(); } catch (e) { seen.push(e.constructor === w.TypeError); } return seen; }""",
+              ["frame", True, True], "what a callback of a frame's throws is of its realm, a revoked proxy's among it")
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, pointing, referrers, blocked]:
+    for part in [loading, history, painting, pointing, referrers, blocked, realms]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:
