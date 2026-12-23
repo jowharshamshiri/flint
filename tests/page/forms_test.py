@@ -256,6 +256,8 @@ def sizes(page):
               {"a": [round(5 * ch), 30], "b": [13, 13], "c": [round(4 * ch), 90], "d": [round(ch), 90], "e": [13, 50], "f": [300, 30], "g": [round(2 * ch), 30],
                "h": [290, 50], "i": [round(3 * ch), 30], "j": [round(ch), 30]}, "controls have their natural sizes, stretch, and shrink no further")
     page.same("() => getComputedStyle(document.getElementById('j')).display", "table-cell", "and their computed display is as it was given")
+    page.same("() => { c.style.display = 'block'; const r = c.getBoundingClientRect(); return [Math.round(r.width / zero.getBoundingClientRect().width), r.height]; }", [4, 90],
+              "a textarea that is a block is as large")
 
 
 def main():
