@@ -3,8 +3,8 @@
 //! The parser is the standard's state machine written as one function per group of states. Each function reads
 //! forward from where the one before it stopped, so the parser reads its input once; where a state backs up over
 //! what it read (the authority state, and the file host state at a drive letter), the function looks ahead
-//! instead and gives the same result. No state override is taken: the URL API's setters, which need one, are the
-//! web API's.
+//! instead and gives the same result. The URL API's setters (`set_protocol` and the rest) are the parser run with
+//! a state override, each written as that state's steps.
 //!
 //! A path is kept as its serialization: an opaque path as it is, and a list of segments as each segment preceded
 //! by `/`. No segment holds `/`, so the list is recovered from the text.
@@ -756,5 +756,334 @@ impl Url {
             Some(port) => Some(port),
             None => default_port(self.scheme.as_slice()),
         }
+    }
+}
+
+// --- The URL API's setters and getters (URL §6.1) ------------------------------------------------------------------
+//
+// Each setter is the basic URL parser run with the URL given and a state override, written as that state's steps
+// over the value's UTF-8 bytes. With a URL given, the parser removes tabs and newlines but does not trim the value.
+// In the path and query states with a state override, "?" and "#" (and in the query state "#") are ordinary code
+// points that the path and query percent-encode sets encode, so the setters encode them first and run the states
+// the parser uses.
+
+/// `input` without its ASCII tabs and newlines.
+fn strip_tab_newline(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in input {
+        if b != b'\t' && b != b'\n' && b != b'\r' {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Where the first byte of `text` that ends a host is (URL §4.4's host state), and whether it is a `:` outside
+/// brackets.
+fn host_end(text: &[u8], special: bool) -> (usize, bool)
+    ensures { (result.0 ≤ length text.now) × (result.1 ≡ true → result.0 < length text.now) }
+{
+    let mut inside = false;
+    for i in 0..text.len() {
+        let b = text[i];
+        if b == b':' && !inside {
+            return (i, true);
+        }
+        if b == b'/' || b == b'?' || b == b'#' || (special && b == b'\\') {
+            return (i, false);
+        }
+        if b == b'[' {
+            inside = true;
+        } else if b == b']' {
+            inside = false;
+        }
+    }
+    (text.len(), false)
+}
+
+/// Where the ASCII digits at the start of `text` end.
+fn digits_end(text: &[u8]) -> usize
+    ensures { result ≤ length text.now }
+{
+    for i in 0..text.len() {
+        if text[i] < b'0' || text[i] > b'9' {
+            return i;
+        }
+    }
+    text.len()
+}
+
+impl Url {
+    /// Whether the URL cannot have a username, password or port (URL §4.1): its host is null or empty, or its
+    /// scheme is `file`.
+    pub fn cannot_have_credentials_or_port(&self) -> bool {
+        match &self.host {
+            None => true,
+            Some(Host::Empty) => true,
+            Some(_) => self.is_file(),
+        }
+    }
+
+    /// The protocol setter: the scheme start and scheme states with a state override, on `value` followed by ":".
+    pub fn set_protocol(&mut self, value: &[u8]) {
+        let text = strip_tab_newline(value);
+        if text.len() == 0 || !is_alpha(text[0]) {
+            return;
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        for &b in text.iter() {
+            if b == b':' {
+                break;
+            }
+            if !(is_alpha(b) || (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.') {
+                return;
+            }
+            buffer.push(lower(b));
+        }
+        if self.is_special() != is_special(buffer.as_slice()) {
+            return;
+        }
+        if (self.has_credentials() || self.port.is_some()) && same(buffer.as_slice(), b"file") {
+            return;
+        }
+        if self.is_file() {
+            if let Some(Host::Empty) = self.host {
+                return;
+            }
+        }
+        self.scheme = buffer;
+        if let Some(p) = self.port {
+            if default_port(self.scheme.as_slice()) == Some(p) {
+                self.port = None;
+            }
+        }
+    }
+
+    /// The username setter: unless the URL cannot have one, its username is `value` percent-encoded with the
+    /// userinfo set.
+    pub fn set_username(&mut self, value: &[u8]) {
+        if self.cannot_have_credentials_or_port() {
+            return;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        percent::push_all(&mut out, Set::Userinfo, value);
+        self.username = out;
+    }
+
+    /// The password setter, as the username setter.
+    pub fn set_password(&mut self, value: &[u8]) {
+        if self.cannot_have_credentials_or_port() {
+            return;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        percent::push_all(&mut out, Set::Userinfo, value);
+        self.password = out;
+    }
+
+    /// The host setter (`hostname` false) and the hostname setter (true): the host or hostname state with a state
+    /// override, and for the host setter the port after a ":".
+    pub fn set_host(&mut self, value: &[u8], hostname: bool) {
+        if self.opaque_path {
+            return;
+        }
+        let text = strip_tab_newline(value);
+        if self.is_file() {
+            // The file host state with a state override.
+            let mut end = text.len();
+            for i in 0..text.len() {
+                let b = text[i];
+                if b == b'/' || b == b'\\' || b == b'?' || b == b'#' {
+                    end = i;
+                    break;
+                }
+            }
+            if end > text.len() {
+                return;
+            }
+            if end == 0 {
+                self.host = Some(Host::Empty);
+                return;
+            }
+            let Ok(parsed) = host::parse(&text[0..end], true) else { return };
+            let local = match &parsed {
+                Host::Domain(d) => same(d.as_slice(), b"localhost"),
+                _ => false,
+            };
+            self.host = Some(if local { Host::Empty } else { parsed });
+            return;
+        }
+        let special = self.is_special();
+        let (end, colon) = host_end(text.as_slice(), special);
+        let buffer = &text[0..end];
+        if colon {
+            if buffer.len() == 0 || hostname {
+                return;
+            }
+            let Ok(parsed) = host::parse(buffer, special) else { return };
+            self.host = Some(parsed);
+            // The port state with a state override: its digits, up to the first byte that is not one.
+            let rest = &text[end + 1..];
+            let digits = digits_end(rest);
+            if digits == 0 {
+                return;
+            }
+            let Some(number) = port_number(&rest[0..digits]) else { return };
+            if number > 65535 {
+                return;
+            }
+            let port = number as u16;
+            self.port = if default_port(self.scheme.as_slice()) == Some(port) { None } else { Some(port) };
+            return;
+        }
+        if special && buffer.len() == 0 {
+            return;
+        }
+        if buffer.len() == 0 && (self.has_credentials() || self.port.is_some()) {
+            return;
+        }
+        let Ok(parsed) = host::parse(buffer, special) else { return };
+        self.host = Some(parsed);
+    }
+
+    /// The port setter: unless the URL cannot have a port, the empty string clears it, and otherwise the port state
+    /// with a state override takes the digits the value starts with.
+    pub fn set_port(&mut self, value: &[u8]) {
+        if self.cannot_have_credentials_or_port() {
+            return;
+        }
+        if value.len() == 0 {
+            self.port = None;
+            return;
+        }
+        let text = strip_tab_newline(value);
+        let digits = digits_end(text.as_slice());
+        if digits == 0 {
+            return;
+        }
+        let Some(number) = port_number(&text[0..digits]) else { return };
+        if number > 65535 {
+            return;
+        }
+        let port = number as u16;
+        self.port = if default_port(self.scheme.as_slice()) == Some(port) { None } else { Some(port) };
+    }
+
+    /// The pathname setter: unless the path is opaque, the path is emptied and the path start state runs with a
+    /// state override.
+    pub fn set_pathname(&mut self, value: &[u8]) {
+        if self.opaque_path {
+            return;
+        }
+        self.path = Vec::new();
+        let mut text: Vec<u8> = Vec::new();
+        for b in strip_tab_newline(value).iter() {
+            if *b == b'?' {
+                text.extend_from_slice(b"%3F");
+            } else if *b == b'#' {
+                text.extend_from_slice(b"%23");
+            } else {
+                text.push(*b);
+            }
+        }
+        if text.len() == 0 && !self.is_special() {
+            // The path start state at the end of the input, with a state override and a null host.
+            if self.host.is_none() {
+                self.path.push(b'/');
+            }
+            return;
+        }
+        path_start(text.as_slice(), 0, self);
+    }
+
+    /// The search setter: the empty string clears the query; otherwise the query state runs with a state override
+    /// on the value without a leading "?".
+    pub fn set_search(&mut self, value: &[u8]) {
+        if value.len() == 0 {
+            self.query = None;
+            return;
+        }
+        let input = if value[0] == b'?' { &value[1..] } else { value };
+        let mut text: Vec<u8> = Vec::new();
+        for b in strip_tab_newline(input).iter() {
+            if *b == b'#' {
+                text.extend_from_slice(b"%23");
+            } else {
+                text.push(*b);
+            }
+        }
+        query(text.as_slice(), 0, self);
+    }
+
+    /// The hash setter: the empty string clears the fragment; otherwise the fragment state runs on the value without
+    /// a leading "#".
+    pub fn set_hash(&mut self, value: &[u8]) {
+        if value.len() == 0 {
+            self.fragment = None;
+            return;
+        }
+        let input = if value[0] == b'#' { &value[1..] } else { value };
+        let text = strip_tab_newline(input);
+        fragment(text.as_slice(), 0, self);
+    }
+
+    /// The protocol getter: the scheme and ":".
+    pub fn protocol(&self) -> Vec<u8> {
+        let mut out = self.scheme.clone();
+        out.push(b':');
+        out
+    }
+
+    /// The hostname getter: the host, serialized, or the empty string.
+    pub fn hostname(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(h) = &self.host {
+            h.serialize(&mut out);
+        }
+        out
+    }
+
+    /// The host getter: the hostname, and ":" and the port if it has one.
+    pub fn host_and_port(&self) -> Vec<u8> {
+        let mut out = self.hostname();
+        if self.host.is_some() {
+            if let Some(p) = self.port {
+                out.push(b':');
+                push_decimal(&mut out, p);
+            }
+        }
+        out
+    }
+
+    /// The port getter: the port, serialized, or the empty string.
+    pub fn port_text(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(p) = self.port {
+            push_decimal(&mut out, p);
+        }
+        out
+    }
+
+    /// The search getter: "?" and the query, or the empty string for a null or empty query.
+    pub fn search(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(q) = &self.query {
+            if q.len() > 0 {
+                out.push(b'?');
+                out.extend_from_slice(q.as_slice());
+            }
+        }
+        out
+    }
+
+    /// The hash getter: "#" and the fragment, or the empty string for a null or empty fragment.
+    pub fn hash(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(f) = &self.fragment {
+            if f.len() > 0 {
+                out.push(b'#');
+                out.extend_from_slice(f.as_slice());
+            }
+        }
+        out
     }
 }

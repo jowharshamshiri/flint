@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the network helper's libraries from deps.lock's release archives, with deps.lock's build flags, into one
-# install prefix: build_libraries.sh TARGET PREFIX ZLIB OPENSSL NGHTTP2 CURL. bazel/native.sh runs it with the pinned
+# install prefix: build_libraries.sh TARGET PREFIX ZLIB OPENSSL NGHTTP2 CURL CURL_PATCH. bazel/native.sh runs it with the pinned
 # C toolchain (deps.lock: c-toolchain) first in PATH, and each build is told to cross-compile for TARGET, the
 # toolchain's prefix, so that it takes every compiler, archiver and linker from the toolchain, runs none of the
 # programs it builds, and links against the toolchain's glibc. Each is a static library only; curl has no trust
@@ -13,6 +13,7 @@ set -euo pipefail
 target=$1
 prefix=$(realpath -m "$2")
 zlib=$(realpath "$3") openssl=$(realpath "$4") nghttp2=$(realpath "$5") curl=$(realpath "$6")
+curl_patch=$(realpath "$7")
 jobs=4
 hardening="-O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-plt"
 configured=/flint-native
@@ -60,6 +61,8 @@ run make install DESTDIR="$stage"
 
 unpack curl "$curl"
 cd "$work/curl"
+# flint's one change to curl (deps.lock, curl's patches): the build stops if it does not apply as it is written.
+run patch -p1 --fuzz=0 --batch --forward -i "$curl_patch"
 run env PKG_CONFIG_PATH="$installed/lib/pkgconfig" PKG_CONFIG_LIBDIR="$installed/lib/pkgconfig" \
   PKG_CONFIG_SYSROOT_DIR="$stage" ./configure --host="$target" \
   --disable-shared --enable-static --with-openssl="$installed" --with-nghttp2="$installed" --with-zlib="$installed" \

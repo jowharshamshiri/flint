@@ -3,7 +3,7 @@
 Every native program is compiled and linked statically by the toolchain's GCC against its own glibc and Linux
 headers, and then checked by bazel/check_native.sh, which refuses a program that holds code of any other compiler or
 C library, or that is dynamically linked. No action runs a compiler of the host: its PATH names only the host's
-tools that configure scripts need (make, sed, perl), and every compiler, assembler, linker and archiver comes from
+tools that configure scripts need (make, sed, perl) and patch, and every compiler, assembler, linker and archiver comes from
 the toolchain by its target-prefixed name. Anything that records a time records 1970-01-01 (SOURCE_DATE_EPOCH), so
 that one commit builds the same bytes on every host.
 """

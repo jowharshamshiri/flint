@@ -10,11 +10,11 @@
 //   {"fetch":REQUEST}                one HTTP exchange, connecting only to REQUEST's addresses
 //   {"selfTest":{}}                  what the helper sees of its isolation (flint --self-test)
 //
-// and `cancel`, which ends a fetch. A fetch is replied {"status","url","headers"} when its response's headers are in,
-// then its decoded body follows as chunks, the last with eof true; a failure before the reply is a reply with ok
-// false, and after it the last chunk's error. Redirects are not followed: a 3xx is a response like any other, and
-// the supervisor decides whether to ask for its Location. TLS chain and host verification are always on. Nothing
-// is read from the environment, which the launcher empties.
+// and `cancel`, which ends a fetch. A fetch is replied {"status","statusText","url","headers"} when its response's
+// headers are in, then its decoded body follows as chunks, the last with eof true; a failure before the reply is a
+// reply with ok false, and after it the last chunk's error. Redirects are not followed: a 3xx is a response like any
+// other, and the supervisor decides whether to ask for its Location. TLS chain and host verification are always on.
+// Nothing is read from the environment, which the launcher empties.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -28,12 +28,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "frames.h"
 #include "json.h"
@@ -93,11 +95,24 @@ struct transfer {
   struct curl_slist *resolve;
   unsigned char *body;
   char *url;
-  // The final response's header lines, as name and value pairs, in order.
+  // The final response's header lines, as name and value pairs, in order, and its status line's reason phrase.
   struct text header_pairs;
+  struct text status_text;
   size_t header_count;
   size_t header_bytes;
   bool replied;
+  // It may be sent again (its method is idempotent), and it was.
+  bool repeatable;
+  bool repeated;
+  // A line of its head ended without its end.
+  bool cut;
+  // The body's one content coding, gzip or deflate, as it is undone; and whether its end has come.
+  bool coded;
+  bool deflated;
+  bool recoded;
+  bool inflating;
+  bool inflated;
+  z_stream inflater;
   uint64_t sequence;
   uint64_t received;
   uint64_t limit;
@@ -139,12 +154,44 @@ static void send_chunk(struct transfer *t, bool eof, const char *code, const cha
   t->pending.length = 0;
 }
 
+// The bytes of a header or a reason phrase as a JSON string: a code point each, U+0000 to U+00FF (ipc-v1.json's network fetch), as HTTP
+// allows any byte from 0x80 on in one (RFC 9110 §5.5).
+static void put_bytes(struct text *out, const char *bytes, size_t length) {
+  struct text wide = {0};
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = (unsigned char)bytes[i];
+    char pair[2] = {(char)(0xc0 | (c >> 6)), (char)(0x80 | (c & 0x3f))};
+    if (c < 0x80) {
+      put(&wide, bytes + i, 1);
+    } else {
+      put(&wide, pair, 2);
+    }
+  }
+  put_string(out, wide.length > 0 ? wide.bytes : "", wide.length);
+  free(wide.bytes);
+}
+
+// Adds to `out` the bytes that such a string stands for. False if a code point of it is past U+00FF.
+static bool take_bytes(struct text *out, const char *string, size_t length) {
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = (unsigned char)string[i];
+    if (c >= 0x80) {
+      if ((c != 0xc2 && c != 0xc3) || i + 1 >= length) return false;
+      c = (unsigned char)((c & 3) << 6 | ((unsigned char)string[++i] & 0x3f));
+    }
+    put(out, &c, 1);
+  }
+  return true;
+}
+
 static void send_reply(struct transfer *t) {
   long status = 0;
   curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
   struct text r = {0};
   puts_text(&r, "{\"status\":");
   put_u64(&r, (uint64_t)status);
+  puts_text(&r, ",\"statusText\":");
+  put_bytes(&r, t->status_text.length > 0 ? t->status_text.bytes : "", t->status_text.length);
   puts_text(&r, ",\"url\":");
   put_string(&r, t->url, strlen(t->url));
   puts_text(&r, ",\"headers\":[");
@@ -160,23 +207,71 @@ static void stop(struct transfer *t, const char *code, const char *message) {
   t->stopped_message = message;
 }
 
+// Notes a Content-Encoding: the body is decoded if gzip or deflate is its only coding, and given as it came if it has another.
+static void note_coding(struct transfer *t, const char *value, size_t length) {
+  bool gzip = (length == 4 && strncasecmp(value, "gzip", 4) == 0) || (length == 6 && strncasecmp(value, "x-gzip", 6) == 0);
+  t->deflated = length == 7 && strncasecmp(value, "deflate", 7) == 0;
+  t->coded = (gzip || t->deflated) && !t->recoded;
+  if (length > 0) t->recoded = true;
+}
+
+// Hears of each line of a head as curl takes it. One without its end is what the connection's close cut short, or a CR alone, which
+// ends no line (RFC 9112 §2.2): curl leaves such a line out, or takes it for the empty one, and says nothing, so this is where it is seen.
+static int on_trace(CURL *easy, curl_infotype type, char *data, size_t size, void *user) {
+  struct transfer *t = user;
+  (void)easy;
+  if (type == CURLINFO_HEADER_IN && (size == 0 || data[size - 1] != '\n')) t->cut = true;
+  return 0;
+}
+
 static size_t on_header(char *data, size_t size, size_t count, void *user) {
   struct transfer *t = user;
   size_t n = size * count;
+  // on_trace has seen that this is no whole line, whatever it holds.
+  if (t->cut) return n;
   t->header_bytes += n;
   if (t->header_bytes > MAX_HEADER_BYTES) {
     stop(t, "RESOURCE_LIMIT", "a response's headers exceed 64 KiB");
     return 0;
   }
-  // A status line starts a response: an interim one's headers are dropped.
+  // A status line starts a response: an interim one's headers are dropped. Its reason phrase is what follows the
+  // version and the status code, each followed by a space (RFC 9112 §4); HTTP/2 has none.
   if (n >= 5 && memcmp(data, "HTTP/", 5) == 0) {
     t->header_pairs.length = 0;
     t->header_count = 0;
+    t->status_text.length = 0;
+    t->coded = false;
+    t->recoded = false;
+    size_t end = n;
+    while (end > 0 && (data[end - 1] == '\n' || data[end - 1] == '\r')) end--;
+    char *first = memchr(data, ' ', end);
+    if (first != NULL) {
+      size_t after_version = (size_t)(first - data) + 1;
+      // A status code is three digits (RFC 9112 §4), of which curl reads the first three of more.
+      size_t digits = 0;
+      while (after_version + digits < end && data[after_version + digits] >= '0' && data[after_version + digits] <= '9') digits++;
+      if (digits != 3) {
+        stop(t, "NETWORK_ERROR", "a response's status is not three digits");
+        return 0;
+      }
+      char *second = after_version < end ? memchr(data + after_version, ' ', end - after_version) : NULL;
+      if (second != NULL) {
+        size_t reason = (size_t)(second - data) + 1;
+        put(&t->status_text, data + reason, end - reason);
+      }
+    }
     return n;
   }
   size_t end = n;
   while (end > 0 && (data[end - 1] == '\n' || data[end - 1] == '\r')) end--;
-  if (end == 0) return n;
+  if (end == 0) {
+    // The head is whole: it goes before any of the body has come. An interim response's is not the response's.
+    long status = 0;
+    curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
+    if (!t->replied && (status < 100 || status > 199)) send_reply(t);
+    return n;
+  }
+  if (t->replied) return n;
   char *colon = memchr(data, ':', end);
   if (colon == NULL) return n;
   size_t name_length = (size_t)(colon - data);
@@ -184,25 +279,24 @@ static size_t on_header(char *data, size_t size, size_t count, void *user) {
   while (value_start < end && (data[value_start] == ' ' || data[value_start] == '\t')) value_start++;
   size_t value_end = end;
   while (value_end > value_start && (data[value_end - 1] == ' ' || data[value_end - 1] == '\t')) value_end--;
+  if (name_length == 16 && strncasecmp(data, "Content-Encoding", 16) == 0) note_coding(t, data + value_start, value_end - value_start);
   if (t->header_count > 0) put(&t->header_pairs, ",", 1);
   put(&t->header_pairs, "[", 1);
-  put_string(&t->header_pairs, data, name_length);
+  put_bytes(&t->header_pairs, data, name_length);
   put(&t->header_pairs, ",", 1);
-  put_string(&t->header_pairs, data + value_start, value_end - value_start);
+  put_bytes(&t->header_pairs, data + value_start, value_end - value_start);
   put(&t->header_pairs, "]", 1);
   t->header_count++;
   return n;
 }
 
-static size_t on_body(char *data, size_t size, size_t count, void *user) {
-  struct transfer *t = user;
-  size_t n = size * count;
+// Adds bytes of the decoded body to what goes to the supervisor. False past the body's limit.
+static bool give(struct transfer *t, const char *data, size_t n) {
   if (t->received + n > t->limit) {
     stop(t, "RESOURCE_LIMIT", "a response's body exceeds its limit");
-    return 0;
+    return false;
   }
   t->received += n;
-  if (!t->replied) send_reply(t);
   size_t at = 0;
   while (at < n) {
     size_t room = CHUNK_BYTES - t->pending.length;
@@ -211,10 +305,62 @@ static size_t on_body(char *data, size_t size, size_t count, void *user) {
     at += take;
     if (t->pending.length >= CHUNK_BYTES) send_chunk(t, false, NULL, NULL);
   }
-  return n;
+  return true;
+}
+
+// Undoes gzip (RFC 1952: a body is one member or more), and gives what comes of it. False if it is no gzip or passes the limit.
+static bool inflate_body(struct transfer *t, const char *data, size_t n) {
+  unsigned char out[32768];
+  t->inflater.next_in = (unsigned char *)data;
+  t->inflater.avail_in = (unsigned)n;
+  while (t->inflater.avail_in > 0) {
+    if (t->inflated) {
+      // What follows a member and starts none is no part of the body, as browsers have it.
+      if (t->deflated || t->inflater.next_in[0] != 0x1f) return true;
+      if (inflateReset(&t->inflater) != Z_OK) return false;
+      t->inflated = false;
+    }
+    int result;
+    do {
+      t->inflater.next_out = out;
+      t->inflater.avail_out = sizeof out;
+      result = inflate(&t->inflater, Z_NO_FLUSH);
+      if (result != Z_OK && result != Z_STREAM_END && result != Z_BUF_ERROR) {
+        stop(t, "NETWORK_ERROR", "a response's body does not decode");
+        return false;
+      }
+      if (!give(t, (const char *)out, sizeof out - t->inflater.avail_out)) return false;
+    } while (result == Z_OK && t->inflater.avail_out == 0);
+    if (result == Z_STREAM_END) {
+      t->inflated = true;
+    } else if (result == Z_BUF_ERROR) {
+      break;
+    }
+  }
+  return true;
+}
+
+static size_t on_body(char *data, size_t size, size_t count, void *user) {
+  struct transfer *t = user;
+  size_t n = size * count;
+  if (!t->replied) send_reply(t);
+  if (t->coded && !t->inflating && n > 0) {
+    // A window of 15 bits, and 16 for gzip's own header and trailer. deflate is zlib's format (RFC 9110 §8.4.1.2), though some servers
+    // send the data without its header, whose first byte says 8 and a window of at most 15 bits.
+    unsigned char first = (unsigned char)data[0];
+    int window = !t->deflated ? 15 + 16 : (first & 15) == 8 && first >> 4 <= 7 ? 15 : -15;
+    if (inflateInit2(&t->inflater, window) != Z_OK) {
+      stop(t, "RESOURCE_LIMIT", "out of memory");
+      return 0;
+    }
+    t->inflating = true;
+  }
+  bool given = t->inflating ? inflate_body(t, data, n) : give(t, data, n);
+  return given ? n : 0;
 }
 
 static void release(struct transfer *t) {
+  if (t->inflating) inflateEnd(&t->inflater);
   if (t->easy != NULL) {
     curl_multi_remove_handle(multi, t->easy);
     curl_easy_cleanup(t->easy);
@@ -224,6 +370,7 @@ static void release(struct transfer *t) {
   free(t->body);
   free(t->url);
   free(t->header_pairs.bytes);
+  free(t->status_text.bytes);
   free(t->pending.bytes);
   memset(t, 0, sizeof *t);
 }
@@ -250,14 +397,59 @@ static const char *code_of(CURLcode result) {
   }
 }
 
+// Sends a request again on a fresh connection, once, when the connection it reused failed it before any response came: one that
+// the server was closing, or on which bytes were left that belong to no response (a 304 with a body). RFC 9110 §9.2.2 lets a client
+// do so for an idempotent method alone (F02). Whether it is sent.
+static bool repeat(struct transfer *t, CURLcode result) {
+  long fresh = 1;
+  if (!t->repeatable || t->repeated || t->replied || t->stopped_code != NULL ||
+      (result != CURLE_WEIRD_SERVER_REPLY && result != CURLE_RECV_ERROR && result != CURLE_SEND_ERROR && result != CURLE_GOT_NOTHING) ||
+      curl_easy_getinfo(t->easy, CURLINFO_NUM_CONNECTS, &fresh) != CURLE_OK || fresh != 0) {
+    return false;
+  }
+  t->repeated = true;
+  t->cut = false;
+  t->header_pairs.length = 0;
+  t->header_count = 0;
+  t->header_bytes = 0;
+  t->status_text.length = 0;
+  curl_multi_remove_handle(multi, t->easy);
+  return curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK && curl_multi_add_handle(multi, t->easy) == CURLM_OK;
+}
+
 // Ends a transfer whose exchange is over, with `result`.
 static void finish(struct transfer *t, CURLcode result) {
+  // curl hears of a line that the close cut short after it has judged the transfer.
+  if (result == CURLE_OK && t->cut) {
+    stop(t, "NETWORK_ERROR", "a response's head ends inside a line");
+    result = CURLE_WRITE_ERROR;
+  }
+  // Without its empty line a head may lack any of its fields, a policy or a cookie's among them. Over TLS that is no response; in the clear,
+  // where whoever cuts a head could write one as well, it is taken as browsers take it, and has no body.
+  if (result == CURLE_OK && !t->replied) {
+    const char *scheme = NULL;
+    curl_easy_getinfo(t->easy, CURLINFO_SCHEME, &scheme);
+    if (scheme == NULL || strcasecmp(scheme, "http") != 0) {
+      stop(t, "NETWORK_ERROR", "a response's head ends before its empty line");
+      result = CURLE_WRITE_ERROR;
+    } else {
+      send_reply(t);
+    }
+  }
+  if (result == CURLE_OK && t->inflating && !t->inflated) {
+    stop(t, "NETWORK_ERROR", "a response's coded body ends before its end");
+    result = CURLE_WRITE_ERROR;
+  }
   if (result == CURLE_OK) {
-    if (!t->replied) send_reply(t);
     send_chunk(t, true, NULL, NULL);
   } else {
     const char *code = t->stopped_code != NULL ? t->stopped_code : code_of(result);
-    const char *message = t->stopped_message != NULL ? t->stopped_message : curl_easy_strerror(result);
+    // curl is built without its messages (deps.lock), so its error goes by number, and the system's beside it.
+    long system = 0;
+    curl_easy_getinfo(t->easy, CURLINFO_OS_ERRNO, &system);
+    char numbered[96];
+    snprintf(numbered, sizeof numbered, "the transfer failed: curl error %d, system error %ld", (int)result, system);
+    const char *message = t->stopped_message != NULL ? t->stopped_message : numbered;
     if (t->replied) {
       send_chunk(t, true, code, message);
     } else {
@@ -363,6 +555,23 @@ static bool header_ok(const char *name, size_t name_length, const char *value, s
   return true;
 }
 
+// Whether a method is one that ipc-v1.json allows: a token (RFC 9110 §5.6.2) of 1 to 64 bytes, not CONNECT, TRACE
+// or TRACK in any case (Fetch's forbidden methods).
+static bool method_ok(const char *method, size_t length) {
+  if (length == 0 || length > 64 || strlen(method) != length) return false;
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = (unsigned char)method[i];
+    if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c) != NULL) return false;
+  }
+  return strcasecmp(method, "CONNECT") != 0 && strcasecmp(method, "TRACE") != 0 && strcasecmp(method, "TRACK") != 0;
+}
+
+// Whether a method is idempotent (RFC 9110 §9.2.2), so that a request with it may go on a reused connection.
+static bool idempotent(const char *method) {
+  return strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0 ||
+         strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0;
+}
+
 static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   static const char *const members[] = {"sourceOrigin", "url", "method", "headers", "body", "destination",
                                         "redirectCount", "deadlineMs", "addresses", "maxBodyBytes", NULL};
@@ -372,9 +581,9 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   const char *method = json_string(fetch, "method", &method_length);
   const char *body_text = json_string(fetch, "body", &body_text_length);
   uint64_t deadline, limit, redirects;
-  if (url == NULL || strlen(url) != url_length || method == NULL || body_text == NULL ||
+  if (url == NULL || strlen(url) != url_length || method == NULL || !method_ok(method, method_length) || body_text == NULL ||
       !json_counter(fetch, "deadlineMs", &deadline) || !json_integer(fetch, "maxBodyBytes", 16u * 1024 * 1024, &limit) ||
-      !json_integer(fetch, "redirectCount", 10, &redirects)) {
+      !json_integer(fetch, "redirectCount", 20, &redirects)) {
     return "a fetch's url, method, body, deadlineMs, maxBodyBytes or redirectCount is malformed";
   }
   size_t body_length;
@@ -431,28 +640,43 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
 
   const struct json *headers = json_member(fetch, "headers");
   if (headers == NULL || headers->kind != JSON_ARRAY) return "a fetch's headers must be an array";
+  bool typed = false, coded = false;
   for (const struct json *h = headers->first; h != NULL; h = h->next) {
     const struct json *name = h->kind == JSON_ARRAY ? h->first : NULL;
     const struct json *value = name != NULL ? name->next : NULL;
-    if (name == NULL || value == NULL || value->next != NULL || name->kind != JSON_STRING ||
-        value->kind != JSON_STRING || !header_ok(name->text, name->length, value->text, value->length)) {
+    if (name == NULL || value == NULL || value->next != NULL || name->kind != JSON_STRING || value->kind != JSON_STRING) {
       return "a fetch's header is not a [name, value] that HTTP allows";
     }
     struct text line = {0};
-    put(&line, name->text, name->length);
+    size_t value_start = 0;
+    bool good = take_bytes(&line, name->text, name->length);
+    size_t name_length = line.length;
     // "Name;" is curl's spelling of a header with an empty value; "Name:" would remove the header instead.
     if (value->length == 0) {
       puts_text(&line, ";");
+      value_start = line.length;
     } else {
       puts_text(&line, ": ");
-      put(&line, value->text, value->length);
+      value_start = line.length;
+      good = good && take_bytes(&line, value->text, value->length);
     }
+    if (!good || !header_ok(line.bytes, name_length, line.bytes + value_start, line.length - value_start)) {
+      free(line.bytes);
+      return "a fetch's header is not a [name, value] that HTTP allows";
+    }
+    if (name_length == 12 && strncasecmp(line.bytes, "Content-Type", 12) == 0) typed = true;
+    if (name_length == 15 && strncasecmp(line.bytes, "Accept-Encoding", 15) == 0) coded = true;
     bool added = add_header(&t->headers, line.bytes);
     free(line.bytes);
     if (!added) return "out of memory";
   }
   // curl's own headers that the supervisor did not ask for.
-  if (!add_header(&t->headers, "Accept:") || !add_header(&t->headers, "Expect:")) return "out of memory";
+  // The supervisor may name the codings it takes itself: a byte range is asked for as it is stored.
+  if (!coded && !add_header(&t->headers, "Accept-Encoding: gzip")) return "out of memory";
+  if (!add_header(&t->headers, "Accept:") || !add_header(&t->headers, "Expect:") ||
+      (!typed && !add_header(&t->headers, "Content-Type:"))) {
+    return "out of memory";
+  }
 
   uint64_t now = monotonic_ms();
   if (deadline <= now) {
@@ -468,13 +692,18 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   SET(CURLOPT_FOLLOWLOCATION, 0L)
   SET(CURLOPT_RESOLVE, t->resolve)
   SET(CURLOPT_HTTPHEADER, t->headers)
-  SET(CURLOPT_ACCEPT_ENCODING, "gzip")
+  // The helper undoes gzip itself, the one coding it asks for (F02), and deflate, which servers send unasked: a body in any other is given as it came, as Fetch says of one that
+  // is not supported ("handle content codings"), where curl would fail.
+  SET(CURLOPT_HTTP_CONTENT_DECODING, 0L)
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS)
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2)
   SET(CURLOPT_SSL_VERIFYPEER, 1L)
   SET(CURLOPT_SSL_VERIFYHOST, 2L)
   SET(CURLOPT_TIMEOUT_MS, timeout)
   SET(CURLOPT_NOSIGNAL, 1L)
+  SET(CURLOPT_VERBOSE, 1L)
+  SET(CURLOPT_DEBUGFUNCTION, on_trace)
+  SET(CURLOPT_DEBUGDATA, t)
   SET(CURLOPT_HEADERFUNCTION, on_header)
   SET(CURLOPT_HEADERDATA, t)
   SET(CURLOPT_WRITEFUNCTION, on_body)
@@ -487,26 +716,25 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   if (!set) return "curl refused an option";
   if (trust_bundle == NULL && strncmp(url, "https:", 6) == 0) return "no trust roots have been given";
 
-  // The method, and the body for those that send one.
-  if (memcmp(method, "GET", 4) == 0) {
+  // The method, and the body for those that send one: a body whenever there is one, and an empty one for POST, PUT
+  // and PATCH, which say their length.
+  if (strcmp(method, "GET") == 0) {
     set = curl_easy_setopt(e, CURLOPT_HTTPGET, 1L) == CURLE_OK;
-  } else if (memcmp(method, "HEAD", 5) == 0) {
+  } else if (strcmp(method, "HEAD") == 0) {
     set = curl_easy_setopt(e, CURLOPT_NOBODY, 1L) == CURLE_OK;
-  } else if (memcmp(method, "POST", 5) == 0 || memcmp(method, "PUT", 4) == 0 || memcmp(method, "PATCH", 6) == 0 ||
-             memcmp(method, "DELETE", 7) == 0 || memcmp(method, "OPTIONS", 8) == 0) {
+  } else {
     set = curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, method) == CURLE_OK;
-    // curl sends a request again, unasked, if a connection it reused turns out closed (F02: no transparent retry
-    // of a request that is not idempotent): POST and PATCH never reuse one.
-    if (set && (memcmp(method, "POST", 5) == 0 || memcmp(method, "PATCH", 6) == 0)) {
-      set = curl_easy_setopt(e, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK;
-    }
-    if (set && (body_length > 0 || memcmp(method, "POST", 5) == 0 || memcmp(method, "PUT", 4) == 0 ||
-                memcmp(method, "PATCH", 6) == 0)) {
+    if (set && (body_length > 0 || strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 ||
+                strcmp(method, "PATCH") == 0)) {
       set = curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length) == CURLE_OK &&
             curl_easy_setopt(e, CURLOPT_POSTFIELDS, (const char *)t->body) == CURLE_OK;
     }
-  } else {
-    return "a fetch's method is not one of ipc-v1.json's";
+  }
+  // curl sends a request again, unasked, if a connection it reused turns out closed (F02: no transparent retry of a
+  // request that is not idempotent): such a request never reuses one.
+  t->repeatable = idempotent(method);
+  if (set && !t->repeatable) {
+    set = curl_easy_setopt(e, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK;
   }
   if (!set) return "curl refused an option";
   (void)redirects;
@@ -650,10 +878,16 @@ int main(void) {
       if (message->msg != CURLMSG_DONE) continue;
       for (int i = 0; i < MAX_TRANSFERS; i++) {
         if (transfers[i].used && transfers[i].easy == message->easy_handle) {
-          finish(&transfers[i], message->data.result);
+          // The message goes with the handle that repeat() takes out.
+          CURLcode result = message->data.result;
+          if (!repeat(&transfers[i], result)) finish(&transfers[i], result);
           break;
         }
       }
+    }
+    // What has come of each body goes now, so that a page sees a body as it arrives.
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+      if (transfers[i].used && transfers[i].replied && transfers[i].pending.length > 0) send_chunk(&transfers[i], false, NULL, NULL);
     }
     struct curl_waitfd standard_input = {.fd = 0, .events = CURL_WAIT_POLLIN};
     int ready = 0;

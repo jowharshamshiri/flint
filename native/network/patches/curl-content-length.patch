@@ -1,0 +1,163 @@
+Content-Length as the Fetch Standard reads it ("extract a length"), for the network helper's curl.
+
+Every value of every Content-Length header has to be the same text, so that 030 and 30 differ, or the response is a
+network error. A value that is empty or not all digits gives no length: the body runs to the close of the connection, which is
+not used again. curl compares the values as numbers, and fails a response whose value is no number.
+
+--- a/lib/request.h
++++ b/lib/request.h
+@@ -137,6 +137,8 @@
+   BIT(download_done); /* set to TRUE when download is complete */
+   BIT(eos_written);   /* iff EOS has been written to client */
+   BIT(eos_read);      /* iff EOS has been read from the client */
++  char *length_value; /* flint: the Content-Length value that the response's
++                         others have to be the same text as */
+   BIT(eos_sent);      /* iff EOS has been sent to the server */
+   BIT(rewind_read);   /* iff reader needs rewind at next start */
+   BIT(upload_done);   /* set to TRUE when all request data has been sent */
+--- a/lib/request.c
++++ b/lib/request.c
+@@ -64,6 +64,7 @@
+   req->httpversion = 0;
+   req->sendbuf_hds_len = 0;
+ 
++  curlx_safefree(req->length_value);
+   curlx_safefree(req->hd_auth);
+ #ifndef CURL_DISABLE_PROXY
+   curlx_safefree(req->hd_proxy_auth);
+@@ -113,6 +114,7 @@
+ {
+   struct curltime t0 = { 0, 0 };
+ 
++  curlx_safefree(req->length_value);
+   curlx_safefree(req->newurl);
+   curlx_safefree(req->hd_auth);
+ #ifndef CURL_DISABLE_PROXY
+@@ -173,6 +175,7 @@
+ 
+ void Curl_req_free(struct SingleRequest *req, struct Curl_easy *data)
+ {
++  curlx_safefree(req->length_value);
+   curlx_safefree(req->newurl);
+   curlx_safefree(req->hd_auth);
+ #ifndef CURL_DISABLE_PROXY
+--- a/lib/http.c
++++ b/lib/http.c
+@@ -3078,6 +3078,49 @@
+ }
+ 
+ /*
++ * flint: takes the values of a Content-Length header, split at its commas
++ * outside quotes and without the blanks around them, and fails unless each is
++ * the same text as those before it, in this header and in earlier ones.
++ */
++static CURLcode fetch_length_values(struct Curl_easy *data,
++                                    const char *v, const char *end)
++{
++  struct SingleRequest *k = &data->req;
++  while(end > v && (end[-1] == '\n' || end[-1] == '\r'))
++    end--;
++  while(1) {
++    const char *stop = v;
++    const char *last;
++    bool quoted = FALSE;
++    while(stop < end && (quoted || *stop != ',')) {
++      if(quoted && *stop == '\\' && stop + 1 < end)
++        stop++;
++      else if(*stop == '\"')
++        quoted = !quoted;
++      stop++;
++    }
++    last = stop;
++    while(v < last && ISBLANK(*v))
++      v++;
++    while(last > v && ISBLANK(last[-1]))
++      last--;
++    if(!k->length_value) {
++      k->length_value = curlx_memdup0(v, last - v);
++      if(!k->length_value)
++        return CURLE_OUT_OF_MEMORY;
++    }
++    else if(strlen(k->length_value) != (size_t)(last - v) ||
++            memcmp(k->length_value, v, last - v)) {
++      failf(data, "Different Content-Length: values");
++      return CURLE_WEIRD_SERVER_REPLY;
++    }
++    if(stop >= end)
++      return CURLE_OK;
++    v = stop + 1;
++  }
++}
++
++/*
+  * http_header_c() parses a single response header starting with C.
+  */
+ static CURLcode http_header_c(struct Curl_easy *data,
+@@ -3095,42 +3138,32 @@
+   v = (!k->http_bodyless && !data->set.ignorecl && !k->ignore_cl) ?
+     HD_VAL(hd, hdlen, "Content-Length:") : NULL;
+   if(v) {
+-    do {
+-      curl_off_t contentlength;
+-      int offt = curlx_str_numblanks(&v, &contentlength);
+-
+-      if(offt == STRE_OVERFLOW) {
+-        /* out of range */
+-        if(data->set.max_filesize) {
+-          failf(data, "Maximum file size exceeded");
+-          return CURLE_FILESIZE_EXCEEDED;
+-        }
+-        streamclose(conn);
+-        infof(data, "Overflow Content-Length: value");
+-        return CURLE_OK;
+-      }
+-      else {
+-        if((offt == STRE_OK) &&
+-           ((k->size == -1) || /* not set to something before */
+-            (k->size == contentlength))) { /* or the same value */
+-
+-          k->size = contentlength;
+-          curlx_str_passblanks(&v);
+-
+-          /* on a comma, loop and get the next instead */
+-          if(!curlx_str_single(&v, ','))
+-            continue;
+-
+-          if(!curlx_str_newline(&v)) {
+-            k->maxdownload = k->size;
+-            return CURLE_OK;
+-          }
+-        }
+-        /* negative, different value or rubbish - bad HTTP */
+-        failf(data, "Invalid Content-Length: value");
+-        return CURLE_WEIRD_SERVER_REPLY;
++    /* flint: the Fetch Standard's "extract a length" */
++    CURLcode result = fetch_length_values(data, v, hd + hdlen);
++    const char *digits = k->length_value;
++    curl_off_t contentlength;
++    if(result)
++      return result;
++    if(!digits[0] || digits[strspn(digits, "0123456789")]) {
++      /* no length: the body runs to the close, which streamclose() has the
++         connection do rather than be used again */
++      k->size = k->maxdownload = -1;
++      streamclose(conn);
++      infof(data, "No length in Content-Length: value");
++      return CURLE_OK;
++    }
++    if(curlx_str_number(&digits, &contentlength, CURL_OFF_T_MAX)) {
++      /* out of range */
++      if(data->set.max_filesize) {
++        failf(data, "Maximum file size exceeded");
++        return CURLE_FILESIZE_EXCEEDED;
+       }
+-    } while(1);
++      streamclose(conn);
++      infof(data, "Overflow Content-Length: value");
++      return CURLE_OK;
++    }
++    k->size = k->maxdownload = contentlength;
++    return CURLE_OK;
+   }
+   v = (!k->http_bodyless && CURL_EASY_STR(data, STRING_ENCODING)) ?
+     HD_VAL(hd, hdlen, "Content-Encoding:") : NULL;

@@ -11,7 +11,7 @@ Serves, on loopback ports that it picks, four servers that share one set of rout
 
 Once all listen, it prints {"https": PORT, "https6": PORT, "wrongHost": PORT, "untrusted": PORT, "http": PORT} as
 one line on standard output. Every request it receives is appended to LOG as one JSON line: the server, method,
-path, headers and body (base64), so that a test can show what flint sent, and what it never sent. It ends when its
+path, headers, body (base64) and the port it came from, so that a test can show what flint sent, and what it never sent. It ends when its
 standard input does.
 
 Routes:
@@ -20,11 +20,22 @@ Routes:
     /redirect/N              302 to /redirect/N-1, and /redirect/0 is 200 "landed"
     /to?location=L&status=S  status S (302 if absent) with Location L
     /gzip                    200, a gzip body that decodes to GZIP_TEXT
+    /coded/KIND              200, a body whose Content-Encoding is br, or gzip and br, with "not decoded"; or gzip with bytes
+                             that are none (bad-gzip) or that end early (cut-gzip)
     /chunked                 200, chunked, CHUNKED_TEXT in several chunks
     /cookies?set=H&set=H...  200, a Set-Cookie header for each H
     /echo                    200, application/json: the method, path, headers and body (base64) it got
     /big?size=N              200, N bytes of "x"
+    /reason                  200 with the reason phrase "Fine Indeed"
+    /stray                   304 with a body, which HTTP forbids: its bytes stay on the connection, kept open
+    /raw/KIND                bytes as they are, the connection then closed: 200 "to the close" with a Content-Length of letters,
+                             of -1 or of none (letters, negative, empty), of 12 twice (twice), of 12 and 012 (differ); or a head that a
+                             lone CR ends, with more after it (lone-cr) or not (last-cr), or that the close ends, after a line (unended) or inside one (cut)
     /drop                    no response: the connection closes once the request is read
+    /closing/KIND            200, text/plain CLOSING_TEXT, the connection then closed: over TLS uncleanly (no
+                             close_notify) for KIND length (a whole Content-Length), chunked (the terminal chunk),
+                             short (a Content-Length of twice the bytes sent) and delimited (neither, the body
+                             ended by the close); cleanly (close_notify first) for clean-delimited (neither)
 """
 
 import base64
@@ -35,10 +46,12 @@ import socket
 import ssl
 import sys
 import threading
+import time
 import urllib.parse
 
 GZIP_TEXT = b"<!doctype html><p>" + b"compressed " * 400 + b"</p>"
 CHUNKED_TEXT = b"".join(b"chunk %d;" % n for n in range(200))
+CLOSING_TEXT = b"closing " * 64
 
 log_lock = threading.Lock()
 
@@ -58,6 +71,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "path": self.path,
             "headers": [[name, value] for name, value in self.headers.items()],
             "body": base64.b64encode(body).decode("ascii"),
+            "from": self.client_address[1],
         }
         with log_lock, open(self.server.log, "a", encoding="utf-8") as log:
             log.write(json.dumps(entry) + "\n")
@@ -93,6 +107,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(status, b"", [("Location", query["location"][0])])
         elif path == "/gzip":
             self.send(200, gzip.compress(GZIP_TEXT), [("Content-Type", "text/html"), ("Content-Encoding", "gzip")])
+        elif path.startswith("/coded/"):
+            kind = path[len("/coded/"):]
+            coding = {"br": "br", "gzip-br": "gzip, br"}.get(kind, "gzip")
+            body = {"bad-gzip": b"\x1f\x8bnothing", "cut-gzip": gzip.compress(GZIP_TEXT)[:40]}.get(kind, b"not decoded")
+            self.send(200, body, [("Content-Type", "text/plain"), ("Content-Encoding", coding)])
         elif path == "/chunked":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -112,14 +131,70 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "body": base64.b64encode(body).decode("ascii"),
             }
             self.send(200, json.dumps(answer).encode("utf-8"), [("Content-Type", "application/json")])
+        elif path == "/reason":
+            self.send_response(200, "Fine Indeed")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/stray":
+            self.send_response(304)
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(0.05)
+            self.wfile.write(b"stray")
+        elif path.startswith("/raw/"):
+            length = {"letters": "letters", "negative": "-1", "empty": "", "twice": "12, 12", "differ": "12, 012"}
+            kind = path[len("/raw/"):]
+            head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            if kind in length:
+                self.wfile.write(head + f"Content-Length: {length[kind]}\r\n\r\nto the close".encode("ascii"))
+            else:
+                self.wfile.write(head + {"lone-cr": b"\rto the close", "last-cr": b"\r", "unended": b"X: 1\r\n", "cut": b"X: 1"}[kind])
+            self.close_connection = True
+            if isinstance(self.connection, ssl.SSLSocket):
+                # TLS says that this is the end (close_notify), so that only the head's own end is missing.
+                self.wfile.flush()
+                self.connection.settimeout(5)
+                self.connection.unwrap()
         elif path == "/drop":
             self.close_connection = True
+        elif path.startswith("/closing/"):
+            self.closing(path[len("/closing/"):])
         elif path == "/big":
             self.send(200, b"x" * int(query["size"][0]), [("Content-Type", "text/plain")])
         else:
             self.send(404, b"no such route", [("Content-Type", "text/plain")])
 
-    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = handle_any
+    def closing(self, kind):
+        """A response that ends with the connection's close: RFC 9112 §9.8's cases of a TLS close."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        if kind == "length":
+            self.send_header("Content-Length", str(len(CLOSING_TEXT)))
+        elif kind == "short":
+            self.send_header("Content-Length", str(2 * len(CLOSING_TEXT)))
+        elif kind == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+        elif kind not in ("delimited", "clean-delimited"):
+            raise ValueError("no such closing kind: " + kind)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if kind == "chunked":
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(CLOSING_TEXT), CLOSING_TEXT))
+        else:
+            self.wfile.write(CLOSING_TEXT)
+        self.wfile.flush()
+        self.close_connection = True
+        if isinstance(self.connection, ssl.SSLSocket):
+            if kind == "clean-delimited":
+                self.connection.unwrap()
+            # An SSLSocket's shutdown drops its TLS state without a closure alert: the close is unclean.
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def __getattr__(self, name):
+        # Every method is served alike, whatever its name: the request line's method selects `do_` + it.
+        if name.startswith("do_"):
+            return self.handle_any
+        raise AttributeError(name)
 
 
 class Server(http.server.ThreadingHTTPServer):

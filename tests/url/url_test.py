@@ -1,11 +1,13 @@
-"""Compares the policy crate's URL parser with WPT's url/resources/urltestdata.json (docs/specification.md F01, T01).
+"""Compares the policy crate's URL parser with WPT's url/resources/urltestdata.json, and the URL API's setters with
+setters_tests.json (docs/specification.md F01, F07, T01).
 
-    url_test.py RUNNER URLTESTDATA [HOSTDATA...]
+    url_test.py RUNNER URLTESTDATA SETTERSDATA [HOSTDATA...]
 
 RUNNER is tests/url's url_cases; every case of URLTESTDATA goes to it, and each answer is checked against what the
 case expects: failure, or the URL's href, origin and the URL API's getters, which the URL standard defines from
 the URL record. Each HOSTDATA (toascii.json, IdnaTestV2.json) gives hosts, checked as WPT's harnesses check them.
-Every case is checked and every mismatch printed; the test fails if any case does.
+Each case of SETTERSDATA sets one component of its URL to a new value and is checked against
+the getters it expects. Every case is checked and every mismatch printed; the test fails if any case does.
 """
 
 import json
@@ -24,6 +26,11 @@ def frame(body):
 
 
 def case_frame(case):
+    if "setter" in case:
+        href = scalar_values(case["href"])
+        name = case["setter"].encode("ascii")
+        return frame(b"\x02" + struct.pack(">I", len(href)) + href + struct.pack(">I", len(name)) + name
+                     + scalar_values(case["new_value"]))
     data = scalar_values(case["input"])
     base = case.get("base")
     if base is None:
@@ -93,10 +100,28 @@ def host_cases(path):
     return cases
 
 
+def setter_cases(path):
+    """WPT's setters_tests.json: for each setter, its cases, each with the URL, the new value and the getters it
+    expects, as url/url-setters.any.js runs them."""
+    with open(path, encoding="utf-8") as data:
+        groups = json.load(data)
+    cases = []
+    for setter, entries in groups.items():
+        if setter == "comment":
+            continue
+        for entry in entries:
+            case = {"setter": setter, "href": entry["href"], "new_value": entry["new_value"]}
+            case.update(entry["expected"])
+            case["input"] = f"{entry['href']} with {setter} = {entry['new_value']!r}"
+            cases.append(case)
+    return cases
+
+
 def main():
-    runner, data_path, host_paths = sys.argv[1], sys.argv[2], sys.argv[3:]
+    runner, data_path, setters_path, host_paths = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     with open(data_path, encoding="utf-8") as data:
         cases = [case for case in json.load(data) if isinstance(case, dict)]
+    cases.extend(setter_cases(setters_path))
     for path in host_paths:
         cases.extend(host_cases(path))
     stdin = b"".join(case_frame(case) for case in cases)
