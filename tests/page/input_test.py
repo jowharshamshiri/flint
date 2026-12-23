@@ -88,8 +88,8 @@ def pointing(page):
     check(page.click("#a") == {}, "click answers an empty object")
     page.same("() => seen", ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove", "pointerdown", "mousedown",
                              "focus", "focusin", "pointerup", "mouseup", "click"], "its events come in their order")
-    page.same("() => [last.constructor.name, last.isTrusted, last.detail, last.clientX, last.clientY, last.button, last.buttons, last.pointerType, "
-              "last.view === window, last.composed, last.target.id]", ["PointerEvent", True, 1, 60, 25, 0, 0, "mouse", True, True, "inner"],
+    page.same("() => [last.constructor.name, last.isTrusted, last.detail, last.clientX, last.clientY, last.button, last.buttons, last.which, last.pointerType, "
+              "last.view === window, last.composed, last.target.id]", ["PointerEvent", True, 1, 60, 25, 0, 0, 1, "mouse", True, True, "inner"],
               "a click is a trusted pointer event at the element's center")
     page.same("() => [document.activeElement.id, $('a').matches(':hover'), $('a').matches(':focus'), $('a').matches(':focus-visible'), "
               "getComputedStyle($('a')).color, $('a').offsetWidth]", ["a", True, True, False, "rgb(255, 0, 0)", 120],
@@ -125,13 +125,13 @@ def keys(page):
     page.same("() => [document.activeElement.id, getComputedStyle($('link')).color]", ["link", "rgb(1, 2, 3)"],
               "Shift+Tab goes back, and a focus from the keyboard is shown")
     page.run("() => { window.keys = []; for (const t of ['keydown', 'keypress', 'keyup']) document.addEventListener(t, "
-             "e => { keys.push([t, e.key, e.code, e.keyCode, e.target.id]); if (window.stop) e.preventDefault(); }); window.stop = 1; }")
+             "e => { keys.push([t, e.key, e.code, e.keyCode, e.which, e.target.id]); if (window.stop) e.preventDefault(); }); window.stop = 1; }")
     flint.ask("key", key="Enter")
-    page.same("() => keys", [["keydown", "Enter", "Enter", 13, "link"], ["keyup", "Enter", "Enter", 13, "link"]], "a canceled key does nothing")
+    page.same("() => keys", [["keydown", "Enter", "Enter", 13, 13, "link"], ["keyup", "Enter", "Enter", 13, 13, "link"]], "a canceled key does nothing")
     check(page.url() == "/", "and the page stays")
     page.run("() => { window.stop = 0; $('a').blur(); $('link').blur(); keys.length = 0; scrollTo(0, 0); }")
     flint.ask("key", key="ArrowDown")
-    page.same("() => [scrollY, keys[0]]", [40, ["keydown", "ArrowDown", "ArrowDown", 40, ""]], "an arrow scrolls the page")
+    page.same("() => [scrollY, keys[0]]", [40, ["keydown", "ArrowDown", "ArrowDown", 40, 40, ""]], "an arrow scrolls the page")
     flint.ask("key", key="End")
     page.same("() => scrollY > 2000", True, "and End goes to its end")
     page.run("() => $('link').focus()")
