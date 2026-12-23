@@ -15,6 +15,7 @@ use crate::events::fire;
 use crate::exception;
 use crate::frames;
 use crate::fetch::{Kind as ResponseKind, Referrer, Request, Response};
+use crate::headers::{List, extract_mime_type};
 use crate::interfaces::*;
 use crate::loading;
 use crate::modules::{self, Origins};
@@ -60,8 +61,10 @@ pub enum Readiness {
 /// How far the document's load has come.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    /// No bytes were given yet.
+    /// There is no document to load.
     Empty,
+    /// The first bytes are held, until they tell what the document is and its encoding.
+    Held,
     Parsing,
     /// Parsing stopped: the scripts that waited for it run.
     Deferred,
@@ -131,10 +134,22 @@ pub struct Scripting {
     certain: bool,
     /// The encoding of a document that Flint does not decode: it is not parsed (F03).
     refused: Option<&'static [u8]>,
-    /// What the document is, and the bytes of one that is made once all of them are here.
+    /// What the document is, once that is known.
     kind: loading::Kind,
+    /// The headers of its response, its first bytes, and until when they are held at most, in microseconds of the page's time.
+    headers: List,
     held: Vec<u8>,
+    until: u64,
+    /// All of its bytes were given.
+    ended: bool,
+    /// Script stopped the load before they were.
+    stopped: bool,
 }
+
+/// How many of a document's first bytes are looked through for its encoding before any of it is parsed, and how long they are waited
+/// for, in microseconds (HTML §13.2.3.2: "authors [..] within the first 1024 bytes", "500ms").
+const PRESCAN_BYTES: usize = 1024;
+const PRESCAN_TIME: u64 = 500_000;
 
 impl Scripting {
     pub fn new() -> Scripting {
@@ -158,7 +173,11 @@ impl Scripting {
             certain: false,
             refused: None,
             kind: loading::Kind::Html,
+            headers: List::new(),
             held: Vec::new(),
+            until: 0,
+            ended: false,
+            stopped: false,
         }
     }
 
@@ -195,6 +214,27 @@ impl Scripting {
         self.refused
     }
 
+    /// Until when the first bytes of the document are held, if they are.
+    pub fn held_until(&self) -> Option<u64> {
+        if self.stage == Stage::Held { Some(self.until) } else { None }
+    }
+
+    /// Whether script stopped the load before all of the document had come: once for each.
+    pub fn take_stopped(&mut self) -> bool {
+        std::mem::replace(&mut self.stopped, false)
+    }
+
+    /// Whether the first bytes, `held`, tell what the document is and its encoding: a byte order mark is of three, and what no header
+    /// says is in the first 1,024, or for the type in 1,445.
+    fn knows_enough(&self) -> bool {
+        if self.ended {
+            return true;
+        }
+        let Some(mime) = extract_mime_type(&self.headers) else { return self.held.len() >= loading::HEADER_BYTES };
+        let is_told = mime.essence() != b"text/html" || encoding::declared(self.headers.get(b"Content-Type").as_deref(), b"") != Declared::Tentative;
+        self.held.len() >= if is_told { 3 } else { PRESCAN_BYTES }
+    }
+
     fn is_ready(&self, number: u64) -> bool {
         match self.scripts.get(&number) {
             Some(pending) => !matches!(pending.content, Content::Loading),
@@ -205,71 +245,122 @@ impl Scripting {
 
 // ---- The host's side
 
-/// Says what the entered document is, by its response: a `kind` that is shown and not XML, with its Content-Type and the first bytes of
-/// its body, which may say its encoding. This comes before any `feed`; a document in an encoding other than UTF-8 is refused
-/// (`Scripting::refused`).
-pub fn open(host: &mut Window, kind: loading::Kind, content_type: Option<&[u8]>, start: &[u8]) {
-    host.page.scripting.kind = kind;
-    if kind == loading::Kind::Image {
-        return;
-    }
-    match encoding::declared(content_type, start) {
-        Declared::Certain => host.page.scripting.certain = true,
-        Declared::Tentative => {}
-        Declared::Unsupported(name) => host.page.scripting.refused = Some(name),
-    }
+/// Begins the load of the entered document, by the headers of its response; its bytes come by `feed`. One that Flint does not show, or
+/// that is in an encoding other than UTF-8, is refused before any of it is parsed (`Scripting::refused`), but for what a `meta` element
+/// past its first 1,024 bytes, or half a second, says of its encoding.
+#[unconfined]
+pub fn open(agent: &mut Agent<Window>, headers: List) -> Completion<()> {
+    let until = agent.host.elapsed()?.saturating_add(PRESCAN_TIME);
+    let scripting = &mut agent.host.page.scripting;
+    scripting.stage = Stage::Held;
+    scripting.readiness = Readiness::Loading;
+    scripting.headers = headers;
+    scripting.until = until;
+    agent.host.nodes.parsing();
+    Ok(())
 }
 
-/// Gives the entered document more of its bytes.
+/// Gives the entered document more of its bytes, in pieces cut anywhere.
 #[unconfined]
 pub fn feed(agent: &mut Agent<Window>, bytes: &[u8]) -> Completion<()> {
-    let document = agent.host.page.document;
-    let scripted = agent.host.page.scripted;
     let scripting = &mut agent.host.page.scripting;
-    if scripting.refused.is_some() {
-        return Ok(());
-    }
-    if scripting.stage == Stage::Empty {
-        scripting.stage = Stage::Parsing;
-        scripting.readiness = Readiness::Loading;
-        agent.host.nodes.parsing();
-        let scripting = &mut agent.host.page.scripting;
-        if scripting.kind == loading::Kind::Html {
-            let mut parser = Parser::for_document(document, scripted);
-            parser.pause_for_scripts();
-            scripting.parser = Some(parser);
-        }
-    }
-    let scripting = &mut agent.host.page.scripting;
-    if scripting.kind != loading::Kind::Html {
-        if scripting.kind == loading::Kind::Text {
-            scripting.held.extend_from_slice(bytes);
-        }
-        return Ok(());
+    if scripting.stage == Stage::Held {
+        scripting.held.extend_from_slice(bytes);
+        return if scripting.knows_enough() { begin(agent) } else { Ok(()) };
     }
     if let Some(parser) = &mut scripting.parser {
         parser.feed(bytes);
+        return parse_later(agent);
     }
-    parse_later(agent)
+    Ok(())
 }
 
 /// Says that the entered document's bytes have ended.
 #[unconfined]
 pub fn end(agent: &mut Agent<Window>) -> Completion<()> {
-    feed(agent, b"")?;
     let scripting = &mut agent.host.page.scripting;
-    let kind = scripting.kind;
-    if kind != loading::Kind::Html && scripting.refused.is_none() {
-        let held = std::mem::replace(&mut scripting.held, Vec::new());
-        let url = agent.host.page.url.clone();
-        done!(agent, agent.host.nodes.parsed());
-        loading::build(agent, kind, &url, &held)?;
-        return given_whole(agent);
+    scripting.ended = true;
+    if scripting.stage == Stage::Held {
+        return begin(agent);
     }
-    if let Some(parser) = &mut agent.host.page.scripting.parser {
+    finish(agent)
+}
+
+/// Has the parser know that no more comes, or makes the tree of an image's document.
+#[unconfined]
+fn finish(agent: &mut Agent<Window>) -> Completion<()> {
+    let scripting = &mut agent.host.page.scripting;
+    if let Some(parser) = &mut scripting.parser {
         parser.end();
+        return parse_later(agent);
     }
-    Ok(())
+    if scripting.stage != Stage::Parsing || scripting.kind != loading::Kind::Image {
+        return Ok(());
+    }
+    let url = agent.host.page.url.clone();
+    done!(agent, agent.host.nodes.parsed());
+    loading::show_image(agent, &url)?;
+    given_whole(agent)
+}
+
+/// Begins to parse the entered document, whose first bytes are held: they tell what it is, or there are to be no more in time.
+#[unconfined]
+pub fn begin(agent: &mut Agent<Window>) -> Completion<()> {
+    let document = agent.host.page.document;
+    let scripted = agent.host.page.scripted;
+    let scripting = &mut agent.host.page.scripting;
+    let held = std::mem::replace(&mut scripting.held, Vec::new());
+    let headers = std::mem::replace(&mut scripting.headers, List::new());
+    scripting.stage = Stage::Parsing;
+    let (kind, essence) = loading::kind_of(&headers, &held);
+    let is_framed = agent.host.page.around.is_some();
+    // A frame has no download: what has no document of its own is its text.
+    let kind = if is_framed && (kind == loading::Kind::Other || kind == loading::Kind::Xml) { loading::Kind::Text } else { kind };
+    if kind == loading::Kind::Other || kind == loading::Kind::Xml {
+        return refuse(agent, b"no document that Flint shows");
+    }
+    done!(agent, agent.host.nodes.dom.document_data_mut(document)).content_type = essence;
+    agent.host.page.scripting.kind = kind;
+    let mut certain = true;
+    if kind != loading::Kind::Image {
+        match encoding::declared(headers.get(b"Content-Type").as_deref(), &held) {
+            Declared::Certain => {}
+            Declared::Tentative => certain = false,
+            Declared::Unsupported(name) => return refuse(agent, name),
+        }
+    }
+    if !certain && kind == loading::Kind::Html {
+        let label = encoding::prescan(held.get(..held.len().min(PRESCAN_BYTES)).unwrap_or(b"")).unwrap_or(Vec::new());
+        if let Some(name) = encoding::refused(&label) {
+            return refuse(agent, name);
+        }
+    }
+    let scripting = &mut agent.host.page.scripting;
+    scripting.certain = certain;
+    let text = if kind == loading::Kind::Text { held.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&held) } else { &held };
+    if kind != loading::Kind::Image {
+        let mut parser = if kind == loading::Kind::Text { Parser::for_text(document) } else { Parser::for_document(document, scripted) };
+        parser.pause_for_scripts();
+        parser.feed(text);
+        scripting.parser = Some(parser);
+        parse_later(agent)?;
+    }
+    if agent.host.page.scripting.ended { finish(agent) } else { Ok(()) }
+}
+
+/// The entered document is none that Flint shows, for `why`: its host gives its user this in its place, and a frame shows an empty one.
+#[unconfined]
+fn refuse(agent: &mut Agent<Window>, why: &'static [u8]) -> Completion<()> {
+    done!(agent, agent.host.nodes.parsed());
+    agent.host.page.scripting.stage = Stage::Loaded;
+    agent.host.page.scripting.refused = Some(why);
+    if agent.host.page.around.is_none() {
+        return Ok(());
+    }
+    agent.host.log_error(b"A frame's document is in an encoding that is not UTF-8");
+    let document = agent.host.page.document;
+    done!(agent, loading::fill(&mut agent.host.nodes.dom, document));
+    given_whole(agent)
 }
 
 /// Says that the entered document has all of its tree without a parser: its load goes on from there.
@@ -284,7 +375,8 @@ pub fn given_whole(agent: &mut Agent<Window>) -> Completion<()> {
 /// Drops the parser and the scripts of a document that goes away: none of its events fires (§7.4.6 "abort a document").
 #[unconfined]
 pub fn abandon(agent: &mut Agent<Window>) -> Completion<()> {
-    let had = agent.host.page.scripting.parser.is_some();
+    let scripting = &agent.host.page.scripting;
+    let had = scripting.parser.is_some() || scripting.stage == Stage::Held || scripting.stage == Stage::Parsing;
     agent.host.page.scripting = Scripting::new();
     if had {
         done!(agent, agent.host.nodes.parsed());
@@ -324,13 +416,17 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
             load_if_done(agent)
         }
         Stage::Waiting => load(agent, budget),
-        Stage::Empty | Stage::Loaded => Ok(()),
+        Stage::Empty | Stage::Held | Stage::Loaded => Ok(()),
     }
 }
 
 /// Runs the parser until it waits for input or for a script, or stops.
 #[unconfined]
 fn parse(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if agent.host.page.scripting.parser.is_none() {
+        // An image's document is made once its bytes have ended.
+        return Ok(());
+    }
     for _ in 0..MAX_SCRIPTS {
         agent.charge(1)?;
         if let Some(number) = agent.host.page.scripting.blocking {
@@ -473,10 +569,14 @@ fn write_while(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completio
 #[unconfined]
 pub fn halt(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
     crate::net::stop(agent)?;
+    frames::stop_stream(agent)?;
     let scripting = &mut agent.host.page.scripting;
-    if scripting.parser.is_none() {
+    if scripting.stage != Stage::Held && scripting.stage != Stage::Parsing {
         return Ok(());
     }
+    scripting.stopped = !scripting.ended;
+    scripting.ended = true;
+    scripting.held.clear();
     scripting.parser = None;
     scripting.stage = Stage::Loaded;
     scripting.scripts.clear();

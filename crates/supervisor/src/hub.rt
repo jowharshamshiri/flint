@@ -49,8 +49,12 @@ pub enum Who {
 pub struct Awaited {
     id: u64,
     pub reply: Option<Frame>,
+    /// The reply has come.
+    answered: bool,
     /// The bytes of its chunks, at most `max_body`.
     pub body: Vec<u8>,
+    /// How many of them were taken away as they came: the limit is on all.
+    taken: usize,
     max_body: usize,
     /// The code that its stream ended in.
     pub failed: Option<Code>,
@@ -59,7 +63,7 @@ pub struct Awaited {
 
 impl Awaited {
     fn new(id: u64, max_body: usize) -> Awaited {
-        Awaited { id, reply: None, body: Vec::new(), max_body, failed: None, done: false }
+        Awaited { id, reply: None, answered: false, body: Vec::new(), taken: 0, max_body, failed: None, done: false }
     }
 
     /// Takes a frame whose event is this request's.
@@ -67,11 +71,12 @@ impl Awaited {
         match event {
             Event::Reply { id: _, ok: _, streamed } => {
                 self.reply = Some(frame);
+                self.answered = true;
                 self.done = !streamed;
             }
             Event::Chunk { id: _, length: _, eof, failed } => {
                 let Some(bytes) = exchange::chunk_bytes(&frame) else { return Err(Violation::Malformed) };
-                if self.body.len().saturating_add(bytes.len()) > self.max_body {
+                if self.taken.saturating_add(self.body.len()).saturating_add(bytes.len()) > self.max_body {
                     return Err(Violation::Budget);
                 }
                 self.body.extend_from_slice(&bytes);
@@ -149,6 +154,19 @@ pub enum News {
     Navigate { url: Url, replace: bool, form: Option<u64>, post: Option<(Vec<u8>, Vec<u8>)>, policy: Policy },
     Reload,
     Traverse(i32),
+    /// Script stopped the load of the document: the page takes no more of it.
+    Stopped,
+}
+
+/// What has come of a document that comes in pieces.
+#[derive(Drop)]
+pub enum Piece {
+    /// Nothing that was not taken yet.
+    Nothing,
+    /// These bytes, and whether they are the last.
+    Bytes(Vec<u8>, bool),
+    /// It broke off.
+    Failed(Code),
 }
 
 /// The codec helper's jobs that a page may ask for: all but the self-test.
@@ -231,7 +249,7 @@ impl Hub {
             (Side::Network, Side::PageNetwork), (Side::Codec, Side::PageCodec)];
         for (side, other) in sides {
             // A navigation waits for no page that does not read.
-            let held = side != other && self.own.is_none() && self.backlog(other) > MAX_BACKLOG;
+            let held = side != other && !self.awaits_response() && self.backlog(other) > MAX_BACKLOG;
             let Some(port) = self.port(side) else { continue };
             if !held {
                 watched.push((port.reads(), os::POLLIN));
@@ -415,6 +433,9 @@ impl Hub {
         }
         if let Some(at) = object(b"traverse", &[b"delta"]) {
             return Some(News::Traverse(i32::try_from(integer(at, b"delta")?).ok()?));
+        }
+        if object(b"stopped", &[]).is_some() {
+            return Some(News::Stopped);
         }
         object(b"reload", &[])?;
         Some(News::Reload)
@@ -848,6 +869,45 @@ impl Hub {
         }
         self.own = Some(own);
         Ok(None)
+    }
+
+    /// The reply to the supervisor's own request, once: None while it is on its way. What follows it comes by `own_piece`.
+    pub fn own_reply(&mut self) -> Result<Option<Frame>, Broken> {
+        match self.own.as_mut() {
+            Some(own) => Ok(own.reply.take()),
+            None => Err(Broken::Ended),
+        }
+    }
+
+    /// What has come since of the body that follows that reply, at most `most` bytes of it; the request is over with the last.
+    pub fn own_piece(&mut self, most: usize) -> Result<Piece, Broken> {
+        let Some(own) = self.own.as_mut() else { return Err(Broken::Ended) };
+        if let Some(code) = own.failed {
+            self.own = None;
+            return Ok(Piece::Failed(code));
+        }
+        let length = own.body.len().min(most);
+        let is_last = own.done && length == own.body.len();
+        if length == 0 && !is_last {
+            return Ok(Piece::Nothing);
+        }
+        let rest = own.body.split_off(length);
+        let piece = std::mem::replace(&mut own.body, rest);
+        own.taken = own.taken.saturating_add(length);
+        if is_last {
+            self.own = None;
+        }
+        Ok(Piece::Bytes(piece, is_last))
+    }
+
+    /// Whether a navigation waits for its response, or for a name: its document's bytes wait for the page that takes them.
+    fn awaits_response(&self) -> bool {
+        self.own.as_ref().map_or(false, |own| !own.answered)
+    }
+
+    /// Whether all that the supervisor's own request brings is here, or it has none.
+    pub fn is_own_done(&self) -> bool {
+        self.own.as_ref().map_or(true, |own| own.done)
     }
 
     /// Gives up the supervisor's own request: what still comes of it is dropped.

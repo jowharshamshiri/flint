@@ -693,6 +693,8 @@ sealed from GitHub logins (the D-Bus session bus disabled, a `gh` with no login 
 - Encodings: TextDecoder and TextEncoder are UTF-8 only (F03, "Encoding UTF-8 only"); any other label is a
   RangeError. A case whose own page declares another encoding is excluded, as is one whose every subtest needs one; where
   some subtests are UTF-8, the others are set aside.
+  A document whose `meta` names another encoding within its first 1,024 bytes, where HTML has it be, is refused before any of it runs. One
+  that comes later is refused where the parser meets it, and the scripts before it may have run.
 - An enforced policy that names `sandbox`, `require-trusted-types-for` or `trusted-types` refuses the document: these
   directives change what may run and Flint does not implement them (F08).
 - Dynamic markup insertion: `document.write`, `writeln`, `open` and `close` are in the profile, through the HTML

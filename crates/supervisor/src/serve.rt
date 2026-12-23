@@ -21,7 +21,7 @@ use automation::state::{self, Admission, State};
 use automation::wait;
 use crate::broker::{Broker, Failure, Fetched, Trip};
 use crate::child::{Broken, Launcher};
-use crate::hub::{self, Awaited, Hub, News, Who};
+use crate::hub::{self, Awaited, Hub, News, Piece, Who};
 use crate::os::{self, Read};
 use crate::cli::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
 use policy::referrer::{Policy, Source};
@@ -292,11 +292,7 @@ fn open_request(hub: &Hub, fetched: &Fetched, place: &Place) -> Vec<u8> {
     open.number(fetched.status as u64);
     open.raw(b",\"headers\":");
     exchange::push_pairs(&mut open, &fetched.headers);
-    // What a document's first bytes say of its encoding decides before any of it is parsed.
-    open.raw(b",\"start\":\"");
-    let start = if fetched.body.len() < 1024 { fetched.body.len() } else { 1024 };
-    transport::base64::push(&mut open.bytes, &fetched.body[..start]);
-    open.raw(b"\",\"cookies\":[");
+    open.raw(b",\"cookies\":[");
     let mut first = true;
     for cookie in &hub.broker.jar.copy_for(&fetched.url).cookies {
         if !first {
@@ -333,7 +329,7 @@ fn open_request(hub: &Hub, fetched: &Fetched, place: &Place) -> Vec<u8> {
     open.bytes
 }
 
-/// The document of a navigation, on its way to its worker.
+/// The document of a navigation, on its way to its worker: the bytes that are here go to it, and the others as they come.
 #[derive(Drop)]
 struct Delivery {
     generation: u64,
@@ -343,28 +339,27 @@ struct Delivery {
     first: VecDeque<Vec<u8>>,
     /// The worker is to confirm its surface.
     sizing: bool,
-    /// How many of the document's bytes the worker was given; all, once `fed`.
-    given: usize,
+    /// The worker was given the last of the document's bytes.
     fed: bool,
 }
 
-/// The next request that a delivery makes of its worker; None once it has made all.
-fn next_part(delivery: &mut Delivery) -> Option<Vec<u8>> {
-    if let Some(part) = delivery.first.pop_front() {
-        return Some(part);
-    }
-    if delivery.fed {
-        return None;
-    }
-    let (_, rest) = delivery.fetched.body.split_at(delivery.given.min(delivery.fetched.body.len()));
-    let length = if rest.len() < FEED_BYTES { rest.len() } else { FEED_BYTES };
-    delivery.given = delivery.given.saturating_add(length);
-    delivery.fed = length == rest.len();
+/// The request that gives a worker these bytes of its document.
+fn feed_request(bytes: &[u8], is_last: bool) -> Vec<u8> {
     let mut feed: Vec<u8> = Vec::new();
     feed.extend_from_slice(b"{\"feed\":{\"bytes\":\"");
-    transport::base64::push(&mut feed, &rest[..length]);
-    feed.extend_from_slice(if delivery.fed { b"\",\"eof\":true}}" } else { b"\",\"eof\":false}}" });
-    Some(feed)
+    transport::base64::push(&mut feed, bytes);
+    feed.extend_from_slice(if is_last { b"\",\"eof\":true}}" } else { b"\",\"eof\":false}}" });
+    feed
+}
+
+/// Whether a page wants no more of its document while that still comes: it stopped the load, or goes to another that it may go to.
+fn wants_no_more(session: &Session) -> bool {
+    session.hub.news.iter().any(|news| match news {
+        News::Stopped | News::Reload => true,
+        News::Navigate { url, .. } => session.hub.broker.allow.authorize(url).is_ok(),
+        News::Traverse(delta) => session.history.at(*delta).is_some(),
+        _ => false,
+    })
 }
 
 /// A navigation that is under way: its request goes through its redirects while the last page is still there, and then its
@@ -489,7 +484,7 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
     loop {
         let Some(mut travel) = session.travel.take() else { return Ok(true) };
         if os::remaining(travel.deadline) == 0 {
-            return Err(if travel.delivery.is_some() {
+            return Err(if travel.delivery.is_some() && session.hub.is_asked() {
                 lost(session, Who::Worker, Broken::Timeout)
             } else {
                 failed(session, Failure::Broken(Broken::Timeout))
@@ -514,40 +509,64 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
             }
             continue;
         };
-        let Some(answer) = session.hub.answered() else {
-            session.travel = Some(travel);
-            return Ok(false);
-        };
-        match judged(answer) {
-            Asked::Done(answer) => if delivery.sizing {
-                delivery.sizing = false;
-                let confirmed = match &answer.reply {
-                    Some(frame) => reply::size(frame) == Some(size_of(session.viewport)),
-                    None => false,
-                };
-                if !confirmed {
-                    return Err(lost(session, Who::Worker, Broken::Violation(Violation::Malformed)));
-                }
-            },
-            // The document is not one that the page shows: it has failed, as one that was not fetched.
-            Asked::Refused(code, message) => {
-                let fatal = !retire(session, Broken::Refused);
-                return Err(astray(code, &message, fatal));
-            }
-            Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
-        }
-        match next_part(delivery) {
-            Some(part) => {
-                if let Err((who, broken)) = session.hub.begin(&part, 0) {
-                    return Err(lost(session, who, broken));
-                }
+        if session.hub.is_asked() {
+            let Some(answer) = session.hub.answered() else {
                 session.travel = Some(travel);
-            }
-            None => {
-                commit(session, travel.step, travel.target, travel.source, delivery);
-                return Ok(true);
+                return Ok(false);
+            };
+            match judged(answer) {
+                Asked::Done(answer) => if delivery.sizing {
+                    delivery.sizing = false;
+                    let confirmed = match &answer.reply {
+                        Some(frame) => reply::size(frame) == Some(size_of(session.viewport)),
+                        None => false,
+                    };
+                    if !confirmed {
+                        return Err(lost(session, Who::Worker, Broken::Violation(Violation::Malformed)));
+                    }
+                },
+                // The document is not one that the page shows: it has failed, as one that was not fetched.
+                Asked::Refused(code, message) => {
+                    let fatal = !retire(session, Broken::Refused);
+                    return Err(astray(code, &message, fatal));
+                }
+                Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
             }
         }
+        if delivery.fed {
+            commit(session, travel.step, travel.target, travel.source, delivery);
+            return Ok(true);
+        }
+        let part = match delivery.first.pop_front() {
+            Some(part) => part,
+            None => {
+                let piece = if !session.hub.is_own_done() && wants_no_more(session) {
+                    // What it has by now is its document, and the rest is dropped.
+                    session.hub.drop_own();
+                    Piece::Bytes(Vec::new(), true)
+                } else {
+                    match session.hub.own_piece(FEED_BYTES) {
+                        Ok(piece) => piece,
+                        Err(broken) => return Err(failed(session, Failure::Broken(broken))),
+                    }
+                };
+                match piece {
+                    Piece::Nothing => {
+                        session.travel = Some(travel);
+                        return Ok(false);
+                    }
+                    Piece::Bytes(bytes, is_last) => {
+                        delivery.fed = is_last;
+                        feed_request(&bytes, is_last)
+                    }
+                    Piece::Failed(code) => return Err(failed(session, Failure::Failed(code, b"the document did not arrive whole"))),
+                }
+            }
+        };
+        if let Err((who, broken)) = session.hub.begin(&part, 0) {
+            return Err(lost(session, who, broken));
+        }
+        session.travel = Some(travel);
     }
 }
 
@@ -593,7 +612,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
     if let Err((who, broken)) = session.hub.begin(&request::viewport(size_of(session.viewport)), 0) {
         return Err(lost(session, who, broken));
     }
-    Ok(Delivery { generation, fetched, place, first, sizing: true, given: 0, fed: false })
+    Ok(Delivery { generation, fetched, place, first, sizing: true, fed: false })
 }
 
 /// The document that was delivered is the session's.
@@ -647,10 +666,11 @@ fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astr
             session.travel = None;
             Err(failed(session, Failure::Broken(broken)))
         }
-        // The page's own requests fail with it.
+        // The page's own requests fail with it, and so does the rest of its document.
         (Who::Network, true) => {
+            let whole = session.hub.is_own_done();
             session.hub.lose_network();
-            Ok(())
+            if whole { Ok(()) } else { Err(failed(session, Failure::Broken(broken))) }
         }
         (_, true) => Err(lost(session, who, broken)),
         // The page that is left ends sooner.
@@ -717,6 +737,7 @@ fn absorb(session: &mut Session) -> Option<Wanted> {
             News::Navigate { url, replace, form, post, policy } => wanted = Some(Wanted::To(url, replace, form, post, policy)),
             News::Reload => wanted = Some(Wanted::Reload),
             News::Traverse(delta) => wanted = Some(Wanted::Traverse(delta)),
+            News::Stopped => {}
         }
     }
     wanted

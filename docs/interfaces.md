@@ -109,9 +109,21 @@ its time leaves the page and the navigation as they are; one whose page's naviga
 ### Navigation and state
 
 `navigate` takes an absolute URL (`INVALID_REQUEST` otherwise) and fetches it through the network broker
-(`crates/supervisor/src/broker.rt`), following up to 10 redirects. Once all of the document has arrived it goes to a fresh
-worker, a new generation; it is committed, with a history entry and Ready, once the worker has it, and the command is answered once
-the page has loaded as far as `wait` says.
+(`crates/supervisor/src/broker.rt`), following up to 10 redirects. With the head of the document's response the page that is there ends, and
+a fresh worker, a new generation, has the document: its bytes go there in pieces as they come, and are parsed so, its scripts running
+before the rest is here (HTML §7.4.5). The session is Loading meanwhile, and a command waits. The document is committed, with a history
+entry and Ready, once the worker has all of it, and the command is answered once the page has loaded as far as `wait` says. A page that
+stops its load, or goes elsewhere where it may, before all of it is here takes no more of it: the rest is given up, and what came is its
+document.
+
+What refuses a document does so before any of it runs: its type, its policies and an encoding that its header or byte order mark names,
+and one that a `meta` element in its first 1,024 bytes declares, which are waited for, for half a second at most, where nothing else says
+the encoding (HTML §13.2.3.2). A `meta` that comes later refuses it where the parser meets it: the scripts before it have run.
+
+A document may fail after its scripts began to run: its body breaks off (`NETWORK_ERROR`), it passes 16 MiB (`RESOURCE_LIMIT`), or the rest of
+it does not come in time (`TIMEOUT`). The session is Failed then, as after any navigation that fails, with no page and no entry for it in the
+history; its requests are given up. What its scripts stored and the cookies that it set stay in the session, and what it sent was sent.
+
 `load` also waits for the images and fonts that the page's styles use. A document in an encoding other than UTF-8, or whose
 policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. What a document is, its Content-Type says
 (`crates/webapi/src/loading.rt`; its first bytes, by MIME Sniffing's rules, if it has none): HTML goes to the parser; JSON, scripts, style
@@ -396,7 +408,7 @@ actions in order (F03, §6's HTML contract). It builds the tree in a `dom::node:
 | `tree` | `TreeBuilder` (the stack of open elements, the list of active formatting elements, the insertion modes' shared algorithms, the adoption agency), `Mode`, `Tok`, `Flow`; `NESTING` (16), the budget of nested "using the rules for" steps |
 | `modes` | `TreeBuilder::process`: the tree construction dispatcher, every insertion mode and foreign content (SVG, MathML) |
 | `xml` | `parse(dom, content_type, bytes)`: an XML 1.0 file with namespaces, UTF-8, as a document tree, or `Malformed`; comments and processing instructions are left out, of a document type its plain internal entities count, and nothing outside the file is read. For the SVG files that `img` elements show |
-| `parser` | `Parser {for_document, script_created, feed, end, run, run_nested, script_done, can_write, write, close_script_created, is_script_created, is_stopped}`, `Yield {NeedInput, Script, Done}`; `parse_fragment` (the fragment parsing algorithm); `code_points` |
+| `parser` | `Parser {for_document, for_text, script_created, feed, end, run, run_nested, script_done, can_write, write, close_script_created, is_script_created, is_stopped}`, `Yield {NeedInput, Script, Done}`; `parse_fragment` (the fragment parsing algorithm); `code_points` |
 | `markup` | HTML serialization (`serialize_children`, `fragment_serialize`), `inner_html`, `outer_html`, `set_inner_html`, `set_outer_html`, `insert_adjacent_html`, `parse_html_unsafe` |
 | `elements` | `Elements {new, process, run_microtasks, selectedness}`: the steps of select, option and selectedcontent that change the tree, run over the DOM's effects |
 
@@ -556,7 +568,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `details` | `Details`, `changed(agent, element)`, `run_task`, `TOGGLE_TASK`: the toggle event of a `details` element (HTML §4.11.1) |
 | `drawing` | `read(bytes, fragment)`: an SVG file as a `layout::svg::Drawing`: its `use` elements hold copies of what they name, `:target` is what the URL's fragment names, no script runs and nothing is loaded; `size(drawing)`: its natural size, or what the default object size of 300 × 150 gives it |
 | `dynamic` | `Document {xml, throw_counter, ignore_destructive_writes, unload_counter, active_parser_aborted}`; `open -> Open`, `write -> Write`, `close -> Close`, each or a `Refusal` (InvalidStateError, SecurityError), and `text`: dynamic markup insertion's decisions (HTML §8.4) |
-| `encoding` | `Decoder {new(fatal, ignore_bom), decode(bytes, stream) -> Option<Vec<u16>>}`, `encode`, `encode_into(source, capacity) -> (bytes, read)`: TextDecoder and TextEncoder for UTF-8 (Encoding §4.2, §7) |
+| `encoding` | `Decoder {new(fatal, ignore_bom), decode(bytes, stream) -> Option<Vec<u16>>}`, `encode`, `encode_into(source, capacity) -> (bytes, read)`: TextDecoder and TextEncoder for UTF-8 (Encoding §4.2, §7); `declared` and `prescan`: the encoding that a document declares, by its header, its byte order mark and its first bytes (HTML §13.2.3) |
 | `encodings` | `LABELS`: the Encoding Standard's labels, generated |
 | `event_loop` | `EventLoop {new, queue(id, now), set_timer(Handler, timeout, repeat, now), clear_timer, start_timer, finish_timer, request_frame, take_frame, begin_frame, want_frame, next(now) -> Next, trace}`, `Next` (`Task(id)`, `Timer(handle)`, `Frame`, `Wait(until)`, `Idle`), `relative_time(now, origin)`, `MAX_TIMERS` (256), `FRAME`, `RESOLUTION` (100 microseconds): the queued tasks, timers and animation frame callbacks, what became due first running first (HTML §8.1.7, §8.6, §8.11) |
 | `events` | `Events`, `member`, `create_event`, `fire(agent, target, shown, type, interface, (bubbles, cancelable), values, budget) -> bool`, `handler(agent, receiver, place, new)`, `body(dom, document)`, `WINDOW_TARGET`: the Event interfaces and their dictionaries, EventTarget, event handler attributes, and firing an event at a node or at an object of the page's (DOM §2, HTML §8.1.8) |
@@ -574,7 +586,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `importmap` | `parse(units, base) -> Result<ImportMap, Error>`, `empty`, `merge(old, new, resolved)`, `resolve(map, base, specifier, resolved) -> Result<Url, Error>`, `resolve_url_like`, `integrity`, `Resolution`: import maps (HTML §8.1.5.3) |
 | `interfaces` | `INTERFACES`, `MEMBERS`, `FUNCTIONS` and the tables and constants beside them: the page's Web IDL interfaces, which `tables/generate.py` writes from the profile |
 | `json` | `parse(units) -> Option<Document>`, `Document {nodes, node, member}`, `Node {kind, string, keys, children}`: JSON parsed to an Infra value as JSON.parse reads it |
-| `loading` | `Kind {Html, Text, Image, Xml, Other}`; `kind_of(headers, start) -> (Kind, type)`: what a response is shown as (HTML §7.4.5), by its Content-Type or its first bytes (MIME Sniffing §7.1); `build`: the tree of a text or an image document; `fill` |
+| `loading` | `Kind {Html, Text, Image, Xml, Other}`; `kind_of(headers, start) -> (Kind, type)`: what a response is shown as (HTML §7.4.5), by its Content-Type or its first bytes (MIME Sniffing §7.1); `show_image`: the tree of an image's document; `fill` |
 | `line` | `Line {new(requests, replies, generation, hosts), trust(bundle, deadline), start(fetch) -> id, pump(deadline), take(id) -> Option<Ended>, head(id), take_bytes(id), abandon(id), which cancels it, abandon_all, exchange(fetch) -> Ended, has_room, address(name), patience}`, `Ended`, `Failure` (`Timeout`, `Network`, `Refused(code)`), `now_ms`, `PATIENCE` (30 s), `MAX_OPEN` (8): the page's exchanges with the network over a pair of descriptors that its host gives it, in `wire`'s frames with `transport`'s payloads. Several are open at once, and script may wait for one until its deadline (a synchronous XMLHttpRequest). `hosts` are the names the page may reach, each with its subdomains, and their addresses |
 | `markup` | `member(agent, id, node, arguments, budget)`, `parse_unsafe`: querySelector, querySelectorAll, closest and matches over `css`'s selectors, and innerHTML, outerHTML, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe over `html`'s fragment parser (DOM §4.2.6, HTML §8.5) |
 | `mime` | `parse(units) -> Option<MimeType>`, `parse_bytes(bytes)`, `MimeType {kind, subtype, parameters, essence, parameter, serialize, is_javascript, is_json}`, `is_javascript_essence_match`, `is_token`: the MIME Sniffing Standard's MIME types (§4) |
@@ -591,7 +603,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `request` | `Destination`: Fetch's request destinations |
 | `resources` | `Resources {take_decodes -> Vec<Decode>, take_fonts, has_decodes, delays_load, blocks_scripts, ...}`, `appeared`, `connected`, `disconnected`, `attribute_changed`, `children_changed`, `decoded(agent, number, size)`, `arrived`, `run_task`, `ELEMENT_TASK`: what elements load beside scripts (images, style sheets with their imports, fonts, prefetches and preloads) and their events (HTML §4.2.4, §4.8.4) |
 | `script` | `kind(type, language) -> Option<Kind>` (`Classic`, `Module`, `ImportMap`, `SpeculationRules`), `cors_setting(crossorigin) -> CorsSetting`, `classic_request`, `module_credentials`, `placement(Element) -> Placement` (`AsSoonAsPossible`, `InOrder`, `WhenParsingFinished`, `ParsingBlocking`, `BlockedByStyleSheet`, `Immediately`): preparing a script element (HTML §4.12.1.1) |
-| `scripting` | `Scripting`, `Content`, `Readiness`, `open(agent)`, `feed(agent, bytes)`, `end`, `halt`, `prepare`, `arrive`, `changed`, `meta_policy`, `run_task`, `PARSE_TASK`: a document's scripts as its page loads: the parser, when each script runs, document.write, and policies in `meta` elements (HTML §4.12.1, §8.4, §13.2.6) |
+| `scripting` | `Scripting`, `Content`, `Readiness`, `open(agent, headers)`, `feed(agent, bytes)`, `end`: the one way in for the document of the page or of a frame, whole or in pieces cut anywhere; `begin`, `halt`, `prepare`, `arrive`, `changed`, `meta_policy`, `run_task`, `PARSE_TASK`: a document's scripts as its page loads: the parser, when each script runs, document.write, and policies in `meta` elements (HTML §4.12.1, §8.4, §13.2.6) |
 | `sha2` | `digest(Algorithm, data) -> Vec<u8>`, `Algorithm {Sha256, Sha384, Sha512}` and its `length()`: FIPS 180-4's digests, for Subresource Integrity |
 | `sources` | `Written {url, line, column, muted}`, `Shown`, `Sources`, `here(agent)`, `of_error`, `refused`: where the page's scripts were written, which reports and violations show |
 | `srcset` | `parse(units) -> Vec<Candidate>`, `source_size`, `select -> Chosen`, `is_supported_type`: which image an `img` element shows (HTML §4.8.4.3) |

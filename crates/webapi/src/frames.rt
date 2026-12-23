@@ -14,9 +14,10 @@ use crate::crossing;
 use crate::csp::{self, Delivery, Disposition, Inline};
 use crate::events::{self, fire};
 use crate::fetch::{Mode, Referrer, Request, Response};
+use crate::headers::{List, extract_mime_type};
 use crate::history::{self, Navigation, Place, Post};
 use crate::interfaces::{I_EVENT, I_NODE, I_PAGE_TRANSITION_EVENT, PAGE_TRANSITION_EVENT_PERSISTED};
-use crate::loading::{self, Kind, fill};
+use crate::loading::{self, Kind};
 use crate::local::Local;
 use crate::net::{self, Goal};
 use crate::nodes::{self, done};
@@ -42,7 +43,7 @@ use policy::referrer::Policy;
 use policy::url::{self, Url};
 use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
-use transport::exchange::Method;
+use transport::exchange::{Header, Method};
 
 /// The number of the tasks of a document's frames, in the page's event loop.
 pub const FRAME_TASK: u64 = (1 << 63) + 7;
@@ -88,6 +89,8 @@ struct Frame {
     /// the realm of the document that asked.
     navigation: u64,
     fetch: Option<(u32, u64)>,
+    /// The fetch whose response the shown document is, while its body still comes, by that realm too.
+    stream: Option<(u32, u64)>,
     /// The document around it waits for its load.
     busy: bool,
     /// What it shows, and what it goes to, which it shows once that has come.
@@ -139,11 +142,11 @@ pub struct Made {
     referrer_policy: Policy,
     status: u16,
     last_modified: Option<u64>,
-    content_type: Option<Vec<u8>>,
-    /// What it is, and the type that it has.
-    kind: Kind,
-    essence: Vec<u8>,
+    /// The headers that say what it is, and the bytes of it that are here.
+    headers: List,
     body: Vec<u8>,
+    /// More of them come, by the fetch of this number of the document that asked.
+    stream: Option<(u32, u64)>,
     /// Script may not see it: it is another origin's, or no document came.
     hidden: bool,
 }
@@ -612,7 +615,7 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Com
         return Ok(());
     }
     let document = done!(agent, agent.host.nodes.dom.create_document(true, b"text/html"));
-    done!(agent, fill(&mut agent.host.nodes.dom, document));
+    done!(agent, loading::fill(&mut agent.host.nodes.dom, document));
     let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
     let around = agent.host.page.document;
     let base = base_url(agent, around)?;
@@ -628,7 +631,7 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Com
     agent.host.frames.next = number.saturating_add(1);
     let Ok(first) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
     let place = Place { wanted: Wanted { url: first, post: None, text: None, policy: Policy::Empty, replace: true, by_element: true, form: false, blob: None, policies: None }, document: agent.host.frames.new_document(), state: Value::Null };
-    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, busy: false, place, coming: None });
+    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, stream: None, busy: false, place, coming: None });
     process(agent, element, true, budget)
 }
 
@@ -651,6 +654,7 @@ pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> 
     let Some(at) = agent.host.frames.list.iter().position(|frame| frame.element == element) else { return Ok(()) };
     let frame = agent.host.frames.list.remove(at);
     stop_fetch(agent, frame.fetch)?;
+    stop_fetch(agent, frame.stream)?;
     discard(agent, frame.realm, false, budget)?;
     if agent.host.local(frame.parent).is_some() {
         let before = enter(agent, frame.parent)?;
@@ -820,7 +824,6 @@ fn go(agent: &mut Agent<Window>, number: u64, place: Place, budget: u32) -> Comp
             made.policies = policies.clone();
         }
         made.body = units::utf8(source);
-        made.content_type = Some(b"text/html;charset=utf-8".to_vec());
         return later(agent, parent, FrameTask::Show(number, navigation, Box::new(made)));
     }
     if wanted.url.scheme == b"about" {
@@ -978,6 +981,13 @@ pub fn later(agent: &mut Agent<Window>, realm: u32, task: FrameTask) -> Completi
     queued
 }
 
+/// The headers of a document that Flint has the markup of.
+fn utf8_html() -> List {
+    let mut headers = List::new();
+    headers.append(b"Content-Type", b"text/html;charset=utf-8");
+    headers
+}
+
 /// A document of no address of its own, which has the entered one's origin and policies (§7.4.5 "about:blank and about:srcdoc").
 #[unconfined]
 fn local_document(agent: &Agent<Window>, url: Url, base: Url) -> Made {
@@ -993,10 +1003,9 @@ fn local_document(agent: &Agent<Window>, url: Url, base: Url) -> Made {
         referrer_policy: page.referrer_policy,
         status: 200,
         last_modified: None,
-        content_type: None,
-        kind: Kind::Html,
-        essence: b"text/html".to_vec(),
+        headers: utf8_html(),
         body: Vec::new(),
+        stream: None,
         hidden: false,
     }
 }
@@ -1016,10 +1025,9 @@ fn refused(agent: &Agent<Window>, url: &Url) -> Made {
         referrer_policy: agent.host.page.referrer_policy,
         status: 0,
         last_modified: None,
-        content_type: None,
-        kind: Kind::Html,
-        essence: b"text/html".to_vec(),
+        headers: utf8_html(),
         body: Vec::new(),
+        stream: None,
         hidden: true,
     }
 }
@@ -1053,9 +1061,37 @@ pub fn policies_of(headers: &[(Vec<u8>, Vec<u8>)], url: &Url) -> csp::List {
     csp::List { policies: out, self_origin: Origin::of(url), integrity: crate::sri::Policy::of_header(&integrity) }
 }
 
-/// The response of a frame's navigation came, to the document that asked for it.
+/// Whether the response with these headers is shown from its head on, its body coming in pieces.
+pub fn comes_in_pieces(headers: &[Header]) -> bool {
+    let mut given = List::new();
+    for header in headers {
+        given.append(&header.name, &header.value);
+    }
+    match extract_mime_type(&given) {
+        Some(_) => loading::kind_of(&given, b"").0 != Kind::Xml,
+        None => false,
+    }
+}
+
+/// The response of a frame's navigation came, to the document that asked for it: with its body, or its head alone, whose body the fetch
+/// `coming` brings after it.
 #[unconfined]
-pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response: &Response, referrer: Vec<u8>, budget: u32) -> Completion<()> {
+pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response: &Response, coming: Option<u64>, referrer: Vec<u8>, budget: u32)
+    -> Completion<()>
+{
+    let stream = coming.map(|id| (agent.host.page.realm, id));
+    let arrived = arrive_at(agent, number, navigation, response, stream, referrer, budget);
+    // What no document takes is not waited for.
+    if stream.is_some() && agent.host.frames.at(number).map_or(true, |frame| frame.stream != stream) {
+        stop_fetch(agent, stream)?;
+    }
+    arrived
+}
+
+#[unconfined]
+fn arrive_at(agent: &mut Agent<Window>, number: u64, navigation: u64, response: &Response, stream: Option<(u32, u64)>, referrer: Vec<u8>, budget: u32)
+    -> Completion<()>
+{
     let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
     if frame.navigation != navigation {
         return Ok(());
@@ -1078,8 +1114,6 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response
                 refused(agent, url)
             } else {
                 let local = url.scheme == b"blob";
-                let body = response.body.clone().unwrap_or(Vec::new());
-                let (kind, essence) = loading::kind_of(&response.headers, &body);
                 Made {
                     url: url.clone(),
                     origin,
@@ -1091,10 +1125,9 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, navigation: u64, response
                     referrer_policy: if local { agent.host.page.referrer_policy } else { response.headers.referrer_policy() },
                     status: response.status,
                     last_modified: response.headers.get(b"Last-Modified").and_then(|date| transport::cache::http_date(&date)),
-                    content_type: response.headers.get(b"Content-Type"),
-                    kind,
-                    essence,
-                    body,
+                    headers: response.headers.clone(),
+                    body: response.body.clone().unwrap_or(Vec::new()),
+                    stream,
                     hidden: false,
                 }
             }
@@ -1180,7 +1213,6 @@ fn run_script(agent: &mut Agent<Window>, number: u64, navigation: u64, source: &
                     let mut made = local_document(agent, page.url.clone(), base);
                     made.about_base = page.about_base.clone();
                     made.body = units::utf8(&written);
-                    made.content_type = Some(b"text/html;charset=utf-8".to_vec());
                     Ok(Some(made))
                 }
                 Err(abrupt) => Err(abrupt),
@@ -1249,14 +1281,15 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
         Some(frame) if frame.navigation == navigation => (frame.realm, frame.element, frame.parent, frame.proxy, frame.initial),
         _ => return Ok(()),
     };
-    let is_xml = made.kind == Kind::Xml;
+    let (kind, essence) = loading::kind_of(&made.headers, &made.body);
+    let is_xml = !made.hidden && made.stream.is_none() && kind == Kind::Xml;
     let document = if is_xml {
-        match html::xml::parse(&mut agent.host.nodes.dom, &made.essence, &made.body) {
+        match html::xml::parse(&mut agent.host.nodes.dom, &essence, &made.body) {
             Ok(document) => document,
-            Err(_) => done!(agent, agent.host.nodes.dom.create_document(false, &made.essence)),
+            Err(_) => done!(agent, agent.host.nodes.dom.create_document(false, &essence)),
         }
     } else {
-        done!(agent, agent.host.nodes.dom.create_document(true, &made.essence))
+        done!(agent, agent.host.nodes.dom.create_document(true, &essence))
     };
     let reuses = initial && !made.hidden && agent.host.local(old).map_or(false, |local| local.origin.same(&made.origin));
     let realm = if reuses {
@@ -1276,6 +1309,7 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
         Some(frame) => {
             frame.realm = realm;
             frame.initial = false;
+            frame.stream = made.stream;
             frame.coming.take()
         }
         None => None,
@@ -1286,7 +1320,7 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
     }
     agent.host.page.view.changed();
     let before = enter(agent, realm)?;
-    let given = give(agent, &made);
+    let given = if is_xml { scripting::given_whole(agent) } else { give(agent, &made) };
     leave(agent, before)?;
     given
 }
@@ -1294,21 +1328,50 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
 /// Gives the entered document, which has nothing yet, what came for it.
 #[unconfined]
 fn give(agent: &mut Agent<Window>, made: &Made) -> Completion<()> {
-    let document = agent.host.page.document;
-    if made.kind == Kind::Xml {
-        return scripting::given_whole(agent);
-    }
-    // What has no document of its own is shown as text: a frame has no download.
-    let kind = if made.kind == Kind::Other { Kind::Text } else { made.kind };
-    let start = made.body.get(..made.body.len().min(1024)).unwrap_or(b"");
-    scripting::open(&mut agent.host, kind, made.content_type.as_deref(), start);
-    if agent.host.page.scripting.refused().is_some() {
-        agent.host.log_error(b"A frame's document is in an encoding that is not UTF-8");
-        done!(agent, fill(&mut agent.host.nodes.dom, document));
-        return scripting::given_whole(agent);
-    }
+    scripting::open(agent, made.headers.clone())?;
     scripting::feed(agent, &made.body)?;
-    scripting::end(agent)
+    if made.stream.is_some() { Ok(()) } else { scripting::end(agent) }
+}
+
+/// The realm of the document in the frame of this number that the fetch `id` of the entered document's brings the body of.
+fn streamed(agent: &Agent<Window>, number: u64, id: u64) -> Option<u32> {
+    let frame = agent.host.frames.at(number)?;
+    if frame.stream == Some((agent.host.page.realm, id)) { Some(frame.realm) } else { None }
+}
+
+/// More of the body of a frame's document came.
+#[unconfined]
+pub fn bytes_came(agent: &mut Agent<Window>, number: u64, id: u64, bytes: &[u8]) -> Completion<()> {
+    let Some(realm) = streamed(agent, number, id) else { return Ok(()) };
+    let before = enter(agent, realm)?;
+    let fed = scripting::feed(agent, bytes);
+    leave(agent, before)?;
+    fed
+}
+
+/// The body of a frame's document has ended: one that did not come whole is shown as far as it came.
+#[unconfined]
+pub fn body_ended(agent: &mut Agent<Window>, number: u64, id: u64, whole: bool) -> Completion<()> {
+    let Some(realm) = streamed(agent, number, id) else { return Ok(()) };
+    if let Some(frame) = agent.host.frames.at_mut(number) {
+        frame.stream = None;
+    }
+    if !whole {
+        agent.host.log_error(b"A frame's document did not come whole");
+    }
+    let before = enter(agent, realm)?;
+    let ended = scripting::end(agent);
+    leave(agent, before)?;
+    ended
+}
+
+/// Nothing more of the entered document's body is wanted, if it is a frame's.
+#[unconfined]
+pub fn stop_stream(agent: &mut Agent<Window>) -> Completion<()> {
+    let realm = agent.host.page.realm;
+    let Some(frame) = agent.host.frames.list.iter_mut().find(|frame| frame.realm == realm) else { return Ok(()) };
+    let stream = frame.stream.take();
+    stop_fetch(agent, stream)
 }
 
 /// The entered document of a frame has loaded: a task of the one around it says so there.
@@ -1427,6 +1490,7 @@ fn discard(agent: &mut Agent<Window>, realm: u32, tells: bool, budget: u32) -> C
         return Ok(());
     }
     let before = enter(agent, realm)?;
+    stop_stream(agent)?;
     let told = if tells { tell_unload(agent, budget) } else { Ok(()) };
     let went = scripting::abandon(agent).and(drop_children(agent, budget)).and(told);
     agent.host.page.active = false;
