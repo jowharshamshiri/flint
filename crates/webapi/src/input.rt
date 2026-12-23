@@ -3,6 +3,8 @@
 //! Pointer Events).
 
 use crate::events::{self, WINDOW_TARGET};
+use crate::controls;
+use crate::forms::{self, Control, Edit, InputType};
 use crate::geometry;
 use crate::hyperlink;
 use crate::inspect::Refusal;
@@ -20,10 +22,14 @@ use js::number::{divide, to_int32};
 use js::value::{Value, from_i64, from_u32};
 use layout::geom::Rect;
 use layout::tree;
+use std::collections::VecDeque;
 use std::vec::Vec;
 
 /// How far an arrow key scrolls the page, in layout units.
 const LINE: i32 = 40 * 64;
+
+/// The number of the tasks that fire the `select` event of a control, in the page's event loop.
+pub const SELECT_TASK: u64 = (1 << 63) + 6;
 
 /// The pointer that the operator moves (Pointer Events §4.1: a mouse's is always the same).
 const POINTER: u32 = 1;
@@ -40,11 +46,19 @@ pub struct Input {
     clicking: Vec<NodeId>,
     /// The page is to be scrolled to what its URL's fragment names, once its document is parsed.
     pub fragment_due: bool,
+    /// The controls whose `select` event is queued, with their objects, which live until it has fired.
+    selected: VecDeque<(NodeId, Value)>,
 }
 
 impl Input {
     pub fn new() -> Input {
-        Input { focused: None, shown: false, hovered: None, active: None, clicking: Vec::new(), fragment_due: false }
+        Input { focused: None, shown: false, hovered: None, active: None, clicking: Vec::new(), fragment_due: false, selected: VecDeque::new() }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for (_, object) in &self.selected {
+            out.push(*object);
+        }
     }
 
     /// Forgets a node that was released.
@@ -81,12 +95,16 @@ fn indicated(host: &Window) -> Option<NodeId> {
 
 /// The state of the page's elements that selectors ask of.
 pub fn state(host: &Window) -> Attributes {
+    let mut checked = host.forms.known_checked();
+    checked.extend(host.nodes.elements.known_options());
+    checked.sort();
     Attributes {
         hovered: connected(host, host.input.hovered),
         active: connected(host, host.input.active),
         focused: focused(host),
         focus_shown: host.input.shown,
         target: indicated(host),
+        checked,
     }
 }
 
@@ -210,6 +228,8 @@ fn move_focus(agent: &mut Agent<Window>, to: Option<NodeId>, shown: bool, budget
     }
     agent.host.input.focused = None;
     if let Some(from) = from {
+        // A text that the user edited is one that is done with now (HTML §4.10.5.5).
+        forms::commit(agent, from, budget)?;
         focus_event(agent, from, b"blur", false, to, budget)?;
         focus_event(agent, from, b"focusout", true, to, budget)?;
     }
@@ -312,7 +332,7 @@ pub fn activated_by(host: &Window, target: Target, bubbles: bool) -> Option<Node
             Ok(found) => (found.is_html_element(b"a") || found.is_html_element(b"area")) && has_attribute(dom, element, b"href"),
             Err(_) => false,
         };
-        if is_link || summary_for(dom, element).is_some() {
+        if is_link || summary_for(dom, element).is_some() || acts(dom, element) {
             return at;
         }
         if !bubbles {
@@ -323,9 +343,110 @@ pub fn activated_by(host: &Window, target: Target, bubbles: bool) -> Option<Node
     None
 }
 
+/// Whether a click does something to an element that is a control or a label.
+fn acts(dom: &Dom, element: NodeId) -> bool {
+    match forms::control_of(dom, element) {
+        Some(Control::Input(_)) | Some(Control::Button) => true,
+        Some(_) => false,
+        None => match dom.node(element) {
+            Ok(node) => node.is_html_element(b"label"),
+            Err(_) => false,
+        },
+    }
+}
+
+/// A checkbox or radio button as it was before a click changed it.
+#[derive(Drop)]
+pub enum Before {
+    Checkbox { element: NodeId, checked: bool, indeterminate: bool },
+    /// The button, and the one of its group that was checked.
+    Radio { element: NodeId, checked: Option<NodeId> },
+}
+
+/// Changes a checkbox or radio button before the listeners of a click on it run (HTML §4.10.5, "legacy-pre-activation behavior"):
+/// how it was, None for any other element.
+pub fn before_activation(agent: &mut Agent<Window>, element: NodeId) -> Option<Before> {
+    let host = &mut agent.host;
+    if is_disabled(host, element) {
+        return None;
+    }
+    match forms::control_of(&host.nodes.dom, element) {
+        Some(Control::Input(InputType::Checkbox)) => {
+            let checked = forms::is_checked(host, element);
+            let indeterminate = host.forms.is_indeterminate(element);
+            forms::set_checked(host, element, !checked);
+            host.forms.set_indeterminate(element, false);
+            Some(Before::Checkbox { element, checked, indeterminate })
+        }
+        Some(Control::Input(InputType::Radio)) => {
+            let mut checked = if forms::is_checked(host, element) { Some(element) } else { None };
+            for other in forms::group_of(&host.nodes.dom, element) {
+                if forms::is_checked(host, other) {
+                    checked = Some(other);
+                }
+            }
+            forms::set_checked(host, element, true);
+            Some(Before::Radio { element, checked })
+        }
+        _ => None,
+    }
+}
+
+/// Puts a checkbox or radio button back as it was, after a listener canceled the click.
+pub fn undo_activation(agent: &mut Agent<Window>, before: Before) {
+    let host = &mut agent.host;
+    match before {
+        Before::Checkbox { element, checked, indeterminate } => {
+            forms::set_checked(host, element, checked);
+            host.forms.set_indeterminate(element, indeterminate);
+        }
+        Before::Radio { element, checked } => match checked {
+            Some(other) => forms::set_checked(host, other, true),
+            None => forms::set_checked(host, element, false),
+        },
+    }
+}
+
+/// What a control or a label does when a click activates it (HTML §4.10.4, §4.10.5, §4.10.6).
+#[unconfined]
+fn activate_control(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    if is_disabled(&agent.host, element) {
+        return Ok(());
+    }
+    let kind = match forms::control_of(&agent.host.nodes.dom, element) {
+        Some(Control::Input(kind)) => kind,
+        Some(Control::Button) => forms::button_type(&agent.host.nodes.dom, element),
+        _ => {
+            // A label's click is its control's too.
+            let Some(control) = forms::labeled(&agent.host.nodes.dom, element) else { return Ok(()) };
+            if is_disabled(&agent.host, control) {
+                return Ok(());
+            }
+            if is_focusable(&mut agent.host, control) {
+                move_focus(agent, Some(control), false, budget)?;
+            }
+            return click_by_key(agent, control, budget);
+        }
+    };
+    if kind == InputType::Checkbox || kind == InputType::Radio {
+        return forms::tell_changed(agent, element, budget);
+    }
+    let Some(form) = forms::owner_of(&agent.host.nodes.dom, element) else { return Ok(()) };
+    if kind == InputType::Submit || kind == InputType::Image {
+        forms::submit(agent, form, Some(element), false, budget)
+    } else if kind == InputType::Reset {
+        forms::reset(agent, form, budget)
+    } else {
+        Ok(())
+    }
+}
+
 /// What an element does when a click activates it (HTML §4.6.4, §4.11.2).
 #[unconfined]
 pub fn activate(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    if acts(&agent.host.nodes.dom, element) {
+        return activate_control(agent, element, budget);
+    }
     if let Some(details) = summary_for(&agent.host.nodes.dom, element) {
         let open = name::ascii(b"open");
         if has_attribute(&agent.host.nodes.dom, details, b"open") {
@@ -525,7 +646,13 @@ pub fn click(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<()
     let compatible = mouse(agent, pressed, b"pointerdown", down, (true, true), None, budget)?;
     if compatible && mouse(agent, pressed, b"mousedown", down, (false, true), None, budget)? {
         let to = focusable_around(&mut agent.host, pressed);
-        move_focus(agent, to, false, budget)?;
+        // A field that takes text shows its focus however it came (Selectors 4 §9.5).
+        let shows = match to {
+            Some(to) => forms::is_writable(&agent.host, to),
+            None => false,
+        };
+        move_focus(agent, to, shows, budget)?;
+        press_option(agent, pressed, budget)?;
     }
     let released = under(agent, up)?;
     if let Some(released) = released {
@@ -577,6 +704,162 @@ fn key_target(host: &Window) -> Option<NodeId> {
     host.nodes.dom.document_element(host.nodes.document).unwrap_or(None)
 }
 
+/// What a key does in the control that has the focus: false if it does nothing of the control's.
+#[unconfined]
+fn key_in_control(agent: &mut Agent<Window>, element: NodeId, named: &[u8], budget: u32) -> Completion<bool> {
+    let Some(kind) = forms::control_of(&agent.host.nodes.dom, element) else { return Ok(false) };
+    let back = named == b"ArrowLeft" || named == b"ArrowUp" || named == b"Home";
+    let forward = named == b"ArrowRight" || named == b"ArrowDown" || named == b"End";
+    let far = named == b"Home" || named == b"End";
+    let upright = named == b"ArrowUp" || named == b"ArrowDown";
+    if kind.is_text() {
+        let writable = forms::is_writable(&agent.host, element);
+        if named == b"Backspace" || named == b"Delete" {
+            if writable {
+                forms::edit(agent, element, if named == b"Delete" { Edit::Forward } else { Edit::Backward }, &[], budget)?;
+            }
+            return Ok(true);
+        }
+        if named == b"Enter" {
+            if kind == Control::TextArea {
+                if writable {
+                    forms::edit(agent, element, Edit::LineBreak, &[0x0a], budget)?;
+                }
+            } else {
+                forms::commit(agent, element, budget)?;
+                forms::submit_implicitly(agent, element, budget)?;
+            }
+            return Ok(true);
+        }
+        if !back && !forward {
+            return Ok(false);
+        }
+        if upright && kind == Control::Input(InputType::Number) {
+            if writable && controls::step(agent, element, if back { 1 } else { -1 })? {
+                forms::tell_changed(agent, element, budget)?;
+            }
+        } else if upright && kind == Control::TextArea {
+            forms::move_line(&mut agent.host, element, forward);
+        } else {
+            forms::move_caret(&mut agent.host, element, forward, far || upright);
+        }
+        return Ok(true);
+    }
+    if kind == Control::Select && (back || forward) {
+        forms::step_select(agent, element, forward, far, budget)?;
+        return Ok(true);
+    }
+    if kind == Control::Input(InputType::Radio) && (back || forward) && !far {
+        // The arrows go through the buttons of a group.
+        let mut group = forms::group_of(&agent.host.nodes.dom, element);
+        group.push(element);
+        group.sort();
+        let mut enabled: Vec<NodeId> = Vec::new();
+        for button in done!(agent, agent.host.nodes.dom.descendant_elements(agent.host.nodes.document)) {
+            if group.contains(&button) && is_focusable(&mut agent.host, button) {
+                enabled.push(button);
+            }
+        }
+        let count = enabled.len();
+        if let Some(place) = enabled.iter().position(|&button| button == element) {
+            let next = if forward { place.saturating_add(1) % count } else if place == 0 { count - 1 } else { place - 1 };
+            if let Some(&button) = enabled.get(next) {
+                move_focus(agent, Some(button), true, budget)?;
+                click_by_key(agent, button, budget)?;
+            }
+        }
+        return Ok(true);
+    }
+    // Enter in a checkbox or a radio button submits its form.
+    if named == b"Enter" {
+        if let Control::Input(InputType::Checkbox | InputType::Radio) = kind {
+            forms::submit_implicitly(agent, element, budget)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Types text into the control that has the focus (§8.2): the operator's `type`. False if none has it that takes text.
+#[unconfined]
+pub fn type_text(agent: &mut Agent<Window>, given: &[u16]) -> Completion<bool> {
+    let Some(element) = focused(&agent.host) else { return Ok(false) };
+    if !forms::is_writable(&agent.host, element) {
+        return Ok(false);
+    }
+    forms::edit(agent, element, Edit::Insert, given, MAX_ACTIVATIONS)?;
+    Ok(true)
+}
+
+/// Queues the `select` event of a control whose selection script changed (HTML §4.10.20).
+#[unconfined]
+pub fn queue_select(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    for &(waiting, _) in &agent.host.input.selected {
+        if waiting == element {
+            return Ok(());
+        }
+    }
+    let holder = object(agent, element)?;
+    agent.host.input.selected.push_back((element, holder));
+    let now = agent.host.elapsed()?;
+    agent.host.events.queue(SELECT_TASK, now);
+    Ok(())
+}
+
+/// The steps of a `SELECT_TASK`.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let Some((element, holder)) = agent.host.input.selected.pop_front() else { return Ok(()) };
+    agent.roots.push(holder);
+    let fired = events::fire(agent, Target::Node(element), None, b"select", I_EVENT, (true, false), &[], budget);
+    agent.roots.pop();
+    fired?;
+    Ok(())
+}
+
+/// Shows a user that a control is not valid: it has the focus, and is in view.
+#[unconfined]
+pub fn report_at(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    if is_focusable(&mut agent.host, element) {
+        move_focus(agent, Some(element), true, budget)?;
+        geometry::into_view(agent, element, 3, 3)?;
+    }
+    Ok(())
+}
+
+/// Selects the option of a list box that the pointer was pressed on.
+#[unconfined]
+fn press_option(agent: &mut Agent<Window>, pressed: NodeId, budget: u32) -> Completion<()> {
+    for element in path_of(&agent.host.nodes.dom, Some(pressed)).iter().rev() {
+        let is_option = match agent.host.nodes.dom.node(*element) {
+            Ok(node) => node.is_html_element(b"option"),
+            Err(_) => false,
+        };
+        if !is_option {
+            continue;
+        }
+        let select = done!(agent, html::elements::Elements::select_of(&agent.host.nodes.dom, *element));
+        let Some(select) = select else { return Ok(()) };
+        if is_disabled(&agent.host, *element) || is_disabled(&agent.host, select) {
+            return Ok(());
+        }
+        let options = done!(agent, forms::options_of(&mut agent.host, select));
+        let already = options.iter().any(|&(option, selected)| option == *element && selected);
+        let mut others: usize = 0;
+        for &(option, selected) in &options {
+            if selected && option != *element {
+                others = others.saturating_add(1);
+            }
+        }
+        if !already || others > 0 {
+            done!(agent, forms::choose(&mut agent.host, select, &[*element]));
+            forms::tell_changed(agent, select, budget)?;
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
 #[unconfined]
 fn key_event(agent: &mut Agent<Window>, target: NodeId, kind: &[u8], key: (&[u8], u32), shift: bool, budget: u32) -> Completion<bool> {
     let window = agent.global_this();
@@ -623,6 +906,11 @@ pub fn press(agent: &mut Agent<Window>, named: &[u8]) -> Completion<bool> {
 /// What a key does that no listener canceled.
 #[unconfined]
 fn default_of(agent: &mut Agent<Window>, named: &[u8], budget: u32) -> Completion<()> {
+    if let Some(element) = focused(&agent.host) {
+        if key_in_control(agent, element, named, budget)? {
+            return Ok(());
+        }
+    }
     if named == b"Tab" || named == b"Shift+Tab" {
         return tab(agent, named == b"Shift+Tab", budget);
     }
@@ -651,8 +939,9 @@ fn default_of(agent: &mut Agent<Window>, named: &[u8], budget: u32) -> Completio
     geometry::scroll(agent, None, by, true)
 }
 
+/// A click that no pointer made: a key's, a label's or a form's own.
 #[unconfined]
-fn click_by_key(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+pub fn click_by_key(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
     let window = agent.global_this();
     events::fire(agent, Target::Node(element), None, b"click", I_POINTER_EVENT, (true, true), &[(UI_EVENT_VIEW, window)], budget)?;
     Ok(())

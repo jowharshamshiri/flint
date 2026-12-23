@@ -189,6 +189,9 @@ class Tables:
             return
         forwards = _value(m, "PutForwards")
         reflects = (_has(m, "Reflect") or _has(m, "ReflectURL")) and forwards is None
+        # A number that reflects has its own limits and default, which its functions know.
+        if reflects and t["generic"] is None and t["name"] in ("long", "unsigned long"):
+            reflects = False
         if reflects:
             if _has(m, "ReflectURL"):
                 kind = REFLECT_URL

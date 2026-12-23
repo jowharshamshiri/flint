@@ -1,0 +1,1558 @@
+//! Form controls and forms (HTML §4.10): what each control holds beside its attributes, its value and validity, the entries that a form
+//! submits and how it submits them, and the editing of a text control's text. `controls` has the members that script sees.
+
+use crate::body::{self, FormData, Given};
+use crate::csp;
+use crate::events::{self, form_of};
+use crate::files;
+use crate::geometry;
+use crate::history::{self, Post};
+use crate::input;
+use crate::interfaces::*;
+use crate::nodes::{done, object};
+use crate::reflect::base_url;
+use crate::request::Destination;
+use crate::text as units;
+use crate::urlencoded;
+use crate::violations::Resource;
+use crate::window::Window;
+use dom::events::Target;
+use dom::name;
+use dom::node::{Dom, Exception, NodeId};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::regexp::RegExpFn;
+use js::number::{add, divide, less_than, multiply, subtract};
+use js::operators::string_to_number;
+use js::realm::Intrinsic;
+use js::value::{Value, from_i64, is_finite};
+use layout::tree::Mark;
+use policy::url::{self, Url};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The states of an `input` element's `type` that Flint has (docs/specification.md F12); any other is Text, as HTML §4.10.5 says of
+/// one that a user agent does not implement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputType {
+    Hidden,
+    Text,
+    Search,
+    Tel,
+    Url,
+    Email,
+    Password,
+    Number,
+    Checkbox,
+    Radio,
+    Submit,
+    Image,
+    Reset,
+    Button,
+}
+
+const TYPES: [(&[u8], InputType); 14] = [
+    (b"hidden", InputType::Hidden), (b"text", InputType::Text), (b"search", InputType::Search), (b"tel", InputType::Tel), (b"url", InputType::Url),
+    (b"email", InputType::Email), (b"password", InputType::Password), (b"number", InputType::Number), (b"checkbox", InputType::Checkbox),
+    (b"radio", InputType::Radio), (b"submit", InputType::Submit), (b"image", InputType::Image), (b"reset", InputType::Reset),
+    (b"button", InputType::Button),
+];
+
+impl InputType {
+    pub fn name(self) -> &'static [u8] {
+        for &(known, kind) in &TYPES {
+            if kind == self {
+                return known;
+            }
+        }
+        b"text"
+    }
+
+    /// Whether the control shows text that a user edits.
+    pub fn is_text(self) -> bool {
+        match self {
+            InputType::Text | InputType::Search | InputType::Tel | InputType::Url | InputType::Email | InputType::Password | InputType::Number => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_button(self) -> bool {
+        self == InputType::Submit || self == InputType::Reset || self == InputType::Button
+    }
+
+    /// Whether script may ask for its selection (§4.10.5.4).
+    pub fn has_selection(self) -> bool {
+        self.is_text() && self != InputType::Email && self != InputType::Number
+    }
+}
+
+/// Which control an element is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Input(InputType),
+    TextArea,
+    Button,
+    Select,
+    FieldSet,
+}
+
+impl Control {
+    pub fn is_text(self) -> bool {
+        match self {
+            Control::Input(kind) => kind.is_text(),
+            Control::TextArea => true,
+            _ => false,
+        }
+    }
+}
+
+/// What a control holds beside its attributes.
+#[derive(Clone, Drop)]
+struct State {
+    /// Its value once script or the user gave it one (its "dirty value flag").
+    value: Option<Vec<u16>>,
+    /// Its checkedness once script or the user set it.
+    checked: Option<bool>,
+    indeterminate: bool,
+    /// The selection of its text, and 0 for no direction, 1 forward, 2 backward.
+    selection: (usize, usize, u8),
+    /// The message of `setCustomValidity`.
+    custom: Vec<u16>,
+    /// The user edited its value last, whose length then counts (§4.10.18.3, §4.10.18.4).
+    edited: bool,
+    /// Its value when the user began to edit it: a `change` event is due once it is another.
+    before: Option<Vec<u16>>,
+}
+
+impl State {
+    fn new() -> State {
+        State { value: None, checked: None, indeterminate: false, selection: (0, 0, 0), custom: Vec::new(), edited: false, before: None }
+    }
+}
+
+/// The page's form controls.
+#[derive(Drop)]
+pub struct Forms {
+    states: HashMap<NodeId, State>,
+    /// The forms whose entries are being gathered, and those whose `submit` event is being fired (§4.10.22.3).
+    gathering: Vec<NodeId>,
+    firing: Vec<NodeId>,
+}
+
+impl Forms {
+    pub fn new() -> Forms {
+        Forms { states: HashMap::new(), gathering: Vec::new(), firing: Vec::new() }
+    }
+
+    pub fn forget(&mut self, node: NodeId) {
+        self.states.remove(&node);
+    }
+
+    fn state(&mut self, element: NodeId) -> &mut State {
+        self.states.entry(element).or_insert(State::new())
+    }
+
+    /// A clone of a control has what the control holds (§4.10.5, cloning steps).
+    pub fn copy(&mut self, from: NodeId, to: NodeId) {
+        if let Some(state) = self.states.get(&from) {
+            let mut copied = State::new();
+            copied.value = state.value.clone();
+            copied.checked = state.checked;
+            copied.indeterminate = state.indeterminate;
+            self.states.insert(to, copied);
+        }
+    }
+
+    /// The controls whose checkedness script or the user set.
+    pub fn known_checked(&self) -> Vec<(NodeId, bool)> {
+        let mut out: Vec<(NodeId, bool)> = Vec::new();
+        for (element, state) in &self.states {
+            if let Some(checked) = state.checked {
+                out.push((*element, checked));
+            }
+        }
+        out
+    }
+
+    pub fn is_indeterminate(&self, element: NodeId) -> bool {
+        match self.states.get(&element) {
+            Some(state) => state.indeterminate,
+            None => false,
+        }
+    }
+
+    pub fn set_indeterminate(&mut self, element: NodeId, value: bool) {
+        self.state(element).indeterminate = value;
+    }
+
+    pub fn custom(&self, element: NodeId) -> Vec<u16> {
+        match self.states.get(&element) {
+            Some(state) => state.custom.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn set_custom(&mut self, element: NodeId, message: Vec<u16>) {
+        self.state(element).custom = message;
+    }
+}
+
+// ---- What a control is
+
+fn attribute(dom: &Dom, element: NodeId, local: &[u8]) -> Option<Vec<u16>> {
+    dom.attribute_value(element, local).unwrap_or(None)
+}
+
+pub fn has(dom: &Dom, element: NodeId, local: &[u8]) -> bool {
+    attribute(dom, element, local).is_some()
+}
+
+fn is_html(dom: &Dom, element: NodeId, local: &[u8]) -> bool {
+    match dom.node(element) {
+        Ok(node) => node.is_html_element(local),
+        Err(_) => false,
+    }
+}
+
+/// The control that an element is, None if it is none.
+pub fn control_of(dom: &Dom, element: NodeId) -> Option<Control> {
+    if is_html(dom, element, b"input") {
+        let Some(written) = attribute(dom, element, b"type") else { return Some(Control::Input(InputType::Text)) };
+        for &(known, kind) in &TYPES {
+            if name::equal_ignoring_ascii_case(&written, &name::ascii(known)) {
+                return Some(Control::Input(kind));
+            }
+        }
+        return Some(Control::Input(InputType::Text));
+    }
+    if is_html(dom, element, b"textarea") {
+        return Some(Control::TextArea);
+    }
+    if is_html(dom, element, b"button") {
+        return Some(Control::Button);
+    }
+    if is_html(dom, element, b"select") {
+        return Some(Control::Select);
+    }
+    if is_html(dom, element, b"fieldset") { Some(Control::FieldSet) } else { None }
+}
+
+/// What a `button` element does: `submit`, `reset` or `button` (§4.10.6).
+pub fn button_type(dom: &Dom, element: NodeId) -> InputType {
+    let written = attribute(dom, element, b"type").unwrap_or(Vec::new());
+    if name::equal_ignoring_ascii_case(&written, &name::ascii(b"reset")) {
+        InputType::Reset
+    } else if name::equal_ignoring_ascii_case(&written, &name::ascii(b"button")) {
+        InputType::Button
+    } else {
+        InputType::Submit
+    }
+}
+
+/// Whether an element submits its form when it is activated (§4.10.2, "submit button").
+pub fn is_submit(dom: &Dom, element: NodeId) -> bool {
+    match control_of(dom, element) {
+        Some(Control::Input(kind)) => kind == InputType::Submit || kind == InputType::Image,
+        Some(Control::Button) => button_type(dom, element) == InputType::Submit,
+        _ => false,
+    }
+}
+
+/// The form that an element is of: the one that its `form` attribute names, the one that the parser gave it, or the one around it
+/// (§4.10.17.3).
+pub fn owner_of(dom: &Dom, element: NodeId) -> Option<NodeId> {
+    let root = dom.root(element).ok()?;
+    if let Some(named) = attribute(dom, element, b"form") {
+        if dom.is_connected(element) == Ok(true) {
+            let found = dom.get_element_by_id(root, &named).ok()??;
+            return if is_html(dom, found, b"form") { Some(found) } else { None };
+        }
+    }
+    let owner = form_of(dom, element).ok()??;
+    // The parser's form counts while both are in one tree.
+    if dom.root(owner).ok()? == root {
+        return Some(owner);
+    }
+    let mut at = dom.parent_element(element).ok()?;
+    for _ in 0..dom::node::MAX_DEPTH + 2 {
+        let around = at?;
+        if is_html(dom, around, b"form") {
+            return at;
+        }
+        at = dom.parent_element(around).ok()?;
+    }
+    None
+}
+
+/// The elements of a form that `elements` lists, in tree order (§4.10.3): its listed elements but image buttons.
+pub fn elements_of(dom: &Dom, form: NodeId) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    let Ok(root) = dom.root(form) else { return out };
+    for element in dom.descendant_elements(root).unwrap_or(Vec::new()) {
+        let listed = match control_of(dom, element) {
+            Some(Control::Input(InputType::Image)) => false,
+            Some(_) => true,
+            None => is_html(dom, element, b"output") || is_html(dom, element, b"object"),
+        };
+        if listed && owner_of(dom, element) == Some(form) {
+            out.push(element);
+        }
+    }
+    out
+}
+
+/// The elements that a form submits, image buttons too (§4.10.2, "submittable elements").
+fn submittable(dom: &Dom, form: NodeId) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    let Ok(root) = dom.root(form) else { return out };
+    for element in dom.descendant_elements(root).unwrap_or(Vec::new()) {
+        let counts = match control_of(dom, element) {
+            Some(Control::FieldSet) | None => false,
+            Some(_) => true,
+        };
+        if counts && owner_of(dom, element) == Some(form) {
+            out.push(element);
+        }
+    }
+    out
+}
+
+// ---- Values
+
+fn without_line_ends(text: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &unit in text {
+        if unit != 0x0a && unit != 0x0d {
+            out.push(unit);
+        }
+    }
+    out
+}
+
+fn trimmed(text: &[u16]) -> Vec<u16> {
+    let mut start: usize = 0;
+    for &unit in text {
+        if !name::is_ascii_whitespace(unit) {
+            break;
+        }
+        start = start.saturating_add(1);
+    }
+    let mut end = text.len();
+    for &unit in text.iter().rev() {
+        if !name::is_ascii_whitespace(unit) || end <= start {
+            break;
+        }
+        end = end.saturating_sub(1);
+    }
+    text.get(start..end).unwrap_or(&[]).to_vec()
+}
+
+/// The number that a valid floating-point number is written as (§2.3.4.3), None for any other text.
+pub fn parse_number(text: &[u16]) -> Option<u64> {
+    let mut digits: usize = 0;
+    let mut stage: u8 = 0;
+    let mut last: u16 = 0;
+    for &unit in text {
+        let c = if unit < 0x80 { unit as u8 } else { return None };
+        match (stage, c) {
+            // The sign, the digits before the point, those after it, the exponent's sign, its digits.
+            (0, b'-') if last == 0 => {}
+            (0 | 1, b'0'..=b'9') => {
+                digits = digits.saturating_add(1);
+                stage = 1;
+            }
+            (0 | 1, b'.') => {
+                digits = 0;
+                stage = 2;
+            }
+            (2, b'0'..=b'9') => digits = digits.saturating_add(1),
+            (1 | 2, b'e' | b'E') if digits > 0 => {
+                digits = 0;
+                stage = 3;
+            }
+            (3, b'-' | b'+') => stage = 4,
+            (3 | 4 | 5, b'0'..=b'9') => {
+                digits = digits.saturating_add(1);
+                stage = 5;
+            }
+            _ => return None,
+        }
+        last = unit;
+    }
+    if digits == 0 {
+        return None;
+    }
+    let number = string_to_number(text);
+    if is_finite(number) { Some(number) } else { None }
+}
+
+/// The value sanitization algorithm of a state (§4.10.5.1).
+pub fn sanitized(kind: InputType, text: &[u16]) -> Vec<u16> {
+    match kind {
+        InputType::Text | InputType::Search | InputType::Tel | InputType::Password => without_line_ends(text),
+        InputType::Url | InputType::Email => trimmed(&without_line_ends(text)),
+        InputType::Number => if parse_number(text).is_some() { text.to_vec() } else { Vec::new() },
+        _ => text.to_vec(),
+    }
+}
+
+/// The child text content of an element.
+fn child_text(dom: &Dom, element: NodeId) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    if let Ok(children) = dom.children(element) {
+        for &child in children {
+            if let Ok(node) = dom.node(child) {
+                if node.is_text() {
+                    if let Some(data) = node.data() {
+                        out.extend_from_slice(data);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Text with each of its line ends as one LF.
+fn with_line_feeds(text: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut returned = false;
+    for &unit in text {
+        if unit == 0x0a && returned {
+            returned = false;
+            continue;
+        }
+        returned = unit == 0x0d;
+        out.push(if returned { 0x0a } else { unit });
+    }
+    out
+}
+
+/// The value of an `input`, `textarea` or `button`, as `value` gives it.
+pub fn value_of(host: &Window, element: NodeId) -> Vec<u16> {
+    let dom = &host.nodes.dom;
+    let held = match host.forms.states.get(&element) {
+        Some(state) => state.value.clone(),
+        None => None,
+    };
+    match control_of(dom, element) {
+        Some(Control::TextArea) => with_line_feeds(&held.unwrap_or(child_text(dom, element))),
+        Some(Control::Input(kind)) if kind.is_text() => match held {
+            Some(value) => value,
+            None => sanitized(kind, &attribute(dom, element, b"value").unwrap_or(Vec::new())),
+        },
+        Some(Control::Input(InputType::Checkbox | InputType::Radio)) => attribute(dom, element, b"value").unwrap_or(name::ascii(b"on")),
+        _ => attribute(dom, element, b"value").unwrap_or(Vec::new()),
+    }
+}
+
+/// Gives a control a value, as script does: its selection goes to its end if it is another one.
+pub fn set_value(host: &mut Window, element: NodeId, value: &[u16]) -> Result<(), Exception> {
+    let kind = control_of(&host.nodes.dom, element);
+    let new = match kind {
+        Some(Control::TextArea) => value.to_vec(),
+        Some(Control::Input(kind)) if kind.is_text() => sanitized(kind, value),
+        _ => return host.nodes.dom.set_attribute_value(element, &name::ascii(b"value"), value.to_vec()),
+    };
+    let old = value_of(host, element);
+    let state = host.forms.state(element);
+    state.value = Some(new);
+    state.edited = false;
+    if state.before.is_some() {
+        state.before = None;
+    }
+    let now = value_of(host, element);
+    if now != old {
+        host.forms.state(element).selection = (now.len(), now.len(), 0);
+    }
+    host.view.changed();
+    Ok(())
+}
+
+/// The selection of a text control: from where to where, and its direction.
+pub fn selection_of(host: &Window, element: NodeId) -> (usize, usize, u8) {
+    let length = value_of(host, element).len();
+    match host.forms.states.get(&element) {
+        Some(state) => (state.selection.0.min(length), state.selection.1.min(length), state.selection.2),
+        None => (0, 0, 0),
+    }
+}
+
+/// Selects a control's text from `start` to `end`: whether that is another selection.
+pub fn select(host: &mut Window, element: NodeId, start: usize, end: usize, direction: u8) -> bool {
+    let length = value_of(host, element).len();
+    let end = end.min(length);
+    let new = (start.min(end), end, direction);
+    let state = host.forms.state(element);
+    let changed = state.selection != new;
+    state.selection = new;
+    changed
+}
+
+/// Whether a checkbox or radio button is checked.
+pub fn is_checked(host: &Window, element: NodeId) -> bool {
+    match host.forms.states.get(&element) {
+        Some(State { checked: Some(checked), .. }) => *checked,
+        _ => has(&host.nodes.dom, element, b"checked"),
+    }
+}
+
+/// The other radio buttons of a button's group (§4.10.5.1.16).
+pub fn group_of(dom: &Dom, element: NodeId) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    let named = attribute(dom, element, b"name").unwrap_or(Vec::new());
+    let Ok(root) = dom.root(element) else { return out };
+    if named.len() == 0 {
+        return out;
+    }
+    let owner = owner_of(dom, element);
+    for other in dom.descendant_elements(root).unwrap_or(Vec::new()) {
+        if other != element && control_of(dom, other) == Some(Control::Input(InputType::Radio))
+            && attribute(dom, other, b"name").as_deref() == Some(named.as_slice()) && owner_of(dom, other) == owner
+        {
+            out.push(other);
+        }
+    }
+    out
+}
+
+/// Checks or unchecks a control; a radio button that is checked unchecks the others of its group.
+pub fn set_checked(host: &mut Window, element: NodeId, checked: bool) {
+    host.forms.state(element).checked = Some(checked);
+    if checked && control_of(&host.nodes.dom, element) == Some(Control::Input(InputType::Radio)) {
+        for other in group_of(&host.nodes.dom, element) {
+            host.forms.state(other).checked = Some(false);
+        }
+    }
+    host.styles.forget_computed();
+    host.view.changed();
+}
+
+/// An `option`'s value, and its text with white space stripped and collapsed (§4.10.10).
+pub fn option_text(dom: &Dom, option: NodeId) -> Vec<u16> {
+    let mut whole: Vec<u16> = Vec::new();
+    for node in dom.subtree(option).unwrap_or(Vec::new()) {
+        let Ok(found) = dom.node(node) else { continue };
+        if !found.is_text() {
+            continue;
+        }
+        let in_script = match dom.parent_element(node) {
+            Ok(Some(parent)) => is_html(dom, parent, b"script"),
+            _ => false,
+        };
+        if let (Some(data), false) = (found.data(), in_script) {
+            whole.extend_from_slice(data);
+        }
+    }
+    let mut out: Vec<u16> = Vec::new();
+    for word in whole.split(|&unit| name::is_ascii_whitespace(unit)) {
+        if word.len() > 0 {
+            if out.len() > 0 {
+                out.push(0x20);
+            }
+            out.extend_from_slice(word);
+        }
+    }
+    out
+}
+
+pub fn option_value(dom: &Dom, option: NodeId) -> Vec<u16> {
+    match attribute(dom, option, b"value") {
+        Some(value) => value,
+        None => option_text(dom, option),
+    }
+}
+
+/// The options of a `select`, each with whether it is selected.
+pub fn options_of(host: &mut Window, select: NodeId) -> Result<Vec<(NodeId, bool)>, Exception> {
+    let mut out: Vec<(NodeId, bool)> = Vec::new();
+    for option in html::elements::Elements::options(&host.nodes.dom, select)? {
+        out.push((option, host.nodes.elements.selectedness(&host.nodes.dom, option)?));
+    }
+    Ok(out)
+}
+
+/// What a control shows, for its box; None for an element that is no control, or a list box, which shows its options.
+pub fn shown(host: &Window, element: NodeId) -> Option<layout::tree::Control> {
+    let dom = &host.nodes.dom;
+    let text = |units: &[u16]| -> css::text::Text { css::text::from_dom(units) };
+    Some(match control_of(dom, element)? {
+        Control::Input(InputType::Hidden | InputType::Image) | Control::Button | Control::FieldSet => return None,
+        Control::Input(kind @ (InputType::Checkbox | InputType::Radio)) => {
+            let mark = if host.forms.is_indeterminate(element) && kind == InputType::Checkbox {
+                Some(Mark::Dash)
+            } else if !is_checked(host, element) {
+                None
+            } else if kind == InputType::Radio {
+                Some(Mark::Dot)
+            } else {
+                Some(Mark::Check)
+            };
+            layout::tree::Control::Mark(mark)
+        }
+        Control::Input(kind) if kind.is_button() => {
+            let label = match attribute(dom, element, b"value") {
+                Some(label) => label,
+                None => name::ascii(match kind {
+                    InputType::Submit => b"Submit",
+                    InputType::Reset => b"Reset",
+                    _ => b"",
+                }),
+            };
+            layout::tree::Control::Label(text(&label))
+        }
+        Control::Input(_) | Control::TextArea => {
+            let value = value_of(host, element);
+            if value.len() == 0 {
+                let hint = attribute(dom, element, b"placeholder").unwrap_or(Vec::new());
+                layout::tree::Control::Text { text: text(&hint), placeholder: true }
+            } else if control_of(dom, element) == Some(Control::Input(InputType::Password)) {
+                let mut dots: Vec<u16> = Vec::new();
+                dots.resize(text(&value).len(), 0x2022);
+                layout::tree::Control::Text { text: text(&dots), placeholder: false }
+            } else {
+                layout::tree::Control::Text { text: text(&value), placeholder: false }
+            }
+        }
+        Control::Select => {
+            let size = attribute(dom, element, b"size").and_then(|size| css::hints::non_negative_integer(&size)).unwrap_or(0);
+            if has(dom, element, b"multiple") || size > 1 {
+                return None;
+            }
+            let mut labels: Vec<css::text::Text> = Vec::new();
+            let mut chosen: Option<usize> = None;
+            let known = host.nodes.elements.known_options();
+            for option in html::elements::Elements::options(dom, element).ok()? {
+                let selected = match known.binary_search_by(|(node, _)| node.cmp(&option)) {
+                    Ok(place) => known.get(place).map(|(_, selected)| *selected).unwrap_or(false),
+                    Err(_) => has(dom, option, b"selected"),
+                };
+                if selected && chosen.is_none() {
+                    chosen = Some(labels.len());
+                }
+                labels.push(text(&attribute(dom, option, b"label").unwrap_or(option_text(dom, option))));
+            }
+            layout::tree::Control::Menu { labels, chosen }
+        }
+    })
+}
+
+/// Selects the options of a `select` that `chosen` says, and those alone.
+pub fn choose(host: &mut Window, select: NodeId, chosen: &[NodeId]) -> Result<(), Exception> {
+    let nodes = &mut host.nodes;
+    nodes.elements.choose(&mut nodes.dom, select, chosen)?;
+    host.styles.forget_computed();
+    host.view.changed();
+    Ok(())
+}
+
+// ---- Validity (§4.10.21)
+
+/// What is wrong with a control's value: a bit for each member of ValidityState, in its order.
+pub const VALUE_MISSING: u16 = 1;
+pub const TYPE_MISMATCH: u16 = 2;
+pub const PATTERN_MISMATCH: u16 = 4;
+pub const TOO_LONG: u16 = 8;
+pub const TOO_SHORT: u16 = 16;
+pub const RANGE_UNDERFLOW: u16 = 32;
+pub const RANGE_OVERFLOW: u16 = 64;
+pub const STEP_MISMATCH: u16 = 128;
+pub const CUSTOM_ERROR: u16 = 512;
+
+/// Whether a control is a candidate for constraint validation (§4.10.21.1).
+pub fn will_validate(host: &Window, element: NodeId) -> bool {
+    let dom = &host.nodes.dom;
+    if input::is_disabled(host, element) {
+        return false;
+    }
+    let read_only = has(dom, element, b"readonly");
+    let candidate = match control_of(dom, element) {
+        Some(Control::Input(InputType::Hidden | InputType::Reset | InputType::Button)) => false,
+        Some(Control::Input(kind)) => !(read_only && kind.is_text()),
+        Some(Control::TextArea) => !read_only,
+        Some(Control::Button) => button_type(dom, element) == InputType::Submit,
+        Some(Control::Select) => true,
+        Some(Control::FieldSet) | None => false,
+    };
+    if !candidate {
+        return false;
+    }
+    let mut at = dom.parent_element(element).unwrap_or(None);
+    for _ in 0..dom::node::MAX_DEPTH + 2 {
+        let Some(around) = at else { return true };
+        if is_html(dom, around, b"datalist") {
+            return false;
+        }
+        at = dom.parent_element(around).unwrap_or(None);
+    }
+    true
+}
+
+/// A valid e-mail address (§4.10.5.1.5).
+fn is_email(text: &[u16]) -> bool {
+    let bytes = units::utf8(text);
+    let mut parts = bytes.split(|&byte| byte == b'@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    if local.len() == 0 || domain.len() == 0 {
+        return false;
+    }
+    for &byte in local {
+        let allowed: &[u8] = b".!#$%&'*+/=?^_`{|}~-";
+        if !byte.is_ascii_alphanumeric() && !allowed.contains(&byte) {
+            return false;
+        }
+    }
+    for label in domain.split(|&byte| byte == b'.') {
+        let ends = (label.first() == Some(&b'-')) || (label.last() == Some(&b'-'));
+        if label.len() == 0 || label.len() > 63 || ends {
+            return false;
+        }
+        for &byte in label {
+            if !byte.is_ascii_alphanumeric() && byte != b'-' {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The values of a control that takes several e-mail addresses, or its one value.
+fn each_value(dom: &Dom, element: NodeId, kind: Option<Control>, value: &[u16]) -> Vec<Vec<u16>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    if kind == Some(Control::Input(InputType::Email)) && has(dom, element, b"multiple") {
+        for part in value.split(|&unit| unit == 0x2c) {
+            out.push(trimmed(part));
+        }
+    } else {
+        out.push(value.to_vec());
+    }
+    out
+}
+
+/// Whether text matches the whole of a pattern; a pattern that is no regular expression matches everything (§4.10.5.3.6).
+#[unconfined]
+fn matches(agent: &mut Agent<Window>, pattern: &[u16], text: &[u16], budget: u32) -> Completion<bool> {
+    let base = agent.roots.len();
+    let ended = matches_steps(agent, pattern, text, budget);
+    agent.roots.truncate(base);
+    match ended {
+        Err(Abrupt::Throw(_)) => Ok(true),
+        other => other,
+    }
+}
+
+#[unconfined]
+fn matches_steps(agent: &mut Agent<Window>, pattern: &[u16], text: &[u16], budget: u32) -> Completion<bool> {
+    let regexp = agent.intrinsic(Intrinsic::RegExp);
+    let flags = agent.ascii(b"v")?;
+    agent.roots.push(flags);
+    // The pattern stands by itself before it stands in a group.
+    let alone = agent.string(pattern)?;
+    agent.roots.push(alone);
+    agent.call_regexp(RegExpFn::Constructor, regexp, Value::Undefined, &[alone, flags], regexp, budget)?;
+    let mut whole: Vec<u16> = name::ascii(b"^(?:");
+    whole.extend_from_slice(pattern);
+    whole.extend_from_slice(&name::ascii(b")$"));
+    let written = agent.string(&whole)?;
+    agent.roots.push(written);
+    let made = agent.call_regexp(RegExpFn::Constructor, regexp, Value::Undefined, &[written, flags], regexp, budget)?;
+    agent.roots.push(made);
+    let given = agent.string(text)?;
+    agent.roots.push(given);
+    Ok(agent.call_regexp(RegExpFn::Test, Value::Undefined, made, &[given], Value::Undefined, budget)? == Value::Boolean(true))
+}
+
+/// The limit that `maxlength` or `minlength` gives.
+pub fn length_limit(dom: &Dom, element: NodeId, local: &[u8]) -> Option<usize> {
+    usize::try_from(css::hints::non_negative_integer(&attribute(dom, element, local)?)?).ok()
+}
+
+/// A number control's step, None for `any`; its base; and its limits (§4.10.5.1.13, §4.10.5.3.8).
+pub fn stepping(dom: &Dom, element: NodeId) -> (Option<u64>, u64, Option<u64>, Option<u64>) {
+    let number = |local: &[u8]| -> Option<u64> { parse_number(&attribute(dom, element, local)?) };
+    let written = attribute(dom, element, b"step").unwrap_or(Vec::new());
+    let step = if name::equal_ignoring_ascii_case(&written, &name::ascii(b"any")) {
+        None
+    } else {
+        match parse_number(&written) {
+            Some(step) if less_than(from_i64(0), step) == Some(true) => Some(step),
+            _ => Some(from_i64(1)),
+        }
+    };
+    let (least, most) = (number(b"min"), number(b"max"));
+    (step, least.or(number(b"value")).unwrap_or(from_i64(0)), least, most)
+}
+
+/// The nearest whole number to `number`, whose size is under 2^31.
+fn nearest(number: u64) -> u64 {
+    let half = divide(from_i64(1), from_i64(2));
+    let floor = js::number::integer_or_infinity(number);
+    // Toward zero, then to the nearer side.
+    let rest = subtract(number, floor);
+    if less_than(rest, half) == Some(false) {
+        add(floor, from_i64(1))
+    } else if less_than(js::number::negate(half), rest) == Some(false) {
+        subtract(floor, from_i64(1))
+    } else {
+        floor
+    }
+}
+
+/// Whether a value is no whole number of steps from the base, but for what binary fractions lose.
+fn off_step(value: u64, step: u64, base: u64) -> bool {
+    let count = divide(subtract(value, base), step);
+    let off = subtract(count, nearest(count));
+    let slack = divide(from_i64(1), from_i64(1 << 20));
+    less_than(slack, off) == Some(true) || less_than(off, js::number::negate(slack)) == Some(true)
+}
+
+/// What is wrong with a control's value.
+#[unconfined]
+pub fn validity(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<u16> {
+    let mut wrong: u16 = 0;
+    let host = &agent.host;
+    let dom = &host.nodes.dom;
+    let kind = control_of(dom, element);
+    if host.forms.custom(element).len() > 0 {
+        wrong |= CUSTOM_ERROR;
+    }
+    let required = has(dom, element, b"required");
+    if let Some(Control::Select) = kind {
+        if required {
+            // The placeholder label option counts as none (§4.10.7).
+            let many = has(dom, element, b"multiple");
+            let mut chosen = false;
+            let mut first = true;
+            for (option, selected) in done!(agent, options_of(&mut agent.host, element)) {
+                let dom = &agent.host.nodes.dom;
+                let placeholder = first && !many && option_value(dom, option).len() == 0 && dom.parent_element(option) == Ok(Some(element));
+                first = false;
+                chosen = chosen || (selected && !placeholder);
+            }
+            if !chosen {
+                wrong |= VALUE_MISSING;
+            }
+        }
+        return Ok(wrong);
+    }
+    let editable = !has(dom, element, b"readonly") && !input::is_disabled(host, element);
+    match kind {
+        Some(Control::Input(InputType::Checkbox)) => {
+            if required && !is_checked(host, element) {
+                wrong |= VALUE_MISSING;
+            }
+            return Ok(wrong);
+        }
+        Some(Control::Input(InputType::Radio)) => {
+            let mut needed = required;
+            let mut checked = is_checked(host, element);
+            for other in group_of(dom, element) {
+                needed = needed || has(dom, other, b"required");
+                checked = checked || is_checked(host, other);
+            }
+            if needed && !checked {
+                wrong |= VALUE_MISSING;
+            }
+            return Ok(wrong);
+        }
+        Some(kind) if kind.is_text() => {}
+        _ => return Ok(wrong),
+    }
+    let value = value_of(host, element);
+    if required && editable && value.len() == 0 {
+        wrong |= VALUE_MISSING;
+    }
+    let edited = match host.forms.states.get(&element) {
+        Some(state) => state.edited,
+        None => false,
+    };
+    if edited {
+        if let Some(most) = length_limit(dom, element, b"maxlength") {
+            if value.len() > most {
+                wrong |= TOO_LONG;
+            }
+        }
+        if let Some(least) = length_limit(dom, element, b"minlength") {
+            if value.len() > 0 && value.len() < least {
+                wrong |= TOO_SHORT;
+            }
+        }
+    }
+    if value.len() == 0 {
+        return Ok(wrong);
+    }
+    if let Some(Control::Input(InputType::Number)) = kind {
+        if let Some(number) = parse_number(&value) {
+            let (step, base, least, most) = stepping(dom, element);
+            if let Some(least) = least {
+                if less_than(number, least) == Some(true) {
+                    wrong |= RANGE_UNDERFLOW;
+                }
+            }
+            if let Some(most) = most {
+                if less_than(most, number) == Some(true) {
+                    wrong |= RANGE_OVERFLOW;
+                }
+            }
+            if let Some(step) = step {
+                if off_step(number, step, base) {
+                    wrong |= STEP_MISMATCH;
+                }
+            }
+        }
+        return Ok(wrong);
+    }
+    let parts = each_value(dom, element, kind, &value);
+    for part in &parts {
+        let mismatch = match kind {
+            Some(Control::Input(InputType::Email)) => !is_email(part),
+            Some(Control::Input(InputType::Url)) => url::parse(&units::utf8(part), None).is_err(),
+            _ => false,
+        };
+        if mismatch {
+            wrong |= TYPE_MISMATCH;
+        }
+    }
+    if let (Some(Control::Input(_)), Some(pattern)) = (kind, attribute(dom, element, b"pattern")) {
+        for part in &parts {
+            if !matches(agent, &pattern, part, budget)? {
+                wrong |= PATTERN_MISMATCH;
+            }
+        }
+    }
+    Ok(wrong)
+}
+
+/// Whether a control satisfies its constraints; one that does not has an `invalid` event fired at it: also whether that was not
+/// canceled (§4.10.21.2).
+#[unconfined]
+pub fn check(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<(bool, bool)> {
+    if !will_validate(&agent.host, element) || validity(agent, element, budget)? == 0 {
+        return Ok((true, false));
+    }
+    let shown = events::fire(agent, Target::Node(element), None, b"invalid", I_EVENT, (false, true), &[], budget)?;
+    Ok((false, shown))
+}
+
+/// Checks every control of a form: whether all are valid, and with `report` the focus goes to the first that is not (§4.10.21.2,
+/// "interactively validate the constraints").
+#[unconfined]
+pub fn check_form(agent: &mut Agent<Window>, form: NodeId, report: bool, budget: u32) -> Completion<bool> {
+    let mut valid = true;
+    let mut first: Option<NodeId> = None;
+    for element in submittable(&agent.host.nodes.dom, form) {
+        let (good, shown) = check(agent, element, budget)?;
+        valid = valid && good;
+        if !good && shown && first.is_none() {
+            first = Some(element);
+        }
+    }
+    if let (Some(element), true) = (first, report) {
+        input::report_at(agent, element, budget)?;
+    }
+    Ok(valid)
+}
+
+/// What a browser tells a user of a control that is not valid.
+pub fn message(host: &Window, element: NodeId, wrong: u16) -> Vec<u16> {
+    let custom = host.forms.custom(element);
+    if custom.len() > 0 {
+        return custom;
+    }
+    let said: &[u8] = if wrong & VALUE_MISSING != 0 {
+        b"Please fill out this field."
+    } else if wrong & TYPE_MISMATCH != 0 {
+        b"Please enter a value of the field's type."
+    } else if wrong & PATTERN_MISMATCH != 0 {
+        b"Please match the requested format."
+    } else if wrong & TOO_LONG != 0 {
+        b"Please shorten this text."
+    } else if wrong & TOO_SHORT != 0 {
+        b"Please lengthen this text."
+    } else if wrong & RANGE_UNDERFLOW != 0 {
+        b"The value is too low."
+    } else if wrong & RANGE_OVERFLOW != 0 {
+        b"The value is too high."
+    } else if wrong & STEP_MISMATCH != 0 {
+        b"The value is not one of the steps."
+    } else {
+        b""
+    };
+    name::ascii(said)
+}
+
+// ---- Submission (§4.10.22)
+
+/// The entries that a form submits, with the button that submits it (§4.10.22.4); None while they are being gathered already.
+#[unconfined]
+pub fn entries_of(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, budget: u32) -> Completion<Option<FormData>> {
+    if agent.host.forms.gathering.contains(&form) {
+        return Ok(None);
+    }
+    agent.host.forms.gathering.push(form);
+    let ended = gather(agent, form, submitter, budget);
+    agent.host.forms.gathering.retain(|other| *other != form);
+    ended.map(Some)
+}
+
+#[unconfined]
+fn gather(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, budget: u32) -> Completion<FormData> {
+    let mut data = FormData::new();
+    for element in submittable(&agent.host.nodes.dom, form) {
+        let host = &agent.host;
+        let dom = &host.nodes.dom;
+        let Some(kind) = control_of(dom, element) else { continue };
+        let is_button = match kind {
+            Control::Button => true,
+            Control::Input(kind) => kind.is_button() || kind == InputType::Image,
+            _ => false,
+        };
+        let unchecked = match kind {
+            Control::Input(InputType::Checkbox | InputType::Radio) => !is_checked(host, element),
+            _ => false,
+        };
+        if input::is_disabled(host, element) || (is_button && submitter != Some(element)) || unchecked {
+            continue;
+        }
+        let named = attribute(dom, element, b"name").unwrap_or(Vec::new());
+        let mut add = |name: &[u16], value: Vec<u16>| data.append(body::create_entry(name, Given::Text(value), None, 0));
+        if kind == Control::Input(InputType::Image) {
+            // The operator's click on the button is told as its top left corner.
+            for side in [b"x".as_slice(), b"y"] {
+                let mut name = named.clone();
+                if name.len() > 0 {
+                    name.push(0x2e);
+                }
+                name.extend_from_slice(&name::ascii(side));
+                add(&name, name::ascii(b"0"));
+            }
+            continue;
+        }
+        if named.len() == 0 {
+            continue;
+        }
+        if kind == Control::Select {
+            for (option, selected) in done!(agent, options_of(&mut agent.host, element)) {
+                let dom = &agent.host.nodes.dom;
+                if selected && !input::is_disabled(&agent.host, option) {
+                    data.append(body::create_entry(&named, Given::Text(option_value(dom, option)), None, 0));
+                }
+            }
+            continue;
+        }
+        let is_charset = kind == Control::Input(InputType::Hidden) && name::equal_ignoring_ascii_case(&named, &name::ascii(b"_charset_"));
+        add(&named, if is_charset { name::ascii(b"UTF-8") } else { value_of(host, element) });
+        if let (true, Some(direction)) = (kind.is_text(), attribute(dom, element, b"dirname")) {
+            if direction.len() > 0 {
+                let rtl = css::matching::is_rtl(dom, element) == Ok(true);
+                add(&direction, name::ascii(if rtl { b"rtl" } else { b"ltr" }));
+            }
+        }
+    }
+    // Script may change them (§4.10.22.4, the formdata event).
+    let shown = files::form_object(agent, data, budget)?;
+    let base = agent.roots.len();
+    agent.roots.push(shown);
+    let fired = events::fire(agent, Target::Node(form), None, b"formdata", I_FORM_DATA_EVENT, (true, false), &[(FORM_DATA_EVENT_FORM_DATA, shown)], budget);
+    let changed = files::form_of_object(agent, shown);
+    agent.roots.truncate(base);
+    fired?;
+    changed.ok_or(Abrupt::Defect)
+}
+
+/// An attribute of the button that submits a form, or else of the form.
+fn chosen(dom: &Dom, form: NodeId, submitter: Option<NodeId>, own: &[u8], of_form: &[u8]) -> Vec<u16> {
+    if let Some(submitter) = submitter {
+        if let Some(value) = attribute(dom, submitter, own) {
+            return value;
+        }
+    }
+    attribute(dom, form, of_form).unwrap_or(Vec::new())
+}
+
+/// Submits a form (§4.10.22.3): `by_method` for `submit()`, which asks nothing of its controls and fires no event.
+#[unconfined]
+pub fn submit(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, by_method: bool, budget: u32) -> Completion<()> {
+    let is_ready = |host: &Window| host.nodes.dom.is_connected(form) == Ok(true) && host.nodes.dom.node_document(form) == Ok(host.nodes.document);
+    if !is_ready(&agent.host) || agent.host.forms.gathering.contains(&form) {
+        return Ok(());
+    }
+    if !by_method {
+        if agent.host.forms.firing.contains(&form) {
+            return Ok(());
+        }
+        agent.host.forms.firing.push(form);
+        let goes_on = ask(agent, form, submitter, budget);
+        agent.host.forms.firing.retain(|other| *other != form);
+        if !goes_on? || !is_ready(&agent.host) {
+            return Ok(());
+        }
+    }
+    let Some(data) = entries_of(agent, form, submitter, budget)? else { return Ok(()) };
+    if !is_ready(&agent.host) {
+        return Ok(());
+    }
+    let dom = &agent.host.nodes.dom;
+    let method = chosen(dom, form, submitter, b"formmethod", b"method");
+    let kind = chosen(dom, form, submitter, b"formenctype", b"enctype");
+    let action = chosen(dom, form, submitter, b"formaction", b"action");
+    // Dialogs are outside the profile: a form that closes one does nothing.
+    if name::equal_ignoring_ascii_case(&method, &name::ascii(b"dialog")) {
+        return Ok(());
+    }
+    let to = if action.len() == 0 {
+        Some(agent.host.url.clone())
+    } else {
+        let base = base_url(agent, form)?;
+        url::parse(&units::utf8(&action), Some(&base)).ok()
+    };
+    let Some(mut to) = to else { return Ok(()) };
+    let asked = csp::Request {
+        url: to.clone(),
+        destination: Destination::Document,
+        nonce: Vec::new(),
+        integrity: Vec::new(),
+        parser_inserted: false,
+        redirect_count: 0,
+    };
+    let verdict = csp::should_block_form_submission(&agent.host.policies, &asked);
+    agent.host.note(&verdict.violations, b"form-action", Resource::Url(to.clone()), &[], Some(form), None);
+    if verdict.blocked || (to.scheme != b"http" && to.scheme != b"https") {
+        return Ok(());
+    }
+    let mut pairs: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    for entry in &data.entries {
+        let value = match &entry.value {
+            body::Value::Text(text) => text.clone(),
+            body::Value::File(file) => file.name.clone(),
+        };
+        pairs.push((body::crlf(&entry.name), body::crlf(&value)));
+    }
+    let post = if !name::equal_ignoring_ascii_case(&method, &name::ascii(b"post")) {
+        to.query = Some(urlencoded::serialize(&pairs));
+        None
+    } else if name::equal_ignoring_ascii_case(&kind, &name::ascii(b"multipart/form-data")) {
+        let mut boundary: Vec<u8> = b"----FlintFormBoundary".to_vec();
+        boundary.extend_from_slice(&crate::page::random_uuid(agent)?);
+        let mut mime: Vec<u8> = b"multipart/form-data; boundary=".to_vec();
+        mime.extend_from_slice(&boundary);
+        Some(Post { mime, body: body::multipart(&data.entries, &boundary) })
+    } else if name::equal_ignoring_ascii_case(&kind, &name::ascii(b"text/plain")) {
+        let mut text: Vec<u8> = Vec::new();
+        for (name, value) in &pairs {
+            text.extend_from_slice(&units::utf8(name));
+            text.push(b'=');
+            text.extend_from_slice(&units::utf8(value));
+            text.extend_from_slice(b"\r\n");
+        }
+        Some(Post { mime: b"text/plain".to_vec(), body: text })
+    } else {
+        Some(Post { mime: b"application/x-www-form-urlencoded".to_vec(), body: urlencoded::serialize(&pairs) })
+    };
+    // A form that a page submits before it has loaded takes the entry's place.
+    let replace = !agent.host.scripting.is_loaded();
+    history::submit(agent, to, replace, post);
+    Ok(())
+}
+
+/// What a submission asks before it is one: that the controls are valid, and that no listener cancels it.
+#[unconfined]
+fn ask(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, budget: u32) -> Completion<bool> {
+    let dom = &agent.host.nodes.dom;
+    let unchecked = has(dom, form, b"novalidate") || submitter.map(|by| has(dom, by, b"formnovalidate")).unwrap_or(false);
+    if !unchecked && !check_form(agent, form, true, budget)? {
+        return Ok(false);
+    }
+    let by = match submitter {
+        Some(submitter) => object(agent, submitter)?,
+        None => Value::Null,
+    };
+    events::fire(agent, Target::Node(form), None, b"submit", I_SUBMIT_EVENT, (true, true), &[(SUBMIT_EVENT_SUBMITTER, by)], budget)
+}
+
+/// Resets a form (§4.10.22.7), unless a listener cancels it.
+#[unconfined]
+pub fn reset(agent: &mut Agent<Window>, form: NodeId, budget: u32) -> Completion<()> {
+    if !events::fire(agent, Target::Node(form), None, b"reset", I_EVENT, (true, true), &[], budget)? {
+        return Ok(());
+    }
+    for element in elements_of(&agent.host.nodes.dom, form) {
+        if control_of(&agent.host.nodes.dom, element) == Some(Control::Select) {
+            let nodes = &mut agent.host.nodes;
+            done!(agent, nodes.elements.reset(&mut nodes.dom, element));
+        }
+        let custom = agent.host.forms.custom(element);
+        agent.host.forms.forget(element);
+        if custom.len() > 0 {
+            agent.host.forms.set_custom(element, custom);
+        }
+    }
+    agent.host.styles.forget_computed();
+    agent.host.view.changed();
+    Ok(())
+}
+
+/// Submits a form as the Enter key in one of its fields does (§4.10.22.2, "implicit submission").
+#[unconfined]
+pub fn submit_implicitly(agent: &mut Agent<Window>, field: NodeId, budget: u32) -> Completion<()> {
+    let Some(form) = owner_of(&agent.host.nodes.dom, field) else { return Ok(()) };
+    let mut fields: usize = 0;
+    for element in submittable(&agent.host.nodes.dom, form) {
+        if is_submit(&agent.host.nodes.dom, element) {
+            return if input::is_disabled(&agent.host, element) { Ok(()) } else { input::click_by_key(agent, element, budget) };
+        }
+        if let Some(Control::Input(kind)) = control_of(&agent.host.nodes.dom, element) {
+            if kind.is_text() {
+                fields = fields.saturating_add(1);
+            }
+        }
+    }
+    if fields > 1 { Ok(()) } else { submit(agent, form, None, false, budget) }
+}
+
+// ---- Labels (§4.10.4)
+
+/// Whether an element is one that a label may be of.
+fn is_labelable(dom: &Dom, element: NodeId) -> bool {
+    match control_of(dom, element) {
+        Some(Control::Input(InputType::Hidden)) | Some(Control::FieldSet) => false,
+        Some(_) => true,
+        None => is_html(dom, element, b"meter") || is_html(dom, element, b"output") || is_html(dom, element, b"progress"),
+    }
+}
+
+/// The control that a `label` is of.
+pub fn labeled(dom: &Dom, label: NodeId) -> Option<NodeId> {
+    if let Some(named) = attribute(dom, label, b"for") {
+        let found = dom.get_element_by_id(dom.root(label).ok()?, &named).ok()??;
+        return if is_labelable(dom, found) { Some(found) } else { None };
+    }
+    for element in dom.descendant_elements(label).ok()? {
+        if is_labelable(dom, element) {
+            return Some(element);
+        }
+    }
+    None
+}
+
+/// The labels of a control, in tree order.
+pub fn labels_of(dom: &Dom, control: NodeId) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    let Ok(root) = dom.root(control) else { return out };
+    for element in dom.descendant_elements(root).unwrap_or(Vec::new()) {
+        if is_html(dom, element, b"label") && labeled(dom, element) == Some(control) {
+            out.push(element);
+        }
+    }
+    out
+}
+
+// ---- Editing
+
+/// Whether the user may edit an element's text.
+pub fn is_writable(host: &Window, element: NodeId) -> bool {
+    let dom = &host.nodes.dom;
+    match control_of(dom, element) {
+        Some(kind) => kind.is_text() && !has(dom, element, b"readonly") && !input::is_disabled(host, element),
+        None => false,
+    }
+}
+
+/// What the user does to a control's text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    Insert,
+    LineBreak,
+    Backward,
+    Forward,
+}
+
+impl Edit {
+    /// The `inputType` of its events (Input Events §4.1.2).
+    fn name(self) -> &'static [u8] {
+        match self {
+            Edit::Insert => b"insertText",
+            Edit::LineBreak => b"insertLineBreak",
+            Edit::Backward => b"deleteContentBackward",
+            Edit::Forward => b"deleteContentForward",
+        }
+    }
+}
+
+#[unconfined]
+fn input_event(agent: &mut Agent<Window>, element: NodeId, kind: &[u8], edit: &[u8], data: Option<&[u16]>, cancelable: bool, budget: u32) -> Completion<bool> {
+    let base = agent.roots.len();
+    let edit = agent.ascii(edit)?;
+    agent.roots.push(edit);
+    let data = match data {
+        Some(data) => agent.string(data)?,
+        None => Value::Null,
+    };
+    agent.roots.push(data);
+    let window = agent.global_this();
+    let fired = events::fire(agent, Target::Node(element), None, kind, I_INPUT_EVENT, (true, cancelable),
+        &[(UI_EVENT_VIEW, window), (INPUT_EVENT_INPUT_TYPE, edit), (INPUT_EVENT_DATA, data)], budget);
+    agent.roots.truncate(base);
+    fired
+}
+
+/// Whether the unit at `at` is the second half of a pair.
+fn splits_pair(text: &[u16], at: usize) -> bool {
+    let low = |unit: Option<&u16>| -> bool {
+        match unit {
+            Some(&unit) => unit >= 0xdc00 && unit <= 0xdfff,
+            None => false,
+        }
+    };
+    let high = |unit: Option<&u16>| -> bool {
+        match unit {
+            Some(&unit) => unit >= 0xd800 && unit <= 0xdbff,
+            None => false,
+        }
+    };
+    at > 0 && low(text.get(at)) && high(text.get(at - 1))
+}
+
+/// The place one character before or after `at`.
+fn beside(text: &[u16], at: usize, forward: bool) -> usize {
+    let next = if forward { at.saturating_add(1).min(text.len()) } else { at.saturating_sub(1) };
+    if splits_pair(text, next) {
+        if forward { next.saturating_add(1) } else { next.saturating_sub(1) }
+    } else {
+        next
+    }
+}
+
+/// Edits the text of a control that is writable, at its selection, with the events of a user's edit.
+#[unconfined]
+pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16], budget: u32) -> Completion<()> {
+    let Some(kind) = control_of(&agent.host.nodes.dom, element) else { return Ok(()) };
+    let mut text = with_line_feeds(given);
+    if kind != Control::TextArea {
+        text = without_line_ends(&text);
+    }
+    let data = if how == Edit::Insert { Some(text.clone()) } else { None };
+    if !input_event(agent, element, b"beforeinput", how.name(), data.as_deref(), true, budget)? || !is_writable(&agent.host, element) {
+        return Ok(());
+    }
+    let old = value_of(&agent.host, element);
+    let (mut start, mut end, _) = selection_of(&agent.host, element);
+    if start == end {
+        if how == Edit::Backward {
+            start = beside(&old, start, false);
+        } else if how == Edit::Forward {
+            end = beside(&old, end, true);
+        }
+    }
+    // A user does not type past the limit (§4.10.18.3).
+    if let Some(most) = length_limit(&agent.host.nodes.dom, element, b"maxlength") {
+        let kept = old.len().saturating_sub(end.saturating_sub(start));
+        let mut room = most.saturating_sub(kept).min(text.len());
+        if splits_pair(&text, room) {
+            room = room.saturating_sub(1);
+        }
+        text.truncate(room);
+    }
+    let mut new: Vec<u16> = old.get(..start).unwrap_or(&[]).to_vec();
+    new.extend_from_slice(&text);
+    new.extend_from_slice(old.get(end..).unwrap_or(&[]));
+    if new == old {
+        return Ok(());
+    }
+    let place = start.saturating_add(text.len());
+    let state = agent.host.forms.state(element);
+    if state.before.is_none() {
+        state.before = Some(old);
+    }
+    state.value = Some(new);
+    state.edited = true;
+    state.selection = (place, place, 0);
+    agent.host.view.changed();
+    let data = if how == Edit::Insert { Some(text.as_slice()) } else { None };
+    input_event(agent, element, b"input", how.name(), data, false, budget)?;
+    Ok(())
+}
+
+/// Moves the insertion point of a control's text as an arrow, Home or End does.
+pub fn move_caret(host: &mut Window, element: NodeId, forward: bool, whole: bool) {
+    let text = value_of(host, element);
+    let (start, end, _) = selection_of(host, element);
+    let to = if whole {
+        // To an end of the line.
+        let mut place = if forward { text.len() } else { 0 };
+        let mut at: usize = 0;
+        for &unit in &text {
+            if unit == 0x0a {
+                if forward && at >= end {
+                    place = at;
+                    break;
+                }
+                if !forward && at < start {
+                    place = at.saturating_add(1);
+                }
+            }
+            at = at.saturating_add(1);
+        }
+        place
+    } else if start != end {
+        if forward { end } else { start }
+    } else {
+        beside(&text, start, forward)
+    };
+    select(host, element, to, to, 0);
+}
+
+/// Moves the insertion point of a `textarea` a line up or down, by the lines of its text.
+pub fn move_line(host: &mut Window, element: NodeId, down: bool) {
+    let text = value_of(host, element);
+    let (start, end, _) = selection_of(host, element);
+    let at = if down { end } else { start };
+    let mut starts: Vec<usize> = Vec::new();
+    starts.push(0);
+    let mut place: usize = 0;
+    for &unit in &text {
+        place = place.saturating_add(1);
+        if unit == 0x0a {
+            starts.push(place);
+        }
+    }
+    let mut line: usize = 0;
+    for (number, &from) in starts.iter().enumerate() {
+        if from <= at {
+            line = number;
+        }
+    }
+    let column = at.saturating_sub(starts.get(line).copied().unwrap_or(0));
+    let wanted = if down { line.saturating_add(1) } else { line.saturating_sub(1) };
+    let to = match starts.get(wanted) {
+        Some(&from) if wanted != line => {
+            let last = match starts.get(wanted.saturating_add(1)) {
+                Some(&next) => next.saturating_sub(1),
+                None => text.len(),
+            };
+            from.saturating_add(column).min(last)
+        }
+        _ => if down { text.len() } else { 0 },
+    };
+    select(host, element, to, to, 0);
+}
+
+/// Tells of a value that the user edited and is done with (§4.10.5.5): the `change` event, once.
+#[unconfined]
+pub fn commit(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    let before = match agent.host.forms.states.get_mut(&element) {
+        Some(state) => state.before.take(),
+        None => None,
+    };
+    let Some(before) = before else { return Ok(()) };
+    let kind = match control_of(&agent.host.nodes.dom, element) {
+        Some(Control::Input(kind)) => Some(kind),
+        _ => None,
+    };
+    let now = value_of(&agent.host, element);
+    // What was typed into a field of another type is made one of its values.
+    if let Some(kind) = kind {
+        let clean = sanitized(kind, &now);
+        if clean != now {
+            agent.host.forms.state(element).value = Some(clean);
+            agent.host.view.changed();
+        }
+    }
+    if value_of(&agent.host, element) != before {
+        events::fire(agent, Target::Node(element), None, b"change", I_EVENT, (true, false), &[], budget)?;
+    }
+    Ok(())
+}
+
+/// Fires the `input` and `change` events of a control that the user changed at once.
+#[unconfined]
+pub fn tell_changed(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<()> {
+    if agent.host.nodes.dom.is_connected(element) != Ok(true) {
+        return Ok(());
+    }
+    events::fire(agent, Target::Node(element), None, b"input", I_EVENT, (true, false), &[], budget)?;
+    events::fire(agent, Target::Node(element), None, b"change", I_EVENT, (true, false), &[], budget)?;
+    Ok(())
+}
+
+/// Chooses the option of a drop-down `select` that comes after the one it has, or before it, as an arrow key does; or the first or
+/// last. Disabled options are passed over.
+#[unconfined]
+pub fn step_select(agent: &mut Agent<Window>, select: NodeId, forward: bool, whole: bool, budget: u32) -> Completion<()> {
+    let mut enabled: Vec<NodeId> = Vec::new();
+    let mut now: Option<usize> = None;
+    for (option, selected) in done!(agent, options_of(&mut agent.host, select)) {
+        if selected {
+            now = Some(enabled.len());
+        }
+        if !input::is_disabled(&agent.host, option) || selected {
+            enabled.push(option);
+        }
+    }
+    if enabled.len() == 0 {
+        return Ok(());
+    }
+    let last = enabled.len() - 1;
+    let to = match (forward, whole, now) {
+        (true, true, _) => last,
+        (false, true, _) | (_, false, None) => 0,
+        (true, false, Some(at)) => at.saturating_add(1).min(last),
+        (false, false, Some(at)) => at.saturating_sub(1),
+    };
+    if now == Some(to) {
+        return Ok(());
+    }
+    if let Some(&option) = enabled.get(to) {
+        done!(agent, choose(&mut agent.host, select, &[option]));
+        tell_changed(agent, select, budget)?;
+    }
+    Ok(())
+}
+
+/// Steps a number control up or down (§4.10.5.4 stepUp, stepDown): by the user it is told, and a control with `step=any` takes 1.
+pub fn stepped(host: &Window, element: NodeId, count: i64) -> u64 {
+    let dom = &host.nodes.dom;
+    let (step, base, least, most) = stepping(dom, element);
+    let step = step.unwrap_or(from_i64(1));
+    let value = parse_number(&value_of(host, element)).unwrap_or(from_i64(0));
+    let mut to = if off_step(value, step, base) {
+        // To the nearest step that way.
+        let steps = divide(subtract(value, base), step);
+        let floor = js::number::integer_or_infinity(steps);
+        let floor = if less_than(steps, floor) == Some(true) || (less_than(steps, from_i64(0)) == Some(true) && steps != floor) { subtract(floor, from_i64(1)) } else { floor };
+        add(base, multiply(step, if count > 0 { add(floor, from_i64(1)) } else { floor }))
+    } else {
+        add(value, multiply(step, from_i64(count)))
+    };
+    if let Some(least) = least {
+        if less_than(to, least) == Some(true) {
+            to = least;
+        }
+    }
+    if let Some(most) = most {
+        if less_than(most, to) == Some(true) {
+            to = add(base, multiply(step, js::number::integer_or_infinity(divide(subtract(most, base), step))));
+        }
+    }
+    to
+}
+
+/// Where the field that a report is of is shown.
+#[unconfined]
+pub fn show(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    geometry::into_view(agent, element, 3, 3)
+}
+
+/// The URL that a form goes to, as `action` gives it.
+#[unconfined]
+pub fn action_url(agent: &mut Agent<Window>, element: NodeId, local: &[u8]) -> Completion<Vec<u8>> {
+    let written = attribute(&agent.host.nodes.dom, element, local).unwrap_or(Vec::new());
+    if written.len() == 0 {
+        let document: Url = agent.host.url.clone();
+        return Ok(document.serialize(true));
+    }
+    let base = base_url(agent, element)?;
+    Ok(match url::parse(&units::utf8(&written), Some(&base)) {
+        Ok(url) => url.serialize(true),
+        Err(_) => units::utf8(&written),
+    })
+}

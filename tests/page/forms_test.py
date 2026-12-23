@@ -1,0 +1,249 @@
+"""Forms and their controls, through `flint run` (docs/specification.md F12, T05).
+
+    forms_test.py FLINT
+
+The pages are served by this driver on loopback, which also tells what a form sent. FLINT is the launcher of a flint_runtime folder.
+"""
+
+import base64
+import http.server
+import json
+import sys
+import tempfile
+import threading
+
+from commands_test import FAILURES, Flint, check, launcher_of
+from images_test import pixels
+from input_test import Page
+
+HEAD = "<!doctype html><title>Form</title><style>body{margin:0}</style>"
+LOG = """<script>window.seen = []; const $ = id => document.getElementById(id);
+const log = (id, ...types) => types.forEach(t => $(id).addEventListener(t, e => seen.push(id + ' ' + t + (e.inputType ? ' ' + e.inputType + ' ' + e.data : ''))));</script>"""
+PAGES = {
+    "/edit": HEAD + LOG + """<input id=t value=abc><input id=n type=number min=0 max=10 step=2 value=4><textarea id=a>one
+two</textarea><input id=ro readonly value=fixed><input id=off disabled><input id=m maxlength=5><input id=p type=password><div id=d tabindex=0>d</div>
+<script>log('t', 'beforeinput', 'input', 'change', 'focus', 'blur'); log('n', 'input', 'change');</script>""",
+    "/boxes": HEAD + LOG + """<form id=f><label id=l>Yes <input type=checkbox id=c></label><label for=r2 id=l2>two</label>
+<input type=radio name=g id=r1 checked value=1><input type=radio name=g id=r2 value=2><input type=radio name=g id=r3 value=3>
+<select id=s><option>red<option value=G selected>green<option disabled>grey<option>blue</select>
+<select id=ms multiple size=3><option id=o1>x<option id=o2 selected>y<option>z</select></form>
+<script>log('c', 'click', 'input', 'change'); log('r2', 'input', 'change'); log('s', 'input', 'change'); log('ms', 'change');
+window.stop = 0; $('c').addEventListener('click', e => { if (stop) { seen.push($('c').checked); e.preventDefault(); } });</script>""",
+    "/valid": HEAD + LOG + """<form id=f action=/sent><input id=u name=u required><input id=e type=email name=e><input id=w name=w pattern="[a-z]{3}">
+<input id=n type=number name=n min=2 max=8 step=2 value=5><input id=url type=url><input id=len minlength=3><input type=checkbox id=c required>
+<select id=s required><option value="">pick<option>one</select><button id=go>Go</button></form>
+<script>log('u', 'invalid'); log('f', 'submit');</script>""",
+    "/login": HEAD + LOG + """<form id=f method=post action="/sent?q=1"><label>Name <input id=user name=user required></label>
+<input id=pass name=pass type=password><input type=hidden name=token value="a&b c"><input type=checkbox name=keep checked>
+<input type=checkbox name=not><input name=off value=1 disabled><select name=lang><option>en<option selected>fa</select>
+<textarea name=note>x
+y</textarea><button id=go name=how value=button>Sign in</button><button id=other formaction=/other formmethod=get name=how value=other>Other</button></form>
+<script>window.stop = 0; $('f').addEventListener('submit', e => { seen.push(['submit', e.submitter && e.submitter.id]); if (stop) e.preventDefault(); });
+$('f').addEventListener('formdata', e => e.formData.append('added', 'late'));</script>""",
+    "/multi": HEAD + LOG + """<form id=f method=post enctype=multipart/form-data action=/sent><input name="a&quot;b" value="1"><input name=c value="é"></form>
+<form id=g action=/sent?old=1#frag><input name=q id=q></form>
+<form id=h action=/sent><input name=x id=x><input name=y></form>""",
+}
+SENT = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self, body):
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path not in PAGES and path != "/favicon.ico":
+            SENT.append(("GET", self.path, None, None, None))
+        self.answer(PAGES.get(path, "<!doctype html><p id=done>done"))
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        SENT.append(("POST", self.path, self.headers.get("Content-Type"), body, self.headers.get("Origin")))
+        self.answer("<!doctype html><p id=done>done")
+
+    def log_message(self, *args):
+        pass
+
+
+def editing(page):
+    flint = page.flint
+    check(flint.ask("type", text="x") == "NO_DOCUMENT", "type without a document is NO_DOCUMENT")
+    flint.ask("navigate", url=page.origin + "/edit")
+    check(flint.ask("type", text="x") == "NOT_INTERACTABLE", "type without the focus is NOT_INTERACTABLE")
+    page.click("#t")
+    flint.ask("key", key="End")
+    check(flint.ask("type", text="de") == {}, "type answers an empty object")
+    page.same("() => [$('t').value, $('t').getAttribute('value'), $('t').selectionStart, seen]",
+              ["abcde", "abc", 5, ["t focus", "t beforeinput insertText de", "t input insertText de"]], "text goes in at the insertion point, with its events")
+    for key in ["ArrowLeft", "Backspace", "Home", "Delete"]:
+        flint.ask("key", key=key)
+    page.same("() => [$('t').value, seen.slice(-1)]", ["bce", ["t input deleteContentForward null"]], "keys move it and delete")
+    page.run("() => { seen.length = 0; }")
+    flint.ask("key", key="Tab")
+    page.same("() => [seen, document.activeElement.id]", [["t change", "t blur"], "n"], "the value is told as changed once the field is left")
+    page.run("() => { $('t').select(); $('t').focus(); }")
+    flint.ask("type", text="new\nline")
+    page.same("() => $('t').value", "newline", "a selection is replaced, and a line end left out")
+    page.run("() => { $('t').addEventListener('beforeinput', e => e.preventDefault()); }")
+    flint.ask("type", text="zzz")
+    page.same("() => $('t').value", "newline", "a beforeinput that is canceled changes nothing")
+
+    page.run("() => { $('n').focus(); seen.length = 0; }")
+    flint.ask("key", key="ArrowUp")
+    page.same("() => [$('n').value, $('n').valueAsNumber, seen]", ["6", 6, ["n input", "n change"]], "an arrow steps a number")
+    page.same("() => { $('n').stepUp(5); return $('n').value; }", "10", "as stepUp does, up to its limit")
+    page.run("() => { $('a').focus(); $('a').setSelectionRange(3, 3); }")
+    flint.ask("key", key="Enter")
+    flint.ask("type", text="1\r\n2")
+    page.same("() => [$('a').value, $('a').textLength, $('a').defaultValue]", ["one\n1\n2\ntwo", 11, "one\ntwo"], "a textarea takes lines")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => $('a').selectionStart", 9, "and an arrow goes to the next")
+    for name, why in [("ro", "read-only"), ("d", "no field")]:
+        page.run("() => $('%s').focus()" % name)
+        check(flint.ask("type", text="x") == "NOT_INTERACTABLE", f"an element that is {why} is NOT_INTERACTABLE")
+    check(page.click("#off") == "NOT_INTERACTABLE", "a disabled field is not clicked")
+    page.click("#m")
+    flint.ask("type", text="1234567")
+    page.same("() => $('m').value", "12345", "maxlength stops the typing")
+    page.same("() => { $('m').value = '123456789'; return [$('m').value.length, $('m').validity.tooLong]; }", [9, False], "but not script")
+    page.same("() => { $('t').setRangeText('X', 0, 3, 'select'); return [$('t').value, $('t').selectionStart, $('t').selectionEnd, $('n').selectionStart]; }",
+              ["Xline", 0, 1, None], "setRangeText puts text in place of a range")
+
+
+def boxes(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/boxes")
+    page.click("#l")
+    page.same("() => [$('c').checked, $('c').hasAttribute('checked'), $('c').matches(':checked'), seen]",
+              [True, False, True, ["c click", "c input", "c change"]], "a label's click checks its box")
+    page.run("() => { seen.length = 0; stop = 1; }")
+    page.click("#c")
+    page.same("() => [$('c').checked, seen]", [True, ["c click", False]], "a click that is canceled leaves it, though it changed meanwhile")
+    page.click("#l2")
+    page.same("() => [$('r1').checked, $('r2').checked, $('f').elements.g.value, $('f').elements.g.length]", [False, True, "2", 3],
+              "one radio button of a group is checked")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => [document.activeElement.id, $('r3').checked, $('r2').checked]", ["r3", True, False], "an arrow goes to the next")
+    page.run("() => { seen.length = 0; $('s').focus(); }")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => [$('s').value, $('s').selectedIndex, $('s').selectedOptions[0].text, seen]", ["blue", 3, "blue", ["s input", "s change"]],
+              "an arrow chooses the next option that is enabled")
+    page.same("() => { $('s').value = 'G'; return $('s').selectedIndex; }", 1,
+              "script chooses by value")
+    page.click("#o1")
+    page.same("() => [...$('ms').selectedOptions].map(o => o.id)", ["o1"], "an option of a list box is clicked")
+    page.same("() => { $('f').reset(); return [$('c').checked, $('r1').checked, $('s').value, $('ms').value]; }", [False, True, "G", "y"],
+              "a reset form is as its attributes say")
+    page.same("() => [$('c').labels[0].id, $('l2').control.id, $('f').length, $('f').elements[0].id, $('c').form === $('f'), document.forms[0] === $('f')]",
+              ["l", "r2", 6, "c", True, True], "labels, controls and forms know each other")
+    page.same("() => { const o = document.createElement('option'); o.text = ' a  b '; $('s').add(o, 0); return [$('s').length, $('s').options[0].value, o.index, $('s').type]; }",
+              [5, "a b", 0, "select-one"], "a select takes another option")
+
+
+def valid(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/valid")
+    page.click("#go")
+    page.same("() => [seen, document.activeElement.id]", [["u invalid"], "u"], "a form that is not valid is not submitted, and the first field shown")
+    page.same("() => [$('u').validity.valueMissing, $('u').validity.valid, $('u').validity === $('u').validity, $('u').validationMessage.length > 0]",
+              [True, False, True, True], "an empty field that is required")
+    for field, bad, good, member in [("e", "a@", "a@b.c", "typeMismatch"), ("w", "abcd", "abc", "patternMismatch"), ("n", "9", "4", "rangeOverflow"),
+                                     ("n", "0", "8", "rangeUnderflow"), ("n", "5", "6", "stepMismatch"), ("url", "x", "x:y", "typeMismatch")]:
+        page.same("() => [%s].map(v => { $('%s').value = v; return $('%s').validity.%s; })" % (json.dumps(bad) + "," + json.dumps(good), field, field, member),
+                  [True, False], f"{member} of {field}")
+    page.click("#len")
+    flint.ask("type", text="ab")
+    page.same("() => [$('len').validity.tooShort, $('c').validity.valueMissing, $('s').validity.valueMissing]", [True, True, True],
+              "a typed text that is short, a box and a choice that are required")
+    page.same("() => { $('u').value = 'x'; $('u').setCustomValidity('no'); const a = [$('u').validity.customError, $('u').validationMessage, $('f').checkValidity()]; "
+              "$('u').setCustomValidity(''); return a; }", [True, "no", False], "a custom message makes a field not valid")
+
+
+def submission(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/login")
+    SENT.clear()
+    page.run("() => { stop = 1; }")
+    page.click("#user")
+    flint.ask("type", text="Ada")
+    flint.ask("key", key="Enter")
+    page.same("() => seen", [["submit", "go"]], "Enter submits by the form's first button")
+    check(SENT == [] and page.url() == "/login", "a submit event that is canceled sends nothing", SENT)
+    page.click("#pass")
+    flint.ask("type", text="s3cret é")
+    page.run("() => { stop = 0; }")
+    check(page.click("#go") == {} and page.node("#done") is not None and page.url() == "/sent?q=1", "a click submits, and the next page is waited for")
+    wanted = b"user=Ada&pass=s3cret+%C3%A9&token=a%26b+c&keep=on&lang=fa&note=x%0D%0Ay&how=button&added=late"
+    check(SENT == [("POST", "/sent?q=1", "application/x-www-form-urlencoded", wanted, page.origin)], "the form's entries are sent", SENT)
+    check(flint.ask("back")["url"].endswith("/login"), "back goes to the form")
+    page.run("() => { $('user').value = 'B'; }")
+    page.click("#other")
+    check(SENT[-1][:2] == ("GET", "/other?user=B&pass=&token=a%26b+c&keep=on&lang=fa&note=x%0D%0Ay&how=other&added=late"),
+          "a button's own action and method count", SENT[-1])
+
+    flint.ask("navigate", url=page.origin + "/multi")
+    page.run("() => { $('f').submit(); }")
+    kind, body = SENT[-1][2], SENT[-1][3]
+    boundary = kind.split("boundary=")[1].encode()
+    check(kind.startswith("multipart/form-data; ") and body == b"--" + boundary + b'\r\nContent-Disposition: form-data; name="a%22b"\r\n\r\n1\r\n--'
+          + boundary + b'\r\nContent-Disposition: form-data; name="c"\r\n\r\n\xc3\xa9\r\n--' + boundary + b"--\r\n", "a multipart form is sent as one", (kind, body))
+    flint.ask("navigate", url=page.origin + "/multi")
+    page.click("#q")
+    flint.ask("type", text="a b")
+    flint.ask("key", key="Enter")
+    check(page.url() == "/sent?q=a+b#frag", "Enter submits a form of one field, whose query takes the old one's place", page.url())
+    flint.ask("navigate", url=page.origin + "/multi")
+    page.click("#x")
+    flint.ask("key", key="Enter")
+    check(page.url() == "/multi", "but not one of several fields without a button", page.url())
+    page.same("() => [...new FormData($('f')).entries()]", [['a"b', "1"], ["c", "é"]], "FormData takes a form")
+
+
+def looks(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/edit")
+    page.same("() => [$('t').offsetWidth > 100, $('t').offsetHeight > 15, $('a').offsetHeight > $('t').offsetHeight]", [True, True, True], "fields have their sizes")
+
+    def dark(selector):
+        rect = flint.ask("rect", node=page.node(selector))["rect"]
+        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        x0, y0 = int(rect["x"]) + 3, int(rect["y"]) + 3
+        return sum(rows[y][x * 4] < 100 for y in range(y0, y0 + int(rect["height"]) - 6) for x in range(x0, x0 + int(rect["width"]) - 6))
+
+    empty = dark("#m")
+    page.click("#m")
+    flint.ask("type", text="mmm")
+    page.run("() => $('m').blur()")
+    check(empty == 0 and dark("#m") > 30, "a field shows what is typed")
+    flint.ask("navigate", url=page.origin + "/boxes")
+    before = dark("#c")
+    page.run("() => { $('c').checked = true; }")
+    check(before == 0 and dark("#c") > 10, "a box shows its mark")
+    check(dark("#s") > 20, "a drop-down box shows its choice")
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in [editing, boxes, valid, submission, looks]:
+        with tempfile.TemporaryDirectory() as folder:
+            flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+            try:
+                part(Page(flint, origin))
+            except (AssertionError, KeyError, TypeError, ValueError, IndexError) as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+            check(flint.close() == 0, f"{part.__name__}: flint ends with 0")
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
