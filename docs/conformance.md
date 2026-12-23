@@ -678,14 +678,16 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 138 interfaces:
+page's scripts. It keeps 170 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
   `Text`, `Comment`, `ProcessingInstruction`), its collections (`NodeList`, `HTMLCollection`, `DOMTokenList`),
   `MutationObserver` and `MutationRecord`, `NodeIterator`, `TreeWalker` and `NodeFilter`.
 - HTML: `HTMLElement` and the simple element interfaces (`html`, `head`, `title`, `base`, `link`, `meta`, `style`,
-  `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, `iframe`, unknown elements, and `script`), `DOMStringMap`, `Window`,
+  `body`, headings, `p`, `div`, `span`, `a`, `area`, `template`, `img`, `picture`, `source`, `iframe`, unknown elements, and `script`), those of
+  tables (`HTMLTableElement`, its sections, rows, cells, caption and columns, with the members that find, make and delete them), those of the other
+  elements but `audio`, `video`, `track`, `slot` and `marquee`, with attributes that reflect a string or a boolean alone, `DOMStringMap`, `Window`,
   `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
   `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
 - Input: `UIEvent`, `FocusEvent`, `MouseEvent`, `PointerEvent` (without coalesced and predicted events and the angles),

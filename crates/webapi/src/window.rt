@@ -35,7 +35,7 @@ use crate::local::Local;
 use crate::modules;
 use crate::net::{self, FETCH_TASK};
 use crate::node_api;
-use crate::nodes::{self, Nodes};
+use crate::nodes::{self, Nodes, done};
 use crate::observers::{self, Observers};
 use crate::page;
 use crate::realm::{ADOPTED_PREVENT, ADOPTED_SET, GET_HANDLER, GET_PROPERTY, GET_REFLECTED, ILLEGAL_CONSTRUCTOR, GRAPH_FAILED, GRAPH_LOADED, ITERATOR_NEXT, Interfaces, META_RESOLVE, NEW_IMAGE, NEW_OPTION, NOTIFY, REPORT, PUT_FORWARDS, REPLACE, RUN_MICROTASK, SET_HANDLER, SET_PROPERTY, SET_REFLECTED, SHARED, UPDATE_IMAGE};
@@ -44,13 +44,14 @@ use crate::resources::{self, ELEMENT_TASK};
 use crate::scripting::{self, PARSE_TASK};
 use crate::sources::{self, Written};
 use crate::storage;
+use crate::tables;
 use crate::things::{self, Things};
 use crate::view;
 use crate::traversal::{self, Traversers};
 use crate::violations::{self, Resource};
 use crate::xhr_api;
 use dom::events::Target;
-use dom::node::NodeId;
+use dom::node::{Exception, NodeId};
 use font::helper::Helper;
 use js::agent::{Abrupt, Agent, Clock, Completion, Host, MAX_ACTIVATIONS, MAX_REJECTIONS, Rejection};
 use js::builtin::Builtin;
@@ -622,6 +623,9 @@ fn run(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new
             if let Some(value) = controls::member(agent, id, this, arguments, budget)? {
                 return Ok(value);
             }
+            if let Some(value) = tables::member(agent, id, this, arguments, budget)? {
+                return Ok(value);
+            }
             if let Some(value) = input::member(agent, id, this, arguments, budget)? {
                 return Ok(value);
             }
@@ -1131,6 +1135,17 @@ fn finish_task(agent: &mut Agent<Window>, outcome: Completion<()>) -> Completion
     }
 }
 
+/// Whether the page's document is render-blocked (HTML §3.1.4): an element of it blocks rendering, or its body, before which one may
+/// come that does, has not come. The time that the standard leaves to the user agent ends for the second once all is parsed.
+fn is_render_blocked(host: &Window) -> Result<bool, Exception> {
+    let Some(page) = host.local(0) else { return Ok(false) };
+    if page.resources.blocks_rendering() {
+        return Ok(true);
+    }
+    let dom = &host.nodes.dom;
+    Ok(!page.scripting.is_content_loaded() && dom.document_data(page.document)?.content_type.as_slice() == b"text/html" && events::body(dom, page.document)?.is_none())
+}
+
 /// One step of the page's event loop: runs the timer or the frame that is due first, or says what the host does.
 #[unconfined]
 pub fn step(agent: &mut Agent<Window>) -> Completion<Step> {
@@ -1149,7 +1164,7 @@ pub fn step(agent: &mut Agent<Window>) -> Completion<Step> {
         }
     }
     let now = agent.host.elapsed()?;
-    let held = now < RENDER_BLOCKING_LIMIT && agent.host.local(0).map_or(false, |page| page.resources.blocks_rendering());
+    let held = now < RENDER_BLOCKING_LIMIT && done!(agent, is_render_blocked(&agent.host));
     agent.host.events.hold_frames(held);
     let timeout = agent.host.first_timeout();
     if let Some((realm, number, ends)) = timeout {
@@ -1177,17 +1192,24 @@ pub fn step(agent: &mut Agent<Window>) -> Completion<Step> {
             finished?;
             Ok(Step::Again)
         }
-        Next::Wait(until) => {
-            let first = match timeout {
-                Some((_, _, ends)) => if ends < until { ends } else { until },
-                None => until,
+        found @ (Next::Wait(_) | Next::Idle) => {
+            let mut first = match found {
+                Next::Wait(until) => Some(until),
+                _ => None,
             };
-            Ok(Step::Wait(first.saturating_sub(now)))
+            // A frame that is held comes at the end of its time, whatever else happens.
+            let released = if held { Some(RENDER_BLOCKING_LIMIT) } else { None };
+            for due in [timeout.map(|(_, _, ends)| ends), released] {
+                first = match (first, due) {
+                    (Some(first), Some(due)) => Some(first.min(due)),
+                    (first, due) => first.or(due),
+                };
+            }
+            Ok(match first {
+                Some(first) => Step::Wait(first.saturating_sub(now)),
+                None => Step::Idle,
+            })
         }
-        Next::Idle => match timeout {
-            Some((_, _, ends)) => Ok(Step::Wait(ends.saturating_sub(now))),
-            None => Ok(Step::Idle),
-        },
         Next::Timer(handle, realm) => {
             let Some(handler) = agent.host.events.start_timer(handle) else { return Err(Abrupt::Defect) };
             let before = frames::enter(agent, realm)?;
