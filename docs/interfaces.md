@@ -73,7 +73,7 @@ error") and the error line tells the caller why, so it is an orderly close; of �
 arguments and configuration, 3 for startup and the sandbox, and 4 for a supervisor that cannot go on, none of
 which this is.
 
-What a valid request gets depends on the session's state (`crates/supervisor/src/state.rt`, §7): in Idle and
+What a valid request gets depends on the session's state (`crates/automation/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
 `importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready).
 
@@ -285,6 +285,20 @@ that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trus
 Its `#[test]` functions run with `scripts/bazel test //crates/wire:wire_test`; the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
 cases, the lifecycle's signals, and isolation).
+
+## The `automation` crate
+
+Commands as data (§6, §8.2), over `wire` alone: it reads no pipe and no clock. The supervisor and the worker both write and read
+their messages with it, so each text has one definition.
+
+| Module | Gives |
+|---|---|
+| `state` | `State`, `admit(state, method) -> Admission`: what a method gets in each state of the session (§7), with its contract |
+| `request` | `integer`, `string`, `is_set`, `generation_of`: a request's checked parameters; `to_page(request, time)`, `viewport`, `screenshot`, `CONSOLE`: the page's command for it; `acts(method)`: whether what it makes the page go to is waited for |
+| `reply` | `refusal`, `result_of(frame, method)`, `size`, `entries`: a page's reply, each `None` where it is not what the method answers |
+| `result` | `node`, `nodes`, `member`, `place`, `rect`, `size`, `picture_head`, `info`: the results' texts, a length exact in CSS pixels; `cut(text, most)` |
+| `wait` | `Awaited {named, is_reached(visible)}`: when a wait ends; `time_of(request, session)`, `GRACE_MS` |
+| `console` | `Console {new, push(generation, severity, message), result}`: the last 128 entries |
 
 ## The `policy` crate
 

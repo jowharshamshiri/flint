@@ -13,11 +13,16 @@
 //! whose exchange fails leaves the session Failed, with no document. The cookie jar, origin storage and history
 //! are the supervisor's (§4, D07), and snapshots export and import the jar and localStorage (§7).
 
+use automation::console::Console;
+use automation::reply;
+use automation::request;
+use automation::result;
+use automation::state::{self, Admission, State};
+use automation::wait;
 use crate::broker::{Broker, Failure, Fetched, Trip};
 use crate::child::{Broken, Launcher};
 use crate::hub::{self, Awaited, Hub, News, Who};
 use crate::os::{self, Read};
-use crate::state::{self, Admission, State};
 use crate::cli::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
 use policy::referrer::{Policy, Source};
 use policy::url::{self, Url};
@@ -31,8 +36,7 @@ use wire::config::{self, Config, Viewport};
 use wire::envelope::{self, Lines, Method, Recent, Request};
 use wire::errors::{Code, Diagnostic};
 use wire::ipc::Violation;
-use wire::json::Kind;
-use wire::text::{self, Text};
+use wire::text::Text;
 
 /// The worker's generation while no document has been committed; each navigation's document gets the next.
 const IDLE_GENERATION: u64 = 0;
@@ -64,9 +68,8 @@ pub struct Session {
     next_generation: u64,
     /// The navigation that is under way.
     travel: Option<Travel>,
-    /// The console's last entries, and the number of the next.
-    console: VecDeque<ConsoleEntry>,
-    next_sequence: u64,
+    /// The console's last entries.
+    console: Console,
 }
 
 /// The folder part of `path`, with its slash; empty for a bare name.
@@ -118,60 +121,8 @@ fn ca_bundle(config_path: &[u8], configured: &Option<Vec<u8>>) -> Result<Vec<u8>
     }
 }
 
-/// The worker's command payload for a viewport of this size.
-fn viewport_command(viewport: Viewport) -> Vec<u8> {
-    let mut payload = Text::new();
-    payload.raw(b"{\"command\":{\"method\":\"viewport\",\"params\":{\"width\":");
-    payload.number(viewport.width as u64);
-    payload.raw(b",\"height\":");
-    payload.number(viewport.height as u64);
-    payload.raw(b"}}}");
-    payload.bytes
-}
-
-/// The integer member `name` of object `object` in a frame, from 1 to 4096.
-fn dimension(frame: &wire::ipc::Frame, object: usize, name: &[u8]) -> Option<u64> {
-    let document = &frame.document;
-    let node = document.node(document.member(object, name)?)?;
-    if node.kind != Kind::Number || node.span.start > node.span.end || node.span.end > frame.source.len() {
-        return None;
-    }
-    text::integer(&frame.source[node.span.start..node.span.end], 1, 4096)
-}
-
-/// Whether a reply frame succeeded with a result of exactly {width, height} of `viewport`.
-fn confirms(frame: &wire::ipc::Frame, viewport: Viewport) -> bool {
-    let document = &frame.document;
-    let Some(ok) = document.member(frame.payload, b"ok") else { return false };
-    let Some(ok) = document.node(ok) else { return false };
-    if ok.kind != Kind::True {
-        return false;
-    }
-    let Some(result) = document.member(frame.payload, b"result") else { return false };
-    if document.unknown_member(result, &[b"width", b"height"]).is_some() {
-        return false;
-    }
-    dimension(frame, result, b"width") == Some(viewport.width as u64)
-        && dimension(frame, result, b"height") == Some(viewport.height as u64)
-}
-
-/// The most bytes of a refusal's message that are passed on.
-const MAX_MESSAGE_BYTES: usize = 4096;
-
-/// The worker's refusal code and its message, if its reply was one.
-fn refusal(frame: &wire::ipc::Frame) -> Option<(Code, Vec<u8>)> {
-    let document = &frame.document;
-    let error = document.member(frame.payload, b"error")?;
-    let code = document.node(document.member(error, b"code")?)?;
-    if code.kind != Kind::String {
-        return None;
-    }
-    let code = Code::named(document.text_of(code.span))?;
-    let message = match document.member(error, b"message").and_then(|at| document.node(at)) {
-        Some(node) if node.kind == Kind::String => document.text_of(node.span),
-        _ => b"",
-    };
-    Some((code, if message.len() > MAX_MESSAGE_BYTES { b"".to_vec() } else { message.to_vec() }))
+fn size_of(viewport: Viewport) -> (u64, u64) {
+    (viewport.width as u64, viewport.height as u64)
 }
 
 /// What became of a command that needed the worker.
@@ -195,7 +146,7 @@ fn ask(hub: &mut Hub, payload: &[u8], max_body: usize, deadline: u64) -> Asked {
 fn judged(answer: Awaited) -> Asked {
     let refused = match (&answer.reply, answer.failed) {
         (_, Some(code)) => Some((code, b"the page's answer was cut short".to_vec())),
-        (Some(frame), None) => refusal(frame),
+        (Some(frame), None) => reply::refusal(frame),
         (None, None) => None,
     };
     match refused {
@@ -207,10 +158,10 @@ fn judged(answer: Awaited) -> Asked {
 /// Resizes the worker's surface.
 #[unconfined]
 fn resize(hub: &mut Hub, viewport: Viewport, deadline: u64) -> Asked {
-    match ask(hub, &viewport_command(viewport), 0, deadline) {
+    match ask(hub, &request::viewport(size_of(viewport)), 0, deadline) {
         Asked::Done(answer) => {
             let confirmed = match &answer.reply {
-                Some(frame) => confirms(frame, viewport),
+                Some(frame) => reply::size(frame) == Some(size_of(viewport)),
                 None => false,
             };
             if confirmed { Asked::Done(answer) } else { Asked::Broke(Who::Worker, Broken::Violation(Violation::Malformed)) }
@@ -246,58 +197,6 @@ fn broke(session: &mut Session, id: &[u8], who: Who, broken: Broken) -> Handled 
     let fatal = !retire(session, broken);
     let (code, message) = broken_code(who, broken);
     Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
-}
-
-/// The value of a request's integer parameter, which `envelope::parse` has checked.
-fn integer_param(request: &Request, name: &[u8]) -> u64
-    ensures { result < 2 ^ 32 }
-{
-    let document = &request.document;
-    let Some(at) = document.member(request.params, name) else { return 0 };
-    let Some(node) = document.node(at) else { return 0 };
-    if node.span.start > node.span.end || node.span.end > request.source.len() {
-        return 0;
-    }
-    match text::integer(&request.source[node.span.start..node.span.end], 0, u32::MAX as u64) {
-        Some(value) => value,
-        None => 0,
-    }
-}
-
-/// The value of a request's string parameter, which `envelope::parse` has checked.
-fn string_param<'a>(request: &'a Request, name: &[u8]) -> &'a [u8] {
-    let document = &request.document;
-    let Some(at) = document.member(request.params, name) else { return b"" };
-    let Some(node) = document.node(at) else { return b"" };
-    if node.kind != Kind::String {
-        return b"";
-    }
-    document.text_of(node.span)
-}
-
-fn info(session: &Session) -> Vec<u8> {
-    let mut result = Text::new();
-    result.raw(b"{\"version\":");
-    result.string(crate::cli::VERSION);
-    result.raw(b",\"protocol\":1,\"session\":");
-    result.string(&session.id);
-    result.raw(b",\"state\":");
-    result.string(session.state.name());
-    match &session.document {
-        Some(document) => {
-            result.raw(b",\"url\":");
-            result.string(document.url.as_slice());
-            result.raw(b",\"generation\":");
-            result.counter(document.generation);
-        }
-        None => result.raw(b",\"url\":null,\"generation\":null"),
-    }
-    result.raw(b",\"viewport\":{\"width\":");
-    result.number(session.viewport.width as u64);
-    result.raw(b",\"height\":");
-    result.number(session.viewport.height as u64);
-    result.raw(b"}}");
-    result.bytes
 }
 
 /// What handling a request came to: the response line, whether the session closes, and whether the supervisor
@@ -594,7 +493,7 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
             Asked::Done(answer) => if delivery.sizing {
                 delivery.sizing = false;
                 let confirmed = match &answer.reply {
-                    Some(frame) => confirms(frame, session.viewport),
+                    Some(frame) => reply::size(frame) == Some(size_of(session.viewport)),
                     None => false,
                 };
                 if !confirmed {
@@ -662,7 +561,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
             first.push_back(part);
         }
     }
-    if let Err((who, broken)) = session.hub.begin(&viewport_command(session.viewport), 0) {
+    if let Err((who, broken)) = session.hub.begin(&request::viewport(size_of(session.viewport)), 0) {
         return Err(lost(session, who, broken));
     }
     Ok(Delivery { generation, fetched, place, first, sizing: true, given: 0, fed: false })
@@ -957,17 +856,8 @@ fn drift(session: &mut Session) -> bool {
 /// Tells in the console what a page's own navigation came to. False if the supervisor cannot go on.
 fn tell_astray(session: &mut Session, astray: Astray) -> bool {
     let generation = session.next_generation.saturating_sub(1);
-    note(session, generation, b"error", astray.message);
+    session.console.push(generation, b"error", astray.message);
     !astray.fatal
-}
-
-/// Adds an entry to the console's ring.
-fn note(session: &mut Session, generation: u64, severity: &[u8], message: Vec<u8>) {
-    if session.console.len() >= MAX_ENTRIES_SHOWN {
-        session.console.pop_front();
-    }
-    session.console.push_back(ConsoleEntry { sequence: session.next_sequence, generation, severity: severity.to_vec(), message });
-    session.next_sequence = session.next_sequence.saturating_add(1);
 }
 
 /// The snapshot of the cookie jar and localStorage.
@@ -1021,86 +911,13 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
     }
 }
 
-/// How much longer than its own time a wait's answer may take: less than the 250 ms of §8.2.
-const WAIT_GRACE_MS: u64 = 200;
-
-/// The JSON of a request's parameter, if it is there.
-fn written(request: &Request, name: &[u8]) -> Option<Vec<u8>> {
-    let node = request.document.node(request.document.member(request.params, name)?)?;
-    if node.kind == Kind::String {
-        // A string's span is of its decoded text.
-        let mut out = Text::new();
-        out.string(request.document.text_of(node.span));
-        return Some(out.bytes);
-    }
-    Some(request.source.get(node.span.start..node.span.end)?.to_vec())
-}
-
-/// The members of a method's result, each of which is there.
-fn result_members(method: Method) -> &'static [&'static [u8]] {
-    match method {
-        Method::Query | Method::Wait => &[b"node"],
-        Method::QueryAll => &[b"nodes"],
-        Method::Text => &[b"text"],
-        Method::Attribute | Method::Evaluate => &[b"value"],
-        Method::Rect => &[b"rect"],
-        Method::Scroll => &[b"x", b"y"],
-        _ => &[],
-    }
-}
-
-/// The result of a worker's reply as it is passed on: an object of exactly `members`.
-fn result_text(answered: &Awaited, members: &[&[u8]]) -> Option<Vec<u8>> {
-    let frame = answered.reply.as_ref()?;
-    let at = frame.document.member(frame.payload, b"result")?;
-    let node = frame.document.node(at)?;
-    if node.kind != Kind::Object || node.count != members.len() || frame.document.unknown_member(at, members).is_some() {
-        return None;
-    }
-    Some(frame.source.get(node.span.start..node.span.end)?.to_vec())
-}
-
 /// Whether a request's node handle is of the document that the page has.
 fn is_current(session: &Session, request: &Request) -> bool {
-    let document = &request.document;
-    let Some(handle) = document.member(request.params, b"node") else { return true };
-    let named = match document.member(handle, b"generation").and_then(|at| document.node(at)) {
-        Some(node) => text::counter(document.text_of(node.span)),
-        None => None,
-    };
-    match (&session.document, named) {
-        (Some(committed), Some(generation)) => committed.generation == generation,
+    match (request::generation_of(request), &session.document) {
+        (None, _) => true,
+        (Some(Some(generation)), Some(committed)) => committed.generation == generation,
         _ => false,
     }
-}
-
-/// The worker's request for a command that the page answers: its parameters go as the caller wrote them, which `envelope::parse`
-/// has checked. `time` is what a wait has left.
-fn page_request(request: &Request, time: Option<u64>) -> Vec<u8> {
-    let mut payload = Text::new();
-    payload.raw(b"{\"command\":{\"method\":");
-    payload.string(request.method.name());
-    payload.raw(b",\"params\":{");
-    let mut first = true;
-    for name in [b"selector".as_slice(), b"node", b"name", b"state", b"source", b"x", b"y", b"key", b"text"] {
-        let Some(value) = written(request, name) else { continue };
-        if !first {
-            payload.raw(b",");
-        }
-        first = false;
-        payload.key(name);
-        payload.raw(&value);
-    }
-    if request.method == Method::Evaluate {
-        payload.raw(b",\"args\":");
-        payload.raw(&written(request, b"args").unwrap_or(b"[]".to_vec()));
-    }
-    if let Some(time) = time {
-        payload.raw(b",\"timeoutMs\":");
-        payload.number(time);
-    }
-    payload.raw(b"}}}");
-    payload.bytes
 }
 
 /// The answer to a command whose navigation came to nothing.
@@ -1114,7 +931,7 @@ fn failure_of(id: &[u8], astray: Astray) -> Handled {
 fn page_answer(session: &mut Session, request: &Request, asked: Asked, acts: bool, deadline: u64) -> Handled {
     let id = &request.id;
     match asked {
-        Asked::Done(answered) => match result_text(&answered, result_members(request.method)) {
+        Asked::Done(answered) => match answered.reply.as_ref().and_then(|frame| reply::result_of(frame, request.method)) {
             Some(result) => if acts {
                 match follow(session, deadline) {
                     Ok(()) => answer(envelope::success(id, &result)),
@@ -1143,12 +960,8 @@ fn page_command(session: &mut Session, request: &Request) -> Handled {
     if !is_current(session, request) {
         return answer(envelope::failure(Some(id), Code::StaleNode, b"the node belongs to a retired document"));
     }
-    let acts = match request.method {
-        Method::Click | Method::Type | Method::Key | Method::Evaluate | Method::Scroll => true,
-        _ => false,
-    };
-    let asked = ask(&mut session.hub, &page_request(request, None), 0, deadline);
-    page_answer(session, request, asked, acts, deadline)
+    let asked = ask(&mut session.hub, &request::to_page(request, None), 0, deadline);
+    page_answer(session, request, asked, request::acts(request.method), deadline)
 }
 
 /// A wait of `time` milliseconds: its page may go to another document meanwhile, in which it goes on. Its end by its time leaves the
@@ -1157,13 +970,13 @@ fn page_command(session: &mut Session, request: &Request) -> Handled {
 fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled {
     let id = &request.id;
     let ends = os::now_ms().saturating_add(time);
-    let answer_by = ends.saturating_add(WAIT_GRACE_MS);
+    let answer_by = ends.saturating_add(wait::GRACE_MS);
     // The page that is there was asked, and has not answered.
     let mut asked = false;
     loop {
         if !is_delivering(session) {
             if !asked {
-                if let Err((who, broken)) = session.hub.begin(&page_request(request, Some(os::remaining(ends) as u64)), 0) {
+                if let Err((who, broken)) = session.hub.begin(&request::to_page(request, Some(os::remaining(ends) as u64)), 0) {
                     return broke(session, id, who, broken);
                 }
                 asked = true;
@@ -1218,52 +1031,20 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
     }
 }
 
-/// The most entries that the console's ring keeps (§7).
-const MAX_ENTRIES_SHOWN: usize = 128;
-
-/// An entry of the console.
-#[derive(Drop)]
-struct ConsoleEntry {
-    sequence: u64,
-    generation: u64,
-    severity: Vec<u8>,
-    message: Vec<u8>,
-}
-
 /// Takes what the page wrote to its console since it was asked last into the session's ring; the code if it broke.
 #[unconfined]
 fn drain_console(session: &mut Session, deadline: u64) -> Result<(), (Who, Broken)> {
     let Some(generation) = session.document.as_ref().map(|document| document.generation) else { return Ok(()) };
-    let answered = match ask(&mut session.hub, b"{\"command\":{\"method\":\"console\",\"params\":{}}}", 0, deadline) {
+    let answered = match ask(&mut session.hub, request::CONSOLE, 0, deadline) {
         Asked::Done(answered) => answered,
         Asked::Refused(..) => return Ok(()),
         Asked::Broke(who, broken) => return Err((who, broken)),
     };
-    let malformed = Err((Who::Worker, Broken::Violation(Violation::Malformed)));
-    let Some(frame) = &answered.reply else { return malformed };
-    let document = &frame.document;
-    let Some(entries) = document.member(frame.payload, b"result").and_then(|result| document.member(result, b"entries")) else { return malformed };
-    let Some(list) = document.node(entries) else { return malformed };
-    if list.kind != Kind::Array {
-        return malformed;
-    }
-    let mut at = document.element(entries, 0);
-    for _ in 0..list.count {
-        let Some(place) = at else { return malformed };
-        let Some(entry) = document.node(place) else { return malformed };
-        let severity = document.member(place, b"severity").and_then(|at| document.node(at));
-        let message = document.member(place, b"message").and_then(|at| document.node(at));
-        let (Some(severity), Some(message)) = (severity, message) else { return malformed };
-        if severity.kind != Kind::String || message.kind != Kind::String {
-            return malformed;
-        }
-        let (severity, message) = (document.text_of(severity.span), document.text_of(message.span));
-        let known = severity == b"log" || severity == b"info" || severity == b"warn" || severity == b"error" || severity == b"debug";
-        if !known || message.len() > MAX_MESSAGE_BYTES {
-            return malformed;
-        }
-        note(session, generation, severity, message.to_vec());
-        at = Some(entry.next);
+    let Some(entries) = answered.reply.as_ref().and_then(reply::entries) else {
+        return Err((Who::Worker, Broken::Violation(Violation::Malformed)));
+    };
+    for (severity, message) in entries {
+        session.console.push(generation, &severity, message);
     }
     Ok(())
 }
@@ -1275,26 +1056,7 @@ fn console(session: &mut Session, id: &[u8]) -> Handled {
     if let Err((who, broken)) = drain_console(session, deadline) {
         return broke(session, id, who, broken);
     }
-    let mut out = Text::new();
-    out.raw(b"{\"entries\":[");
-    let mut first = true;
-    for entry in &session.console {
-        if !first {
-            out.raw(b",");
-        }
-        first = false;
-        out.raw(b"{\"sequence\":");
-        out.counter(entry.sequence);
-        out.raw(b",\"generation\":");
-        out.counter(entry.generation);
-        out.raw(b",\"severity\":");
-        out.string(&entry.severity);
-        out.raw(b",\"message\":");
-        out.string(&entry.message);
-        out.raw(b"}");
-    }
-    out.raw(b"]}");
-    answer(envelope::success(id, &out.bytes))
+    answer(envelope::success(id, &session.console.result()))
 }
 
 /// The most bytes of a screenshot's PNG (§8.2).
@@ -1304,47 +1066,19 @@ const MAX_PNG_BYTES: usize = 11 * 1024 * 1024;
 #[unconfined]
 fn screenshot(session: &mut Session, request: &Request) -> Handled {
     let id = &request.id;
-    let whole = match request.document.member(request.params, b"fullPage") {
-        Some(at) => match request.document.node(at) {
-            Some(node) => node.kind == Kind::True,
-            None => false,
-        },
-        None => false,
-    };
     let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-    let mut command = Text::new();
-    command.raw(b"{\"command\":{\"method\":\"screenshot\",\"params\":{\"fullPage\":");
-    command.boolean(whole);
-    command.raw(b"}}}");
-    let answered = match ask(&mut session.hub, &command.bytes, MAX_PNG_BYTES, deadline) {
+    let answered = match ask(&mut session.hub, &request::screenshot(request::is_set(request, b"fullPage")), MAX_PNG_BYTES, deadline) {
         Asked::Done(answered) => answered,
         Asked::Refused(code, message) => return answer(envelope::failure(Some(id), code, &message)),
         Asked::Broke(who, broken) => return broke(session, id, who, broken),
     };
-    let size = match &answered.reply {
-        Some(frame) => match frame.document.member(frame.payload, b"result") {
-            Some(result) => (dimension(frame, result, b"width"), dimension(frame, result, b"height")),
-            None => (None, None),
-        },
-        None => (None, None),
-    };
-    let (Some(width), Some(height)) = size else {
+    let Some(size) = answered.reply.as_ref().and_then(reply::size) else {
         return broke(session, id, Who::Worker, Broken::Violation(Violation::Malformed));
     };
-    let mut result = Text::new();
-    result.raw(b"{\"mime\":\"image/png\",\"width\":");
-    result.number(width);
-    result.raw(b",\"height\":");
-    result.number(height);
-    result.raw(b",\"base64\":\"");
+    let mut result = result::picture_head(size);
     transport::base64::push(&mut result.bytes, &answered.body);
     result.raw(b"\"}");
     answer(envelope::success(id, &result.bytes))
-}
-
-/// The time that a wait has.
-fn wait_time(session: &Session, request: &Request) -> u64 {
-    if request.document.member(request.params, b"timeoutMs").is_some() { integer_param(request, b"timeoutMs") } else { session.timeout_ms as u64 }
 }
 
 #[unconfined]
@@ -1353,7 +1087,7 @@ fn handle(session: &mut Session, request: Request) -> Handled {
     if is_delivering(session) {
         // There is no page for a command until the document that is on its way has come.
         if request.method == Method::Wait {
-            return wait_command(session, &request, wait_time(session, &request));
+            return wait_command(session, &request, wait::time_of(&request, session.timeout_ms as u64));
         }
         if request.method != Method::Close {
             if let Err(astray) = arrive(session) {
@@ -1375,15 +1109,18 @@ fn handle(session: &mut Session, request: Request) -> Handled {
         Admission::Run => {}
     }
     match request.method {
-        Method::Info => answer(envelope::success(id, &info(session))),
+        Method::Info => {
+            let document = session.document.as_ref().map(|document| (document.url.as_slice(), document.generation));
+            answer(envelope::success(id, &result::info(crate::cli::VERSION, &session.id, session.state, document, size_of(session.viewport))))
+        }
         Method::Close => {
             session.state = State::Closed;
             Handled { response: envelope::success(id, b"{}"), close: true, fatal: false }
         }
         Method::Viewport => {
             let wanted = Viewport {
-                width: integer_param(&request, b"width") as u32,
-                height: integer_param(&request, b"height") as u32,
+                width: request::integer(&request, b"width") as u32,
+                height: request::integer(&request, b"height") as u32,
             };
             let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
             if session.hub.worker.is_some() {
@@ -1394,19 +1131,13 @@ fn handle(session: &mut Session, request: Request) -> Handled {
                 }
             }
             session.viewport = wanted;
-            let mut result = Text::new();
-            result.raw(b"{\"width\":");
-            result.number(wanted.width as u64);
-            result.raw(b",\"height\":");
-            result.number(wanted.height as u64);
-            result.raw(b"}");
-            answer(envelope::success(id, &result.bytes))
+            answer(envelope::success(id, &result::size(size_of(wanted))))
         }
         Method::Navigate => {
-            let text = string_param(&request, b"url");
+            let text = request::string(&request, b"url");
             match url::parse(text, None) {
                 Ok(target) => {
-                    let wait: &'static [u8] = if string_param(&request, b"wait") == b"domcontentloaded" { b"domcontentloaded" } else { b"load" };
+                    let wait: &'static [u8] = if request::string(&request, b"wait") == b"domcontentloaded" { b"domcontentloaded" } else { b"load" };
                     navigate(session, id, target, wait)
                 }
                 Err(_) => answer(envelope::failure(Some(id), Code::InvalidRequest, b"url is not an absolute URL")),
@@ -1425,7 +1156,7 @@ fn handle(session: &mut Session, request: Request) -> Handled {
         Method::Screenshot => screenshot(session, &request),
         Method::Query | Method::QueryAll | Method::Text | Method::Attribute | Method::Rect => page_command(session, &request),
         Method::Wait => {
-            let time = wait_time(session, &request);
+            let time = wait::time_of(&request, session.timeout_ms as u64);
             wait_command(session, &request, time)
         }
         Method::Evaluate | Method::Scroll | Method::Click | Method::Type | Method::Key => page_command(session, &request),
@@ -1479,8 +1210,7 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         document: None,
         next_generation: IDLE_GENERATION + 1,
         travel: None,
-        console: VecDeque::new(),
-        next_sequence: 1,
+        console: Console::new(),
     })
 }
 #[unconfined]
