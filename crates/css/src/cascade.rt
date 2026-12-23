@@ -15,12 +15,14 @@ use crate::matching::{self, ElementState};
 use crate::media::{Env, MediaList};
 use crate::parse::Stream;
 use crate::props::{self, Specified, Wide};
-use crate::selector::{Namespaces, PseudoElement, Selectors, Specificity};
+use crate::selector::{Complex, Namespaces, PseudoElement, Selectors, Simple, Specificity};
 use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
 use crate::token::Kind;
 use crate::ua;
+use dom::name;
 use dom::node::{Dom, Exception, NodeId};
+use std::collections::HashMap;
 use std::vec::Vec;
 
 /// How deeply @import may nest.
@@ -209,6 +211,87 @@ pub struct Collected {
     pub keyframes: Vec<(Source, usize)>,
     /// @font-face rules in effect.
     pub font_faces: Vec<(Source, usize)>,
+    /// The places of the entries by what the last compound of each of their selectors asks of an element (`key_of`), and those
+    /// of the selectors that ask for no id, class or name: an element's rules are among these.
+    keyed: HashMap<Text, Vec<usize>>,
+    unkeyed: Vec<usize>,
+}
+
+impl Collected {
+    /// No rules.
+    pub fn none() -> Collected {
+        Collected {
+            entries: Vec::new(),
+            ua_ranks: Vec::new(),
+            author_ranks: Vec::new(),
+            author_outer: 0,
+            keyframes: Vec::new(),
+            font_faces: Vec::new(),
+            keyed: HashMap::new(),
+            unkeyed: Vec::new(),
+        }
+    }
+
+    /// The entries that may match an element, in order: each that does is among them.
+    fn relevant(&self, dom: &Dom, element: NodeId) -> Result<Vec<usize>, Exception> {
+        let mut out = self.unkeyed.clone();
+        let e = dom.element(element)?;
+        let mut keys: Vec<Text> = Vec::new();
+        keys.push(text::lowercase(&text::from_dom(&e.local)));
+        for a in e.attributes.iter() {
+            if !a.namespace.is_none() {
+                continue;
+            }
+            if name::is(&a.local, b"id") {
+                keys.push(marked(0x23, &text::from_dom(&a.value)));
+            } else if name::is(&a.local, b"class") {
+                for class in text::from_dom(&a.value).split(|&c| c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D) {
+                    keys.push(marked(0x2E, class));
+                }
+            }
+        }
+        for key in keys.iter() {
+            if let Some(places) = self.keyed.get(key) {
+                out.extend_from_slice(places);
+            }
+        }
+        // A rule comes once, though several of its selectors, or classes of the element, name it.
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+}
+
+/// An id's or a class's key: `#` or `.` and its name in lower case, as a document in quirks mode matches it in any case.
+fn marked(mark: u32, given: &[u32]) -> Text {
+    let mut out: Text = Vec::new();
+    out.push(mark);
+    out.extend_from_slice(&text::lowercase(given));
+    out
+}
+
+/// What the last compound of a selector asks of an element: an id, else a class, else a name. None if it asks for none.
+fn key_of(complex: &Complex) -> Option<Text> {
+    let mut found: Option<Text> = None;
+    let mut rank: u8 = 0;
+    for simple in complex.compounds.last()?.simples.iter() {
+        match simple {
+            Simple::Id(id) => if rank < 3 {
+                found = Some(marked(0x23, id));
+                rank = 3;
+            },
+            Simple::Class(class) => if rank < 2 {
+                found = Some(marked(0x2E, class));
+                rank = 2;
+            },
+            Simple::Type { local: Some(_), lower, .. } => if rank < 1 {
+                found = Some(text::copy(lower));
+                rank = 1;
+            },
+            _ => {}
+        }
+    }
+    found
 }
 
 impl Styles {
@@ -257,14 +340,7 @@ impl Styles {
     /// The style rules in effect for the environment: media queries and @supports conditions hold, and
     /// disabled sheets are skipped.
     pub fn collect(&self) -> Collected {
-        let mut out = Collected {
-            entries: Vec::new(),
-            ua_ranks: Vec::new(),
-            author_ranks: Vec::new(),
-            author_outer: 0,
-            keyframes: Vec::new(),
-            font_faces: Vec::new(),
-        };
+        let mut out = Collected::none();
         let mut ua_layers = Layers::new();
         let mut author_layers = Layers::new();
         let mut order: usize = 0;
@@ -284,6 +360,20 @@ impl Styles {
         out.ua_ranks = ua_layers.ranks();
         out.author_ranks = author_layers.ranks();
         out.author_outer = if out.author_ranks.len() > 0 { out.author_ranks[0] } else { 0 };
+        let mut place: usize = 0;
+        for e in out.entries.iter() {
+            if let Some((selectors, _, _)) = self.rule_of(e) {
+                if let Some(list) = selectors.lists.first() {
+                    for complex in list.complexes.iter() {
+                        match key_of(complex) {
+                            Some(key) => out.keyed.entry(key).or_insert_with(Vec::new).push(place),
+                            None => out.unkeyed.push(place),
+                        }
+                    }
+                }
+            }
+            place = place.saturating_add(1);
+        }
         out
     }
 
@@ -467,11 +557,9 @@ impl Styles {
     pub fn cascade<S: ElementState + Drop>(&self, collected: &Collected, dom: &Dom, state: &S, el: &Element) -> Result<Cascaded, Exception> {
         let mut candidates: Vec<Candidate> = Vec::new();
         let cx = matching::Context { dom, state, scope: None };
-        let mut k: usize = 0;
-        while k < collected.entries.len() {
-            let e = collected.entries[k];
+        for k in collected.relevant(dom, el.id)? {
+            let Some(&e) = collected.entries.get(k) else { continue };
             if (e.drop_down && !is_drop_down(dom, el.id)?) || (e.bordered && !table_bordered(dom, el.id)?) {
-                k += 1;
                 continue;
             }
             match self.rule_of(&e) {
@@ -519,7 +607,6 @@ impl Styles {
                 }
                 None => {}
             }
-            k += 1;
         }
         if el.pseudo.is_none() {
             let mut x: usize = 0;
