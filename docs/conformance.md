@@ -237,6 +237,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
 | `javascript-urls` | F14: no javascript: top-level navigation | A link of the page to a `javascript:` URL |
 | `embedded-objects` | F14's frames | The obsolete `frame` element, which shows no document |
 | `media-elements` | §2 Excluded: audio/video playback | `audio`, `video` and `track` |
@@ -679,7 +680,7 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 128 cases give one to
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 129 cases give one to
 script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
