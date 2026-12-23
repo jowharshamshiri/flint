@@ -661,6 +661,38 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 5,814 cases: 1,642 included (1,368 at `webapi`, 274 at `page`), 4,172 excluded; 157 included cases are partial.
 
+### Properties that only a script names
+
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 124 cases give one to
+script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
+aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
+
+| Property | Nearest feature | Why it is not that feature |
+|---|---|---|
+| `overflow-clip-margin` | F10 overflow | A property of its own in CSS Overflow 3, not part of the overflow shorthand: how far past its box overflow: clip lets content paint. F10 asks for clipping and scrolling, which work without it. |
+| `white-space-collapse`, `text-wrap-mode`, `white-space-trim` | F10 text wrap | Parts of `white-space` in CSS Text 4 alone. The css crate takes `white-space` from CSS Text 3, where it is one property, and which gives all the wrapping and collapsing that F10 needs. |
+| `text-wrap`, `text-wrap-style` | F10 text wrap | How lines are balanced or evened (CSS Text 4), not whether text wraps, which white-space says. |
+| `text-underline-position`, `text-underline-offset`, `text-decoration-skip-ink`, `text-decoration-skip-spaces`, `text-decoration-inset` | F11 text decoration | Each a property of its own in CSS Text Decoration 4, not set by the text-decoration shorthand, whose four parts (line, style, color, thickness) flint holds. They move or interrupt a line that is drawn without them. |
+| `text-emphasis-color`, `text-emphasis-position`, `text-emphasis-style` | F11 text decoration | Emphasis marks, which the rules by name leave out. |
+| `text-shadow` | F11 box shadow | F11 names the shadow of a box and no shadow of text. |
+| `image-orientation` | F11 images | An image is drawn by its own orientation, which is the initial value from-image. The property only turns that off, or turns the image further; F11 names object-fit and object-position alone. |
+| `image-rendering`, `image-resolution`, `object-view-box` | F11 images, object-fit and object-position | How an image is scaled, its density, and a part of it as the view: none is fit or position. |
+| `font-size-adjust` | F11 shaped text | A property of its own, which the font shorthand only resets to its initial value. It fits the size of a fallback font to the first one; F11 names no choice of fonts beyond shaping and bidi. |
+| `font-language-override`, `font-optical-sizing`, `font-palette`, `font-variation-settings`, `font-synthesis`, `font-synthesis-weight`, `font-synthesis-style`, `font-synthesis-small-caps`, `font-synthesis-position` | F11 shaped text | Settings of a font's own features or of made-up faces. The font shorthand resets some and sets none. |
+| `font-variant-ligatures`, `font-variant-numeric`, `font-variant-east-asian`, `font-variant-position`, `font-variant-alternates`, `font-variant-emoji` | F11 shaped text | Parts of `font-variant`, which the css crate has with `font-variant-caps` alone. F11 names shaped text and no choice of a font's features; `font-variant: none`, which turns the ligatures off, is one of them. |
+| `font-display` | §2 WOFF2 fonts, @font-face | A descriptor of what shows while a font loads. |
+| `alignment-baseline`, `baseline-shift`, `baseline-source`, `dominant-baseline` | F10 inline formatting | What CSS Inline 3 splits `vertical-align` into, and which baseline a box gives. The css crate has `vertical-align` as CSS 2 does, as one property. |
+| `text-box`, `text-box-trim`, `text-box-edge`, `margin-trim` | F10 inline formatting, margin collapse | Trimming a box's first and last lines or margins. F10 names collapse, which happens without them. |
+| `hyphens`, `hyphenate-character`, `hyphenate-limit-chars`, `hyphenate-limit-lines` | F10 text wrap | Hyphenation, which F10 does not name; automatic hyphens need a language's dictionary. |
+| `line-break`, `hanging-punctuation`, `text-justify`, `text-autospace`, `text-autospace-size`, `text-spacing`, `text-spacing-trim`, `text-fit`, `text-group-align`, `word-space-transform` | F10 text wrap | Typographic refinements of CSS Text 3, 4 and 5 beyond breaking and aligning lines, which white-space, word-break, overflow-wrap and text-align give. |
+| `block-ellipsis`, `continue`, `max-lines` | F10 overflow | Parts of line-clamp, which the manifest leaves out by name. |
+| `scrollbar-gutter`, `scroll-axis-lock`, `scroll-target-group` | F10 scroll | The room for a scrollbar, where flint's are overlays that take none; a lock of the axis for touch and wheel, which no command gives; and links that follow the scroll position. |
+| `flex-line-count` | F10 flexbox | A property of a later level (balanced flex lines), not in the frozen CSS Flexbox 1. |
+| `reading-flow`, `reading-order` | F10 flexbox, grid | The order of the focus and of speech, not of layout. |
+| `backface-visibility`, `perspective`, `perspective-origin`, `transform-style` | F10 2D transforms | 3D, which F11 leaves out. |
+| `d` | F11 SVG path | The path attribute as a CSS property (SVG 2). Flint draws the attribute. |
+| `orphans`, `filter`, `mask-image`, `offset-path`, `offset-rotate`, `shape-outside`, `initial-letters`, `initial-letters-wrap`, `initial-letters-align`, `initial-sizing` | none | Printing, filters, masks, motion paths, float shapes and drop caps, which the rules by name leave out. |
+
 ### Where a case runs
 
 - `page` first: a case whose pages embed or open another document (a frame, `object` or `embed`, `window.open`),
