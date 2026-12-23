@@ -10,8 +10,10 @@ session of its own, which starts empty.
 tests/webapi's gate.py says where a case loads from and judges what testharness.js says; a crash test passes when its page loads
 and is drawn; a reftest is judged as tests/wpt_render/wpt_render_test.py says, by the pictures that `screenshot` gives.
 
-A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser, a
-click, keys and simple pointer and key actions, this does with Flint's commands.
+A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser this does
+with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions, the cookies that a document has
+(read from `exportState`; the test server expires them, as `importState` is refused while there is a page) and the console's entries.
+A wheel and a button that is held down are in no command, and an action that needs one is refused.
 
     WPT_ONLY   runs only the cases whose id starts with one of these prefixes, separated by spaces: for development, and never a
                pass of the gate
@@ -60,10 +62,10 @@ VENDOR = """
     waiting.set(id, [resolve, reject]);
     asked.push({ id, what, element, given });
   });
-  window.__flint_answer = (id, error) => {
+  window.__flint_answer = (id, error, value) => {
     const [resolve, reject] = waiting.get(id);
     waiting.delete(id);
-    error === null ? resolve() : reject(new Error(error));
+    error === null ? resolve(value) : reject(new Error(error));
   };
   window.__flint_mark = (id, on) => {
     const element = asked.find(a => a.id === id).element;
@@ -73,6 +75,53 @@ VENDOR = """
   internal.in_automation = true;
   internal.click = element => ask("click", element, null);
   internal.send_keys = (element, keys) => ask("keys", element, keys);
+  internal.get_all_cookies = () => ask("cookies", null, null);
+  internal.get_named_cookie = async name => {
+    const found = (await internal.get_all_cookies()).find(cookie => cookie.name === name);
+    if (!found) throw new Error("no such cookie");
+    return found;
+  };
+  internal.delete_all_cookies = async () => {
+    for (const { name, path, domain, hostOnly, secure } of await internal.get_all_cookies()) {
+      const cookie = name + "=; Max-Age=0; Path=" + path + (hostOnly ? "" : "; Domain=" + domain) + (secure ? "; Secure" : "");
+      await fetch("/cookies/resources/cookie.py?set=" + encodeURIComponent(JSON.stringify(cookie)));
+    }
+    const left = await internal.get_all_cookies();
+    if (left.length) throw new Error("the cookie " + left[0].name + " was not deleted");
+  };
+  // The console's entries are Flint's own. After each call of a method a mark is written too, so the entries before it are that call's.
+  const calls = [], listeners = new Set();
+  let logging = false;
+  const described = value => {
+    const type = value === null ? "null" : typeof value;
+    return ["string", "number", "boolean"].includes(type) ? { type, value } : { type };
+  };
+  window.__flint_logged = entries => {
+    for (const { text, call } of entries) {
+      for (const listener of [...listeners]) listener({ type: "console", text, method: calls[call].method, args: calls[call].args });
+    }
+  };
+  internal.bidi = { log: { entry_added: {
+    subscribe: async () => {
+      await ask("log", null, null);
+      if (!logging) {
+        logging = true;
+        const mark = console.debug;
+        for (const method of Object.keys(console).filter(name => typeof console[name] === "function")) {
+          const own = console[method];
+          console[method] = (...given) => {
+            own(...given);
+            mark("__flint_call " + (calls.push({ method, args: given.map(described) }) - 1));
+          };
+        }
+      }
+      return async () => {};
+    },
+    on: listener => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  } } };
   internal.action_sequence = actions => {
     // A press and release over an element is a click; keys go one by one. Others are not Flint's to do.
     let over = null, down = false;
@@ -142,6 +191,8 @@ class Session:
         self.process = subprocess.Popen([launcher, "run", "--config", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, env=env)
         self.last = 0
+        # The last console entry that the page was told of, once it listens, and those whose call is not known yet.
+        self.heard, self.unmarked = None, []
         self.read()
 
     def read(self):
@@ -179,8 +230,47 @@ class Session:
         self.process.stdout.close()
 
 
+def cookies_of(session):
+    """The cookies that the page's document has (WebDriver, "serialized cookie"; RFC 6265 §5.1.3 and §5.1.4 say which match)."""
+    at = session.need("evaluate", source="() => ({ host: location.hostname, path: location.pathname, secure: isSecureContext })")["value"]
+    found = []
+    for cookie in session.need("exportState")["snapshot"]["cookies"]:
+        host = at["host"] == cookie["domain"] or (not cookie["hostOnly"] and at["host"].endswith("." + cookie["domain"]))
+        path = at["path"] == cookie["path"] or at["path"].startswith(cookie["path"].rstrip("/") + "/")
+        if host and path and (at["secure"] or not cookie["secure"]):
+            found.append({name: cookie[name] for name in ("name", "value", "path", "domain", "hostOnly", "secure", "httpOnly", "sameSite")})
+            if cookie["expiresAt"] is not None:
+                found[-1]["expiry"] = cookie["expiresAt"]
+    return found
+
+
+def tell_entries(session):
+    """Tells a page that listens of the console's new entries, each with the call that the mark after it names."""
+    known = []
+    for entry in session.need("console")["entries"]:
+        if int(entry["sequence"]) <= session.heard:
+            continue
+        session.heard = int(entry["sequence"])
+        mark = re.fullmatch(r"\s*__flint_call (\d+)", entry["message"])
+        if mark:
+            known += [{"text": text, "call": int(mark[1])} for text in session.unmarked]
+            session.unmarked = []
+        else:
+            session.unmarked.append(entry["message"])
+    if known:
+        session.need("evaluate", source="entries => __flint_logged(entries)", args=[known])
+
+
 def serve_request(session, asked):
     """Does what the page asked of testdriver.js, and tells it."""
+    if asked["what"] in ("cookies", "log"):
+        value = None
+        if asked["what"] == "cookies":
+            value = cookies_of(session)
+        elif session.heard is None:
+            session.heard = max([int(entry["sequence"]) for entry in session.need("console")["entries"]], default=-1)
+        session.need("evaluate", source="(id, value) => __flint_answer(id, null, value)", args=[asked["id"], value])
+        return
     error = None
     session.need("evaluate", source="id => __flint_mark(id, true)", args=[asked["id"]])
     node = session.need("query", selector='[data-flint-asked="%d"]' % asked["id"])["node"]
@@ -216,6 +306,8 @@ def report_of(session, url, limit):
                 raise Gone("%s: %s" % seen)
             seen = {"value": None}
         seen = seen["value"]
+        if session.heard is not None:
+            tell_entries(session)
         if seen is None:
             time.sleep(pause)
             pause = min(pause * 1.5, 0.2)
