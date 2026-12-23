@@ -119,6 +119,11 @@ return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), see
     same("""async () => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'width: 50px; height: 50px; overflow: auto'; d.innerHTML = '<div style="height: 300px"></div>'; const seen = [];
 d.onscroll = () => seen.push('scroll'); d.onscrollend = () => seen.push('scrollend'); d.scrollTop = 100; await frame(); seen.length = 0; d.firstChild.style.height = '0'; await frame(); await frame(); const r = [seen, d.scrollTop]; d.remove(); return r; }""",
          [["scroll", "scrollend"], 0], "what has no more to scroll is back at its start, and told so with a frame")
+    same("""() => { document.body.insertAdjacentHTML('beforeend', '<div id=port style="position: relative; width: 100px; height: 100px; overflow: hidden; padding: 5px"><div style="overflow: auto; height: 300px"><div id=low style="margin-top: 40px; width: 10px; height: 10px"></div><div style="height: 900px"></div></div><div id=stuck style="position: sticky; top: 10%; left: 0; height: 20px"></div><div style="width: 500px; height: 500px"></div></div><div id=still style="position: fixed; top: 7px"></div>');
+const p = $('port'), from = i => [$(i).offsetTop, $(i).offsetLeft], before = [from('low'), from('stuck'), from('still')]; scrollTo(0, 400); p.scrollTop = 350; p.scrollLeft = 50; $('low').parentNode.scrollTop = 30;
+const after = [from('low'), from('stuck'), from('still'), getComputedStyle($('stuck')).top]; p.remove(); $('still').remove(); scrollTo(0, 0); return [before, after]; }""",
+         [[[45, 5], [305, 5], [7, 0]], [[45, 5], [360, 50], [7, 0], "10px"]],
+         "offsetTop and offsetLeft are of the place with nothing scrolled, and of where a sticky box is seen")
     same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=line style="width: 50px" value="' + 'abcdefghij'.repeat(5) + '"><textarea id=area rows=2 cols=8>' + 'word '.repeat(20) + '</textarea>'); const l = $('line');
 l.scrollLeft = 10; const some = l.scrollLeft; l.scrollBy({ left: 5 }); const more = l.scrollLeft; l.scrollLeft = 1e6; const most = l.scrollLeft; l.scrollLeft = 0; l.focus(); l.setSelectionRange(0, 0); return [some, more, most > 200]; }""",
          [10, 15, True], "a text control scrolls its text")
