@@ -678,7 +678,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 136 interfaces:
+page's scripts. It keeps 138 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -707,7 +707,8 @@ page's scripts. It keeps 136 interfaces:
   past that has no bitmap, which the console says.
 - SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
   An SVG `script` element runs as one of HTML does.
-- CSSOM: the style sheets, their rules and the declarations of a rule, a `style` attribute and `getComputedStyle`.
+- CSSOM: the style sheets, their rules, `@font-face` rules and their descriptors among them, and the declarations of a rule, a `style`
+  attribute and `getComputedStyle`.
 - `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the members that reach
   other windows (`top`, `parent`, `frames`, `length`, `frameElement`, and `opener`, which is null), timers, animation frames, `queueMicrotask`,
   `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
