@@ -46,7 +46,6 @@ The source form of what a program built from this file has of the list is this f
   - `crates/webapi/src/encodings.rt`: encoding/resources/encodings.js
   - `crates/webapi/src/importmap_tests.rt`: import-maps/data-driven/resources
   - `crates/webapi/src/interfaces.rt`: interfaces/*.idl
-  - `crates/webapi/src/mime_tests.rt`: mimesniff/mime-types/resources
   - `crates/webapi/src/urlencoded_tests.rt`: url/urlencoded-parser.any.js
   - `tests/profiles/wpt/css.json`: the cases of CSS parsing, selectors and cascade
   - `tests/profiles/wpt/forms.json`: the cases of forms, focus and input events
@@ -147,6 +146,9 @@ The JavaScript engine has the can `mathcan` built in, whose product by a power o
 The HTML and XML parsers have the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
+The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Standard and has its list of JavaScript MIME types
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -174,6 +176,7 @@ The HTML and XML parsers have the can `ampersnake` built in, whose table of name
 | `shed` | can | Apache-2.0 |
 | `ampersnake` | can | Apache-2.0 |
 | `jaws` | can | Apache-2.0 |
+| `mimic` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
