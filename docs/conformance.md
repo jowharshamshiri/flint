@@ -950,6 +950,11 @@ deep. `object`, `embed` and `frame` show no document: an `object` without `data`
 An `Integrity-Policy` header has the scripts and style sheets of a document refused that are asked for without integrity metadata
 (Subresource Integrity §3.10); the reports that it and its report-only form ask for are not sent.
 
+The hashes of integrity metadata are separated by any ASCII whitespace. By the letter of Subresource Integrity §3.3.3 only a space
+separates them, and a hash that a line break or a tab follows is then not base64 and is left out: a resource that does not have that
+hash would pass, or a weaker hash beside it would decide. The grammar of the `integrity` attribute has tabs, and the standard's own
+example breaks the line after a hash.
+
 `innerText` gives the text of an element that is rendered as it is (HTML §3.2.7): white space collapsed, hidden text left out, line
 breaks where blocks, `br` and rows are, and tabs between cells. Text that `::first-line` or `::first-letter` changes is as it is without
 them.
