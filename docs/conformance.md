@@ -238,6 +238,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `input-events-outside-profile` | F12's list of events; §8.2: absolute document scroll | `/css/css-overflow/scroll-inside-with-border-radius.html`, whose only input is a wheel over a box that scrolls |
 | `values-outside-profile`, by subtest: ruby | F10 | `/css/css-align/blocks/align-content-block-display-coverage.html` sets aside `display: ruby-text`, a value that Flint does not have |
 | `values-outside-profile`, by subtest: `fit-content()` | F10: calc/min/max/clamp | `/css/css-tables/fixed-layout-2.html` sets aside its table of `width: fit-content(0)`, a function of CSS Sizing 4 |
 | `range`, by id | F07: APIs outside profile absent | Four cases of `css-text/` that read what is shown by `getSelection().toString()` or `document.createRange()` alone: `/css/css-text/text-transform/math/text-transform-math-auto-003.html`, `text-transform-full-size-kana-009.html`, `text-transform-upperlower-107.html` and `/css/css-text/white-space/trailing-space-before-block-in-inline-001.html` |
