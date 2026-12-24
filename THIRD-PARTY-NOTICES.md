@@ -189,6 +189,7 @@ C leaves undefined (docs/trust-register.md).
 | `brotli` | library | MIT |
 | `woff2` | library | MIT |
 | `glibc` | library | LGPL-2.1-or-later |
+| `shed` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
