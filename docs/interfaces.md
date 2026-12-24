@@ -416,42 +416,25 @@ Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:
 Tests: `//crates/session:session_test`, `//crates/session:suffix_tables_test`; through `flint run`,
 `//tests/navigation:transport_test`, `state_test` and `safety_test` (T01, T05, T06).
 
-## The `dom` crate
+## The document tree
 
-`crates/dom` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM Standard's node tree (F04, §6's DOM contract). Nodes live in one
-store, `Dom`, and are named by `NodeId`; an id from outside is checked on every use, and one that names no node, or
-a released one, gives `Exception::Stale`. Every operation returns its result or the standard's exception
-(`HierarchyRequest`, `NotFound`, `InvalidCharacter`, `Namespace`, `NotSupported`, `InvalidState`, `IndexSize`,
-`Syntax`, `InUseAttribute`, `WrongDocument`, `NoModificationAllowed`), or `ResourceLimit` past `MAX_LIVE_NODES`
-(100,000) or `MAX_DEPTH` (256).
+The DOM Standard's node tree (F04, §6's DOM contract) is the can nest ([cans.md](cans.md)), whose README describes it: nodes in one store,
+`nest::node::Dom`, named by `NodeId`, with their attributes, changes, queries, events, mutation observers and traversal. An id that names no
+node, or a released one, gives `Exception::Stale`, and a tree past `MAX_LIVE_NODES` (100,000) or `MAX_DEPTH` (256) `ResourceLimit`.
 
-| Module | Public interface |
-|---|---|
-| `name` | `DomString` (UTF-16 units), `Namespace` and the namespace URLs, name validation (`validate_and_extract`, `is_valid_element_local_name`, ...), ASCII case helpers, `sum_capped` |
-| `node` | `Dom {new, live, node, element, create_document, create_element, create_text, create_comment, create_processing_instruction, ...}`, `Node`, `Kind`, `Element` (its `script`, a `ScriptState {already_started, parser_inserted, force_async}`, is a script element's flags, which `set_script_state` sets and a clone takes "already started" from), `Attribute`, `Document`, `Mode` (quirks), `Exception`, the `nodeType` constants, tree navigation (`first_child`, `next_sibling`, `following`, `subtree`, `document_element`, ...) |
-| `mutate` | `pre_insert`, `append_child`, `insert`, `remove`, `replace`, `replace_all`, `move_before`, `adopt`, `adopt_node`; `Effect` (inserted, connected, removed, moved, children changed, adopted), which `take_effects` hands the host for its own steps; `children_parsed` |
-| `attr` | Attr nodes, made on demand for an element's attributes: `get_attribute_node(_ns)`, `set_attribute_node`, `remove_attribute_node`, `set_attr_value` |
-| `content` | attributes (`get_attribute(_ns)`, `set_attribute(_ns)`, `remove_attribute(_ns)`, `toggle_attribute`, `attribute_names`), character data (`replace_data`, `substring_data`, `split_text`), `text_content`, `set_text_content`, `normalize`, `clone_node` |
-| `query` | `get_element_by_id`, `elements_by_tag_name(_ns)`, `elements_by_class_name`, element navigation, `contains`, `compare_document_position`, `is_equal_node`, namespace lookups; `query_selector`, `query_selector_all` and `closest` over a `Matcher`, the hook the css crate's selectors implement |
-| `tokens` | DOMTokenList (`token_set`, `token_add`, `token_remove`, `token_toggle`, `token_replace`, `token_contains`) and dataset (`dataset`, `dataset_set`, `dataset_delete`, `dataset_name`) |
-| `api` | creation methods (`create_element_checked`, `create_element_ns`, `create_attribute(_ns)`, `create_document_type`, `create_html_document`, `create_xml_document`, `import_node`) and the ParentNode and ChildNode methods (`prepend`, `append`, `replace_children`, `before`, `after`, `replace_with`, `remove_self`, `insert_adjacent`, `move_before_method`) |
-| `observe` | `Observers {create_observer, observe, disconnect, take_records}`, `Options`, `Record`, `RecordKind`: MutationObserver records, queued by the mutation algorithms |
-| `traversal` | NodeIterator (`create_node_iterator`, `iterate(iterator, next, answer) -> Step`, live pointer adjustment on removal) and TreeWalker (`Walk {start(dom, walker, Motion), next(dom, walker, answer) -> Step}`), each giving the host one node to filter at a time (`Step::Filter(node)`) until it is `Done(node or none)`; `shows`, `STEP_LIMIT` |
-| `events` | `Event`, `Target`, `Listener`, `Dom {add_event_listener, remove_event_listener, all_listeners, ...}`, `Dispatch {start(dom, event, target, window, shown), next(dom, event) -> Option<Listener>}`, which gives the host each listener to call in turn: capture, target and bubble phases, `composedPath`, cancellation, passive and `once` listeners, legacy event types |
-| `pi` | a processing instruction's pseudo-attributes (W3C's xml-stylesheet rules): `pi_get_attribute`, `pi_set_attribute`, `pi_remove_attribute`, `pi_toggle_attribute`, `pi_attribute_names` |
+What a page adds to it is flint's: script's objects of the nodes, their release once script holds none of a tree, and the steps that HTML
+gives an element as it comes, goes or changes, which `take_effects` tells of, are `webapi`'s; the steps of `select`, `option` and
+`selectedcontent` are `html`'s; and whether the declarations of a `style` attribute count is `css`'s, which keeps it as the note on the
+attribute.
 
-The node kinds are those of §7 (Document, Element, Text, Comment, DocumentType, DocumentFragment) and two more that
-the pinned DOM and HTML standards define: ProcessingInstruction, which the HTML parser makes from `<?...>`, and Attr,
-made when script asks for an attribute as a node. `move_before` is the pinned standard's moveBefore, which §7 does
-not list. `Released` marks a node the host let go of: its id is never reused.
-
-Tests: `//crates/dom:dom_test` (T02's mutation and tree-property tests, and T08's randomized test that the tree stays
-acyclic with one owner document per node).
+Beside the node kinds of §7 the tree has two that the pinned DOM and HTML standards define: ProcessingInstruction, which the HTML parser
+makes from `<?...>`, and Attr, made when script asks for an attribute as a node. `move_before` is the pinned standard's moveBefore, which
+§7 does not list.
 
 ## The `html` crate
 
 `crates/html` is `#![total]` and [proved](trust-register.md#what-proved-means): incremental UTF-8 bytes and EOF become a document tree, with the parser's
-actions in order (F03, §6's HTML contract). It builds the tree in a `dom::node::Dom`. The table of named character references, what a
+actions in order (F03, §6's HTML contract). It builds the tree in a `nest::node::Dom`. The table of named character references, what a
 numeric reference stands for, and the references that serialization writes are the can ampersnake's ([cans.md](cans.md)).
 
 | Module | Public interface |
@@ -468,7 +451,7 @@ numeric reference stands for, and the references that serialization writes are t
 A host drives a document's parse as navigation does: `feed` the bytes, `end`, then `run` until `Done`. At
 `Script(element)` it prepares the script, which may call `write` (document.write) and `run_nested` to parse what was
 written at the insertion point, then calls `script_done`. document.open makes a `script_created` parser, whose input takes writes at its end until
-document.close puts an explicit EOF there with `close_script_created`. Nesting past `dom::node::MAX_DEPTH` stops the parse with
+document.close puts an explicit EOF there with `close_script_created`. Nesting past `nest::node::MAX_DEPTH` stops the parse with
 `ResourceLimit`.
 
 Tests: `//crates/html:html_test` (T01's ordering, document.write, input split at every byte, decoding, fragments,
@@ -479,7 +462,7 @@ serialization, template patching, the depth limit and XML files) and
 ## The `css` crate
 
 `crates/css` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM, its style sheets and the viewport become the computed style of each
-element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree of a `dom::node::Dom`. Numbers are
+element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree of a `nest::node::Dom`. Numbers are
 exact fixed-point values in millionths (`text::Num`), since CSSOM serializes at most six decimals; there is no
 floating point in the crate.
 A session's style sheets hold at most `sheet::MAX_RULES` (100,000) rules, and declarations and parts of values that come to
@@ -508,7 +491,7 @@ then ends the page with RESOURCE_LIMIT.
 | `cascade` | `Styles {new, add_sheet, collect, cascade}`, `Collected`, `Element`, `Cascaded` (with which longhands an `!important` declaration won, which animations leave); `compute_customs` and `substitute` (custom properties and `var()`) |
 | `computed` | `compute`, `Style`, `initial_style`; `resolved` and `resolved_by_name` (getComputedStyle's values) with `Used`, the used values layout supplies; `FontMetrics` (the x-height, "0" advance and normal line height of an element's first available font, `FontQuery`, which `ex`, `ch` and `lh` resolve against; layout's `text::CssMetrics` gives them from the fonts) and `NoFontMetrics` (half an em, as CSS Values 4 allows when there are no fonts, and lines of 1.2em) |
 | `hints` | `hints`: the presentational hints the HTML Standard states in prose; `integer`, `non_negative_integer`, `dimension`, `legacy_color`, `legacy_font_size` |
-| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate, time, state}`, `style_element_sheets` (of the HTML and SVG `style` elements `has_style_sheet` says have one): a document's sheets and its elements' computed styles at its time (seconds, its animations sampled then), each method given the `FontMetrics` to measure `ex` and `ch` with; `state`, what has the pointer and the focus and what the URL names |
+| `document` | `Computer {new, style, pseudo_style, get_computed_style, invalidate, time, state}`, `style_element_sheets` (of the HTML and SVG `style` elements `has_style_sheet` says have one), `StyleAttribute` with `style_checked` and `set_style_checked` (whether the declarations of a `style` attribute count): a document's sheets and its elements' computed styles at its time (seconds, its animations sampled then), each method given the `FontMetrics` to measure `ex` and `ch` with; `state`, what has the pointer and the focus and what the URL names |
 
 The longhands are those F10's layout and F11's rendering use, with the counter properties (`counter-reset`,
 `counter-increment`, `counter-set`, read with `counter()` and `counters()` in `content`) and the individual 2D
