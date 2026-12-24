@@ -121,7 +121,8 @@ def main():
     case("a module in place", "`mod here` has its code in place", add("\nmod here { fn f() {} }\n"))
     case("another configuration", "only `#[cfg(test)]` is read", add("\n#[cfg(debug)]\nfn f() {}\n"))
     case("an allowance that this program does not know", "does not know the allowance `most`", {"crates/a/specs/Allows.antt": ALLOWS.replace("allocations", "most")})
-    case("an allowance for no module", "`nobody` is no module", {"crates/a/specs/Allows.antt": ALLOWS.replace('"inside"', '"nobody"')})
+    case("a call of one function", no_reason("read", "::inside::plain"), {"crates/a/specs/Allows.antt": ALLOWS.replace('  ("tests"', '  ("inside::plain", calls_named [ "read" ]),\n  ("tests"')})
+    case("an allowance for no module", "the crate has no `nobody`", {"crates/a/specs/Allows.antt": ALLOWS.replace('"inside"', '"nobody"')})
     return 1 if FAILURES else 0
 
 

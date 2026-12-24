@@ -245,8 +245,11 @@ def of_crate(facts, sources):
         around = ["::".join(parts[:count]) for count in range(1, len(parts) + 1)]
         if any(it in tests for it in around):
             continue
-        if path and not any(it in shipped for it in around) and parts[0] not in tests:
-            raise Unreadable(f"{tables[0]}: `{path}` is no module of the crate")
+        # A path is of a module, or of a function or an impl in one.
+        inside = next((it for it in reversed([""] + around) if it in shipped))
+        rest = path[len(inside):].removeprefix("::").split("::")[0]
+        if rest and not rest.startswith("impl-") and not re.search(rf"\b(?:fn|struct|enum|trait)\s+{re.escape(rest)}\b", shipped[inside]):
+            raise Unreadable(f"{tables[0]}: the crate has no `{path}`")
         for call in calls:
             add(path, call, "its functions")
 

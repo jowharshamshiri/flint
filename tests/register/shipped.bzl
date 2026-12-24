@@ -3,7 +3,7 @@
 _Crates = provider(
     doc = "The crates at or below a target.",
     fields = {
-        "facts": "A depset of a line of JSON for each crate.",
+        "facts": "A depset of a line of JSON for each crate, after those of the crates below it.",
         "files": "A depset of the sources and specs of this repository's crates.",
     },
 )
@@ -53,7 +53,7 @@ def _crates_impl(target, ctx):
             "repository": target.label.repo_name,
         })]
     return [_Crates(
-        facts = depset(facts, transitive = [it.facts for it in below]),
+        facts = depset(facts, transitive = [it.facts for it in below], order = "postorder"),
         files = depset(files, transitive = [it.files for it in below]),
     )]
 
@@ -64,14 +64,14 @@ _crates = aspect(
 
 def _shipped_crates_impl(ctx):
     found = [it[_Crates] for it in ctx.attr.of]
-    facts = depset(transitive = [it.facts for it in found]).to_list()
+    facts = depset(transitive = [it.facts for it in found], order = "postorder").to_list()
     files = depset(transitive = [it.files for it in found])
     output = ctx.actions.declare_file(ctx.label.name + ".json")
     ctx.actions.write(output, "[\n" + ",\n".join(facts) + "\n]\n")
     return [DefaultInfo(files = depset([output]), runfiles = ctx.runfiles([output], transitive_files = files)), OutputGroupInfo(sources = files)]
 
 shipped_crates = rule(
-    doc = "NAME.json has each crate that the targets of `of` are made of, without those that only tests use. It builds and proves none of them.",
+    doc = "NAME.json has each crate that the targets of `of` are made of, without those that only tests use, in the order that they are linked. It builds and proves none of them.",
     implementation = _shipped_crates_impl,
     attrs = {"of": attr.label_list(mandatory = True, aspects = [_crates])},
 )

@@ -15,9 +15,10 @@ claims about its code, as the compiler has it before it writes machine code:
   overflow, a failed `unwrap` or an index out of bounds would be a panic.
 - An end: a function of a `#![total]` crate also returns, but for those marked `#[partial]`, or `#[unconfined]` for the
   calls they wait on. `crates/supervisor` and `crates/worker` serve until they are told to stop, and are `#![never_panics]` alone.
-- Limited system calls: a crate with `specs/Allows.antt` makes no system call but those the file allows. That is the
-  allocator's alone for each, `crates/automation` among them, but for `crates/webapi`, the `pipe` module of `crates/wire` and
-  the `helper` module of `crates/font` (each below).
+- Limited system calls: a crate makes no system call but those that its `specs/Allows.antt` allows. That is the
+  allocator's alone for each library, `crates/automation` among them, but for `crates/webapi`, the `pipe` module of `crates/wire` and
+  the `helper` module of `crates/font`. The two programs, `crates/supervisor` and `crates/worker`, name theirs, and the `main` of each is
+  limited to them, for the whole program with every crate below it (each below). A limit names calls, and not what they are given.
 - Its contracts: whatever a function's `ensures` states holds when it returns.
 
 Nearly every `ensures` in flint bounds a result: a number's range, an index within its list, a length kept. Three
@@ -84,8 +85,17 @@ gets no verdict, so what ships rests on none.
 | `crates/js` | `total_if` | A script's run calls its host, so it ends if the host's methods do. A total caller has to prove that of its host, as `webapi` does of `Window`, so nothing is assumed |
 | `crates/supervisor` | `not total` | It serves until it is told to stop |
 | `crates/worker` | `not total` | It serves until its input ends |
-| `crates/supervisor` | `#[unconfined]`, `any call` | It is the program that does IO: it reads the operator's lines, answers them, and speaks to its children. Its proof sets no limit on its system calls. The launcher's filter does ("The launcher boundary"), which is tested and not proved |
-| `crates/worker` | `#[unconfined]`, `any call` | It reads the supervisor's frames and answers them. Its proof sets no limit on its own system calls, but for those of the crates that it calls. The launcher's filter does ("The launcher boundary"), which is tested and not proved |
+| `crates/supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
+| `crates/supervisor`: `os` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | Each system call of the supervisor's work is made here: the clocks, the session's id, its configuration's files, and its channels |
+| `crates/supervisor`: `broker` | `clock_gettime` | It asks how old a stored response or a cookie is |
+| `crates/supervisor`: `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers, by a deadline |
+| `crates/supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session: the configuration's files, the session's id, and the calls of `hub` |
+| `crates/supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
+| `crates/supervisor`: `cli` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | It runs `serve` or `self_test`, as the arguments say |
+| `crates/worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, and `wire`'s `pipe`'s `poll` and `clock_gettime`), and `main` is limited to them all |
+| `crates/worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
+| `crates/worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
+| `crates/worker`: `command`, `page` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`webapi`'s clock reads") |
 
 ## What the proof model leaves out
 
