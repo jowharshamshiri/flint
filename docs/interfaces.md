@@ -202,7 +202,8 @@ least. The 32 MiB up to 512 are for what is taken between two looks, and for wha
 measured on 2026-12-24 (12 processors, Linux 7.0.14) with `tests/children/greedy.c`, a worker that does nothing but touch new pages,
 which that host gives at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
 was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. An idle session is looked at 17 times a second, for 0.15%
-of a processor. `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
+of a processor. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more
+than that. `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
 the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 
 ### Worker requests
