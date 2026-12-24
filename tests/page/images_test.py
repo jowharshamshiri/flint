@@ -24,6 +24,8 @@ RED, GREEN, BLUE, WHITE = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
 SVG = "image/svg+xml"
 FILES = {
     "/sized.svg": (SVG, f"<svg {NS} width='40' height='20'><rect width='40' height='20' fill='lime'/></svg>"),
+    "/ground.svg": (SVG, f"<svg {NS} width='40' height='20' style='color: lime; background: currentcolor'><rect width='20' height='20' fill='blue'/></svg>"),
+    "/wide.svg": (SVG, f"<svg {NS} viewBox='0 0 96 12'><rect width='96' height='12' fill='blue'/></svg>"),
     "/ratio.svg": (SVG, f"<svg {NS} viewBox='0 0 2 1'><rect width='2' height='1' fill='blue'/></svg>"),
     "/chosen.svg": (SVG, f"""<svg {NS} xmlns:l="http://www.w3.org/1999/xlink" width="20" height="20">
 <style>use:not(:target) {{ display: none }}</style><defs><rect id="r" width="20" height="20"/></defs>
@@ -41,7 +43,8 @@ FILES = {
 <img src=sized.svg style="top:0"><img src=sized.svg width=80 style="top:20px">
 <img src=ratio.svg style="top:100px;width:100px;height:100px;object-fit:contain">
 <img src=chosen.svg#green style="top:200px"><img src=chosen.svg#red style="top:220px"><img src=moved.svg style="top:240px">
-<img src=inert.svg style="top:260px">
+<img src=inert.svg style="top:260px"><img src=ground.svg style="left:200px;top:0">
+<img src=wide.svg style="left:300px;top:0.29px;height:12.5px"><img src=wide.svg style="left:300px;top:12.79px;height:12.5px">
 <img src=ratio.svg style="top:300px;height:50px"><img srcset="sized.svg 2x" style="top:400px">
 <img class=bad src=broken.svg><img class=bad src=other.svg><img class=bad src=typeless.svg>
 <script>window.failed = []; for (const i of document.querySelectorAll('.bad')) i.onerror = () => failed.push(i.getAttribute('src'));</script>"""),
@@ -191,6 +194,9 @@ def main():
             (5, 250, BLUE, "an element that is used is drawn where it is"), (25, 250, BLUE, "and where it is used"),
             (15, 250, WHITE, "and not between"), (10, 270, GREEN, "a file's script does not run"),
             (99, 349, BLUE, "a width follows from the height and the ratio"), (101, 325, WHITE, "and no more"),
+            (210, 10, BLUE, "a file's shapes are over the background of its root"), (239, 19, GREEN, "which covers the picture, in its own color"), (241, 10, WHITE, "and no more"),
+            (300, 18, BLUE, "a picture 100 by 12.5 px is as wide as its box wherever that begins"), (399, 18, BLUE, "on both sides"),
+            (350, 12, BLUE, "and has no gap to the next"), (350, 13, BLUE, "below"), (350, 25, WHITE, "and ends with it"),
             (19, 409, GREEN, "a 2x source has half its natural size"), (21, 405, WHITE, "in each direction"),
         ]:
             check(tuple(rows[y][x * 4:x * 4 + 3]) == color, what, (x, y, tuple(rows[y][x * 4:x * 4 + 4])))
