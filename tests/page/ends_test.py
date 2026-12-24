@@ -1,0 +1,162 @@
+"""What a session does when a helper dies, through `flint run` (docs/specification.md §7, N09, F16, T06).
+
+    ends_test.py FLINT [PART...]
+
+`network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
+navigation works. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder; with PARTs, only
+those run.
+"""
+
+import http.server
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+
+PAGE = "<!doctype html><title>Page</title><p id=p>text</p>"
+PAGES = {
+    "/": PAGE,
+    "/other": "<!doctype html><p id=other>other</p>",
+    "/loading": PAGE + "<script src=/hang></script><p id=after>after</p>",
+    # Its document has all come while its script still runs.
+    "/busy": PAGE + "<script>for (const until = Date.now() + 800; Date.now() < until;) {}</script><p id=after>after</p>",
+    "/broken": None,
+}
+# Set once a request came whose answer does not.
+HANGS = threading.Event()
+SERVED = threading.Event()
+RELEASED = threading.Event()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/hang":
+            HANGS.set()
+            RELEASED.wait()
+            return
+        body = PAGES.get(self.path, PAGE)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body) if body else 100000))
+        self.end_headers()
+        self.wfile.write(body.encode() if body else b"<p>part")
+        self.wfile.flush()
+        SERVED.set()
+        if body is None:
+            HANGS.set()
+            RELEASED.wait()
+
+    def log_message(self, *args):
+        pass
+
+
+class Session:
+    def __init__(self, launcher, origin):
+        self.folder = tempfile.TemporaryDirectory()
+        self.origin = origin
+        self.flint = Flint(launcher, [origin], self.folder.name)
+
+    def go(self, path):
+        return self.flint.ask("navigate", url=self.origin + path)
+
+    def run(self, source):
+        return self.flint.ask("evaluate", source=source)
+
+    def state(self):
+        return self.flint.ask("info")["state"]
+
+    def children(self):
+        """Flint's processes, each its name by its pid."""
+        found = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
+                    command, rest = stat.read().split("(", 1)[1].rsplit(")", 1)
+            except OSError:
+                continue
+            if int(rest.split()[1]) == self.flint.process.pid and rest.split()[0] != "Z":
+                found[int(pid)] = command
+        return found
+
+    def child(self, name):
+        """The process of flint's that has this name."""
+        return next(pid for pid, command in self.children().items() if command == name[:15])
+
+    def kill_once(self, name, event, after=0.0):
+        """Kills the child of this name once `event` is set."""
+        event.clear()
+        pid = self.child(name)
+
+        def kill():
+            if event.wait(5):
+                time.sleep(after)
+                os.kill(pid, signal.SIGKILL)
+
+        thread = threading.Thread(target=kill)
+        thread.start()
+        return thread
+
+    def end(self):
+        check(self.flint.close() == 0, "flint ends with 0")
+        self.folder.cleanup()
+
+
+def arrived(answer):
+    return isinstance(answer, dict) and answer.get("status") == 200
+
+
+def network_dies(launcher, origin):
+    """Each command during which the network helper dies: what it answers, the session's state then, and the next navigation."""
+    fetched = "() => fetch('/hang').then(r => r.status, e => e.name)"
+    for what, event, after, act, good, state in [
+        ("an evaluate that awaits a fetch", HANGS, 0, lambda s: s.run(fetched), lambda a: a == {"value": "TypeError"}, "Ready"),
+        ("a wait", HANGS, 0, lambda s: (s.run("() => { fetch('/hang').catch(() => { document.body.append(Object.assign(document.createElement('b'), {id: 'late'})); }); }"),
+                                       s.flint.ask("wait", selector="#late", state="attached"))[1], lambda a: isinstance(a, dict) and a["node"], "Ready"),
+        ("a navigation whose document waits for a script", HANGS, 0, lambda s: s.go("/loading"), arrived, "Ready"),
+        ("a navigation whose document has come and still runs", SERVED, 0.4, lambda s: s.go("/busy"), arrived, "Ready"),
+        ("a navigation whose document still comes", HANGS, 0.1, lambda s: s.go("/broken"), lambda a: a == "PROCESS_CRASH", "Failed"),
+        ("an evaluate that then navigates", HANGS, 0, lambda s: s.run("() => fetch('/hang').catch(() => { location.href = '/other'; })"),
+         lambda a: isinstance(a, dict), "Ready"),
+    ]:
+        session = Session(launcher, origin)
+        session.go("/")
+        killer = session.kill_once("flint-network", event, after)
+        answer = act(session)
+        killer.join()
+        after_it = session.state()
+        check(good(answer) and after_it == state, f"the network helper dies during {what}: then {state}", (answer, after_it))
+        following = session.go("/other")
+        check(arrived(following) and session.run("() => document.querySelector('#other').textContent") == {"value": "other"},
+              "and the next navigation works", following)
+        session.end()
+
+
+PARTS = [network_dies]
+
+
+def main():
+    launcher = launcher_of(sys.argv[1])
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in PARTS:
+        if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
+            continue
+        try:
+            part(launcher, origin)
+        except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:
+            check(False, f"{part.__name__} went to its end", repr(error))
+    RELEASED.set()
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

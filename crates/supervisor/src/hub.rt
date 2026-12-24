@@ -37,6 +37,9 @@ const MAX_BACKLOG: usize = 4 * 1024 * 1024;
 const NAME_MS: u64 = 60_000;
 const MAX_NAMES: usize = 64;
 
+/// How long the network helper may take to start and take its trust roots.
+pub const START_MS: u64 = 5000;
+
 /// Which process broke.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Who {
@@ -141,8 +144,10 @@ pub struct Hub {
     /// How many requests may be made at once (`maxParallelRequests`), a navigation's own among them.
     parallel: usize,
     pub worker: Option<Child>,
-    /// None after one broke, until `restart_network`.
-    pub network: Option<Child>,
+    /// None only once one that broke could not be started again: the supervisor cannot go on then.
+    network: Option<Child>,
+    /// The trust roots' bytes, for a network helper started again after one broke (§8.1: read only at startup).
+    ca_bundle: Vec<u8>,
     codec: Option<Child>,
     /// The URL of the worker's document.
     pub page: Option<Url>,
@@ -225,7 +230,7 @@ fn who(side: Side) -> Who {
 }
 
 impl Hub {
-    pub fn new(launcher: Launcher, broker: Broker, network: Child, parallel: usize) -> Hub {
+    pub fn new(launcher: Launcher, broker: Broker, network: Child, ca_bundle: Vec<u8>, parallel: usize) -> Hub {
         Hub {
             parallel,
             decoded: 0,
@@ -235,6 +240,7 @@ impl Hub {
             storage: Storage::new(),
             worker: None,
             network: Some(network),
+            ca_bundle,
             codec: None,
             page: None,
             relays: Vec::new(),
@@ -557,14 +563,21 @@ impl Hub {
             }
         }
         while self.command.is_some() && self.answered().is_none() {
-            // A worker that breaks, or does not answer, is about to be ended by who gives it up.
-            if os::remaining(deadline) == 0 || self.round(false, deadline).is_err() {
+            if os::remaining(deadline) == 0 {
                 self.command = None;
+                return;
+            }
+            match self.round(false, deadline) {
+                Ok(_) => {}
+                Err((Who::Network, _)) if self.restart_network() => {}
+                // A worker that breaks, or does not answer, is about to be ended by who gives it up.
+                Err(_) => self.command = None,
             }
         }
     }
 
-    /// Asks the worker something and waits for the whole answer, its page going on meanwhile.
+    /// Asks the worker something and waits for the whole answer, its page going on meanwhile. A network helper that breaks is started
+    /// again, and the error is its only if that fails.
     #[unconfined]
     pub fn ask_worker(&mut self, payload: &[u8], max_body: usize, deadline: u64) -> Result<Awaited, (Who, Broken)> {
         self.begin(payload, max_body)?;
@@ -577,9 +590,8 @@ impl Hub {
                 return Err((Who::Worker, Broken::Timeout));
             }
             if let Err((side, broken)) = self.round(false, deadline) {
-                if side == Who::Network {
-                    // The page's own requests fail with it; the page goes on.
-                    self.lose_network();
+                // The page's own requests fail with it; the page goes on.
+                if side == Who::Network && self.restart_network() {
                     continue;
                 }
                 self.command = None;
@@ -912,9 +924,29 @@ impl Hub {
         self.names.push((name.to_vec(), addresses.to_vec(), os::now_ms().saturating_add(NAME_MS)));
     }
 
-    /// The network helper broke: every request of the page's has failed, and there is none until one is started again.
+    /// Whether there is a network helper: without one the supervisor cannot go on.
+    pub fn has_network(&self) -> bool {
+        self.network.is_some()
+    }
+
+    /// The network helper broke: every request of the page's has failed, and another is started. The jar and the allowlist stay. False if
+    /// none could be started.
     #[unconfined]
-    pub fn lose_network(&mut self) {
+    pub fn restart_network(&mut self) -> bool {
+        self.lose_network();
+        let deadline = os::now_ms().saturating_add(START_MS);
+        match start_network(&mut self.launcher, &self.ca_bundle, deadline) {
+            Ok(network) => {
+                put(&mut self.launcher, &mut self.network, network);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Ends the network helper: every request of the page's has failed.
+    #[unconfined]
+    fn lose_network(&mut self) {
         if let Some(network) = self.network.take() {
             let _ = child::terminate(&mut self.launcher, network);
         }
@@ -1143,23 +1175,10 @@ impl Hub {
         Ok(())
     }
 
-    /// Starts the network helper again, after the last one broke: the jar and the allowlist stay.
-    #[unconfined]
-    pub fn restart_network(&mut self, ca_bundle: &[u8], deadline: u64) -> bool {
-        self.lose_network();
-        match start_network(&mut self.launcher, ca_bundle, deadline) {
-            Ok(network) => {
-                put(&mut self.launcher, &mut self.network, network);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, ca_bundle: _, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);

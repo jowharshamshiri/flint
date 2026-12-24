@@ -43,8 +43,6 @@ use wire::text::Text;
 const IDLE_GENERATION: u64 = 0;
 /// How long a page that is replaced may take to say what it wrote to its console.
 const DRAIN_MS: u64 = 250;
-/// How long the network helper may take to start and take its trust roots.
-const START_MS: u64 = 5000;
 
 /// The committed document.
 #[derive(Drop)]
@@ -62,8 +60,6 @@ pub struct Session {
     viewport: Viewport,
     timeout_ms: u32,
     hub: Hub,
-    /// The trust roots' bytes, for a network helper started again after one broke (§8.1: read only at startup).
-    ca_bundle: Vec<u8>,
     history: History,
     document: Option<Committed>,
     next_generation: u64,
@@ -189,14 +185,15 @@ fn retire(session: &mut Session, broken: Broken) -> Result<Ended, Broken> {
 }
 
 /// The session has no document any more, and no navigation under way: it is Failed: how the worker ended, or an error if
-/// the launcher could not end it.
+/// the launcher could not end it, or if there is no network helper any more.
 #[unconfined]
 fn fail_session(session: &mut Session) -> Result<Ended, Broken> {
     session.state = State::Failed;
     session.document = None;
     session.travel = None;
     session.hub.drop_own();
-    session.hub.end_worker()
+    let ended = session.hub.end_worker();
+    if session.hub.has_network() { ended } else { Err(Broken::Refused) }
 }
 
 /// Answers a command whose worker, or codec helper, broke: the worker is ended.
@@ -238,13 +235,6 @@ fn broken_code(who: Who, broken: Broken, starved: bool) -> (Code, &'static [u8])
         }
         (Who::Network, _) => (Code::ProcessCrash, b"the network helper crashed and was started again"),
     }
-}
-
-/// Starts the network helper again, after the last one broke: the jar and allowlist stay.
-#[unconfined]
-fn restart_network(session: &mut Session) -> bool {
-    let deadline = os::now_ms().saturating_add(START_MS);
-    session.hub.restart_network(session.ca_bundle.as_slice(), deadline)
 }
 
 /// How a navigation moves through history once its document is committed.
@@ -438,7 +428,7 @@ fn failed(session: &mut Session, failure: Failure) -> Astray {
         }
         Failure::Broken(broken) => {
             let ended = fail_session(session);
-            let fatal = !restart_network(session) || ended.is_err();
+            let fatal = !session.hub.restart_network() || ended.is_err();
             let (code, message) = broken_code(Who::Network, broken, false);
             astray(code, message, fatal)
         }
@@ -704,9 +694,10 @@ fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astr
         }
         // The page's own requests fail with it, and so does the rest of its document.
         (Who::Network, true) => {
-            let whole = session.hub.is_own_done();
-            session.hub.lose_network();
-            if whole { Ok(()) } else { Err(failed(session, Failure::Broken(broken))) }
+            if !session.hub.is_own_done() {
+                return Err(failed(session, Failure::Broken(broken)));
+            }
+            if session.hub.restart_network() { Ok(()) } else { Err(lost(session, who, broken)) }
         }
         (_, true) => Err(lost(session, who, broken)),
         // The page that is left ends sooner.
@@ -1103,7 +1094,9 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
         }
         if let Err((who, broken)) = session.hub.round(false, until) {
             if who == Who::Network && session.travel.is_none() {
-                session.hub.lose_network();
+                if !session.hub.restart_network() {
+                    return broke(session, id, who, broken);
+                }
             } else if asked && who != Who::Network {
                 return broke(session, id, who, broken);
             } else if let Err(astray) = unsettled(session, who, broken) {
@@ -1292,12 +1285,12 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
     for origin in config.allow_origins.as_slice() {
         allowed.push(origin.text.clone());
     }
-    let deadline = os::now_ms().saturating_add(START_MS);
+    let deadline = os::now_ms().saturating_add(hub::START_MS);
     let network = match hub::start_network(&mut launcher, ca_bundle.as_slice(), deadline) {
         Ok(network) => network,
         Err(broken) => return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message())),
     };
-    let mut hub = Hub::new(launcher, Broker::new(allowed), network, config.max_parallel_requests as usize);
+    let mut hub = Hub::new(launcher, Broker::new(allowed), network, ca_bundle, config.max_parallel_requests as usize);
     if let Err(broken) = hub.start_worker(IDLE_GENERATION, None) {
         let _ = hub.stop();
         return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message()));
@@ -1316,7 +1309,6 @@ fn start(config: Config, ca_bundle: Vec<u8>) -> Result<Session, u8> {
         viewport: config.viewport,
         timeout_ms: config.timeout_ms,
         hub,
-        ca_bundle,
         history: History::new(),
         document: None,
         next_generation: IDLE_GENERATION + 1,
@@ -1381,7 +1373,7 @@ fn serve(mut session: Session) -> u8 {
                         Err(astray) => tell_astray(&mut session, astray),
                     }
                 } else {
-                    restart_network(&mut session)
+                    session.hub.restart_network()
                 };
                 if !went_on {
                     let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"a child could not be ended or started again");
