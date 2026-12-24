@@ -13,6 +13,7 @@ use crate::frames;
 use crate::interfaces::*;
 use crate::matrix::{self, Matrix};
 use crate::nodes::{done, object};
+use crate::resources;
 use crate::things::{self, Thing};
 use crate::view::Measures;
 use crate::window::{Window, text};
@@ -42,7 +43,7 @@ use layout::block;
 use layout::frag::PlacedGlyph;
 use layout::geom::{self, Rect};
 use layout::inline::style_metrics;
-use layout::style::BoxStyle;
+use layout::style::{BoxStyle, WhiteSpace};
 use layout::text::{CssMetrics, FaceId, Fonts, GlyphMask};
 use layout::tree::{self, NoImages};
 use paint::canvas::{Canvas, MAX_SAVED, rotation};
@@ -529,6 +530,9 @@ struct Line {
     /// The ascent and the descent scaled to add up to one em: the em square's edges from the baseline.
     em_ascent: i32,
     em_descent: i32,
+    /// The hanging and the ideographic-under baselines above the alphabetic one: the font's own, or by its ascent and descent.
+    hanging: i32,
+    ideographic: i32,
     rtl: bool,
 }
 
@@ -679,14 +683,26 @@ fn line_of(agent: &mut Agent<Window>, element: NodeId, look: &Look, given: &[u16
     let _ = crate::view::update(&mut agent.host);
     leave_home(agent, before)?;
     let Some((dom, document, inner)) = line_document(Num::of_int(INITIAL_SIZE), &look.font, &look.font, given, rtl) else { return Err(Abrupt::Defect) };
-    let Some(fonts) = &mut agent.host.fonts else { return Ok(None) };
     let Ok(mut computer) = Computer::new(&dom, document, Num::of_int(300), Num::of_int(150)) else { return Err(Abrupt::Defect) };
     let state = computer.state.clone();
-    let style = match computer.style(&dom, inner, &state, &mut Measures { fonts: Some(&mut *fonts) }) {
-        Ok(style) => BoxStyle::of(style),
+    let computed = match computer.style(&dom, inner, &state, &mut Measures { fonts: agent.host.fonts.as_mut() }) {
+        Ok(style) => style.clone(),
         Err(_) => return Err(Abrupt::Defect),
     };
-    let Ok(tree) = tree::build(&dom, document, &mut computer, &mut NoImages, &mut CssMetrics { fonts: &mut *fonts }) else { return Ok(None) };
+    if given.len() > 0 {
+        // Its text needs the font whether an element uses it or not; until it is there the text has the next one (§4.12.5.1.4).
+        let before = enter_home(agent, element)?;
+        let asked = resources::load_fonts_for(agent, &computed);
+        leave_home(agent, before)?;
+        asked?;
+    }
+    let style = BoxStyle::of(&computed);
+    let Some(fonts) = &mut agent.host.fonts else { return Ok(None) };
+    let Ok(mut tree) = tree::build(&dom, document, &mut computer, &mut NoImages, &mut CssMetrics { fonts: &mut *fonts }) else { return Ok(None) };
+    // "a hypothetical infinitely-wide CSS line box": nothing in the text breaks it.
+    for part in &mut tree.boxes {
+        part.style.white_space = WhiteSpace::ONE_LINE;
+    }
     let laid = block::layout(&tree, fonts, 300, 150);
     let metrics = style_metrics(fonts, &style);
     let width = match crate::geometry::box_of(&tree, inner).and_then(|id| laid.geometry.get(id)) {
@@ -706,12 +722,9 @@ fn line_of(agent: &mut Agent<Window>, element: NodeId, look: &Look, given: &[u16
     let whole = (ascent as i64).saturating_add(descent as i64);
     let em_ascent = if whole > 0 { geom::clamp((style.font_size as i64).saturating_mul(ascent as i64) / whole) } else { style.font_size };
     let em_descent = style.font_size.saturating_sub(em_ascent);
-    Ok(Some(Line { glyphs, width, ascent, descent, em_ascent, em_descent, rtl }))
-}
-
-/// The hanging baseline above the alphabetic one, for a font whose own is not read.
-fn hanging(line: &Line) -> i32 {
-    ((line.ascent as i64) * 4 / 5) as i32
+    let hanging = metrics.hanging.unwrap_or(((ascent as i64) * 4 / 5) as i32);
+    let ideographic = metrics.ideographic.unwrap_or(0i32.saturating_sub(descent));
+    Ok(Some(Line { glyphs, width, ascent, descent, em_ascent, em_descent, hanging, ideographic, rtl }))
 }
 
 /// Where a line begins from the point it is drawn at, across and down to its baseline, in layout units.
@@ -726,10 +739,10 @@ fn anchor(line: &Line, look: &Look) -> (i32, i32) {
     };
     let down = match look.baseline {
         0 => line.em_ascent,
-        1 => hanging(line),
+        1 => line.hanging,
         2 => line.em_ascent.saturating_sub(line.em_descent) / 2,
         3 => 0,
-        4 => 0i32.saturating_sub(line.descent),
+        4 => line.ideographic,
         _ => 0i32.saturating_sub(line.em_descent),
     };
     (across, down)
@@ -833,15 +846,23 @@ fn measure_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value],
     let mut sizes: [i64; 12] = [0; 12];
     if let Some(line) = line_of(agent, element, &look, &given)? {
         let (across, down) = anchor(&line, &look);
+        // The glyphs' edges are found on whole pixels: small ones are measured enlarged, in steps of a 64th of their size or less.
+        let size = (line.em_ascent as i64).saturating_add(line.em_descent as i64);
+        let mut times: i64 = 1;
+        while times < 64 && size.saturating_mul(times) < 64 * 64 {
+            times *= 2;
+        }
         let ink = match &mut agent.host.fonts {
-            Some(fonts) => extent(&masks(fonts, &line, (across as i64, down as i64), ONE)),
+            Some(fonts) => extent(&masks(fonts, &line, ((across as i64) * times, (down as i64) * times), ONE * times)),
             None => None,
         };
         let (x0, y0, x1, y1) = ink.unwrap_or((0, 0, 0, 0));
+        // In layout units.
+        let edge = |v: i32| -> i64 { (v as i64) * (64 / times) };
         sizes = [
-            line.width as i64, 0 - (x0 as i64) * 64, (x1 as i64) * 64, (line.ascent as i64) - down as i64, (line.descent as i64) + down as i64,
-            0 - (y0 as i64) * 64, (y1 as i64) * 64, (line.em_ascent as i64) - down as i64, (line.em_descent as i64) + down as i64,
-            (hanging(&line) as i64) - down as i64, 0 - down as i64, 0 - (line.descent as i64) - down as i64,
+            line.width as i64, 0 - edge(x0), edge(x1), (line.ascent as i64) - down as i64, (line.descent as i64) + down as i64,
+            0 - edge(y0), edge(y1), (line.em_ascent as i64) - down as i64, (line.em_descent as i64) + down as i64,
+            (line.hanging as i64) - down as i64, 0 - down as i64, (line.ideographic as i64) - down as i64,
         ];
     }
     let mut out: [u64; 12] = [0; 12];

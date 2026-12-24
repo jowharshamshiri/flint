@@ -1012,6 +1012,12 @@ static void put_member(struct text *t, const char *name, int64_t value, bool fir
   put_i64(t, value);
 }
 
+// A baseline that the font's BASE table gives for its default script; nothing for a font that gives none.
+static void put_baseline(struct text *t, const char *name, hb_font_t *font, hb_ot_layout_baseline_tag_t tag) {
+  hb_position_t at;
+  if (hb_ot_layout_get_baseline(font, tag, HB_DIRECTION_LTR, HB_OT_TAG_DEFAULT_SCRIPT, HB_OT_TAG_DEFAULT_LANGUAGE, &at)) put_member(t, name, at, false);
+}
+
 static void serve_font_metrics(uint64_t id, const struct json *job) {
   static const char *const names[] = {"fontId", "size", "variations", NULL};
   only(job, names, "fontMetrics");
@@ -1035,6 +1041,8 @@ static void serve_font_metrics(uint64_t id, const struct json *job) {
   put_member(&r, "underlineThickness", metric(h, HB_OT_METRICS_TAG_UNDERLINE_SIZE), false);
   put_member(&r, "strikeoutPosition", metric(h, HB_OT_METRICS_TAG_STRIKEOUT_OFFSET), false);
   put_member(&r, "strikeoutThickness", metric(h, HB_OT_METRICS_TAG_STRIKEOUT_SIZE), false);
+  put_baseline(&r, "hangingBaseline", h, HB_OT_LAYOUT_BASELINE_TAG_HANGING);
+  put_baseline(&r, "ideographicBaseline", h, HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT);
   puts_text(&r, "}");
   send_result(id, false, &r);
   free(r.bytes);

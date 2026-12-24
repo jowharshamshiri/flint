@@ -8,6 +8,7 @@ The pages are served by this driver on two loopback ports, two origins. FLINT is
 import base64
 import http.server
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -24,12 +25,33 @@ PAGE = """<!doctype html><style>body { margin: 0; background: #fff } canvas { di
 const at = (x, y, from = c) => [...from.getImageData(x, y, 1, 1).data].join();
 const fresh = () => { $('c').width = 100; return c; };
 const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };</script>"""
+# A page whose faces no element's text uses, only its canvas's.
+OWN = """<!doctype html><style>@font-face { font-family: own; src: url(/own.ttf) }</style><canvas id=c></canvas><script>const c = document.getElementById('c').getContext('2d');</script>"""
 RED = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="10" fill="#f00"/><rect x="5" width="5" height="10" fill="#00f"/></svg>'
+
+
+def with_baselines(font, hanging, ideographic):
+    """A TrueType font with a BASE table that has these baselines, in its units, for its default script."""
+    count = struct.unpack(">H", font[4:6])[0]
+    tables = {}
+    for at in range(12, 12 + 16 * count, 16):
+        tag, _, start, length = struct.unpack(">4sIII", font[at:at + 16])
+        tables[tag] = font[start:start + length]
+    # Its header, the horizontal axis, the tags, the one script with its values, and the two coordinates.
+    tables[b"BASE"] = (struct.pack(">HHHH", 1, 0, 8, 0) + struct.pack(">HH", 4, 14) + struct.pack(">H4s4s", 2, b"hang", b"ideo")
+                       + struct.pack(">H4sH", 1, b"DFLT", 8) + struct.pack(">HHH", 6, 0, 0)
+                       + struct.pack(">HHHH", 0, 2, 8, 12) + struct.pack(">HhHh", 1, hanging, 1, ideographic))
+    head, body = struct.pack(">4sHHHH", font[:4], len(tables), 0, 0, 0), b""
+    for tag, data in sorted(tables.items()):
+        head += struct.pack(">4sIII", tag, 0, 12 + 16 * len(tables) + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    return head + body
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body, kind = (RED, "image/svg+xml") if self.path == "/red.svg" else (PAGE.replace("OTHER", self.server.other).encode(), "text/html")
+        body, kind = {"/red.svg": (RED, "image/svg+xml"), "/own": (OWN.encode(), "text/html"), "/own.ttf": (self.server.font, "font/ttf")}.get(
+            self.path, (PAGE.replace("OTHER", self.server.other).encode(), "text/html"))
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -101,6 +123,20 @@ def text(page):
         return [ink(() => {}), ink(() => c.textAlign = 'end'), ink(() => c.direction = 'rtl'), ink(() => c.textBaseline = 'top'), ink(() => {}, 0), ink(() => { c.translate(50, 25); c.rotate(Math.PI); c.translate(-50, -25); })]; }""",
               [[False, True, True, False], [True, False, True, False], [True, False, True, False], [False, True, False, True], [False] * 4, [True, False, False, True]],
               "alignment, direction, baseline and the transform place it, and no width at all shows none")
+    page.same("""() => { fresh(); c.font = '50px monospace'; const wide = given => Math.round(c.measureText(given).width / c.measureText('A').width * 10) / 10; return [wide('AAA'), wide('AA\\x0bAA') >= 4, wide('AA\\u2028AA') >= 4, wide('A \\t\\nA')]; }""",
+              [3, True, True, 5], "a text is one line whatever is in it, and its white space is spaces that do not collapse")
+    page.same("""() => { const of = size => { c.font = size + 'px sans-serif'; const m = c.measureText('H'); return [m.actualBoundingBoxAscent, m.actualBoundingBoxRight, m.actualBoundingBoxLeft].map(v => v / size); };
+        const large = of(400); return [2, 9, 30].map(size => of(size).every((v, i) => Math.abs(v - large[i]) < 0.04)); }""", [True, True, True], "small glyphs are measured as exactly as large ones")
+
+
+def faces(page):
+    """The font of a face that only a canvas uses, and its own baselines."""
+    page.flint.ask("navigate", url=page.origin + "/own")
+    page.same("""() => new Promise(done => { c.font = '50px own, sans-serif'; const wide = () => c.measureText('i').width, before = wide(); let left = 200;
+        const look = () => { const now = wide(); now !== before || --left === 0 ? done([before < 20, Math.round(now)]) : setTimeout(look, 10); }; look(); })""",
+              [True, 30], "a face that only a canvas uses is asked for, and drawn with once it is there")
+    page.same("""() => { const of = base => { c.textBaseline = base; const m = c.measureText('H'); return [m.hangingBaseline, m.alphabeticBaseline, m.ideographicBaseline]; };
+        return ['alphabetic', 'hanging', 'ideographic'].map(of); }""", [[25, 0, 5], [0, -25, -20], [20, -5, 0]], "a font's own hanging and ideographic baselines are the text's")
 
 
 def matrices(page):
@@ -153,13 +189,15 @@ def pictures(page):
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     origins = [f"http://127.0.0.1:{server.server_port}" for server in servers]
+    with open(os.path.join(os.path.dirname(launcher_of(sys.argv[1])), "resources", "fonts", "NotoSansMono-Regular.ttf"), "rb") as file:
+        font = with_baselines(file.read(), 500, 100)
     for server, other in zip(servers, reversed(origins)):
-        server.other = other
+        server.other, server.font = other, font
         threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), origins, folder)
         flint.ask("navigate", url=origins[0] + "/")
-        for part in [state, paths, text, matrices, costs, pictures]:
+        for part in [state, paths, text, matrices, costs, pictures, faces]:
             try:
                 part(Page(flint, origins[0]))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
