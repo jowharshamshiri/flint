@@ -1124,7 +1124,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 480 included, all at `page`, and 1,000 excluded; 58 included cases are partial.
+1,480 cases: 480 included, all at `page`, and 1,000 excluded; 61 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1139,7 +1139,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
 | `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
 | `input-events-outside-profile` | F12's list of events | Touch, pen and wheel, with `touch-action`; `textInput`, composition and drag events | 134 |
-| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events | 68 |
+| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events | 68 |
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
@@ -1168,6 +1168,10 @@ A case that was read and leaves by what its own page runs has a `needs` rule, wh
 no initial value and positive min value". It expects 7 of an empty number field whose `min` is 7. In the HTML Standard's steps for `stepDown()` the value
 counts as 0, and becomes 7 by the minimum; then "If either the method invoked was the `stepDown()` method and value is greater than
 valueBeforeStepping, or the method invoked was the `stepUp()` method and value is less than valueBeforeStepping, then return". The field stays empty.
+
+It sets aside one of `/html/semantics/forms/the-input-element/radio-click-events.html` too, which expects a click on a radio button that is checked to fire
+neither `input` nor `change`. The standard's input activation behavior of a radio button makes no exception for one: "If the element is not connected, then
+return", and then both events are fired.
 
 ## Test262: the F05 JavaScript profile
 
