@@ -908,7 +908,7 @@ without `allow-same-origin`. It is not fetched, or not shown where a redirect le
 place, `contentDocument` is null, and the element's `load` event fires. Script sees of its window what
 HTML §7.2.1 lets any origin see; the same holds for a frame that `document.domain` parts from the page. The same goes for a document that `frame-src`,
 `frame-ancestors` or `X-Frame-Options` keeps out. A `sandbox` without `allow-scripts` runs none. A page has at most 256 frames, 16
-deep. `object`, `embed` and `frame` show no document.
+deep. `object`, `embed` and `frame` show no document: an `object` without `data` shows its fallback content, the children in it.
 
 An `Integrity-Policy` header has the scripts and style sheets of a document refused that are asked for without integrity metadata
 (Subresource Integrity §3.10); the reports that it and its report-only form ask for are not sent.
