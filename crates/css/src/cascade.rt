@@ -15,7 +15,7 @@ use crate::matching::{self, ElementState};
 use crate::media::{Env, MediaList};
 use crate::parse::Stream;
 use crate::props::{self, Specified, Wide};
-use crate::selector::{Complex, Namespaces, PseudoElement, Selectors, Simple, Specificity};
+use crate::selector::{Complex, Namespaces, Pseudo, PseudoElement, Selectors, Simple, Specificity};
 use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
 use crate::token::Kind;
@@ -217,8 +217,8 @@ pub struct Collected {
     /// The layers of the two, by their places in them.
     keyframe_layers: Vec<usize>,
     font_layers: Vec<usize>,
-    /// The places of the entries by what the last compound of each of their selectors asks of an element (`key_of`), and those
-    /// of the selectors that ask for no id, class or name: an element's rules are among these.
+    /// The places of the entries by what the last compound of each of their selectors asks of an element (`keys_of`), and those
+    /// of the selectors that ask for no id, class, name or attribute: an element's rules are among these.
     keyed: HashMap<Text, Vec<usize>>,
     unkeyed: Vec<usize>,
     /// The places of the entries with a selector of a pseudo-element, and which one, in their order.
@@ -259,6 +259,7 @@ impl Collected {
         let mut keys: Vec<Text> = Vec::new();
         keys.push(text::lowercase(&text::from_dom(&e.local)));
         for a in e.attributes.iter() {
+            keys.push(marked(0x5B, &text::from_dom(&a.local)));
             if !a.namespace.is_none() {
                 continue;
             }
@@ -282,7 +283,7 @@ impl Collected {
     }
 }
 
-/// An id's or a class's key: `#` or `.` and its name in lower case, as a document in quirks mode matches it in any case.
+/// An id's, a class's or an attribute's key: `#`, `.` or `[` and its name in lower case, as a document in quirks mode matches it in any case.
 fn marked(mark: u32, given: &[u32]) -> Text {
     let mut out: Text = Vec::new();
     out.push(mark);
@@ -290,29 +291,44 @@ fn marked(mark: u32, given: &[u32]) -> Text {
     out
 }
 
-/// What the last compound of a selector asks of an element: an id, else a class, else a name. None if it asks for none.
-fn key_of(complex: &Complex) -> Option<Text> {
-    let mut found: Option<Text> = None;
+/// What the last compound of a selector asks of an element, one of these: an id, else a class, else a name, else an attribute. None if it
+/// asks for none. What `:is()` and `:where()` ask is what one of theirs does, at most `depth` deep.
+fn keys_of(selectors: &Selectors, complex: &Complex, depth: usize) -> Option<Vec<Text>> {
+    if depth == 0 {
+        return None;
+    }
+    let mut found: Option<Vec<Text>> = None;
     let mut rank: u8 = 0;
     for simple in complex.compounds.last()?.simples.iter() {
-        match simple {
-            Simple::Id(id) => if rank < 3 {
-                found = Some(marked(0x23, id));
-                rank = 3;
-            },
-            Simple::Class(class) => if rank < 2 {
-                found = Some(marked(0x2E, class));
-                rank = 2;
-            },
-            Simple::Type { local: Some(_), lower, .. } => if rank < 1 {
-                found = Some(text::copy(lower));
-                rank = 1;
-            },
-            _ => {}
+        let (keys, own): (Option<Vec<Text>>, u8) = match simple {
+            Simple::Id(id) if rank < 4 => (Some(vec![marked(0x23, id)]), 4),
+            Simple::Class(class) if rank < 3 => (Some(vec![marked(0x2E, class)]), 3),
+            Simple::Type { local: Some(_), lower, .. } if rank < 2 => (Some(vec![text::copy(lower)]), 2),
+            Simple::Pseudo { kind: Pseudo::Is | Pseudo::Where, list: Some(list), .. } if rank < 2 => (keys_of_list(selectors, *list, depth - 1), 2),
+            Simple::Pseudo { kind: Pseudo::Heading, .. } | Simple::HeadingLevels(_) if rank < 2 => (Some(HEADINGS.iter().map(|name| text::ascii(*name)).collect()), 2),
+            Simple::Pseudo { kind: Pseudo::Link | Pseudo::AnyLink | Pseudo::Visited, .. } if rank < 2 => (Some(vec![text::ascii(b"a"), text::ascii(b"area")]), 2),
+            Simple::Attr { lower, .. } if rank < 1 => (Some(vec![marked(0x5B, lower)]), 1),
+            _ => (None, 0),
+        };
+        if keys.is_some() {
+            found = keys;
+            rank = own;
         }
     }
     found
 }
+
+/// The keys of a list's selectors together; None if one of them asks for none.
+fn keys_of_list(selectors: &Selectors, list: usize, depth: usize) -> Option<Vec<Text>> {
+    let mut out: Vec<Text> = Vec::new();
+    for complex in selectors.lists.get(list)?.complexes.iter() {
+        out.extend(keys_of(selectors, complex, depth)?);
+    }
+    Some(out)
+}
+
+/// The elements that `:heading` may match.
+const HEADINGS: [&[u8]; 6] = [b"h1", b"h2", b"h3", b"h4", b"h5", b"h6"];
 
 impl Styles {
     /// The styles of a document with no author sheets yet.
@@ -393,8 +409,10 @@ impl Styles {
                         if let Some(pseudo) = Selectors::pseudo_element_of(complex) {
                             out.styled.push((place, pseudo));
                         }
-                        match key_of(complex) {
-                            Some(key) => out.keyed.entry(key).or_insert_with(Vec::new).push(place),
+                        match keys_of(selectors, complex, crate::selector::MAX_NESTING + 1) {
+                            Some(keys) => for key in keys {
+                                out.keyed.entry(key).or_insert_with(Vec::new).push(place);
+                            },
                             None => out.unkeyed.push(place),
                         }
                     }
@@ -701,6 +719,28 @@ pub struct Element<'a> {
 }
 
 impl Styles {
+    /// The rules that match an element and are not among those looked up for it by their keys, by their places; and how many are.
+    #[cfg(test)]
+    pub(crate) fn missed(&self, collected: &Collected, dom: &Dom, state: &matching::Attributes, element: NodeId) -> Result<(Vec<usize>, usize), Exception> {
+        let cx = matching::Context { dom, state, scope: None };
+        let relevant = collected.relevant(dom, element)?;
+        let mut missed: Vec<usize> = Vec::new();
+        let mut place: usize = 0;
+        for entry in collected.entries.iter() {
+            if let Some((selectors, _, _)) = self.rule_of(entry) {
+                if let Some(list) = selectors.lists.first() {
+                    for complex in list.complexes.iter() {
+                        if !relevant.contains(&place) && matching::matches_complex(selectors, &cx, complex, element)? {
+                            missed.push(place);
+                        }
+                    }
+                }
+            }
+            place = place.saturating_add(1);
+        }
+        Ok((missed, relevant.len()))
+    }
+
     /// The cascaded values of an element (or of its pseudo-element).
     pub fn cascade<S: ElementState + Drop>(&self, collected: &Collected, dom: &Dom, state: &S, el: &Element) -> Result<Cascaded, Exception> {
         let mut candidates: Vec<Candidate> = Vec::new();
