@@ -28,6 +28,7 @@ body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px;
 #far { position: absolute; left: 0; top: 3000px } #hidden { visibility: hidden } #none { display: none }
 #details { position: absolute; left: 500px; top: 0 }
 #veiled, #veil { position: absolute; left: 600px; top: 0; width: 100px; height: 100px } #veil { pointer-events: none }
+#drawing { position: absolute; left: 700px; top: 0 } #disc:hover { fill: rgb(1, 2, 3) }
 #knob { position: absolute; left: 0; top: 0; width: 10px; height: 10px; pointer-events: auto }
 </style>
 <div id=outer><div id=a tabindex=0>press <b id=inner>me</b></div></div><div id=under>u</div><div id=cover>c</div>
@@ -35,6 +36,7 @@ body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px;
 <a id=script href="javascript:window.ran = 1">run</a> <a id=denied href="https://not-allowed.example/">denied</a> <a id=plain>plain</a></p>
 <span id=hidden>h</span><span id=none>n</span><button id=button disabled>no</button><div id=far tabindex=2>far away</div>
 <details id=details><summary id=summary>sum</summary>inside</details><div id=empty></div>
+<svg id=drawing width=100 height=100><rect id=square width=100 height=100 fill=silver /><circle id=disc cx=50 cy=50 r=20 /></svg>
 <div id=veiled>v</div><div id=veil><i id=knob>k</i></div>
 <script>window.seen = [];
 const TYPES = ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'focus',
@@ -113,6 +115,12 @@ def pointing(page):
     page.same("() => { $('veiled').style.pointerEvents = 'none'; const on = document.elementFromPoint(650, 50); $('veiled').style.pointerEvents = ''; "
               "return [document.elementFromPoint(605, 5).id, document.elementFromPoint(650, 50).id, on.localName]; }", ["knob", "veiled", "p"],
               "what is in it may have them again, and elementFromPoint sees each change")
+    check(page.click("#drawing") == {}, "an svg element is clicked at its center")
+    page.same("() => [last.target.id, getComputedStyle($('disc')).fill, document.elementFromPoint(705, 5).id, "
+              "document.elementsFromPoint(750, 50).slice(0, 3).map(e => e.id)]", ["disc", "rgb(1, 2, 3)", "square", ["disc", "square", "drawing"]],
+              "the shape that is there is the target, and has the pointer")
+    page.same("() => { $('disc').setAttribute('pointer-events', 'visibleStroke'); return [document.elementFromPoint(750, 50).id, getComputedStyle($('disc')).pointerEvents]; }",
+              ["square", "visibleStroke"], "unless its pointer-events leaves that part out")
     page.same("() => { const d = document.createElement('div'); document.body.append(d); d.id = 'gone'; d.textContent = 'x'; return 1; }", 1, "(made)")
     gone = page.node("#gone")
     page.run("() => { $('gone').remove(); }")

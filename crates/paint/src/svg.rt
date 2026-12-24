@@ -16,7 +16,7 @@ use css::space::{self, ONE};
 use css::svg::{multiply, number, separator, Affine, IDENTITY};
 use layout::geom::{self, Rect};
 use layout::matrix::{self, Matrix, Reference};
-use layout::svg::{self, Align, Element, Geometry, Item, Length, Paint, Painting, Scene};
+use layout::svg::{self, Align, Element, Geometry, Item, Length, Paint, Painting, Scene, Target};
 use dom::node::NodeId;
 use std::vec::Vec;
 
@@ -83,7 +83,12 @@ fn resolve(l: &Length, w: i64, h: i64) -> i64 {
 /// Paints `scene` into the content box `content` (layout units) of its outer `svg` element, that box snapped to
 /// device pixels: its viewport's edges then lie on pixel boundaries, as the clips to it do.
 pub fn paint(list: &mut DisplayList, scene: &Scene, content: &Rect) {
-    draw(list, scene, &scene.items, outermost(scene, content), content, scene.patterns.len());
+    draw(list, scene, &scene.items, outermost(scene, content), content, scene.patterns.len(), false);
+}
+
+/// Where the elements of `scene` are for a pointer, in the order they paint, for `display::hits`: drawn as `paint` draws it.
+pub fn hit_areas(list: &mut DisplayList, scene: &Scene, content: &Rect) {
+    draw(list, scene, &scene.items, outermost(scene, content), content, scene.patterns.len(), true);
 }
 
 /// The viewport of the outer `svg` element of `scene`, whose content box is `content`.
@@ -232,7 +237,7 @@ fn extent(items: &[Item], places: &[Place], first: usize, end: usize, scale: i64
                 Some(m) => now = m,
                 None => return found,
             },
-            Item::Shape { geometry, painting } => {
+            Item::Shape { geometry, painting, .. } => {
                 found = with_shape(found, geometry, painting, &place.around, &now, if with_stroke { scale } else { 0 });
             }
             Item::PushGroup { .. } | Item::PopGroup => {}
@@ -318,17 +323,25 @@ fn through(m: &Affine, p: (i64, i64)) -> (i64, i64) {
 
 /// Paints `items` of `scene` in viewport `base`, over at most `content` (layout units). Only patterns of numbers under
 /// `patterns` paint, as those that a pattern's own items name are.
-fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, content: &Rect, patterns: usize) {
+/// With `hits` the list says where the scene's elements are, and not what they draw; `items` are then the scene's own.
+fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, content: &Rect, patterns: usize, hits: bool) {
     let mut stack: Vec<Viewport> = Vec::new();
     stack.push(base);
     // Transforms pushed within the current viewport, to restore at their pops.
     let mut saved: Vec<Affine> = Vec::new();
     let places = places(items, base);
+    let bounded = if hits { bounded(scene) } else { Vec::new() };
     let mut next: usize = 0;
     // The groups open that are wholly transparent, and those in them: nothing in them is drawn.
     let mut unseen: usize = 0;
     for item in items.iter() {
         let place = places.get(next);
+        if let Some(elements) = bounded.get(next) {
+            // Under what it holds, a container before the first of what is in it.
+            for e in elements.iter() {
+                hit_bounds(list, scene, &places, e);
+            }
+        }
         next = next.saturating_add(1);
         let top = match stack.last() {
             Some(v) => *v,
@@ -379,6 +392,8 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                     }
                 }
             }
+            // Opacity hides nothing from a pointer.
+            Item::PushGroup { .. } | Item::PopGroup if hits => {}
             Item::PushGroup { opacity } => if *opacity == 0 || unseen > 0 {
                 unseen = unseen.saturating_add(1);
             } else {
@@ -391,7 +406,8 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
             } else {
                 list.pop_layer();
             },
-            Item::Shape { geometry, painting } => if painting.visible && unseen == 0 {
+            Item::Shape { geometry, painting, target } if hits => hit_shape(list, geometry, painting, target, &top),
+            Item::Shape { geometry, painting, .. } => if painting.visible && unseen == 0 {
                 shape(list, scene, geometry, painting, &top, patterns);
             },
         }
@@ -430,30 +446,93 @@ fn shape(list: &mut DisplayList, scene: &Scene, g: &Geometry, p: &Painting, v: &
         return;
     }
     if let Some(b) = brush(scene, &p.fill, p.fill_opacity, &p.color, &polys, v, patterns) {
-        // A fill closes every subpath.
-        let mut path = Path::new();
-        for poly in polys.iter() {
-            stroke::add(&mut path, &v.ctm, &poly.points);
-        }
-        paint_with(list, path, if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, b);
+        paint_with(list, interior(&polys, v), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, b);
     }
     if let Some(b) = brush(scene, &p.stroke, p.stroke_opacity, &p.color, &polys, v, patterns) {
-        let width = resolve(&p.stroke_width, v.width, v.height);
-        if width > 0 {
-            let mut lengths: Vec<i64> = Vec::new();
-            for l in p.dashes.iter() {
-                lengths.push(resolve(l, v.width, v.height));
-            }
-            // A non-scaling stroke (SVG 2 §13.4.7) is drawn in the host coordinate space, CSS px: the outline is
-            // mapped there first, and its width and dashes are in px.
-            let (shapes, m) = if p.non_scaling { (host(&polys, &v.ctm), HOST) } else { (polys.clone(), v.ctm) };
-            let dashed = stroke::dashes(&shapes, &lengths, resolve(&p.dash_offset, v.width, v.height));
-            let pieces = match &dashed {
-                Some(d) => d,
-                None => &shapes,
-            };
-            paint_with(list, stroked(pieces, p, width, &m), Rule::NonZero, b);
+        if let Some(path) = perimeter(&polys, p, v) {
+            paint_with(list, path, Rule::NonZero, b);
         }
+    }
+}
+
+/// The interior of the shape of outline `polys` in viewport `v`: a fill closes every subpath.
+fn interior(polys: &[Poly], v: &Viewport) -> Path {
+    let mut path = Path::new();
+    for poly in polys.iter() {
+        stroke::add(&mut path, &v.ctm, &poly.points);
+    }
+    path
+}
+
+/// The stroke of the shape of outline `polys` in viewport `v`, with its dashes; None for one without a width.
+fn perimeter(polys: &Vec<Poly>, p: &Painting, v: &Viewport) -> Option<Path> {
+    let width = resolve(&p.stroke_width, v.width, v.height);
+    if width <= 0 {
+        return None;
+    }
+    let mut lengths: Vec<i64> = Vec::new();
+    for l in p.dashes.iter() {
+        lengths.push(resolve(l, v.width, v.height));
+    }
+    // A non-scaling stroke (SVG 2 §13.4.7) is drawn in the host coordinate space, CSS px: the outline is
+    // mapped there first, and its width and dashes are in px.
+    let (shapes, m) = if p.non_scaling { (host(polys, &v.ctm), HOST) } else { (polys.clone(), v.ctm) };
+    let dashed = stroke::dashes(&shapes, &lengths, resolve(&p.dash_offset, v.width, v.height));
+    let pieces = match &dashed {
+        Some(d) => d,
+        None => &shapes,
+    };
+    Some(stroked(pieces, p, width, &m))
+}
+
+/// Adds where a pointer hits a shape in viewport `v`: over its fill and over its stroke, as `target` says.
+fn hit_shape(list: &mut DisplayList, g: &Geometry, p: &Painting, target: &Target, v: &Viewport) {
+    if !target.fill && !target.stroke {
+        return;
+    }
+    let polys = outline(g, v, stroke::scale_of(&v.ctm));
+    if polys.len() == 0 {
+        return;
+    }
+    if target.fill {
+        list.hit_path(interior(&polys, v), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, target.node);
+    }
+    if target.stroke {
+        if let Some(path) = perimeter(&polys, p, v) {
+            list.hit_path(path, Rule::NonZero, target.node);
+        }
+    }
+}
+
+/// The elements of `scene` that a pointer hits by their bounding boxes, by their first item, each before those in it; nothing if there is
+/// none.
+fn bounded(scene: &Scene) -> Vec<Vec<Element>> {
+    let mut out: Vec<Vec<Element>> = Vec::new();
+    if !scene.elements.iter().any(|e| e.by_bounds) {
+        return out;
+    }
+    for _ in scene.items.iter() {
+        out.push(Vec::new());
+    }
+    // An element comes after those in it.
+    for e in scene.elements.iter().rev() {
+        if e.by_bounds {
+            if let Some(at) = out.get_mut(e.first) {
+                at.push(*e);
+            }
+        }
+    }
+    out
+}
+
+/// Adds the bounding box of element `e` of `scene`, whose items are at `places`, as where a pointer hits it.
+fn hit_bounds(list: &mut DisplayList, scene: &Scene, places: &[Place], e: &Element) {
+    let Some(place) = places.get(e.first) else { return };
+    let (first, ctm) = if e.transformed { (e.first.saturating_add(1), multiply(&place.around.ctm, &place.map)) } else { (e.first, place.around.ctm) };
+    if let Some((x0, y0, x1, y1)) = extent(&scene.items, places, first, e.end, stroke::scale_of(&place.around.ctm), false) {
+        let mut path = Path::new();
+        stroke::add(&mut path, &ctm, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        list.hit_path(path, Rule::NonZero, e.node);
     }
 }
 
@@ -535,7 +614,7 @@ fn pattern(scene: &Scene, n: usize, opacity: i64, polys: &[Poly], v: &Viewport) 
     };
     let mut list = DisplayList::new();
     let whole = Rect { x0: 0, y0: 0, x1: geom::clamp(tw.saturating_mul(64)), y1: geom::clamp(th.saturating_mul(64)) };
-    draw(&mut list, scene, &p.items, base, &whole, n);
+    draw(&mut list, scene, &p.items, base, &whole, n, false);
     let mut surface = match Surface::new(tw as usize, th as usize) {
         Ok(s) => s,
         Err(_) => return None,
