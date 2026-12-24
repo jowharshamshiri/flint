@@ -749,6 +749,7 @@ written against them hold:
 
 Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-security-policy/`, `cookies/`, `cors/`,
 `encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/` and `origin/`, `html/semantics/scripting-1/`,
+`document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base),
 the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
 `timers/` folders of `html/webappapis/`, `import-maps/`, `mimesniff/`, `mixed-content/`, `subresource-integrity/`,
 `url/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
@@ -758,7 +759,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-5,814 cases: 1,642 included (1,368 at `webapi`, 274 at `page`), 4,172 excluded; 157 included cases are partial.
+6,144 cases: 1,871 included (1,528 at `webapi`, 343 at `page`), 4,273 excluded; 162 included cases are partial.
 
 ### Properties that only a script names
 
@@ -1006,6 +1007,13 @@ scripts make none).
 | `forms-outside-profile` | F12's list of input types | An input of the type `image` |
 | `dialogs-and-print` | §2 Excluded: printing | `print`, `alert` and their kin |
 | `url-credentials` | §12 S02: no URL userinfo | A fetch from a URL with a user name and a password |
+| `selectors-outside-profile` | F09's list of selectors | Cases that ask `:lang()` alone what a `meta` element's Content-Language is |
+| `printing` | §2 Excluded | Print reftests |
+| `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: two cases, and three subtests of a third |
+| `layout-observers` | F07: APIs outside profile absent | ResizeObserver and IntersectionObserver |
+
+`either-outcome` leaves out the eleven cases of `/html/semantics/document-metadata/the-meta-element/` that ask for a dark color scheme by a
+`meta` element: a user agent supports the schemes it chooses (CSS Color Adjustment 1 §2.1), and Flint's is light alone.
 
 `contradicts-the-standard` sets aside three subtests of
 `/content-security-policy/style-src/inline-style-allowed-while-cloning-objects.sub.html`, whose policy is
