@@ -249,8 +249,8 @@ impl Forms {
         }
     }
 
-    pub fn set_custom(&mut self, element: NodeId, message: Vec<u16>) {
-        self.state(element).custom = message;
+    pub fn set_custom(&mut self, element: NodeId, message: &[u16]) {
+        self.state(element).custom = with_line_feeds(message);
     }
 }
 
@@ -450,9 +450,76 @@ pub fn parse_number(text: &[u16]) -> Option<u64> {
     if is_finite(number) { Some(number) } else { None }
 }
 
-/// The value sanitization algorithm of a state (§4.10.5.1).
-pub fn sanitized(kind: InputType, text: &[u16]) -> Vec<u16> {
+/// The value of what a user typed into a number field: a number that a valid one is written as, for one with a plus sign before it or a
+/// point after it, and nothing for what is no number yet.
+fn number_typed(text: &[u16]) -> Vec<u16> {
+    let whole = trimmed(text);
+    let unsigned = whole.strip_prefix(&[0x2b]).unwrap_or(&whole);
+    sanitized(InputType::Number, false, unsigned.strip_suffix(&[0x2e]).unwrap_or(unsigned))
+}
+
+/// Whether a text may become a number as more is typed into it: digits with a point and an exponent, each with its sign.
+fn may_be_number(text: &[u16]) -> bool {
+    let mut stage: u8 = 0;
+    for &unit in text {
+        let c = if unit < 0x80 { unit as u8 } else { return false };
+        // Before the sign, before the point, after it, before the exponent's sign, after that.
+        stage = match (stage, c) {
+            (0, b'-' | b'+') => 1,
+            (0 | 1, b'0'..=b'9') => 1,
+            (0 | 1, b'.') => 2,
+            (2, b'0'..=b'9') => 2,
+            (0 | 1 | 2, b'e' | b'E') => 3,
+            (3, b'-' | b'+') => 4,
+            (3 | 4, b'0'..=b'9') => 4,
+            _ => return false,
+        };
+    }
+    true
+}
+
+/// What of `given` a number field takes between `before` and `after`.
+fn taken_by_number(before: &[u16], given: &[u16], after: &[u16]) -> Vec<u16> {
+    let mut whole = before.to_vec();
+    // A character that was refused is refused until another is taken, and a digit is taken where one was.
+    let mut refused: Vec<u16> = Vec::new();
+    let mut digits = false;
+    for &unit in given {
+        let digit = unit >= 0x30 && unit <= 0x39;
+        if refused.contains(&unit) {
+            continue;
+        }
+        whole.push(unit);
+        if !(digit && digits) {
+            let place = whole.len();
+            whole.extend_from_slice(after);
+            let fits = may_be_number(&whole);
+            whole.truncate(place);
+            if !fits {
+                whole.pop();
+                refused.push(unit);
+                continue;
+            }
+            refused.clear();
+        }
+        digits = digit;
+    }
+    whole.get(before.len()..).unwrap_or(&[]).to_vec()
+}
+
+/// The value sanitization algorithm of a state (§4.10.5.1), of an e-mail field that takes `many` addresses or one.
+pub fn sanitized(kind: InputType, many: bool, text: &[u16]) -> Vec<u16> {
     match kind {
+        InputType::Email if many => {
+            let mut out: Vec<u16> = Vec::new();
+            for (place, part) in text.split(|&unit| unit == 0x2c).enumerate() {
+                if place > 0 {
+                    out.push(0x2c);
+                }
+                out.extend_from_slice(&trimmed(part));
+            }
+            out
+        }
         InputType::Text | InputType::Search | InputType::Tel | InputType::Password => without_line_ends(text),
         InputType::Url | InputType::Email => trimmed(&without_line_ends(text)),
         InputType::Number => if parse_number(text).is_some() { text.to_vec() } else { Vec::new() },
@@ -461,7 +528,7 @@ pub fn sanitized(kind: InputType, text: &[u16]) -> Vec<u16> {
 }
 
 /// The child text content of an element.
-fn child_text(dom: &Dom, element: NodeId) -> Vec<u16> {
+pub fn child_text(dom: &Dom, element: NodeId) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
     if let Ok(children) = dom.children(element) {
         for &child in children {
@@ -502,11 +569,24 @@ pub fn value_of(host: &Window, element: NodeId) -> Vec<u16> {
     match control_of(dom, element) {
         Some(Control::TextArea) => with_line_feeds(&held.unwrap_or(child_text(dom, element))),
         Some(Control::Input(kind)) if kind.is_text() => match held {
-            Some(value) => value,
-            None => sanitized(kind, &attribute(dom, element, b"value").unwrap_or(Vec::new())),
+            // What the user typed stands in the field as it is, and the value is what it says.
+            Some(value) => match kind {
+                InputType::Number => number_typed(&value),
+                InputType::Email if has(dom, element, b"multiple") => sanitized(kind, true, &value),
+                _ => value,
+            },
+            None => sanitized(kind, has(dom, element, b"multiple"), &attribute(dom, element, b"value").unwrap_or(Vec::new())),
         },
         Some(Control::Input(InputType::Checkbox | InputType::Radio)) => attribute(dom, element, b"value").unwrap_or(name::ascii(b"on")),
         _ => attribute(dom, element, b"value").unwrap_or(Vec::new()),
+    }
+}
+
+/// The text that stands in a text control, which the selection and the user's edits are of.
+pub fn text_in(host: &Window, element: NodeId) -> Vec<u16> {
+    match (control_of(&host.nodes.dom, element), host.page.forms.states.get(&element)) {
+        (Some(Control::Input(InputType::Number | InputType::Email)), Some(State { value: Some(held), .. })) => held.clone(),
+        _ => value_of(host, element),
     }
 }
 
@@ -515,16 +595,13 @@ pub fn set_value(host: &mut Window, element: NodeId, value: &[u16]) -> Result<()
     let kind = control_of(&host.nodes.dom, element);
     let new = match kind {
         Some(Control::TextArea) => value.to_vec(),
-        Some(Control::Input(kind)) if kind.is_text() => sanitized(kind, value),
+        Some(Control::Input(kind)) if kind.is_text() => sanitized(kind, has(&host.nodes.dom, element, b"multiple"), value),
         _ => return host.nodes.dom.set_attribute_value(element, &name::ascii(b"value"), value.to_vec()),
     };
     let old = value_of(host, element);
     let state = host.page.forms.state(element);
     state.value = Some(new);
     state.edited = false;
-    if state.before.is_some() {
-        state.before = None;
-    }
     let now = value_of(host, element);
     if now != old {
         host.page.forms.state(element).selection = (now.len(), now.len(), 0);
@@ -535,7 +612,7 @@ pub fn set_value(host: &mut Window, element: NodeId, value: &[u16]) -> Result<()
 
 /// The selection of a text control: from where to where, and its direction.
 pub fn selection_of(host: &Window, element: NodeId) -> (usize, usize, u8) {
-    let length = value_of(host, element).len();
+    let length = text_in(host, element).len();
     match host.page.forms.states.get(&element) {
         Some(state) => (state.selection.0.min(length), state.selection.1.min(length), state.selection.2),
         None => (0, 0, 0),
@@ -544,7 +621,7 @@ pub fn selection_of(host: &Window, element: NodeId) -> (usize, usize, u8) {
 
 /// Selects a control's text from `start` to `end`: whether that is another selection.
 pub fn select(host: &mut Window, element: NodeId, start: usize, end: usize, direction: u8) -> bool {
-    let length = value_of(host, element).len();
+    let length = text_in(host, element).len();
     let end = end.min(length);
     let new = (start.min(end), end, direction);
     let state = host.page.forms.state(element);
@@ -635,6 +712,15 @@ pub fn placed(host: &mut Window, element: NodeId) {
 pub fn removed(host: &mut Window, element: NodeId, old_ancestor: NodeId) {
     host.page.forms.part(&host.nodes.dom, element);
     let dom = &host.nodes.dom;
+    // A text area whose value is its text has nothing selected once that is gone, whatever comes in its place.
+    if is_html(dom, old_ancestor, b"textarea") {
+        if let Some(state) = host.page.forms.states.get_mut(&old_ancestor) {
+            if state.value.is_none() {
+                state.selection = (0, 0, 0);
+            }
+        }
+        return;
+    }
     if is_html(dom, element, b"form") {
         settle_apart(host);
     } else if control_of(dom, element) == Some(Control::Input(InputType::Radio))
@@ -663,6 +749,13 @@ pub fn attribute_changed(host: &mut Window, element: NodeId, local: &[u16]) {
     if is(b"id") {
         if is_html(&host.nodes.dom, element, b"form") {
             settle_apart(host);
+        }
+    } else if is(b"multiple") && control_of(&host.nodes.dom, element) == Some(Control::Input(InputType::Email)) {
+        // Its value is cleaned as one address or as a list of them.
+        let clean = value_of(host, element);
+        if let Some(State { value: Some(held), .. }) = host.page.forms.states.get_mut(&element) {
+            *held = clean;
+            host.page.view.changed();
         }
     } else if is(b"checked") || is(b"name") || is(b"type") || is(b"form") {
         if is(b"checked") {
@@ -759,7 +852,7 @@ pub fn shown(host: &Window, element: NodeId) -> Option<layout::tree::Control> {
             layout::tree::Control::Label(text(&label))
         }
         Control::Input(_) | Control::TextArea => {
-            let value = value_of(host, element);
+            let value = text_in(host, element);
             if value.len() == 0 {
                 // A field of one line has none of the hint's line ends (§4.10.5.3.10), and one of several breaks its lines there.
                 let hint = attribute(dom, element, b"placeholder").unwrap_or(Vec::new());
@@ -824,6 +917,7 @@ pub const TOO_SHORT: u16 = 16;
 pub const RANGE_UNDERFLOW: u16 = 32;
 pub const RANGE_OVERFLOW: u16 = 64;
 pub const STEP_MISMATCH: u16 = 128;
+pub const BAD_INPUT: u16 = 256;
 pub const CUSTOM_ERROR: u16 = 512;
 
 /// Whether a control is a candidate for constraint validation (§4.10.21.1).
@@ -835,7 +929,7 @@ pub fn will_validate(host: &Window, element: NodeId) -> bool {
     let read_only = has(dom, element, b"readonly");
     let candidate = match control_of(dom, element) {
         Some(Control::Input(InputType::Hidden | InputType::Reset | InputType::Button)) => false,
-        Some(Control::Input(kind)) => !(read_only && kind.is_text()),
+        Some(Control::Input(_)) => !read_only,
         Some(Control::TextArea) => !read_only,
         Some(Control::Button) => button_type(dom, element) == InputType::Submit,
         Some(Control::Select) => true,
@@ -931,6 +1025,10 @@ fn matches_steps(agent: &mut Agent<Window>, pattern: &[u16], text: &[u16], budge
 
 /// The limit that `maxlength` or `minlength` gives.
 pub fn length_limit(dom: &Dom, element: NodeId, local: &[u8]) -> Option<usize> {
+    // A number field has none.
+    if control_of(dom, element) == Some(Control::Input(InputType::Number)) {
+        return None;
+    }
     usize::try_from(css::hints::non_negative_integer(&attribute(dom, element, local)?)?).ok()
 }
 
@@ -971,6 +1069,60 @@ fn off_step(value: u64, step: u64, base: u64) -> bool {
     let off = subtract(count, nearest(count));
     let slack = divide(from_i64(1), from_i64(1 << 20));
     less_than(slack, off) == Some(true) || less_than(off, js::number::negate(slack)) == Some(true)
+}
+
+/// A valid number as a whole number and the power of ten that it is times; None for one of more digits than that holds.
+fn decimal(text: &[u16]) -> Option<(i128, i64)> {
+    let mut whole: i128 = 0;
+    let mut power: i64 = 0;
+    let mut stage: u8 = 0;
+    let (mut minus, mut down) = (false, false);
+    let mut exponent: i64 = 0;
+    for &unit in text {
+        match (stage, unit) {
+            (0 | 1, 0x2d) => minus = true,
+            (_, 0x2e) => stage = 1,
+            (_, 0x45 | 0x65) => stage = 2,
+            (2, 0x2d) => down = true,
+            (2, 0x2b) => {}
+            (2, _) => exponent = exponent.checked_mul(10)?.checked_add(unit.checked_sub(0x30)? as i64)?,
+            (_, _) => {
+                whole = whole.checked_mul(10)?.checked_add(unit.checked_sub(0x30)? as i128)?;
+                if stage == 1 {
+                    power = power.saturating_sub(1);
+                }
+            }
+        }
+    }
+    Some((if minus { whole.checked_neg()? } else { whole }, power.checked_add(if down { exponent.checked_neg()? } else { exponent })?))
+}
+
+/// A decimal as a whole number of this power of ten, which is no greater than its own.
+fn at_power(number: (i128, i64), power: i64) -> Option<i128> {
+    let mut whole = number.0;
+    if whole == 0 {
+        return Some(0);
+    }
+    for _ in 0..number.1.checked_sub(power)? {
+        whole = whole.checked_mul(10)?;
+    }
+    Some(whole)
+}
+
+/// Whether a number field's value is no whole number of steps from the base, by the decimals as they are written; None where they have more
+/// digits than can be told apart so, of which a step is one of the last that a number has.
+fn is_off_step(dom: &Dom, element: NodeId, value: &[u16]) -> Option<bool> {
+    let written = |local: &[u8]| -> Option<(i128, i64)> {
+        let text = attribute(dom, element, local)?;
+        parse_number(&text)?;
+        decimal(&text)
+    };
+    let step = written(b"step").filter(|step| step.0 > 0).unwrap_or((1, 0));
+    let base = written(b"min").or(written(b"value")).unwrap_or((0, 0));
+    let value = decimal(value)?;
+    let least = value.1.min(step.1).min(base.1);
+    let off = at_power(value, least)?.checked_sub(at_power(base, least)?)?;
+    Some(off.checked_rem(at_power(step, least)?)? != 0)
 }
 
 /// Whether an option is in a group of its select.
@@ -1062,6 +1214,9 @@ pub fn validity(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Comp
         }
     }
     if value.len() == 0 {
+        if kind == Some(Control::Input(InputType::Number)) && text_in(host, element).len() > 0 {
+            wrong |= BAD_INPUT;
+        }
         return Ok(wrong);
     }
     if let Some(Control::Input(InputType::Number)) = kind {
@@ -1078,7 +1233,7 @@ pub fn validity(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Comp
                 }
             }
             if let Some(step) = step {
-                if off_step(number, step, base) {
+                if is_off_step(dom, element, &value).unwrap_or(off_step(number, step, base)) {
                     wrong |= STEP_MISMATCH;
                 }
             }
@@ -1142,8 +1297,10 @@ pub fn message(host: &Window, element: NodeId, wrong: u16) -> Vec<u16> {
     if custom.len() > 0 {
         return custom;
     }
-    let said: &[u8] = if wrong & VALUE_MISSING != 0 {
+    let said: &[u8] = if wrong & VALUE_MISSING != 0 && wrong & BAD_INPUT == 0 {
         b"Please fill out this field."
+    } else if wrong & BAD_INPUT != 0 {
+        b"Please enter a number."
     } else if wrong & TYPE_MISMATCH != 0 {
         b"Please enter a value of the field's type."
     } else if wrong & PATTERN_MISMATCH != 0 {
@@ -1235,7 +1392,7 @@ fn gather(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, bu
             continue;
         }
         let is_charset = kind == Control::Input(InputType::Hidden) && name::equal_ignoring_ascii_case(&named, &name::ascii(b"_charset_"));
-        add(&named, if is_charset { name::ascii(b"UTF-8") } else { value_of(host, element) });
+        add(&named, if is_charset { name::ascii(b"UTF-8") } else { sent_value(host, element, kind) });
         // Every control with text has it but a number field, and so do a hidden field and an `input` that submits.
         let directed = match kind {
             Control::Input(InputType::Number) => false,
@@ -1258,6 +1415,46 @@ fn gather(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, bu
     agent.roots.truncate(base);
     fired?;
     changed.ok_or(Abrupt::Defect)
+}
+
+/// The value that a control is submitted with: a text area whose `wrap` is `hard` has its lines as long as they are shown (§4.10.11,
+/// "textarea wrapping transformation").
+fn sent_value(host: &Window, element: NodeId, kind: Control) -> Vec<u16> {
+    let dom = &host.nodes.dom;
+    let value = value_of(host, element);
+    if kind != Control::TextArea || !attribute(dom, element, b"wrap").map_or(false, |wrap| name::equal_ignoring_ascii_case(&wrap, &name::ascii(b"hard"))) {
+        return value;
+    }
+    let columns = attribute(dom, element, b"cols").and_then(|cols| css::hints::non_negative_integer(&cols)).and_then(|cols| usize::try_from(cols).ok());
+    wrapped(&value, columns.filter(|cols| *cols > 0).unwrap_or(20))
+}
+
+/// Text whose lines have no more than `columns` characters, broken after a space where a line has one.
+fn wrapped(text: &[u16], columns: usize) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for (place, line) in text.split(|&unit| unit == 0x0a).enumerate() {
+        if place > 0 {
+            out.push(0x0a);
+        }
+        let mut rest = line;
+        for _ in 0..line.len() {
+            if rest.len() <= columns {
+                break;
+            }
+            let shown = rest.get(..columns).unwrap_or(rest);
+            let mut at = shown.iter().rposition(|&unit| unit == 0x20).map_or(shown.len(), |space| space.saturating_add(1));
+            if splits_pair(rest, at) {
+                // A character of two units stays whole, though it is longer than a line of one.
+                at = if at > 1 { at.saturating_sub(1) } else { at.saturating_add(1) };
+            }
+            let (head, tail) = rest.split_at(at.min(rest.len()));
+            out.extend_from_slice(head);
+            out.push(0x0a);
+            rest = tail;
+        }
+        out.extend_from_slice(rest);
+    }
+    out
 }
 
 /// An attribute of the button that submits a form, or else of the form.
@@ -1391,9 +1588,14 @@ pub fn reset(agent: &mut Agent<Window>, form: NodeId, budget: u32) -> Completion
             done!(agent, nodes.elements.reset(&mut nodes.dom, element));
         }
         let custom = agent.host.page.forms.custom(element);
+        let selection = agent.host.page.forms.states.get(&element).map(|state| state.selection);
         agent.host.page.forms.forget(element);
+        // The insertion point stays as near as the new value has it.
+        if let Some((start, end, direction)) = selection {
+            select(&mut agent.host, element, start, end, direction);
+        }
         if custom.len() > 0 {
-            agent.host.page.forms.set_custom(element, custom);
+            agent.host.page.forms.set_custom(element, &custom);
         }
         // Of the buttons of a group that are checked in the markup, the last one stays so.
         settle_group(&mut agent.host, element);
@@ -1552,7 +1754,7 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
     if !input_event(agent, element, b"beforeinput", how.name(), data.as_deref(), true, budget)? || !is_writable(&agent.host, element) {
         return Ok(());
     }
-    let old = value_of(&agent.host, element);
+    let old = text_in(&agent.host, element);
     let (mut start, mut end, _) = selection_of(&agent.host, element);
     if start == end {
         if how == Edit::Backward {
@@ -1560,6 +1762,9 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
         } else if how == Edit::Forward {
             end = beside(&old, end, true);
         }
+    }
+    if kind == Control::Input(InputType::Number) {
+        text = taken_by_number(old.get(..start).unwrap_or(&[]), &text, old.get(end..).unwrap_or(&[]));
     }
     // A user does not type past the limit (§4.10.18.3).
     if let Some(most) = length_limit(&agent.host.nodes.dom, element, b"maxlength") {
@@ -1577,9 +1782,10 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
         return Ok(());
     }
     let place = start.saturating_add(text.len());
+    let was = value_of(&agent.host, element);
     let state = agent.host.page.forms.state(element);
     if state.before.is_none() {
-        state.before = Some(old);
+        state.before = Some(was);
     }
     state.value = Some(new);
     state.edited = true;
@@ -1590,9 +1796,28 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
     Ok(())
 }
 
+/// Steps a number field as the arrow keys do, with the events of a user's edit and its `change`.
+#[unconfined]
+pub fn step_by_key(agent: &mut Agent<Window>, element: NodeId, up: bool, budget: u32) -> Completion<()> {
+    let Some(written) = crate::controls::step_text(agent, element, 1, up)? else { return Ok(()) };
+    if written == value_of(&agent.host, element) {
+        return Ok(());
+    }
+    let how = b"insertReplacementText";
+    if !input_event(agent, element, b"beforeinput", how, Some(&written), true, budget)? || !is_writable(&agent.host, element)
+        || agent.host.nodes.dom.is_connected(element) != Ok(true)
+    {
+        return Ok(());
+    }
+    done!(agent, set_value(&mut agent.host, element, &written));
+    input_event(agent, element, b"input", how, Some(&written), false, budget)?;
+    events::fire(agent, Target::Node(element), None, b"change", I_EVENT, (true, false), &[], budget)?;
+    Ok(())
+}
+
 /// Moves the insertion point of a control's text as an arrow, Home or End does.
 pub fn move_caret(host: &mut Window, element: NodeId, forward: bool, whole: bool) {
-    let text = value_of(host, element);
+    let text = text_in(host, element);
     let (start, end, _) = selection_of(host, element);
     let to = if whole {
         // To an end of the line.
@@ -1667,10 +1892,10 @@ pub fn commit(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Comple
         _ => None,
     };
     let now = value_of(&agent.host, element);
-    // What was typed into a field of another type is made one of its values.
-    if let Some(kind) = kind {
-        let clean = sanitized(kind, &now);
-        if clean != now {
+    // What was typed into a field is made one of its values, but for what is no number, which the user still sees.
+    if let Some(kind) = kind.filter(|kind| *kind != InputType::Number || now.len() > 0) {
+        let clean = sanitized(kind, has(&agent.host.nodes.dom, element, b"multiple"), &now);
+        if clean != text_in(&agent.host, element) {
             agent.host.page.forms.state(element).value = Some(clean);
             agent.host.page.view.changed();
         }

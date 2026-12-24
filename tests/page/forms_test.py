@@ -103,7 +103,7 @@ def editing(page):
 
     page.run("() => { $('n').focus(); seen.length = 0; }")
     flint.ask("key", key="ArrowUp")
-    page.same("() => [$('n').value, $('n').valueAsNumber, seen]", ["6", 6, ["n input", "n change"]], "an arrow steps a number")
+    page.same("() => [$('n').value, $('n').valueAsNumber, seen]", ["6", 6, ["n input insertReplacementText 6", "n change"]], "an arrow steps a number")
     page.same("() => { $('n').stepUp(5); return $('n').value; }", "10", "as stepUp does, up to its limit")
     page.run("() => { $('a').focus(); $('a').setSelectionRange(3, 3); }")
     flint.ask("key", key="Enter")
@@ -236,6 +236,43 @@ def lists(page):
     page.same("() => { $('o').removeAttribute('selected'); return [$('c').value, window.changed === undefined]; }", ["b", True], "a click on the option that is chosen chooses it for good, and changes nothing")
 
 
+def nested(page):
+    """The time that a page takes does not double with each fieldset around a field."""
+    page.flint.ask("navigate", url=page.origin + "/focus")
+    seen = page.run("() => { document.body.innerHTML = '<fieldset><legend>l</legend>'.repeat(60) + '<input id=i>'; const began = performance.now(), wide = $('i').getBoundingClientRect().width > 0; return [wide, performance.now() - began]; }")
+    check(seen[0] and seen[1] < 2000, "a field in sixty fieldsets is laid out at once", seen)
+
+
+def numbers(page):
+    """What a user types into a number field, and what the arrow keys do."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/focus")
+    page.run("() => { document.body.innerHTML = '<input id=n type=number maxlength=1 required>'; window.seen = []; for (const t of ['beforeinput', 'input', 'change']) $('n').addEventListener(t, e => { seen.push(t); if (window.halted) e.preventDefault(); }); }")
+    tell = "() => [$('n').value, $('n').validity.badInput, $('n').validity.valueMissing, $('n').validity.valid]"
+    page.click("#n")
+    for text, wanted, why in [("12x3", ["123", False, False, True], "a letter does not go in, and a number field has no length"),
+                              (".", ["123", False, False, True], "a point after a number leaves it one"), ("e", ["", True, True, False], "an exponent that is not there yet leaves none"),
+                              ("+1", ["123.e+1", False, False, True], None)]:
+        flint.ask("type", text=text)
+        if why:
+            page.same(tell, wanted, why)
+    page.run("() => { $('n').value = ''; seen.length = 0; }")
+    flint.ask("type", text="1e+1")
+    for _ in range(2):
+        flint.ask("key", key="ArrowLeft")
+    flint.ask("type", text="-")
+    page.same("() => $('n').valueAsNumber", 10, "a second sign does not go in")
+    flint.ask("key", key="Home")
+    flint.ask("type", text="+")
+    page.same("() => [$('n').value, $('n').valueAsNumber]", ["1e+1", 10], "and a plus sign before a number says nothing")
+    page.run("() => { $('n').value = '5'; seen.length = 0; }")
+    flint.ask("key", key="ArrowUp")
+    page.same("() => [$('n').value, seen.splice(0)]", ["6", ["beforeinput", "input", "change"]], "an arrow steps it, with the events of an edit")
+    page.run("() => { window.halted = true; }")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => [$('n').value, seen]", ["6", ["beforeinput"]], "unless a listener stops it")
+
+
 def valid(page):
     flint = page.flint
     flint.ask("navigate", url=page.origin + "/valid")
@@ -338,7 +375,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [editing, boxes, radios, turned, attributes, lists, valid, submission, looks, sizes]:
+    for part in [editing, boxes, radios, turned, attributes, lists, nested, numbers, valid, submission, looks, sizes]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:

@@ -142,6 +142,22 @@ def meanwhile(page):
     check(page.url() == "/plain", "for good", page.url())
 
 
+def submitted(page):
+    """A command that submits a form is answered in its time, though the form's target never answers or the page has no end of tasks."""
+    flint = page.flint
+    form = "document.body.insertAdjacentHTML('beforeend', '<form action=/never><button id=go>go</button></form>')"
+    flint.ask("navigate", url=page.origin + "/plain")
+    page.run("() => { " + form + "; }")
+    SENT.clear()
+    answer, took = timed(flint, "click", node=page.node("#go"))
+    check(answer == "TIMEOUT" and 4.9 <= took <= 5.6 and SENT == [("GET", "/never?")], "a click whose page never comes ends with the session's time", (answer, took, SENT))
+    check(flint.ask("navigate", url=page.origin + "/plain")["status"] == 200, "and the next page comes")
+    # Twenty chains of tasks that each take 40 ms are before the form's own, over and over.
+    page.run("() => { " + form + "; const burn = () => { const t = performance.now(); while (performance.now() - t < 40); setTimeout(burn); }; for (let i = 0; i < 20; i++) setTimeout(burn); }")
+    answer, took = timed(flint, "evaluate", source="() => { document.forms[0].submit(); return 1; }", args=[])
+    check(answer in ({"value": 1}, "TIMEOUT") and took < 5.6, "a page with no end of tasks keeps no answer back past that", (answer, took))
+
+
 def returning(page):
     flint = page.flint
     flint.ask("navigate", url=page.origin + "/tall")
@@ -191,7 +207,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
     AWAY.append(other + "/next")
-    for part in [waits, meanwhile, returning, redirected]:
+    for part in [waits, meanwhile, submitted, returning, redirected]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             page = Page(flint, origin)
