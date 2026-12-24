@@ -5,7 +5,8 @@
 `ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `natively` has a
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
 RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
-of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
+of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
+of a style sheet apply to few elements and to many. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
 worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
@@ -27,6 +28,10 @@ MESSAGE = "the page was ended: the session has used up its 512 MiB of memory"
 PAGES = {
     "/": "<!doctype html><p id=p>home</p>",
     "/elements": "<!doctype html>" + "<div>x</div>" * 10000,
+    # Two values of 128 KiB of text: one that every element inherits, each with a style of its own, and one with a variable that applies to every
+    # element, and stands for the many longhands of `border`.
+    **{f"/values/{count}": "<!doctype html><style>:root { --long: " + "a" * 131072 + " } body, div { border: " + "b" * 131072 + " var(--none) }</style>"
+       + "".join(f"<div style='margin-left: {i}px'>x</div>" for i in range(count)) for count in (4, 200)},
     "/tokens": "<!doctype html><style>" + "a " * (8 * MIB - 100) + "</style><p>p</p>",
 }
 
@@ -57,6 +62,12 @@ def processes(flint):
         with open(f"/proc/{pid}/comm", encoding="ascii") as comm:
             named[comm.read().strip()] = pid
     return named
+
+
+def peak(pid):
+    """The most memory that a process has had in use."""
+    with open(f"/proc/{pid}/status", encoding="ascii") as status:
+        return next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
 
 
 class Meter:
@@ -136,6 +147,20 @@ def elements(launchers, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
+def values(launchers, origin):
+    most = {}
+    for count in (4, 200):
+        with tempfile.TemporaryDirectory() as folder:
+            flint = Flint(launchers[0], [origin], folder, 60000)
+            answer = flint.ask("navigate", url=origin + f"/values/{count}")
+            source = "() => { const all = [...document.querySelectorAll('div')], style = e => getComputedStyle(e); return style(all.at(-1)).getPropertyValue('--long').length === 131072 && style(all.at(-1)).marginLeft === all.length - 1 + 'px' ? all.length : 0; }"
+            found = flint.ask("evaluate", source=source)
+            most[count] = sum(peak(pid) for pid in processes(flint).values())
+            check(isinstance(answer, dict) and found == {"value": count}, f"long values apply to {count} elements", (answer, found))
+            check(flint.close() == 0, "close ends flint with 0")
+    check(most[200] - most[4] < 48 * MIB, f"and take as much memory for many as for few: {most[4] / MIB:.0f} and {most[200] / MIB:.0f} MiB", most)
+
+
 def without_a_page(launchers, origin):
     done = subprocess.run([launchers[2], "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env={})
     check(done.returncode == 4 and done.stdout == "" and '"code":"FATAL"' in done.stderr and "more memory" in done.stderr,
@@ -155,7 +180,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, without_a_page, crash]:
+    for part in [ceiling, natively, evaluated, elements, values, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()
