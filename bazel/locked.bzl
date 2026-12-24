@@ -145,6 +145,7 @@ def _locked_impl(mctx):
             # Layout and rendering (tests/profiles/wpt/layout-paint.json).
             "wpt/css/CSS2",
             "wpt/css/css-align",
+            "wpt/css/css-animations",
             "wpt/css/css-backgrounds",
             "wpt/css/css-box",
             "wpt/css/css-color",
@@ -162,6 +163,7 @@ def _locked_impl(mctx):
             "wpt/css/css-text",
             "wpt/css/css-text-decor",
             "wpt/css/css-transforms",
+            "wpt/css/css-transitions",
             "wpt/css/css-ui",
             "wpt/css/css-values",
             "wpt/css/css-writing-modes",
