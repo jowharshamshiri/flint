@@ -32,6 +32,8 @@ FILES = {
 <use href="#g" x="20"/><g id="loop"><use href="#loop"/></g></svg>"""),
     "/inert.svg": (SVG, f"""<svg {NS} width="20" height="20"><script>document.documentElement.remove()</script>
 <image href="/asked.png" width="20" height="20"/><rect width="20" height="20" fill="lime"/></svg>"""),
+    "/instead": ("text/html", """<!doctype html><style>body { font: 16px/20px serif } img { width: 100px; aspect-ratio: 1 / 2 }</style><p><img id=a alt="a text of its own" src=none.png></p>
+<img id=b src=none.png><img id=c alt="a text of its own" src=/late.png>"""),
     "/broken.svg": (SVG, f"<svg {NS} width='20' height='20'><rect></svg>"),
     "/other.svg": (SVG, "<html xmlns='http://www.w3.org/1999/xhtml'/>"),
     "/typeless.svg": ("text/plain", f"<svg {NS} width='20' height='20'/>"),
@@ -133,6 +135,14 @@ def late(flint, origin):
     check(isinstance(answer, dict), "a font and a picture that are not there do not hold it", answer)
 
 
+def instead(flint, origin):
+    """The text of a picture that does not come stands in its place, in a box as any inline one, which no width or ratio sizes."""
+    flint.ask("navigate", url=origin + "/instead")
+    sizes = """() => ['a', 'b', 'c'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return [r.width === 100, r.height === 200]; }).flat()"""
+    seen = flint.ask("evaluate", source=sizes, args=[]).get("value")
+    check(seen == [False, False, True, True, True, True], "a picture that is missing is its text where it has one", seen)
+
+
 def held(folder, origin):
     """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
     flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
@@ -171,6 +181,7 @@ def main():
         failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
         check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
         late(flint, origin)
+        instead(flint, origin)
         flint.close()
         held(folder, origin)
     server.shutdown()

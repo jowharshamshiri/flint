@@ -207,9 +207,9 @@ fn block_content_shift(s: &BoxStyle, free: i32) -> i32 {
 }
 
 /// Whether box style `s`'s content may make it taller than its aspect ratio makes it: its automatic minimum height
-/// is its content's (CSS Sizing 4 §5.2), unless it has a min-height or clips its overflow.
+/// is its content's (CSS Sizing 4 §5.2), unless it has a min-height or scrolls its content down.
 fn ratio_grows_to_content(s: &BoxStyle) -> bool {
-    s.min_height.is_auto() && !s.clips_overflow()
+    s.min_height.is_auto() && !crate::scroll::scrolls_along(s, true)
 }
 
 /// Whether an ancestor with an auto height ends quirks mode's walk up to the height a percentage height resolves
@@ -881,22 +881,28 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let mut content_h = match (height_spec, ratio_h) {
             (Some(h), _) => h,
             (None, Some(rh)) => {
-                // The ratio's height, grown to the content's while min-height is auto and overflow visible (CSS
-                // Sizing 4 §5.2's automatic minimum).
+                // The ratio's height, grown to the content's by its automatic minimum (CSS Sizing 4 §5.2).
                 let content = geom::max(geom::sub(geom::add(content_bottom, child_strut.resolve()), content_top), 0);
                 through = false;
-                if s.min_height.is_auto() && !s.clips_overflow() && self.tree.replaced_of(id).is_none() { geom::max(rh, content) } else { rh }
+                if ratio_grows_to_content(&s) && self.tree.replaced_of(id).is_none() { geom::max(rh, content) } else { rh }
             }
             (None, None) => natural_h,
         };
         let unclamped = content_h;
+        if let Some(fill) = self.page_fill(id, &s, cb.width, geom::sub(border_top, y)) {
+            // What fills the page counts as content beside an aspect ratio, whose height grows to it by the automatic minimum alone.
+            if fill > content_h && (ratio_h.is_none() || ratio_grows_to_content(&s)) {
+                content_h = fill;
+                through = false;
+            }
+        }
         content_h = self.clamp_height(id, &s, content_h, natural_h, cb, &border, &padding);
         if is_table_box(s.display) {
             // A table is as tall as its rows at least: max-height does not cut it.
             content_h = geom::max(content_h, natural_h);
         }
         // The last child's bottom margin collapses with the box's auto height (CSS 2 §8.3.1) unless min-height or
-        // max-height changes that height. Then it is separated: the height stands as they made it, and the child's
+        // max-height changes that height, or it fills the page in quirks mode. Then it is separated: the height stands as they made it, and the child's
         // margin goes no further.
         let separated = content_h != unclamped;
         let bottom_closed = bottom_closed || separated;
@@ -1302,9 +1308,10 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 } else if shrink {
                     let (min, max) = if depth >= tree::MAX_DEPTH { (0, 0) } else { intrinsic::widths(self, id, depth + 1) };
                     let room = geom::max(geom::sub(geom::sub(geom::sub(avail, margin[LEFT]), margin[RIGHT]), frame), 0);
-                    geom::min(geom::max(min, room), max)
+                    self.transferred(id, geom::min(geom::max(min, room), max))
                 } else {
-                    geom::max(geom::sub(geom::sub(geom::sub(avail, margin[LEFT]), margin[RIGHT]), frame), 0)
+                    let room = geom::max(geom::sub(geom::sub(geom::sub(avail, margin[LEFT]), margin[RIGHT]), frame), 0);
+                    if stretch { room } else { self.transferred(id, room) }
                 }
             }
         };
@@ -1370,6 +1377,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             return room;
         }
         let (min, max) = if depth >= tree::MAX_DEPTH { (0, 0) } else { intrinsic::widths(self, id, depth + 1) };
+        // A ratio alone fills the room (CSS Sizing 3 §5.1).
+        let max = match self.tree.replaced_of(id) {
+            Some(r) if r.width.is_none() && r.height.is_none() && self.ratio(id).is_some() && self.style(id).height.is_auto() => room,
+            _ => max,
+        };
         if css::text::is(k, b"min-content") {
             min
         } else if css::text::is(k, b"max-content") {
@@ -1396,6 +1408,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
     /// bound.
     fn width_bounds(&mut self, id: BoxId, s: &BoxStyle, cb_width: i32, frame: i32, depth: usize) -> (Option<i32>, Option<i32>) {
         let max = match &s.max_width {
+            // What a min-height transfers yields to a definite maximum alone (CSS Sizing 4 §5.1.1).
+            Len::Intrinsic(k) if s.width.is_auto() && !css::text::is(k, b"stretch") => {
+                let own = self.keyword_width(id, k, cb_width, frame, depth);
+                Some(if self.tree.replaced_of(id).is_some() { own } else { self.transferred(id, own) })
+            }
             Len::Intrinsic(k) => Some(self.keyword_width(id, k, cb_width, frame, depth)),
             other => match other.resolve(Some(cb_width)) {
                 Some(v) => Some(content_size(s, v, frame)),
@@ -1410,6 +1427,28 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             },
         };
         (min, max)
+    }
+
+    /// In quirks mode, the content height with which the html element of auto height fills the viewport and the body element its parent, less
+    /// their margins (Quirks Mode Standard §3.6, §3.7); None for any other box. `above` is the body's top margin as it collapsed.
+    fn page_fill(&self, id: BoxId, s: &BoxStyle, cb_width: i32, above: i32) -> Option<i32> {
+        if !self.tree.quirks || !s.height.is_auto() {
+            return None;
+        }
+        let own = |b: BoxId, height: i32, top: Option<i32>| {
+            let (m, bd, p) = self.edges(b, cb_width);
+            [top.unwrap_or(m[TOP]), m[BOTTOM], bd[TOP], bd[BOTTOM], p[TOP], p[BOTTOM]].iter().fold(height, |left, part| geom::sub(left, *part))
+        };
+        let viewport = geom::sub(self.out.viewport.y1, self.out.viewport.y0);
+        if self.tree.root == Some(id) {
+            return Some(own(id, viewport, None));
+        }
+        let root = self.tree.parent_of(id)?;
+        if self.tree.root != Some(root) || !self.tree.get(id)?.is_body || s.is_floated() || s.is_out_of_flow_positioned() {
+            return None;
+        }
+        let height = if self.style(root).height.is_auto() { own(root, viewport, None) } else { self.definite_height(root)? };
+        Some(own(id, height, Some(above)))
     }
 
     /// `cb`, with the height a percentage height resolves against in quirks mode when `cb`'s is auto (Quirks Mode
@@ -1428,6 +1467,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             }
             fuel -= 1;
             let ps = self.style(p);
+            // `stretch` is no percentage: it is of the page alone, whose root and body fill the viewport (§3.6, §3.7).
+            let of_page = self.tree.root == Some(p) || self.tree.get(p).map_or(false, |b| b.is_body) || self.is_anonymous_block(p);
+            if !s.height.has_percent() && ps.height.is_auto() && !of_page {
+                return *cb;
+            }
             match ps.display {
                 Display::TableCell | Display::Table | Display::InlineTable => return *cb,
                 _ => {}
@@ -1447,6 +1491,18 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             at = self.tree.parent_of(p);
         }
         Cb { height: Some(geom::sub(self.out.viewport.y1, self.out.viewport.y0)), ..*cb }
+    }
+
+    /// The nearest box around box `id` that is no inline box, which an inline box between them leaves its containing block.
+    pub fn block_around(&self, id: BoxId) -> Option<BoxId> {
+        let mut at = self.tree.parent_of(id);
+        for _ in 0..tree::MAX_DEPTH {
+            match at {
+                Some(p) if matches!(self.style(p).display, Display::Inline) && self.tree.replaced_of(p).is_none() => at = self.tree.parent_of(p),
+                _ => break,
+            }
+        }
+        at
     }
 
     /// The content height of box `id` if it is definite before layout (CSS Sizing 3 §2): a length, or a
@@ -1491,9 +1547,9 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                 // A grid item whose area is not known yet.
                 return None;
             } else if (fills || stretched || b != id && self.is_anonymous_block(b)) && !based {
-                at = self.tree.parent_of(b);
+                at = self.block_around(b);
             } else if self.tree.quirks && s.height.is_auto() && b != id && !based && !ends_percentage_quirk(s) {
-                at = self.tree.parent_of(b);
+                at = self.block_around(b);
             } else {
                 at = None;
             }
@@ -1927,7 +1983,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
                     let fw = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
                     let fh = geom::add(geom::add(geom::add(border[TOP], border[BOTTOM]), padding[TOP]), padding[BOTTOM]);
                     let rh = Ctx::<F>::height_from_ratio(&s, ratio, width, fw, fh);
-                    if s.min_height.is_auto() && !s.clips_overflow() { geom::max(rh, natural) } else { rh }
+                    if ratio_grows_to_content(&s) { geom::max(rh, natural) } else { rh }
                 }
                 (None, None) => natural,
             },
@@ -1946,8 +2002,11 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             h = geom::max(h, natural);
         }
         // A box whose aspect ratio gives it more height than its content, which could have made it taller (CSS
-        // Sizing 4 §5.2), now knows its height: its content lays out again against it, as a definite height.
-        if height_spec.is_none() && h > natural && self.tree.replaced_of(id).is_none() && self.ratio(id).is_some() && ratio_grows_to_content(&s) {
+        // Sizing 4 §5.2), now knows its height: its content lays out again against it, as a definite height. So does one of as much
+        // where a percentage of it is asked for.
+        let asked = |k: &BoxId| [&self.style(*k).height, &self.style(*k).min_height, &self.style(*k).max_height].iter().any(|l| l.has_percent());
+        let gives = h > natural || h == natural && self.tree.children_of(id).iter().any(asked);
+        if height_spec.is_none() && gives && self.tree.replaced_of(id).is_none() && self.ratio(id).is_some() && ratio_grows_to_content(&s) {
             self.forget(id);
             return self.root_box_imposed(id, cb, x, wrapper_y, width, h, Imposed::Height, depth + 1);
         }
@@ -2068,7 +2127,7 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         };
         if let Some(h) = h {
             // The used height, within min-height and max-height, gives the width (CSS 2 §10.3.2).
-            let h = self.clamp_height(id, s, h, h, &hcb, &border, &padding);
+            let h = self.clamp_height(id, s, h, self.replaced_own_height(id, s, cb.width).unwrap_or(h), &hcb, &border, &padding);
             let w = Ctx::<F>::width_from_ratio(s, ratio, h, frame, frame_h);
             return self.clamp_width(id, s, w, cb.width, frame, depth);
         }
@@ -2104,7 +2163,12 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
             Some(m) => Some(Ctx::<F>::width_from_ratio(s, ratio, m, frame, frame_h)),
             None => None,
         };
-        constrained_width(w, h, min_w, max_w, min_h, max_h, w_at_min_h, w_at_max_h)
+        // The table is of the sizes that the ratio relates.
+        let (fw, fh) = if Ctx::<F>::ratio_on_border_box(s) { (frame, frame_h) } else { (0, 0) };
+        let across = |v: i32| geom::add(v, fw);
+        let down = |v: i32| geom::add(v, fh);
+        let width = constrained_width(across(w), down(h), across(min_w), max_w.map(|v| across(v)), down(min_h), max_h.map(|v| down(v)), across(w_at_min_h), w_at_max_h.map(|v| across(v)));
+        geom::max(geom::sub(width, fw), 0)
     }
 
     /// The min-content and max-content widths of replaced element `id`'s content box (CSS Sizing 3 §5.1). With a
@@ -2173,6 +2237,25 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         (w, w)
     }
 
+    /// The min-content and max-content height of replaced element `id` (CSS Sizing 3 §5.1): what its ratio gives its width, its own or its
+    /// natural one within its min-width and max-width, else its natural height; None for any other box.
+    pub fn replaced_own_height(&self, id: BoxId, s: &BoxStyle, cb_width: i32) -> Option<i32> {
+        let r = self.tree.replaced_of(id)?;
+        let (_, border, padding) = self.edges(id, cb_width);
+        let frame_w = geom::add(geom::add(geom::add(border[LEFT], border[RIGHT]), padding[LEFT]), padding[RIGHT]);
+        let frame_h = geom::add(geom::add(geom::add(border[TOP], border[BOTTOM]), padding[TOP]), padding[BOTTOM]);
+        let size = |l: &Len| l.resolve(Some(cb_width)).map(|v| content_size(s, v, frame_w));
+        let within = |w: i32| {
+            let w = size(&s.max_width).map_or(w, |most| geom::min(w, most));
+            size(&s.min_width).map_or(w, |least| geom::max(w, least))
+        };
+        Some(match (self.ratio(id), size(&s.width).or(r.width).map(|w| within(w)), r.height) {
+            (Some(ratio), Some(width), _) => Ctx::<F>::height_from_ratio(s, ratio, width, frame_w, frame_h),
+            (_, _, Some(height)) => height,
+            _ => 150 * 64,
+        })
+    }
+
     /// A replaced element's used height (CSS 2 §10.6.2) given its used width.
     pub fn replaced_height(&self, id: BoxId, s: &BoxStyle, r: crate::tree::Replaced, width: i32, cb: &Cb) -> i32 {
         let (_, border, padding) = self.edges(id, cb.width);
@@ -2205,18 +2288,27 @@ impl<'a, F: Fonts + Drop> Ctx<'a, F> {
         let w = match self.content_width(id, &s, cb.width, frame, depth) {
             Some(w) => w,
             None => match (self.ratio(id), self.specified_height(id, &s, cb, &border, &padding)) {
-                (Some(ratio), Some(h)) => Ctx::<F>::width_from_ratio(&s, ratio, h, frame, frame_h),
+                // No narrower than its automatic minimum (CSS Sizing 4 §5.2).
+                (Some(ratio), Some(h)) => {
+                    let least = if depth >= tree::MAX_DEPTH { 0 } else { intrinsic::automatic_minimum(self, id, &s, depth + 1) };
+                    geom::max(Ctx::<F>::width_from_ratio(&s, ratio, h, frame, frame_h), least)
+                }
                 _ => {
                     let avail = geom::max(geom::sub(geom::sub(geom::sub(cb.width, margin[LEFT]), margin[RIGHT]), frame), 0);
                     let w = self.shrink_to_fit(id, avail, depth);
-                    // Within the min-height and max-height an aspect ratio transfers (CSS Sizing 4 §5.2).
-                    let (floor, cap) = intrinsic::transferred_widths(self, id);
-                    intrinsic::within_transferred(w, w, floor, cap).0
+                    self.transferred(id, w)
                 }
             },
         };
         let w = self.clamp_width(id, &s, w, cb.width, frame, depth);
         self.table_floor(id, &s, w, depth)
+    }
+
+    /// Content width `width` of box `id`, whose width is auto, within the min-height and max-height that an aspect ratio transfers (CSS
+    /// Sizing 4 §5.1.1).
+    fn transferred(&self, id: BoxId, width: i32) -> i32 {
+        let (floor, cap) = intrinsic::transferred_widths(self, id);
+        intrinsic::within_transferred(width, width, floor, cap).0
     }
 
     /// Content width `width` of box `id`, which a table in automatic layout widens to its grid's min-content at
