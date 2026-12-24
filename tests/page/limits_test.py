@@ -305,6 +305,26 @@ def stack(launcher, origin):
         resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
 
 
+def layers(launcher, origin):
+    """Clips and layers within one another, and the pixels of the layers, as painting has them open at once."""
+    fill = """(count, style) => { document.body.innerHTML = `<div style="${style}">`.repeat(count) + 'x';
+        return document.querySelectorAll('div').length; }"""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        for what, style, most, over in [("translucent boxes", "opacity: .99", 128, 129), ("boxes that clip", "overflow: hidden", 230, None),
+                                        ("translucent boxes as large as the viewport", "opacity: .99; width: 1280px; height: 720px; position: absolute; top: 0; left: 0", 18, 19)]:
+            check(flint.ask("evaluate", source=fill, args=[most, style]) == {"value": most}, f"a page may have {most} {what} within one another")
+            shown = flint.ask("screenshot")
+            check(isinstance(shown, dict), "  and is shown", shown if isinstance(shown, str) else "a picture")
+            if over:
+                flint.ask("evaluate", source=fill, args=[over, style])
+                answer = flint.ask("screenshot")
+                check(answer == "RESOURCE_LIMIT", f"  but a picture of {over} is RESOURCE_LIMIT", answer if isinstance(answer, str) else "a picture")
+                flint.ask("evaluate", source=fill, args=[most, style])
+                check(flint.ask("screenshot") == shown, "  and the page stays, and is shown again")
+        check(flint.close() == 0, "close ends flint with 0")
+
+
 def heap(launcher, origin):
     """128 MiB of JavaScript's objects."""
     hold = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
@@ -399,7 +419,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, stack, heap, canvases, many]
+PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 
