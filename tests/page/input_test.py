@@ -208,6 +208,13 @@ def crossing(page):
               [["pout box lid", "pleave box lid", "pover lid box", "penter lid box", "mout box lid", "mleave box lid", "mover lid box", "menter lid box"], 101],
               "a change of the page under a pointer that stays is told with a frame")
     page.same("async () => { $('lid').remove(); await frames(3); return seen.splice(0); }", ["pover box", "penter box", "mover box", "menter box"], "as is what comes to light")
+    # The next click comes before a frame or after one: the page hears the same.
+    page.run("() => { window.heard = []; $('box').addEventListener('click', e => { if (e.target.id === 'on') { e.target.remove(); seen.length = 0; } }); }")
+    for _ in range(12):
+        page.run("async () => { const on = document.createElement('div'); on.id = 'on'; $('box').append(on); await frames(2); }")
+        page.click("#on"), page.click("#shy")
+        page.run("() => { heard.push(seen.splice(0).filter(s => s.startsWith('mover box') || s.startsWith('mout box')).map(s => s.split(' ')[0]).join()); }")
+    page.same("() => [...new Set(heard)]", ["mover,mout"], "what is taken away by a click leaves what was under it to be told of before the pointer moves on")
     page.click("#f")
     page.same("() => seen.splice(0).filter(s => s.endsWith(' p') || s.includes(' p '))", ["pover p", "penter p", "mover p", "menter p"], "a frame's document has the pointer")
     page.click("#shy")
