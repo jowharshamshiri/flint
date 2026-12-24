@@ -96,7 +96,7 @@ navigation comes, `close` is carried out at once, and any other method waits for
 | `click` | scrolls the element into view, moves the pointer to its center, presses and releases, with the pointer, mouse, focus and `click` events of a user's click, and activates what a click there activates: a link, a `summary`, a button, a checkbox or radio button, a label's control, or an option of a list box | `NOT_INTERACTABLE` for an element that is hidden, has no box, is disabled, or is covered by another at its center; `STALE_NODE` |
 | `type` | puts the text at the insertion point of the field that has the focus, or in place of its selection, as one edit: `beforeinput` and `input` of `insertText`. A field of one line leaves line ends out, and `maxlength` cuts the text. `change` follows when the field is left, or by Enter | `NOT_INTERACTABLE` when no field that takes text has the focus, or a disabled or read-only one |
 | `key` | fires `keydown`, `keypress` for Enter, and `keyup` at the focused element, or the body, and does what the key does unless `keydown` was canceled: Tab moves the focus. In a field, Backspace and Delete delete, the arrows, Home and End move the insertion point, and Enter submits the form or, in a `textarea`, breaks the line; the arrows step a number, a drop-down box and a group of radio buttons. Elsewhere Enter activates, and the arrows, Home and End scroll the page | |
-| `scroll` | scrolls the page, as far as there is content, and answers where it is | |
+| `scroll` | scrolls the page, as far as there is content, and answers where it is. A page that runs from right to left starts at 0, and what is to the left of that is below 0 | |
 
 A command that makes the page navigate is answered once the new document has loaded, or with what the navigation failed with. One
 page is all there is, so a link goes there whatever its `target` names, and one with `download` nowhere.
@@ -261,7 +261,7 @@ before the answer to what caused them. One of another origin than the document's
 
 | Payload | Means |
 |---|---|
-| `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel |
+| `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel; `x` is below 0 to the left of where a page that runs from right to left starts |
 | `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
 | `{"moved":{"delta":N}}` | the page went to another entry of its document |
 | `{"navigate":{"url","replace","form","post","policy","upgrade"}}`, `form` null or the number of a form's submission, `post` null or its `{"type","body"}`, `policy` the referrer policy, or empty, `upgrade` whether the document upgrades its insecure requests; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |

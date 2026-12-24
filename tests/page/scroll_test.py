@@ -1,6 +1,6 @@
 """Scrolling and where elements are, through `flint run` (docs/specification.md §8.2 scroll; CSSOM View).
 
-    scroll_test.py FLINT
+    scroll_test.py FLINT [PART...]
 
 The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
 """
@@ -16,6 +16,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 from images_test import pixels  # noqa: E402
 
+# 300px of blue past the left edge of the viewport, and 100px of green at its end, with a box fixed to the viewport.
+LEFTWARD = """<!doctype html><html %s><title>Leftward</title><style>body { margin: 0 } #wide { position: relative; width: 1580px; height: 900px; background: #00f }
+#end { position: absolute; left: 0; top: 100px; width: 100px; height: 100px; background: #0f0 } #fixed { position: fixed; left: 0; top: 0; width: 20px; height: 20px; background: #f00 }</style>
+<body %s><div id=wide><div id=end></div></div><div id=fixed></div>"""
+PAGES = {"/rtl": LEFTWARD % ("dir=rtl", ""), "/rtl-body": LEFTWARD % ("", "dir=rtl"), "/ltr-body": LEFTWARD % ("dir=rtl", "dir=ltr"), "/other": "<!doctype html><p>other"}
 PAGE = """<!doctype html><title>Scroll</title><style>
 body { margin: 0 } div { box-sizing: border-box }
 #fixed { position: fixed; left: 0; top: 0; width: 50px; height: 50px; background: #f00 }
@@ -43,11 +48,12 @@ const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimatio
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        page = PAGES.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(PAGE)))
+        self.send_header("Content-Length", str(len(page)))
         self.end_headers()
-        self.wfile.write(PAGE.encode())
+        self.wfile.write(page.encode())
 
     def log_message(self, *args):
         pass
@@ -208,14 +214,68 @@ background: linear-gradient(lime 10px, red 10px, red 290px, blue 290px) local co
           "a local background scrolls, with the padding around it", seen)
 
 
+def leftward(flint, origin):
+    """The page of a right-to-left document scrolls to the left of where it starts, where scrollX is 0 (CSSOM View; CSS Overflow 3 §2.3). Its
+    direction is the body's, if it has one (CSS Writing Modes 4 §8)."""
+    def run(source):
+        answer = flint.ask("evaluate", source=source)
+        return answer["value"] if isinstance(answer, dict) else answer
+
+    def picture(**params):
+        rows = pixels(base64.b64decode(flint.ask("screenshot", **params)["base64"]))
+        return lambda x, y: tuple(rows[y][x * 4:x * 4 + 3])
+
+    blue, green, red = (0, 0, 255), (0, 255, 0), (255, 0, 0)
+    for path in ["/rtl", "/rtl-body"]:
+        flint.ask("navigate", url=origin + path)
+        seen = run("() => [scrollX, document.getElementById('end').getBoundingClientRect().x, document.documentElement.scrollWidth, document.documentElement.scrollLeft]")
+        check(seen == [0, -300, 1580, 0], f"{path} starts at its right edge, and its scrolling area has what is left of it", seen)
+        check(picture()(50, 150) == blue, "whose end is not seen there")
+        seen = run("() => { scrollTo(50, 0); const r = [scrollX]; scrollTo(-120, 0); r.push(scrollX); scrollBy(-10.5, 0); r.push(scrollX); scrollTo(-1e6, 0); r.push(scrollX, document.getElementById('end').getBoundingClientRect().x); return r; }")
+        check(seen == [0, -120, -130.5, -300, 0], "scrollTo and scrollBy go to the left, as far as there is content, and no farther right", seen)
+        shown = picture()
+        check(shown(50, 150) == green and shown(150, 150) == blue and shown(10, 10) == red, "a screenshot shows what is there, under what is fixed")
+        check(run("() => [document.elementFromPoint(50, 150).id, document.elementFromPoint(10, 10).id]") == ["end", "fixed"], "and elementFromPoint finds it")
+        run("() => { scrollTo(0, 0); }")
+        check(flint.ask("scroll", x=-200, y=30) == {"x": -200, "y": 30} and flint.ask("scroll", x=-9999, y=0) == {"x": -300, "y": 0}, "the scroll command does too")
+        run("() => { scrollTo(0, 0); document.getElementById('end').scrollIntoView(); }")
+        check(run("() => scrollX") == -300, "and scrollIntoView", run("() => scrollX"))
+        run("() => { scrollTo(0, 0); }")
+        check(flint.ask("click", node=flint.ask("query", selector="#end")["node"]) == {} and run("() => scrollX") < 0, "and a click")
+        # The picture begins at the pixel that the place is in, -8, so that the fixed box is half a pixel into it, as on a page at 7.5.
+        flint.ask("scroll", x=-7.5, y=0)
+        shown = picture()
+        check([shown(x, 10) for x in (0, 1, 20, 21)] == [blue, red, red, blue], "a place between two pixels is shown from the one before it", [shown(x, 10) for x in (0, 1, 20, 21)])
+        whole = picture(fullPage=True)
+        check(whole(50, 150) == green and whole(1579, 150) == blue, "a picture of the whole page begins at its left end")
+
+    flint.ask("navigate", url=origin + "/ltr-body")
+    seen = run("() => { scrollTo(-100, 0); const r = [scrollX]; scrollTo(1e6, 0); r.push(scrollX); return r; }")
+    check(seen == [0, 300], "a body that runs left to right has the page scroll to the right", seen)
+
+
+def goes_back(flint, origin):
+    """A place to the left of the page's start is the history entry's, and back restores it."""
+    flint.ask("navigate", url=origin + "/rtl")
+    flint.ask("scroll", x=-250.25, y=40)
+    flint.ask("navigate", url=origin + "/other")
+    flint.ask("back")
+    answer = flint.ask("evaluate", source="() => [location.pathname, scrollX, scrollY]")
+    check(answer == {"value": ["/rtl", -250.25, 40]}, "back scrolls a page to the left as it was", answer)
+
+
+PARTS = [scrolling, tables, grids, locals_, leftward, goes_back]
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [scrolling, tables, grids, locals_]:
-            part(flint, origin)
+        for part in PARTS:
+            if not sys.argv[2:] or part.__name__ in sys.argv[2:]:
+                part(flint, origin)
         flint.close()
     server.shutdown()
     print(f"{len(FAILURES)} failures")

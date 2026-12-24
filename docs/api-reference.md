@@ -91,7 +91,7 @@ An optional parameter has a question mark.
 | `click` | `node` | `{}` |
 | `type` | `text` | `{}` |
 | `key` | `key`: `Tab`, `Shift+Tab`, `Enter`, `Escape`, `Backspace`, `Delete`, `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home` or `End` | `{}` |
-| `scroll` | `x`, `y` | `x`, `y`: where the page is then |
+| `scroll` | `x`, `y` | `x`, `y`: where the page is then; `x` is 0 or less in a page that runs from right to left |
 | `evaluate` | `source`, `args`? | `value` |
 | `wait` | `selector`, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
 | `screenshot` | `fullPage`? | `mime` (`image/png`), `width`, `height`, `base64` |
