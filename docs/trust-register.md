@@ -278,6 +278,13 @@ whose sum can overflow, and takes the value that wraps: its sources mark those f
 (`CMS_NO_SANITIZE` in `lcms2_internal.h`). C leaves such a sum undefined, so that GCC may compile it to anything; the
 flag defines it as the sources expect. The value is a colour, never an index.
 
+The helper has 1 GiB of address space (`native/launcher`). A picture, a glyph's coverage or a WOFF2 file that finds no room in it is
+answered with `RESOURCE_LIMIT`. Lack of memory still ends the helper, with status 4, in these: the small records that
+FreeType, libpng's encoder and the helper itself start from, a job's list of code points, a paragraph's bidi levels, the
+bytes of a bundled font, a PNG being encoded (at most 32 MiB) and the text of a job or a reply (a frame's 16 MiB). Each is
+bounded far below 1 GiB, but nothing proves that their sum with 64 MiB of loaded fonts and what the libraries hold stays
+below it. A helper that ends takes its page with it, and no other.
+
 | Trusted | Checked by |
 |---|---|
 | libpng and libjpeg-turbo decode PNG and JPEG images to exact pixels, and refuse what they cannot decode | Tested: `tests/codec:helper_test` compares every pixel of WPT's PNG images with its own PNG decoder's, checks JPEG sizes against the files' frame headers, and sees undecodable, truncated and mislabelled images refused with UNSUPPORTED |
