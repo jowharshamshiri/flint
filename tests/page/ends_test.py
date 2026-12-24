@@ -1,16 +1,18 @@
-"""What a session does when a helper dies or its page ends, through `flint run` (docs/specification.md §7, N09, F16, T06).
+"""What a session does when a helper dies or its page ends, and how it closes, through `flint run` (docs/specification.md §7, N08, N09,
+F16, T06).
 
     ends_test.py FLINT DEFECTIVE [PART...]
 
 `network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
-navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. The pages are served by this
-driver on loopback. FLINT is the launcher of a flint_runtime folder, and DEFECTIVE that of one whose worker ends its page in a defect
-(tests/children/defective.c); with PARTs, only those run.
+navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
+each point of a navigation of the page's own. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime
+folder, and DEFECTIVE that of one whose worker ends its page in a defect (tests/children/defective.c); with PARTs, only those run.
 """
 
 import http.server
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -163,7 +165,31 @@ def page_ends(launcher, defective, origin):
         session.end()
 
 
-PARTS = [network_dies, page_ends]
+def closes(launcher, _, origin):
+    """`close` at each point of a navigation that the page starts by itself: it is answered, and every process ends within 2 s."""
+    for what, path, event, after in [("waits for its response", "/hang", HANGS, 0.1), ("has a part of its document", "/broken", HANGS, 0.3),
+                                     ("has its document, whose script runs", "/busy", SERVED, 0.3), ("is over", "/other", SERVED, 0.5)]:
+        session = Session(launcher, origin)
+        session.go("/")
+        event.clear()
+        session.run(f"() => {{ setTimeout(() => {{ location.href = '{path}'; }}, 20); }}")
+        check(event.wait(5), f"a page goes to {path} by itself")
+        time.sleep(after)
+        children = session.children()
+        began = time.monotonic()
+        answer = session.flint.ask("close")
+        try:
+            status = session.flint.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            status = "still there"
+            session.flint.process.kill()
+        took = round(time.monotonic() - began, 2)
+        left = [pid for pid in children if os.path.exists(f"/proc/{pid}")]
+        check(answer == {} and status == 0 and left == [], f"close while the page's navigation {what} ends flint and its processes", (answer, status, took, left))
+        session.folder.cleanup()
+
+
+PARTS = [network_dies, page_ends, closes]
 
 
 def main():

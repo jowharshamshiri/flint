@@ -75,7 +75,8 @@ which this is.
 
 What a valid request gets depends on the session's state (`crates/automation/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
-`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready).
+`importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). While the document of a page's own
+navigation comes, `close` is carried out at once, and any other method waits for the document.
 
 ### Reading a page
 

@@ -63,7 +63,7 @@ The JSON Schemas in `schemas/` are exact: `wire-v1.json` for this protocol, `sna
 | State | When | What it accepts |
 |---|---|---|
 | Idle | From the start | `info`, `navigate`, `viewport`, `exportState`, `importState`, `close` |
-| Loading | A navigation is under way | Commands wait for it |
+| Loading | A navigation is under way | `close`; other commands wait for it |
 | Ready | There is a document | Every method but `importState` |
 | Failed | The page ended, or a navigation failed | As Idle |
 
