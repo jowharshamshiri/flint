@@ -56,15 +56,20 @@ for program; do
   # Each crate's checked files, after those of the crates below it; the program's verdict is the last.
   bazel_in "$FLINT_ROOT" build "//tests/recheck:$name"
   caches=("$bin/external/rattle+/bazel/checked_linux_logic")
-  while IFS=$'\t' read -r repository package crate; do
+  # Split at the unit separator, since Bash folds an empty first field with tabs.
+  while IFS=$'\x1f' read -r repository package crate; do
     folder=$bin/${repository:+external/$repository/}$package
-    # A verdict checks its own part of each crate of the library, so a typing step's files are flint's alone.
-    for step in contracts theorem $([ -n "$repository" ] || echo typing) verdict; do
-      [ ! -d "$folder/$crate.$step.cache" ] || caches+=("$folder/$crate.$step.cache")
+    # A program has no steps for other crates to share, so what lies there of them is an older build's. A verdict checks its own part of
+    # each crate of the library, so it reads no typing step of one.
+    steps=(contracts theorem typing)
+    [ -z "$repository" ] || steps=(contracts theorem)
+    [ "$package" != "$program" ] || steps=(theorem verdict)
+    for step in "${steps[@]}"; do
+      [ -d "$folder/$crate.$step.cache" ] || fail "$folder/$crate.$step.cache: there is no such proof of $package"
+      caches+=("$folder/$crate.$step.cache")
     done
-    [ -d "$folder/$crate.theorem.cache" ] || fail "$folder/$crate.theorem.cache: there is no proof of $package"
-  done < <(jq -r '.[] | [.repository, .package, .name] | join("\t")' "$own/tests/recheck/$name.json")
-  [ "${caches[-1]}" = "$bin/$program/$name.verdict.cache" ] || fail "$program has no verdict's files at $bin/$program/$name.verdict.cache"
+  done < <(jq -r '.[] | [.repository, .package, .name] | join("\u001f")' "$own/tests/recheck/$name.json")
+  [ "${caches[-1]}" = "$bin/$program/$name.verdict.cache" ] || fail "tests/recheck:$name does not end with $program"
 
   echo "== $name: checking it again with antt, and compiling its proved MIR"
   rm -rf "$out/$name.work"
