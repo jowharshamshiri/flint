@@ -17,7 +17,7 @@ What pages may use is in [supported-profile.md](supported-profile.md), and how t
 |---|---|
 | 0 | The session was closed, by `close` or by the end of standard input |
 | 2 | The arguments or the configuration are invalid |
-| 3 | flint could not start, the host lacks AVX2, Linux 6.8 or what isolation needs, or the hard limit of the stack is under 16 MiB. Standard error says which |
+| 3 | flint could not start, the host lacks AVX2, Linux 6.8 or what isolation needs, the hard limit of the stack is under 16 MiB, or that of core dumps is 0 where the host would write them all the same. Standard error says which |
 | 4 | flint could not go on |
 | 128 + n | flint was ended by signal n |
 

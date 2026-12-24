@@ -1,17 +1,18 @@
 #!/bin/bash
 # Isolation (docs/specification.md §12 S01, §8.1 --self-test, §13): `flint --self-test` passes, and fails closed
 # with status 3 when namespaces or seccomp are denied, naming the setting of the host that does, or the host has no AVX2 or a kernel
-# before 6.8 (§3 D02), or the caller's hard limit of the stack is too low, naming that; a worker cannot open a socket, start or execute a program,
+# before 6.8 (§3 D02), or the caller's hard limit of the stack is too low or that of core dumps cannot keep them, naming that; a worker cannot open a socket, start or execute a program,
 # open the host's files or map executable memory; the network helper reports its isolation, reading a link
 # among what it is refused; and the codec helper reports its own, with no network and only the bundled fonts.
 #
-#   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY LACKING
+#   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY LACKING CORE_LIMIT
 source "$(dirname "$0")/harness.sh"
 rt=$(runtime "$1")
 escape_rt=$(runtime "$2")
 escape=$3
 deny=$4
 lacking=$5
+core_limit=$6
 plain_config "$work/flint.json"
 
 out=$("$rt/flint" --self-test 2> "$STDERR_FILE") || fail "--self-test exited with $?: $out"
@@ -82,6 +83,35 @@ out=$(ulimit -s 4096 && "$rt/flint" --self-test 2> "$STDERR_FILE") || status=$?
 [ "$(cat "$STDERR_FILE")" = '{"level":"error","code":"STARTUP","message":"launcher: the hard limit of the stack (ulimit -H -s) is under the 16 MiB that flint needs"}' ] ||
   fail "stack: said $(cat "$STDERR_FILE")"
 echo "PASS stack"
+
+# A caller's limit of core dumps: 1 wherever it can be set, and a hard limit of 0 does only where dumps go to a file. The launcher's own function is given the
+# pattern, so the host's stays as it is.
+remedy='flint needs a hard limit of 1 byte or more, or none: with sudo by \"Defaults rlimit_core=default\" in sudoers, in a service by LimitCORE=infinity, in a container by its ulimit for core'
+dumps() { # NAME HARD WANTED_OUTPUT WANTED_ERROR [PATTERN]
+  local status=0 out
+  out=$(ulimit -S -c 0 && ulimit -H -c "$2" && "$core_limit" "${@:5}" 2> "$STDERR_FILE") || status=$?
+  [ "$out" = "$3" ] && [ "$(cat "$STDERR_FILE")" = "$4" ] && [ "$status" = "$([ -z "$4" ] && echo 0 || echo 3)" ] ||
+    fail "core dumps, $1: exited with $status, printed '$out' and said $(cat "$STDERR_FILE")"
+}
+if [ "$(ulimit -H -c)" = 0 ]; then
+  echo "not tried: a limit of 1, since this test's own hard limit is 0"
+else
+  dumps "a limit that can be set" "$(ulimit -H -c)" "1 1" "" '|/usr/share/apport/apport -p%p'
+fi
+for pattern in core '/var/crash/core.%p' ''; do dumps "0 and the file '$pattern'" 0 "0 0" "" "$pattern"; done
+for pattern in '|/usr/share/apport/apport -p%p' '@/run/coredump.socket'; do
+  dumps "0 and $pattern" 0 "" '{"level":"error","code":"STARTUP","message":"launcher: the hard limit of core dumps (ulimit -H -c) is 0, which kernel.core_pattern ignores here, since it gives them to a program. '"$remedy"'"}' "$pattern"
+done
+dumps "0 and a pattern that cannot be read" 0 "" '{"level":"error","code":"STARTUP","message":"launcher: the hard limit of core dumps (ulimit -H -c) is 0, and kernel.core_pattern, which says whether that keeps them, cannot be read. '"$remedy"'"}'
+# flint itself with a hard limit of 0, by this host's own pattern.
+status=0
+out=$(ulimit -c 0 && "$rt/flint" --self-test 2> "$STDERR_FILE") || status=$?
+if [[ $(cat /proc/sys/kernel/core_pattern) == [\|@]* ]]; then
+  [ "$status" = 3 ] && [ -z "$out" ] && grep -q 'the hard limit of core dumps (ulimit -H -c) is 0' "$STDERR_FILE" || fail "core dumps: flint exited with $status, printed $out and said $(cat "$STDERR_FILE")"
+else
+  [ "$status" = 0 ] && [[ $out == '{"selfTest":"passed",'* ]] || fail "core dumps: flint exited with $status, printed $out and said $(cat "$STDERR_FILE")"
+fi
+echo "PASS core_dumps"
 
 # The escape child, outside any sandbox, reports what it could do: the test can see an escape.
 frame='{"v":1,"kind":"request","id":"1","generation":"0","payload":{"command":{"method":"viewport","params":{"width":1280,"height":720}}}}'

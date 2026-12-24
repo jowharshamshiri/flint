@@ -157,6 +157,42 @@ static void require_stack(void) {
   _exit(3);
 }
 
+// Sees to it that no process of flint leaves a core dump, which would hold the page's memory: this one gets the limit, and its children start
+// with it. `pattern` is the text of kernel.core_pattern, NULL if it cannot be read.
+//
+// The limit is 1 and not 0: a pattern that gives dumps to a program, as Ubuntu's, ignores 0 (core(5)). Linux takes 1 as no dump at all
+// (fs/coredump.c), and a dump to a file needs more than a byte. A caller whose hard limit is 0 (sudo's rule for all that it starts, many
+// services) keeps an unprivileged launcher from 1. Then 0 does where dumps go to a file. Anywhere else flint is refused.
+static void limit_dumps(const char *pattern) {
+  struct rlimit it = {.rlim_cur = 1, .rlim_max = 1};
+  if (setrlimit(RLIMIT_CORE, &it) == 0) return;
+  if (errno != EPERM) startup_failed("setting the limit of core dumps");
+#define REMEDY \
+  "flint needs a hard limit of 1 byte or more, or none: with sudo by \\\"Defaults rlimit_core=default\\\" in sudoers, in a service by " \
+  "LimitCORE=infinity, in a container by its ulimit for core"
+  if (pattern == NULL) {
+    diagnose("STARTUP", "the hard limit of core dumps (ulimit -H -c) is 0, and kernel.core_pattern, which says whether that keeps them, cannot be read. " REMEDY, 0);
+    _exit(3);
+  }
+  // '|' is a program's, and '@' a socket's (Linux 6.16).
+  if (pattern[0] == '|' || pattern[0] == '@') {
+    diagnose("STARTUP", "the hard limit of core dumps (ulimit -H -c) is 0, which kernel.core_pattern ignores here, since it gives them to a program. " REMEDY, 0);
+    _exit(3);
+  }
+#undef REMEDY
+  it.rlim_cur = it.rlim_max = 0;
+  if (setrlimit(RLIMIT_CORE, &it) != 0) startup_failed("setting the limit of core dumps");
+}
+
+static void require_no_dumps(void) {
+  char text[256];
+  int fd = open("/proc/sys/kernel/core_pattern", O_RDONLY | O_CLOEXEC);
+  ssize_t got = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+  if (fd >= 0) close(fd);
+  if (got >= 0) text[got] = '\0';
+  limit_dumps(got < 0 ? NULL : text);
+}
+
 // The number that a file of /proc/sys holds; -1 if the kernel does not have it.
 static long host_setting(const char *path) {
   char text[32];
@@ -516,9 +552,7 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   arrange(fds, count);
   if (syscall(SYS_close_range, (unsigned)count, PROGRAM_FD - 1, 0) != 0) sandbox_failed("closing descriptors");
   if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
-  // 1 and not 0: a core pattern that is a pipe, as Ubuntu's, ignores 0 and would be given the page's memory (core(5)). Linux
-  // takes 1 as no dump at all (fs/coredump.c), and a dump to a file needs more than a byte.
-  limit(RLIMIT_CORE, 1, "RLIMIT_CORE");
+  // That of core dumps it has from the launcher (limit_dumps).
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
   if (role != SUPERVISOR) {
@@ -1014,6 +1048,7 @@ int main(int argc, char **argv) {
   (void)argc;
   require_host();
   require_stack();
+  require_no_dumps();
   // Descriptors 3 and above are the launcher's own from here on.
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];
