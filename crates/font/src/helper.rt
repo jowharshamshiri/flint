@@ -12,11 +12,11 @@ use crate::face::{Descriptors, FaceStyle, MOST, NORMAL, WHOLE};
 use crate::linebreak;
 use crate::shaped::{Run, Shaped};
 use css::text::{self, Text};
+use jaws::{Kind, Value};
 use layout::text::{Break, FaceId, Feature, FontStyle, Fonts, Glyph, GlyphMask, Metrics, Request, WordBreak};
 use std::collections::BTreeMap;
 use std::vec::Vec;
 use wire::ipc::{Channel, Event, Frame, Role};
-use wire::json::{Document, Kind};
 use wire::pipe::{Pipe, now_ms};
 use wire::text::Text as Json;
 
@@ -183,25 +183,6 @@ fn ascii(bytes: &[u8]) -> Text {
     text::ascii(bytes)
 }
 
-/// The signed integer of a JSON number node, if it is one. A number's span is in the frame's source, not in the
-/// document's decoded strings.
-fn integer_of(frame: &Frame, node: usize) -> Option<i64>
-    ensures { (v : ℤ) → result ≡ Some v → (pos 0 -ℤ pos 2147483647) ≤ℤ v × v ≤ℤ pos 2147483647 }
-{
-    let n = frame.document.node(node)?;
-    if n.kind != Kind::Number || n.span.start > n.span.end || n.span.end > frame.source.len() {
-        return None;
-    }
-    let digits = &frame.source[n.span.start..n.span.end];
-    if digits.len() > 1 && digits[0] == b'-' {
-        let value = wire::text::integer(&digits[1..], 0, 0x7fff_ffff)?;
-        return Some(-(value as i64));
-    }
-    let value = wire::text::integer(digits, 0, 0x7fff_ffff)?;
-    Some(value as i64)
-}
-
-/// The counter (a decimal string) of a JSON node, if it is one.
 /// `bytes` as an owned vector.
 fn ascii_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -209,44 +190,38 @@ fn ascii_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The text of a string node, as bytes; empty for another node.
-fn bytes_text(document: &Document, node: usize) -> Vec<u8> {
-    match document.node(node) {
-        Some(n) => {
-            let mut out: Vec<u8> = Vec::new();
-            out.extend_from_slice(document.text_of(n.span));
-            out
-        }
+/// The member `name` of a reply's result.
+fn result_of<'a>(frame: &'a Frame, name: &str) -> Option<Value<'a>> {
+    frame.member("result")?.get(name)
+}
+
+/// The code of a frame that says that a job failed; empty if it gives none.
+fn code_of(frame: &Frame) -> Vec<u8> {
+    match frame.member("error").and_then(|error| error.get("code")).and_then(|code| code.as_str()) {
+        Some(code) => ascii_bytes(code.as_bytes()),
         None => Vec::new(),
     }
 }
 
-fn counter_of(document: &Document, node: usize) -> Option<u64> {
-    let n = document.node(node)?;
-    if n.kind != Kind::String {
-        return None;
-    }
-    wire::text::counter(document.text_of(n.span))
+/// The bytes of a member that is a base64 string, if it is one.
+fn bytes_member(object: Value<'_>, name: &str) -> Option<Vec<u8>> {
+    transport::base64::decode(object.get(name)?.as_str()?.as_bytes())
 }
 
-/// The bytes of a base64 string node, if it is one.
-fn bytes_of(document: &Document, node: usize) -> Option<Vec<u8>> {
-    let n = document.node(node)?;
-    if n.kind != Kind::String {
-        return None;
-    }
-    transport::base64::decode(document.text_of(n.span))
+/// The counter of a member that is one, a decimal string.
+fn counter_member(object: Value<'_>, name: &str) -> Option<u64> {
+    wire::text::counter_of(object.get(name)?)
 }
 
-fn integer_member(frame: &Frame, object: usize, name: &[u8]) -> Option<i64>
+fn integer_member(object: Value<'_>, name: &str) -> Option<i64>
     ensures { (v : ℤ) → result ≡ Some v → (pos 0 -ℤ pos 2147483647) ≤ℤ v × v ≤ℤ pos 2147483647 }
 {
-    integer_of(frame, frame.document.member(object, name)?)
+    wire::text::signed(object.get(name)?, -0x7fff_ffff, 0x7fff_ffff)
 }
 
 /// Member `name` of a metrics result, in layout units; None if it is not an integer.
-fn metric(frame: &Frame, metrics: usize, name: &[u8]) -> Option<i32> {
-    Some(clamp_i32(integer_member(frame, metrics, name)?))
+fn metric(metrics: Value<'_>, name: &str) -> Option<i32> {
+    Some(clamp_i32(integer_member(metrics, name)?))
 }
 
 fn clamp_i32(value: i64) -> i32 {
@@ -490,19 +465,15 @@ fn weight_in_range(weight: i32) -> i32
 }
 
 /// The four-letter tags of a JSON array of strings; an element that is not four bytes long is left out.
-fn tags_of(document: &Document, array: usize) -> Vec<[u8; 4]> {
+fn tags_of(array: Value<'_>) -> Vec<[u8; 4]> {
     let mut tags: Vec<[u8; 4]> = Vec::new();
-    let Some(list) = document.node(array) else { return tags };
-    let mut n = 0;
-    while n < list.count {
-        let Some(e) = document.element(array, n) else { break };
-        if let Some(node) = document.node(e) {
-            let t = document.text_of(node.span);
+    for element in array.elements() {
+        if let Some(text) = element.as_str() {
+            let t = text.as_bytes();
             if t.len() == 4 {
                 tags.push([t[0], t[1], t[2], t[3]]);
             }
         }
-        n += 1;
     }
     tags
 }
@@ -586,10 +557,10 @@ impl Helper {
         self.pipe.read(self.deadline).ok()
     }
 
-    /// Sends a job and waits for its reply: the reply's frame and the node of its result's member `name`, or None
+    /// Sends a job and waits for its reply: the reply's frame, whose result has a member `name`, or None
     /// with `error` set to the code of a failed job. A protocol failure sets `failure` and gives None.
     #[unconfined]
-    fn job(&mut self, payload: &[u8], name: &[u8], error: &mut Option<Vec<u8>>) -> Option<(Frame, usize)>
+    fn job(&mut self, payload: &[u8], name: &str, error: &mut Option<Vec<u8>>) -> Option<Frame>
         ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
     {
         if self.failure.is_some() {
@@ -613,34 +584,15 @@ impl Helper {
                     self.fail(b"the codec helper answered another job, or streamed");
                     return None;
                 }
-                let document = &frame.document;
                 if !ok {
-                    let code = match document.member(frame.payload, b"error") {
-                        Some(e) => match document.member(e, b"code") {
-                            Some(c) => match document.node(c) {
-                                Some(node) => {
-                                    let mut owned: Vec<u8> = Vec::new();
-                                    owned.extend_from_slice(document.text_of(node.span));
-                                    owned
-                                }
-                                None => Vec::new(),
-                            },
-                            None => Vec::new(),
-                        },
-                        None => Vec::new(),
-                    };
-                    *error = Some(code);
+                    *error = Some(code_of(&frame));
                     return None;
                 }
-                let Some(result) = document.member(frame.payload, b"result") else {
-                    self.fail(b"the codec helper's reply has no result");
-                    return None;
-                };
-                let Some(member) = document.member(result, name) else {
+                if result_of(&frame, name).is_none() {
                     self.fail(b"the codec helper's result is not the job's");
                     return None;
-                };
-                Some((frame, member))
+                }
+                Some(frame)
             }
             _ => {
                 self.fail(b"the codec helper broke the internal protocol");
@@ -651,7 +603,7 @@ impl Helper {
 
     /// As `job`, where any failed job is a failure of the helper.
     #[unconfined]
-    fn job_or_fail(&mut self, payload: &[u8], name: &[u8]) -> Option<(Frame, usize)>
+    fn job_or_fail(&mut self, payload: &[u8], name: &str) -> Option<Frame>
         ensures { (self.new.faces ≡ self.old.faces) × (self.new.installed ≡ self.old.installed) }
     {
         let mut error: Option<Vec<u8>> = None;
@@ -670,10 +622,10 @@ impl Helper {
     }
 
     /// Sends a job whose reply streams its result's bytes (ipc-v1.json's streamed renderReply): the reply's frame,
-    /// the node of its result's member `name`, and the bytes, at most `limit` of them. Err with the helper's error
+    /// whose result has a member `name`, and the bytes, at most `limit` of them. Err with the helper's error
     /// code if the job fails, or a message if the helper broke, which `failure` then says too.
     #[unconfined]
-    fn stream_job(&mut self, payload: &[u8], name: &[u8], limit: usize) -> Result<(Frame, usize, Vec<u8>), Vec<u8>> {
+    fn stream_job(&mut self, payload: &[u8], name: &str, limit: usize) -> Result<(Frame, Vec<u8>), Vec<u8>> {
         if self.failure.is_some() {
             return Err(ascii_bytes(b"the codec helper broke"));
         }
@@ -689,40 +641,25 @@ impl Helper {
             self.fail(b"the codec helper ended or sent a frame that is not the protocol's");
             return Err(ascii_bytes(b"the codec helper broke"));
         };
-        let member = match self.channel.receive(&frame) {
+        match self.channel.receive(&frame) {
             Ok(Event::Reply { id: replied, ok, streamed }) => {
                 if replied != id {
                     self.fail(b"the codec helper answered another job");
                     return Err(ascii_bytes(b"the codec helper broke"));
                 }
-                let document = &frame.document;
                 if !ok {
-                    let code = match document.member(frame.payload, b"error") {
-                        Some(e) => match document.member(e, b"code") {
-                            Some(c) => bytes_text(document, c),
-                            None => Vec::new(),
-                        },
-                        None => Vec::new(),
-                    };
-                    return Err(code);
+                    return Err(code_of(&frame));
                 }
-                let member = match document.member(frame.payload, b"result") {
-                    Some(r) => document.member(r, name),
-                    None => None,
-                };
-                match (streamed, member) {
-                    (true, Some(m)) => m,
-                    _ => {
-                        self.fail(b"the codec helper's streamed result is not the protocol's");
-                        return Err(ascii_bytes(b"the codec helper broke"));
-                    }
+                if !streamed || result_of(&frame, name).is_none() {
+                    self.fail(b"the codec helper's streamed result is not the protocol's");
+                    return Err(ascii_bytes(b"the codec helper broke"));
                 }
             }
             _ => {
                 self.fail(b"the codec helper broke the internal protocol");
                 return Err(ascii_bytes(b"the codec helper broke"));
             }
-        };
+        }
         let mut bytes: Vec<u8> = Vec::new();
         for _ in 0..MAX_CHUNKS {
             let Some(chunk) = self.next_frame() else {
@@ -736,19 +673,9 @@ impl Helper {
                         return Err(ascii_bytes(b"the codec helper broke"));
                     }
                     if failed {
-                        let code = match chunk.document.member(chunk.payload, b"error") {
-                            Some(e) => match chunk.document.member(e, b"code") {
-                                Some(c) => bytes_text(&chunk.document, c),
-                                None => Vec::new(),
-                            },
-                            None => Vec::new(),
-                        };
-                        return Err(code);
+                        return Err(code_of(&chunk));
                     }
-                    let part = match chunk.document.member(chunk.payload, b"bytes") {
-                        Some(node) => bytes_of(&chunk.document, node),
-                        None => None,
-                    };
+                    let part = chunk.payload().and_then(|payload| bytes_member(payload, "bytes"));
                     let Some(part) = part else {
                         self.fail(b"the codec helper's chunk is not base64");
                         return Err(ascii_bytes(b"the codec helper broke"));
@@ -759,7 +686,7 @@ impl Helper {
                     }
                     bytes.extend_from_slice(&part);
                     if eof {
-                        return Ok((frame, member, bytes));
+                        return Ok((frame, bytes));
                     }
                 }
                 _ => {
@@ -787,9 +714,10 @@ impl Helper {
         payload.string(&encoded);
         payload.raw(b"}}");
         // A decoded image is at most 16 MiB (§11).
-        let (frame, image, pixels) = self.stream_job(&payload.bytes, b"image", 16 * 1024 * 1024)?;
-        let width = integer_member(&frame, image, b"width");
-        let height = integer_member(&frame, image, b"height");
+        let (frame, pixels) = self.stream_job(&payload.bytes, "image", 16 * 1024 * 1024)?;
+        let image = result_of(&frame, "image");
+        let width = image.and_then(|image| integer_member(image, "width"));
+        let height = image.and_then(|image| integer_member(image, "height"));
         let (Some(w), Some(h)) = (width, height) else {
             self.fail(b"the codec helper's image has no size");
             return Err(ascii_bytes(b"the codec helper broke"));
@@ -816,7 +744,7 @@ impl Helper {
             payload.string(&encoded);
             payload.raw(b"}}");
             let mut error: Option<Vec<u8>> = None;
-            if self.job(&payload.bytes, b"part", &mut error).is_none() {
+            if self.job(&payload.bytes, "part", &mut error).is_none() {
                 return Err(error.unwrap_or(ascii_bytes(b"the codec helper broke")));
             }
             rest = after;
@@ -834,13 +762,13 @@ impl Helper {
         while rest.len() > piece {
             let (rows, after) = rest.split_at(piece);
             let mut error: Option<Vec<u8>> = None;
-            if self.job(&rows_job(width, height, rows), b"rows", &mut error).is_none() {
+            if self.job(&rows_job(width, height, rows), "rows", &mut error).is_none() {
                 return Err(error.unwrap_or(ascii_bytes(b"the codec helper broke")));
             }
             rest = after;
         }
         // A PNG stream is at most 32 MiB (§8.3).
-        let (_, _, png) = self.stream_job(&rows_job(width, height, rest), b"png", 32 * 1024 * 1024)?;
+        let (_, png) = self.stream_job(&rows_job(width, height, rest), "png", 32 * 1024 * 1024)?;
         Ok(png)
     }
 
@@ -856,7 +784,7 @@ impl Helper {
         payload.string(&encoded);
         payload.raw(b"}}");
         let mut error: Option<Vec<u8>> = None;
-        let Some((frame, font)) = self.job(&payload.bytes, b"font", &mut error) else {
+        let Some(frame) = self.job(&payload.bytes, "font", &mut error) else {
             return match error {
                 Some(code) => Err(code),
                 None => {
@@ -866,11 +794,7 @@ impl Helper {
                 }
             };
         };
-        let document = &frame.document;
-        let font_id = match document.member(font, b"fontId") {
-            Some(node) => counter_of(document, node),
-            None => None,
-        };
+        let font_id = result_of(&frame, "font").and_then(|font| counter_member(font, "fontId"));
         let Some(font_id) = font_id else {
             self.fail(b"the codec helper's font result has no fontId");
             let mut message: Vec<u8> = Vec::new();
@@ -961,7 +885,7 @@ impl Helper {
                 payload.raw(b"{\"unloadFont\":{\"fontId\":");
                 payload.counter(face.font_id);
                 payload.raw(b"}}");
-                let _ = self.job_or_fail(&payload.bytes, b"font");
+                let _ = self.job_or_fail(&payload.bytes, "font");
             }
         }
         // Cached metrics and masks are by face index, which the next page's faces reuse. A font's number is never
@@ -1044,9 +968,8 @@ impl Helper {
         payload.raw(b",\"codePoints\":");
         push_code_points(&mut payload, points);
         payload.raw(b"}}");
-        let Some((frame, covers)) = self.job_or_fail(&payload.bytes, b"covers") else { return false };
-        let document = &frame.document;
-        match document.member(covers, b"covered").and_then(|node| bytes_of(document, node)) {
+        let Some(frame) = self.job_or_fail(&payload.bytes, "covers") else { return false };
+        match result_of(&frame, "covers").and_then(|covers| bytes_member(covers, "covered")) {
             Some(bytes) => bytes.len() == points.len() && bytes.last() == Some(&1),
             None => false,
         }
@@ -1224,17 +1147,18 @@ impl Helper {
         payload.number(size as u64);
         self.push_variations(&mut payload, index);
         payload.raw(b"}}");
-        let Some((frame, m)) = self.job_or_fail(&payload.bytes, b"metrics") else { return none };
+        let Some(frame) = self.job_or_fail(&payload.bytes, "metrics") else { return none };
+        let Some(m) = result_of(&frame, "metrics") else { return none };
         let values = (
-            metric(&frame, m, b"ascent"),
-            metric(&frame, m, b"descent"),
-            metric(&frame, m, b"lineGap"),
-            metric(&frame, m, b"xHeight"),
-            metric(&frame, m, b"capHeight"),
-            metric(&frame, m, b"zeroAdvance"),
-            metric(&frame, m, b"spaceAdvance"),
-            metric(&frame, m, b"underlinePosition"),
-            metric(&frame, m, b"underlineThickness"),
+            metric(m, "ascent"),
+            metric(m, "descent"),
+            metric(m, "lineGap"),
+            metric(m, "xHeight"),
+            metric(m, "capHeight"),
+            metric(m, "zeroAdvance"),
+            metric(m, "spaceAdvance"),
+            metric(m, "underlinePosition"),
+            metric(m, "underlineThickness"),
         );
         let metrics = match values {
             (Some(ascent), Some(descent), Some(line_gap), Some(x_height), Some(cap_height), Some(zero), Some(space),
@@ -1249,8 +1173,8 @@ impl Helper {
                 space_advance: if space < 0 { size / 4 } else { space },
                 underline_offset,
                 underline_thickness,
-                hanging: metric(&frame, m, b"hangingBaseline"),
-                ideographic: metric(&frame, m, b"ideographicBaseline"),
+                hanging: metric(m, "hangingBaseline"),
+                ideographic: metric(m, "ideographicBaseline"),
             },
             _ => {
                 self.fail(b"the codec helper's metrics are not the protocol's");
@@ -1369,29 +1293,13 @@ impl Helper {
         if let Some(run) = self.shaped.find(&payload.bytes) {
             return (run.glyphs, run.unsafe_at);
         }
-        let Some((frame, glyphs)) = self.job_or_fail(&payload.bytes, b"glyphs") else { return (out, unsafe_at) };
-        let document = &frame.document;
-        let Some(list) = document.node(glyphs) else { return (out, unsafe_at) };
-        // Each glyph is found from the one before it: a run has as many as a page's text has characters.
-        let mut next = document.element(glyphs, 0);
-        let mut n = 0;
-        while n < list.count {
-            let Some(g) = next else { break };
-            next = match document.node(g) {
-                Some(node) => Some(node.next),
-                None => None,
-            };
-            let id = match document.member(g, b"glyphId") {
-                Some(node) => counter_of(document, node),
-                None => None,
-            };
-            let cluster = match document.member(g, b"cluster") {
-                Some(node) => counter_of(document, node),
-                None => None,
-            };
-            let advance = integer_member(&frame, g, b"advance");
-            let x = integer_member(&frame, g, b"x");
-            let y = integer_member(&frame, g, b"y");
+        let Some(frame) = self.job_or_fail(&payload.bytes, "glyphs") else { return (out, unsafe_at) };
+        let Some(glyphs) = result_of(&frame, "glyphs") else { return (out, unsafe_at) };
+        for g in glyphs.elements() {
+            let (id, cluster) = (counter_member(g, "glyphId"), counter_member(g, "cluster"));
+            let advance = integer_member(g, "advance");
+            let x = integer_member(g, "x");
+            let y = integer_member(g, "y");
             match (id, cluster, advance, x, y) {
                 (Some(id), Some(cluster), Some(advance), Some(x), Some(y)) => {
                     if id > 0xffff_ffff || cluster as usize >= text.len() {
@@ -1400,7 +1308,7 @@ impl Helper {
                         unsafe_at.clear();
                         return (out, unsafe_at);
                     }
-                    unsafe_at.push(document.member(g, b"unsafe").is_some());
+                    unsafe_at.push(g.get("unsafe").is_some());
                     out.push(Glyph {
                         id: id as u32,
                         cluster: cluster as usize,
@@ -1417,7 +1325,6 @@ impl Helper {
                     return (out, unsafe_at);
                 }
             }
-            n += 1;
         }
         let run = Run { glyphs: out, unsafe_at };
         self.shaped.keep(&payload.bytes, &run);
@@ -1447,17 +1354,12 @@ impl Helper {
         self.push_variations(&mut payload, index);
         payload.raw(b"}}");
         let mut error: Option<Vec<u8>> = None;
-        let mask = match self.job(&payload.bytes, b"mask", &mut error) {
-            Some((frame, m)) => {
-                let document = &frame.document;
-                let width = integer_member(&frame, m, b"width");
-                let height = integer_member(&frame, m, b"height");
-                let left = integer_member(&frame, m, b"left");
-                let top = integer_member(&frame, m, b"top");
-                let alpha = match document.member(m, b"alpha") {
-                    Some(node) => bytes_of(document, node),
-                    None => None,
-                };
+        let mask = match self.job(&payload.bytes, "mask", &mut error) {
+            Some(frame) => {
+                let m = result_of(&frame, "mask");
+                let side = |name: &str| -> Option<i64> { integer_member(m?, name) };
+                let (width, height, left, top) = (side("width"), side("height"), side("left"), side("top"));
+                let alpha = m.and_then(|m| bytes_member(m, "alpha"));
                 match (width, height, left, top, alpha) {
                     (Some(w), Some(h), Some(left), Some(top), Some(alpha)) => {
                         if w < 0 || h < 0 || alpha.len() as i64 != w * h {
@@ -1531,8 +1433,11 @@ impl Helper {
             payload.raw(b"{\"fontAxes\":{\"fontId\":");
             payload.counter(self.faces[face].font_id);
             payload.raw(b"}}");
-            let tags = match self.job_or_fail(&payload.bytes, b"axes") {
-                Some((frame, list)) => tags_of(&frame.document, list),
+            let tags = match self.job_or_fail(&payload.bytes, "axes") {
+                Some(frame) => match result_of(&frame, "axes") {
+                    Some(list) => tags_of(list),
+                    None => Vec::new(),
+                },
                 None => Vec::new(),
             };
             self.faces[face].axes = Some(tags);
@@ -1761,8 +1666,11 @@ impl Fonts for Helper {
             payload.raw(b"{\"fontFeatures\":{\"fontId\":");
             payload.counter(self.faces[index].font_id);
             payload.raw(b"}}");
-            let tags = match self.job_or_fail(&payload.bytes, b"features") {
-                Some((frame, list)) => tags_of(&frame.document, list),
+            let tags = match self.job_or_fail(&payload.bytes, "features") {
+                Some(frame) => match result_of(&frame, "features") {
+                    Some(list) => tags_of(list),
+                    None => Vec::new(),
+                },
                 None => Vec::new(),
             };
             self.faces[index].features = Some(tags);
@@ -1868,13 +1776,10 @@ impl Fonts for Helper {
         payload.raw(b",\"direction\":");
         payload.raw(if rtl { b"\"rtl\"" } else { b"\"ltr\"" });
         payload.raw(b"}}");
-        if let Some((frame, bidi)) = self.job_or_fail(&payload.bytes, b"bidi") {
-            let document = &frame.document;
-            if let Some(node) = document.member(bidi, b"levels") {
-                if let Some(levels) = bytes_of(document, node) {
-                    if levels.len() == text.len() {
-                        return levels;
-                    }
+        if let Some(frame) = self.job_or_fail(&payload.bytes, "bidi") {
+            if let Some(levels) = result_of(&frame, "bidi").and_then(|bidi| bytes_member(bidi, "levels")) {
+                if levels.len() == text.len() {
+                    return levels;
                 }
             }
             self.fail(b"the codec helper's bidi levels are not one a code point");

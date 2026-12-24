@@ -173,6 +173,7 @@ The HTML and XML parsers have the can `ampersnake` built in, whose table of name
 | `almanac` | can | Apache-2.0 |
 | `shed` | can | Apache-2.0 |
 | `ampersnake` | can | Apache-2.0 |
+| `jaws` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
