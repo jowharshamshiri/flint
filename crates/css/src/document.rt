@@ -8,13 +8,14 @@
 use crate::attr::Attributes;
 use crate::animate::{self, Motion};
 use crate::cascade::{Substituted, self, Collected, Element, Styles};
+use crate::alike::{self, Alike};
 use crate::computed::{self, FontMetrics, Style, Viewport};
 use crate::decl::{Block, Name};
 use crate::hints;
 use crate::matching::{Attributes as State, ElementState};
 use crate::media::Env;
 use crate::selector::PseudoElement;
-use crate::values::{Shelf, Value};
+use crate::values::Value;
 use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Num, Text};
 use dom::node::{Dom, Exception, Kind, Mode, NodeId, StyleAttribute, MAX_DEPTH};
@@ -145,8 +146,8 @@ pub struct Computer {
     cache: Vec<Option<Style>>,
     /// The styles before those, of a live document while nothing says `transition`: the first transition starts from them.
     last: Vec<Option<Style>>,
-    /// What the styles kept share: a style has a value for every property, most of which are the same in its neighbors.
-    shelf: Shelf,
+    /// Those that were computed, by what they were computed from, for the elements that have the same of everything.
+    alike: Alike,
     /// The style a root element's parent would have: every property's initial value, as computed.
     initial: Style,
     /// Every property's initial value by id, as specified, which an element computes against its own style: a border's
@@ -188,7 +189,7 @@ impl Computer {
             collected,
             cache: Vec::new(),
             last: Vec::new(),
-            shelf: Shelf::new(),
+            alike: Alike::new(),
             initial: computed::initial_style(),
             initials: crate::props::initials(),
             state: State::none(),
@@ -197,8 +198,16 @@ impl Computer {
         })
     }
 
-    /// Forgets every computed style (after a change to the DOM, the sheets, the element state or the viewport).
+    /// Forgets every computed style, and all that they were made with: after a change to the fonts, or to anything else that every style
+    /// has a part from.
     pub fn invalidate(&mut self) {
+        self.forget();
+        self.alike.clear();
+    }
+
+    /// Forgets what each element's computed style is, after a change to the DOM, the sheets or the element state.
+    fn forget(&mut self) {
+        self.alike.turn();
         self.collected = self.styles.collect();
         let left = std::mem::replace(&mut self.cache, Vec::new());
         if self.live && !self.motion.transitional {
@@ -225,7 +234,7 @@ impl Computer {
         let changes = !same || self.styles.may_tell_apart(&self.collected, dom, [&self.state, &state]).unwrap_or(true);
         self.state = state;
         if changes {
-            self.invalidate();
+            self.forget();
         }
         changes
     }
@@ -256,8 +265,12 @@ impl Computer {
 
     /// Forgets every computed style after a change to the DOM, which may have changed what the document's body says of links.
     pub fn tree_changed(&mut self, dom: &Dom, document: NodeId) -> Result<(), Exception> {
-        self.viewport.link_colors = link_colors(dom, document)?;
-        self.invalidate();
+        let link_colors = link_colors(dom, document)?;
+        if self.viewport.link_colors != link_colors {
+            self.viewport.link_colors = link_colors;
+            self.alike.clear();
+        }
+        self.forget();
         let mut node: NodeId = 0;
         for kept in &mut self.last {
             if kept.is_some() && dom.node(node).is_err() {
@@ -271,6 +284,18 @@ impl Computer {
     /// The computed style of `element`, computing its ancestors' first; `metrics` gives the fonts' metrics that
     /// `ex` and `ch` resolve against.
     pub fn style<S: ElementState + Drop, M: FontMetrics + Drop>(&mut self, dom: &Dom, element: NodeId, state: &S, metrics: &mut M) -> Result<&Style, Exception> {
+        let mut alike = std::mem::replace(&mut self.alike, Alike::new());
+        let done = self.work_out(dom, element, state, &mut alike, metrics);
+        self.alike = alike;
+        done?;
+        match self.cached(element) {
+            Some(s) => Ok(s),
+            None => Err(Exception::Corrupt),
+        }
+    }
+
+    /// Computes the styles of `element` and its ancestors that are not computed yet.
+    fn work_out<S: ElementState + Drop, M: FontMetrics + Drop>(&mut self, dom: &Dom, element: NodeId, state: &S, alike: &mut Alike, metrics: &mut M) -> Result<(), Exception> {
         // The element and its ancestor elements, root first.
         let mut chain: Vec<NodeId> = Vec::new();
         let mut at = Some(element);
@@ -288,27 +313,28 @@ impl Computer {
         let mut hidden = false;
         for &n in chain.iter() {
             if self.cached(n).is_none() {
-                let s = if self.live {
+                let mut s = if self.live {
                     if !self.motion.transitional && sets_transitions(&style_attribute(dom, n, self.styles.quirks)?) {
                         self.start_transitions();
                     }
-                    let base = self.base_style(dom, n, parent, state, None, Vec::new(), metrics)?;
+                    let base = self.base_style(dom, n, parent, state, None, Vec::new(), alike, metrics)?;
                     let (styles, collected) = (&self.styles, &self.collected);
                     hidden = hidden || base.0.is_hidden();
                     self.motion.play((n, None), &base.0, hidden, &|name| animate::has_keyframes(styles, collected, name));
-                    self.play_style(dom, n, parent, state, None, base, metrics)?
+                    self.play_style(dom, n, parent, state, None, base, alike, metrics)?
                 } else {
-                    self.compute_one(dom, n, parent, state, None, metrics)?
+                    self.compute_one(dom, n, parent, state, None, alike, metrics)?
                 };
+                // One that something plays on has values of its own.
+                if s.made == 0 {
+                    alike.share(&mut s);
+                }
                 self.store(n, s);
             }
             hidden = hidden || self.cached(n).map_or(false, |style| style.is_hidden());
             parent = Some(n);
         }
-        match self.cached(element) {
-            Some(s) => Ok(s),
-            None => Err(Exception::Corrupt),
-        }
+        Ok(())
     }
 
     /// Whether `element` may have this pseudo-element: a rule may give it content, or something plays on it that has to be told that it
@@ -320,10 +346,18 @@ impl Computer {
     /// The computed style of a pseudo-element of `element`.
     pub fn pseudo_style<S: ElementState + Drop, M: FontMetrics + Drop>(&mut self, dom: &Dom, element: NodeId, pseudo: PseudoElement, state: &S, metrics: &mut M) -> Result<Style, Exception> {
         let _ = self.style(dom, element, state, metrics)?;
+        let mut alike = std::mem::replace(&mut self.alike, Alike::new());
+        let made = self.pseudo_of(dom, element, pseudo, state, &mut alike, metrics);
+        self.alike = alike;
+        made
+    }
+
+    /// `pseudo_style`, the element's own computed.
+    fn pseudo_of<S: ElementState + Drop, M: FontMetrics + Drop>(&mut self, dom: &Dom, element: NodeId, pseudo: PseudoElement, state: &S, alike: &mut Alike, metrics: &mut M) -> Result<Style, Exception> {
         if !self.live {
-            return self.compute_one(dom, element, Some(element), state, Some(pseudo), metrics);
+            return self.compute_one(dom, element, Some(element), state, Some(pseudo), alike, metrics);
         }
-        let base = self.base_style(dom, element, Some(element), state, Some(pseudo), Vec::new(), metrics)?;
+        let base = self.base_style(dom, element, Some(element), state, Some(pseudo), Vec::new(), alike, metrics)?;
         // Without content there is none (CSS Pseudo-Elements 4 §4.1), nor under what is not displayed.
         let content = base.0.values.get(crate::props::id_of(b"content"));
         let mut hidden = base.0.is_hidden() || content.map_or(true, |v| v.is_keyword(b"none") || v.is_keyword(b"normal"));
@@ -335,7 +369,7 @@ impl Computer {
         }
         let (styles, collected) = (&self.styles, &self.collected);
         self.motion.play((element, Some(pseudo)), &base.0, hidden, &|name| animate::has_keyframes(styles, collected, name));
-        self.play_style(dom, element, Some(element), state, Some(pseudo), base, metrics)
+        self.play_style(dom, element, Some(element), state, Some(pseudo), base, alike, metrics)
     }
 
     fn cached(&self, n: NodeId) -> Option<&Style> {
@@ -349,13 +383,7 @@ impl Computer {
         }
     }
 
-    fn store(&mut self, n: NodeId, mut s: Style) {
-        let mut id: usize = 0;
-        for value in s.values.iter_mut() {
-            self.shelf.share(id, value);
-            id = id.saturating_add(1);
-        }
-        s.values.shrink_to_fit();
+    fn store(&mut self, n: NodeId, s: Style) {
         let have = self.cache.len();
         let need = if n >= have { (n - have).saturating_add(1) } else { 0 };
         let mut k: usize = 0;
@@ -401,9 +429,9 @@ impl Computer {
     }
 
     /// The computed style of `element` (or its pseudo-element) given its parent's, which is computed already.
-    fn compute_one<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, metrics: &mut M) -> Result<Style, Exception> {
-        let base = self.base_style(dom, element, parent, state, pseudo, Vec::new(), metrics)?;
-        self.play_style(dom, element, parent, state, pseudo, base, metrics)
+    fn compute_one<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, alike: &mut Alike, metrics: &mut M) -> Result<Style, Exception> {
+        let base = self.base_style(dom, element, parent, state, pseudo, Vec::new(), alike, metrics)?;
+        self.play_style(dom, element, parent, state, pseudo, base, alike, metrics)
     }
 
     fn parent_style(&self, parent: Option<NodeId>) -> &Style {
@@ -417,7 +445,7 @@ impl Computer {
     }
 
     /// Puts what plays on an element into its style.
-    fn play_style<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, base: (Style, Vec<bool>), metrics: &mut M) -> Result<Style, Exception> {
+    fn play_style<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, base: (Style, Vec<bool>), alike: &mut Alike, metrics: &mut M) -> Result<Style, Exception> {
         let attrs = element_attributes(dom, element)?;
         let playing = if self.live { self.motion.of((element, pseudo)) } else { None };
         let starts: &[animate::Animation] = match playing {
@@ -426,24 +454,29 @@ impl Computer {
         };
         // What reads an animated custom property is computed again with its value.
         let animated = animate::customs(&base.0, &self.styles, &self.collected, self.parent_style(parent), &attrs, starts, self.motion.time);
-        let (style, important) = if animated.len() > 0 { self.base_style(dom, element, parent, state, pseudo, animated, metrics)? } else { base };
+        let (style, important) = if animated.len() > 0 { self.base_style(dom, element, parent, state, pseudo, animated, alike, metrics)? } else { base };
         // `revert` in a keyframe rolls back to what the user agent says (CSS Cascade 5 §7.3.1).
         let reverted = if animate::reverts(&style, &self.styles, &self.collected) {
-            Some(self.style_of(dom, element, parent, state, pseudo, Vec::new(), true, metrics)?.0)
+            Some(self.style_of(dom, element, parent, state, pseudo, Vec::new(), true, alike, metrics)?.0)
         } else {
             None
         };
+        // Without an animation it is as it was.
+        let still = playing.is_none() && style.values.get(crate::props::id_of(b"animation-name")).map_or(false, |v| v.is_keyword(b"none"));
         let mut out = animate::apply(style, reverted.as_ref(), &self.styles, &self.collected, &important, self.parent_style(parent), &self.viewport, &attrs, starts, self.motion.time);
         if let Some(playing) = playing {
             playing.apply(&mut out, self.motion.time);
+        }
+        if !still {
+            out.made = 0;
         }
         Ok(out)
     }
 
     /// The style of `element` (or its pseudo-element) before anything plays on it but on its custom properties, whose values then are
     /// `animated`; and which properties an important declaration won.
-    fn base_style<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
-        self.style_of(dom, element, parent, state, pseudo, animated, false, metrics)
+    fn base_style<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, alike: &mut Alike, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
+        self.style_of(dom, element, parent, state, pseudo, animated, false, alike, metrics)
     }
 
     /// `siblings`, from what the style of the element before says of it if that is worked out: whatever changes the tree forgets
@@ -459,7 +492,7 @@ impl Computer {
     }
 
     /// `base_style`, or with `reverted` what it is by the user agent's declarations alone.
-    fn style_of<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, reverted: bool, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
+    fn style_of<S: ElementState + Drop, M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &S, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, reverted: bool, alike: &mut Alike, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
         let quirks = self.styles.quirks;
         let parent_style = self.parent_style(parent);
         let attribute = if pseudo.is_none() {
@@ -497,7 +530,28 @@ impl Computer {
             }
             important = cascaded.important.clone();
             let places = self.places(dom, element)?;
-            let s = computed::compute(&cascaded, parent_style, &viewport, is_root, parent_display.as_ref(), &attrs, places, &self.initials, metrics);
+            // The root's parent has no number, nor has one that something plays on, whose children's styles are their own.
+            let from = if is_root || parent_style.made != 0 { alike::From::of(&cascaded, places) } else { None };
+            let known = match &from {
+                Some(from) => alike.find(parent_style.made, from),
+                None => None,
+            };
+            let s = match known {
+                Some(mut s) => {
+                    s.sibling_index = Num::of_int(places.0 as i64);
+                    s.sibling_count = Num::of_int(places.1 as i64);
+                    s
+                }
+                None => {
+                    let mut s = computed::compute(&cascaded, parent_style, &viewport, is_root, parent_display.as_ref(), &attrs, places, &self.initials, metrics);
+                    alike.number(&mut s);
+                    alike.share(&mut s);
+                    if let Some(from) = from {
+                        alike.keep(parent_style.made, from, &s);
+                    }
+                    s
+                }
+            };
             let d = crate::props::id_of(b"direction");
             let own_rtl = d < s.values.len() && s.values[d].is_keyword(b"rtl");
             style = Some(s);
@@ -514,6 +568,7 @@ impl Computer {
                 let d = crate::props::id_of(b"display");
                 if pseudo.is_none() && !is_root && d < s.values.len() && s.values[d].is_keyword(b"contents") && !has_contents(dom, element)? {
                     s.values[d] = Rc::new(Value::keyword(b"none"));
+                    alike.number(&mut s);
                 }
                 Ok((s, important))
             }
