@@ -241,7 +241,7 @@ def checked_answer(answer):
 
 
 class Css(Target):
-    """Parts: quirks mode or not, the CSS."""
+    """Parts: quirks mode or not and styles or not, the CSS."""
 
     program = "fuzz_cases"
     WORDS = [b"!important", b"var(--v)", b"calc(", b"inherit", b"/*", b"*/", b"url(", b"@media", b"@supports", b"@layer", b"@import", b"@keyframes", b"@font-face", b"@namespace", b":is(", b":not(", b":nth-child(", b"::before", b"\\", b"\\0", b"\"", b"'", b"{", b"}", b";", b"&", b"none", b"auto", b"color-mix(in lab, ",
@@ -260,10 +260,14 @@ class Css(Target):
         return out
 
     def make(self, rng):
-        return [bytes([rng.randrange(2)]), grammars.css(rng)]
+        return [self._how(rng), grammars.css(rng)]
+
+    @staticmethod
+    def _how(rng):
+        return bytes([rng.randrange(2) + rng.choice((0, 2, 2))])
 
     def change(self, rng, parts, other):
-        return [parts[0] if rng.random() < 0.9 else bytes([rng.randrange(2)]), mutate.mixed(rng, parts[1], other[1], self.WORDS)]
+        return [self._how(rng), mutate.mixed(rng, parts[1], other[1], self.WORDS)]
 
     def session(self, parts, program):
         checked_answer((yield b"\1" + parts[0][:1].ljust(1, b"\0") + parts[1]))
@@ -740,7 +744,11 @@ class Ipc(Target):
         model = Model(role, generation)
         sent, expected = [], []
         for part in parts[1:]:
-            way = part[0]
+            if not part:
+                continue
+            way = part[0] % 6
+            if way in (2, 4, 5):
+                part = part[:3].ljust(3, b"\0") + part[3:]
             number = struct.unpack(">H", part[1:3])[0] if way in (2, 4, 5) else 0
             body = part[3 if way == 5 else 1:]
             sent.append(part[:3 if way in (2, 4, 5) else 1] + (struct.pack(">I", len(body)) + body if way in (1, 3, 5) else b""))
