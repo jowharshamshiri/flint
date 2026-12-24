@@ -109,7 +109,8 @@ swap. The scope adds nothing where flint works as it should; it is a second fenc
 | Your program ends | flint sees the end of its input, ends its processes and exits with 0 | |
 | The host sends SIGTERM | Ends every process within two seconds | |
 
-A command that failed may have reached the server. flint never repeats it, so repeat it yourself only where that does no harm.
+A command that failed may have reached the server. flint never repeats it, nor a request that may change something there, so repeat it yourself
+only where that does no harm. A GET may reach the server twice, and at most twice, if the connection that it reused was closing.
 
 To go on after a restart, call `exportState` when the session is in a state that you want back, and give the snapshot to `importState` in the
 new session.

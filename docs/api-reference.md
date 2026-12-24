@@ -101,7 +101,8 @@ An optional parameter has a question mark.
 | `close` | | `{}`, and flint exits |
 
 **Navigation.** `navigate` follows up to 10 redirects, each checked against `allowOrigins` before it is requested. An HTTP error such as 404
-is a success with that `status`, and its page is loaded. `back` and `forward` load the entry's document again and scroll it to where it was.
+is a success with that `status`, and its page is loaded. Unless it waits for `domcontentloaded` alone, the answer comes once the page is laid
+out too, so that a picture or a click finds it ready. `back` and `forward` load the entry's document again and scroll it to where it was.
 
 **Input.** `click` scrolls the element into view and clicks its center as a user would. It fails with `NOT_INTERACTABLE` if the element
 is hidden, disabled, or covered there. `type` puts text into the field that has the focus, so click the field first. When
@@ -139,7 +140,9 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 **After an error the page may be gone.** `TIMEOUT` of anything but `wait`, `PROCESS_CRASH`, a failed navigation, and a `RESOURCE_LIMIT` that ends
 the page leave the session Failed; `info` tells. The session goes on with the next `navigate`.
 
-**flint never repeats a request by itself.** A command that failed may have had effects at a server. Send it again only if that is safe.
+**flint never repeats a command, or a request that may change something at a server.** A GET, or another request whose method is without such
+effects, may reach the server twice, and at most twice: once more on a fresh connection, if the one that it reused closed before any answer. A
+command that failed may have had effects at a server. Send it again only if that is safe.
 
 ## Limits
 
@@ -170,7 +173,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the sta
 | History entries | 100 | The oldest goes |
 | Matches of `queryAll` | 1000 | `RESOURCE_LIMIT`; the page stays |
 | Screenshot | 1920 by 4096 pixels, and 11 MiB of PNG | `RESOURCE_LIMIT`; the page stays |
-| A line of text from right to left | 262,144 characters | `RESOURCE_LIMIT` for what needs the layout; the page stays |
+| A line of text from right to left | 262,144 characters | Ends the page as it loads; later `RESOURCE_LIMIT` for what needs the layout, and the page stays |
 | Request line | 16 MiB | The session closes |
 | `url` | 8192 bytes | `INVALID_REQUEST` |
 | `selector`, `name` | 4096 bytes | `INVALID_REQUEST` |
@@ -184,12 +187,16 @@ guide and not a promise:
 
 | Page | Memory of the session |
 |---|---|
-| 5,000 short `div` elements, shown | 183 MiB |
-| 10,000 shown | 285 MiB |
-| 20,000 shown | over the limit |
-| 99,800 nodes that are not displayed | 411 MiB |
+| 5,000 short `div` elements, shown | 118 MiB, and 172 with a picture |
+| 10,000 shown | 219 MiB, and 274 with a picture |
+| 20,000 shown | 422 MiB, and over the limit with a picture |
+| 23,000 shown | over the limit: `navigate` is `RESOURCE_LIMIT` |
+| 99,800 nodes that are not displayed | 369 MiB |
 | 100,000 CSS rules that are alike, 18 declarations each | 370 MiB |
 | 100,000 CSS rules that all differ, 5 declarations each | over the limit |
+
+**A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text, so more than about
+22,000 short elements that are shown end it. `navigate` with `wait` `domcontentloaded` leaves the layout to the first command that needs it.
 
 What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the 16 MiB of scripts.
 

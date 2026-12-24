@@ -33,6 +33,7 @@ PAGES = {
     "/loop": "<!doctype html><script>for (;;) {}</script>",
     "/jobs": "<!doctype html><script>(function again() { Promise.resolve().then(again); })()</script>",
     "/image": "<!doctype html><img src=/never>",
+    "/late": "<!doctype html><p id=p>text</p><script>onload = () => { document.querySelector('#p').textContent = 'Words of the load event'; }</script>",
     "/part": None,
 }
 RELEASED = threading.Event()
@@ -204,6 +205,33 @@ def transitions(launcher, origin):
 TIMEOUT = 1000
 
 
+def laid_out(launcher, origin):
+    """A page that has loaded is laid out, once, and nothing lays it out again until it changes. Text is laid out with the codec helper's
+    fonts: while the helper is stopped, `rect` is answered only from a layout that is there."""
+    def answered(session, why, there):
+        os.kill(session.child("flint-codec"), signal.SIGSTOP)
+        answer = session.flint.ask("rect", node=node)
+        check(isinstance(answer, dict) if there else answer == "TIMEOUT", f"{why}: the layout is {'there' if there else 'not there'}", answer)
+
+    for why, there, params, then in [
+        ("navigate", True, {}, None),
+        ("navigate that waits for DOMContentLoaded", False, {"wait": "domcontentloaded"}, None),
+        ("a picture", True, {}, ("screenshot", {})),
+        ("a click that no rule asks about", True, {}, ("click", None)),
+        ("a script that reads", True, {}, ("evaluate", {"source": "() => [document.body.textContent, getComputedStyle(document.body).color]"})),
+        ("text changed as the page loads", True, {"path": "/late"}, None),
+        ("a script that changes the text", False, {}, ("evaluate", {"source": "() => { document.querySelector('#p').textContent = 'Other words'; }"})),
+    ]:
+        session = Session(launcher, origin, "Idle", TIMEOUT)
+        session.flint.ask("navigate", url=origin + params.pop("path", "/"), **params)
+        node = session.node("#p")
+        if then:
+            method, given = then
+            check(isinstance(session.flint.ask(method, **({"node": node} if given is None else given)), dict), f"{method} is answered")
+        answered(session, why, there)
+        session.end()
+
+
 def in_time(session, what, expected, method, limit=TIMEOUT, then="Failed", **params):
     began = time.monotonic()
     answer = session.flint.ask(method, **params)
@@ -304,7 +332,7 @@ def main():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [table, transitions, watchdog]:
+    for part in [table, transitions, laid_out, watchdog]:
         try:
             part(launcher, origin)
         except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:
