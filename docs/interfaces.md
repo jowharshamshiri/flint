@@ -141,6 +141,11 @@ entry before or after (`NO_HISTORY` at either end), and `reload` loads the curre
 that the entry has and scrolled as it was, unless the page restores that itself. A page that asks for another document as it
 loads is followed, at most 20 times for a command.
 
+A `meta` element with `http-equiv=refresh`, or a `Refresh` header, has its document go to the URL that it names, or load again, so many
+seconds after it has loaded, in the place of its history entry (HTML §4.2.5.3, `crates/webapi/src/refresh.rt`). The first that can be followed
+counts. One of no seconds goes as the page loads, so the command that led there follows it; a later one is a navigation that the page starts by
+itself. A frame's refresh is its own, and a `meta` element's does nothing in a `sandbox` without `allow-scripts`.
+
 | A navigation | is answered | and the session |
 |---|---|---|
 | whose URL, or any redirect's, the allowlist refuses: another scheme, credentials, another origin | `POLICY_DENIED`, before anything is sent for that URL | is as it was |
@@ -153,14 +158,14 @@ A navigation that a page starts carries the `Referer` that its policy lets it (R
 or its document's; none with `rel=noreferrer`. The page names the policy, and the supervisor the page. A redirect says no more than
 the request before it, and its own `Referrer-Policy` counts from then on. A document that is loaded again has the referrer it had.
 
+A page whose policy says `upgrade-insecure-requests` says so with each navigation that it asks for: the supervisor then goes over HTTPS to the
+page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to.
+
 Every request carries `User-Agent: flint/1.0.0` and its cookies; every response's `Set-Cookie` is stored, a
 redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.json`): the cookie jar and
 localStorage, in a stable order; a key or value with a lone surrogate is written as its code units (`{"units":[...]}`). One longer than a line may be is `RESOURCE_LIMIT`. `importState` checks the whole snapshot first (version, limits, each origin one
 of `allowOrigins`, each cookie's fields and that an allowed origin could have set it) and replaces the jar and
 localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, naming the field, and nothing changes.
-A page whose policy says `upgrade-insecure-requests` says so with each navigation that it asks for: the supervisor then goes over HTTPS to the
-page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to.
-
 
 ## Internal protocol (§8.3)
 
@@ -642,10 +647,11 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `page` | `Objects`, `install`, `member`, `random_uuid`, `LANGUAGE`: navigator, screen, crypto and the Window's own attributes |
 | `realm` | `Interfaces {none, install(agent, secure), prototype(place), object(place), own_properties(place), create(agent, place, handle, prototype, own), inherits(place, ancestor), trace}`: the interfaces made in a realm, over any host (Web IDL §3.7) |
 | `reflect` | `attribute(agent, receiver, place, kind, flags, new, budget)`, `base_url(agent, node) -> Url`, `base_uri`, `document_url`: attributes that reflect content attributes, and a document's URL and base URL (HTML §2.4, §2.6.1) |
+| `refresh` | `parse(units) -> Option<Said {seconds, url}>`, `declare(agent, units, by_meta)`, `go_if_due(agent, now, budget)`, `Refresh {due(loaded)}`: where a document goes by itself once it has loaded (HTML §4.2.5.3, "shared declarative refresh steps") |
 | `request` | `Destination`: Fetch's request destinations |
 | `resources` | `Resources {take_decodes -> Vec<Decode>, take_fonts, has_decodes, delays_load, blocks_scripts, ...}`, `appeared`, `connected`, `disconnected`, `attribute_changed`, `children_changed`, `decoded(agent, number, size)`, `arrived`, `run_task`, `ELEMENT_TASK`: what elements load beside scripts (images, style sheets with their imports, fonts, prefetches and preloads) and their events (HTML §4.2.4, §4.8.4) |
 | `script` | `kind(type, language) -> Option<Kind>` (`Classic`, `Module`, `ImportMap`, `SpeculationRules`), `cors_setting(crossorigin) -> CorsSetting`, `classic_request`, `module_credentials`, `placement(Element) -> Placement` (`AsSoonAsPossible`, `InOrder`, `WhenParsingFinished`, `ParsingBlocking`, `BlockedByStyleSheet`, `Immediately`): preparing a script element (HTML §4.12.1.1) |
-| `scripting` | `Scripting`, `Content`, `Readiness`, `open(agent, headers)`, `feed(agent, bytes)`, `end`: the one way in for the document of the page or of a frame, whole or in pieces cut anywhere; `begin`, `halt`, `prepare`, `arrive`, `changed`, `meta_policy`, `run_task`, `PARSE_TASK`: a document's scripts as its page loads: the parser, when each script runs, document.write, and policies in `meta` elements (HTML §4.12.1, §8.4, §13.2.6) |
+| `scripting` | `Scripting`, `Content`, `Readiness`, `open(agent, headers)`, `feed(agent, bytes)`, `end`: the one way in for the document of the page or of a frame, whole or in pieces cut anywhere; `begin`, `halt`, `prepare`, `arrive`, `changed`, `meta_pragma`, `run_task`, `PARSE_TASK`: a document's scripts as its page loads: the parser, when each script runs, document.write, and what `meta` elements with an `http-equiv` do (HTML §4.12.1, §8.4, §13.2.6) |
 | `sha2` | `digest(Algorithm, data) -> Vec<u8>`, `Algorithm {Sha256, Sha384, Sha512}` and its `length()`: FIPS 180-4's digests, for Subresource Integrity |
 | `sources` | `Written {url, line, column, muted}`, `Shown`, `Sources`, `here(agent)`, `of_error`, `refused`: where the page's scripts were written, which reports and violations show |
 | `srcset` | `parse(units) -> Vec<Candidate>`, `source_size`, `select -> Chosen`, `is_supported_type`: which image an `img` element shows (HTML §4.8.4.3) |

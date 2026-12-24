@@ -1,0 +1,160 @@
+//! The declarative refresh (HTML §4.2.5.3, "Refresh state", and §7.5.1, "initialize the Document object"): a `meta` element or a `Refresh`
+//! header has a document go to a URL, or load again, a number of seconds after it has loaded.
+
+use crate::history;
+use crate::reflect::base_url;
+use crate::text as units;
+use crate::window::Window;
+use dom::name::is_ascii_whitespace;
+use js::agent::{Agent, Completion};
+use policy::url::{self, Url};
+use std::vec::Vec;
+
+/// What a refresh says: its time in seconds, and the URL that it names, if it names one.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Said {
+    pub seconds: u64,
+    pub url: Option<Vec<u16>>,
+}
+
+/// The refresh that a document declares: the first that there is, for as long as the document is shown.
+#[derive(Clone, Drop)]
+pub struct Refresh {
+    url: Url,
+    /// How long after the document has loaded, and after its `meta` element came, in microseconds.
+    after: u64,
+    /// When its `meta` element came; None for a header's.
+    inserted: Option<u64>,
+    /// It came due.
+    is_over: bool,
+}
+
+impl Refresh {
+    /// When it is due in a document that had loaded at `loaded`; None once it was.
+    pub fn due(&self, loaded: u64) -> Option<u64> {
+        if self.is_over {
+            return None;
+        }
+        Some(loaded.max(self.inserted.unwrap_or(0)).saturating_add(self.after))
+    }
+}
+
+/// The first place from `from` on where `input` has no white space.
+fn past_space(input: &[u16], from: usize) -> usize {
+    let mut at = from;
+    while at < input.len() && is_ascii_whitespace(input[at]) {
+        at += 1;
+    }
+    at
+}
+
+/// Whether `input` has the ASCII letter or sign at `at`, a letter in either case: `sign` is in lowercase.
+fn has(input: &[u16], at: usize, sign: u8) -> bool {
+    match input.get(at) {
+        Some(&unit) => unit == sign as u16 || (sign >= b'a' && sign <= b'z' && unit == (sign - 32) as u16),
+        None => false,
+    }
+}
+
+/// Reads what a refresh says (the "shared declarative refresh steps", 2 to 11): None for what is none.
+pub fn parse(input: &[u16]) -> Option<Said> {
+    let start = past_space(input, 0);
+    let mut at = start;
+    let mut seconds: u64 = 0;
+    while at < input.len() && input[at] >= 0x30 && input[at] <= 0x39 {
+        seconds = seconds.saturating_mul(10).saturating_add((input[at] - 0x30) as u64);
+        at += 1;
+    }
+    if at == start && !has(input, at, b'.') {
+        return None;
+    }
+    while at < input.len() && (input[at] == 0x2e || (input[at] >= 0x30 && input[at] <= 0x39)) {
+        at += 1;
+    }
+    if at < input.len() {
+        if !has(input, at, b';') && !has(input, at, b',') && !is_ascii_whitespace(input[at]) {
+            return None;
+        }
+        at = past_space(input, at);
+        if has(input, at, b';') || has(input, at, b',') {
+            at += 1;
+        }
+        at = past_space(input, at);
+    }
+    if at >= input.len() {
+        return Some(Said { seconds, url: None });
+    }
+    // "url", "=" and quotes are all left out; what is no more than a part of them is the URL's own.
+    let mut from = at;
+    if has(input, at, b'u') {
+        if !has(input, at + 1, b'r') || !has(input, at + 2, b'l') {
+            return Some(Said { seconds, url: Some(input[at..].to_vec()) });
+        }
+        let sign = past_space(input, at + 3);
+        if !has(input, sign, b'=') {
+            return Some(Said { seconds, url: Some(input[at..].to_vec()) });
+        }
+        from = past_space(input, sign + 1);
+    }
+    let mut url: Vec<u16> = Vec::new();
+    let quote = match input.get(from) {
+        Some(&unit) if unit == 0x22 || unit == 0x27 => Some(unit),
+        _ => None,
+    };
+    if quote.is_some() {
+        from += 1;
+    }
+    for &unit in input.get(from..).unwrap_or(&[]) {
+        if Some(unit) == quote {
+            break;
+        }
+        url.push(unit);
+    }
+    Some(Said { seconds, url: Some(url) })
+}
+
+/// The entered document is given the refresh that `written` says, by a `meta` element of its own that came now or by its header, if it has
+/// none yet.
+#[unconfined]
+pub fn declare(agent: &mut Agent<Window>, written: &[u16], by_meta: bool) -> Completion<()> {
+    if agent.host.page.scripting.refresh.is_some() {
+        return Ok(());
+    }
+    let Some(said) = parse(written) else { return Ok(()) };
+    let url = match &said.url {
+        Some(given) => {
+            let document = agent.host.page.document;
+            let base = base_url(agent, document)?;
+            match url::parse(&units::utf8(given), Some(&base)) {
+                Ok(url) => url,
+                Err(_) => return Ok(()),
+            }
+        }
+        None => agent.host.page.url.clone(),
+    };
+    if url.scheme == b"javascript" {
+        return Ok(());
+    }
+    let inserted = if by_meta { Some(agent.host.elapsed()?) } else { None };
+    agent.host.page.scripting.refresh = Some(Refresh { url, after: said.seconds.saturating_mul(1_000_000), inserted, is_over: false });
+    Ok(())
+}
+
+/// Has the entered document go where its refresh says, in the place of its history entry, if that is due at `now`. A `meta` element's does
+/// nothing in a frame whose `sandbox` allows no scripts ("sandboxed automatic features").
+#[unconfined]
+pub fn go_if_due(agent: &mut Agent<Window>, now: u64, budget: u32) -> Completion<()> {
+    match agent.host.page.scripting.refresh_due() {
+        Some(due) if due <= now => {}
+        _ => return Ok(()),
+    }
+    let scripted = agent.host.page.scripted;
+    let Some(refresh) = &mut agent.host.page.scripting.refresh else { return Ok(()) };
+    refresh.is_over = true;
+    if refresh.inserted.is_some() && !scripted {
+        return Ok(());
+    }
+    let url = refresh.url.clone();
+    let source = history::source_of(&agent.host.page);
+    history::navigate(agent, url, true, source, budget)
+}
