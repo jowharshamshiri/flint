@@ -16,7 +16,7 @@ import re
 import sys
 
 COMMENT = re.compile(rb"<!--.*?-->|/\*.*?\*/", re.S)
-NAME = re.compile(rb"""["'(=\s]((?:\.{0,2}/)?[\w@.\-/]+\.(?:html?|xht|xhtml|js|mjs|css|png|jpe?g|gif|webp|svg|[ot]tf|woff2?|py|json|txt))(?=["')\s?#>])""")
+NAME = re.compile(rb"""["'`(=\s]((?:\.{0,2}/)?[\w@.\-/]+\.(?:html?|xht|xhtml|js|mjs|css|png|jpe?g|gif|webp|svg|[ot]tf|woff2?|py|json|txt))(?=["'`)\s?#>])""")
 META = re.compile(rb"^// META: script=(\S+)", re.M)
 READ = (".html", ".htm", ".js", ".mjs", ".css", ".svg")
 

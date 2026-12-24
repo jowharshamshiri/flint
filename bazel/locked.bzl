@@ -252,7 +252,8 @@ def _locked_impl(mctx):
             "wpt/interfaces",
             "wpt/resources",
             "wpt/tools/certs",
-            # The helper scripts in other folders that those pages load.
+            # The helper scripts and pictures in other folders that those pages load.
+            "wpt/density-size-correction/resources/exif-resolution-valid-lores.jpg",
             "wpt/html/anonymous-iframe/resources/common.js",
             "wpt/html/browsers/browsing-the-web/remote-context-helper/resources",
             "wpt/html/canvas/resources",
