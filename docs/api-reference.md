@@ -205,6 +205,12 @@ guide and not a promise:
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text, so more than about
 22,000 short elements that are shown end it. `navigate` with `wait` `domcontentloaded` leaves the layout to the first command that needs it.
 
+**Flex and grid containers deep in one another are laid out in a time that grows with them, but for some.** 240 take a fifth of a second. The
+time doubles with each, and passes a second at 14 to 20, where all of them are laid out again for a size that one inside takes from the
+height around it: rows or grids around a stretched item with an aspect ratio, as an `svg` with a `viewBox` and no height of its own is
+(`align-items: center` avoids it); percentages in `min-height` and `max-height`, and of a grid in `min-width` and `max-width`; and a wrapping
+column in rows. Wrapping columns alone pass a second at 150.
+
 Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
 counts.
 
