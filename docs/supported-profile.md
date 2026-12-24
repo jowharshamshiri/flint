@@ -39,6 +39,9 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Canvas 2D: shapes, text, images, transforms, pixels. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
 | Text in any direction; Noto Sans, Serif and Mono, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
 
+An `img` with `loading=lazy` is fetched once it is rendered within 1250 CSS pixels of the viewport, or of the part that a scroll container
+around it shows, and the load event does not wait for it. With `sizes=auto` its source is chosen by the width it is rendered at.
+
 The bundled fonts have Latin, Greek and Cyrillic letters. A page in another script brings its own font.
 
 ## Forms and input

@@ -90,6 +90,11 @@ FILES["/shown"] = ("text/html", """<!doctype html><style>body { margin: 0 } img 
 FILES["/choosing"] = ("text/html", """<!doctype html><style>body { margin: 0 }</style><picture><source media="(max-width: 200px)" srcset=red.png>
 <img src=green.png style="display: block"></picture>""")
 FILES["/chooses"] = ("text/html", """<!doctype html><iframe src=choosing style="width: 300px; height: 100px"></iframe>""")
+FILES["/lazy"] = ("text/html", """<!doctype html><style>img { width: 40px; height: 40px }</style><img src="green.png?eager"><img loading=lazy src="green.png?near">
+<img id=none loading=lazy src="green.png?none" style="display: none"><div style="overflow: hidden; height: 0"><img loading=lazy src="green.png?inside"></div>
+<div id=box style="overflow: auto; width: 100px; height: 100px"><div style="height: 9000px"></div><img loading=lazy src="green.png?scrolled"></div>
+<div style="height: 9000px"></div><img id=far loading=lazy src="green.png?far"><div style="height: 9000px"></div>
+<iframe id=f srcdoc='<img loading=lazy src="green.png?framed">'></iframe>""")
 ASKED = []
 EARLY = threading.Event()
 HELD = threading.Event()
@@ -248,6 +253,22 @@ def chooses(flint, origin):
     check(seen == ["green.png", "red.png"], "another size of the viewport has an image choose again", seen)
 
 
+def lazy(flint, origin):
+    """A lazy image is asked for once it comes near the viewport, through its scroll containers and frames, and holds no load event."""
+    flint.ask("navigate", url=origin + "/lazy")
+    asked = lambda: sorted(path.split("?")[1] for path in ASKED if path.startswith("/green.png"))
+    flint.ask("evaluate", source="() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 100)))", args=[])
+    check(asked() == ["eager", "inside", "near"], "those near the viewport load, and no others", asked())
+    for scroll, name, what in [("far.scrollIntoView()", "far", "one that the page is scrolled to"), ("box.scrollTop = 1e6", "scrolled", "one in a scroll container that is"),
+                               ("none.style.display = 'inline'", "none", "one that is rendered from then on"), ("f.scrollIntoView()", "framed", "one in a frame that is")]:
+        flint.ask("evaluate", source=f"() => {{ {scroll}; scrollTo(0, {'scrollY' if name in ('far', 'framed') else 0}); return new Promise(r => requestAnimationFrame(() => setTimeout(r, 100))) }}", args=[])
+        check(name in asked(), f"and so does {what}", asked())
+    seen = flint.ask("evaluate", source="""async () => { scrollTo(0, 0); const i = new Image; i.loading = 'lazy'; i.sizes = 'auto'; i.style.cssText = 'width: 30px; height: 10px'; i.srcset = 'green.png?small 40w, red.png?large 400w';
+        const next = () => new Promise(r => { i.onload = () => r(i.currentSrc.split('?')[1]) }), first = next(); document.body.prepend(i); const out = [await first], second = next(); i.style.width = '300px';
+        out.push(await second); i.style.cssText = 'width: auto; height: auto'; out.push(i.width, i.height); return out; }""", args=[]).get("value")
+    check(seen == ["small", "large", 300, 150], "sizes=auto chooses by the width of the element, which its image does not size", seen)
+
+
 def held(folder, origin):
     """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
     flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
@@ -260,7 +281,7 @@ def held(folder, origin):
     flint.close()
 
 
-PARTS = [files, late, early, instead, zero, blocked, shown, chooses]
+PARTS = [files, late, early, instead, zero, blocked, shown, chooses, lazy]
 
 
 def main():

@@ -12,6 +12,7 @@ use crate::csp::{self, Inline};
 use crate::cssom;
 use crate::events::fire;
 use crate::frames;
+use crate::geometry;
 use crate::fetch::{Failure, Kind, Mode, Referrer, Request, Response};
 use crate::headers::extract_mime_type;
 use crate::interfaces::{I_EVENT, I_HTML_IMAGE_ELEMENT};
@@ -26,8 +27,9 @@ use crate::request::Destination;
 use crate::script;
 use crate::scripting::{attribute, csp_element, load_if_done, parse_later};
 use crate::sources::{self, Shown, Written};
-use crate::srcset;
+use crate::srcset::{self, Auto};
 use crate::text as units;
+use crate::view;
 use crate::violations::Resource;
 use crate::window::{Window, queue_function};
 use css::computed::Style;
@@ -118,11 +120,22 @@ pub struct Image {
     pub picture: Option<u64>,
     /// The number of its load, until that ends.
     load: Option<u64>,
+    /// Its fetch, while that waits for the element to come near the viewport (§2.5.7, "lazy load resumption steps").
+    held: Option<Held>,
+}
+
+/// A fetch of an image that waits.
+#[derive(Clone, Drop)]
+struct Held {
+    request: Request,
+    asked: Asked,
+    /// Where the script was that asked for it.
+    place: Option<Shown>,
 }
 
 impl Image {
     fn new(url: Vec<u16>, density: u64) -> Image {
-        Image { url, state: State::Unavailable, density, picture: None, load: None }
+        Image { url, state: State::Unavailable, density, picture: None, load: None, held: None }
     }
 
     /// Whether all of it came and decoded.
@@ -159,6 +172,8 @@ pub struct Images {
     last_source: Option<Vec<u16>>,
     /// The number of the last update of its image data: an earlier one does nothing any more.
     update: u64,
+    /// The width it was rendered at last, which `sizes=auto` asks for ("last auto-sizes width").
+    width: Option<Num>,
 }
 
 /// What the load of an image is for beside showing it.
@@ -170,6 +185,8 @@ struct Asked {
     fetch: Option<u64>,
     /// Whether its end fires an event.
     fires: bool,
+    /// Whether the document's load event waits for it.
+    delays: bool,
     /// Whether script may read its response ("CORS-same-origin").
     readable: bool,
     /// Its response, while the body comes in pieces.
@@ -254,6 +271,10 @@ pub struct Resources {
     /// The image updates that wait for their microtask.
     updates: HashMap<u64, Update>,
     pub images: HashMap<NodeId, Images>,
+    /// The `img` elements with `loading=lazy`, whose place on the page counts, and the changes of the page and of those around it when it
+    /// was looked at: None once another element is among them.
+    lazy: HashSet<NodeId>,
+    looked: Option<Vec<(u64, u64)>>,
     imports: HashMap<u64, Import>,
     /// What the tasks of elements are to do, in order.
     due: VecDeque<Due>,
@@ -290,6 +311,8 @@ impl Resources {
             render_blocking: HashSet::new(),
             updates: HashMap::new(),
             images: HashMap::new(),
+            lazy: HashSet::new(),
+            looked: None,
             imports: HashMap::new(),
             due: VecDeque::new(),
             decodes: Vec::new(),
@@ -318,10 +341,10 @@ impl Resources {
     }
 
     /// Whether the document's load event waits: for an image or a style sheet, though not for a prefetch, nor for an image that a change
-    /// of the environment asks for.
+    /// of the environment asks for, or that is loaded lazily.
     pub fn delays_load(&self) -> bool {
         for (_, load) in &self.loads {
-            if load.purpose != Purpose::Prefetch && !matches!(&load.asked, Some(asked) if asked.environment.is_some()) {
+            if load.purpose != Purpose::Prefetch && !matches!(&load.asked, Some(asked) if !asked.delays) {
                 return true;
             }
         }
@@ -362,6 +385,7 @@ impl Resources {
     /// Forgets what belonged to a node that was released: the numbers of the pictures that it showed.
     pub fn forget(&mut self, node: NodeId) -> Vec<u64> {
         self.latest.remove(&node);
+        self.lazy.remove(&node);
         self.wanted.remove(&node);
         self.enabled.remove(&node);
         self.render_blocking.remove(&node);
@@ -407,7 +431,7 @@ impl Resources {
 
     /// The images of an `img` element, which has a current request from the first.
     fn images_of(&mut self, element: NodeId) -> &mut Images {
-        self.images.entry(element).or_insert(Images { current: Image::new(Vec::new(), ONE), pending: None, last_source: None, update: 0 })
+        self.images.entry(element).or_insert(Images { current: Image::new(Vec::new(), ONE), pending: None, last_source: None, update: 0, width: None })
     }
 
     /// Whether `number` is the load that counts for its element.
@@ -484,6 +508,9 @@ pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, from: Option<Nod
         agent.host.page.resources.wanted.remove(&element);
         agent.host.page.styles.detach(element);
     }
+    if let Some(images) = agent.host.page.resources.images.get_mut(&element) {
+        images.width = None;
+    }
     match from {
         Some(from) => left(agent, element, from),
         None => Ok(()),
@@ -548,6 +575,7 @@ fn give_up(agent: &mut Agent<Window>, element: NodeId) -> Option<(Images, Option
     let mut kept = images.clone();
     kept.pending = None;
     kept.current.load = None;
+    kept.current.held = None;
     if kept.current.partial_size().is_some() {
         kept.current.state = State::Unavailable;
     }
@@ -595,6 +623,9 @@ pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u1
     // The parser gives an element its attributes before it is anywhere: `appeared` and `connected` read them.
     if agent.host.page.scripting.by_parser {
         return Ok(());
+    }
+    if is_html(agent, element, b"img") && name::is(local, b"loading") && !done!(agent, is_lazy(agent, element)) {
+        return resume(agent, element);
     }
     if is_html(agent, element, b"img") && is_relevant(local, old, new) {
         return update_image(agent, element, false);
@@ -840,6 +871,11 @@ fn replace_images(agent: &mut Agent<Window>, element: NodeId, image: Image) {
 /// before it that suits the page, or its own attributes.
 fn source_of(agent: &Agent<Window>, element: NodeId) -> Result<Option<srcset::Chosen>, Exception> {
     let env = environment(&agent.host);
+    let width = agent.host.page.resources.images.get(&element).and_then(|images| images.width);
+    let auto = match width {
+        Some(width) if allows_auto(agent, element)? => Auto::Width(width),
+        _ => Auto::Nothing,
+    };
     let dom = &agent.host.nodes.dom;
     if let Some(parent) = dom.node(element)?.parent {
         if dom.node(parent)?.is_html_element(b"picture") {
@@ -868,14 +904,14 @@ fn source_of(agent: &Agent<Window>, element: NodeId) -> Result<Option<srcset::Ch
                     Some(sizes) => sizes,
                     None => attribute(agent, element, b"sizes")?.unwrap_or(Vec::new()),
                 };
-                return Ok(srcset::select(&set, None, &sizes, &env));
+                return Ok(srcset::select(&set, None, &sizes, &env, auto));
             }
         }
     }
     let set = attribute(agent, element, b"srcset")?.unwrap_or(Vec::new());
     let src = attribute(agent, element, b"src")?;
     let sizes = attribute(agent, element, b"sizes")?.unwrap_or(Vec::new());
-    Ok(srcset::select(&set, src.as_deref(), &sizes, &env))
+    Ok(srcset::select(&set, src.as_deref(), &sizes, &env, auto))
 }
 
 /// The microtask of an image's update: the rest of "update the image data".
@@ -892,6 +928,7 @@ pub fn run_update(agent: &mut Agent<Window>, update: u64) -> Completion<()> {
 #[unconfined]
 fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Completion<()> {
     let object = given.object;
+    note_width(agent, element)?;
     let chosen = done!(agent, source_of(agent, element));
     agent.host.page.resources.images_of(element).last_source = chosen.as_ref().map(|chosen| chosen.url.clone());
     let Some(chosen) = chosen else {
@@ -932,7 +969,7 @@ fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Comp
     }
     let fires = !given.omits || given.previous != url;
     let image = Image::new(url, chosen.density);
-    let asked = Asked { key, fetch: None, fires, readable: false, response: None, environment: None };
+    let asked = Asked { key, fetch: None, fires, delays: true, readable: false, response: None, environment: None };
     fetch_image(agent, element, image, is_pending, asked, target, given.asked)
 }
 
@@ -941,6 +978,14 @@ fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Comp
 fn fetch_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pending: bool, asked: Asked, target: Url, place: Option<Shown>) -> Completion<()> {
     let mut request = done!(agent, request_of(agent, element, target, Destination::Image));
     request.from_image_set = done!(agent, uses_image_set(&agent.host.nodes.dom, element));
+    if asked.environment.is_none() && done!(agent, is_lazy(agent, element)) {
+        let mut image = image;
+        image.held = Some(Held { request, asked: Asked { delays: false, ..asked }, place });
+        set_image(agent, element, image, is_pending);
+        agent.host.page.resources.lazy.insert(element);
+        agent.host.page.resources.looked = None;
+        return Ok(());
+    }
     let mut asked = asked;
     asked.fetch = Some(agent.host.page.net.next_number());
     let number = load_image(agent, element, image, is_pending, asked)?;
@@ -956,15 +1001,115 @@ fn load_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pendi
     resources.loads.insert(number, Load { element, object, purpose: Purpose::Image, blocks_scripts: false, asked: Some(asked), imports: 0, import_failed: false });
     let mut image = image;
     image.load = Some(number);
-    if is_pending {
-        resources.images_of(element).pending = Some(image);
-    } else {
-        let before = std::mem::replace(&mut resources.images_of(element).current, image);
-        abort(agent, &before);
-        agent.host.page.make_room();
-        agent.host.page.view.changed();
-    }
+    set_image(agent, element, image, is_pending);
     Ok(number)
+}
+
+/// Gives an `img` element another pending request, or another current one in the place of what it had.
+#[unconfined]
+fn set_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pending: bool) {
+    let images = agent.host.page.resources.images_of(element);
+    if is_pending {
+        images.pending = Some(image);
+        return;
+    }
+    let before = std::mem::replace(&mut images.current, image);
+    abort(agent, &before);
+    agent.host.page.make_room();
+    agent.host.page.view.changed();
+}
+
+// ---- Lazy loading (§2.5.7)
+
+/// Whether an `img` element's image waits until the element comes near the viewport ("will lazy load element steps").
+fn is_lazy(agent: &Agent<Window>, element: NodeId) -> Result<bool, Exception> {
+    Ok(agent.host.page.scripted && says_lazy(agent, element)?)
+}
+
+fn says_lazy(agent: &Agent<Window>, element: NodeId) -> Result<bool, Exception> {
+    Ok(attribute(agent, element, b"loading")?.map_or(false, |given| name::equal_ignoring_ascii_case(&given, &name::ascii(b"lazy"))))
+}
+
+/// Whether an `img` element "allows auto-sizes" (§4.8.3).
+fn allows_auto(agent: &Agent<Window>, element: NodeId) -> Result<bool, Exception> {
+    let Some(sizes) = attribute(agent, element, b"sizes")? else { return Ok(false) };
+    let starts = |word: &[u8]| sizes.get(..word.len()).map_or(false, |start| name::equal_ignoring_ascii_case(start, &name::ascii(word)));
+    Ok(says_lazy(agent, element)? && ((sizes.len() == 4 && starts(b"auto")) || starts(b"auto,")))
+}
+
+/// Notes the width that an element which allows `auto` is rendered at: whether it is another than before. One that is not rendered keeps
+/// the width it had.
+#[unconfined]
+fn note_width(agent: &mut Agent<Window>, element: NodeId) -> Completion<bool> {
+    if !done!(agent, allows_auto(agent, element)) {
+        return Ok(false);
+    }
+    agent.host.page.resources.lazy.insert(element);
+    let Some(width) = geometry::content_width(agent, element)? else { return Ok(false) };
+    let images = agent.host.page.resources.images_of(element);
+    let is_other = images.width != Some(width);
+    images.width = Some(width);
+    Ok(is_other)
+}
+
+/// Goes on with the fetch of an element's image that waited: it no longer holds the document's load event.
+#[unconfined]
+fn resume(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let Some(images) = agent.host.page.resources.images.get_mut(&element) else { return Ok(()) };
+    let (image, is_pending) = match &mut images.pending {
+        Some(pending) => (pending, true),
+        None => (&mut images.current, false),
+    };
+    let Some(held) = image.held.take() else { return Ok(()) };
+    let image = image.clone();
+    let mut asked = held.asked;
+    asked.fetch = Some(agent.host.page.net.next_number());
+    let number = load_image(agent, element, image, is_pending, asked)?;
+    net::begin_at(agent, held.request, Goal::Element { number }, held.place)
+}
+
+/// Whether the places of the page's lazy images are to be looked at in a frame: the page changed, or one around it.
+pub fn wants_look(host: &Window) -> bool {
+    let resources = &host.page.resources;
+    resources.lazy.len() > 0 && host.page.active && view::can_be_shown(host) && (host.page.styles.has_changed() || resources.looked != Some(view::changes_around(host)))
+}
+
+/// Loads the lazy images that came near the viewport, and has those choose again whose width `sizes=auto` asks for and which have another
+/// (§4.8.4.3.2): the page's boxes are up to date after this.
+#[unconfined]
+pub fn look(agent: &mut Agent<Window>) -> Completion<()> {
+    if !wants_look(&agent.host) {
+        return Ok(());
+    }
+    let mut elements: Vec<NodeId> = Vec::new();
+    for &element in &agent.host.page.resources.lazy {
+        elements.push(element);
+    }
+    elements.sort();
+    for &element in &elements {
+        let is_held = matches!(agent.host.page.resources.images.get(&element), Some(images)
+            if images.current.held.is_some() || matches!(&images.pending, Some(pending) if pending.held.is_some()));
+        let shown = is_html(agent, element, b"img") && done!(agent, in_page(agent, element));
+        if !shown || (!is_held && !done!(agent, allows_auto(agent, element))) {
+            agent.host.page.resources.lazy.remove(&element);
+            continue;
+        }
+        if note_width(agent, element)? {
+            let chosen = done!(agent, source_of(agent, element));
+            let images = agent.host.page.resources.images_of(element);
+            let last = images.pending.as_ref().unwrap_or(&images.current);
+            if chosen.map_or(false, |chosen| images.last_source.as_ref() != Some(&chosen.url) || last.density != chosen.density) {
+                update_image(agent, element, true)?;
+                continue;
+            }
+        }
+        if is_held && geometry::is_near(agent, element)? {
+            resume(agent, element)?;
+        }
+    }
+    let looked = view::changes_around(&agent.host);
+    agent.host.page.resources.looked = Some(looked);
+    Ok(())
 }
 
 /// The viewport has another size: the images that choose among sources choose again (§4.8.4.3.13, "react to changes in the environment").
@@ -972,7 +1117,7 @@ fn load_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pendi
 pub fn environment_changed(agent: &mut Agent<Window>) -> Completion<()> {
     let mut elements: Vec<NodeId> = Vec::new();
     for (&element, images) in &agent.host.page.resources.images {
-        if images.pending.is_none() {
+        if images.pending.is_none() && images.current.held.is_none() {
             elements.push(element);
         }
     }
@@ -1003,7 +1148,7 @@ fn choose_again(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     let key = done!(agent, key_of(agent, element, &target));
     let image = Image::new(units::units(&key.url), chosen.density);
     let found = agent.host.page.view.pictures.find(&key);
-    let asked = Asked { key, fetch: None, fires: true, readable: false, response: None, environment: Some((chosen.url, update)) };
+    let asked = Asked { key, fetch: None, fires: true, delays: false, readable: false, response: None, environment: Some((chosen.url, update)) };
     let Some(picture) = found else {
         let place = sources::here(agent);
         return fetch_image(agent, element, image, true, asked, target, place);
