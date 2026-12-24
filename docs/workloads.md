@@ -30,3 +30,18 @@ result is of one fixture: the fixture is not changed to meet a bound.
 | | Orders of ten fields: strings, numbers, a date, a flag | What such an application shows. Smaller objects would measure objects alone |
 | Navigation ready | From `navigate` until `#app.ready` is visible | It is set when every answer is in and shown, later than `load` |
 | Click→result | From `click` until `#result.ready` is visible. The click reads all orders and marks the rows of one region | The answer needs the data and changes what is shown |
+
+## The other workloads
+
+| | What a run does | What is bounded |
+|---|---|---|
+| N01 | `scripts/verify.sh` counts the bytes of the archive and of its files | 60 MiB and 160 MiB |
+| N02 | A fresh process, from its start to its ready line, without the scope, which takes time to make; what its processes have resident after a second; a self-test | 500 ms each at p95, and 80 MiB |
+| N03 | A fresh process opens `tests/budgets/n03/` at 1280 × 720 and takes its picture | Both together, and the memory |
+| N05 | The same run | The picture alone, which lays the page out if nothing has before |
+| N06 | 100 pages in one session, each with a name typed and its form sent | Every answer exact; the memory a second after the last page against the peak of the first ten |
+| N07 | Four sessions of N04 at once, each with a cookie and storage of its own | The sum of their peaks, which is at least what they had at one time; what each has stored |
+| N08 | Five functions without an end, each in a session whose deadline is a second | The time until each is ended, and from `close` until no process is left |
+| N09 | A server that drops, cuts, garbles or never sends an answer; each helper killed; all in one session | The next navigation works, with the same supervisor; no POST comes twice, and no GET more than twice |
+
+A GET may come twice: a client may repeat a request without side effects, once, if the connection that it reused was closing (RFC 9110 §9.2.2).
