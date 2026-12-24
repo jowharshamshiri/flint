@@ -21,13 +21,11 @@ through exactly as ECMA-262 requires; a NaN result may be any NaN pattern, and t
 
 ## What it implements
 
-The transcendental functions port fdlibm 5.3 (the algorithms that V8 and SpiderMonkey also use), as FreeBSD's msun
-keeps it, kept to less than one unit in the last place, on integer operations over the bit patterns and on
-`MaybeNan` doubles, whose operations have no precondition. log2 and log10 are msun's, which add the exponent in extra
-precision so that log2(2^k) = k and log10(10^k) = k. Beyond 2^20·π/2, an angle is reduced by π/2 exactly on
-integers, from 192 bits of 2/π, where fdlibm's `__kernel_rem_pio2` works in 24-bit chunks of doubles. Special
-values follow ECMA-262's clauses first, ahead of the algorithm. The product by a power of two is musl's `scalbn`. The
-notices of fdlibm and musl are at the head of each ported file and in `licenses/`.
+The transcendental functions are methods of `f64` in Rattle's standard library. Its contracts prove that each gives the
+double nearest a number within a part in 2^56 of the value (a subnormal result may be rounded to 53 digits first), and IEEE
+754's special cases; a value that is a double comes out exactly, so log2(2^k) = k and log10(10^k) = k. `pow` puts
+ECMA-262's cases first where they differ from IEEE 754's: 1^NaN and (±1)^±∞ are NaN. The product by a power of two is
+musl's `scalbn`, whose notice is at the head of `src/scaling.rt` and in `licenses/`.
 
 ## Proof and tests
 

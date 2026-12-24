@@ -8,29 +8,14 @@ or of programs built from them, has to carry this document and `licenses/`.
 The second part, [Downloaded inputs](#downloaded-inputs), names what a build downloads and this repository does not
 hold.
 
-## fdlibm
-
-- Licence: SunPro, [licenses/fdlibm.txt](licenses/fdlibm.txt)
-- Copyright: © 1993, 2004 Sun Microsystems, Inc.
-- Source: fdlibm 5.3 as FreeBSD's msun keeps it, <https://github.com/freebsd/freebsd-src/tree/72e6735705eb71e66c3d8a87533ff42c732485d8/lib/msun/src>
-- Changes: rewritten in Rattle; large angles are reduced on integers, and ECMA-262's special values come first.
-- Files:
-  - `crates/js/math/src/exponential.rt`: e_exp.c, s_expm1.c
-  - `crates/js/math/src/hyperbolic.rt`: e_sinh.c, e_cosh.c, s_tanh.c, s_asinh.c, e_acosh.c, e_atanh.c
-  - `crates/js/math/src/inverse.rt`: e_asin.c, e_acos.c, s_atan.c, e_atan2.c
-  - `crates/js/math/src/logarithm.rt`: e_log.c, s_log1p.c, e_log2.c, e_log10.c, k_log.h
-  - `crates/js/math/src/power.rt`: e_pow.c, s_cbrt.c
-  - `crates/js/math/src/reduction.rt`: e_rem_pio2.c, k_rem_pio2.c
-  - `crates/js/math/src/trigonometric.rt`: s_sin.c, s_cos.c, s_tan.c, k_sin.c, k_cos.c, k_tan.c
-
 ## musl
 
 - Licence: MIT, [licenses/musl.txt](licenses/musl.txt)
 - Copyright: © 2005-2020 Rich Felker, et al.
-- Source: scalbn.c of musl, <https://musl.libc.org/>, which FreeBSD's msun has as s_scalbn.c
+- Source: scalbn.c of musl, <https://musl.libc.org/>
 - Changes: rewritten in Rattle.
 - Files:
-  - `crates/js/math/src/exponential.rt`: the product by a power of two
+  - `crates/js/math/src/scaling.rt`: the product by a power of two
 
 ## the Unicode Character Database
 
