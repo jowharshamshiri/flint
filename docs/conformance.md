@@ -238,6 +238,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `range`, by id | F07: APIs outside profile absent | Four cases of `css-text/` that read what is shown by `getSelection().toString()` or `document.createRange()` alone: `/css/css-text/text-transform/math/text-transform-math-auto-003.html`, `text-transform-full-size-kana-009.html`, `text-transform-upperlower-107.html` and `/css/css-text/white-space/trailing-space-before-block-in-inline-001.html` |
 | `forms-outside-profile`, by id | F12's list of controls; F07 | `/css/css-sizing/fieldset-intrinsic-size-percent.html`, whose every subtest sizes a `fieldset` around a picture that it awaits by `HTMLImageElement.decode()`; `/css/css-sizing/range-percent-intrinsic-size-1.html` and `range-percent-intrinsic-size-2a.html`, an `input` of the type `range` |
 | `embedded-objects` | F14's frames | `/css/css-sizing/aspect-ratio/replaced-element-019.html`: a picture in an `embed` element |
 | `values-outside-profile`, units of a canvas's font | F10: px/em/rem/vw/vh units | `/html/canvas/element/2d.text-root-font-relative-units.html` sets aside its subtests of `rex`, `rch`, `rcap` and `ric` |
