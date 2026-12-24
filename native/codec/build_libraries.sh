@@ -93,11 +93,12 @@ run make -j"$jobs" jpeg-static
 cp jconfig.h ../src/jerror.h ../src/jmorecfg.h ../src/jpeglib.h "$installed/include/"
 cp libjpeg.a "$installed/lib/"
 
-# Little CMS's library alone, without its utilities, and without pthreads: the helper is one thread.
+# Little CMS's library alone, without its utilities, and without pthreads: the helper is one thread. Its interpolation lets sums of
+# signed integers overflow and takes what wraps (lcms2_internal.h, CMS_NO_SANITIZE), which C leaves undefined and -fwrapv defines.
 unpack lcms2 "$lcms2"
 cd "$work/lcms2"
 run ./configure --host="$target" --disable-shared --enable-static --without-zlib --without-jpeg --without-tiff \
-  --without-pthreads --prefix="$configured" --libdir="$configured/lib" CFLAGS="$hardening"
+  --without-pthreads --prefix="$configured" --libdir="$configured/lib" CFLAGS="$hardening -fwrapv"
 run make -j"$jobs" -C src liblcms2.la
 cp src/.libs/liblcms2.a "$installed/lib/"
 cp include/lcms2.h "$installed/include/"

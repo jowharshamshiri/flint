@@ -164,6 +164,9 @@ the fonts and `ca-bundle` are files of the runtime. The rest build or test Flint
 `deps.lock`'s entries of origin `toolchain`, which are what Rattle's own build takes, are not repeated here; each
 records its licence there.
 
+Little CMS (`lcms2`) is compiled with GCC's `-fwrapv`, its source unchanged: it relies on sums of signed integers that wrap, which
+C leaves undefined (docs/trust-register.md).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |

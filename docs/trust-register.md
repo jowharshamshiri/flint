@@ -273,6 +273,11 @@ through glibc's `gmtime_r`, whose first call looks for the time zone: `openat` o
 helper's root does not hold, so it fails with ENOENT and the time zone is UTC (measured with strace and that file
 absent). Little CMS is built without pthreads, and makes no other call.
 
+Little CMS is built with `-fwrapv`, alone of the libraries. Its interpolation of 16-bit samples adds products of signed integers
+whose sum can overflow, and takes the value that wraps: its sources mark those functions so for Clang's sanitizer
+(`CMS_NO_SANITIZE` in `lcms2_internal.h`). C leaves such a sum undefined, so that GCC may compile it to anything; the
+flag defines it as the sources expect. The value is a colour, never an index.
+
 | Trusted | Checked by |
 |---|---|
 | libpng and libjpeg-turbo decode PNG and JPEG images to exact pixels, and refuse what they cannot decode | Tested: `tests/codec:helper_test` compares every pixel of WPT's PNG images with its own PNG decoder's, checks JPEG sizes against the files' frame headers, and sees undecodable, truncated and mislabelled images refused with UNSUPPORTED |
