@@ -1,0 +1,253 @@
+//! The declared values of the colors that hold others or a math function, as text (CSS Color 5 §9): what `color-mix()`,
+//! `light-dark()`, `contrast-color()` and the relative color functions serialize as before they are computed. The text
+//! parses to the same color, so a color that waits for `currentcolor` is kept by it too.
+
+use crate::calc::{self, Calc};
+use crate::color;
+use crate::parse::Stream;
+use crate::text::{self, Num, Text};
+use crate::token::Kind;
+use crate::values::{self, Dimension};
+use std::vec::Vec;
+
+/// The declared value of the color at token `i` of `s`; that of the origin color of a relative color keeps the arguments of its function
+/// as they were given. Colors may nest `depth` deep.
+pub fn declared(s: &Stream, i: usize, end: usize, origin: bool, depth: usize) -> Option<Text> {
+    if depth == 0 {
+        return None;
+    }
+    let token = s.tok(i)?;
+    let mut out: Text = Vec::new();
+    let (a, b) = s.inside(i, end);
+    if token.is_function(b"color-mix") {
+        return mix(s, a, b, depth - 1);
+    }
+    if token.is_function(b"light-dark") {
+        let pieces = s.split_commas(a, b);
+        let [(x0, y0), (x1, y1)] = pieces[..] else { return None };
+        text::push_ascii(&mut out, b"light-dark(");
+        text::push_all(&mut out, &declared(s, s.skip_ws(x0, y0), y0, origin, depth - 1)?);
+        text::push_ascii(&mut out, b", ");
+        text::push_all(&mut out, &declared(s, s.skip_ws(x1, y1), y1, origin, depth - 1)?);
+        out.push(0x29);
+        return Some(out);
+    }
+    if token.is_function(b"contrast-color") {
+        text::push_ascii(&mut out, b"contrast-color(");
+        text::push_all(&mut out, &declared(s, s.skip_ws(a, b), b, false, depth - 1)?);
+        out.push(0x29);
+        return Some(out);
+    }
+    let first = s.skip_ws(a, b);
+    if token.kind == Kind::Function && first < b && s.tok(first)?.is_ident(b"from") {
+        return relative(s, &token.value, first, b, depth - 1);
+    }
+    if token.kind == Kind::Function && origin {
+        return as_given(s, &token.value, a, b);
+    }
+    color::parse(s, i, s.next(i), false)?.write(&mut out);
+    Some(out)
+}
+
+/// The name that a color function is written by: `rgba()` and `hsla()` are other names of `rgb()` and `hsl()`.
+fn canonical_name(name: &[u32]) -> Text {
+    if text::is_ignoring_case(name, b"rgba") {
+        text::ascii(b"rgb")
+    } else if text::is_ignoring_case(name, b"hsla") {
+        text::ascii(b"hsl")
+    } else {
+        text::lowercase(name)
+    }
+}
+
+/// A color space's name: `xyz` is another name of `xyz-d65`.
+fn canonical_space(name: &[u32]) -> Text {
+    if text::is_ignoring_case(name, b"xyz") { text::ascii(b"xyz-d65") } else { text::lowercase(name) }
+}
+
+/// How the percentage of a mix is given.
+#[derive(Drop)]
+enum Share {
+    Given(Num),
+    /// By a math function, whose value is unknown here.
+    Math(Text),
+    Omitted,
+}
+
+/// `color-mix()`, its arguments `a..b` (§9.1): Oklab goes without saying, and so do percentages that share the mix equally.
+fn mix(s: &Stream, a: usize, b: usize, depth: usize) -> Option<Text> {
+    let mut out = text::ascii(b"color-mix(");
+    let mut colors: Vec<Text> = Vec::new();
+    let mut shares: Vec<Share> = Vec::new();
+    for (at, &(x, y)) in s.split_commas(a, b).iter().enumerate() {
+        let i = s.skip_ws(x, y);
+        if at == 0 && i < y && s.tok(i)?.is_ident(b"in") {
+            let j = s.skip_ws(s.next(i), y);
+            let space = canonical_space(&s.tok(j)?.value);
+            if text::is(&space, b"oklab") {
+                continue;
+            }
+            text::push_ascii(&mut out, b"in ");
+            text::push_all(&mut out, &space);
+            let k = s.skip_ws(s.next(j), y);
+            if k < y && !s.tok(k)?.is_ident(b"shorter") {
+                out.push(0x20);
+                text::push_all(&mut out, &text::lowercase(&s.tok(k)?.value));
+                text::push_ascii(&mut out, b" hue");
+            }
+            text::push_ascii(&mut out, b", ");
+            continue;
+        }
+        let (start, percent) = color::mix_argument(s, x, y)?;
+        colors.push(declared(s, start, y, false, depth)?);
+        shares.push(match percent {
+            Some(p) => match s.tok(p)? {
+                t if t.kind == Kind::Percentage => Share::Given(t.num),
+                _ => Share::Math(math(s, p, y)?),
+            },
+            None => Share::Omitted,
+        });
+    }
+    let whole = Num::of_int(100);
+    let is_math = shares.iter().any(|share| matches!(share, Share::Math(_)));
+    let omitted = shares.iter().filter(|share| matches!(share, Share::Omitted)).count() as i64;
+    let given = shares.iter().fold(Num::ZERO, |sum, share| if let Share::Given(n) = share { sum.add(*n) } else { sum });
+    let rest = whole.sub(given.min(whole)).div(Num::of_int(omitted.max(1))).unwrap_or(Num::ZERO);
+    // Whether all are the same, and an equal part of the whole or more.
+    let equal = whole.div(Num::of_int(shares.len() as i64)).unwrap_or(whole);
+    let effective = |share: &Share| if let Share::Given(n) = share { *n } else { rest };
+    let near = |x: Num, y: Num| x.sub(y).micros.abs() <= 1;
+    let first = shares.first().map_or(equal, |share| effective(share));
+    let unsaid = !is_math && shares.iter().all(|share| near(effective(share), first)) && (near(first, equal) || equal.less(first));
+    for (at, color) in colors.iter().enumerate() {
+        if at > 0 {
+            text::push_ascii(&mut out, b", ");
+        }
+        text::push_all(&mut out, color);
+        let share = shares.get(at)?;
+        if unsaid || (is_math && matches!(share, Share::Omitted)) {
+            continue;
+        }
+        out.push(0x20);
+        match share {
+            Share::Math(written) => text::push_all(&mut out, written),
+            other => {
+                effective(other).write(&mut out);
+                out.push(0x25);
+            }
+        }
+    }
+    out.push(0x29);
+    Some(out)
+}
+
+/// A math function at `i` in its simplified form.
+pub fn math(s: &Stream, i: usize, end: usize) -> Option<Text> {
+    let mut arena: Vec<Calc> = Vec::new();
+    let (root, _) = calc::parse(s, i, end, &mut arena)?;
+    let root = calc::settle(&mut arena, root);
+    let mut out: Text = Vec::new();
+    calc::write_value(&mut out, &arena, root);
+    Some(out)
+}
+
+/// An argument of a color function as it is given: a number, a percentage, an angle in degrees, `none` or a channel's name in lower case,
+/// and a math function simplified. With `whole`, what 100% of the argument is, a percentage is written as the number it stands for.
+fn argument(s: &Stream, i: usize, end: usize, whole: Option<Num>, is_alpha: bool) -> Option<Text> {
+    let token = s.tok(i)?;
+    let mut out: Text = Vec::new();
+    let clamped = |n: Num| if is_alpha && whole.is_some() { n.max(Num::ZERO).min(Num::of_int(1)) } else { n };
+    match token.kind {
+        Kind::Number => clamped(token.num).write(&mut out),
+        Kind::Percentage => match whole {
+            Some(whole) => clamped(token.num.mul(whole).div(Num::of_int(100))?).write(&mut out),
+            None => {
+                token.num.write(&mut out);
+                out.push(0x25);
+            }
+        },
+        Kind::Dimension => {
+            let unit = values::unit_of(&token.value)?;
+            if values::dimension_of(unit) != Dimension::Angle {
+                return None;
+            }
+            values::degrees(token.num, unit).write(&mut out);
+            text::push_ascii(&mut out, b"deg");
+        }
+        Kind::Ident => out = text::lowercase(&token.value),
+        Kind::Function => out = math(s, i, end)?,
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// The arguments `i..end` of a color function, separated by white space, the alpha after ` / `: a fourth one between commas is the alpha
+/// too. `wholes` are what 100% of each is, where percentages are written as numbers.
+fn arguments(s: &Stream, i: usize, end: usize, wholes: Option<[Num; 3]>) -> Option<Text> {
+    let mut out: Text = Vec::new();
+    let mut at = s.skip_ws(i, end);
+    let mut count: usize = 0;
+    let mut slash = false;
+    while at < end {
+        let token = s.tok(at)?;
+        if token.kind == Kind::Comma || token.is_delim(0x2F) {
+            slash = slash || token.is_delim(0x2F);
+        } else {
+            let is_alpha = count == 3;
+            if count > 0 {
+                text::push_ascii(&mut out, if is_alpha { b" / " } else { b" " });
+            }
+            let whole = wholes.map(|each| each.get(count).copied().unwrap_or(Num::of_int(1)));
+            text::push_all(&mut out, &argument(s, at, end, whole, is_alpha)?);
+            count += 1;
+        }
+        at = s.skip_ws(s.next(at).max(at + 1), end);
+    }
+    if count == 3 && !slash || count == 4 { Some(out) } else { None }
+}
+
+/// The function `name` of arguments `a..b` as an origin color is written (§9.2): as it was given, in the modern syntax.
+fn as_given(s: &Stream, name: &[u32], a: usize, b: usize) -> Option<Text> {
+    let mut out = canonical_name(name);
+    out.push(0x28);
+    let mut at = s.skip_ws(a, b);
+    if text::is_ignoring_case(name, b"color") {
+        text::push_all(&mut out, &canonical_space(&s.tok(at)?.value));
+        out.push(0x20);
+        at = s.next(at);
+    }
+    text::push_all(&mut out, &arguments(s, at, b, None)?);
+    out.push(0x29);
+    Some(out)
+}
+
+/// The relative color function `name`, whose `from` is at `first` and whose arguments end at `b` (§9.3).
+fn relative(s: &Stream, name: &[u32], first: usize, b: usize, depth: usize) -> Option<Text> {
+    let mut out = canonical_name(name);
+    let function = out.clone();
+    text::push_ascii(&mut out, b"(from ");
+    let origin = s.skip_ws(s.next(first), b);
+    text::push_all(&mut out, &declared(s, origin, b, true, depth)?);
+    out.push(0x20);
+    let mut at = s.skip_ws(s.next(origin), b);
+    let mut space: Text = Vec::new();
+    if text::is(&function, b"color") {
+        space = canonical_space(&s.tok(at)?.value);
+        text::push_all(&mut out, &space);
+        out.push(0x20);
+        at = s.next(at);
+    }
+    let of = |a: i64, b: i64, c: i64| [Num::ratio(a, 10), Num::ratio(b, 10), Num::ratio(c, 10)];
+    let is = |known: &[u8]| text::is(&function, known);
+    let wholes = if is(b"rgb") { of(2550, 2550, 2550) } else if is(b"hsl") || is(b"hwb") { of(1000, 1000, 1000) } else if is(b"lab") { of(1000, 1250, 1250) }
+        else if is(b"lch") { of(1000, 1500, 0) } else if is(b"oklab") { of(10, 4, 4) } else if is(b"oklch") { of(10, 4, 0) } else { of(10, 10, 10) };
+    // The channels' names stand in math functions too.
+    let mut given = Stream::new(&s.text_of(at, b));
+    for channel in color::channel_names(&function, &space) {
+        given.channels.push(text::ascii(channel));
+    }
+    given.channels.push(text::ascii(b"alpha"));
+    text::push_all(&mut out, &arguments(&given, 0, given.len(), Some(wholes))?);
+    out.push(0x29);
+    Some(out)
+}
