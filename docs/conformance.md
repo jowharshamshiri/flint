@@ -1002,7 +1002,8 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
 | `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
 | `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and eight subtests of `update-the-source-set.html`, whose `source` names the type `image/gif`, or in one `image/x-icon` |
-| `contradicts-frozen-standard` | §3 D09 | One case and nine subtests of `/html/semantics/embedded-content/the-img-element/`, whose expectation the frozen HTML Standard contradicts: below |
+| `contradicts-frozen-standard` | §3 D09 | Three cases, and subtests of eight more, of `/html/semantics/`, whose expectation a frozen standard contradicts: below |
+| `image-maps` | §9: the profile is finite, and names no image map | `usemap-casing.html` |
 | `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
 | `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
 | `ancestor-origins` | F07: APIs outside profile absent | `Location.ancestorOrigins` |
@@ -1041,6 +1042,20 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
   microtask after the image got its source. The insertion counts, as above. The current request has the same URL then, but is unavailable,
   and there is no pending request: the steps that ask for nothing more are for a pending request, or for a current one that "is partially
   available".
+
+and of the rest of `/html/semantics/`:
+
+- Three subtests in each of the four cases `the-img-element/sizes/parse-a-sizes-attribute-*.html`. `(min-width:calc(0))` is no condition on a
+  length: CSS Values 4 says that expressions such as `calc(0)` "do not match <zero>; only literal <number-token>s do". `calc(0px / 0)` and
+  `calc(-1px / 0)` are sizes: NaN "is censored into a zero value", and what is out of range is clamped to it, so each is 0.
+- One subtest of `document-metadata/styling/LinkStyle.html`, which expects an alternate style sheet's `link` without a title to have no sheet.
+  That "the title attribute must be specified on the link element, with a non-empty value" binds the author; the sheet is made, its
+  alternate flag set.
+- `document-metadata/the-style-element/no-browsing-context-import.html`, whose style element imports `/css/support/a-green.css` in a document
+  of `createHTMLDocument`. The base URL of that is `about:blank`, against which no such URL parses. The webapi crate's own test
+  `a_style_element_of_a_document_without_a_window_loads_what_it_imports` has one import an absolute URL.
+- `document-metadata/the-base-element/base_multiple.html`, which expects a link with an empty `target` to open where a `base` element says.
+  "If element has a target attribute, then set target to that attribute's value"; a `base` element counts otherwise.
 
 `contradicts-the-standard` sets aside three subtests of
 `/content-security-policy/style-src/inline-style-allowed-while-cloning-objects.sub.html`, whose policy is
