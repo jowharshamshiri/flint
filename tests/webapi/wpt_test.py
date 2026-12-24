@@ -134,6 +134,7 @@ def main(argv):
             limit = LIMIT[is_long(root, case["id"])]
             got = local.pages.load(gate.url(case["id"], item, server.ports), limit,
                                    "__flint_report" if case["type"] == "testharness" else None)
+        server.check()
         if isinstance(got, str):
             verdict = gate.judge(case, {"status": "CRASH", "message": got}, [], absent)
         else:

@@ -806,6 +806,8 @@ refuses every other name, so a run sends no DNS query and reaches nothing off th
 one way: it ends each TLS connection with a closure alert (close_notify). It delimits bodies of unknown length by
 closing the connection, and closes TLS without the alert, while RFC 9112 §9.8, which the network helper follows
 (docs/trust-register.md, "The network helper"), says:
+Its ports are outside the range that the system gives connections, and reserved on the machine while it runs, so runs may go on side
+by side; a run whose server ends says so and ends too.
 
 > When encountering an incomplete close, a client SHOULD treat as completed all requests for which it has received
 > either

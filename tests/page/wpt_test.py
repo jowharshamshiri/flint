@@ -492,6 +492,7 @@ def main(argv):
         finally:
             if session is not None:
                 session.end()
+        server.check()
         verdict = gate.judge(case, harness, subtests, absent[case["id"]])
         verdict["console"] = console
         verdict["seconds"] = round(time.monotonic() - began, 2)

@@ -30,6 +30,7 @@ GROUP says which cases run:
 import importlib.util
 import json
 import os
+import random
 import uuid
 import shutil
 import signal
@@ -91,24 +92,49 @@ def sealed_environment(folder):
     }
 
 
-def free_ports(count):
-    """Ports on loopback that nothing listens on now, for the server to bind."""
-    sockets = []
-    for _ in range(count):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        sockets.append(s)
-    ports = [s.getsockname()[1] for s in sockets]
-    for s in sockets:
-        s.close()
-    return ports
+def lasting_ports():
+    """The ports that a server which binds them later may count on: those that the kernel gives no connection of its own accord. The
+    ports that Fetch blocks are all below them."""
+    with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as source:
+        low, high = map(int, source.read().split())
+    return [port for port in range(10081, 65536) if not low <= port <= high]
+
+
+def reserve_ports(count, among=None):
+    """Ports on loopback for a server to bind, and what holds them for it until it is closed: no other caller on the machine gets one
+    of them meanwhile. Each is held by a socket of the abstract namespace, whose names are as far known as the ports are."""
+    ports, held = [], []
+    candidates = lasting_ports() if among is None else list(among)
+    random.shuffle(candidates)
+    for port in candidates:
+        if len(ports) == count:
+            break
+        name = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            name.bind("\0flint-test-port-%d" % port)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
+        except OSError:
+            name.close()
+            continue
+        ports.append(port)
+        held.append(name)
+    if len(ports) < count:
+        for name in held:
+            name.close()
+        fail("only %d of %d ports are free outside net.ipv4.ip_local_port_range" % (len(ports), count))
+    return ports, held
+
+
+class ServerEnded(Exception):
+    pass
 
 
 class Server:
     """WPT's server, its own process group, so that its worker processes end with it."""
 
     def __init__(self, serve, root, folder, env, aliases=()):
-        http, http_alt, https, https_alt, h2, *others = free_ports(12)
+        (http, http_alt, https, https_alt, h2, *others), self.held = reserve_ports(12)
         self.ports = {"http": [http, http_alt], "https": [https, https_alt], "h2": [h2]}
         # The snapshot's helper scripts name every one of these ports, so each has one. The snapshot's HTTP/3 servers are not
         # run (wptserve.py): their ports have nothing behind them.
@@ -129,14 +155,15 @@ class Server:
         path = os.path.join(folder, "wptserve.json")
         with open(path, "w") as out:
             json.dump(config, out)
-        self.log = open(os.path.join(folder, "wptserve.log"), "wb")
+        self.log_path = os.path.join(folder, "wptserve.log")
+        self.log = open(self.log_path, "wb")
         self.process = subprocess.Popen([sys.executable, "-I", "-B", serve, root, path], stdout=self.log,
                                         stderr=subprocess.STDOUT, env=env, start_new_session=True)
         deadline = time.monotonic() + 60
-        for port in self.ports["http"] + self.ports["https"] + self.ports["h2"]:
+        # Each but WebTransport's, the last, which has nothing behind it: the server ends whole when any of its processes does.
+        for port in self.ports["http"] + self.ports["https"] + self.ports["h2"] + others[:-1]:
             while True:
-                if self.process.poll() is not None:
-                    fail("WPT's server exited with %d before it listened" % self.process.returncode)
+                self.check()
                 try:
                     socket.create_connection(("127.0.0.1", port), timeout=1).close()
                     break
@@ -146,7 +173,15 @@ class Server:
                         fail("WPT's server did not listen on port %d within 60 s" % port)
                     time.sleep(0.1)
 
+    def check(self):
+        """Raises what the server said if it has ended: no case can pass or fail without it."""
+        if self.process.poll() is not None:
+            with open(self.log_path, encoding="utf-8", errors="replace") as said:
+                raise ServerEnded("WPT's server ended by itself, with %d:\n%s" % (self.process.returncode, said.read()[-2000:]))
+
     def stop(self):
+        for name in self.held:
+            name.close()
         if self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGTERM)
             try:
