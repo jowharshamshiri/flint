@@ -47,7 +47,7 @@ findings by themselves.
 |---|---|---|
 | `parser` | The HTML parser, through `tests/html5lib`'s program | A document in pieces gives the tree that it gives whole, and no tree is found corrupt |
 | `js` | The lexer, compiler and virtual machine, through `tests/test262`'s program | The engine never finds itself broken (`defect`) |
-| `css` | Style sheets, declarations, selectors and media queries, and the styles of a small page | The text of what is parsed parses to what gives the same text |
+| `css` | Style sheets, declarations, selectors and media queries, and the styles of a small page | The text of what is parsed parses to what gives the same text, but for the order of a block's declarations, which CSSOM's shorthands may change |
 | `dom` | HTML, then up to 256 operations on its nodes | After each operation links agree, no node is its own ancestor, and each has its tree's document |
 | `url` | The URL parser and the setters, through `tests/url`'s program | A URL's text parses to the same URL, after a setter too |
 | `wire` | JSON, request lines, frames and the configuration | JSON is accepted and read as Python's strict reader does, and a stream gives the same however it is cut |
