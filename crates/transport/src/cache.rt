@@ -1,40 +1,22 @@
-//! The bounded memory cache of one page (docs/specification.md D13): HTTP caching as RFC 9111 defines it for a
-//! private cache, within one document's generation. An entry is keyed by the generation, the origin that asked
-//! and the URL, so nothing is served to another page, generation or origin; `begin` drops every entry of an earlier
-//! generation. The cache holds at most its byte limit, the least recently used entries leaving first, and nothing
-//! is ever written to disk.
+//! The bounded memory cache of one page (docs/specification.md D13), which the can `larder` keeps by RFC 9111's rules for a
+//! private cache. What is here is flint's own: which page a response belongs to, and what larder leaves to its caller.
+//!
+//! An entry is keyed by the origin that asked and the URL, within one document's generation, so nothing is served to another
+//! page, generation or origin; `begin` drops everything when the next page starts. The cache holds at most its byte limit, the
+//! least recently used entries leaving first, and nothing is ever written to disk.
 //!
 //! Times are wall-clock seconds since the epoch, as Date and Expires count them, given by the caller.
 
 use crate::exchange::{Header, Method};
 use almanac::Moment;
+use larder::{Request, Response, Store, Stored, Verdict};
 use std::vec::Vec;
 
-/// What a stored response is: its status and reason phrase, its headers and its body, the request headers its Vary names (with their
-/// values when it was stored), when its request was sent and its response received, and when it was last used.
-#[derive(Clone, Drop)]
-struct Entry {
-    generation: u64,
-    origin: Vec<u8>,
-    url: Vec<u8>,
-    status: u16,
-    status_text: Vec<u8>,
-    headers: Vec<Header>,
-    body: Vec<u8>,
-    vary: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    request_time: u64,
-    response_time: u64,
-    used: u64,
-}
-
 /// A page's cache.
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 pub struct Cache {
-    entries: Vec<Entry>,
+    store: Store,
     generation: u64,
-    limit: usize,
-    bytes: usize,
-    clock: u64,
 }
 
 /// What a lookup finds for a request.
@@ -50,180 +32,6 @@ pub enum Lookup {
     Stale { conditions: Vec<Header>, status: u16, status_text: Vec<u8>, headers: Vec<Header>, body: Vec<u8> },
 }
 
-fn lower(b: u8) -> u8 {
-    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
-}
-
-fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if lower(a[i]) != lower(b[i]) {
-            return false;
-        }
-    }
-    true
-}
-
-fn copy(s: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(s);
-    out
-}
-
-/// The values of the headers named `name`, joined by ", ", if there are any.
-fn get(headers: &[Header], name: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut found = false;
-    for h in headers.iter() {
-        if same(&h.name, name) {
-            if found {
-                out.extend_from_slice(b", ");
-            }
-            out.extend_from_slice(&h.value);
-            found = true;
-        }
-    }
-    if found { Some(out) } else { None }
-}
-
-/// The cache directives of a Cache-Control value (RFC 9111 §5.2): each name in lowercase, with its argument if it
-/// has one (quotes removed).
-fn directives(headers: &[Header]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-    let Some(value) = get(headers, b"Cache-Control") else { return out };
-    let mut parts: Vec<Vec<u8>> = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
-    let mut quoted = false;
-    for b in value.iter() {
-        if *b == b'"' {
-            quoted = !quoted;
-            current.push(*b);
-        } else if *b == b',' && !quoted {
-            parts.push(current);
-            current = Vec::new();
-        } else {
-            current.push(*b);
-        }
-    }
-    parts.push(current);
-    for part in parts.iter() {
-        let trimmed = trim(part);
-        if trimmed.len() == 0 {
-            continue;
-        }
-        let mut name: Vec<u8> = Vec::new();
-        let mut argument: Option<Vec<u8>> = None;
-        let mut in_argument = false;
-        let mut arg: Vec<u8> = Vec::new();
-        for b in trimmed.iter() {
-            if in_argument {
-                if *b != b'"' {
-                    arg.push(*b);
-                }
-            } else if *b == b'=' {
-                in_argument = true;
-            } else {
-                name.push(lower(*b));
-            }
-        }
-        if in_argument {
-            argument = Some(trim(&arg));
-        }
-        out.push((trim(&name), argument));
-    }
-    out
-}
-
-fn trim(s: &[u8]) -> Vec<u8> {
-    let start = content_start(s);
-    let end = content_end(s, start);
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(&s[start..end]);
-    out
-}
-
-fn is_space(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-fn content_start(s: &[u8]) -> usize
-    ensures { result ≤ length s.now }
-{
-    for i in 0..s.len() {
-        if !is_space(s[i]) {
-            return i;
-        }
-    }
-    s.len()
-}
-
-fn content_end(s: &[u8], start: usize) -> usize
-    requires { start ≤ length s.now }
-    ensures { start ≤ result × result ≤ length s.now }
-{
-    for k in 0..s.len() - start {
-        let i = s.len() - 1 - k;
-        if !is_space(s[i]) {
-            return i + 1;
-        }
-    }
-    start
-}
-
-/// The parts of `s` between commas.
-fn split_commas(s: &[u8]) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
-    for b in s.iter() {
-        if *b == b',' {
-            out.push(current);
-            current = Vec::new();
-        } else {
-            current.push(*b);
-        }
-    }
-    out.push(current);
-    out
-}
-
-fn has(d: &[(Vec<u8>, Option<Vec<u8>>)], name: &[u8]) -> bool {
-    for (n, _) in d.iter() {
-        if n.as_slice() == name {
-            return true;
-        }
-    }
-    false
-}
-
-/// The delta-seconds argument of directive `name` (RFC 9111 §1.2.2): a number of seconds, 2^31 for any larger.
-fn seconds(d: &[(Vec<u8>, Option<Vec<u8>>)], name: &[u8]) -> Option<u64> {
-    for (n, a) in d.iter() {
-        if n.as_slice() == name {
-            let Some(text) = a else { return None };
-            return delta_seconds(text);
-        }
-    }
-    None
-}
-
-fn delta_seconds(text: &[u8]) -> Option<u64> {
-    if text.len() == 0 {
-        return None;
-    }
-    let mut v: u64 = 0;
-    for b in text.iter() {
-        if *b < b'0' || *b > b'9' {
-            return None;
-        }
-        if v < 2147483648 {
-            v = v * 10 + (*b - b'0') as u64;
-        }
-    }
-    Some(if v > 2147483648 { 2147483648 } else { v })
-}
-
 /// An HTTP-date (RFC 9110 §5.6.7) in any of its three forms, as seconds since the epoch; `None` if it is not one, or is
 /// before the epoch.
 pub fn http_date(s: &[u8]) -> Option<u64> {
@@ -231,227 +39,121 @@ pub fn http_date(s: &[u8]) -> Option<u64> {
     if seconds < 0 { None } else { Some(seconds as u64) }
 }
 
-// --- Storing, freshness and serving (RFC 9111 §3, §4) --------------------------------------------------------------
-
-/// Statuses that are heuristically cacheable (RFC 9110 §15.1).
-fn heuristic_status(status: u16) -> bool {
-    status == 200 || status == 203 || status == 204 || status == 300 || status == 301 || status == 308
-        || status == 404 || status == 405 || status == 410 || status == 414 || status == 501
-}
-
-/// Whether a response may be stored (RFC 9111 §3): a final response to GET, no no-store on the request or the
-/// response, no Vary: *, and either explicit freshness or a heuristically cacheable status. Partial responses are
-/// not stored.
-fn storable(request_headers: &[Header], status: u16, headers: &[Header]) -> bool {
-    if status < 200 || status == 206 || status == 304 {
-        return false;
-    }
-    let request = directives(request_headers);
-    let response = directives(headers);
-    if has(&request, b"no-store") || has(&response, b"no-store") {
-        return false;
-    }
-    // Pragma is deprecated (§5.4), and a server that sends it wants no cache all the same, but for what it calls immutable: not to
-    // store is always allowed.
-    if let Some(pragma) = get(headers, b"Pragma") {
-        if same(&trim(&pragma), b"no-cache") && !has(&response, b"immutable") {
-            return false;
-        }
-    }
-    if let Some(vary) = get(headers, b"Vary") {
-        for part in split_commas(&vary).iter() {
-            if trim(part).as_slice() == b"*" {
-                return false;
-            }
-        }
-    }
-    get(headers, b"Expires").is_some() || has(&response, b"max-age") || has(&response, b"public")
-        || has(&response, b"private") || heuristic_status(status)
-}
-
-/// The freshness lifetime of a stored response (RFC 9111 §4.2.1), in seconds: max-age, else Expires less Date (an
-/// invalid Expires being already expired), else a tenth of Date less Last-Modified for a response that is heuristically
-/// cacheable by its status or that says public, else 0.
-fn lifetime(status: u16, headers: &[Header], response_time: u64) -> u64 {
-    let d = directives(headers);
-    if let Some(s) = seconds(&d, b"max-age") {
-        return s;
-    }
-    let date = match get(headers, b"Date") {
-        Some(v) => match http_date(&v) {
-            Some(t) => t,
-            None => response_time,
-        },
-        None => response_time,
-    };
-    if let Some(expires) = get(headers, b"Expires") {
-        return match http_date(&expires) {
-            Some(t) => t.saturating_sub(date),
-            None => 0,
-        };
-    }
-    if heuristic_status(status) || has(&d, b"public") {
-        if let Some(modified) = get(headers, b"Last-Modified") {
-            if let Some(t) = http_date(&modified) {
-                return date.saturating_sub(t) / 10;
-            }
-        }
-    }
-    0
-}
-
-/// The current age of a stored response (RFC 9111 §4.2.3), in seconds.
-fn current_age(entry: &Entry, now: u64) -> u64 {
-    let date = match get(&entry.headers, b"Date") {
-        Some(v) => match http_date(&v) {
-            Some(t) => t,
-            None => entry.response_time,
-        },
-        None => entry.response_time,
-    };
-    let apparent = entry.response_time.saturating_sub(date);
-    let age_value = match get(&entry.headers, b"Age") {
-        Some(v) => match delta_seconds(&trim(&v)) {
-            Some(n) => n,
-            None => 0,
-        },
-        None => 0,
-    };
-    let delay = entry.response_time.saturating_sub(entry.request_time);
-    let corrected = age_value.saturating_add(delay);
-    let initial = if apparent > corrected { apparent } else { corrected };
-    initial.saturating_add(now.saturating_sub(entry.response_time))
-}
-
-/// Whether a request asks for what the cache has and nothing else (§5.2.1.7): a 504 is its answer when it has none.
+/// Whether a request asks for what the cache has and nothing else (RFC 9111 §5.2.1.7): a 504 is its answer when it has none.
 pub fn asks_cache_alone(request_headers: &[Header]) -> bool {
-    has(&directives(request_headers), b"only-if-cached")
+    Request::new(b"GET", &lent(request_headers)).only_if_cached()
 }
 
-fn size_of(entry: &Entry) -> usize {
-    let mut n = entry.body.len().saturating_add(entry.url.len()).saturating_add(entry.origin.len())
-        .saturating_add(entry.status_text.len());
-    for h in entry.headers.iter() {
-        n = n.saturating_add(h.name.len()).saturating_add(h.value.len());
-    }
-    n
-}
-
-fn decimal(value: u64) -> Vec<u8> {
-    let mut v = value;
-    let mut digits: Vec<u8> = Vec::new();
-    for _ in 0..20 {
-        digits.push(b'0' + (v % 10) as u8);
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut out: Vec<u8> = Vec::new();
-    for k in 0..digits.len() {
-        out.push(digits[digits.len() - 1 - k]);
+fn lent(headers: &[Header]) -> Vec<(&[u8], &[u8])> {
+    let mut out: Vec<(&[u8], &[u8])> = Vec::new();
+    for h in headers {
+        out.push((h.name.as_slice(), h.value.as_slice()));
     }
     out
+}
+
+fn owned(fields: &[(&[u8], &[u8])]) -> Vec<Header> {
+    let mut out: Vec<Header> = Vec::new();
+    for field in fields {
+        out.push(Header { name: field.0.to_vec(), value: field.1.to_vec() });
+    }
+    out
+}
+
+/// What `origin` asks of `url`, as one key: no serialized origin has a line feed.
+fn key(origin: &[u8], url: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(origin);
+    out.push(b'\n');
+    out.extend_from_slice(url);
+    out
+}
+
+/// The Date that a response without one gets, since it is kept (RFC 9110 §6.6.1): when it came.
+fn missing_date(headers: &[Header], received: u64) -> Option<Vec<u8>> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(b"Date") {
+            return None;
+        }
+    }
+    let seconds = i64::try_from(received).ok()?;
+    let date = Moment::from_unix(seconds, 0).ok()?.to_http().ok()?;
+    Some(date.as_bytes().to_vec())
+}
+
+/// Whether a list of a header named `name` has `word`, in any case.
+fn lists(headers: &[Header], name: &[u8], word: &[u8]) -> bool {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            for part in h.value.split(|b| *b == b',') {
+                if part.trim_ascii().eq_ignore_ascii_case(word) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a response's Pragma keeps it out. RFC 9111 §5.4 gives it no meaning there, but a server that sends it wants no
+/// cache, except for what it calls immutable, and not to store is always allowed.
+fn is_kept_out(headers: &[Header]) -> bool {
+    lists(headers, b"Pragma", b"no-cache") && !lists(headers, b"Cache-Control", b"immutable")
+}
+
+fn fresh(stored: &Stored<'_>) -> Lookup {
+    Lookup::Fresh {
+        status: stored.status(),
+        status_text: stored.reason().to_vec(),
+        headers: owned(&stored.fields()),
+        body: stored.body().to_vec(),
+    }
 }
 
 impl Cache {
     /// An empty cache of at most `limit` bytes, for the page of `generation`.
     pub fn new(limit: usize, generation: u64) -> Cache {
-        Cache { entries: Vec::new(), generation, limit, bytes: 0, clock: 0 }
+        Cache { store: Store::new(limit), generation }
     }
 
     /// Starts the page of `generation`: every entry of another generation is dropped.
     pub fn begin(&mut self, generation: u64) {
-        self.generation = generation;
-        let mut kept: Vec<Entry> = Vec::new();
-        let mut bytes: usize = 0;
-        for e in self.entries.iter() {
-            if e.generation == generation {
-                bytes = bytes.saturating_add(size_of(e));
-                kept.push(e.clone());
-            }
+        if generation != self.generation {
+            self.store.clear();
+            self.generation = generation;
         }
-        self.entries = kept;
-        self.bytes = bytes;
     }
 
-    /// How many bytes the cache holds.
+    /// How many bytes the cache holds, as larder counts them: each response's own, and a fixed cost for it and for each header.
     pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    fn matches(&self, e: &Entry, generation: u64, origin: &[u8], url: &[u8], request_headers: &[Header]) -> bool {
-        if e.generation != generation || e.origin.as_slice() != origin || e.url.as_slice() != url {
-            return false;
-        }
-        for (name, value) in e.vary.iter() {
-            if get(request_headers, name) != *value {
-                return false;
-            }
-        }
-        true
+        self.store.bytes()
     }
 
     /// Looks up a GET request of the page of `generation` from `origin` for `url` with `request_headers` at `now`
     /// (RFC 9111 §4): a fresh response to serve, a stale one (or one that the request or response asks to be
     /// validated, by no-cache) with the conditions that validate it, or a miss.
     pub fn lookup(&mut self, generation: u64, origin: &[u8], url: &[u8], method: &Method, request_headers: &[Header], now: u64) -> Lookup {
-        if generation != self.generation || !method.is(b"GET") {
+        if generation != self.generation {
             return Lookup::Miss;
         }
-        self.clock = self.clock.saturating_add(1);
-        let clock = self.clock;
-        let request = directives(request_headers);
-        if has(&request, b"no-store") {
-            return Lookup::Miss;
-        }
-        for i in 0..self.entries.len() {
-            if !self.matches(&self.entries[i], generation, origin, url, request_headers) {
-                continue;
-            }
-            self.entries[i].used = clock;
-            let e = &self.entries[i];
-            let age = current_age(e, now);
-            let response = directives(&e.headers);
-            let life = lifetime(e.status, &e.headers, e.response_time);
-            // How much longer than now the request wants it fresh, and how long since it was (§5.2.1.2, §5.2.1.3).
-            let margin = seconds(&request, b"min-fresh").unwrap_or(0);
-            let fresh = life > age.saturating_add(margin) || (has(&request, b"max-stale") && margin == 0 && !has(&response, b"must-revalidate")
-                && match seconds(&request, b"max-stale") {
-                    Some(most) => age.saturating_sub(life) <= most,
-                    None => true,
-                });
-            let too_old = match seconds(&request, b"max-age") {
-                Some(m) => age > m,
-                None => false,
-            };
-            let must_validate = has(&request, b"no-cache") || has(&response, b"no-cache") || too_old;
-            if fresh && !must_validate {
-                let mut headers: Vec<Header> = Vec::new();
-                for h in e.headers.iter() {
-                    if !same(&h.name, b"Age") {
-                        headers.push(h.clone());
-                    }
+        let sent = lent(request_headers);
+        match self.store.lookup(&key(origin, url), &Request::new(method.name(), &sent), now) {
+            larder::Lookup::Miss => Lookup::Miss,
+            larder::Lookup::Found { verdict: Verdict::Fresh, stored } => fresh(&stored),
+            larder::Lookup::Found { verdict: _, stored } => {
+                let mut conditions: Vec<Header> = Vec::new();
+                for (name, value) in stored.policy().conditions() {
+                    conditions.push(Header { name, value });
                 }
-                headers.push(Header { name: copy(b"Age"), value: decimal(age) });
-                return Lookup::Fresh { status: e.status, status_text: e.status_text.clone(), headers, body: e.body.clone() };
+                Lookup::Stale {
+                    conditions,
+                    status: stored.status(),
+                    status_text: stored.reason().to_vec(),
+                    headers: owned(&stored.fields()),
+                    body: stored.body().to_vec(),
+                }
             }
-            let mut conditions: Vec<Header> = Vec::new();
-            if let Some(etag) = get(&e.headers, b"ETag") {
-                conditions.push(Header { name: copy(b"If-None-Match"), value: etag });
-            }
-            if let Some(modified) = get(&e.headers, b"Last-Modified") {
-                conditions.push(Header { name: copy(b"If-Modified-Since"), value: modified });
-            }
-            return Lookup::Stale {
-                conditions,
-                status: e.status,
-                status_text: e.status_text.clone(),
-                headers: e.headers.clone(),
-                body: e.body.clone(),
-            };
         }
-        Lookup::Miss
     }
 
     /// Stores the response to a request (RFC 9111 §3) of the page's generation, if it may be stored and fits;
@@ -474,149 +176,42 @@ impl Cache {
         if generation != self.generation {
             return false;
         }
-        if !method.is_safe() {
-            if status < 400 {
-                self.invalidate(origin, url);
-            }
-            return false;
+        let sent = lent(request_headers);
+        let date = missing_date(headers, response_time);
+        let mut fields = lent(headers);
+        if let Some(date) = &date {
+            fields.push((b"Date", date.as_slice()));
         }
-        if !method.is(b"GET") || !storable(request_headers, status, headers) {
-            return false;
+        // Said so, it is larder that decides what becomes of an older response.
+        if is_kept_out(headers) {
+            fields.push((b"Cache-Control", b"no-store"));
         }
-        let mut vary: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        if let Some(v) = get(headers, b"Vary") {
-            for part in split_commas(&v).iter() {
-                let name = trim(part);
-                if name.len() > 0 {
-                    let value = get(request_headers, &name);
-                    vary.push((name, value));
-                }
-            }
-        }
-        self.clock = self.clock.saturating_add(1);
-        let mut stored: Vec<Header> = Vec::new();
-        for h in headers.iter() {
-            stored.push(h.clone());
-        }
-        let entry = Entry {
-            generation,
-            origin: copy(origin),
-            url: copy(url),
-            status,
-            status_text: copy(status_text),
-            headers: stored,
-            body: copy(body),
-            vary,
-            request_time,
-            response_time,
-            used: self.clock,
-        };
-        let size = size_of(&entry);
-        if size > self.limit {
-            return false;
-        }
-        // It takes the place of what the same request would select; what Vary keeps for others stays.
-        let mut kept: Vec<Entry> = Vec::new();
-        let mut bytes: usize = 0;
-        for e in self.entries.iter() {
-            if !self.matches(e, generation, origin, url, request_headers) {
-                bytes = bytes.saturating_add(size_of(e));
-                kept.push(e.clone());
-            }
-        }
-        self.entries = kept;
-        self.bytes = bytes;
-        self.make_room(size);
-        self.bytes = self.bytes.saturating_add(size);
-        self.entries.push(entry);
-        true
+        self.store.store(&key(origin, url), &Request::new(method.name(), &sent), &Response::new(status, status_text, &fields), body,
+            request_time, response_time)
     }
 
     /// Takes a 304 Not Modified for a validated entry (RFC 9111 §4.3.4): the stored response's headers are updated
-    /// from it (but Content-Length), its times reset, and it is served.
+    /// from it (but Content-Length), its times reset, and it is served. A miss if the 304 is for nothing that is stored: the
+    /// request has then to be sent again without conditions.
     pub fn freshen(&mut self, generation: u64, origin: &[u8], url: &[u8], request_headers: &[Header], headers: &[Header], request_time: u64, response_time: u64) -> Lookup {
-        for i in 0..self.entries.len() {
-            if !self.matches(&self.entries[i], generation, origin, url, request_headers) {
-                continue;
-            }
-            let mut updated: Vec<Header> = Vec::new();
-            for h in self.entries[i].headers.iter() {
-                let mut replaced = false;
-                for n in headers.iter() {
-                    if same(&n.name, &h.name) && !same(&n.name, b"Content-Length") {
-                        replaced = true;
-                    }
-                }
-                if !replaced {
-                    updated.push(h.clone());
-                }
-            }
-            for n in headers.iter() {
-                if !same(&n.name, b"Content-Length") {
-                    updated.push(n.clone());
-                }
-            }
-            let before = size_of(&self.entries[i]);
-            self.entries[i].headers = updated;
-            self.entries[i].request_time = request_time;
-            self.entries[i].response_time = response_time;
-            let after = size_of(&self.entries[i]);
-            self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
-            let e = &self.entries[i];
-            let result = Lookup::Fresh {
-                status: e.status,
-                status_text: e.status_text.clone(),
-                headers: e.headers.clone(),
-                body: e.body.clone(),
-            };
-            if self.bytes > self.limit {
-                self.make_room(0);
-            }
-            return result;
+        if generation != self.generation {
+            return Lookup::Miss;
         }
-        Lookup::Miss
+        let sent = lent(request_headers);
+        let date = missing_date(headers, response_time);
+        let mut fields = lent(headers);
+        if let Some(date) = &date {
+            fields.push((b"Date", date.as_slice()));
+        }
+        let response = Response::new(304, b"", &fields);
+        match self.store.freshen(&key(origin, url), &Request::new(b"GET", &sent), &response, request_time, response_time) {
+            Some(stored) => fresh(&stored),
+            None => Lookup::Miss,
+        }
     }
 
     /// Drops what is stored for `url` from `origin`.
     pub fn invalidate(&mut self, origin: &[u8], url: &[u8]) {
-        let mut kept: Vec<Entry> = Vec::new();
-        let mut bytes: usize = 0;
-        for e in self.entries.iter() {
-            if !(e.origin.as_slice() == origin && e.url.as_slice() == url) {
-                bytes = bytes.saturating_add(size_of(e));
-                kept.push(e.clone());
-            }
-        }
-        self.entries = kept;
-        self.bytes = bytes;
-    }
-
-    /// Drops least recently used entries until `size` more bytes fit within the limit.
-    fn make_room(&mut self, size: usize) {
-        for _ in 0..self.entries.len() {
-            if self.bytes.saturating_add(size) <= self.limit || self.entries.len() == 0 {
-                return;
-            }
-            // The least recently used entry: the first with the smallest use stamp.
-            let mut least: u64 = 0xffff_ffff_ffff_ffff;
-            for e in self.entries.iter() {
-                if e.used < least {
-                    least = e.used;
-                }
-            }
-            let mut kept: Vec<Entry> = Vec::new();
-            let mut removed: usize = 0;
-            let mut gone = false;
-            for e in self.entries.iter() {
-                if !gone && e.used == least {
-                    removed = size_of(e);
-                    gone = true;
-                } else {
-                    kept.push(e.clone());
-                }
-            }
-            self.entries = kept;
-            self.bytes = self.bytes.saturating_sub(removed);
-        }
+        self.store.invalidate(&key(origin, url));
     }
 }
