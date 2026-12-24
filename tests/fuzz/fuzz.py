@@ -214,7 +214,7 @@ class Campaign:
         return now
 
     def next(self, rng):
-        if self.unseen and (not self.kept or rng.random() < 0.2):
+        if self.unseen and (not self.kept or self.count <= self.target.first or rng.random() < 0.2):
             return self.unseen.pop()
         if rng.random() < 0.25:
             made = self.target.make(rng)
@@ -232,8 +232,11 @@ class Campaign:
     def run(self, seed, seconds, inputs):
         rng = random.Random(seed)
         self.seeds = self.target.corpus()
-        self.unseen = list(self.seeds)
+        # They are taken from the end.
+        first = self.target.first
+        self.unseen = self.seeds[first:]
         rng.shuffle(self.unseen)
+        self.unseen += reversed(self.seeds[:first])
         begun, wall = self.spent(), time.monotonic()
         said = wall
         history, life = [], rng.choice(LIVES)

@@ -47,6 +47,8 @@ class Target:
     cpu_seconds = 10.0
     # The address space of a program, of which 256 MiB is the tables' of Rattle's run time.
     memory = 2 << 30
+    # How many of the corpus's inputs each run begins with, before it takes the others in the seed's order.
+    first = 0
     # What an input has whose answers may differ from run to run, as those that read a clock do.
     timely = None
 
@@ -811,6 +813,7 @@ class Codec(Target):
     cpu_seconds = 60.0
     memory = None
     statuses = (2,)
+    first = 1
     # The helper keeps the parts of a file and the rows of a picture for the jobs after them.
     timely = re.compile(rb'"part"|"encodePng"')
     fixed = (0, 1, 3)
@@ -824,6 +827,9 @@ class Codec(Target):
     def corpus(self):
         wpt = self.paths["wpt"]
         out = []
+        # Its ICC profile makes Little CMS's interpolation add signed numbers past 32 bits: a build without -fwrapv is seen by it.
+        with open(os.path.join(wpt, "images/wide-gamut-pattern.png"), "rb") as file:
+            out.append([b"image", b"image/png", file.read(), b"\0\0"])
         for mime, ends in ((b"image/png", ".png"), (b"image/jpeg", ".jpg")):
             out += [[b"image", mime, data, b"\0\0"] for data in files_of(wpt, ["images", "css/css-color", "css/css-images", "css/css-backgrounds", "css/support"], ends)]
         for data in files_of(wpt, ["fonts", "css/css-fonts", "css/WOFF2", "css/css-values"], (".ttf", ".otf", ".woff2", ".woff"), 1 << 16):
