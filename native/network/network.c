@@ -566,6 +566,15 @@ static bool method_ok(const char *method, size_t length) {
   return strcasecmp(method, "CONNECT") != 0 && strcasecmp(method, "TRACE") != 0 && strcasecmp(method, "TRACK") != 0;
 }
 
+// Once a transfer has its connection, and before anything is sent on it: any other that it takes is a fresh one. curl sends a request
+// again by itself if a connection that it reused turns out closed, and would take the next idle one, which may be as closed; so a
+// request is sent twice at most, as RFC 9110 §9.2.2 has it.
+static int has_connection(void *transfer, char *remote, char *local, int remote_port, int local_port) {
+  (void)remote, (void)local, (void)remote_port, (void)local_port;
+  struct transfer *t = transfer;
+  return curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+}
+
 // Whether a method is idempotent (RFC 9110 §9.2.2), so that a request with it may go on a reused connection.
 static bool idempotent(const char *method) {
   return strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0 ||
@@ -690,6 +699,8 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
   SET(CURLOPT_URL, url)
   SET(CURLOPT_PROTOCOLS_STR, "http,https")
   SET(CURLOPT_FOLLOWLOCATION, 0L)
+  SET(CURLOPT_PREREQFUNCTION, has_connection)
+  SET(CURLOPT_PREREQDATA, t)
   SET(CURLOPT_RESOLVE, t->resolve)
   SET(CURLOPT_HTTPHEADER, t->headers)
   // The helper undoes gzip itself, the one coding it asks for (F02), and deflate, which servers send unasked: a body in any other is given as it came, as Fetch says of one that

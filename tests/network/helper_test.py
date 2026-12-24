@@ -103,6 +103,24 @@ def header(pairs, name):
     return None
 
 
+def dropped_again(helper, plain, log):
+    """A GET that the server drops on a connection it reused is sent once more, on a fresh one, though others are idle, and then fails: an
+    automatic retry that failed is not tried again (RFC 9110 §9.2.2)."""
+    helper.exchange(fetch(f"{plain}/ok", ["127.0.0.1"]))
+    for _ in range(3):
+        helper.send("request", fetch(f"{plain}/ok", ["127.0.0.1"]))
+    ended = 0
+    while ended < 3:
+        frame = helper.frame()
+        ended += frame["kind"] == "chunk" and frame["payload"]["eof"]
+    idle = {entry["from"] for entry in requests(log, "/ok")[-3:]}
+    check(len(idle) == 3, "three connections are idle")
+    reply, _, _ = helper.exchange(fetch(f"{plain}/drop?get", ["127.0.0.1"]))
+    sent = [entry["from"] for entry in requests(log, "/drop?get")]
+    check(not reply["ok"] and reply["error"]["code"] == "NETWORK_ERROR", "a GET that gets no response fails")
+    check(len(sent) == 2 and sent[0] in idle and sent[1] not in idle, f"it is sent once more, on a fresh connection: {sent}, idle {sorted(idle)}")
+
+
 def main():
     helper_path, server_path, tls = sys.argv[1], sys.argv[2], os.path.dirname(sys.argv[3])
     log = os.path.join(os.environ.get("TEST_TMPDIR", tempfile.mkdtemp()), "requests.log")
@@ -289,6 +307,8 @@ def main():
         reply, _, _ = helper.exchange(fetch(f"{https}/drop?again", ["127.0.0.1"], method="PROPFIND"))
         check(not reply["ok"] and len(requests(log, "/drop?again")) == 1,
               "a request of a method that is not idempotent is not sent again")
+
+        dropped_again(helper, f"http://127.0.0.1:{ports['http']}", log)
 
         # Cancelling a fetch ends it with one last frame.
         id_ = helper.send("request", fetch(f"{https}/big?size=16000000", ["127.0.0.1"]))
