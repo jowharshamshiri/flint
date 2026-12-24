@@ -163,6 +163,9 @@ def text(page):
                                ("p", "x  y\nz", "white space that is kept is"), ("m", "a\ninSTRASSE", "text is transformed"), ("d", "sum", "closed details show their summary"),
                                ("s", "one\ntwo", "a select has its options")]:
         page.same("() => document.getElementById('%s').innerText" % name, wanted, what)
+    page.same("""() => { const p = document.body.appendChild(document.createElement('p')), c = 'style="text-transform: capitalize"';
+        p.innerHTML = `a<b ${c}>b cd</b> <b ${c}>ef</b><i>g</i><b ${c}>h</b><br>x<i>y<b ${c}>z</b></i>`; return [...p.querySelectorAll('b')].map(b => b.innerText); }""",
+              ["b Cd", "Ef", "h", "z"], "a word that began before an element goes on in it, and is not capitalized there")
 
 
 def long(page):
