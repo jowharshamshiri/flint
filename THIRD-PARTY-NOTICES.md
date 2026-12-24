@@ -43,7 +43,6 @@ The source form of what a program built from this file has of the list is this f
 - Changes: data and test cases, as Rattle tables and tests; lists of the suite's cases and subtests.
 - Files:
   - `crates/css/src/space_tests.rt`: colors of css/css-color
-  - `crates/html/src/entities.rt`: html/syntax/parsing/named-character-references-data.js
   - `crates/webapi/src/encodings.rt`: encoding/resources/encodings.js
   - `crates/webapi/src/importmap_tests.rt`: import-maps/data-driven/resources
   - `crates/webapi/src/interfaces.rt`: interfaces/*.idl
@@ -80,7 +79,6 @@ The source form of what a program built from this file has of the list is this f
 - Changes: tables of Flint's own form, with what Flint does not implement left out.
 - Files:
   - `crates/css/src/ua.rt`: the style sheets of the HTML Standard's "Rendering" section
-  - `crates/html/src/entities.rt`: the HTML Standard's named character references
   - `crates/webapi/src/encodings.rt`: the Encoding Standard's labels
   - `crates/webapi/src/interfaces.rt`: Web IDL of the standards above
 
@@ -146,6 +144,9 @@ C leaves undefined (docs/trust-register.md).
 The JavaScript engine has the can `mathcan` built in, whose product by a power of two is made from musl's `scalbn`
 (© 2005-2020 Rich Felker, et al.), under the MIT licence: [licenses/musl.txt](licenses/musl.txt).
 
+The HTML and XML parsers have the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -171,6 +172,7 @@ The JavaScript engine has the can `mathcan` built in, whose product by a power o
 | `mathcan` | can | Apache-2.0, with a part made from musl (MIT) |
 | `almanac` | can | Apache-2.0 |
 | `shed` | can | Apache-2.0 |
+| `ampersnake` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
