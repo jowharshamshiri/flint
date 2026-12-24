@@ -12,6 +12,7 @@
 // {"ok":false,"error":{"code","message"}}. The jobs and the results' names:
 //
 //   selfTest {}                                   → selfTest, what the helper sees of its isolation (--self-test)
+//   part {bytes}                                  → part, the first bytes of the file of the next decodeImage or loadFont
 //   decodeImage {mime, bytes}                     → image, a PNG or JPEG as premultiplied sRGB RGBA8, streamed
 //   encodePng {width, height, bytes}              → rows, while rows of the picture are to come in jobs after it, then png,
 //                                                   premultiplied RGBA8 as a PNG, streamed
@@ -73,10 +74,12 @@ const char program_name[] = "flint-codec";
 #define STREAM_BYTES (32u * 1024 * 1024)
 #define LOADED_FONTS 64
 #define LOADED_FONT_BYTES (64u * 1024 * 1024)
-// A size is at most 4096 px; a glyph's coverage at most 4 MiB; a run at most 65536 code points.
+// A size is at most 4096 px; a glyph's coverage at most 4 MiB; a run at most 65536 code points, and a
+// paragraph whose directions are asked for 262144.
 #define MAX_SIZE (4096 * 64)
 #define MASK_BYTES (4u * 1024 * 1024)
 #define MAX_CODE_POINTS 65536
+#define MAX_PARAGRAPH 262144
 #define MAX_LANGUAGE 64
 #define MAX_FEATURES 64
 #define MAX_CONTEXT 16
@@ -192,13 +195,53 @@ static unsigned char *bytes_of(const struct json *object, const char *name, size
   return bytes;
 }
 
-// A member that is an array of Unicode scalar values (to free), with at most MAX_CODE_POINTS of them.
-static uint32_t *code_points_named(const struct json *object, const char *name, size_t *count) {
+// The bytes that `part` jobs brought, which the next job with a file takes: a file may be longer than a frame has room for as text.
+static struct text parts;
+
+static void serve_part(uint64_t id, const struct json *job) {
+  static const char *const names[] = {"bytes", NULL};
+  only(job, names, "part");
+  size_t length;
+  unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
+  if (bytes == NULL || parts.length + length > DECODED_BYTES) {
+    free(bytes);
+    free(parts.bytes);
+    parts = (struct text){0};
+    send_error(id, "RESOURCE_LIMIT", "a file's bytes are more than 16 MiB");
+    return;
+  }
+  put(&parts, bytes, length);
+  free(bytes);
+  struct text r = {0};
+  puts_text(&r, "\"part\":{}");
+  send_result(id, false, &r);
+  free(r.bytes);
+}
+
+// The bytes of a job's file (to free): those of the parts before it, and its own; NULL if they are more than DECODED_BYTES.
+static unsigned char *file_of(const struct json *job, size_t *length) {
+  unsigned char *own = bytes_of(job, "bytes", DECODED_BYTES, length);
+  if (parts.length == 0) return own;
+  struct text whole = parts;
+  parts = (struct text){0};
+  if (own == NULL || whole.length + *length > DECODED_BYTES) {
+    free(own);
+    free(whole.bytes);
+    return NULL;
+  }
+  put(&whole, own, *length);
+  free(own);
+  *length = whole.length;
+  return (unsigned char *)whole.bytes;
+}
+
+// A member that is an array of Unicode scalar values (to free), with at most `most` of them; NULL if there are more.
+static uint32_t *code_points_named(const struct json *object, const char *name, size_t most, size_t *count) {
   const struct json *array = json_member(object, name);
   if (array == NULL || array->kind != JSON_ARRAY) malformed("a list of code points is not an array");
   size_t n = 0;
   for (const struct json *v = array->first; v != NULL; v = v->next) n++;
-  if (n > MAX_CODE_POINTS) return NULL;
+  if (n > most) return NULL;
   uint32_t *points = malloc((n == 0 ? 1 : n) * sizeof *points);
   if (points == NULL) quit(4, "out of memory");
   size_t i = 0;
@@ -214,7 +257,7 @@ static uint32_t *code_points_named(const struct json *object, const char *name, 
 }
 
 static uint32_t *code_points_of(const struct json *object, size_t *count) {
-  return code_points_named(object, "codePoints", count);
+  return code_points_named(object, "codePoints", MAX_CODE_POINTS, count);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -629,7 +672,7 @@ static void serve_decode_image(uint64_t id, const struct json *job) {
   bool jpeg = mime != NULL && strcmp(mime, "image/jpeg") == 0;
   if (!png && !jpeg) malformed("decodeImage's mime is neither image/png nor image/jpeg");
   cmsSetLogErrorHandler(cms_quiet);
-  unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
+  unsigned char *bytes = file_of(job, &length);
   if (bytes == NULL) {
     send_error(id, "RESOURCE_LIMIT", "the image's bytes are more than 16 MiB");
     return;
@@ -934,7 +977,7 @@ static void serve_load_font(uint64_t id, const struct json *job) {
   static const char *const names[] = {"bytes", NULL};
   only(job, names, "loadFont");
   size_t length;
-  unsigned char *bytes = bytes_of(job, "bytes", DECODED_BYTES, &length);
+  unsigned char *bytes = file_of(job, &length);
   if (bytes == NULL) {
     send_error(id, "RESOURCE_LIMIT", "the font's bytes are more than 16 MiB");
     return;
@@ -1207,8 +1250,8 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
   uint32_t *points = code_points_of(job, &count);
   // The text around the run, which shapes it (joining forms, contextual lookups) but gives no glyphs: at most
   // MAX_CONTEXT code points on each side.
-  uint32_t *before = code_points_named(job, "before", &before_count);
-  uint32_t *after = code_points_named(job, "after", &after_count);
+  uint32_t *before = code_points_named(job, "before", MAX_CODE_POINTS, &before_count);
+  uint32_t *after = code_points_named(job, "after", MAX_CODE_POINTS, &after_count);
   if (points == NULL || before == NULL || after == NULL) {
     free(points);
     free(before);
@@ -1339,9 +1382,9 @@ static void serve_bidi_levels(uint64_t id, const struct json *job) {
   else if (d != NULL && strcmp(d, "auto") == 0) base = FRIBIDI_PAR_ON;
   else malformed("bidiLevels' direction is not ltr, rtl or auto");
   size_t count;
-  uint32_t *points = code_points_of(job, &count);
+  uint32_t *points = code_points_named(job, "codePoints", MAX_PARAGRAPH, &count);
   if (points == NULL) {
-    send_error(id, "RESOURCE_LIMIT", "a paragraph of more than 65536 code points");
+    send_error(id, "RESOURCE_LIMIT", "a paragraph of more than 262144 code points");
     return;
   }
   size_t n = count == 0 ? 1 : count;
@@ -1453,6 +1496,7 @@ static void serve(const char *body, size_t length) {
       const char *name;
       void (*serve)(uint64_t, const struct json *);
     } jobs[] = {
+        {"part", serve_part},
         {"selfTest", serve_self_test},       {"decodeImage", serve_decode_image}, {"encodePng", serve_encode_png},
         {"loadFont", serve_load_font},       {"unloadFont", serve_unload_font},   {"fontMetrics", serve_font_metrics},
         {"fontFeatures", serve_font_features},

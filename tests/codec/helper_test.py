@@ -355,6 +355,20 @@ def main():
     result, _ = helper.job({"decodeImage": {"mime": "image/png", "bytes": b64(exact)}})
     check(result.get("error", {}).get("code") != "RESOURCE_LIMIT", "decodeImage of 2048x2048 is within the limit")
 
+    # A file in parts is the file, and what it has of them is over with it.
+    data = wpt("images/threecolors.png")
+    width, height, rgba = png_rgba(data)
+    for piece in [data[:10], data[10:50]]:
+        result, _ = helper.job({"part": {"bytes": b64(piece)}})
+        check(result.get("part") == {}, "part is taken")
+    result, pixels = helper.job({"decodeImage": {"mime": "image/png", "bytes": b64(data[50:])}})
+    check(pixels == premultiplied(rgba), "decodeImage of a file in parts: every pixel")
+    result, pixels = helper.job({"decodeImage": {"mime": "image/png", "bytes": b64(data)}})
+    check(pixels == premultiplied(rgba), "the next file has none of them")
+    for size, taken in [(9, True), (8, False)]:
+        result, _ = helper.job({"part": {"bytes": b64(bytes(size * 1024 * 1024))}})
+        check(("part" in result) == taken, "parts are at most 16 MiB together")
+
     # JPEG decoding: the frame header's size, opaque pixels.
     for name in ["images/computer.jpg", "css/css-backgrounds/support/table-head.jpg",
                  "css/css-images/support/intrinsic-size.jpg"]:

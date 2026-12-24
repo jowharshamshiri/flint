@@ -38,6 +38,10 @@ const MAX_FACES: usize = 0xffff_ffff;
 /// The most code points of context on each side of a run that shapeText takes (ipc-v1.json).
 const MAX_CONTEXT: usize = 16;
 
+/// The most code points that the helper shapes in one job, and how far back from there a space is looked for to part a longer run at.
+const MAX_RUN: usize = 65536;
+const NEAR: usize = 1024;
+
 /// The most features one run is shaped with (ipc-v1.json, shapeText); later ones are not sent.
 const MAX_FEATURES: usize = 64;
 
@@ -161,6 +165,8 @@ pub struct Helper {
     metrics: Vec<(usize, i32, Metrics)>,
     masks: BTreeMap<MaskKey, Option<GlyphMask>>,
     failure: Option<Vec<u8>>,
+    /// The helper refused a job that is over a limit since `take_refused` was asked last: its result was empty.
+    refused: bool,
     /// The faces before this index are the bundled and installed ones; those after it are the page's.
     installed: usize,
     ghost within: { (installed ≤ length faces) × (length faces ≤ 4294967295) },
@@ -525,6 +531,7 @@ impl Helper {
             metrics: Vec::new(),
             masks: BTreeMap::new(),
             failure: None,
+            refused: false,
             installed: BUNDLED.len(),
         }
     }
@@ -535,6 +542,12 @@ impl Helper {
             Some(message) => Some(message.as_slice()),
             None => None,
         }
+    }
+
+    /// Whether the helper refused a job over a limit since this was asked last. It runs on, but what was made of the job's result
+    /// lacks it.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::replace(&mut self.refused, false)
     }
 
     fn fail(&mut self, message: &[u8])
@@ -637,6 +650,10 @@ impl Helper {
         let mut error: Option<Vec<u8>> = None;
         let answer = self.job(payload, name, &mut error);
         if let Some(code) = error {
+            if code.as_slice() == b"RESOURCE_LIMIT" {
+                self.refused = true;
+                return answer;
+            }
             let mut message: Vec<u8> = Vec::new();
             message.extend_from_slice(b"the codec helper failed a job: ");
             message.extend_from_slice(&code);
@@ -753,6 +770,7 @@ impl Helper {
     /// if the helper broke, which `failure` then says too.
     #[unconfined]
     pub fn decode_image(&mut self, mime: &[u8], bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Vec<u8>> {
+        let bytes = self.send_parts(bytes)?;
         let mut payload = Json::new();
         payload.raw(b"{\"decodeImage\":{\"mime\":");
         payload.string(mime);
@@ -774,6 +792,27 @@ impl Helper {
             return Err(ascii_bytes(b"the codec helper broke"));
         }
         Ok((w as usize, h as usize, pixels))
+    }
+
+    /// Sends the helper the first bytes of a file that is longer than a job has room for: those left for the job itself.
+    #[unconfined]
+    fn send_parts<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], Vec<u8>> {
+        let mut rest = bytes;
+        while rest.len() > PIECE_BYTES {
+            let (part, after) = rest.split_at(PIECE_BYTES);
+            let mut payload = Json::new();
+            payload.raw(b"{\"part\":{\"bytes\":");
+            let mut encoded: Vec<u8> = Vec::new();
+            transport::base64::push(&mut encoded, part);
+            payload.string(&encoded);
+            payload.raw(b"}}");
+            let mut error: Option<Vec<u8>> = None;
+            if self.job(&payload.bytes, b"part", &mut error).is_none() {
+                return Err(error.unwrap_or(ascii_bytes(b"the codec helper broke")));
+            }
+            rest = after;
+        }
+        Ok(rest)
     }
 
     /// Encodes premultiplied RGBA8 pixels, `width × height` row by row, as a PNG (at most 1920 × 4096, the helper's
@@ -800,6 +839,7 @@ impl Helper {
     /// a page's @font-face rule does: Err with the helper's error code if it cannot read the font, or if it broke.
     #[unconfined]
     pub fn add_face(&mut self, family: &[u32], descriptors: &Descriptors, bytes: &[u8]) -> Result<FaceId, Vec<u8>> {
+        let bytes = self.send_parts(bytes)?;
         let mut payload = Json::new();
         payload.raw(b"{\"loadFont\":{\"bytes\":");
         let mut encoded: Vec<u8> = Vec::new();
@@ -1208,6 +1248,42 @@ impl Helper {
             }
             return glyphs;
         }
+        // A run longer than a job may have goes in pieces, parted after a space if there is one near.
+        let mut pieces: Vec<Vec<Glyph>> = Vec::new();
+        let mut start: usize = 0;
+        while start < text.len() {
+            let mut end = text.len();
+            if end - start > MAX_RUN {
+                end = start + MAX_RUN;
+                for back in 0..NEAR {
+                    if text[end - 1 - back] == 0x20 {
+                        end = end - back;
+                        break;
+                    }
+                }
+            }
+            let mut piece = self.shape_piece(face, size, &text[start..end], if start == 0 { before } else { &text[..start] },
+                if end == text.len() { after } else { &text[end..] }, rtl, script, features, language);
+            for glyph in piece.iter_mut() {
+                glyph.cluster = glyph.cluster.saturating_add(start);
+            }
+            pieces.push(piece);
+            start = end;
+        }
+        // Glyphs go from left to right.
+        if rtl {
+            pieces.reverse();
+        }
+        let mut out: Vec<Glyph> = Vec::new();
+        for piece in pieces {
+            out.extend(piece);
+        }
+        out
+    }
+
+    /// The glyphs of a text of at most MAX_RUN code points, at a size that the helper takes.
+    #[unconfined]
+    fn shape_piece(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
         let mut out: Vec<Glyph> = Vec::new();
         let index = face.0 as usize;
         if index >= self.faces.len() || size <= 0 || text.len() == 0 {
@@ -1733,7 +1809,9 @@ impl Fonts for Helper {
     #[unconfined]
     fn levels(&mut self, text: &[u32], rtl: bool) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
-        if text.len() == 0 {
+        // From left to right, text that has nothing of the other direction is of level 0 (UAX #9): numbers in it too (W7).
+        if text.len() == 0 || (!rtl && !text.iter().any(|&c| may_turn(c))) {
+            out.resize(text.len(), 0);
             return out;
         }
         let mut payload = Json::new();
@@ -1755,6 +1833,15 @@ impl Fonts for Helper {
         }
         out.resize(text.len(), if rtl { 1 } else { 0 });
         out
+    }
+}
+
+/// Whether a character may give one of a text from left to right another level than 0: it is in a block whose characters are, or are by
+/// default, of classes R, AL or AN (DerivedBidiClass.txt), or it is a control of direction (UAX #9 §2).
+fn may_turn(c: u32) -> bool {
+    match c {
+        0x0590..=0x08FF | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => true,
+        _ => false,
     }
 }
 

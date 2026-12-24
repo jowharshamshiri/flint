@@ -280,6 +280,7 @@ and bold), and loaded fonts take the next ids.
 | Job | Result |
 |---|---|
 | `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","openPasswd","openWrite","socket","exec","fonts"}` |
+| `{"part":{"bytes"}}` | `part`: `{}`. The first bytes of the file of the next `decodeImage` or `loadFont`, which does not fit a frame whole |
 | `{"decodeImage":{"mime","bytes"}}` (PNG or JPEG) | `image`: `{"width","height","stride"}`, streamed: premultiplied RGBA8 |
 | `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `rows`: `{}`, while rows of the picture are to come: `bytes` is its next whole rows, and one that does not fit a frame comes in several jobs. With the last, `png`: `{}`, streamed: the PNG, lossless, written at zlib's fastest level with the Sub filter; `RESOURCE_LIMIT` past 32 MiB |
 | `{"loadFont":{"bytes"}}` (TrueType, OpenType or WOFF2) | `font`: `{"fontId"}` |
@@ -290,7 +291,7 @@ and bold), and loaded fonts take the next ids.
 | `{"covers":{"fontId","codePoints"}}` | `covers`: `{"covered"}`, a byte a code point, 1 if the font has its glyph |
 | `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features","variations"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
 | `{"rasterGlyph":{"fontId","glyphId","size","x","variations"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge, the outline grid-fitted vertically by FreeType's light hinting (`FT_LOAD_TARGET_LIGHT`: horizontal edges on whole pixels, horizontal spacing kept) |
-| `{"bidiLevels":{"codePoints","direction"}}` (`ltr`, `rtl` or `auto`) | `bidi`: `{"paragraphLevel","levels"}`, a byte a code point, before a line's reordering |
+| `{"bidiLevels":{"codePoints","direction"}}` (`ltr`, `rtl` or `auto`) | `bidi`: `{"paragraphLevel","levels"}`, a byte a code point, before a line's reordering; at most 262,144 code points, where any other job has at most 65,536 |
 
 A font job's `variations` are the variation axis values it draws at, `[{"tag","value"}]` with each value in
 thousandths of the axis's unit: an axis not named takes its default, HarfBuzz clamps a value to the font's range,

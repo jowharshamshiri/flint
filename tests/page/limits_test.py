@@ -11,6 +11,7 @@ import gzip
 import http.server
 import json
 import os
+import random
 import sys
 import struct
 import tempfile
@@ -25,11 +26,11 @@ from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 MIB = 1024 * 1024
 
 
-def picture(side):
-    """A PNG of one color, `side` pixels each way."""
+def picture(side, noise=False):
+    """A PNG `side` pixels each way, of one color or of noise."""
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    rows = (b"\0" + b"\x80" * (4 * side)) * side
+    rows = b"".join(b"\0" + (random.Random(y).randbytes(4 * side) if noise else b"\x80" * (4 * side)) for y in range(side))
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
 
 
@@ -65,7 +66,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def answer(self, url):
         self.send_response(200)
-        kind = {"/picture": "image/png", "/bytes": "text/plain", "/script": "text/javascript", "/module": "text/javascript"}.get(url.path)
+        kind = {"/picture": "image/png", "/noise": "image/png", "/bytes": "text/plain", "/script": "text/javascript", "/module": "text/javascript"}.get(url.path)
         self.send_header("Content-Type", kind or "text/html; charset=utf-8")
         if url.path == "/cookies":
             low, high = (int(n) for n in url.query.split("-"))
@@ -73,8 +74,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Set-Cookie", f"c{n}=secret{n}")
         if url.path == "/long":
             self.send_header("Set-Cookie", "long=" + "s" * 4093)
-        if url.path == "/picture":
-            return self.whole(PICTURE)
+        if url.path in ("/picture", "/noise"):
+            return self.whole(PICTURE if url.path == "/picture" else NOISE)
         if url.path in ("/bytes", "/script", "/module"):
             size = int(url.query.split("&")[0])
             text = b"globalThis.ran = (globalThis.ran || 0) + 1;/*" + b"x" * (size - 47) + b"*/"
@@ -295,8 +296,39 @@ def many(launcher, origin):
         check(flint.ask("evaluate", source=ask, args=[1]) == {"value": [1, 0]} and flint.close() == 0, "the next page has as many anew")
 
 
-PARTS = [requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
+def files(launcher, origin):
+    """A picture and a font of nearly 16 MiB, whose bytes as text would pass a frame of the internal protocol."""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        check(12 * MIB < len(NOISE) < 16 * MIB, "a picture's file has more than 12 MiB", len(NOISE))
+        answer = flint.ask("evaluate", source="() => new Promise(done => { const p = new Image; p.onload = () => done(p.width); p.onerror = () => done('error'); p.src = '/noise'; document.body.append(p); })")
+        check(answer == {"value": 1900} and isinstance(flint.ask("screenshot"), dict), "and is shown", answer)
+        flint.ask("evaluate", source="() => { document.head.insertAdjacentHTML('beforeend', '<style>@font-face { font-family: f; src: url(/noise?font) } p { font-family: f }</style>'); }")
+        check(isinstance(flint.ask("screenshot"), dict), "a file as large that is no font leaves the page its others")
+        check(flint.close() == 0, "close ends flint with 0")
+
+
+def lines(launcher, origin):
+    """Paragraphs of more characters than the codec helper takes in one job."""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        wide = "async ([word, count, style]) => { const p = document.querySelector('p'); p.style.cssText = 'font: 10px monospace; ' + style; p.textContent = word.repeat(count); return p.getBoundingClientRect().height; }"
+        one = flint.ask("evaluate", source="() => { const p = document.querySelector('p'); p.style.cssText = 'font: 10px monospace; display: inline'; p.textContent = 'abcd '.repeat(10) + '|'; return p.getBoundingClientRect().width / 51; }")["value"]
+        for word, count, what in [("abcd ", 20000, "100,000 characters"), ("abcdefghi", 10000, "90,000 characters without a space"), ("\u05d0\u05d1\u05d2\u05d3 ", 20000, "100,000 characters from right to left")]:
+            answer = flint.ask("evaluate", source=wide, args=[[word, count, "display: inline; white-space: pre"]])
+            check(isinstance(answer, dict) and isinstance(flint.ask("screenshot"), dict), f"a line of {what} is shown", answer)
+        answer = flint.ask("evaluate", source="() => { const p = document.querySelector('p'); p.style.cssText = 'font: 10px monospace; display: inline; white-space: pre'; p.textContent = 'abcd '.repeat(20000) + '|'; return p.getBoundingClientRect().width; }")
+        check(isinstance(answer, dict) and abs(answer["value"] - 100001 * one) < 2, "  as wide as its characters", (answer, 100001 * one))
+        answer = flint.ask("evaluate", source="() => { document.querySelector('p').textContent = '\u05d0'.repeat(1100000); }")
+        answer = flint.ask("screenshot")
+        check(answer == "RESOURCE_LIMIT", "a line of 1,100,000 characters from right to left is RESOURCE_LIMIT", answer)
+        flint.ask("evaluate", source="() => { document.querySelector('p').textContent = 'x'; }")
+        check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page is shown again without it")
+
+
+PARTS = [files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
 PICTURE = picture(1900)
+NOISE = picture(1900, noise=True)
 
 
 def main():
