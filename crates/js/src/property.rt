@@ -4,6 +4,7 @@
 
 use crate::atom::{Atom, Key};
 use crate::value::{Ref, Value, from_u32};
+use std::boxed::Box;
 use std::collections::HashMap;
 use std::vec::Vec;
 
@@ -50,16 +51,63 @@ impl Property {
 /// its properties do.
 pub const DENSE_LIMIT: u32 = 1 << 24;
 
+/// The most entries that are searched one by one: an index of so few would take as much memory as they do.
+const UNINDEXED: usize = 16;
+
+/// What an entry holds. The two functions of an accessor stand apart, since almost every property is a data property.
+#[derive(Drop)]
+enum Held {
+    /// A property that was deleted.
+    Gone,
+    Data(Value),
+    Accessor(Box<(Value, Value)>),
+}
+
+#[derive(Drop)]
+struct Entry {
+    key: Key,
+    held: Held,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl Entry {
+    fn new(key: Key, property: Property) -> Entry {
+        let (held, writable) = match property.slot {
+            Slot::Data(value, writable) => (Held::Data(value), writable),
+            Slot::Accessor(get, set) => (Held::Accessor(Box::new((get, set))), false),
+        };
+        Entry { key, held, writable, enumerable: property.enumerable, configurable: property.configurable }
+    }
+
+    fn property(&self) -> Option<Property> {
+        let slot = match &self.held {
+            Held::Gone => return None,
+            Held::Data(value) => Slot::Data(*value, self.writable),
+            Held::Accessor(pair) => Slot::Accessor(pair.0, pair.1),
+        };
+        Some(Property { slot, enumerable: self.enumerable, configurable: self.configurable })
+    }
+
+    fn is_gone(&self) -> bool {
+        match &self.held {
+            Held::Gone => true,
+            _ => false,
+        }
+    }
+}
+
 /// An object's own properties. Index properties that are plain data properties stand in `dense` (a hole is
-/// `Value::Empty`); every other property stands in `entries`, in creation order (a deleted one leaves None), with
-/// `index` mapping each key to its entry.
+/// `Value::Empty`); every other property stands in `entries`, in creation order (a deleted one stays as Gone). Where there are more
+/// than `UNINDEXED` entries, `index` maps each key to its entry; it is empty otherwise.
 #[derive(Drop)]
 pub struct Properties {
     pub dense: Vec<Value>,
-    pub entries: Vec<Option<(Key, Property)>>,
-    pub index: HashMap<Key, usize>,
+    entries: Vec<Entry>,
+    index: HashMap<Key, usize>,
     /// How many entries are deleted, to compact them when they are many.
-    pub deleted: usize,
+    deleted: usize,
     /// The "length" and the "name" that a built-in function is made with, each with the atom of its key, while nothing has changed
     /// them: a realm has thousands of such functions. They were created before every entry.
     length: Option<(Atom, u32)>,
@@ -103,14 +151,47 @@ impl Properties {
         (if self.length.is_some() { 64 } else { 0 }) + (if self.name.is_some() { 64 } else { 0 })
     }
 
+    /// The place of the entry of `key`, if it has one.
+    fn place(&self, key: Key) -> Option<usize> {
+        if self.entries.len() > UNINDEXED {
+            return self.index.get(&key).copied();
+        }
+        let mut at: usize = 0;
+        for entry in &self.entries {
+            if entry.key == key && !entry.is_gone() {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// Adds an entry, whose key has none.
+    fn enter(&mut self, entry: Entry) {
+        let at = self.entries.len();
+        if at == UNINDEXED {
+            let mut place: usize = 0;
+            for old in &self.entries {
+                if !old.is_gone() {
+                    self.index.insert(old.key, place);
+                }
+                place += 1;
+            }
+        }
+        if at >= UNINDEXED {
+            self.index.insert(entry.key, at);
+        }
+        self.entries.push(entry);
+    }
+
     /// Makes entries of them, before the others.
     fn enter_presets(&mut self) {
-        let mut first: Vec<Option<(Key, Property)>> = Vec::new();
+        let mut first: Vec<Entry> = Vec::new();
         if let Some((atom, length)) = self.length.take() {
-            first.push(Some((Key::String(atom), preset(Value::Number(from_u32(length))))));
+            first.push(Entry::new(Key::String(atom), preset(Value::Number(from_u32(length)))));
         }
         if let Some((atom, name)) = self.name.take() {
-            first.push(Some((Key::String(atom), preset(Value::String(name)))));
+            first.push(Entry::new(Key::String(atom), preset(Value::String(name))));
         }
         for entry in std::mem::replace(&mut self.entries, Vec::new()) {
             first.push(entry);
@@ -128,13 +209,9 @@ impl Properties {
                 }
             }
         }
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => return self.preset_of(key),
-        };
-        match self.entries.get(at) {
-            Some(Some((_, property))) => Some(*property),
-            _ => None,
+        match self.place(key) {
+            Some(at) => self.entries.get(at)?.property(),
+            None => self.preset_of(key),
         }
     }
 
@@ -147,7 +224,7 @@ impl Properties {
     pub fn growth(&self, key: Key, property: Property) -> usize {
         if let Key::Index(i) = key {
             let at = i as usize;
-            if property.is_plain() && !self.index.contains_key(&key) {
+            if property.is_plain() && self.place(key).is_none() {
                 if at < self.dense.len() {
                     return 0;
                 }
@@ -159,7 +236,7 @@ impl Properties {
         if self.preset_of(key).is_some() {
             return self.preset_bytes();
         }
-        if self.index.contains_key(&key) { 0 } else { 64 }
+        if self.place(key).is_some() { 0 } else { 64 }
     }
 
     /// Sets the property of `key` to `property`, adding it if the object has none (whose validity the caller has
@@ -167,7 +244,7 @@ impl Properties {
     pub fn put(&mut self, key: Key, property: Property) -> usize {
         if let Key::Index(i) = key {
             let at = i as usize;
-            if property.is_plain() && !self.index.contains_key(&key) {
+            if property.is_plain() && self.place(key).is_none() {
                 let value = match property.slot {
                     Slot::Data(value, _) => value,
                     Slot::Accessor(_, _) => Value::Undefined,
@@ -195,15 +272,13 @@ impl Properties {
             grown = self.preset_bytes();
             self.enter_presets();
         }
-        if let Some(&at) = self.index.get(&key) {
+        if let Some(at) = self.place(key) {
             if let Some(entry) = self.entries.get_mut(at) {
-                *entry = Some((key, property));
+                *entry = Entry::new(key, property);
             }
             return grown;
         }
-        let at = self.entries.len();
-        self.entries.push(Some((key, property)));
-        self.index.insert(key, at);
+        self.enter(Entry::new(key, property));
         64
     }
 
@@ -229,12 +304,10 @@ impl Properties {
             }
             return true;
         }
-        let at = match self.index.remove(&key) {
-            Some(at) => at,
-            None => return false,
-        };
+        let Some(at) = self.place(key) else { return false };
+        self.index.remove(&key);
         if let Some(entry) = self.entries.get_mut(at) {
-            *entry = None;
+            entry.held = Held::Gone;
         }
         self.deleted = self.deleted.saturating_add(1);
         if self.deleted > 32 && self.deleted.saturating_mul(2) > self.entries.len() {
@@ -259,10 +332,8 @@ impl Properties {
         self.index = HashMap::new();
         self.deleted = 0;
         for entry in old {
-            if let Some((key, property)) = entry {
-                let at = self.entries.len();
-                self.entries.push(Some((key, property)));
-                self.index.insert(key, at);
+            if !entry.is_gone() {
+                self.enter(entry);
             }
         }
     }
@@ -289,16 +360,14 @@ impl Properties {
         if let Some((atom, _)) = self.name {
             strings.push(Key::String(atom));
         }
-        let mut e = 0;
-        while e < self.entries.len() {
-            if let Some(Some((key, _))) = self.entries.get(e) {
-                match *key {
+        for entry in &self.entries {
+            if !entry.is_gone() {
+                match entry.key {
                     Key::Index(n) => indices.push(n),
-                    Key::String(_) => strings.push(*key),
-                    Key::Symbol(_) => symbols.push(*key),
+                    Key::String(_) => strings.push(entry.key),
+                    Key::Symbol(_) => symbols.push(entry.key),
                 }
             }
-            e += 1;
         }
         // Dense and sparse indices never repeat each other: one sort puts them in order.
         indices.sort_unstable();
@@ -322,17 +391,16 @@ impl Properties {
             }
         }
         for entry in &self.entries {
-            if let Some((key, property)) = entry {
-                if let Key::Symbol(r) = *key {
-                    out.push(Value::Symbol(r));
+            match &entry.held {
+                Held::Gone => continue,
+                Held::Data(value) => out.push(*value),
+                Held::Accessor(pair) => {
+                    out.push(pair.0);
+                    out.push(pair.1);
                 }
-                match property.slot {
-                    Slot::Data(value, _) => out.push(value),
-                    Slot::Accessor(get, set) => {
-                        out.push(get);
-                        out.push(set);
-                    }
-                }
+            }
+            if let Key::Symbol(r) = entry.key {
+                out.push(Value::Symbol(r));
             }
         }
     }
