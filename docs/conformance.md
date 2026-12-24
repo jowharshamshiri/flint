@@ -1229,6 +1229,10 @@ CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the 
 - `dotted` and `dashed`: marks with gaps of the same length, a dot t long and a dash 3t. A side has as many as come nearest to that and
   fill it from end to end, so that it begins and ends with a mark, which is in the corner. A dash's ends are at the nearest pixel.
   Dots are round where t is 3 px or more, else square.
+- With rounded corners the marks lie along the middle of the border. A side goes from the middle of one corner's arc to that of the next, and has
+  as many marks, each with its gap, as come nearest to these lengths, evenly spread; a dash is half of its period. What is wider than the
+  border, where that goes over to another width, is cut off. Of the mark in a corner between two colors each side draws its half, or a dot whole.
+- An outline has the radii of a shadow that spreads as far.
 - `double`: two strokes, a third of t each, with the rest between them; solid where t is under 3 px.
 - Sides of one color that are solid, dotted, dashed or double are drawn at once, so that their corners show no seam. Others meet along the line from
   the outer to the inner corner.
