@@ -279,7 +279,9 @@ its kind, its generation, and an id that is one more than the last. The supervis
 | for a codec job, any but `selfTest` | passes it to a codec helper of the page's own, which it starts for the first job and ends with the worker |
 
 What a process does not read waits in a queue; while over 4 MiB waits, what fills the queue is not read. A codec helper that
-breaks ends its page; a network helper that breaks fails the requests that are open and is started again.
+breaks ends its page; a network helper that breaks fails the requests that are open and is started again. The
+supervisor cannot go on without one: if it does not start, in 5 s or by the time that the command being served has for its answer,
+`flint` ends with 4.
 
 ### Network helper requests
 

@@ -1,17 +1,18 @@
 """What a session does when a helper dies or its page ends, and how it closes, through `flint run` (docs/specification.md §7, N08, N09,
 F16, T06).
 
-    ends_test.py FLINT DEFECTIVE [PART...]
+    ends_test.py FLINT DEFECTIVE BREAKING CA [PART...]
 
 `network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
-navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
+navigation works. `restart_hangs` has the next one hang as it starts, while a command waits. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
 each point of a navigation of the page's own. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime
-folder, and DEFECTIVE that of one whose worker ends its page in a defect (tests/children/defective.c); with PARTs, only those run.
+folder, and DEFECTIVE that of one whose worker ends its page in a defect (tests/children/defective.c), BREAKING that of one whose helpers break as a test asks (tests/children/breaks.c), CA a CA bundle; with PARTs, only those run.
 """
 
 import http.server
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -61,10 +62,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Session:
-    def __init__(self, launcher, origin):
+    def __init__(self, launcher, origin, timeout=5000, more=None):
         self.folder = tempfile.TemporaryDirectory()
         self.origin = origin
-        self.flint = Flint(launcher, [origin], self.folder.name)
+        self.flint = Flint(launcher, [origin], self.folder.name, timeout, more)
 
     def go(self, path):
         return self.flint.ask("navigate", url=self.origin + path)
@@ -115,7 +116,7 @@ def arrived(answer):
     return isinstance(answer, dict) and answer.get("status") == 200
 
 
-def network_dies(launcher, _, origin):
+def network_dies(runtimes, origin):
     """Each command during which the network helper dies: what it answers, the session's state then, and the next navigation."""
     fetched = "() => fetch('/hang').then(r => r.status, e => e.name)"
     for what, event, after, act, good, state in [
@@ -128,7 +129,7 @@ def network_dies(launcher, _, origin):
         ("an evaluate that then navigates", HANGS, 0, lambda s: s.run("() => fetch('/hang').catch(() => { location.href = '/other'; })"),
          lambda a: isinstance(a, dict), "Ready"),
     ]:
-        session = Session(launcher, origin)
+        session = Session(runtimes.shipped, origin)
         session.go("/")
         killer = session.kill_once("flint-network", event, after)
         answer = act(session)
@@ -141,10 +142,47 @@ def network_dies(launcher, _, origin):
         session.end()
 
 
-def page_ends(launcher, defective, origin):
+def restart_hangs(runtimes, origin):
+    """The network helper dies during a command, and the next one hangs as it starts: the command ends by its time + 250 ms all the same,
+    and then flint, which cannot go on without one."""
+    limit = 1000
+    for what, act in [("an evaluate", lambda s: s.run("() => fetch('/hang').then(r => r.status, e => e.name)")),
+                      ("a wait", lambda s: (s.run("() => { fetch('/hang').catch(() => {}); }"), s.flint.ask("wait", selector="#never", state="attached"))[1]),
+                      ("a navigation", lambda s: s.go("/broken"))]:
+        driver = socket.create_server(("127.0.0.1", 0))
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = os.path.join(folder, "ca.pem")
+            with open(runtimes.ca, encoding="utf-8") as given, open(bundle, "w", encoding="utf-8") as out:
+                out.write(f"driver={driver.getsockname()[1]}\n" + given.read())
+            asked = []
+
+            def drive():
+                for _ in range(2):
+                    asked.append(driver.accept()[0])
+                    if len(asked) == 1:
+                        asked[0].sendall(b"g")
+
+            threading.Thread(target=drive, daemon=True).start()
+            session = Session(runtimes.breaking, origin, limit, {"caBundle": bundle})
+            session.go("/")
+            killer = session.kill_once("flint-network", HANGS)
+            began = time.monotonic()
+            answer = act(session)
+            took = round((time.monotonic() - began) * 1000)
+            killer.join()
+            check(len(asked) == 2 and answer == "PROCESS_CRASH" and took <= limit + 250,
+                  f"{what} whose network helper dies, and the next one hangs as it starts, ends in time", (len(asked), answer, took))
+            status = session.flint.process.wait(timeout=5)
+            check(status == 4, "and flint ends with 4", status)
+            session.folder.cleanup()
+        for connection in asked + [driver]:
+            connection.close()
+
+
+def page_ends(runtimes, origin):
     """A page that ends leaves the session Failed, and says why once."""
     ways = {"evaluate": {"source": "() => 1"}, "text": {"node": {"generation": "1", "nodeId": "1"}}, "query": {"selector": "p"}, "screenshot": {}}
-    session = Session(defective, origin)
+    session = Session(runtimes.defective, origin)
     check(arrived(session.go("/")) and session.state() == "Ready", "a page is Ready before its defect")
     answer, state = session.run("() => 1"), session.state()
     check(answer == "INTERNAL" and state == "Failed", "a page that a defect ends is INTERNAL, and the session Failed", (answer, state))
@@ -154,7 +192,7 @@ def page_ends(launcher, defective, origin):
     check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
     session.end()
 
-    hungry = {method: (params, Session(launcher, origin)) for method, params in {**ways, "console": {}}.items()}
+    hungry = {method: (params, Session(runtimes.shipped, origin)) for method, params in {**ways, "console": {}}.items()}
     for _, session in hungry.values():
         session.go("/hungry")
     time.sleep(3)
@@ -166,11 +204,11 @@ def page_ends(launcher, defective, origin):
         session.end()
 
 
-def closes(launcher, _, origin):
+def closes(runtimes, origin):
     """`close` at each point of a navigation that the page starts by itself: it is answered, and every process ends within 2 s."""
     for what, path, event, after in [("waits for its response", "/hang", HANGS, 0.1), ("has a part of its document", "/broken", HANGS, 0.3),
                                      ("has its document, whose script runs", "/busy", SERVED, 0.3), ("is over", "/other", SERVED, 0.5)]:
-        session = Session(launcher, origin)
+        session = Session(runtimes.shipped, origin)
         session.go("/")
         event.clear()
         session.run(f"() => {{ setTimeout(() => {{ location.href = '{path}'; }}, 20); }}")
@@ -190,20 +228,28 @@ def closes(launcher, _, origin):
         session.folder.cleanup()
 
 
-PARTS = [network_dies, page_ends, closes]
+PARTS = [network_dies, restart_hangs, page_ends, closes]
+
+
+class Runtimes:
+    """The launcher of each runtime, and the CA bundle."""
+
+    def __init__(self, shipped, defective, breaking, ca):
+        self.shipped, self.defective, self.breaking = (launcher_of(path) for path in (shipped, defective, breaking))
+        self.ca = ca
 
 
 def main():
-    launcher, defective = launcher_of(sys.argv[1]), launcher_of(sys.argv[2])
+    runtimes = Runtimes(*sys.argv[1:5])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     for part in PARTS:
-        if sys.argv[3:] and part.__name__ not in sys.argv[3:]:
+        if sys.argv[5:] and part.__name__ not in sys.argv[5:]:
             continue
         try:
-            part(launcher, defective, origin)
+            part(runtimes, origin)
         except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:
             check(False, f"{part.__name__} went to its end", repr(error))
     RELEASED.set()
