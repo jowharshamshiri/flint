@@ -1,14 +1,16 @@
 # The workloads
 
-docs/specification.md §11 bounds the time and memory of workloads N01 to N09. `tests/budgets/workloads.py` runs them through `flint run`, as an
-application would, and keeps every measurement.
+docs/specification.md §11 bounds the time and memory of workloads N01 to N09. `scripts/workloads.sh` runs N02 to N09 through `flint run`, as
+an application would, and keeps every measurement. `scripts/test.sh --all` runs it last, on the archive that it built, and
+`scripts/verify.sh` checks N01.
 
 ## Measure
 
-Unpack a release, let the host do nothing else, and name the workloads:
+In a checkout that `scripts/bootstrap.sh` has set up ([bootstrap.md](bootstrap.md)), unpack a release, let the host do nothing else, and name
+the workloads, or none for all:
 
 ```sh
-python3 tests/budgets/workloads.py flint-1.0.0-linux-x86_64/flint measured N04
+scripts/workloads.sh flint-1.0.0-linux-x86_64/flint measured N04
 ```
 
 The folder `measured` gets the host and the build (`host.json`), a line for every run (`N04.jsonl`), and the figures with their bounds (`N04.json`). The

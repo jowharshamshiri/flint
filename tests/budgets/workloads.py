@@ -1,8 +1,8 @@
 """Measures the workloads of docs/specification.md §11 through `flint run`, and keeps every measurement.
 
-    workloads.py [--runs N] FLINT OUT WORKLOAD...
+    workloads.py [--runs N] FLINT OUT [WORKLOAD...]
 
-FLINT is the launcher of a runtime. OUT is a folder that gets host.json (the processor, kernel, runtime and compiler), WORKLOAD.jsonl (a line for
+scripts/workloads.sh runs it. Without a WORKLOAD it measures all. FLINT is the launcher of a runtime. OUT is a folder that gets host.json (the processor, kernel, runtime and compiler), WORKLOAD.jsonl (a line for
 each run) and WORKLOAD.json (the figures that §11 bounds, each with its bound). The exit status is 1 if a figure is over its bound. --runs
 gives fewer or more runs than §11 asks for; the summary has the number.
 
@@ -27,7 +27,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import app_page
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import app_page  # noqa: E402
 
 MIB = 1024 * 1024
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -457,14 +458,21 @@ def main():
     parser.add_argument("--runs", type=int, choices=range(1, 1001), metavar="N")
     parser.add_argument("flint")
     parser.add_argument("out")
-    parser.add_argument("workload", nargs="+", choices=WORKLOADS)
+    parser.add_argument("workload", nargs="*")
     arguments = parser.parse_args()
+    for name in arguments.workload:
+        if name not in WORKLOADS:
+            parser.error(f"there is no workload {name}: they are {', '.join(WORKLOADS)}")
     asked, launcher, out = arguments.runs, os.path.abspath(arguments.flint), arguments.out
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "host.json"), "w", encoding="utf-8") as file:
-        json.dump(host(launcher), file, indent=2)
+        measured = host(launcher)
+        json.dump(measured, file, indent=2)
+    release = measured.get("release", {})
+    print(f"host: {measured['processor']}, {measured['processors']} processors, {measured['memory']}, Linux {measured['kernel']}, load {measured['load'][0]:.1f}")
+    print(f"{measured['flint']}, commit {release.get('commit', 'not known: it is no unpacked release')}, toolchain {json.dumps(release.get('toolchain'))}")
     over = False
-    for name in arguments.workload:
+    for name in arguments.workload or WORKLOADS:
         fixture, run, figures, count = WORKLOADS[name]
         files, runs = fixture(), []
         with open(os.path.join(out, name + ".jsonl"), "w", encoding="utf-8") as raw:
