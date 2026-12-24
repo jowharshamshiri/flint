@@ -1094,18 +1094,21 @@ static void serve_font_features(uint64_t id, const struct json *job) {
   hb_face_t *face = hb_font_get_face(f->shaper);
   struct text r = {0};
   puts_text(&r, "\"features\":[");
+  const hb_tag_t tables[] = {HB_OT_TAG_GSUB, HB_OT_TAG_GPOS};
   hb_tag_t tags[64];
-  unsigned start = 0;
   bool first = true;
-  for (;;) {
-    unsigned count = 64;
-    unsigned total = hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GSUB, start, &count, tags);
-    for (unsigned k = 0; k < count; k++) {
-      put_tag(&r, tags[k], first);
-      first = false;
+  for (size_t t = 0; t < sizeof tables / sizeof tables[0]; t++) {
+    unsigned start = 0;
+    for (;;) {
+      unsigned count = 64;
+      unsigned total = hb_ot_layout_table_get_feature_tags(face, tables[t], start, &count, tags);
+      for (unsigned k = 0; k < count; k++) {
+        put_tag(&r, tags[k], first);
+        first = false;
+      }
+      start += count;
+      if (count == 0 || start >= total) break;
     }
-    start += count;
-    if (count == 0 || start >= total) break;
   }
   puts_text(&r, "]");
   send_result(id, false, &r);

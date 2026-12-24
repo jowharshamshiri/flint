@@ -110,6 +110,10 @@ return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), see
          "elementFromPoint gives the topmost element")
     same("() => { const r = rect('turned'); return [r, at(50, 470), at(10, 505)]; }", [[40, 460, 20, 100], "turned", "tall"],
          "through its transform")
+    same("() => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'position: absolute; z-index: 9; left: 0; top: 0; width: 100px; font: 20px/20px monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap'; "
+         "const wide = w => 'style=\"display: inline-block; height: 20px; width: ' + w + 'px\"'; d.innerHTML = '<b ' + wide(60) + '></b><u id=words>wwwwwwwwww</u>'; const seen = [at(95, 10)]; "
+         "d.innerHTML = '<b ' + wide(60) + '></b><i id=whole ' + wide(70) + '></i>'; seen.push(at(95, 10), rect('whole'), d.scrollWidth); d.remove(); return seen; }",
+         ["words", "whole", [60, 0, 70, 20], 130], "an ellipsis stands for what it hides, which is where it was")
     same("() => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'position: absolute; z-index: 9; left: 0; top: 10px; width: 1px; height: 1px; transform-origin: 0 0'; "
          "const seen = ['scale(100)', 'translate(100px, 100px) scale(-100)', 'rotate(90deg) scale(100) translateY(-1px)', 'scale(0)'].map(t => { d.style.transform = t; "
          "return [[50, 9], [50, 10], [50, 109], [50, 110]].map(([x, y]) => document.elementFromPoint(x, y) === d); }); d.remove(); return seen; }",
