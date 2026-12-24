@@ -65,7 +65,12 @@ FILES["/later"] = ("text/html", """<!doctype html><div id=d style="width:40px;he
 const next = () => { d.style.backgroundImage = 'url(late.png?' + n++ + ')'; }; onload = () => { next(); setInterval(next, 20); };</script>""")
 FILES["/gone"] = ("text/html", "<!doctype html><style>@font-face{font-family:g;src:url(gone.ttf)} p{font:20px g;background:url(gone.png)}</style><p>x</p>")
 FILES["/held"] = ("text/html", "<!doctype html><style>@font-face{font-family:h;src:url(held.ttf)} p{font:20px h}</style><p>x</p>")
+# The first frame's callback asks the server whether the font was asked for, and the page does nothing else until it has the answer.
+FILES["/early"] = ("text/html", """<!doctype html><link rel=stylesheet href=early.css><p>x</p><script>requestAnimationFrame(() => {
+const x = new XMLHttpRequest; x.open('GET', '/was-asked', false); x.send(); window.early = x.responseText; });</script>""")
+FILES["/early.css"] = ("text/css", "@font-face{font-family:e;src:url(early.ttf)} p{font:20px e}")
 ASKED = []
+EARLY = threading.Event()
 HELD = threading.Event()
 
 
@@ -73,6 +78,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         ASKED.append(self.path)
         kind, body = FILES.get(self.path.split("?")[0], ("text/plain", ""))
+        if self.path == "/early.ttf":
+            EARLY.set()
+        if self.path == "/was-asked":
+            # Requests of two connections may be read in either order.
+            body = "yes" if EARLY.wait(0.3) else "no"
         body = body if isinstance(body, bytes) else body.encode()
         if self.path.startswith("/late."):
             time.sleep(0.3)
@@ -135,6 +145,13 @@ def late(flint, origin):
     check(isinstance(answer, dict), "a font and a picture that are not there do not hold it", answer)
 
 
+def early(flint, origin):
+    """The fonts of a document's styles are asked for once it is parsed, before its first frame."""
+    flint.ask("navigate", url=origin + "/early")
+    check(flint.ask("evaluate", source="async () => { while (!window.early) await new Promise(r => setTimeout(r, 5)); return early; }", args=[]).get("value") == "yes",
+          "a font is asked for before the first frame's callbacks run", ASKED)
+
+
 def instead(flint, origin):
     """The text of a picture that does not come stands in its place, in a box as any inline one, which no width or ratio sizes."""
     flint.ask("navigate", url=origin + "/instead")
@@ -181,6 +198,7 @@ def main():
         failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
         check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
         late(flint, origin)
+        early(flint, origin)
         instead(flint, origin)
         flint.close()
         held(folder, origin)
