@@ -101,7 +101,7 @@ struct transfer {
   size_t header_count;
   size_t header_bytes;
   bool replied;
-  // It may be sent again (its method is idempotent), and it was.
+  // It may be sent again (its method is safe), and it was.
   bool repeatable;
   bool repeated;
   // A line of its head ended without its end.
@@ -399,7 +399,7 @@ static const char *code_of(CURLcode result) {
 
 // Sends a request again on a fresh connection, once, when the connection it reused failed it before any response came: one that
 // the server was closing, or on which bytes were left that belong to no response (a 304 with a body). RFC 9110 §9.2.2 lets a client
-// do so for an idempotent method alone (F02). Whether it is sent.
+// do so for an idempotent method (F02), and flint does for a safe one alone. Whether it is sent.
 static bool repeat(struct transfer *t, CURLcode result) {
   long fresh = 1;
   if (!t->repeatable || t->repeated || t->replied || t->stopped_code != NULL ||
@@ -575,10 +575,10 @@ static int has_connection(void *transfer, char *remote, char *local, int remote_
   return curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
 }
 
-// Whether a method is idempotent (RFC 9110 §9.2.2), so that a request with it may go on a reused connection.
-static bool idempotent(const char *method) {
-  return strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0 ||
-         strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0;
+// Whether a method is safe (RFC 9110 §9.2.1): a request with it asks for no change at the server, so it may go on a reused connection and
+// be sent again. PUT and DELETE may be repeated by that RFC, but they change something, and flint replays no change unseen (§4).
+static bool safe(const char *method) {
+  return strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0;
 }
 
 static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
@@ -742,8 +742,8 @@ static const char *setup_fetch(struct transfer *t, const struct json *fetch) {
     }
   }
   // curl sends a request again, unasked, if a connection it reused turns out closed (F02: no transparent retry of a
-  // request that is not idempotent): such a request never reuses one.
-  t->repeatable = idempotent(method);
+  // request that is not idempotent, §4: nor of a change): such a request never reuses one.
+  t->repeatable = safe(method);
   if (set && !t->repeatable) {
     set = curl_easy_setopt(e, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK;
   }

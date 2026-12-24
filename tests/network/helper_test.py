@@ -118,6 +118,10 @@ def dropped_again(helper, plain, log):
     reply, _, _ = helper.exchange(fetch(f"{plain}/drop?get", ["127.0.0.1"]))
     sent = [entry["from"] for entry in requests(log, "/drop?get")]
     check(not reply["ok"] and reply["error"]["code"] == "NETWORK_ERROR", "a GET that gets no response fails")
+    for method in ["PUT", "DELETE", "POST"]:
+        helper.exchange(fetch(f"{plain}/ok", ["127.0.0.1"]))
+        reply, _, _ = helper.exchange(fetch(f"{plain}/drop?{method}", ["127.0.0.1"], method=method, body=b"x"))
+        check(not reply["ok"] and len(requests(log, f"/drop?{method}")) == 1, f"a {method} is sent once, since it may have changed something")
     check(len(sent) == 2 and sent[0] in idle and sent[1] not in idle, f"it is sent once more, on a fresh connection: {sent}, idle {sorted(idle)}")
 
 
@@ -306,7 +310,7 @@ def main():
         helper.exchange(fetch(f"{https}/ok", ["127.0.0.1"]))
         reply, _, _ = helper.exchange(fetch(f"{https}/drop?again", ["127.0.0.1"], method="PROPFIND"))
         check(not reply["ok"] and len(requests(log, "/drop?again")) == 1,
-              "a request of a method that is not idempotent is not sent again")
+              "a request of a method that flint does not know to change nothing is not sent again")
 
         dropped_again(helper, f"http://127.0.0.1:{ports['http']}", log)
 

@@ -143,9 +143,10 @@ zlib, and deflate too, which some servers send unasked, within the fetch's `maxB
 body in any other coding, or in more than one, is given as it came, as Fetch's "handle content codings" says of a coding
 that is not supported. One that does not decode, or that ends before its coding does, fails after its head.
 
-No request is replayed but in one case (F02, N09): an idempotent one that went over a reused connection, and that the
-connection failed before any byte of its own response was given on, goes once more, over a fresh connection. A request
-that is not idempotent never goes over a reused connection. curl itself drops an idle connection on which bytes wait to
+No request is replayed but in one case (F02, N09): a safe one (GET, HEAD or OPTIONS) that went over a reused
+connection, and that the connection failed before any byte of its own response was given on, goes once more, over a
+fresh connection. So the server gets it twice at most, whether curl repeats it or the helper. A request with any other
+method, PUT and DELETE among them, never goes over a reused connection and is sent once (§4). curl itself drops an idle connection on which bytes wait to
 be read instead of reusing it; the repeated request is for those that arrive after it was chosen, such as the body that a
 server wrongly sends with a 304. Tested: `helper_test`'s `/stray` and `/drop` cases.
 
