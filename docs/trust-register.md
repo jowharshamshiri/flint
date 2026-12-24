@@ -65,16 +65,17 @@ reason. `tests/register` reads the crates' rules, sources and specs, and writes 
 scripts/bazel build //tests/register    # bazel-bin/tests/register/register.md
 ```
 
-`//tests/register:register_test` fails on one that no row is for, and on a row that nothing needs any more. The crates that ship are
-those that `//runtime:flint` is made of. What only tests have (`#[cfg(test)]`) is left out. A row names a crate, and its modules after a colon, or
-the whole crate with none; then the kinds, as the register writes them:
+`//tests/register:register_test` fails on one that no row is for, and on a row that nothing needs any more. The crates that
+ship are those that `//runtime:flint` is made of, those that `deps.lock` pins among them. What only tests have
+(`#[cfg(test)]`) is left out. A row names a crate, `@NAME` if `deps.lock` pins it, and its modules after a colon, or the
+whole crate with none; then the kinds, as the register writes them:
 
 - a mark, such as `#[unconfined]` or `#[partial]`; `total_if` or `panics_only_if`, for a function that ends, or does not panic, on a condition;
 - the name of a system call that the module may make beside the allocator's, or `any call` where `specs/Allows.antt` sets no limit;
 - `not total` and `may panic`, for a crate without those claims;
 - `foreign`, `asm fn`, `axiom NAME`, `logic NAME` and `unproved`. No crate of flint's has one.
 
-The library's crates are the toolchain's (above). Some of its modules are listed as unproved in their rules, and a program that needs one
+The crates of Rattle's library are the toolchain's (above). Some of its modules are listed as unproved in their rules, and a program that needs one
 gets no verdict, so what ships rests on none.
 
 | Where | Kind | Reason |
@@ -85,6 +86,10 @@ gets no verdict, so what ships rests on none.
 | `crates/webapi`: `canvas`, `clone`, `collections`, `console`, `controls`, `crossing`, `cssom`, `details`, `events`, `exception`, `files`, `forms`, `frames`, `geometry`, `history`, `html_api`, `hyperlink`, `input`, `inspect`, `loading`, `markup`, `matrix`, `modules`, `net`, `node_api`, `nodes`, `observers`, `page`, `realm`, `reflect`, `refresh`, `rendered`, `resources`, `scripting`, `sources`, `storage`, `tables`, `things`, `traversal`, `view`, `violations`, `window`, `xhr_api` | `#[unconfined]` | Its functions take the page's `Window`, the engine's host, whose methods read the clocks, ask for random bytes and wait for the network by a deadline; `refresh` has the clock say when it is due, and starts a navigation as `history` does ("`webapi`'s clock reads") |
 | `crates/webapi`: `canvas`, `clone`, `collections`, `console`, `controls`, `crossing`, `cssom`, `details`, `events`, `exception`, `files`, `forms`, `frames`, `geometry`, `history`, `html_api`, `hyperlink`, `input`, `inspect`, `loading`, `local`, `markup`, `matrix`, `modules`, `net`, `node_api`, `nodes`, `observers`, `page`, `realm`, `reflect`, `refresh`, `rendered`, `resources`, `scripting`, `sources`, `storage`, `tables`, `things`, `traversal`, `view`, `violations`, `window`, `xhr_api` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the `Window` that its functions take, or whose state it keeps, and no other ("`webapi`'s clock reads") |
 | `crates/js` | `total_if` | A script's run calls its host, so it ends if the host's methods do. A total caller has to prove that of its host, as `webapi` does of `Window`, so nothing is assumed |
+| `@jaws`: `error` | `#[partial]` | It writes an error as text to a formatter, whose end is the caller's to know. A total function can't call it, so no claim that flint's crates end rests on it |
+| `@almanac`: `date`, `date_time`, `error`, `moment`, `time` | `#[partial]` | They write a date, a time or an error as text to a formatter, as `@jaws` does |
+| `@mathcan`: `error`, `integer` | `#[partial]` | They write an integer or an error as text to a formatter, as `@jaws` does |
+| `@mimic`: `error` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `crates/supervisor` | `not total` | It serves until it is told to stop |
 | `crates/worker` | `not total` | It serves until its input ends |
 | `crates/supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |

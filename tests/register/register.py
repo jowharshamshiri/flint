@@ -19,6 +19,8 @@ import sys
 HEADING = "## Marks and allowances of the crates that ship"
 # Attributes that take nothing from what a proof claims. Any other needs a reason, so that a new one is seen.
 PLAIN = {"derive", "targets", "total", "never_panics"}
+# The repository of Rattle's own library, which is the toolchain's and has its own rows in the document.
+RATTLE = "rattle+"
 CHECKED_LOGIC = "//bazel:checked_logic"
 ALLOCATOR_ONLY = {"no_more", "heap_aborts", "fallible_allocations", "allocations"}
 CLAUSES = ("requires", "ensures", "always", "total_if", "panics_only_if", "spec", "canceled", "ghost", "where")
@@ -200,9 +202,19 @@ def allowances(text, file):
     return found
 
 
+def name_of(facts):
+    """What the register calls a crate: its package, or `@NAME` for one that deps.lock pins, as a BUILD file does."""
+    return f"@{facts['name']}" if facts["repository"] else facts["package"]
+
+
+def folder_of(facts):
+    """Where a crate's files are, as the paths of its rule have it."""
+    return "/".join(part for part in ("external/" + facts["repository"] if facts["repository"] else "", facts["package"]) if part)
+
+
 def of_crate(facts, sources):
     """Each assumption of a crate, with the names of what it is on."""
-    crate = facts["package"]
+    crate = name_of(facts)
     found = collections.defaultdict(list)
 
     def add(module, kind, name):
@@ -236,7 +248,7 @@ def of_crate(facts, sources):
         except Unreadable as problem:
             raise Unreadable(f"{crate}, `{module or 'its root'}`: {problem}") from None
 
-    tables = [path for path in own if path == f"{crate}/specs/Allows.antt"]
+    tables = [path for path in own if path == f"{folder_of(facts)}/specs/Allows.antt"]
     table = allowances(own[tables[0]], tables[0]) if tables else {}
     if "" not in table:
         add("", "any call", "the crate")
@@ -329,10 +341,9 @@ def main():
     crates, assumptions = {}, {}
     with open(crates_file, encoding="utf-8") as file:
         facts = json.load(file)
-    # Rattle's own crates are the toolchain's, which has its own rows in the document.
-    own = [it for it in facts if not it["repository"]]
+    own = [it for it in facts if it["repository"] != RATTLE]
     if not own:
-        raise Unreadable(f"{crates_file} has no crate of this repository")
+        raise Unreadable(f"{crates_file} has no crate but Rattle's")
     for it in own:
         sources = {}
         for path in it.get("files", []):
@@ -342,7 +353,9 @@ def main():
         it["files"] = list(sources)
         found, marks = of_crate(it, sources)
         assumptions |= found
-        crates[it["package"]] = marks
+        if name_of(it) in crates:
+            raise Unreadable(f"{crates_file} has two crates called {name_of(it)}")
+        crates[name_of(it)] = marks
     with open(document, encoding="utf-8") as file:
         given, problems = matched(assumptions, reasons(file.read()))
     problems += [f"{said(it)}: `{it.kind}` ({', '.join(names[:5])}{', ..' if len(names) > 5 else ''}) has no reason in docs/trust-register.md"

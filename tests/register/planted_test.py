@@ -53,6 +53,7 @@ FACTS = {
     "name": "a", "package": "crates/a", "repository": "", "axioms": [], "foreign": False, "logic": "@@rattle+//bazel:checked_logic",
     "proved": True, "proves_on_build": True, "root": "crates/a/src/lib.rt", "unproved": [],
 }
+PINNED = {"package": "", "repository": "+locked+a", "root": "external/+locked+a/src/lib.rt"}
 ROWS = ["| `crates/a`: `inside` | `poll` | It waits. |"]
 FAILURES = []
 
@@ -76,7 +77,8 @@ def run(files, facts, rows):
 
 def case(name, wanted, files=None, facts=None, rows=None):
     """Runs the crate with changes to it. `wanted` is what the output has to say, or None if the register has to pass."""
-    status, output = run(FILES | (files or {}), copy.deepcopy(FACTS) | (facts or {}), ROWS if rows is None else rows)
+    # The files of a pinned crate stand in place of the small crate's.
+    status, output = run(files if facts is PINNED else FILES | (files or {}), copy.deepcopy(FACTS) | (facts or {}), ROWS if rows is None else rows)
     good = status == 0 if wanted is None else status == 1 and wanted in output and "Traceback" not in output
     print(("ok   " if good else "FAIL ") + name)
     if not good:
@@ -86,6 +88,11 @@ def case(name, wanted, files=None, facts=None, rows=None):
 
 def add(text, path="crates/a/src/inside.rt"):
     return {path: FILES[path] + text}
+
+
+def pinned(files):
+    """The files as those of a crate that deps.lock pins, whose package is the root of its repository."""
+    return {path.replace("crates/a", "external/+locked+a", 1): text for path, text in files.items()}
 
 
 def no_reason(kind, module="::inside"):
@@ -123,6 +130,9 @@ def main():
     case("an allowance that this program does not know", "does not know the allowance `most`", {"crates/a/specs/Allows.antt": ALLOWS.replace("allocations", "most")})
     case("a call of one function", no_reason("read", "::inside::plain"), {"crates/a/specs/Allows.antt": ALLOWS.replace('  ("tests"', '  ("inside::plain", calls_named [ "read" ]),\n  ("tests"')})
     case("an allowance for no module", "the crate has no `nobody`", {"crates/a/specs/Allows.antt": ALLOWS.replace('"inside"', '"nobody"')})
+    case("a mark in a pinned crate", "@a::inside: `#[unconfined]` (waits)", pinned(FILES | add("\n#[unconfined]\nfn waits() {}\n")), PINNED, [ROWS[0].replace("crates/a", "@a")])
+    case("a call of a pinned crate", "@a::inside: `poll` (", pinned(FILES), PINNED, [])
+    case("a pinned crate with its reason", None, pinned(FILES), PINNED, [ROWS[0].replace("crates/a", "@a")])
     return 1 if FAILURES else 0
 
 

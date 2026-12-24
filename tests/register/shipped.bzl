@@ -1,10 +1,13 @@
 """The crates of a program or a runtime, as their rules have them, for the register of what their proofs assume."""
 
+# The repository of Rattle's own library, which is the toolchain's.
+_RATTLE = "rattle+"
+
 _Crates = provider(
     doc = "The crates at or below a target.",
     fields = {
         "facts": "A depset of a line of JSON for each crate, after those of the crates below it.",
-        "files": "A depset of the sources and specs of this repository's crates.",
+        "files": "A depset of the sources, specs and proofs of the crates, but Rattle's own library's.",
     },
 )
 
@@ -17,7 +20,7 @@ def _crate_facts(target, ctx):
         "package": label.package,
         "repository": label.repo_name,
     }
-    if label.repo_name:
+    if label.repo_name == _RATTLE:
         return facts, []
     files = ctx.rule.files.srcs + ctx.rule.files.specs + ctx.rule.files.proofs
     facts |= {
@@ -68,7 +71,10 @@ def _shipped_crates_impl(ctx):
     files = depset(transitive = [it.files for it in found])
     output = ctx.actions.declare_file(ctx.label.name + ".json")
     ctx.actions.write(output, "[\n" + ",\n".join(facts) + "\n]\n")
-    return [DefaultInfo(files = depset([output]), runfiles = ctx.runfiles([output], transitive_files = files)), OutputGroupInfo(sources = files)]
+
+    # A test finds each file at its path in a build, where another repository's are below external/.
+    runfiles = ctx.runfiles([output], symlinks = {file.path: file for file in files.to_list()})
+    return [DefaultInfo(files = depset([output]), runfiles = runfiles), OutputGroupInfo(sources = files)]
 
 shipped_crates = rule(
     doc = "NAME.json has each crate that the targets of `of` are made of, without those that only tests use, in the order that they are linked. It builds and proves none of them.",
