@@ -1215,6 +1215,12 @@ Uniformity"). Flint draws them as follows, in whole pixels, where t is the thick
 
 `tests/goldens/text/decorations.html` works them out by hand.
 
+## Small capitals
+
+Where a font does not list the features of small capitals, CSS Fonts 4 has them made from its capitals and leaves their size to the implementation
+("Capitalization: the 'font-variant-caps' property"). Flint draws them at 0.7 of the font size. Petite capitals that a font does not list are small
+ones, and `unicase` makes them of the capitals alone. `tests/goldens/text/small-caps.html` has each value.
+
 ## Golden images
 
 T04 compares Flint's rendering with golden PNGs that do not come from Flint. `tests/goldens` holds the cases, a
