@@ -238,6 +238,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `embedded-objects` | F14's frames | `/css/css-sizing/aspect-ratio/replaced-element-019.html`: a picture in an `embed` element |
 | `values-outside-profile`, units of a canvas's font | F10: px/em/rem/vw/vh units | `/html/canvas/element/2d.text-root-font-relative-units.html` sets aside its subtests of `rex`, `rch`, `rcap` and `ric` |
 | `properties-outside-profile`, element() | F11: backgrounds with images/linear gradients | `/css/css-images/idlharness.html` sets aside its subtest of `CSS.elementSources`, the map that CSS Images 4's `element()` reads |
 | `properties-outside-profile`, `font-variant` | F10, F11 | The ligatures, numeric, East Asian, alternates and position values of `font-variant`, whose longhands the table of properties leaves out: `font-variant-serialization.html` and `font-shorthand-variant.html` of `css-fonts/parsing/` leave, and `font-variant-valid.html` sets aside its 39 subtests of them |
