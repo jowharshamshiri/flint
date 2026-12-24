@@ -4,7 +4,7 @@
 
 `ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `natively` has a
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
-RESOURCE_LIMIT, and the same session goes on. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
+RESOURCE_LIMIT, and the same session goes on. `elements` has a page of 20,000 nodes shown within the memory. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
 worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
@@ -25,6 +25,7 @@ MESSAGE = "the page was ended: the session has used up its 512 MiB of memory"
 # A sheet of 16 MiB whose tokens are one letter each and make no rule: it is within every limit that counts.
 PAGES = {
     "/": "<!doctype html><p id=p>home</p>",
+    "/elements": "<!doctype html>" + "<div>x</div>" * 10000,
     "/tokens": "<!doctype html><style>" + "a " * (8 * MIB - 100) + "</style><p>p</p>",
 }
 
@@ -104,14 +105,24 @@ def natively(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 60000)
         supervisor = processes(flint)["flint-superviso"]
-        for path in PAGES:
-            if path != "/":
-                answer = flint.ask("navigate", url=origin + path)
-                check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", f"a page that uses up the memory is RESOURCE_LIMIT ({path})", answer)
-                answer = flint.ask("navigate", url=origin + "/")
-                check(isinstance(answer, dict) and flint.ask("text", node=flint.ask("query", selector="#p")["node"]) == {"text": "home"}, "and the next is shown", answer)
-                check([entry["message"] for entry in flint.ask("console")["entries"]] == [MESSAGE], "and the console says what became of the first")
+        answer = flint.ask("navigate", url=origin + "/tokens")
+        check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that uses up the memory is RESOURCE_LIMIT", answer)
+        answer = flint.ask("navigate", url=origin + "/")
+        check(isinstance(answer, dict) and flint.ask("text", node=flint.ask("query", selector="#p")["node"]) == {"text": "home"}, "and the next is shown", answer)
+        check([entry["message"] for entry in flint.ask("console")["entries"]] == [MESSAGE], "and the console says what became of the first")
         check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
+
+
+def elements(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 20000)
+        answer = flint.ask("navigate", url=origin + "/elements")
+        check(isinstance(answer, dict) and isinstance(flint.ask("screenshot"), dict), "a page of 10,000 elements is shown", answer)
+        # What script changes has every style worked out again, beside those from before.
+        source = "() => { document.body.className = 'x'; return [...document.querySelectorAll('div')].filter(e => getComputedStyle(e).display === 'block').length; }"
+        answer = flint.ask("evaluate", source=source)
+        check(answer == {"value": 10000} and isinstance(flint.ask("screenshot"), dict), "and again after a change", answer)
+        check(flint.close() == 0, "close ends flint with 0")
 
 
 def without_a_page(launchers, origin):
@@ -133,7 +144,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, without_a_page, crash]:
+    for part in [ceiling, natively, elements, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()
