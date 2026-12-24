@@ -1,6 +1,6 @@
 """Frames of the page's own origin, through `flint run` (docs/specification.md §2, F14; HTML §4.8.5, §7.3, §7.4).
 
-    frames_test.py FLINT
+    frames_test.py FLINT [PART...]
 
 The pages are served by this driver on two ports of loopback, which are two origins that the session may both reach: a document of
 the second is blocked in a frame because of its origin, not for want of permission. FLINT is the launcher of a flint_runtime folder.
@@ -58,11 +58,16 @@ for (const type of ['click', 'keydown', 'input']) addEventListener(type, e => go
     "/set.js": "window.ran = (window.ran || 0) + 1;",
     "/set.css": "p { top: 7px }",
     "/ancestors": INNER,
+    "/sandboxed": INNER,
+    "/trusted": INNER,
+    "/trusted-meta": "<!doctype html><meta http-equiv=Content-Security-Policy content=\"require-trusted-types-for 'script'\"><title>Inner</title><script>top.ran = 1</script>",
 }
 HEADERS = {
     "/framed-out": [("X-Frame-Options", "DENY")],
     "/keyed": [("Origin-Agent-Cluster", "?1;a=b")],
     "/not-keyed": [("Origin-Agent-Cluster", "?1, ?1")],
+    "/sandboxed": [("Content-Security-Policy", "sandbox allow-scripts allow-same-origin")],
+    "/trusted": [("Content-Security-Policy", "img-src *, trusted-types a")],
     "/ancestors": [("Content-Security-Policy", "frame-ancestors 'none'")],
     "/checked": [("Integrity-Policy", "blocked-destinations=(script style)")],
     "/unchecked": [("Integrity-Policy", "blocked-destinations=(script), sources=(other)")],
@@ -263,6 +268,14 @@ def blocked(page):
     refused("<iframe src='data:text/html,x'>", "nor a data: URL's document")
     refused("<iframe src=/framed-out>", "nor a document that X-Frame-Options keeps out")
     refused("<iframe src=/ancestors>", "nor one that frame-ancestors keeps out")
+    def console():
+        return [entry["message"] for entry in page.flint.ask("console")["entries"]]
+    for path, what in [("/sandboxed", "sandbox"), ("/trusted", "trusted types"), ("/trusted-meta", "a meta element's trusted types")]:
+        before = len(console())
+        refused(f"<iframe src={path}>", f"nor one whose policy has {what}, which flint does not enforce")
+        said = console()[before:]
+        check(len(said) == 1 and said[0].startswith("UNSUPPORTED"), f"{what}: the console says UNSUPPORTED", said)
+    page.same("() => window.ran", None, "and none of its scripts runs")
     check(page.frame("<iframe sandbox='allow-same-origin allow-scripts' src=/inner>") == "loaded", "a sandbox of the page's origin loads")
     page.same("() => f.contentWindow.v", 7, "and its scripts run where it allows them")
     check(page.frame("<iframe sandbox='allow-same-origin' src=/inner>") == "loaded", "one that allows no scripts loads")
@@ -410,6 +423,8 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
     for part in [loading, history, painting, resizing, pointing, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
+        if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
+            continue
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             try:

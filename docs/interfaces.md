@@ -130,7 +130,9 @@ history; its requests are given up. What its scripts stored and the cookies that
 
 `load` also waits for the images and fonts that the page's styles use as it loads, and not for those that they come to use later, as script
 changes them. One that fails holds nothing up; one that does not come in time is the navigation's `TIMEOUT`. A document in an encoding other than UTF-8, or whose
-policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. What a document is, its Content-Type says
+policy has a directive that is not implemented, is `UNSUPPORTED`, and the session is Failed. The policy may be a header's or a `meta`
+element's: the scripts before that element have run, and one that a script adds to a page that is there ends the page, which the command that
+ran it, or the next, is told. In a frame such a document is not shown: an empty one is in its place, and the console says `UNSUPPORTED`. What a document is, its Content-Type says
 (`crates/webapi/src/loading.rt`; its first bytes, by MIME Sniffing's rules, if it has none): HTML goes to the parser; JSON, scripts, style
 sheets and other text are shown as text in a `pre`, and an image by an `img`, and nothing in them runs, whatever markup they hold. Any
 other type, XML among them, is `UNSUPPORTED` too: the profile's documents are HTML (specification §2). `back` and `forward` go to the history

@@ -124,7 +124,7 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 |---|---|---|
 | `INVALID_REQUEST` | The request does not fit the protocol. Nothing changed | Mend the request |
 | `DUPLICATE_ID` | The id was used among the last 1024 requests. Nothing changed | Use a new id |
-| `UNSUPPORTED` | The document is not UTF-8 HTML or text, or has a security policy that flint does not implement; or the response is a download, and the page stays | |
+| `UNSUPPORTED` | The document is not UTF-8 HTML or text, or has a security policy that flint does not implement, from its start or by a script; or the response is a download, and the page stays | |
 | `POLICY_DENIED` | The origin is not allowed, or its name resolves to a private address. Nothing was sent | Check `allowOrigins` |
 | `TLS_ERROR` | The certificate or the TLS connection was refused | Check `caBundle` |
 | `NETWORK_ERROR` | The connection or the response failed | Navigate again if that is safe |

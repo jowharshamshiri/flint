@@ -843,7 +843,8 @@ sealed from GitHub logins (the D-Bus session bus disabled, a `gh` with no login 
   A document whose `meta` names another encoding within its first 1,024 bytes, where HTML has it be, is refused before any of it runs. One
   that comes later is refused where the parser meets it, and the scripts before it may have run.
 - An enforced policy that names `sandbox`, `require-trusted-types-for` or `trusted-types` refuses the document: these
-  directives change what may run and Flint does not implement them (F08).
+  directives change what may run and Flint does not implement them (F08). It does so from a header and from a `meta` element, in which
+  `sandbox` counts for nothing (HTML §4.2.5.3), and in a frame, which shows an empty document in its place.
 - Dynamic markup insertion: `document.write`, `writeln`, `open` and `close` are in the profile, through the HTML
   parser's script-inserted input (the insertion point, and the parser pausing and resuming as the HTML Standard's
   "dynamic markup insertion" says). The frozen manifest runs the 35 cases that use them at `webapi`, and script ordering

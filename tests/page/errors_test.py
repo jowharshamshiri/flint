@@ -38,6 +38,8 @@ PAGES = {
     "/meta": (HTML, {}, b"<!doctype html><meta charset=koi8-r><p>x"),
     "/utf-16": (HTML, {}, "\ufeff<!doctype html><p>x".encode("utf-16-le")),
     "/sandbox": (HTML, {"Content-Security-Policy": "sandbox"}, b"<!doctype html><p>x"),
+    "/trusted": (HTML, {"Content-Security-Policy": "script-src *, require-trusted-types-for 'script'"}, b"<!doctype html><p>x"),
+    "/trusted-meta": (HTML, {}, b"<!doctype html><meta http-equiv=Content-Security-Policy content=\"require-trusted-types-for 'script'\"><p id=p>x"),
     "/huge": (HTML, {}, b"<!doctype html><!--" + b"x" * (17 * MIB) + b"-->"),
     "/bomb": (HTML, {"Content-Encoding": "gzip"}, gzip.compress(b"<!doctype html><!--" + b"x" * (17 * MIB) + b"-->")),
     "/headers": (HTML, {f"X-{n}": "y" * 8000 for n in range(9)}, b"<!doctype html><p>x"),
@@ -143,6 +145,7 @@ def parameters(launcher, origin):
 
 def documents(launcher, origin):
     for path, code in [("/latin", "UNSUPPORTED"), ("/meta", "UNSUPPORTED"), ("/utf-16", "UNSUPPORTED"), ("/sandbox", "UNSUPPORTED"),
+                       ("/trusted", "UNSUPPORTED"), ("/trusted-meta", "UNSUPPORTED"),
                        ("/huge", "RESOURCE_LIMIT"), ("/bomb", "RESOURCE_LIMIT"), ("/headers", "RESOURCE_LIMIT")]:
         session = Session(launcher, origin)
         answer = session.go(path)
@@ -154,6 +157,19 @@ def documents(launcher, origin):
         answer = session.flint.ask("click", node=session.node(selector))
         check(answer == code and session.state() == "Failed", f"a click that leads to {selector[1:]} is {code}", answer)
         session.end()
+    # A policy that comes once the page is there ends it.
+    session = Session(launcher, origin)
+    session.go("/")
+    add = """() => document.head.insertAdjacentHTML('beforeend', '<meta http-equiv=Content-Security-Policy content=trusted-types>')"""
+    answer = session.flint.ask("evaluate", source=add)
+    check(answer == "UNSUPPORTED" and session.state() == "Failed", "a script that gives its page a policy that is not enforced ends it with UNSUPPORTED", answer)
+    check(session.go("/")["status"] == 200, "from which a navigation goes on")
+    session.go("/")
+    session.flint.ask("evaluate", source=add.replace("() => ", "() => { setTimeout(() => ") + ") }")
+    time.sleep(0.2)
+    answer = session.flint.ask("query", selector="p")
+    check(answer == "UNSUPPORTED" and session.state() == "Failed", "and so does one of a timer's, which the next command is told", answer)
+    session.end()
     for method in ["reload", "back", "forward"]:
         session = Session(launcher, origin)
         kept = PAGES["/"]
