@@ -44,7 +44,8 @@ The bundled fonts have Latin, Greek and Cyrillic letters. A page in another scri
 ## Forms and input
 
 Text fields, checkboxes, radio buttons, buttons, `select`, `textarea`, labels, validation, and submission are supported, with the events
-that a user's mouse and keyboard cause. The mouse finds each SVG shape by its outline,
+that a user's mouse and keyboard cause. Image maps do nothing: scripts read and set `useMap`, `isMap` and an area's `coords`, but a click on the picture
+goes to no `area`, and a link around it is followed without the place that was clicked. The mouse finds each SVG shape by its outline,
 and goes through what has `pointer-events: none`. Uploading local files is not.
 
 ## How flint shows itself

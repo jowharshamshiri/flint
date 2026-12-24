@@ -952,6 +952,10 @@ option, so that markup a page wants sanitized is never set as it is), streams (`
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
 
+Image maps are left out too: no sentence of the specification names them. Scripts read and set the members that reflect their attributes, `useMap` and
+`isMap` of `img` and `coords` and `shape` of `area`. A click on a picture with `usemap` is the picture's, wherever it is, and no `area` is followed by
+it; a link around a picture with `ismap` is followed as it is, without the coordinates of the click.
+
 ### Exclusions
 
 | Name | Contract | Cases it removes |
