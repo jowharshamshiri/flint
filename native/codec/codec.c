@@ -1397,12 +1397,17 @@ static void serve_raster_glyph(uint64_t id, const struct json *job) {
   }
   FT_Bitmap *bitmap = &slot->bitmap;
   size_t w = bitmap->width, h = bitmap->rows;
+  // FreeType gives a bitmap without a column or a row no buffer.
+  if (w * h > 0 && bitmap->buffer == NULL) {
+    send_error(id, "UNSUPPORTED", "FreeType could not render the glyph");
+    return;
+  }
   unsigned char *alpha = malloc(w * h + 1);
   if (alpha == NULL) {
     send_error(id, "RESOURCE_LIMIT", "there is no memory left for the glyph's coverage");
     return;
   }
-  for (size_t row = 0; row < h; row++) {
+  for (size_t row = 0; w > 0 && row < h; row++) {
     const unsigned char *from = bitmap->pitch >= 0 ? bitmap->buffer + row * (size_t)bitmap->pitch
                                                    : bitmap->buffer + (h - 1 - row) * (size_t)-bitmap->pitch;
     memcpy(alpha + row * w, from, w);
