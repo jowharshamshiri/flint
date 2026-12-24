@@ -16,7 +16,8 @@ accepts of them a failure by their time limit, and no other (gate.py's `settle`)
 A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser this does
 with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions (Shift with Tab alone), the cookies that a document has
 (read from `exportState`; the test server expires them, as `importState` is refused while there is a page) and the console's entries.
-A wheel and a button that is held down are in no command, and an action that needs one is refused.
+A wheel, a button that is held down and a pointer that only moves are in no command, and an action that needs one is refused (VENDOR's
+comment has the one move that is taken).
 
     WPT_ONLY   runs only the cases whose id starts with one of these prefixes, separated by spaces: for development, and never a
                pass of the gate
@@ -62,7 +63,23 @@ VENDOR = """
 (() => {
   const asked = window.__flint_asked = [], waiting = new Map();
   let last = 0;
+  // No command only moves the pointer, so a sequence that does nothing else is refused, with one exception. Before the first click Flint's
+  // pointer is nowhere. A page may first put it somewhere for the click that follows to come from there: that click, on an element neither in
+  // the first nor around it, enters its element from nowhere just as it would from there. So the first such move is taken, and the page may be
+  // judged only once that click has come: what is drawn or reported with the pointer still where no command put it is a failure. What the
+  // first element would have seen is not told either way; a page that waits for it or asserts it fails by itself.
+  let clicked = false, parked = null;
+  window.__flint_parked = () => parked !== null;
   const own = (what, element, given) => new Promise((resolve, reject) => {
+    if (what === "move") {
+      if (clicked || parked || !element) return reject(new Error("the driver has no pointer that only moves"));
+      parked = element;
+      return resolve();
+    }
+    if (what === "click") {
+      clicked = true;
+      if (parked && !parked.contains(element) && !element.contains(parked)) parked = null;
+    }
     const id = ++last;
     waiting.set(id, [resolve, reject]);
     asked.push({ id, what, element, given });
@@ -134,12 +151,13 @@ VENDOR = """
   } } };
   internal.action_sequence = actions => {
     // A press and release over an element is a click; keys go one by one. Others are not Flint's to do.
-    let over = null, down = false, shift = null;
+    let over = null, moved = false, down = false, shift = null;
     const steps = [], keys = value => steps.push(() => ["keys", document.activeElement, value]);
     for (const source of actions) {
       for (const action of source.actions) {
         if (action.type === "pointerMove") {
           over = action.origin instanceof Element ? action.origin : document.elementFromPoint(action.x, action.y);
+          moved = true;
         } else if (action.type === "pointerDown") {
           down = true;
         } else if (action.type === "pointerUp") {
@@ -161,17 +179,19 @@ VENDOR = """
     }
     if (down) return Promise.reject(new Error("the driver holds no button down"));
     if (shift) return Promise.reject(new Error("the driver holds no key down"));
+    if (moved && !steps.length) return ask("move", over, null);
     return steps.reduce((before, step) => before.then(() => ask(...step())), Promise.resolve());
   };
 })();
 """
 LOOK = """() => {
-  if (window.__flint_report) return { report: window.__flint_report };
+  if (window.__flint_report) return { report: window.__flint_report, parked: !!window.__flint_parked && window.__flint_parked() };
   const next = window.__flint_asked && window.__flint_asked.find(a => !a.taken);
   if (!next) return null;
   next.taken = true;
   return { id: next.id, what: next.what, given: next.given };
 }"""
+PARKED = "the page only moved the pointer before it was judged, and the driver has no such move"
 # WebDriver's code points for the keys that `key` has (testdriver's send_keys).
 KEYS = {"\ue008\ue004": "Shift+Tab", "\ue003": "Backspace", "\ue004": "Tab", "\ue006": "Enter", "\ue007": "Enter", "\ue00c": "Escape", "\ue010": "End", "\ue011": "Home",
         "\ue012": "ArrowLeft", "\ue013": "ArrowUp", "\ue014": "ArrowRight", "\ue015": "ArrowDown", "\ue017": "Delete"}
@@ -284,6 +304,8 @@ def tell_entries(session):
 
 def serve_request(session, asked):
     """Does what the page asked of testdriver.js, and tells it."""
+    if asked.get("parked"):
+        raise Gone(PARKED)
     if asked["what"] in ("cookies", "log"):
         value = None
         if asked["what"] == "cookies":
@@ -337,6 +359,8 @@ def report_of(session, url, limit):
             time.sleep(pause)
             pause = min(pause * 1.5, 0.2)
         elif "report" in seen:
+            if seen["parked"]:
+                raise Gone(PARKED)
             return json.loads(seen["report"])
         else:
             serve_request(session, seen)
@@ -408,7 +432,8 @@ class Pictures:
         return (most, count), None
 
 
-# Ends when the page is as it is to be drawn, with null, or when it asks for something of its driver, with that.
+# Ends when the page is as it is to be drawn, with null, or when it asks for something of its driver, with that; with `parked` when it is to be
+# drawn with the pointer where no command put it.
 SETTLED = """rendered => new Promise(resolve => {
   const root = document.documentElement;
   const waits = () => root && (root.classList.contains("reftest-wait") || root.classList.contains("test-wait"));
@@ -420,7 +445,7 @@ SETTLED = """rendered => new Promise(resolve => {
     } else if (waits()) {
       setTimeout(look, 20);
     } else {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)));
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.__flint_parked && window.__flint_parked() ? { parked: true } : null)));
     }
   };
   if (root && !rendered) root.dispatchEvent(new Event("TestRendered", { bubbles: true }));

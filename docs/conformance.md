@@ -185,7 +185,8 @@ whose helper is missing runs without it, and may still pass.
 The cases that run at `page`, of the five manifests html-dom.json, css.json, webapi.json, layout-paint.json and forms.json, are `//tests/page:wpt_test`: each is a
 page that `flint run` navigates to in a session of its own, on WPT's own test server. testharness.js reports to its window, which
 `evaluate` reads; what testdriver.js asks for, a click, keys and simple pointer actions, is done with the commands `click`, `key` and
-`type`; pictures are those of `screenshot`. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
+`type`, and a gesture that no command makes is refused; pictures are those of `screenshot`. A first move of the pointer alone is taken only for a
+click elsewhere to come from there, and a page judged before that click fails. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
 addresses alone and no name that resolves to one, and WPT's server is `http://web-platform.test` on loopback: the gate's supervisor
 (`crates/supervisor/src/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
 and nothing else, on loopback.
