@@ -1,0 +1,203 @@
+# API reference
+
+An application starts `flint run --config PATH` and drives it over standard input and output. One process is one session: a browser with one
+page, its history, cookies and storage. Start several processes for several sessions; they share nothing.
+
+What pages may use is in [supported-profile.md](supported-profile.md), and how to run flint safely in [operator-guide.md](operator-guide.md).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `flint --version` | Prints `flint 1.0.0 protocol=1` |
+| `flint --self-test` | Checks the programs and their isolation on this host, without the network. Prints one line of JSON; exits 0 only if every check holds |
+| `flint run --config PATH` | Starts a session with a configuration file |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | The session was closed, by `close` or by the end of standard input |
+| 2 | The arguments or the configuration are invalid |
+| 3 | flint could not start, or the host lacks what isolation needs |
+| 4 | flint could not go on |
+| 128 + n | flint was ended by signal n |
+
+Standard error has diagnostics, one JSON object a line: `{"level","code","message"}`, with `field` for an invalid configuration. None holds a
+path of the host, a cookie or a page's content.
+
+## Configuration
+
+A JSON file of at most 64 KiB. A member that is not listed here is refused.
+
+| Member | Value | Default |
+|---|---|---|
+| `version` | `1` | required |
+| `allowOrigins` | 1 to 64 origins that the session may load from, each exactly `https://host` or `https://host:port`. `http://` is accepted for loopback addresses only | required |
+| `viewport` | `{"width","height"}` in CSS pixels, at most 1920 by 1080 | 1280 by 720 |
+| `timeoutMs` | How long a command may take, 100 to 60000 | 30000 |
+| `maxParallelRequests` | How many requests the page may have open at once, 1 to 8 | 8 |
+| `caBundle` | A PEM file of the certificate authorities to trust in place of the packaged ones, at most 4 MiB. A relative path starts at the configuration's folder | the packaged public authorities |
+
+## The protocol
+
+Each line is one JSON object in UTF-8, at most 16 MiB. flint first writes the ready line. Then send one request, wait for its response, and
+send the next.
+
+```jsonl
+{"event":"ready","version":1,"session":"0123456789abcdef0123456789abcdef"}
+{"id":"1","method":"navigate","params":{"url":"https://127.0.0.1:8443/"}}
+{"id":"1","ok":true,"result":{"url":"https://127.0.0.1:8443/","generation":"1","status":200}}
+{"id":"2","method":"query","params":{"selector":"#"}}
+{"id":"2","ok":false,"error":{"code":"INVALID_SELECTOR","message":"..."}}
+```
+
+- `id` is 1 to 64 letters, digits, hyphens or underscores. Never use one twice in a session.
+- `params` is always there, `{}` if a method takes none.
+- Programs decide by `code`. `message` is for people and may change.
+- A line that is no request gets `INVALID_REQUEST` with `"id":null`, and the next line is read. After a line over 16 MiB flint answers so
+  and closes the session.
+
+The JSON Schemas in `schemas/` are exact: `wire-v1.json` for this protocol, `snapshot-v1.json` for snapshots.
+
+## States
+
+| State | When | What it accepts |
+|---|---|---|
+| Idle | From the start | `info`, `navigate`, `viewport`, `exportState`, `importState`, `close` |
+| Loading | A navigation is under way | Commands wait for it |
+| Ready | There is a document | Every method but `importState` |
+| Failed | The page ended, or a navigation failed | As Idle |
+
+In Idle and Failed, methods that need a document answer `NO_DOCUMENT`, and `back` and `forward` answer `NO_HISTORY`. From Failed, a
+`navigate` goes on in the same session, with its cookies, storage and history.
+
+Each document has a new `generation`. A node handle, `{"generation","nodeId"}`, is good for as long as its document is: after that it is
+`STALE_NODE`.
+
+## Methods
+
+An optional parameter has a question mark.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `info` | | `version`, `protocol`, `session`, `state`, `url`, `generation`, `viewport`; `url` and `generation` are null without a document |
+| `navigate` | `url`, `wait`? (`domcontentloaded` or `load`, the default) | `url`, `generation`, `status` |
+| `back`, `forward`, `reload` | | As `navigate` |
+| `viewport` | `width`, `height` | `width`, `height` |
+| `query` | `selector` | `node`: the first match in document order, or null |
+| `queryAll` | `selector` | `nodes`: every match, at most 1000 |
+| `text` | `node` | `text`: its textContent |
+| `attribute` | `node`, `name` | `value`: a string, or null |
+| `rect` | `node` | `rect`: `x`, `y`, `width`, `height` in the viewport, or null without a box |
+| `click` | `node` | `{}` |
+| `type` | `text` | `{}` |
+| `key` | `key`: `Tab`, `Shift+Tab`, `Enter`, `Escape`, `Backspace`, `Delete`, `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home` or `End` | `{}` |
+| `scroll` | `x`, `y` | `x`, `y`: where the page is then |
+| `evaluate` | `source`, `args`? | `value` |
+| `wait` | `selector`, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
+| `screenshot` | `fullPage`? | `mime` (`image/png`), `width`, `height`, `base64` |
+| `console` | | `entries`: `sequence`, `generation`, `severity`, `message` |
+| `exportState` | | `snapshot` |
+| `importState` | `snapshot` | `{}` |
+| `close` | | `{}`, and flint exits |
+
+**Navigation.** `navigate` follows up to 10 redirects, each checked against `allowOrigins` before it is requested. An HTTP error such as 404
+is a success with that `status`, and its page is loaded. `back` and `forward` load the entry's document again and scroll it to where it was.
+
+**Input.** `click` scrolls the element into view and clicks its center as a user would. It fails with `NOT_INTERACTABLE` if the element
+is hidden, disabled, or covered there. `type` puts text into the field that has the focus, so click the field first. When
+an action makes the page navigate, the answer comes once the new document has loaded.
+
+**`evaluate`** takes a JavaScript function expression, calls it with `args`, and awaits a promise. The value is what `JSON.stringify` would
+write: undefined is null, and a function, a cycle or a number that is not finite is `SERIALIZATION`.
+
+**`wait`** looks again as the document changes. Its `TIMEOUT` leaves the page as it is.
+
+**`console`** has the last 128 messages of the session, errors of scripts and of flint's own limits among them.
+
+## Errors
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `INVALID_REQUEST` | The request does not fit the protocol. Nothing changed | Mend the request |
+| `DUPLICATE_ID` | The id was used among the last 1024 requests. Nothing changed | Use a new id |
+| `UNSUPPORTED` | The document is not UTF-8 HTML or text, or has a security policy that flint does not implement | |
+| `POLICY_DENIED` | The origin is not allowed, or its name resolves to a private address. Nothing was sent | Check `allowOrigins` |
+| `TLS_ERROR` | The certificate or the TLS connection was refused | Check `caBundle` |
+| `NETWORK_ERROR` | The connection or the response failed | Navigate again if that is safe |
+| `TIMEOUT` | The command did not end in time | See below |
+| `RESOURCE_LIMIT` | A limit was reached | See [Limits](#limits) |
+| `NO_DOCUMENT` | There is no page | Navigate |
+| `NO_HISTORY` | There is no entry that way | |
+| `INVALID_SELECTOR` | The selector does not parse | |
+| `STALE_NODE` | The node's document is gone, or the node is | Query again |
+| `NOT_INTERACTABLE` | A user could not click the element, or no field takes the text | |
+| `JS_EXCEPTION` | The evaluated function threw. The message says what | |
+| `SERIALIZATION` | The value has no JSON | |
+| `PROCESS_CRASH` | A process of the session ended unexpectedly | Navigate again; report it |
+| `INTERNAL` | A defect in flint | Report it |
+
+**After an error the page may be gone.** `TIMEOUT` of anything but `wait`, `PROCESS_CRASH`, a failed navigation, and a `RESOURCE_LIMIT` that ends
+the page leave the session Failed; `info` tells. The session goes on with the next `navigate`.
+
+**flint never repeats a request by itself.** A command that failed may have had effects at a server. Send it again only if that is safe.
+
+## Limits
+
+flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the state Failed.
+
+| Limit | Value | Past it |
+|---|---|---|
+| Memory of all the session's processes | 512 MiB | Ends the page |
+| DOM nodes of a document | 100,000 | Ends the page |
+| DOM depth | 256 | Ends the page |
+| Style sheets that apply | 100 | Ends the page |
+| CSS rules | 100,000, with 2,000,000 declarations and parts of their values | Ends the page |
+| JavaScript heap | 128 MiB | Ends the page |
+| Scripts and modules together | 16 MiB | Ends the page |
+| Steps of one task | 10,000,000 | Stops the task, and says so in the console; ends the page if a command waits for it |
+| Nested calls | 1024 | The script gets a RangeError |
+| Pending timers | 256 | The script gets a QuotaExceededError |
+| Requests of a document | 512 | The request fails, and the console says so |
+| Requests at once | 8, or `maxParallelRequests` | The request waits |
+| A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT`. A resource fails |
+| All resources of a document, decoded, with the pixels of pictures | 64 MiB | The resource fails, and the console says so |
+| Headers of a response | 64 KiB | As for a resource |
+| A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
+| Memory cache | 16 MiB | Older entries go |
+| `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all | The script gets a QuotaExceededError |
+| Cookies | 300, of 4096 bytes each | The cookie is not kept, and the console says so |
+| Redirects of a navigation | 10 | `NETWORK_ERROR` |
+| History entries | 100 | The oldest goes |
+| Matches of `queryAll` | 1000 | `RESOURCE_LIMIT`; the page stays |
+| Screenshot | 1920 by 4096 pixels, and 11 MiB of PNG | `RESOURCE_LIMIT`; the page stays |
+| A line of text from right to left | 262,144 characters | `RESOURCE_LIMIT` for what needs the layout; the page stays |
+| Request line | 16 MiB | The session closes |
+| `url` | 8192 bytes | `INVALID_REQUEST` |
+| `selector`, `name` | 4096 bytes | `INVALID_REQUEST` |
+| `text` of `type` | 65,536 bytes | `INVALID_REQUEST` |
+| `source`; `args` | 262,144 bytes; 1 MiB | `INVALID_REQUEST` |
+| Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
+| Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
+
+**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code on 2026-12-24, as a
+guide and not a promise:
+
+| Page | Memory of the session |
+|---|---|
+| 5,000 short `div` elements, shown | 183 MiB |
+| 10,000 shown | 285 MiB |
+| 20,000 shown | over the limit |
+| 99,800 nodes that are not displayed | 411 MiB |
+| 100,000 CSS rules that are alike, 18 declarations each | 370 MiB |
+| 100,000 CSS rules that all differ, 5 declarations each | over the limit |
+
+What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the 16 MiB of scripts.
+
+## Snapshots
+
+`exportState` gives the session's cookies and `localStorage` as JSON, and `importState` puts them into another session, in Idle or Failed.
+An import is whole or not at all: cookies or origins that the configuration does not allow make it `INVALID_REQUEST`.
+
+**A snapshot holds secrets.** It has every cookie, those that scripts cannot see too, and whoever has it can act as the signed-in user. flint
+does not encrypt it, writes it nowhere, and logs none of it. Keep it as you would keep a password. It leaves out `sessionStorage`,
+history, pages and the memory cache.

@@ -47,6 +47,9 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | Document | What it holds |
 |---|---|
 | [docs/specification.md](docs/specification.md) | What Flint is to be: features, protocol, limits, security and acceptance |
+| [docs/api-reference.md](docs/api-reference.md) | Every command, method, error and limit, for an application that drives Flint |
+| [docs/operator-guide.md](docs/operator-guide.md) | Installing Flint, isolation, origins, certificates, recovery, updates |
+| [docs/supported-profile.md](docs/supported-profile.md) | What pages may use |
 | [docs/interfaces.md](docs/interfaces.md) | The processes, their protocols and the crates' interfaces |
 | [docs/trust-register.md](docs/trust-register.md) | What the proofs cover, and what they trust |
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |
