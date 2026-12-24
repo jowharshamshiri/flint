@@ -2,7 +2,9 @@
 # The actions of bazel/native.bzl, each with the pinned C toolchain (deps.lock: c-toolchain), whose programs are in
 # BIN under the prefix TARGET:
 #
-#   native.sh binary BIN TARGET OUT FLAG...          compiles and links OUT statically with FLAG..., then checks it
+#   native.sh objects BIN TARGET FOLDER FLAG... -- SOURCE...
+#                                                    compiles each SOURCE with FLAG... to an object in FOLDER
+#   native.sh binary BIN TARGET OUT FOLDER FLAG...   links OUT statically from FOLDER's objects with FLAG..., then checks it
 #   native.sh libraries BIN TARGET SCRIPT PREFIX ARCHIVE...
 #                                                    runs a libraries build script with the toolchain first in PATH
 #   native.sh check BIN TARGET PROGRAM               refuses PROGRAM unless the toolchain alone built it, statically
@@ -45,7 +47,7 @@ check() {
     fail "$program holds code that another compiler or C library built, not the pinned toolchain ($expected): $(paste -sd ';' <<< "$stranger")"
 }
 
-[ $# -ge 3 ] || fail "usage: native.sh binary|libraries|check BIN TARGET ..."
+[ $# -ge 3 ] || fail "usage: native.sh objects|binary|libraries|check BIN TARGET ..."
 # The toolchain runs from the real folder that its gcc is in, not from Bazel's sandbox, whose folders hold links to
 # its files: GCC finds its sysroot from where it runs, and ld follows the paths in glibc's linker scripts (libc.so,
 # libm.a) in that sysroot only if the script's real path lies inside the sysroot's.
@@ -57,10 +59,27 @@ gcc=$bin/$target-gcc readelf=$bin/$target-readelf
 [ -x "$gcc" ] && [ -x "$readelf" ] || fail "$bin holds no $target-gcc and $target-readelf"
 
 case $action in
-  binary)
+  objects)
+    # native.sh objects BIN TARGET OUT_FOLDER FLAG... -- SOURCE...
     out=$1
     shift
-    "$gcc" -static "$@" -o "$out"
+    flags=()
+    while [ "$1" != -- ]; do
+      flags+=("$1")
+      shift
+    done
+    shift
+    mkdir -p "$out"
+    for source; do
+      object=$out/$(basename "$source" .c).o
+      [ ! -e "$object" ] || fail "two sources are named $(basename "$source")"
+      "$gcc" "${flags[@]}" -c "$source" -o "$object"
+    done
+    ;;
+  binary)
+    out=$1 objects=$2
+    shift 2
+    "$gcc" -static "$objects"/*.o "$@" -o "$out"
     check "$out"
     ;;
   libraries)

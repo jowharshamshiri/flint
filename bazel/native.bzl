@@ -57,6 +57,16 @@ native_libraries = rule(
     }),
 )
 
+NativeInfo = provider(
+    doc = "What a native program is linked from, which the release ships so that it can be linked again.",
+    fields = {
+        "objects": "the folder of its objects",
+        "libraries": "its native_libraries prefix, or None",
+        "archives": "the archives of the prefix's lib folder that it is linked with, in order",
+        "linkopts": "the flags after them",
+    },
+)
+
 def _binary_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name)
     inputs = list(ctx.files.srcs)
@@ -70,17 +80,29 @@ def _binary_impl(ctx):
     elif ctx.attr.archives or ctx.attr.includes:
         fail("archives or includes are named, but no libraries prefix holds them")
     sources = [f.path for f in ctx.files.srcs if f.extension == "c"]
+    objects = ctx.actions.declare_directory(ctx.label.name + ".objects")
     ctx.actions.run(
-        outputs = [out],
+        outputs = [objects],
         inputs = depset(inputs, transitive = [ctx.attr._toolchain.files]),
         executable = ctx.executable._native,
-        arguments = ["binary", ctx.file._gcc.dirname, TARGET, out.path] + ctx.attr.copts + includes + sources +
-                    archives + ctx.attr.linkopts,
+        arguments = ["objects", ctx.file._gcc.dirname, TARGET, objects.path] + ctx.attr.copts + includes + ["--"] + sources,
+        env = _ENV,
+        mnemonic = "NativeObjects",
+        progress_message = "Compiling %{label} with the pinned C toolchain",
+    )
+    ctx.actions.run(
+        outputs = [out],
+        inputs = depset([objects] + ([ctx.file.libraries] if ctx.file.libraries else []), transitive = [ctx.attr._toolchain.files]),
+        executable = ctx.executable._native,
+        arguments = ["binary", ctx.file._gcc.dirname, TARGET, out.path, objects.path] + archives + ctx.attr.linkopts,
         env = _ENV,
         mnemonic = "NativeBinary",
-        progress_message = "Building %{label} with the pinned C toolchain",
+        progress_message = "Linking %{label} with the pinned C toolchain",
     )
-    return [DefaultInfo(files = depset([out]), executable = out)]
+    return [
+        DefaultInfo(files = depset([out]), executable = out),
+        NativeInfo(objects = objects, libraries = ctx.file.libraries, archives = ctx.attr.archives, linkopts = ctx.attr.linkopts),
+    ]
 
 native_binary = rule(
     implementation = _binary_impl,

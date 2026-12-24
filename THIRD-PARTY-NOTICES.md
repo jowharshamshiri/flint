@@ -184,6 +184,7 @@ records its licence there.
 | `fribidi` | library | LGPL-2.1-or-later |
 | `brotli` | library | MIT |
 | `woff2` | library | MIT |
+| `glibc` | library | LGPL-2.1-or-later |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |

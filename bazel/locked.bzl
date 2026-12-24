@@ -365,6 +365,7 @@ def _locked_impl(mctx):
         "fribidi",
         "brotli",
         "woff2",
+        "glibc",
     ]:
         entry = _entry(lock, name)
         http_file(name = name, urls = [entry["url"]], sha256 = entry["sha256"], downloaded_file_path = "downloaded")
