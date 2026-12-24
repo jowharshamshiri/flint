@@ -154,31 +154,36 @@ fn keep(t: &Tree, list: &[BoxId], fit: Fit) -> Vec<BoxId> {
 /// boxes"), whatever white-space says: between two siblings that are table-non-root boxes, and, in a tabular
 /// container (`tabular`), as its first or last child whose sibling there, if it has one, is a table-non-root box.
 fn drop_table_space(t: &Tree, list: &[BoxId], tabular: bool) -> Vec<BoxId> {
+    let is_text = |k: BoxId| matches!(t.get(k), Some(b) if matches!(&b.content, Content::Text(s) if all_space(s)));
+    // Beside blocks, a run of it is in an anonymous block already.
+    let is_space = |k: BoxId| is_text(k) || matches!(t.get(k), Some(b) if matches!(b.content, Content::Anonymous) && b.children.len() > 0 && b.children.iter().all(|&c| is_text(c)));
     let mut out: Vec<BoxId> = Vec::new();
     let mut i = 0;
     while i < list.len() {
-        let k = list[i];
-        let space = match t.get(k) {
-            Some(b) => match &b.content {
-                Content::Text(s) => all_space(s),
-                _ => false,
-            },
-            None => false,
-        };
-        let prev = i > 0 && table_non_root(t.display(list[i - 1]));
-        let next = i + 1 < list.len() && table_non_root(t.display(list[i + 1]));
-        let first = i == 0 && (i + 1 >= list.len() || next);
-        let last = i + 1 >= list.len() && (i == 0 || prev);
-        if !(space && (prev && next || tabular && (first || last))) {
-            out.push(k);
+        // Texts beside each other are one run: script may have taken away what was between them.
+        let mut end = i;
+        while end < list.len() && is_space(list[end]) {
+            end += 1;
         }
-        i += 1;
+        if end == i {
+            out.push(list[i]);
+            i += 1;
+            continue;
+        }
+        let prev = i > 0 && table_non_root(t.display(list[i - 1]));
+        let next = end < list.len() && table_non_root(t.display(list[end]));
+        let first = i == 0 && (end >= list.len() || next);
+        let last = end >= list.len() && (i == 0 || prev);
+        if !(prev && next || tabular && (first || last)) {
+            out.extend_from_slice(&list[i..end]);
+        }
+        i = end;
     }
     out
 }
 
 /// Whether a box of display `d` is a table-non-root box (CSS Tables 3): a proper table child or a table cell.
-fn table_non_root(d: Display) -> bool {
+pub fn table_non_root(d: Display) -> bool {
     match d {
         Display::TableCell => true,
         _ => proper_table_child(d),
@@ -404,11 +409,16 @@ fn grid(t: &Tree, table: BoxId) -> Grid {
     end_group(t, &mut g, &mut taken, &mut growing, &mut height, table);
     // Columns past the last a cell occupies exist only for a <col> of a fixed, positive width in the separated border
     // model; others, with no cell, are dropped with their spacing, as browsers lay them out.
+    // In fixed mode every column is preserved (CSS Tables 3 §3.2).
+    let fixed = match t.get(table) {
+        Some(b) => in_fixed_mode(&b.style),
+        None => false,
+    };
     let separated = match t.get(table) {
         Some(b) => !b.style.border_collapse,
         None => false,
     };
-    let mut kept = 0;
+    let mut kept = if fixed { g.column_boxes.len() } else { 0 };
     if separated {
         for (i, column) in g.column_boxes.iter().enumerate() {
             if let Some(cb) = *column {
@@ -423,14 +433,14 @@ fn grid(t: &Tree, table: BoxId) -> Grid {
         }
     }
     g.columns = geom::max_usize(g.columns, kept);
+    // A table without rows is empty, whatever columns it names (CSS Tables 3, the table layout algorithm).
+    if g.rows.len() == 0 {
+        g.columns = 0;
+    }
     g.column_boxes.truncate(g.columns);
     while g.column_boxes.len() < g.columns {
         g.column_boxes.push(None);
     }
-    let fixed = match t.get(table) {
-        Some(b) => b.style.table_layout_fixed && !b.style.width.is_auto(),
-        None => false,
-    };
     merge_tracks(&mut g, !fixed);
     g
 }
@@ -635,6 +645,11 @@ fn take(taken: &mut Vec<Vec<bool>>, r: usize, c: usize) {
 }
 
 /// Spacing between cells: `border-spacing` in the separated model, none when borders collapse.
+/// Whether a table is laid out in fixed mode (CSS Tables 3 §3.1.1): not where its width is `auto` or `max-content`.
+pub fn in_fixed_mode(s: &BoxStyle) -> bool {
+    s.table_layout_fixed && !s.width.is_auto() && !matches!(&s.width, Len::Intrinsic(k) if css::text::is(k, b"max-content"))
+}
+
 fn spacing(s: &crate::style::BoxStyle) -> (i32, i32) {
     if s.border_collapse { (0, 0) } else { s.border_spacing }
 }
@@ -665,6 +680,19 @@ fn column_width(s: &BoxStyle) -> Option<i32> {
     Some(geom::max(limited, min_width))
 }
 
+/// The box that gives column `c` its width: its column box, or that box's group where it has none of its own (CSS Tables 3 §4.1.2).
+fn column_sizer<F: Fonts + Drop>(ctx: &Ctx<F>, g: &Grid, c: usize) -> Option<BoxId> {
+    let own = (*g.column_boxes.get(c)?)?;
+    let s = ctx.style(own);
+    if !s.width.is_auto() || !s.min_width.is_auto() {
+        return Some(own);
+    }
+    match ctx.tree.parent_of(own) {
+        Some(p) if matches!(ctx.style(p).display, Display::TableColumnGroup) => Some(p),
+        _ => Some(own),
+    }
+}
+
 fn column_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, depth: usize) -> (Vec<i32>, Vec<i32>) {
     let mut min: Vec<i32> = Vec::new();
     let mut max: Vec<i32> = Vec::new();
@@ -674,37 +702,54 @@ fn column_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, dept
     // Column boxes with widths.
     let mut c = 0;
     while c < g.columns {
-        if let Some(Some(cb)) = g.column_boxes.get(c) {
-            if let Some(w) = column_width(ctx.style(*cb)) {
+        if let Some(cb) = column_sizer(ctx, g, c) {
+            if let Some(w) = column_width(ctx.style(cb)) {
                 geom::raise(&mut min, c, w);
                 geom::raise(&mut max, c, w);
             }
         }
         c += 1;
     }
-    let mut pass: usize = 0;
-    while pass < 2 {
+    let fixed = in_fixed_mode(ctx.style(table));
+    let (constrained, _) = column_kinds(ctx, g);
+    // The cells of each span, those of fewer columns first; in fixed mode, of the first row alone.
+    let mut spans: Vec<usize> = g.slots.iter().map(|slot| slot.cols).collect();
+    spans.sort();
+    spans.dedup();
+    for span in spans {
+        // What the cells of fewer columns came to, which each of these adds to by itself.
+        let (min_before, max_before) = (min.clone(), max.clone());
         for slot in g.slots.iter() {
-            if (pass == 0) != (slot.cols == 1) {
+            if slot.cols != span || fixed && slot.row > 0 {
                 continue;
             }
-            let (cmin, cmax) = cell_widths(ctx, slot.cell, depth);
-            if slot.cols == 1 {
+            let is_constrained = span == 1 && is_set(&constrained, slot.col);
+            let (cmin, cmax) = cell_widths(ctx, slot.cell, is_constrained, fixed, depth);
+            if span == 1 {
                 geom::raise(&mut min, slot.col, cmin);
                 geom::raise(&mut max, slot.col, cmax);
                 continue;
             }
-            // Spread what the spanned columns lack, in proportion to their max widths (or equally).
-            let gaps = geom::count(slot.cols).saturating_sub(1).saturating_mul(hs as i64);
-            let end = geom::min_usize(slot.col.saturating_add(slot.cols), g.columns);
-            let a = geom::min_usize(slot.col, end);
-            let need_min = (cmin as i64).saturating_sub(gaps).saturating_sub(geom::sum_range(&min, a, end));
-            let need_max = (cmax as i64).saturating_sub(gaps).saturating_sub(geom::sum_range(&max, a, end));
-            let weights = max.clone();
-            spread(&mut min, a, end, need_min, &weights);
-            spread(&mut max, a, end, need_max, &weights);
+            let gaps = geom::count(span).saturating_sub(1).saturating_mul(hs as i64);
+            let end = geom::min_usize(slot.col.saturating_add(span), g.columns);
+            let start = geom::min_usize(slot.col, end);
+            let (base_min, base_max) = (geom::sum_range(&min_before, start, end), geom::sum_range(&max_before, start, end));
+            // The minimum grows first by the room between the columns' own minimums and maximums, and past them by their maximums.
+            let room: Vec<i32> = min_before.iter().zip(max_before.iter()).map(|(lo, hi)| geom::max(geom::sub(*hi, *lo), 0)).collect();
+            let need_min = (cmin as i64).saturating_sub(gaps);
+            let mut wider = min_before.clone();
+            let inner = need_min.saturating_sub(base_min).min(base_max.saturating_sub(base_min));
+            if base_max > base_min {
+                spread(&mut wider, start, end, inner, &room);
+            }
+            spread(&mut wider, start, end, need_min.saturating_sub(base_max.max(base_min)), &max_before);
+            let mut widest = max_before.clone();
+            spread(&mut widest, start, end, (cmax as i64).saturating_sub(gaps).saturating_sub(base_max), &max_before);
+            for c in start..end {
+                geom::raise(&mut min, c, geom::at(&wider, c));
+                geom::raise(&mut max, c, geom::at(&widest, c));
+            }
         }
-        pass += 1;
     }
     let mut k = 0;
     while k < g.columns {
@@ -742,26 +787,29 @@ fn spread(v: &mut Vec<i32>, a: usize, b: usize, need: i64, weights: &[i32]) {
     }
 }
 
-/// A cell's min-content and max-content border-box widths: a fixed specified width is its max-content width
-/// unless its min-content is wider.
-fn cell_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, cell: BoxId, depth: usize) -> (i32, i32) {
+/// A cell's outer min-content and max-content widths (CSS Tables 3 §4.1), in a column that is constrained, or not. In fixed mode its content
+/// counts for nothing, and its width for both.
+fn cell_widths<F: Fonts + Drop>(ctx: &mut Ctx<F>, cell: BoxId, constrained: bool, fixed: bool, depth: usize) -> (i32, i32) {
     if depth >= MAX_DEPTH {
         return (0, 0);
     }
     let s = ctx.style(cell).clone();
     let (_, b, p) = ctx.edges(cell, 0);
     let frame = geom::add(geom::add(geom::add(b[LEFT], b[RIGHT]), p[LEFT]), p[RIGHT]);
-    let (cmin, cmax) = intrinsic::widths(ctx, cell, depth + 1);
-    // Its outer min-content width is its min-content, which its width does not raise; in a column a length width
-    // constrains, its outer max-content width is that width, or its min-content if wider (CSS Tables 3, outer
-    // min-content and max-content widths).
-    let min = geom::add(cmin, frame);
-    let mut max = geom::add(cmax, frame);
-    if let Len::Fixed(w) = s.width {
-        let bw = if s.border_box_sizing { w } else { geom::add(w, frame) };
-        max = geom::max(min, bw);
-    }
-    (min, geom::max(min, max))
+    let own = |l: &Len| match l {
+        Len::Fixed(v) => Some(geom::max(if s.border_box_sizing { geom::sub(*v, frame) } else { *v }, 0)),
+        _ => None,
+    };
+    let width = own(&s.width);
+    let least = own(&s.min_width).unwrap_or(0);
+    let (cmin, cmax) = if fixed { (width.unwrap_or(0), width.unwrap_or(0)) } else { intrinsic::widths(ctx, cell, depth + 1) };
+    let min = geom::max(least, cmin);
+    let most = match (constrained, width) {
+        (_, Some(w)) => w,
+        (true, None) => 0,
+        (false, None) => own(&s.max_width).map_or(cmax, |m| geom::min(m, cmax)),
+    };
+    (geom::add(min, frame), geom::add(geom::max(min, most), frame))
 }
 
 /// The min-content and max-content widths of a table's content box: its columns' and the spacing between them.
@@ -777,9 +825,12 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, depth: usize) 
     let sum_max = gaps.saturating_add(geom::sum(&max));
     // Captions are as wide as the table at least.
     let mut cap_min: i32 = 0;
+    let (_, tb, tp) = ctx.edges(table, 0);
+    let frame = geom::add(geom::add(geom::add(tb[LEFT], tb[RIGHT]), tp[LEFT]), tp[RIGHT]);
     for &c in g.captions.iter() {
+        // A caption is as wide as the table's border box.
         let (cm, _) = intrinsic::outer(ctx, c, depth + 1);
-        cap_min = geom::max(cap_min, cm);
+        cap_min = geom::max(cap_min, geom::sub(cm, frame));
     }
     let min = geom::max(geom::clamp(sum_min), cap_min);
     (min, geom::max(min, geom::clamp(sum_max)))
@@ -792,7 +843,7 @@ fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: 
     let gaps = if g.columns > 0 { geom::count(g.columns).saturating_add(1).saturating_mul(hs as i64) } else { 0 };
     let avail = geom::max(geom::clamp((width as i64).saturating_sub(gaps)), 0);
     let mut out: Vec<i32> = Vec::new();
-    if s.table_layout_fixed && !s.width.is_auto() {
+    if in_fixed_mode(&s) {
         // Fixed layout (CSS 2 §17.5.2.1, CSS Tables 3 "Changes to width distribution in fixed mode"): column boxes,
         // then the first row's cells; percentages are of the assignable width, a cell's without its border and
         // padding, and scale down to fit it; the rest share what is left.
@@ -807,8 +858,8 @@ fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: 
         length_part.resize(g.columns, 0);
         let mut c = 0;
         while c < g.columns {
-            if let Some(Some(cb)) = g.column_boxes.get(c) {
-                let w = ctx.style(*cb).width.clone();
+            if let Some(cb) = column_sizer(ctx, g, c) {
+                let w = ctx.style(cb).width.clone();
                 set_fixed(&mut fixed, &mut percent, c, &w, a);
             }
             c += 1;
@@ -846,7 +897,10 @@ fn distribute<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, g: &Grid, width: 
                                 k += 1;
                                 continue;
                             }
-                            (_, Some(w)) => Len::Fixed(geom::clamp(geom::muldiv(geom::add(w, extra) as i64, 1, cols))),
+                            (_, Some(w)) => {
+                                let gaps = cols.saturating_sub(1).saturating_mul(hs as i64);
+                                Len::Fixed(geom::clamp(geom::muldiv((geom::add(w, extra) as i64).saturating_sub(gaps).max(0), 1, cols)))
+                            }
                             _ => Len::Auto,
                         },
                     };
@@ -1112,8 +1166,8 @@ fn percentages<F: Fonts + Drop>(ctx: &Ctx<F>, g: &Grid) -> Vec<i64> {
     pct.resize(g.columns, 0);
     let mut c = 0;
     while c < g.columns {
-        if let Some(Some(cb)) = g.column_boxes.get(c) {
-            let p = percentage_contribution(ctx.style(*cb));
+        if let Some(cb) = column_sizer(ctx, g, c) {
+            let p = percentage_contribution(ctx.style(cb));
             if let Some(v) = pct.get_mut(c) {
                 *v = geom::max_i64(*v, p);
             }
@@ -1190,8 +1244,8 @@ fn column_kinds<F: Fonts + Drop>(ctx: &Ctx<F>, g: &Grid) -> (Vec<bool>, Vec<bool
     originating.resize(g.columns, false);
     let mut c = 0;
     while c < g.columns {
-        if let Some(Some(cb)) = g.column_boxes.get(c) {
-            if let Len::Fixed(_) = ctx.style(*cb).width {
+        if let Some(cb) = column_sizer(ctx, g, c) {
+            if let Len::Fixed(_) = ctx.style(cb).width {
                 if let Some(v) = constrained.get_mut(c) {
                     *v = true;
                 }
@@ -1277,7 +1331,8 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
     // Per row, the lowest content-box bottom of its baseline-aligned cells with no line or row in them.
     let mut bottoms: Vec<i32> = Vec::new();
     bottoms.resize(nrows, i32::MIN);
-    for (r, &row) in g.rows.iter().enumerate() {
+    // A table without columns is empty: its rows have no height (CSS Tables 3 §3).
+    for (r, &row) in g.rows.iter().enumerate().filter(|_| g.columns > 0) {
         if let Some(rb) = row {
             if let Some(h) = ctx.style(rb).height.resolve(None) {
                 geom::raise(&mut heights, r, h);
@@ -1343,55 +1398,31 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
             }
         }
     }
-    // Cells spanning rows: the last spanned row grows if the rows are too short.
-    for (i, slot) in g.slots.iter().enumerate() {
-        if slot.rows > 1 {
+    // Cells spanning rows, those of fewer rows first: rows that are too short grow by their heights, as columns do (CSS Tables 3 §4.4).
+    let mut spans: Vec<usize> = g.slots.iter().map(|slot| slot.rows).filter(|rows| *rows > 1).collect();
+    spans.sort();
+    spans.dedup();
+    for span in spans {
+        let before = heights.clone();
+        for (i, slot) in g.slots.iter().enumerate() {
             let end = geom::min_usize(slot.row.saturating_add(slot.rows), nrows);
-            if end > slot.row {
-                let gaps = geom::count(end - slot.row - 1).saturating_mul(vs as i64);
-                let total = geom::sum_range(&heights, slot.row, end).saturating_add(gaps);
-                let need = (geom::at(&cell_heights, i) as i64).saturating_sub(total);
-                if need > 0 {
-                    geom::grow(&mut heights, end - 1, need);
-                }
+            if slot.rows != span || end <= slot.row {
+                continue;
+            }
+            let gaps = geom::count(end - slot.row - 1).saturating_mul(vs as i64);
+            let need = (geom::at(&cell_heights, i) as i64).saturating_sub(geom::sum_range(&before, slot.row, end)).saturating_sub(gaps);
+            let mut taller = before.clone();
+            spread(&mut taller, slot.row, end, need, &before);
+            for r in slot.row..end {
+                geom::raise(&mut heights, r, geom::at(&taller, r));
             }
         }
-    }
-    // A row with visibility: collapse, or in a collapsed row group, is removed with the spacing after it (CSS 2
-    // §17.5.5): it is 0px tall, and the cells spanning it lose its room.
-    let mut collapsed: Vec<bool> = Vec::new();
-    collapsed.resize(nrows, false);
-    // The rows' heights before any collapse, which a cell spanning a collapsed row aligns its content in.
-    let uncollapsed = heights.clone();
-    let mut shown: usize = 0;
-    let mut gr = 0;
-    while gr < nrows {
-        let mut gone = match g.rows.get(gr) {
-            Some(&Some(row)) => is_collapsed(ctx.style(row)),
-            _ => false,
-        };
-        if let Some(&group) = g.groups.get(gr) {
-            if group != table && is_collapsed(ctx.style(group)) {
-                gone = true;
-            }
-        }
-        if gone {
-            if let Some(c) = collapsed.get_mut(gr) {
-                *c = true;
-            }
-            if let Some(h) = heights.get_mut(gr) {
-                *h = 0;
-            }
-        } else {
-            shown = shown.saturating_add(1);
-        }
-        gr += 1;
     }
     // A table with a definite height taller than its rows gives the rest to its auto-height rows, those no row,
     // row group or cell height sizes, in equal parts; with none, to every row so (CSS Tables 3, height
     // distribution).
-    if let Some(th) = cb.height {
-        let gaps = geom::count(shown).saturating_add(1).saturating_mul(vs as i64);
+    if let Some(th) = cb.height.filter(|_| g.columns > 0) {
+        let gaps = geom::count(nrows).saturating_add(1).saturating_mul(vs as i64);
         let total = geom::sum(&heights).saturating_add(gaps);
         let extra = (th as i64).saturating_sub(total);
         if extra > 0 && nrows > 0 {
@@ -1426,17 +1457,42 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
                 weights = Vec::new();
                 weights.resize(nrows, 1);
             }
-            let mut k = 0;
-            while k < nrows {
-                if is_set(&collapsed, k) {
-                    if let Some(w) = weights.get_mut(k) {
-                        *w = 0;
-                    }
-                }
-                k += 1;
-            }
             grow_by(&mut heights, &weights, extra);
         }
+    }
+    // A row with visibility: collapse, or in a collapsed row group, is removed with the spacing after it (CSS 2
+    // §17.5.5): it is 0px tall, and the cells spanning it lose its room.
+    let mut collapsed: Vec<bool> = Vec::new();
+    collapsed.resize(nrows, false);
+    // The rows' heights before any collapse, which a cell spanning a collapsed row aligns its content in.
+    let uncollapsed = heights.clone();
+    // What the table is shorter by, of the height that it was given.
+    let mut shorter = 0;
+    let mut gr = 0;
+    while gr < nrows {
+        let mut gone = match g.rows.get(gr) {
+            Some(&Some(row)) => is_collapsed(ctx.style(row)),
+            _ => false,
+        };
+        if let Some(&group) = g.groups.get(gr) {
+            if group != table && is_collapsed(ctx.style(group)) {
+                gone = true;
+            }
+        }
+        if gone {
+            if let Some(c) = collapsed.get_mut(gr) {
+                *c = true;
+            }
+            if let Some(h) = heights.get_mut(gr) {
+                shorter = geom::add(shorter, geom::add(*h, vs));
+                *h = 0;
+            }
+        }
+        gr += 1;
+    }
+    ctx.shortened.retain(|(of, _)| *of != table);
+    if shorter > 0 && cb.height.is_some() {
+        ctx.shortened.push((table, shorter));
     }
     let mut row_y: Vec<i32> = Vec::new();
     let mut ry = if nrows > 0 { geom::add(cursor, vs) } else { cursor };
@@ -1472,7 +1528,8 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
             if grp != table {
                 if let Some(gg) = ctx.geometry_mut(grp) {
                     if gg.placed {
-                        gg.border_box = crate::block::union(&gg.border_box, &gm.border_box);
+                        // A row without height counts too.
+                        gg.border_box = Rect { y0: geom::min(gg.border_box.y0, gm.border_box.y0), y1: geom::max(gg.border_box.y1, gm.border_box.y1), ..gg.border_box };
                     } else {
                         *gg = gm;
                     }
@@ -1525,6 +1582,34 @@ pub fn layout<F: Fonts + Drop>(ctx: &mut Ctx<F>, table: BoxId, cb: &Cb, y: i32, 
                 gc.overflow = gc.border_box;
             }
         }
+    }
+    // A group with columns of its own is around them.
+    for &group in ctx.tree.children_of(table).iter() {
+        if !matches!(ctx.style(group).display, Display::TableColumnGroup) {
+            continue;
+        }
+        let around = ctx.tree.children_of(group).iter().filter_map(|&k| ctx.geometry(k)).filter(|own| own.placed).map(|own| own.border_box).reduce(|all, own| crate::block::union(&all, &own));
+        if let (Some(rect), Some(gg)) = (around, ctx.geometry_mut(group)) {
+            gg.border_box = rect;
+            gg.overflow = rect;
+            gg.placed = true;
+        }
+    }
+    // Row groups without rows are where the next row is.
+    let mut next = if nrows > 0 { geom::add(grid_top, vs) } else { grid_top };
+    for &group in visual_order(ctx.tree, table).iter() {
+        if !matches!(ctx.style(group).display, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) {
+            continue;
+        }
+        let Some(gg) = ctx.geometry_mut(group) else { continue };
+        if gg.placed {
+            next = geom::add(gg.border_box.y1, vs);
+            continue;
+        }
+        gg.placed = true;
+        let at = if s.rtl { geom::sub(grid_right, hs) } else { geom::add(grid_left, hs) };
+        gg.border_box = Rect { x0: at, y0: next, x1: at, y1: next };
+        gg.overflow = gg.border_box;
     }
     // Once the rows are sized, a cell whose height counts as specified, its own a length or its table's a length or
     // a percentage, lays out again children whose percentage heights depend on it, against its used height (CSS
