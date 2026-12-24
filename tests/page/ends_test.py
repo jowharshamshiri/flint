@@ -176,41 +176,73 @@ def network_dies(runtimes, origin):
         session.end()
 
 
+class Driver:
+    """Says what each network helper of a runtime that breaks does as it starts, one after another: "goes", "hangs" or "ends"."""
+
+    def __init__(self, folder, ca, starts):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.asked, self.starts = [], starts
+        self.bundle = os.path.join(folder, "ca.pem")
+        with open(ca, encoding="utf-8") as given, open(self.bundle, "w", encoding="utf-8") as out:
+            out.write(f"driver={self.server.getsockname()[1]}\n" + given.read())
+        threading.Thread(target=self.drive, daemon=True).start()
+
+    def drive(self):
+        for start in self.starts:
+            connection = self.server.accept()[0]
+            self.asked.append(connection)
+            if start == "goes":
+                connection.sendall(b"g")
+            elif start == "ends":
+                connection.close()
+
+    def end(self):
+        for connection in self.asked + [self.server]:
+            connection.close()
+
+
 def restart_hangs(runtimes, origin):
     """The network helper dies during a command, and the next one hangs as it starts: the command ends by its time + 250 ms all the same,
-    and then flint, which cannot go on without one."""
+    and the next navigation has a helper that starts. One that ends as it starts ends flint."""
     limit = 1000
-    for what, act in [("an evaluate", lambda s: s.run("() => fetch('/hang').then(r => r.status, e => e.name)")),
-                      ("a wait", lambda s: (s.run("() => { fetch('/hang').catch(() => {}); }"), s.flint.ask("wait", selector="#never", state="attached"))[1]),
-                      ("a navigation", lambda s: s.go("/broken"))]:
-        driver = socket.create_server(("127.0.0.1", 0))
+
+    def timed(act, session):
+        began = time.monotonic()
+        return act(session), round((time.monotonic() - began) * 1000)
+
+    for what, starts, act in [
+        ("an evaluate", ["goes", "hangs", "goes"], lambda s: s.run("() => fetch('/hang').then(r => r.status, e => e.name)")),
+        ("a wait", ["goes", "hangs", "hangs", "goes"],
+         lambda s: (s.run("() => { fetch('/hang').catch(() => {}); }"), s.flint.ask("wait", selector="#never", state="attached"))[1]),
+        ("a navigation", ["goes", "hangs", "goes"], lambda s: s.go("/broken")),
+        ("an evaluate", ["goes", "ends"], lambda s: s.run("() => fetch('/hang').then(r => r.status, e => e.name)")),
+    ]:
         with tempfile.TemporaryDirectory() as folder:
-            bundle = os.path.join(folder, "ca.pem")
-            with open(runtimes.ca, encoding="utf-8") as given, open(bundle, "w", encoding="utf-8") as out:
-                out.write(f"driver={driver.getsockname()[1]}\n" + given.read())
-            asked = []
-
-            def drive():
-                for _ in range(2):
-                    asked.append(driver.accept()[0])
-                    if len(asked) == 1:
-                        asked[0].sendall(b"g")
-
-            threading.Thread(target=drive, daemon=True).start()
-            session = Session(runtimes.breaking, origin, limit, {"caBundle": bundle})
+            driver = Driver(folder, runtimes.ca, starts)
+            session = Session(runtimes.breaking, origin, limit, {"caBundle": driver.bundle})
             session.go("/")
+            session.run("() => { document.cookie = 'kept=yes'; }")
             killer = session.kill_once("flint-network", HANGS)
-            began = time.monotonic()
-            answer = act(session)
-            took = round((time.monotonic() - began) * 1000)
+            answer, took = timed(act, session)
             killer.join()
-            check(len(asked) == 2 and answer == "PROCESS_CRASH" and took <= limit + 250,
-                  f"{what} whose network helper dies, and the next one hangs as it starts, ends in time", (len(asked), answer, took))
-            status = session.flint.process.wait(timeout=5)
-            check(status == 4, "and flint ends with 4", status)
-            session.folder.cleanup()
-        for connection in asked + [driver]:
-            connection.close()
+            check(answer == "PROCESS_CRASH" and took <= limit + 250, f"{what} whose network helper dies, and the next one {starts[1]} as it starts, ends in time",
+                  (answer, took))
+            if starts[1] == "ends":
+                status = session.flint.process.wait(timeout=5)
+                check(status == 4, "and flint, which cannot start one, ends with 4", status)
+                session.folder.cleanup()
+                driver.end()
+                continue
+            check(session.state() == "Failed" and "flint-network" not in session.children().values(), "the session is Failed, and that helper is ended")
+            for _ in starts[2:-1]:
+                answer, took = timed(lambda s: s.go("/other"), session)
+                check(answer == "PROCESS_CRASH" and took <= limit + 250 and session.state() == "Failed", "so ends a navigation whose own helper hangs", (answer, took))
+            check(arrived(session.go("/other")) and session.state() == "Ready" and len(driver.asked) == len(starts), "the next navigation has a helper, and works")
+            check(session.run("() => document.cookie") == {"value": "kept=yes"}, "with the session's cookies")
+            session.flint.ask("back")
+            check(session.flint.ask("info")["url"] == origin + "/", "and its history")
+            session.end()
+            driver.end()
 
 
 WAYS = [("a malformed frame", "malformed", 301), ("a frame that is too large", "large", 302), ("a frame out of turn", "again", 303)]
