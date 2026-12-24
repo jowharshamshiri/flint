@@ -86,6 +86,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def children_of(parent):
+    """A process's children, each its name by its pid."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
+                command, rest = stat.read().split("(", 1)[1].rsplit(")", 1)
+        except OSError:
+            continue
+        if int(rest.split()[1]) == parent and rest.split()[0] != "Z":
+            found[int(pid)] = command
+    return found
+
+
 class Session:
     def __init__(self, launcher, origin, timeout=5000, more=None):
         self.folder = tempfile.TemporaryDirectory()
@@ -111,17 +125,7 @@ class Session:
         return self.flint.ask("info")["state"]
 
     def children(self):
-        """Flint's processes, each its name by its pid."""
-        found = {}
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
-                    command, rest = stat.read().split("(", 1)[1].rsplit(")", 1)
-            except OSError:
-                continue
-            if int(rest.split()[1]) == self.flint.process.pid and rest.split()[0] != "Z":
-                found[int(pid)] = command
-        return found
+        return children_of(self.flint.process.pid)
 
     def child(self, name):
         """The process of flint's that has this name."""
