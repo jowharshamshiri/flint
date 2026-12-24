@@ -1001,8 +1001,9 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
 | `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
-| `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and eight subtests of `update-the-source-set.html`, whose `source` names the type `image/gif`, or in one `image/x-icon` |
-| `contradicts-frozen-standard` | §3 D09 | Three cases, and subtests of eight more, of `/html/semantics/`, whose expectation a frozen standard contradicts: below |
+| `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and eight subtests of `update-the-source-set.html`, whose `source` names the type `image/gif`, or in one `image/x-icon`; two of `image-loading-lazy.html`, whose data: and blob: URLs hold GIF images |
+| `vertical-writing` | §2: vertical writing excluded | Two subtests of `sizes/sizes-auto.html` with `writing-mode: vertical-rl` |
+| `contradicts-frozen-standard` | §3 D09 | Three cases, and subtests of nine more, of `/html/semantics/`, whose expectation a frozen standard contradicts: below |
 | `image-maps` | §9: the profile is finite, and names no image map | `usemap-casing.html` |
 | `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
 | `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
@@ -1038,6 +1039,8 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
   `complete` is true while "the img element's current request's state is completely available and its pending request is null", and the
   pending request is made after "Queue a microtask to perform the rest of this algorithm". Flint passed this subtest before it kept the two
   requests.
+- "Without srcset" of `empty-src-no-current-request.html`, which expects a lazy image with an empty `src` to have no `error` event until it
+  is inserted. "If selected is null", the steps queue the task that fires `error` and return, before the one that holds a lazy fetch.
 - Two subtests of `current-pixel-density/pixel-density-lifecycle.html`, which expect one request for an image whose `picture` is inserted a
   microtask after the image got its source. The insertion counts, as above. The current request has the same URL then, but is unavailable,
   and there is no pending request: the steps that ask for nothing more are for a pending request, or for a current one that "is partially
