@@ -51,12 +51,13 @@ class Campaign:
         program = self.target.program
         codec = name == "codec"
         arguments = [paths["fonts"]] if codec else []
+        common = {"cpu_seconds": self.target.cpu_seconds, "statuses": self.target.statuses}
         checked = [paths["checked." + program]]
         if codec:
-            # The sanitized helper runs with the toolchain's own loader and libraries, which are beside it (codec/build.sh).
-            run = os.path.join(checked[0], "run")
-            checked = [os.path.join(run, "loader"), "--library-path", run, os.path.join(checked[0], "bin/flint-codec")]
-        for path in (checked[0], checked[-1], paths["plain." + program]):
+            # The sanitized helper finds the toolchain's own loader and libraries from its folder (codec/build.sh).
+            common["folder"] = checked[0]
+            checked = [os.path.join(checked[0], "bin/flint-codec")]
+        for path in (checked[0], paths["plain." + program]):
             if not os.access(path, os.X_OK):
                 raise FileNotFoundError(path)
         if codec:
@@ -64,10 +65,9 @@ class Campaign:
         else:
             self.coverage = Blocks(paths["checked." + program], paths["objdump"], folder)
         environment = {
-            "ASAN_OPTIONS": "abort_on_error=0:exitcode=99:detect_leaks=1:allocator_may_return_null=1:hard_rss_limit_mb=2048:max_allocation_size_mb=1024:handle_abort=1:detect_stack_use_after_return=1",
+            "ASAN_OPTIONS": "abort_on_error=0:exitcode=99:detect_leaks=1:fast_unwind_on_malloc=0:allocator_may_return_null=1:hard_rss_limit_mb=2048:max_allocation_size_mb=1024:handle_abort=1:detect_stack_use_after_return=1",
             "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
         } if codec else {}
-        common = {"cpu_seconds": self.target.cpu_seconds, "statuses": self.target.statuses}
         self.checked = Program(checked + arguments, self.coverage, memory=self.target.memory, environment=environment, **common)
         self.plain = Program([paths["plain." + program]] + arguments, memory=2 << 30, **common)
         self.found = {}
@@ -185,7 +185,7 @@ class Campaign:
             peaks.append(self.plain.last_peak)
         if peaks[1] > peaks[0] + GROWTH_KIB:
             self.note(Fault("growth", "memory grows with each run of one input", "%d KiB after %d runs, %d KiB after %d" % (peaks[0], many // 10, peaks[1], many)), parts, [parts] * many)
-        at = max(range(len(parts)), key=lambda i: len(parts[i]))
+        at = max((i for i in range(len(parts)) if i not in self.target.fixed), key=lambda i: len(parts[i]))
         start = rng.randrange(1 + len(parts[at]))
         unit = parts[at][start:start + rng.choice((1, 2, 4, 9, 30))] or b"a"
         times = []

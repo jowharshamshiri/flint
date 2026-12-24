@@ -6,8 +6,8 @@
 # from PATH by its target's name, so that one that adds the flags before it in PATH is all that differs. The product's
 # libraries are another target's, and nothing here reaches them.
 #
-# PREFIX gets bin/flint-codec, and in run/ the toolchain's own loader and shared libraries, to run it with: AddressSanitizer
-# is no part of a static program.
+# PREFIX gets bin/flint-codec, and in run/ the toolchain's own loader and shared libraries, which it is run with, from PREFIX as the
+# folder: AddressSanitizer is no part of a static program.
 set -euo pipefail
 target=$1 prefix=$(realpath -m "$2") script=$(realpath "$3") codec=$(realpath "$4") coverage=$(realpath "$5")
 shift 5
@@ -55,13 +55,13 @@ for source in "$codec" "${common[@]}"; do
   "$target-gcc" -std=c11 -Wall -Wextra "${includes[@]}" -I"$prefix/include" -I"$prefix/include/freetype2" -I"$prefix/include/fribidi" -c "$source" -o "$object"
   objects+=("$object")
 done
-"$gxx" $sanitizers "${objects[@]}" "$work/coverage.o" "${archives[@]}" -lm -o "$prefix/bin/flint-codec"
-
-needed=$(LC_ALL=C "$target-readelf" --program-headers "$prefix/bin/flint-codec" | sed -n 's/.*program interpreter: \(.*\)]/\1/p')
-cp -L "$("$gcc" -print-file-name="$(basename "$needed")")" "$prefix/run/loader"
+# Both paths are below PREFIX: Linux finds the loader from the folder that the program is started in.
+"$gxx" $sanitizers "${objects[@]}" "$work/coverage.o" "${archives[@]}" -lm -Wl,--dynamic-linker=run/loader -Wl,-rpath,'$ORIGIN/../run' \
+  -o "$prefix/bin/flint-codec"
+cp -L "$("$gcc" -print-file-name=ld-linux-x86-64.so.2)" "$prefix/run/loader"
 for library in libasan.so.8 libubsan.so.1 libstdc++.so.6 libgcc_s.so.1 libm.so.6 libc.so.6 libpthread.so.0 libdl.so.2 librt.so.1; do
   file=$("$gcc" -print-file-name="$library")
   [ "$file" != "$library" ] && cp -L "$file" "$prefix/run/$library"
 done
-"$prefix/run/loader" --library-path "$prefix/run" --list "$prefix/bin/flint-codec" > "$work/list" || { cat "$work/list" >&2; exit 1; }
-! grep -v "$prefix/run\|linux-vdso\|loader" "$work/list" | grep -q . || { echo "the program takes what is not the toolchain's:" >&2; cat "$work/list" >&2; exit 1; }
+"$prefix/run/loader" --list "$prefix/bin/flint-codec" > "$work/list" || { cat "$work/list" >&2; exit 1; }
+! grep -v 'bin/../run/\|linux-vdso\|loader' "$work/list" | grep -q . || { echo "the program takes what is not the toolchain's:" >&2; cat "$work/list" >&2; exit 1; }

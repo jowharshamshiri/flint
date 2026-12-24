@@ -797,6 +797,8 @@ class Codec(Target):
     cpu_seconds = 60.0
     memory = None
     statuses = (2,)
+    # The helper keeps the parts of a file and the rows of a picture for the jobs after them.
+    timely = re.compile(rb'"part"|"encodePng"')
     fixed = (0, 1, 3)
     FRAMES = [{"selfTest": {}}, {"part": {"bytes": "AAAA"}}, {"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}}, {"unloadFont": {"fontId": "10"}}, {"fontFeatures": {"fontId": "0"}}, {"fontAxes": {"fontId": "3"}},
               {"fontMetrics": {"fontId": "0", "size": 1024, "variations": []}}, {"covers": {"fontId": "0", "codePoints": [97, 65039, 1114111]}}, {"bidiLevels": {"codePoints": [1488, 40, 97, 41], "direction": "auto"}},

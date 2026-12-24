@@ -49,6 +49,12 @@ def isolate():
     child = os.fork()
     if child == 0:
         LIBC.prctl(1, signal.SIGKILL)
+        # The first process of a namespace gets no signal that it does not ask for, and the others end with it.
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(2))
+        # Nothing that is mounted here is seen outside, and /proc is of the processes here, where a sanitizer looks for its own.
+        for source, at, kind, flags in ((None, b"/", None, 0x40000 | 0x4000), (b"proc", b"/proc", b"proc", 0xE)):
+            if LIBC.mount(source, at, kind, ctypes.c_ulong(flags), None) != 0:
+                raise OSError(ctypes.get_errno(), "mounting %s: %s" % (at.decode(), os.strerror(ctypes.get_errno())))
         return
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda *_: os.kill(child, signal.SIGTERM))
@@ -233,13 +239,14 @@ class Fault(Exception):
 class Program:
     """A program that answers frames, started again when it ends."""
 
-    def __init__(self, arguments, coverage=None, memory=2 << 30, cpu_seconds=10.0, environment=None, statuses=()):
+    def __init__(self, arguments, coverage=None, memory=2 << 30, cpu_seconds=10.0, environment=None, statuses=(), folder="/"):
         self.arguments = arguments
         self.coverage = coverage
         self.traced = isinstance(coverage, Blocks)
         self.memory, self.cpu_seconds = memory, cpu_seconds
         self.environment = environment or {}
         self.statuses = statuses
+        self.folder = folder
         self.pid = None
         self.sessions = 0
         self.peak = 0
@@ -266,7 +273,7 @@ class Program:
                 if shared is not None:
                     os.dup2(shared, 3)
                 os.closerange(4 if shared is not None else 3, 1024)
-                os.chdir("/")
+                os.chdir(self.folder)
                 if self.memory:
                     resource.setrlimit(resource.RLIMIT_AS, (self.memory, self.memory))
                 # Nothing that it writes goes to a file, but for what it says on standard error, of which this is the most.
@@ -370,6 +377,14 @@ class Program:
         """Raises what a crash is: by the line that the program says it at, else by the function that it was in."""
         name = signal.Signals(number).name if number else where
         said = self.said.strip()
+        if "LeakSanitizer" in said and "ERROR: AddressSanitizer" not in said:
+            # What main holds when its input ends, and the loader, is no leak that grows.
+            leaks = [re.findall(r"#\d+ \S+ in (\w+)", leak) for leak in re.split(r"\n(?=(?:Direct|Indirect) leak)", said)[1:]]
+            leaks = [[name for name in names if not re.match(r"(m|c|re)alloc", name)] for names in leaks]
+            leaks = [names for names in leaks if names[:2] != ["put", "main"] and names[:1] != ["allocate_dtv"]]
+            if not leaks:
+                return
+            raise Fault("memory", "a leak from " + " < ".join(leaks[0][:4]), said)
         place = re.search(r"(?:SUMMARY: |runtime error: ).*|[^\n]*\b[\w/]+\.rt:\d+:\d+[^\n]*", said)
         if place:
             key = re.sub(r"0x[0-9a-f]+|(?<=pc )\S+", "_", place.group(0))
