@@ -17,27 +17,34 @@ source "$(dirname "$0")/../../scripts/lib.sh"
 [ -x "$TOOLS/bazel" ] && [ -f "$FLINT_ROOT/.flint/bazelrc" ] || fail "run scripts/bootstrap.sh first"
 
 scratch=$(mktemp -d "$FLINT_CACHE/unrecorded.XXXXXX")
+workspace=$scratch/workspace
+output_base=$scratch/output
+mkdir "$workspace"
+
+# scratch_bazel ARGS...: Bazel in the scratch workspace, with an output base below the scratch folder. The checkout's
+# settings may name one that other builds share; the command line's wins over them.
+scratch_bazel() {
+  bazel_in "$workspace" --output_base="$output_base" "$@"
+}
+
+# Deletes the scratch folder, with the output base in it, and nothing else.
 cleanup() {
-  if [ -f "$scratch/MODULE.bazel" ]; then
-    output_base=$(bazel_in "$scratch" info output_base 2> /dev/null || true)
-    bazel_in "$scratch" shutdown 2> /dev/null || true
-    [ -z "$output_base" ] || rm -rf "$output_base"
-  fi
+  [ ! -f "$workspace/MODULE.bazel" ] || scratch_bazel shutdown 2> /dev/null || true
   rm -rf "$scratch"
 }
 trap cleanup EXIT
 
 # A workspace like flint's, with its module, both lock files, settings and toolchain.
 copy() {
-  rm -rf "$scratch"/{*,.[!.]*}
-  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$scratch"
-  ln -s "$FLINT_ROOT/toolchain" "$scratch/toolchain"
+  rm -rf "$workspace"/{*,.[!.]*}
+  cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$workspace"
+  ln -s "$FLINT_ROOT/toolchain" "$workspace/toolchain"
 }
 
 # refused PATTERN COMMAND...: the Bazel command has to fail, with a message that matches PATTERN.
 refused() {
   local pattern=$1 output
-  if output=$(bazel_in "$scratch" "${@:2}" 2>&1); then
+  if output=$(scratch_bazel "${@:2}" 2>&1); then
     echo "$output" >&2
     fail "bazel ${*:2} took a dependency that deps.lock does not record"
   fi
@@ -51,11 +58,14 @@ locked='not permitted with --lockfile_mode=error'
 
 echo "the unedited workspace resolves and fetches"
 copy
-bazel_in "$scratch" build --nobuild //crates/wire
+used=$(scratch_bazel info output_base)
+[ "$(realpath -m "$used")" = "$(realpath -m "$output_base")" ] ||
+  fail "Bazel's output base is $used, not $output_base below the scratch folder: this test goes on with no other"
+scratch_bazel build --nobuild //crates/wire
 
 echo "an http_archive that deps.lock does not record"
 copy
-cat >> "$scratch/MODULE.bazel" << 'EOF'
+cat >> "$workspace/MODULE.bazel" << 'EOF'
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
@@ -67,11 +77,11 @@ http_archive(
     urls = ["https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"],
 )
 EOF
-bazel_in "$scratch" mod deps --lockfile_mode=update > /dev/null
+scratch_bazel mod deps --lockfile_mode=update > /dev/null
 refused "$unrecorded" build --nobuild @unrecorded//:all
 
 echo "a bazel_dep that the locked module graph lacks"
 copy
-echo 'bazel_dep(name = "rules_go", version = "0.59.0")' >> "$scratch/MODULE.bazel"
+echo 'bazel_dep(name = "rules_go", version = "0.59.0")' >> "$workspace/MODULE.bazel"
 refused "$locked" build --nobuild //crates/wire
 refused "$unrecorded" mod deps --lockfile_mode=update
