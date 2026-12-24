@@ -177,6 +177,8 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the sta
 | History entries | 100 | The oldest goes |
 | Matches of `queryAll` | 1000 | `RESOURCE_LIMIT`; the page stays |
 | Screenshot | 1920 by 4096 pixels, and 11 MiB of PNG | `RESOURCE_LIMIT`; the page stays |
+| Boxes within boxes | 512 levels of layout: most elements take one or two, a table cell without a table three | Ends the page as it loads; later `RESOURCE_LIMIT` for what needs the layout, and the page stays |
+| Elements within an SVG picture, the patterns that paint each other counted together | 256 | In a page: as for boxes within boxes. A file: the picture is not shown |
 | A line of text from right to left | 262,144 characters | Ends the page as it loads; later `RESOURCE_LIMIT` for what needs the layout, and the page stays |
 | Request line | 16 MiB | The session closes |
 | `url` | 8192 bytes | `INVALID_REQUEST` |

@@ -80,7 +80,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             size = int(url.query.split("&")[0])
             text = b"globalThis.ran = (globalThis.ran || 0) + 1;/*" + b"x" * (size - 47) + b"*/"
             return self.whole(text, zipped=url.path == "/bytes")
-        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300}.get(url.path, PLAIN).encode()
+        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300,
+                "/boxes": "<!doctype html>" + "<div style='display: table-cell'><span style='display: inline-block'>" * 122 + "x"}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if url.path == "/slow":
@@ -259,6 +260,26 @@ def depth(launcher, origin):
         check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
 
 
+def boxes(launcher, origin):
+    """Boxes nested deeper than layout goes, in a tree that the DOM takes: a cell alone has a table and a row around it."""
+    grow = """count => { document.body.innerHTML = '<div style="display: table-cell"><span style="display: inline-block">'.repeat(count) + 'x';
+        return document.querySelectorAll('span').length; }"""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        flint.ask("evaluate", source="() => { document.body.innerHTML = ''; }")
+        blank = flint.ask("screenshot")
+        check(flint.ask("evaluate", source=grow, args=[100]) == {"value": 100}, "a page may have 100 cells within one another")
+        shown = flint.ask("screenshot")
+        check(isinstance(shown, dict) and shown["base64"] != blank["base64"], "and the text in the last is shown", shown if isinstance(shown, str) else "blank")
+        check(flint.ask("evaluate", source=grow, args=[122]) == {"value": 122}, "the DOM takes 122")
+        answer = flint.ask("screenshot")
+        check(answer == "RESOURCE_LIMIT", "but a picture of them is RESOURCE_LIMIT", answer if isinstance(answer, str) else "a picture")
+        check(flint.ask("evaluate", source=grow, args=[100]) == {"value": 100} and flint.ask("screenshot") == shown, "the page stays, and is shown again with 100")
+        answer = flint.ask("navigate", url=origin + "/boxes")
+        check(answer == "RESOURCE_LIMIT", "a page that comes with 122 is RESOURCE_LIMIT", answer)
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
 def heap(launcher, origin):
     """128 MiB of JavaScript's objects."""
     hold = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
@@ -353,7 +374,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
+PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, heap, canvases, many]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 

@@ -756,8 +756,10 @@ normal`, the line's height also encloses the ascent and descent of the faces its
 Inline 3 §4.1).
 
 A host builds the tree with `tree::build`, then lays it out with `block::layout` and gives `css::computed::Used` the
-geometry it asks for. Every walk is bounded: the box tree at depth 512 (`tree::MAX_DEPTH`) and 1,048,576 boxes, a
-table at 1,000 columns and 65,535 rows. Layout reaches boxes, geometry and per-character text data only through
+geometry it asks for. Every walk is bounded: the box tree at depth 512 (`tree::MAX_DEPTH`) and 1,048,576 boxes, an SVG
+scene at depth 256 (`svg::MAX_DEPTH`), a table at 1,000 columns and 65,535 rows. A tree or a scene past its bound is
+`TreeError::TooLarge`. Layout's own calls go 512 deep too, and may be deeper than the tree: `Layout::depth_limited` is then the
+first box where layout stopped, and the host shows nothing of that layout. Layout reaches boxes, geometry and per-character text data only through
 checked lookups, and the proofs (`crates/layout/proofs/Invariants`) give every loop its measure and every
 recursion a size that falls with depth.
 
