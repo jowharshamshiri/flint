@@ -91,7 +91,11 @@ child that reads before its supervisor has attached waits, rather than finding n
 The supervisor and the worker link no C library: they are static position-independent Rattle executables whose
 entry is Rattle's own start-up (`toolchain/rattle/rattle/compiler/backend/runtime/src/launch.rt`), which makes
 `sysinfo`, `getrlimit`, `rt_sigprocmask` and `rt_sigaction` before `main`, each allowed by every child's filter
-(measured outside the sandbox with gdb's `catch syscall`). The one sandboxed child with a C library is the network
+(measured outside the sandbox with gdb's `catch syscall`). Every child's filter also allows `restart_syscall`, which
+no program of flint's calls: the kernel makes it for a process that was stopped in the middle of a wait (`SIGSTOP`,
+or a host that is suspended) and goes on, and a filter that did not name it would end the process then. It only
+goes on with the call that the stop interrupted, which the filter allowed, and does nothing in a process without
+one (`tests/lifecycle/lifecycle_test.sh`, `stopped`). The one sandboxed child with a C library is the network
 helper, whose glibc start-up is under "The network helper" below, and the codec helper, whose start-up is the
 same (under "The codec helper").
 
