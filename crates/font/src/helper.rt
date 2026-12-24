@@ -38,9 +38,10 @@ const MAX_FACES: usize = 0xffff_ffff;
 /// The most code points of context on each side of a run that shapeText takes (ipc-v1.json).
 const MAX_CONTEXT: usize = 16;
 
-/// The most code points that the helper shapes in one job, and how far back from there a space is looked for to part a longer run at.
+/// The most code points that the helper shapes in one job, and how far from the end of them what follows may still change their shaping:
+/// HarfBuzz looks no further ahead (HB_MAX_CONTEXT_LENGTH).
 const MAX_RUN: usize = 65536;
-const NEAR: usize = 1024;
+const REACH: usize = 64;
 
 /// The most features one run is shaped with (ipc-v1.json, shapeText); later ones are not sent.
 const MAX_FEATURES: usize = 64;
@@ -1248,27 +1249,39 @@ impl Helper {
             }
             return glyphs;
         }
-        // A run longer than a job may have goes in pieces, parted after a space if there is one near.
+        // A run longer than a job may have goes in pieces. Each ends where nothing of the shaping reaches across, as the helper says:
+        // not within a cluster, a ligature, a pair that is kerned or letters that join. What was shaped after that is shaped again.
         let mut pieces: Vec<Vec<Glyph>> = Vec::new();
         let mut start: usize = 0;
         while start < text.len() {
-            let mut end = text.len();
-            if end - start > MAX_RUN {
-                end = start + MAX_RUN;
-                for back in 0..NEAR {
-                    if text[end - 1 - back] == 0x20 {
-                        end = end - back;
-                        break;
+            let end = if text.len() - start > MAX_RUN { start + MAX_RUN } else { text.len() };
+            let (mut piece, unsafe_at) = self.shape_piece(face, size, &text[start..end], if start == 0 { before } else { &text[..start] },
+                if end == text.len() { after } else { &text[end..] }, rtl, script, features, language);
+            let mut next = end;
+            if end < text.len() {
+                let last = (end - start).saturating_sub(REACH);
+                let mut cut: usize = 0;
+                for (glyph, &reached) in piece.iter().zip(unsafe_at.iter()) {
+                    if !reached && glyph.cluster > cut && glyph.cluster <= last {
+                        cut = glyph.cluster;
                     }
                 }
+                if cut == 0 {
+                    // Nowhere in so long a piece: the text is over what a line may have.
+                    self.refused = self.failure.is_none();
+                    return Vec::new();
+                }
+                piece.retain(|glyph| glyph.cluster < cut);
+                next = start.saturating_add(cut);
             }
-            let mut piece = self.shape_piece(face, size, &text[start..end], if start == 0 { before } else { &text[..start] },
-                if end == text.len() { after } else { &text[end..] }, rtl, script, features, language);
             for glyph in piece.iter_mut() {
                 glyph.cluster = glyph.cluster.saturating_add(start);
             }
             pieces.push(piece);
-            start = end;
+            if next <= start {
+                break;
+            }
+            start = next;
         }
         // Glyphs go from left to right.
         if rtl {
@@ -1281,13 +1294,15 @@ impl Helper {
         out
     }
 
-    /// The glyphs of a text of at most MAX_RUN code points, at a size that the helper takes.
+    /// The glyphs of a text of at most MAX_RUN code points, at a size that the helper takes, and of each whether the text cannot be
+    /// parted before its cluster and shape as it did.
     #[unconfined]
-    fn shape_piece(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> Vec<Glyph> {
+    fn shape_piece(&mut self, face: FaceId, size: i32, text: &[u32], before: &[u32], after: &[u32], rtl: bool, script: u32, features: &[Feature], language: &[u32]) -> (Vec<Glyph>, Vec<bool>) {
         let mut out: Vec<Glyph> = Vec::new();
+        let mut unsafe_at: Vec<bool> = Vec::new();
         let index = face.0 as usize;
         if index >= self.faces.len() || size <= 0 || text.len() == 0 {
-            return out;
+            return (out, unsafe_at);
         }
         let mut payload = Json::new();
         payload.raw(b"{\"shapeText\":{\"fontId\":");
@@ -1324,9 +1339,9 @@ impl Helper {
         payload.raw(b"]");
         self.push_variations(&mut payload, index);
         payload.raw(b"}}");
-        let Some((frame, glyphs)) = self.job_or_fail(&payload.bytes, b"glyphs") else { return out };
+        let Some((frame, glyphs)) = self.job_or_fail(&payload.bytes, b"glyphs") else { return (out, unsafe_at) };
         let document = &frame.document;
-        let Some(list) = document.node(glyphs) else { return out };
+        let Some(list) = document.node(glyphs) else { return (out, unsafe_at) };
         // Each glyph is found from the one before it: a run has as many as a page's text has characters.
         let mut next = document.element(glyphs, 0);
         let mut n = 0;
@@ -1352,8 +1367,10 @@ impl Helper {
                     if id > 0xffff_ffff || cluster as usize >= text.len() {
                         self.fail(b"the codec helper shaped a glyph out of range");
                         out.clear();
-                        return out;
+                        unsafe_at.clear();
+                        return (out, unsafe_at);
                     }
+                    unsafe_at.push(document.member(g, b"unsafe").is_some());
                     out.push(Glyph {
                         id: id as u32,
                         cluster: cluster as usize,
@@ -1366,12 +1383,13 @@ impl Helper {
                 _ => {
                     self.fail(b"the codec helper's glyphs are not the protocol's");
                     out.clear();
-                    return out;
+                    unsafe_at.clear();
+                    return (out, unsafe_at);
                 }
             }
             n += 1;
         }
-        out
+        (out, unsafe_at)
     }
 
     /// The coverage of glyph `id` of `face`'s font at `size`, as the helper rasterizes it.
@@ -1809,9 +1827,7 @@ impl Fonts for Helper {
     #[unconfined]
     fn levels(&mut self, text: &[u32], rtl: bool) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
-        // From left to right, text that has nothing of the other direction is of level 0 (UAX #9): numbers in it too (W7).
-        if text.len() == 0 || (!rtl && !text.iter().any(|&c| may_turn(c))) {
-            out.resize(text.len(), 0);
+        if text.len() == 0 {
             return out;
         }
         let mut payload = Json::new();
@@ -1833,15 +1849,6 @@ impl Fonts for Helper {
         }
         out.resize(text.len(), if rtl { 1 } else { 0 });
         out
-    }
-}
-
-/// Whether a character may give one of a text from left to right another level than 0: it is in a block whose characters are, or are by
-/// default, of classes R, AL or AN (DerivedBidiClass.txt), or it is a control of direction (UAX #9 §2).
-fn may_turn(c: u32) -> bool {
-    match c {
-        0x0590..=0x08FF | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => true,
-        _ => false,
     }
 }
 

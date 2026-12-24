@@ -319,6 +319,14 @@ def lines(launcher, origin):
             check(isinstance(answer, dict) and isinstance(flint.ask("screenshot"), dict), f"a line of {what} is shown", answer)
         answer = flint.ask("evaluate", source="() => { const p = document.querySelector('p'); p.style.cssText = 'font: 10px monospace; display: inline; white-space: pre'; p.textContent = 'abcd '.repeat(20000) + '|'; return p.getBoundingClientRect().width; }")
         check(isinstance(answer, dict) and abs(answer["value"] - 100001 * one) < 2, "  as wide as its characters", (answer, 100001 * one))
+        # A long run is shaped in pieces, and no seam shows: a text without spaces, over and over, is as much wider as it is longer than
+        # one that is shaped whole, though 65,536 falls within the pair that is kerned, the ligature or the letter with its accent.
+        width = """([unit, count, style]) => { const p = document.querySelector('p'); p.style.cssText = 'font: 20px sans-serif; display: inline; white-space: pre; ' + style;
+            p.textContent = unit.repeat(count); return p.getBoundingClientRect().width; }"""
+        for unit, style, what in [("xAVxyzw", "", "a kerned pair"), ("xe\u0301xyzw", "", "a letter with an accent"), ("xffixyz", "font-family: serif", "a ligature"),
+                                  ("\u05d0\u05e9\u05c1\u05d2\u05d3\u05d4\u05d5", "", "a letter with a point, from right to left")]:
+            whole, parted = (flint.ask("evaluate", source=width, args=[[unit, count, style]])["value"] for count in (9000, 14000))
+            check(whole > 0 and abs(parted - whole * 14 / 9) < 0.01, f"pieces are shaped as the whole is, with {what} where 65,536 falls", (whole * 14 / 9, parted))
         answer = flint.ask("evaluate", source="() => { document.querySelector('p').textContent = '\u05d0'.repeat(1100000); }")
         answer = flint.ask("screenshot")
         check(answer == "RESOURCE_LIMIT", "a line of 1,100,000 characters from right to left is RESOURCE_LIMIT", answer)

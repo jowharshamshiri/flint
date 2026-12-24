@@ -1300,7 +1300,7 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
     put_i64(&r, position[i].x_offset);
     puts_text(&r, ",\"y\":");
     put_i64(&r, position[i].y_offset);
-    puts_text(&r, "}");
+    puts_text(&r, (hb_glyph_info_get_glyph_flags(&info[i]) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0 ? ",\"unsafe\":true}" : "}");
   }
   puts_text(&r, "]");
   hb_buffer_destroy(buffer);

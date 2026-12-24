@@ -203,7 +203,19 @@ measured on 2026-12-24 (12 processors, Linux 7.0.14) with `tests/children/greedy
 which that host gives at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
 was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. An idle session is looked at 17 times a second, for 0.15%
 of a processor. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more
-than that. `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
+than that.
+
+This count is the bound; the launcher makes no cgroup of its own (docs/specification.md §5, "cgroups v2 where available"). The kernel does
+not let a group hand its memory controller on while a process is in it, and flint's caller is in flint's own group, so only a group
+beside the caller's would do. There the caller's scope or service would no longer reach flint's processes when it is stopped, and a
+launcher that is killed would leave the group behind. Tried on 2026-12-24 from an ordinary user's systemd scope: memory could not be turned
+on for a group inside its own ("Device or resource busy"), and could in one beside it. An operator who wants the kernel to hold the bound
+as well starts flint in a scope: `systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0`. The launcher's budget comes first
+there, so a page still ends with `RESOURCE_LIMIT`; without `MemorySwapMax=0` the kernel moves memory over the bound to swap.
+
+Source that a page compiles with `eval` or `Function`, and what the caller gives `evaluate`, is not in the 16 MiB of its scripts and modules.
+A task's steps and the JavaScript heap bound it, and in the end the session's memory: a page that goes on compiling new source ends with
+`RESOURCE_LIMIT` (tests/page/memory_test.py, `evaluated`). `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
 the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 
 ### Worker requests
@@ -289,7 +301,7 @@ and bold), and loaded fonts take the next ids.
 | `{"fontFeatures":{"fontId"}}` | `features`: the OpenType feature tags the font's GSUB table lists, each four characters (whether a feature is available, CSS Fonts 4 §6.6) |
 | `{"fontAxes":{"fontId"}}` | `axes`: the variation axis tags the font's fvar table lists, each four characters |
 | `{"covers":{"fontId","codePoints"}}` | `covers`: `{"covered"}`, a byte a code point, 1 if the font has its glyph |
-| `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features","variations"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]` in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
+| `{"shapeText":{"fontId","size","codePoints","before","after","direction","script","language","features","variations"}}` | `glyphs`: `[{"glyphId","cluster","advance","x","y"}]`, with `"unsafe":true` for one before whose cluster the text cannot be parted and shape as it did, in visual order, cluster the index of its first code point in `codePoints`; `before` and `after`, at most 16 code points each, are the text around the run, which HarfBuzz shapes it with (joining across a change of font) but gives no glyphs; `script` is the run's ISO 15924 code, which HarfBuzz shapes it in |
 | `{"rasterGlyph":{"fontId","glyphId","size","x","variations"}}` | `mask`: `{"width","height","left","top","alpha"}`, 8-bit coverage with the pen `x`/64 px right of a pixel's edge, the outline grid-fitted vertically by FreeType's light hinting (`FT_LOAD_TARGET_LIGHT`: horizontal edges on whole pixels, horizontal spacing kept) |
 | `{"bidiLevels":{"codePoints","direction"}}` (`ltr`, `rtl` or `auto`) | `bidi`: `{"paragraphLevel","levels"}`, a byte a code point, before a line's reordering; at most 262,144 code points, where any other job has at most 65,536 |
 

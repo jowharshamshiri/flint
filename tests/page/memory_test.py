@@ -4,7 +4,8 @@
 
 `ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `natively` has a
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
-RESOURCE_LIMIT, and the same session goes on. `elements` has a page of 20,000 nodes shown within the memory. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
+RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
+of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
 worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
@@ -113,6 +114,16 @@ def natively(launchers, origin):
         check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
 
 
+def evaluated(launchers, origin):
+    source = """() => new Promise(() => { let n = 0; const go = () => { for (let i = 0; i < 2000; i++, n++) eval('(function f' + n + '(a) { return a + ' + n + '; })'); setTimeout(go, 0); }; go(); })"""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 40000)
+        flint.ask("navigate", url=origin + "/")
+        answer = flint.ask("evaluate", source=source)
+        check(answer == "RESOURCE_LIMIT", "a page that evaluates new source without an end is RESOURCE_LIMIT", answer)
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
 def elements(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 20000)
@@ -144,7 +155,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, elements, without_a_page, crash]:
+    for part in [ceiling, natively, evaluated, elements, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()
