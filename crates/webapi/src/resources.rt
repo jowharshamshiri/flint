@@ -12,14 +12,14 @@ use crate::csp::{self, Inline};
 use crate::cssom;
 use crate::events::fire;
 use crate::frames;
-use crate::fetch::{Kind, Mode, Referrer, Request, Response};
+use crate::fetch::{Failure, Kind, Mode, Referrer, Request, Response};
 use crate::headers::extract_mime_type;
 use crate::interfaces::{I_EVENT, I_HTML_IMAGE_ELEMENT};
 use crate::mime;
 use crate::modules::{self, Origins};
 use crate::net::{self, Goal};
 use crate::nodes::{self, done};
-use crate::pictures::{Key, Picture};
+use crate::pictures::{Key, Picture, size_in};
 use crate::realm::{NEW_IMAGE, UPDATE_IMAGE};
 use crate::reflect::{base_url, has_keyword, referrer_policy};
 use crate::request::Destination;
@@ -99,6 +99,8 @@ struct Load {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Unavailable,
+    /// Its size is known, and the rest of it is on its way.
+    Partial((u32, u32)),
     Complete,
     Broken,
 }
@@ -125,6 +127,14 @@ impl Image {
     /// Whether all of it came and decoded.
     pub fn is_shown(&self) -> bool {
         self.state == State::Complete
+    }
+
+    /// Its natural size in image pixels while no more than that is known of it.
+    pub fn partial_size(&self) -> Option<(u32, u32)> {
+        match self.state {
+            State::Partial(size) => Some(size),
+            _ => None,
+        }
     }
 
     /// Whether what was asked for does not come, or is no image.
@@ -161,6 +171,8 @@ struct Asked {
     fires: bool,
     /// Whether script may read its response ("CORS-same-origin").
     readable: bool,
+    /// Its response, while the body comes in pieces.
+    response: Option<Response>,
     /// For a change of the environment (§4.8.4.3.13): the source that was selected, and the element's last update when it was.
     environment: Option<(Vec<u16>, u64)>,
 }
@@ -510,6 +522,9 @@ fn give_up(agent: &mut Agent<Window>, element: NodeId) -> Option<(Images, Option
     let mut kept = images.clone();
     kept.pending = None;
     kept.current.load = None;
+    if kept.current.partial_size().is_some() {
+        kept.current.state = State::Unavailable;
+    }
     if let Some(pending) = &images.pending {
         abort(agent, pending);
     }
@@ -864,14 +879,22 @@ fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Comp
             return Ok(());
         }
     }
-    let is_pending = images.current.is_shown();
-    let before = images.pending.take();
-    if let Some(before) = before {
+    let is_partial = images.current.partial_size().is_some();
+    let is_pending = is_partial || images.current.is_shown();
+    let is_same = is_partial && images.current.url == url;
+    if is_same {
+        images.current.density = chosen.density;
+    }
+    if let Some(before) = images.pending.take() {
         abort(agent, &before);
+    }
+    if is_same {
+        agent.host.page.view.changed();
+        return Ok(());
     }
     let fires = !given.omits || given.previous != url;
     let image = Image::new(url, chosen.density);
-    let asked = Asked { key, fetch: None, fires, readable: false, environment: None };
+    let asked = Asked { key, fetch: None, fires, readable: false, response: None, environment: None };
     fetch_image(agent, element, image, is_pending, asked, target, given.asked)
 }
 
@@ -942,7 +965,7 @@ fn choose_again(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     let key = done!(agent, key_of(agent, element, &target));
     let image = Image::new(units::units(&key.url), chosen.density);
     let found = agent.host.page.view.pictures.find(&key);
-    let asked = Asked { key, fetch: None, fires: true, readable: false, environment: Some((chosen.url, update)) };
+    let asked = Asked { key, fetch: None, fires: true, readable: false, response: None, environment: Some((chosen.url, update)) };
     let Some(picture) = found else {
         let place = sources::here(agent);
         return fetch_image(agent, element, image, true, asked, target, place);
@@ -1018,8 +1041,12 @@ pub fn shown_picture(host: &Window, element: NodeId) -> Option<(&Image, &Picture
 /// An `img` element's natural width and height in CSS pixels (§4.8.4.3, "density-corrected natural width and height"), zero while it shows
 /// no image.
 pub fn natural_size(host: &Window, element: NodeId) -> (u32, u32) {
-    let Some((image, picture)) = shown_picture(host, element) else { return (0, 0) };
-    let Some((width, height)) = picture.size() else { return (0, 0) };
+    let Some(image) = host.page.resources.images.get(&element).map(|images| &images.current) else { return (0, 0) };
+    let size = match image.partial_size() {
+        Some(size) => Some(size),
+        None => shown_picture(host, element).and_then(|(_, picture)| picture.size()),
+    };
+    let Some((width, height)) = size else { return (0, 0) };
     (over(width, image.density), over(height, image.density))
 }
 
@@ -1040,7 +1067,7 @@ pub fn is_complete(agent: &Agent<Window>, element: NodeId) -> Result<bool, Excep
         return Ok(true);
     }
     Ok(match agent.host.page.resources.images.get(&element) {
-        Some(images) => images.pending.is_none() && images.current.state != State::Unavailable,
+        Some(images) => images.pending.is_none() && (images.current.is_shown() || images.current.is_broken()),
         None => false,
     })
 }
@@ -1569,6 +1596,52 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
             finish(agent, number, outcome, budget)
         }
     }
+}
+
+/// Whether the response of a load is taken as it comes: an image's, whose first bytes say its size.
+pub fn comes_in_pieces(host: &Window, number: u64) -> bool {
+    matches!(host.page.resources.loads.get(&number), Some(load) if load.purpose == Purpose::Image)
+}
+
+/// The head of an image's response has come, in a task.
+pub fn head_came(host: &mut Window, number: u64, response: Response) {
+    if let Some(Load { asked: Some(asked), .. }) = host.page.resources.loads.get_mut(&number) {
+        asked.response = Some(response);
+    }
+}
+
+/// More of an image's file has come, in a task: `file` is all that has. Its request is partially available once that says its size.
+pub fn bytes_came(host: &mut Window, number: u64, file: &[u8]) {
+    let element = match host.page.resources.loads.get(&number) {
+        // An SVG file has no such header, and the bytes of one are not sniffed.
+        Some(Load { element, asked: Some(asked), .. }) if !asked.response.as_ref().map_or(false, |response| is_svg_file(response)) => *element,
+        _ => return,
+    };
+    let images = host.page.resources.images_of(element);
+    let request = match &mut images.pending {
+        Some(pending) if pending.load == Some(number) => pending,
+        _ => &mut images.current,
+    };
+    if request.load == Some(number) && request.state == State::Unavailable {
+        if let Some(size) = size_in(file) {
+            request.state = State::Partial(size);
+            host.page.view.changed();
+            host.events.want_frame();
+        }
+    }
+}
+
+/// The end of an image's file, in a task: None where the network failed.
+#[unconfined]
+pub fn body_ended(agent: &mut Agent<Window>, number: u64, file: Option<Vec<u8>>, budget: u32) -> Completion<()> {
+    let response = match agent.host.page.resources.loads.get_mut(&number) {
+        Some(Load { asked: Some(asked), .. }) => asked.response.take(),
+        _ => return Ok(()),
+    };
+    let (Some(response), Some(file)) = (response, file) else { return arrived(agent, number, &Response::error(Failure::Network), budget) };
+    let mut whole = response;
+    whole.body = Some(file);
+    arrived(agent, number, &whole, budget)
 }
 
 /// The steps of an `ELEMENT_TASK`.
