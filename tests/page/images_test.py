@@ -72,6 +72,16 @@ FILES["/held"] = ("text/html", "<!doctype html><style>@font-face{font-family:h;s
 FILES["/early"] = ("text/html", """<!doctype html><link rel=stylesheet href=early.css><p>x</p><script>requestAnimationFrame(() => {
 const x = new XMLHttpRequest; x.open('GET', '/was-asked', false); x.send(); window.early = x.responseText; });</script>""")
 FILES["/early.css"] = ("text/css", "@font-face{font-family:e;src:url(early.ttf)} p{font:20px e}")
+# Files with a width or a height of zero, and the sizes that WPT's css-sizing/svg-intrinsic-size-zero-img-and-object wants of them.
+ZERO = [("width='100' height='0' viewBox='0 0 1 1'", "", [100, 100]), ("width='100' height='0'", "", [100, 0]), ("width='0' height='100' viewBox='0 0 1 1'", "", [0, 100]),
+        ("width='0' height='100'", "", [0, 100]), ("width='0' height='0' viewBox='0 0 1 1'", "", [0, 0]),
+        ("width='100' height='0' viewBox='0 0 2 1'", "aspect-ratio: 1 / 1", [100, 100]), ("width='100' height='0'", "aspect-ratio: 1 / 1", [100, 100])]
+for number, (root, _, _) in enumerate(ZERO):
+    FILES[f"/zero{number}.svg"] = (SVG, f"<svg {NS} {root}/>")
+FILES["/zero"] = ("text/html", "<!doctype html><style>img { display: block }</style>" + "".join(f"<img src=zero{number}.svg style='{style}'>" for number, (_, style, _) in enumerate(ZERO)))
+# A sheet that blocks rendering comes late: until then the page has no style that a transition goes from.
+FILES["/blocked"] = ("text/html", "<!doctype html><link rel=stylesheet href=late.css><p>x</p>")
+FILES["/late.css"] = ("text/css", "p { color: green; transition: 100s step-end }")
 ASKED = []
 EARLY = threading.Event()
 HELD = threading.Event()
@@ -163,6 +173,21 @@ def instead(flint, origin):
     check(seen == [False, False, True, True, True, True], "a picture that is missing is its text where it has one", seen)
 
 
+def zero(flint, origin):
+    """A width or a height of zero is a natural size, and the view box's ratio gives a height of zero what the width makes of it."""
+    flint.ask("navigate", url=origin + "/zero")
+    sizes = "() => [...document.images].map(image => { const box = image.getBoundingClientRect(); return [box.width, box.height]; })"
+    seen = flint.ask("evaluate", source=sizes, args=[]).get("value")
+    check(seen == [size for _, _, size in ZERO], "a file with a side of zero has the size that its view box and its box give", seen)
+
+
+def blocked(flint, origin):
+    """The first styles that count are those with the sheets that block rendering."""
+    flint.ask("navigate", url=origin + "/blocked")
+    seen = flint.ask("evaluate", source="() => getComputedStyle(document.querySelector('p')).color", args=[]).get("value")
+    check(seen == "rgb(0, 128, 0)", "no transition goes from what a page is before its sheets are there", seen)
+
+
 def held(folder, origin):
     """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
     flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
@@ -206,6 +231,8 @@ def main():
         late(flint, origin)
         early(flint, origin)
         instead(flint, origin)
+        zero(flint, origin)
+        blocked(flint, origin)
         flint.close()
         held(folder, origin)
     server.shutdown()
