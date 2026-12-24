@@ -17,10 +17,9 @@ hold.
 - Files:
   - `crates/font/src/unicode.rt`: line breaking properties
   - `crates/js/regexp/src/tables.rt`: case folding and the properties of regular expressions
-  - `crates/js/string/src/tables.rt`: case mapping and normalization
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
   - `crates/js/unicode/src/tables.rt`: identifiers
-  - `crates/layout/src/casing.rt`: case mapping, scripts and segmentation
+  - `crates/layout/src/casing.rt`: segmentation, widths and Greek letters
   - `crates/layout/src/grapheme_cases.rt`: GraphemeBreakTest.txt
   - `crates/policy/src/unicode.rt`: domain names (UTS #46)
 
@@ -149,6 +148,9 @@ The HTML and XML parsers have the can `ampersnake` built in, whose table of name
 The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Standard and has its list of JavaScript MIME types
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
+JavaScript's strings, domain names and layout have the can `unicoil` built in, whose tables are made from the Unicode Character
+Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -181,6 +183,7 @@ The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Stan
 | `nest` | can | Apache-2.0 |
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |
+| `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
@@ -189,18 +192,10 @@ The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Stan
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-idna-mapping` | data | Unicode-3.0 |
 | `unicode-data` | data | Unicode-3.0 |
-| `unicode-special-casing` | data | Unicode-3.0 |
-| `unicode-prop-list` | data | Unicode-3.0 |
-| `unicode-scripts` | data | Unicode-3.0 |
 | `unicode-grapheme-break` | data | Unicode-3.0 |
 | `unicode-derived-core-properties` | data | Unicode-3.0 |
-| `unicode-script-extensions` | data | Unicode-3.0 |
-| `unicode-property-value-aliases` | data | Unicode-3.0 |
 | `unicode-grapheme-break-test` | data | Unicode-3.0 |
 | `unicode-word-break` | data | Unicode-3.0 |
-| `unicode-normalization-properties` | data | Unicode-3.0 |
-| `unicode-bidi-class` | data | Unicode-3.0 |
-| `unicode-joining-type` | data | Unicode-3.0 |
 | `unicode17-data` | data | Unicode-3.0 |
 | `unicode17-derived-core-properties` | data | Unicode-3.0 |
 | `unicode17-prop-list` | data | Unicode-3.0 |

@@ -376,7 +376,7 @@ their messages with it, so each text has one definition.
 |---|---|
 | `url` | `parse(input, base: Option<&Url>) -> Result<Url, Failure>` (the WHATWG basic URL parser); `Url {scheme, username, password, host, port, opaque_path, path, query, fragment}`; `serialize(fragment)`, `origin()` (tuple origins; a blob URL's inner origin), `effective_port`, `is_special`, `has_credentials`, `cannot_have_credentials_or_port`; the URL API's setters, the parser run with a state override (`set_protocol`, `set_username`, `set_password`, `set_host(value, hostname)`, `set_port`, `set_pathname`, `set_search`, `set_hash`) and getters (`protocol`, `hostname`, `host_and_port`, `port_text`, `search`, `hash`); `is_special`, `default_port`, `push_decimal` |
 | `host` | `parse(text, special) -> Result<Host, Failure>`; `Host {Domain, Ipv4, Ipv6, Opaque, Empty}`, `serialize`; `push_ipv4` |
-| `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0 (`unicode.rt`, generated from deps.lock by `tables/generate.py`) |
+| `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0: its mapping table is `unicode.rt`, generated from deps.lock by `tables/generate.py`; normalization and the characters' properties are the can unicoil's ([cans.md](cans.md)) |
 | `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
 | `address` | `Address {V4, V6}`, `Class`, `class_v4`, `class_v6`, `permits(host, address)`: a domain only at public addresses; a literal address only at itself, never link-local, unspecified or multicast |
 | `origin` | `Origin {tuple, scheme, host, port}`, `of(url)`, `opaque`, `same`, `serialize`, `is_potentially_trustworthy`; `host_text`; `url_is_potentially_trustworthy`: origins as pages have them, and Secure Contexts' trust (§3) |
@@ -521,8 +521,9 @@ The engine of F05 is a set of crates under `crates/js`, each `#![total]` and [pr
 in this order: `js_lexer` and `js_parser` make a syntax tree with the grammar's early errors; `js_compiler` analyses
 its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
 The leaf crates never call user code: `js_number` (digits to doubles), `js_unicode` (identifier properties),
-`js_regexp`, `js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (case mapping and
-normalization) and `js_date`. Unicode data is UCD 17.0.0 (docs/trust-register.md says why).
+`js_regexp`, `js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (UTF-16 text over
+the can unicoil's case mapping and normalization) and `js_date`. Identifiers and regular expressions have Unicode 17.0.0's data, strings 18.0.0's
+(docs/trust-register.md says why).
 
 | Crate | Public interface |
 |---|---|

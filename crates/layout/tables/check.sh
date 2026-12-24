@@ -1,9 +1,8 @@
 #!/bin/bash
 # Checks that crates/layout/src/casing.rt is what crates/layout/tables/casing.py makes from deps.lock's files, and
 # crates/layout/src/grapheme_cases.rt what crates/layout/tables/grapheme_cases.py makes from GraphemeBreakTest.txt:
-# check.sh PYTHON CASING TABLES CASES_SCRIPT CASES GRAPHEME_TEST UNICODE_DATA SPECIAL_CASING PROP_LIST WORD_BREAK
-# CSS_TEXT_3 ITALIC SCRIPTS EAST_ASIAN_WIDTH EMOJI_DATA GRAPHEME_BREAK DERIVED_CORE_PROPERTIES SCRIPT_EXTENSIONS
-# PROPERTY_VALUE_ALIASES, each a runfiles path.
+# check.sh PYTHON CASING TABLES CASES_SCRIPT CASES GRAPHEME_TEST UNICODE_DATA WORD_BREAK CSS_TEXT_3 ITALIC
+# EAST_ASIAN_WIDTH EMOJI_DATA GRAPHEME_BREAK DERIVED_CORE_PROPERTIES, each a runfiles path.
 set -euo pipefail
 runfiles=${RUNFILES_DIR:-$0.runfiles}
 path() { echo "$runfiles/$1"; }

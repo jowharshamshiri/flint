@@ -1,8 +1,8 @@
 # js_string
 
 The Unicode text operations of the JavaScript engine's String builtins that need Unicode's data: full case
-mapping, normalization, well-formedness, and the locale-neutral comparison of `localeCompare`. It is a leaf crate: it
-never calls user code.
+mapping, normalization, well-formedness, and the locale-neutral comparison of `localeCompare`. Case mapping and normalization are the can
+unicoil's, at Unicode 18.0.0; the crate brings them to UTF-16. It is a leaf crate: it never calls user code.
 
 ## Contract
 
@@ -16,13 +16,11 @@ and passes through every operation unchanged.
 | `is_well_formed(units) -> bool`, `to_well_formed(units) -> Vec<u16>` | String.prototype.isWellFormed and toWellFormed (§22.1.3.10, .32): a lone surrogate becomes U+FFFD. |
 | `locale_compare(a, b) -> Ordering` | String.prototype.localeCompare (§22.1.3.12) without ECMA-402: an order that is consistent and total, and that holds canonically equivalent strings equal, as the clause requires (compare the NFD forms by code point). |
 
-## Tables
+## Unicode's data
 
-Its tables are generated Rattle source, made by a Python script under `tables/` from deps.lock's `@unicode17-*`
-repositories (UnicodeData for simple mappings, decompositions and combining classes, SpecialCasing, DerivedCoreProperties for
-Cased and Case_Ignorable, DerivedNormalizationProps for Full_Composition_Exclusion), with an `sh_test` that
-regenerates them and compares, as `crates/js/unicode/tables` and `crates/js/regexp/tables` do. UCD 17.0.0 is the
-engine's version; docs/trust-register.md records why.
+It is unicoil's, at 18.0.0. The engine's identifiers and regular expressions are at 17.0.0; docs/trust-register.md records why. unicoil takes text
+without lone surrogates, so a string is cut at each one and its pieces are changed alone. The result is that of the whole string: a lone
+surrogate has no mapping or decomposition, combines with nothing, and is neither Cased nor Case_Ignorable.
 
 ## Proof and tests
 
@@ -32,4 +30,4 @@ The crate is `#![total]` and builds
 §22.1.3.32 do; the other operations are proved safe and terminating. `#[test]` functions cover each mapping kind (simple, SpecialCasing's
 expansions such as ß and İ, Final_Sigma in and out of context), each normalization form on composed, decomposed,
 reordered and Hangul text and on Unicode's NormalizationTest cases that Test262 uses, lone surrogates, and
-canonical equivalence in `locale_compare`; each was shown to fail on a bug planted in the code it covers.
+canonical equivalence in `locale_compare`, and the letters whose uppercase is new in Unicode 18.0.0; each was shown to fail on a bug planted in the code it covers.
