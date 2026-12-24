@@ -79,6 +79,9 @@ def focus(page):
     after = "async () => { const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r))); const at = () => document.activeElement.id || document.activeElement.localName; %s }"
     page.same(after % "$('a').focus(); const had = at(); $('a').disabled = true; await frame(); return [had, at()];", ["a", "body"], "a control that is disabled loses the focus with the next frame")
     page.same(after % "$('b').focus(); $('b').style.display = 'none'; await frame(); return at();", "body", "as one that is not rendered any more")
+    page.same("() => { const p = $('p'), seen = []; p.style.display = 'contents'; for (const [around, sight] of [['', ''], ['none', ''], ['', 'hidden']]) { "
+              "document.body.style.display = around; p.style.visibility = sight; p.focus(); seen.push(document.activeElement === p); p.blur(); } "
+              "document.body.style.display = p.style.cssText = ''; return seen; }", [True, False, False], "display: contents leaves an element focusable where its children are rendered")
     page.same(after % "$('c').focus(); $('set').disabled = true; await frame(); return at();", "body", "and one in a field set that is disabled")
     page.same(after % "$('p').focus(); const had = at(); $('p').removeAttribute('tabindex'); await frame(); return [had, at()];", ["p", "body"], "and what no tabindex makes focusable")
     page.same(after % "$('d').focus(); $('box').remove(); return at();", "body", "what is removed loses it at once")
