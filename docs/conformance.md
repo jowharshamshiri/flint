@@ -1211,6 +1211,7 @@ Uniformity"). Flint draws them as follows, in whole pixels, where t is the thick
 - `wavy`: a stroke t thick along cubic curves. With s the larger of t and 2 px, a wave is 4s long, and its crests are s above and below its middle.
 - A pattern begins where the decorated text of its line begins, or that of the decorating box's part on the line, and goes on through all of it, whatever
   boxes are in it. It is cut where the text ends.
+- The margins, borders and paddings of the inline boxes in a decorating box are decorated as text is (§2). Its own are not, nor are atomic inlines.
 
 `tests/goldens/text/decorations.html` works them out by hand.
 
