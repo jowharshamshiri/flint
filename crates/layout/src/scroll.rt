@@ -5,9 +5,10 @@
 //! it. The content of any other scroll container moves within it.
 
 use crate::block::{Ctx, positioned_cb};
-use crate::frag::{Layout, LineItem, Scroller};
+use crate::frag::{Layout, Line, LineItem, Scroller, TextRun, without_hung};
 use crate::geom::{self, Rect};
-use crate::style::{BoxStyle, Overflow, Position, BOTTOM, LEFT, RIGHT, TOP};
+use crate::matrix::Matrix;
+use crate::style::{BoxStyle, Display, Overflow, Position, BOTTOM, LEFT, RIGHT, TOP};
 use crate::text::Fonts;
 use crate::tree::{BoxId, Edits, Tree};
 use dom::node::NodeId;
@@ -125,6 +126,115 @@ fn both(a: &Rect, b: &Rect) -> Rect {
     Rect { x0: geom::min(a.x0, b.x0), y0: geom::min(a.y0, b.y0), x1: geom::max(a.x1, b.x1), y1: geom::max(a.y1, b.y1) }
 }
 
+/// A text of a line as it scrolls: it may go past the line's ends; what of it is above and below the line counts for nothing.
+fn along(line: &Line, run: &TextRun, hangs: bool) -> Rect {
+    let r = if hangs { without_hung(&run.rect, run.hung) } else { run.rect };
+    Rect { x0: r.x0, y0: line.rect.y0, x1: r.x1, y1: line.rect.y1 }
+}
+
+/// Whether a box is an anonymous block box, which holds what others are and is nothing by itself.
+fn is_anonymous_block(tree: &Tree, id: BoxId) -> bool {
+    tree.get(id).map_or(false, |b| b.node.is_none() && matches!(b.style.display, Display::Block))
+}
+
+/// The rectangle around `port` and the border boxes and the lines of the boxes in box `id`, or on the page for None, whose containing blocks lead to it, past none that
+/// clips, each through the transforms on the way (CSS Overflow 3 §2.2). Border boxes without an area are left out.
+pub fn descendants(tree: &Tree, layout: &Layout, id: Option<BoxId>, port: &Rect, hangs: bool) -> Rect {
+    let mut out = *port;
+    // The boxes met, with the place among them of the one that each is in; whether what is in it scrolls here; and the last of
+    // `turns` that it is in, each a transform and the one around it.
+    let mut met: Vec<(Option<BoxId>, usize, bool, Option<usize>)> = Vec::new();
+    let mut turns: Vec<(Matrix, Option<usize>)> = Vec::new();
+    met.push((id, 0, true, None));
+    let mut stack: Vec<(BoxId, usize)> = Vec::new();
+    match id {
+        Some(id) => for &k in tree.children_of(id).iter() {
+            stack.push((k, 0));
+        },
+        None => if let Some(root) = tree.root {
+            stack.push((root, 0));
+        },
+    }
+    // Each box is taken once.
+    for _ in 0..tree.boxes.len() {
+        let Some((k, parent)) = stack.pop() else { break };
+        let Some(b) = tree.get(k) else { continue };
+        let positioned = matches!(b.style.position, Position::Absolute | Position::Fixed);
+        let around = if positioned { positioned_cb(tree, k) } else { None };
+        let holder = if matches!(b.style.position, Position::Fixed) && around.is_none() {
+            None
+        } else if positioned {
+            let mut at = parent;
+            let mut found: Option<usize> = None;
+            for _ in 0..met.len() {
+                let Some(&(known, above, _, _)) = met.get(at) else { break };
+                if known == around {
+                    found = Some(at);
+                    break;
+                }
+                if at == 0 {
+                    break;
+                }
+                at = above;
+            }
+            found
+        } else {
+            Some(parent)
+        };
+        let (scrolls, turn) = match holder.and_then(|at| met.get(at)) {
+            Some(&(_, _, scrolls, turn)) => (scrolls, turn),
+            None => (false, None),
+        };
+        let g = layout.get(k).filter(|g| g.placed);
+        let mut inner = (scrolls && g.is_some(), turn);
+        if let (true, Some(g)) = (scrolls, g) {
+            if let Some(m) = crate::matrix::of_box(tree, k, &g.border_box) {
+                turns.push((m, turn));
+                inner.1 = turns.len().checked_sub(1);
+            }
+            let clips = b.style.clips_overflow() || g.clips_to_border;
+            inner.0 = !clips;
+            let mut take = |r: &Rect| {
+                let mut r = *r;
+                let mut at = inner.1;
+                for _ in 0..turns.len() {
+                    let Some((m, around)) = at.and_then(|at| turns.get(at)) else { break };
+                    r = m.bounds(&r);
+                    at = *around;
+                }
+                out = both(&out, &r);
+            };
+            for f in g.fragments.iter() {
+                let r = if hangs { without_hung(&f.rect, f.hung) } else { f.rect };
+                if !r.is_empty() {
+                    take(&r);
+                }
+            }
+            if g.fragments.len() == 0 && !g.border_box.is_empty() && !is_anonymous_block(tree, k) {
+                take(&g.border_box);
+            }
+            if let (false, Some(lines)) = (clips, layout.lines.get(k)) {
+                for line in lines.iter() {
+                    take(&line.rect);
+                    for it in line.items.iter() {
+                        if let LineItem::Text(r) = *it {
+                            if let Some(run) = layout.runs.get(r) {
+                                take(&along(line, run, hangs));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        met.push((Some(k), parent, inner.0, inner.1));
+        let place = met.len().saturating_sub(1);
+        for &c in tree.children_of(k).iter() {
+            stack.push((c, place));
+        }
+    }
+    out
+}
+
 /// How far the content of box `id` reaches past its padding box, across and down, on the sides that `goes_back` names.
 pub fn beyond_port(tree: &Tree, layout: &Layout, id: BoxId) -> (i32, i32) {
     // The content of a box that is scrolled has moved: what it had was noted before.
@@ -146,30 +256,35 @@ pub fn beyond_port(tree: &Tree, layout: &Layout, id: BoxId) -> (i32, i32) {
         x1: if left { r.x1 } else { geom::add(r.x1, padding[RIGHT]) },
         y1: if up { r.y1 } else { geom::add(r.y1, padding[BOTTOM]) },
     };
-    let mut o: Rect = port;
+    // White space that hangs is ink; in a text control it is what one types, and scrolls.
+    let hangs = tree.get(id).map_or(true, |b| b.edits.is_none());
+    let mut o: Rect = both(&port, &descendants(tree, layout, Some(id), &port, hangs));
     // A grid is part of what overflows its container, whatever is in it (CSS Grid 1 §5.3).
     if let (Some(frame), Some(g)) = (layout.grid(id), layout.get(id)) {
         o = both(&o, &padded(&frame.extent(&g.content_box())));
     }
+    let (flow_end, by_lines) = match layout.get(id) {
+        // The items of a flex or grid container have margins of their own.
+        Some(_) if tree.get(id).map_or(false, |b| crate::flex::is_flex(b.style.display) || crate::grid::is_grid(b.style.display)) => (None, false),
+        Some(g) => (g.flowed.map(|flowed| geom::add(g.content_box().y0, flowed)), layout.lines.get(id).map_or(false, |lines| lines.len() > 0)),
+        None => (None, false),
+    };
     for &k in tree.children_of(id).iter() {
-        let (g, in_flow) = match (layout.get(k), tree.get(k)) {
-            (Some(g), Some(b)) => (g, !matches!(b.style.position, Position::Absolute | Position::Fixed)),
-            _ => continue,
-        };
-        // What another box contains does not scroll here.
-        if !g.placed || (!in_flow && positioned_cb(tree, k) != Some(id)) {
+        let (Some(g), Some(b)) = (layout.get(k), tree.get(k)) else { continue };
+        // A box that is there for others alone, and one without an area that is not where it would be, are nothing by themselves.
+        let moved = matches!(b.style.position, Position::Relative | Position::Sticky);
+        if !g.placed || matches!(b.style.position, Position::Absolute | Position::Fixed) || is_anonymous_block(tree, k) || (moved && g.border_box.is_empty()) {
             continue;
         }
-        let around = match crate::matrix::of_box(tree, k, &g.border_box) {
-            Some(m) => m.bounds(&g.overflow),
-            None => g.overflow,
-        };
-        if !around.is_empty() {
-            o = both(&o, &around);
+        let mut around = both(&g.margin_box(), &g.border_box);
+        if let (true, Some(first)) = (hangs, g.fragments.first()) {
+            let shown = g.fragments.iter().fold(without_hung(&first.rect, first.hung), |all, f| both(&all, &without_hung(&f.rect, f.hung)));
+            around = both(&shown, &Rect { x0: geom::sub(shown.x0, g.margin[LEFT]), y0: around.y0, x1: geom::add(shown.x1, g.margin[RIGHT]), y1: around.y1 });
         }
-        if in_flow {
-            o = both(&o, &padded(&both(&g.margin_box(), &g.border_box)));
+        if let (Some(end), false, false) = (flow_end, by_lines, b.style.is_floated()) {
+            around.y1 = geom::max(geom::min(around.y1, end), g.border_box.y1);
         }
+        o = both(&o, &padded(&around));
     }
     if let Some(lines) = layout.lines.get(id) {
         for line in lines.iter() {
@@ -177,8 +292,7 @@ pub fn beyond_port(tree: &Tree, layout: &Layout, id: BoxId) -> (i32, i32) {
             for it in line.items.iter() {
                 if let LineItem::Text(r) = *it {
                     if let Some(run) = layout.runs.get(r) {
-                        // A line's text may go past its ends; what of it is above and below the line counts for nothing.
-                        o = both(&o, &padded(&Rect { x0: run.rect.x0, y0: line.rect.y0, x1: run.rect.x1, y1: line.rect.y1 }));
+                        o = both(&o, &padded(&along(line, run, hangs)));
                     }
                 }
             }

@@ -86,13 +86,20 @@ struct Ifc {
     /// the line before.
     paragraphs: Vec<(usize, Option<bool>)>,
     /// By paragraph index, for a preserved tab: the distance between its tab stops and the least advance it
-    /// takes; empty when the paragraph has no tab.
-    tabs: Vec<(i32, i32)>,
+    /// takes; empty when the paragraph has no tab. The distance is in `TAB_UNITS` to a layout unit: a tab-size need not be a whole
+    /// number of spaces, and what each stop would lose in layout units adds up.
+    tabs: Vec<(i64, i32)>,
     /// By paragraph index: the letter-spacing its advance holds before it and after it, in logical order: each
     /// typographic character unit's half on each side (CSS Text 3 §8.2).
     before: Vec<i32>,
     after: Vec<i32>,
+    /// By paragraph index: whether overflow-wrap lets a line break before it that has no other opportunity, as the box that holds
+    /// both it and what is before it says; empty where it lets none.
+    loose: Vec<OverflowWrap>,
 }
+
+/// The parts of a layout unit that the distance between tab stops is kept in.
+const TAB_UNITS: i64 = 1024;
 
 impl Ifc {
     /// Code point `i` of the paragraph; none past its end.
@@ -101,6 +108,11 @@ impl Ifc {
             Some(c) => *c,
             None => 0,
         }
+    }
+
+    /// What overflow-wrap makes of the boundary between two boxes before code point `i`.
+    fn loose_at(&self, i: usize) -> OverflowWrap {
+        self.loose.get(i).copied().unwrap_or(OverflowWrap::Normal)
     }
 
     /// The advance of code point `i`.
@@ -186,18 +198,18 @@ impl Ifc {
         if interval <= 0 {
             return 0;
         }
-        let p = pos as i64;
-        let t = interval as i64;
+        let p = (pos as i64).saturating_mul(TAB_UNITS);
+        let t = interval;
         let q = if p >= 0 { p / t } else { 0 - (0 - p) / t };
         let mut next = q.saturating_mul(t);
         if next <= p {
             next = next.saturating_add(t);
         }
         let mut advance = next.saturating_sub(p);
-        if advance < least as i64 {
+        if advance < (least as i64).saturating_mul(TAB_UNITS) {
             advance = advance.saturating_add(t);
         }
-        geom::clamp(advance)
+        geom::clamp(geom::muldiv(advance, 1, TAB_UNITS))
     }
 
     /// The direction of the lines of the bidi paragraph that holds code point `i`, right to left or not; None for
@@ -334,6 +346,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         segment: Vec::new(),
         before: Vec::new(),
         after: Vec::new(),
+        loose: Vec::new(),
     };
     let mut last_space = true;
     let container = ctx.style(id).clone();
@@ -818,6 +831,10 @@ fn process_text(ifc: &mut Ifc, owner: BoxId, s: &BoxStyle, t: &[u32], last_space
             }
         }
         push_char(ifc, c, owner, false);
+        // Bidi formatting characters are as if they were not there.
+        if transform::is_bidi_control(c) {
+            continue;
+        }
         // Preserved white space hangs at a line's end in pre-wrap; other space separators do too, and in normal,
         // nowrap and pre-line (CSS Text 3 §4.1.3).
         let other = transform::is_other_space_separator(c);
@@ -1450,15 +1467,27 @@ fn shape<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, cs: &BoxStyle) {
         }
     }
     // Between the content of two boxes, the white-space of their nearest common ancestor decides whether the
-    // line may wrap there (CSS Text 3 §5.1).
+    // line may wrap there (CSS Text 3 §5.1), and so does its overflow-wrap where there is no opportunity; but for one that a space
+    // makes, which is the space's own box's to give.
     let owners = ifc.owner.clone();
     let mut i = 1;
     while i < owners.len() {
         if let (Some(&a), Some(&b)) = (owners.get(i - 1), owners.get(i)) {
             if a != b {
-                if let Break::Allowed = ifc.brk(i) {
-                    if !wraps_between(ctx, a, b) {
-                        ifc.set_brk(i, Break::None);
+                let around = common_box(ctx, a, b);
+                let wraps = around.map_or(true, |x| ctx.style(x).white_space.wrap) && (ifc.ch(i - 1) != 0x20 || ctx.style(a).white_space.wrap);
+                if let (Break::Allowed, false) = (ifc.brk(i), wraps) {
+                    ifc.set_brk(i, Break::None);
+                }
+                if let (Break::None, true, Some(x)) = (ifc.brk(i), wraps, around) {
+                    let how = ctx.style(x).overflow_wrap;
+                    if wraps_anywhere(how) && !transform::continues_cluster(&ifc.text, i) {
+                        if ifc.loose.len() == 0 {
+                            ifc.loose.resize(owners.len(), OverflowWrap::Normal);
+                        }
+                        if let Some(place) = ifc.loose.get_mut(i) {
+                            *place = how;
+                        }
                     }
                 }
             }
@@ -1580,16 +1609,15 @@ pub fn line_height<F: Fonts + Drop>(fonts: &mut F, s: &BoxStyle) -> i32 {
 
 /// The distance between the tab stops of a tab in style `s`: its tab-size in the container's spaces `space`
 /// wide, or tab-size's length.
-fn tab_interval(s: &BoxStyle, space: i64) -> i32 {
+fn tab_interval(s: &BoxStyle, space: i64) -> i64 {
     match s.tab_size {
-        TabSize::Spaces(n) => geom::clamp(space.saturating_mul(n) / 1000000),
-        TabSize::Length(l) => l,
+        TabSize::Spaces(n) => geom::muldiv(space.saturating_mul(TAB_UNITS), n, 1000000),
+        TabSize::Length(l) => (l as i64).saturating_mul(TAB_UNITS),
     }
 }
 
-/// Whether the nearest common ancestor of boxes `a` and `b` (either of them, if it holds the other) lets lines
-/// wrap.
-fn wraps_between<F: Fonts + Drop>(ctx: &Ctx<F>, a: BoxId, b: BoxId) -> bool {
+/// The nearest common ancestor of boxes `a` and `b`: either of them, if it holds the other.
+fn common_box<F: Fonts + Drop>(ctx: &Ctx<F>, a: BoxId, b: BoxId) -> Option<BoxId> {
     let mut above_a: Vec<BoxId> = Vec::new();
     let mut at = Some(a);
     while let Some(x) = at {
@@ -1608,12 +1636,12 @@ fn wraps_between<F: Fonts + Drop>(ctx: &Ctx<F>, a: BoxId, b: BoxId) -> bool {
         fuel -= 1;
         for &y in above_a.iter() {
             if y == x {
-                return ctx.style(x).white_space.wrap;
+                return Some(x);
             }
         }
         at = ctx.tree.parent_of(x);
     }
-    true
+    None
 }
 
 /// A piece of a line, before vertical alignment.
@@ -1804,6 +1832,9 @@ fn build_line<F: Fonts + Drop>(
     // absolutely positioned boxes the line met before it, and the width of the hyphen the line shows if it ends
     // there, after a soft hyphen.
     let mut last_break: Option<(usize, i32, usize, usize, usize, i32)> = None;
+    // The last boundary between boxes on the line that overflow-wrap may break at, as `last_break` has it, with the code point after
+    // it and how many floats were deferred before it.
+    let mut last_loose: Option<((usize, i32, usize, usize, usize, i32), usize, usize)> = None;
     // Where the run of absolutely positioned boxes just met began: the piece count, x, item and their count
     // before it. A break opportunity before the content after them lies before them too, so that a line ending
     // there leaves their static positions to the next line, with that content (CSS Text 3 §5.1: out-of-flow
@@ -1853,6 +1884,13 @@ fn build_line<F: Fonts + Drop>(
                                 deferred.truncate(deferred_at_break);
                                 return wrap_at(out, here);
                             }
+                        }
+                        if wraps_anywhere(ifc.loose_at(next)) && last_loose.map_or(true, |loose| loose.1 != next) {
+                            let here = match run {
+                                Some((count, rx, from, abs)) => (count, rx, from, 0, abs, 0),
+                                None => (out.pieces.len(), x, item, 0, out.abs.len(), 0),
+                            };
+                            last_loose = Some((here, next, deferred.len()));
                         }
                     }
                 }
@@ -2021,7 +2059,13 @@ fn build_line<F: Fonts + Drop>(
                                     deferred_at_break = deferred.len();
                                 }
                             }
-                            Break::None => {}
+                            Break::None => if i == start && out.has_content && wraps_anywhere(ifc.loose_at(i)) && last_loose.map_or(true, |loose| loose.1 != i) {
+                                let here = match run {
+                                    Some((count, rx, from, abs)) => (count, rx, from, 0, abs, 0),
+                                    None => (out.pieces.len(), x, item, i, out.abs.len(), 0),
+                                };
+                                last_loose = Some((here, i, deferred.len()));
+                            },
                         }
                     }
                     // The segment up to the next opportunity, or to where the bidi level changes: a piece holds code
@@ -2099,6 +2143,10 @@ fn build_line<F: Fonts + Drop>(
                             out.width = fit_x;
                             return out;
                         }
+                    }
+                    if let (true, None, Some((at, _, kept))) = (geom::sub(wx, trailing) > room && out.has_content, last_break, last_loose) {
+                        deferred.truncate(kept);
+                        return wrap_at(out, at);
                     }
                     out.pieces.push(Piece::Text { owner, a: i, b: j, x, w: geom::sub(wx, x) });
                     if let Some(g) = unit_gap {
@@ -2643,7 +2691,7 @@ fn place_empty_inlines<F: Fonts + Drop>(ctx: &mut Ctx<F>, built: &Built, x: i32,
             if g.fragments.len() == 0 {
                 let rect = Rect { x0: x, y0: y, x1: x, y1: y };
                 g.placed = true;
-                g.fragments.push(InlineFragment { rect, starts: true, ends: true, line: y });
+                g.fragments.push(InlineFragment { rect, starts: true, ends: true, line: y, hung: 0 });
                 g.border_box = rect;
                 g.overflow = rect;
             }
@@ -3048,6 +3096,17 @@ fn finish_line<F: Fonts + Drop>(
             }
         }
     }
+    // How much of what lies from `from` to `to` on the line is the white space that hangs, which is at the line's end: at the right of
+    // it, or below 0 at the left of a right-to-left line.
+    let hung_of = |from: i32, to: i32, x0: i32, extra_x: i64| -> i32 {
+        if hung <= 0 {
+            0
+        } else if rtl {
+            geom::sub(0, geom::max(geom::min(geom::sub(geom::add(x0, hung), from), geom::min(hung, geom::sub(to, from))), 0))
+        } else {
+            geom::max(geom::min(geom::sub(to, line_x(x0, measured, extra_x)), geom::min(hung, geom::sub(to, from))), 0)
+        }
+    };
     // Place the pieces.
     let mut items: Vec<LineItem> = Vec::new();
     let mut extra_x: i64 = 0;
@@ -3182,6 +3241,7 @@ fn finish_line<F: Fonts + Drop>(
                     baseline: base_y,
                     underline_offset: m.underline_offset,
                     underline_thickness: m.underline_thickness,
+                    hung: hung_of(px, geom::max(end_x, px), x0, extra_x),
                 };
                 // Text moves with the relatively positioned inline boxes it is in (CSS 2 §9.4.3).
                 let (rx, ry) = enclosing_offset(ctx, owner, cb);
@@ -3231,7 +3291,7 @@ fn finish_line<F: Fonts + Drop>(
                     if same {
                         let (_, start, osh) = open.remove(k);
                         let off = inline_offset(ctx, id, cb);
-                        fragment(ctx, id, start, end, baseline, osh, true, off);
+                        fragment(ctx, id, start, end, baseline, osh, true, off, hung_of(geom::min(start, end), geom::max(start, end), x0, extra_x));
                         break;
                     }
                 }
@@ -3248,7 +3308,7 @@ fn finish_line<F: Fonts + Drop>(
         if let Some(&(id, start, osh)) = open.get(k) {
             let off = inline_offset(ctx, id, cb);
             let (from, to) = if ctx.style(id).rtl { (x0, start) } else { (start, line_end) };
-            fragment(ctx, id, from, to, baseline, osh, false, off);
+            fragment(ctx, id, from, to, baseline, osh, false, off, hung_of(from, to, x0, extra_x));
         }
     }
     // An absolutely positioned box's static position (CSS 2 §10.3.7): an originally inline-level one where it
@@ -3399,8 +3459,8 @@ fn is_inline_box<F: Fonts + Drop>(ctx: &Ctx<F>, id: BoxId) -> bool {
 
 /// Records inline box `id`'s fragment on a line, from `start` to `end` (its margin edges on this line), its
 /// content area around its baseline `baseline + shift`, with its padding and border, moved by `off`, its relative
-/// offset with those of the inline boxes it is in; `ends` when the box ends on this line.
-fn fragment<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, start: i32, end: i32, baseline: i32, shift: i32, ends: bool, off: (i32, i32)) {
+/// offset with those of the inline boxes it is in; `ends` when the box ends on this line; `hung` of it is white space that hangs.
+fn fragment<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, start: i32, end: i32, baseline: i32, shift: i32, ends: bool, off: (i32, i32), hung: i32) {
     let s = ctx.style(id).clone();
     let m = style_metrics(ctx.fonts, &s);
     let (margin, border, padding) = ctx.edges(id, 0);
@@ -3428,7 +3488,7 @@ fn fragment<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, start: i32, end: i32, 
     g.margin = margin;
     g.border = border;
     g.padding = padding;
-    g.fragments.push(InlineFragment { rect, starts, ends, line: baseline });
+    g.fragments.push(InlineFragment { rect, starts, ends, line: baseline, hung });
     g.border_box = if starts { rect } else { crate::block::union(&g.border_box, &rect) };
     g.overflow = g.border_box;
     if g.baseline.is_none() {
@@ -3913,6 +3973,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         segment: Vec::new(),
         before: Vec::new(),
         after: Vec::new(),
+        loose: Vec::new(),
     };
     let mut last_space = true;
     let cs = ctx.style(id).clone();
@@ -3972,7 +4033,8 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
                 while i < end {
                     let brk = match ifc.brk(i) {
                         Break::None => {
-                            if anywhere && !transform::continues_cluster(&ifc.text, i) { Break::Allowed } else { Break::None }
+                            let between = matches!(ifc.loose_at(i), OverflowWrap::Anywhere);
+                            if between || anywhere && !transform::continues_cluster(&ifc.text, i) { Break::Allowed } else { Break::None }
                         }
                         b => b,
                     };
