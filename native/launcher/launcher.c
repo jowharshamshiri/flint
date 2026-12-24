@@ -102,6 +102,38 @@ static _Noreturn void startup_failed(const char *what) {
   _exit(3);
 }
 
+// The number that a file of /proc/sys holds; -1 if the kernel does not have it.
+static long host_setting(const char *path) {
+  char text[32];
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  ssize_t got = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (got <= 0) return -1;
+  text[got] = '\0';
+  return strtol(text, NULL, 10);
+}
+
+// Fails closed: the host refused the launcher a user namespace, or what comes with one. It names the setting that does, as far as
+// one says so, or else the step that was refused.
+static _Noreturn void namespaces_refused(const char *step) {
+  int error = errno;
+  if (host_setting("/proc/sys/user/max_user_namespaces") == 0) {
+    diagnose("SANDBOX", "the host allows no user namespaces: user.max_user_namespaces is 0", 0);
+  } else if (host_setting("/proc/sys/kernel/unprivileged_userns_clone") == 0) {
+    diagnose("SANDBOX", "the host allows only root user namespaces: kernel.unprivileged_userns_clone is 0", 0);
+  } else if ((error == EPERM || error == EACCES) &&
+             host_setting("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") > 0) {
+    diagnose("SANDBOX",
+             "the host lets a program use user namespaces only by an AppArmor profile, and flint has none: "
+             "kernel.apparmor_restrict_unprivileged_userns is not 0",
+             0);
+  } else {
+    diagnose("SANDBOX", step, error);
+  }
+  _exit(3);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The seccomp filters.
 
@@ -278,10 +310,10 @@ static void install_filter(enum role role) {
 
 static void write_file(const char *path, const char *text) {
   int fd = open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0) sandbox_failed(path);
+  if (fd < 0) namespaces_refused(path);
   size_t length = strlen(text);
-  if (write(fd, text, length) != (ssize_t)length) sandbox_failed(path);
-  if (close(fd) != 0) sandbox_failed(path);
+  if (write(fd, text, length) != (ssize_t)length) namespaces_refused(path);
+  if (close(fd) != 0) namespaces_refused(path);
 }
 
 static void limit(int resource, rlim_t value, const char *name) {
@@ -793,7 +825,7 @@ static int open_resource(const char *own, const char *name) {
 static int private_folder(void) {
   launcher_uid = getuid();
   launcher_gid = getgid();
-  if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) sandbox_failed("creating the launcher's namespaces");
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) namespaces_refused("creating the launcher's namespaces");
   char map[64];
   write_file("/proc/self/setgroups", "deny");
   snprintf(map, sizeof map, "%u %u 1\n", (unsigned)launcher_uid, (unsigned)launcher_uid);
@@ -801,7 +833,7 @@ static int private_folder(void) {
   snprintf(map, sizeof map, "%u %u 1\n", (unsigned)launcher_gid, (unsigned)launcher_gid);
   write_file("/proc/self/gid_map", map);
   int context = (int)syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
-  if (context < 0) sandbox_failed("fsopen tmpfs");
+  if (context < 0) namespaces_refused("fsopen tmpfs");
   if (syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "size", "64k", 0) != 0 ||
       syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "nr_inodes", "64", 0) != 0 ||
       syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "mode", "0700", 0) != 0 ||

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Isolation (docs/specification.md §12 S01, §8.1 --self-test, §13): `flint --self-test` passes, and fails closed
-# with status 3 when namespaces or seccomp are denied; a worker cannot open a socket, start or execute a program,
+# with status 3 when namespaces or seccomp are denied, naming the setting of the host that does; a worker cannot open a socket, start or execute a program,
 # open the host's files or map executable memory; the network helper reports its isolation, reading a link
 # among what it is refused; and the codec helper reports its own, with no network and only the bundled fonts.
 #
@@ -35,6 +35,23 @@ for mechanism in namespaces seccomp; do
     fail "self_test_without_$mechanism: no SANDBOX diagnostic"
   echo "PASS self_test_without_$mechanism"
 done
+
+# A host that refuses user namespaces by a setting of its own has it named.
+refused_by() {
+  local setting=$1 says=$2 status=0
+  "$deny" "$setting" "$rt/flint" --self-test > "$work/out" 2> "$STDERR_FILE" || status=$?
+  [ "$status" = 3 ] && [ ! -s "$work/out" ] || fail "refused_by ${setting%=*}: exited with $status"
+  [ "$(cat "$STDERR_FILE")" = "{\"level\":\"error\",\"code\":\"SANDBOX\",\"message\":\"launcher: $says\"}" ] ||
+    fail "refused_by ${setting%=*}: said $(cat "$STDERR_FILE")"
+  echo "PASS refused_by ${setting%=*}"
+}
+refused_by user/max_user_namespaces=0 "the host allows no user namespaces: user.max_user_namespaces is 0"
+if [ -e /proc/sys/kernel/unprivileged_userns_clone ]; then
+  refused_by kernel/unprivileged_userns_clone=0 "the host allows only root user namespaces: kernel.unprivileged_userns_clone is 0"
+fi
+if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+  refused_by kernel/apparmor_restrict_unprivileged_userns=1 "the host lets a program use user namespaces only by an AppArmor profile, and flint has none: kernel.apparmor_restrict_unprivileged_userns is not 0"
+fi
 
 # The escape child, outside any sandbox, reports what it could do: the test can see an escape.
 frame='{"v":1,"kind":"request","id":"1","generation":"0","payload":{"command":{"method":"viewport","params":{"width":1280,"height":720}}}}'
