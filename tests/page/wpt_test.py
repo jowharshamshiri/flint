@@ -14,7 +14,7 @@ tests/profiles/wpt/open.json names the included cases that are open, each with i
 accepts of them a failure by their time limit, and no other (gate.py's `settle`).
 
 A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser this does
-with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions, the cookies that a document has
+with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions (Shift with Tab alone), the cookies that a document has
 (read from `exportState`; the test server expires them, as `importState` is refused while there is a page) and the console's entries.
 A wheel and a button that is held down are in no command, and an action that needs one is refused.
 
@@ -134,8 +134,8 @@ VENDOR = """
   } } };
   internal.action_sequence = actions => {
     // A press and release over an element is a click; keys go one by one. Others are not Flint's to do.
-    let over = null, down = false;
-    const steps = [];
+    let over = null, down = false, shift = null;
+    const steps = [], keys = value => steps.push(() => ["keys", document.activeElement, value]);
     for (const source of actions) {
       for (const action of source.actions) {
         if (action.type === "pointerMove") {
@@ -143,17 +143,25 @@ VENDOR = """
         } else if (action.type === "pointerDown") {
           down = true;
         } else if (action.type === "pointerUp") {
-          if (down && over) steps.push(["click", over, null]);
+          if (down && over) { const element = over; steps.push(() => ["click", element, null]); }
           down = false;
+        } else if (action.type === "keyDown" && action.value === "\ue008") {
+          shift = "alone";
+        } else if (action.type === "keyUp" && action.value === "\ue008") {
+          // Shift by itself is asked for too, and refused: no command has it.
+          if (shift === "alone") keys("\ue008");
+          shift = null;
         } else if (action.type === "keyDown") {
-          steps.push(["keys", document.activeElement, action.value]);
+          keys((shift ? "\ue008" : "") + action.value);
+          shift = shift && "used";
         } else if (action.type !== "keyUp" && action.type !== "pause") {
           return Promise.reject(new Error("the driver has no " + action.type));
         }
       }
     }
     if (down) return Promise.reject(new Error("the driver holds no button down"));
-    return steps.reduce((before, step) => before.then(() => ask(...step)), Promise.resolve());
+    if (shift) return Promise.reject(new Error("the driver holds no key down"));
+    return steps.reduce((before, step) => before.then(() => ask(...step())), Promise.resolve());
   };
 })();
 """
@@ -165,7 +173,7 @@ LOOK = """() => {
   return { id: next.id, what: next.what, given: next.given };
 }"""
 # WebDriver's code points for the keys that `key` has (testdriver's send_keys).
-KEYS = {"\ue003": "Backspace", "\ue004": "Tab", "\ue006": "Enter", "\ue007": "Enter", "\ue00c": "Escape", "\ue010": "End", "\ue011": "Home",
+KEYS = {"\ue008\ue004": "Shift+Tab", "\ue003": "Backspace", "\ue004": "Tab", "\ue006": "Enter", "\ue007": "Enter", "\ue00c": "Escape", "\ue010": "End", "\ue011": "Home",
         "\ue012": "ArrowLeft", "\ue013": "ArrowUp", "\ue014": "ArrowRight", "\ue015": "ArrowDown", "\ue017": "Delete"}
 # testharness.js's own limits are 10 s and, for a case that says it is long, 60 s; a page has that and some more.
 LIMIT = {False: 15, True: 60}
@@ -297,7 +305,7 @@ def serve_request(session, asked):
             done = {} if disabled else done
     else:
         session.need("evaluate", source="id => { __flint_asked.find(a => a.id === id).element.focus(); }", args=[asked["id"]])
-        for part in re.findall("[\ue000-\uf8ff]|[^\ue000-\uf8ff]+", asked["given"]):
+        for part in re.findall("\ue008\ue004|[\ue000-\uf8ff]|[^\ue000-\uf8ff]+", asked["given"]):
             if part in KEYS:
                 done = session.ask("key", key=KEYS[part])
             elif "\ue000" <= part <= "\uf8ff":
@@ -400,11 +408,22 @@ class Pictures:
         return (most, count), None
 
 
-SETTLED = """() => new Promise(resolve => {
+# Ends when the page is as it is to be drawn, with null, or when it asks for something of its driver, with that.
+SETTLED = """rendered => new Promise(resolve => {
   const root = document.documentElement;
   const waits = () => root && (root.classList.contains("reftest-wait") || root.classList.contains("test-wait"));
-  const look = () => waits() ? setTimeout(look, 20) : requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)));
-  if (root) root.dispatchEvent(new Event("TestRendered", { bubbles: true }));
+  const look = () => {
+    const next = window.__flint_asked && window.__flint_asked.find(a => !a.taken);
+    if (next) {
+      next.taken = true;
+      resolve({ id: next.id, what: next.what, given: next.given });
+    } else if (waits()) {
+      setTimeout(look, 20);
+    } else {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)));
+    }
+  };
+  if (root && !rendered) root.dispatchEvent(new Event("TestRendered", { bubbles: true }));
   look();
 })"""
 
@@ -460,7 +479,10 @@ def main(argv):
         session = Session(launcher, folder, origins, ca, env, limit, viewport)
         try:
             session.need("navigate", url=url)
-            session.need("evaluate", source=SETTLED)
+            asked = session.need("evaluate", source=SETTLED, args=[False])["value"]
+            while asked is not None:
+                serve_request(session, asked)
+                asked = session.need("evaluate", source=SETTLED, args=[True])["value"]
             return session, session.picture()
         except Gone:
             session.end()
