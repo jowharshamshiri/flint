@@ -760,7 +760,7 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 158 cases give one to
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 154 cases give one to
 script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
@@ -791,7 +791,6 @@ aside. That a property is not supported is no reason by itself; the reason is th
 | `flex-line-count` | F10 flexbox | A property of a later level (balanced flex lines), not in the frozen CSS Flexbox 1. |
 | `reading-flow`, `reading-order` | F10 flexbox, grid | The order of the focus and of speech, not of layout. |
 | `backface-visibility`, `perspective`, `perspective-origin`, `transform-style` | F10 2D transforms | 3D, which F11 leaves out. |
-| `transform-box` | F10 2D transforms | F10 names 2D transforms; the choice of the box that they refer to, which CSS Transforms 1 gives this property, is outside this profile. |
 | `d` | F11 SVG path | The path attribute as a CSS property (SVG 2). Flint draws the attribute. |
 | `orphans`, `filter`, `mask-image`, `offset-path`, `offset-rotate`, `shape-outside`, `initial-letters`, `initial-letters-wrap`, `initial-letters-align`, `initial-sizing` | none | Printing, filters, masks, motion paths, float shapes and drop caps, which the rules by name leave out. |
 

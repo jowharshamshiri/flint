@@ -7,7 +7,7 @@
 
 use crate::color::{self, Rgba};
 use crate::display::{self, DisplayList};
-use crate::path::{Path, Rule};
+use crate::path::{self, Path, Rule};
 use crate::shade::{Gradient, Image, Shader, Shape, Source, Stop, Tile};
 use crate::stroke::{self, Poly, Stroke};
 use crate::surface::Surface;
@@ -15,8 +15,9 @@ use css::color::Color;
 use css::space::{self, ONE};
 use css::svg::{multiply, number, separator, Affine, IDENTITY};
 use layout::geom::{self, Rect};
-use layout::matrix::{self, Matrix};
-use layout::svg::{self, Align, Geometry, Item, Length, Paint, Painting, Scene};
+use layout::matrix::{self, Matrix, Reference};
+use layout::svg::{self, Align, Element, Geometry, Item, Length, Paint, Painting, Scene};
+use dom::node::NodeId;
 use std::vec::Vec;
 
 /// The most viewports and transforms open at once.
@@ -82,6 +83,11 @@ fn resolve(l: &Length, w: i64, h: i64) -> i64 {
 /// Paints `scene` into the content box `content` (layout units) of its outer `svg` element, that box snapped to
 /// device pixels: its viewport's edges then lie on pixel boundaries, as the clips to it do.
 pub fn paint(list: &mut DisplayList, scene: &Scene, content: &Rect) {
+    draw(list, scene, &scene.items, outermost(scene, content), content, scene.patterns.len());
+}
+
+/// The viewport of the outer `svg` element of `scene`, whose content box is `content`.
+fn outermost(scene: &Scene, content: &Rect) -> Viewport {
     let box_px = content.snapped();
     let w = geom::wide(geom::max(geom::sub(box_px.x1, box_px.x0), 0)).saturating_mul(ONE);
     let h = geom::wide(geom::max(geom::sub(box_px.y1, box_px.y0), 0)).saturating_mul(ONE);
@@ -91,7 +97,223 @@ pub fn paint(list: &mut DisplayList, scene: &Scene, content: &Rect) {
         Some(vb) => (view_transform(vb, 0, 0, w, h, scene.align), vb[2], vb[3]),
         None => (IDENTITY, w, h),
     };
-    draw(list, scene, &scene.items, Viewport { ctm: multiply(&to_page, &root), width: vw, height: vh, clipped: false }, content, scene.patterns.len());
+    Viewport { ctm: multiply(&to_page, &root), width: vw, height: vh, clipped: false }
+}
+
+/// The reference box `[x, y, width, height]` that `transform-box` names `reference`, of the element `node` of `scene`, in its
+/// own user units (CSS Transforms 1 §6); None if it is not in the scene, whose outer `svg` element has content box `content`.
+pub fn reference_box(scene: &Scene, content: &Rect, node: NodeId, reference: Reference) -> Option<[i64; 4]> {
+    let mut found: Option<Element> = None;
+    for e in scene.elements.iter() {
+        if e.node == node {
+            found = Some(*e);
+        }
+    }
+    let e = found?;
+    let base = outermost(scene, content);
+    let places = places(&scene.items, base);
+    let around = match places.get(e.first) {
+        Some(place) => place.around,
+        None => base,
+    };
+    let Some(with_stroke) = by_content(reference) else { return Some([0, 0, around.width, around.height]) };
+    let first = if e.transformed { e.first.saturating_add(1) } else { e.first };
+    Some(rectangle(extent(&scene.items, &places, first, e.end, stroke::scale_of(&around.ctm), with_stroke)))
+}
+
+/// Whether the reference box that `reference` names is of an element's own content, with its strokes or without: an SVG
+/// element has no CSS layout box, so content-box is fill-box, and border-box stroke-box (CSS Transforms 1 §6). None for the
+/// nearest viewport.
+fn by_content(reference: Reference) -> Option<bool> {
+    match reference {
+        Reference::View => None,
+        Reference::Content | Reference::Fill => Some(false),
+        Reference::Border | Reference::Stroke => Some(true),
+    }
+}
+
+/// A bounding box as `[x, y, width, height]`; that of nothing is empty, at the origin (SVG 2 §8.10).
+fn rectangle(b: Option<Extent>) -> [i64; 4] {
+    match b {
+        Some((x0, y0, x1, y1)) => [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)],
+        None => [0, 0, 0, 0],
+    }
+}
+
+/// A bounding box: (x0, y0, x1, y1).
+type Extent = (i64, i64, i64, i64);
+
+/// The rectangle `[x, y, width, height]` that a nested viewport takes in the user space of `v`.
+fn area(v: &Viewport, x: &Length, y: &Length, width: &Length, height: &Length) -> [i64; 4] {
+    [resolve(x, v.width, v.height), resolve(y, v.width, v.height), resolve(width, v.width, v.height), resolve(height, v.width, v.height)]
+}
+
+/// The viewport that covers `of` in the user space of `v`, with the map from its own user space to that one.
+fn nested(v: &Viewport, of: [i64; 4], view_box: &Option<[i64; 4]>, align: Align) -> (Affine, Viewport) {
+    let (map, width, height) = match view_box {
+        Some(vb) => (view_transform(*vb, of[0], of[1], of[2], of[3], align), vb[2], vb[3]),
+        None => ([ONE, 0, 0, ONE, of[0], of[1]], of[2], of[3]),
+    };
+    (map, Viewport { ctm: multiply(&v.ctm, &map), width, height, clipped: false })
+}
+
+/// Where an item of a scene is: the viewport it is in, with the transforms around it; and for one that opens a viewport or
+/// a transform, the map from the user space inside it to the one around it.
+#[derive(Clone, Copy)]
+struct Place {
+    around: Viewport,
+    map: Affine,
+}
+
+/// The place of each of `items`, drawn in viewport `base`.
+fn places(items: &[Item], base: Viewport) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    let mut open: Vec<Viewport> = Vec::new();
+    let mut now = base;
+    // First each transform is as in the nearest viewport. The reference box moves its origin alone, so the scale and the turn
+    // of every place are right already, by which curves are flattened and a stroke that does not scale is drawn.
+    for item in items.iter() {
+        let around = now;
+        let mut map = IDENTITY;
+        match item {
+            Item::PushViewport { x, y, width, height, view_box, align, .. } => {
+                let (to_outer, inner) = nested(&around, area(&around, x, y, width, height), view_box, *align);
+                map = to_outer;
+                open.push(around);
+                now = inner;
+            }
+            Item::PushTransform(t) => {
+                map = matrix::in_user_space(t, [0, 0, around.width, around.height]).unwrap_or(IDENTITY);
+                open.push(around);
+                now.ctm = multiply(&around.ctm, &map);
+            }
+            Item::PopViewport | Item::PopTransform => if let Some(v) = open.pop() {
+                now = v;
+            },
+            _ => {}
+        }
+        out.push(Place { around, map });
+    }
+    // Then those about a bounding box, the inner ones first, as an outer one's box is of what they have moved.
+    let mut i = items.len();
+    while i > 0 {
+        i -= 1;
+        let Some(Item::PushTransform(t)) = items.get(i) else { continue };
+        let Some(with_stroke) = by_content(t.reference) else { continue };
+        let scale = match out.get(i) {
+            Some(place) => stroke::scale_of(&place.around.ctm),
+            None => 0,
+        };
+        let of = rectangle(extent(items, &out, i.saturating_add(1), items.len(), scale, with_stroke));
+        if let Some(place) = out.get_mut(i) {
+            place.map = matrix::in_user_space(t, of).unwrap_or(IDENTITY);
+        }
+    }
+    out
+}
+
+/// The bounding box of the items from `first` up to `end`, or to where what is around them closes, in the user space of the
+/// first (SVG 2 §8.10): of the shapes, seen or not, and of their strokes too `with_stroke`, measured at `scale` layout units to
+/// a unit; clips do not cut it. None if there is no shape.
+fn extent(items: &[Item], places: &[Place], first: usize, end: usize, scale: i64, with_stroke: bool) -> Option<Extent> {
+    let mut found: Option<Extent> = None;
+    let mut open: Vec<Affine> = Vec::new();
+    let mut now = IDENTITY;
+    let mut i = first;
+    while i < items.len() && i < end {
+        let (Some(item), Some(place)) = (items.get(i), places.get(i)) else { return found };
+        i += 1;
+        match item {
+            Item::PushViewport { .. } | Item::PushTransform(_) => {
+                open.push(now);
+                now = multiply(&now, &place.map);
+            }
+            Item::PopViewport | Item::PopTransform => match open.pop() {
+                Some(m) => now = m,
+                None => return found,
+            },
+            Item::Shape { geometry, painting } => {
+                found = with_shape(found, geometry, painting, &place.around, &now, if with_stroke { scale } else { 0 });
+            }
+            Item::PushGroup { .. } | Item::PopGroup => {}
+        }
+    }
+    found
+}
+
+/// `found` made to take in a shape in viewport `v`, through `to`; and its stroke, measured at `scale` layout units to a unit,
+/// unless that is 0. Dashes do not change a stroke's bounding box (SVG 2 §8.10).
+fn with_shape(found: Option<Extent>, g: &Geometry, p: &Painting, v: &Viewport, to: &Affine, scale: i64) -> Option<Extent> {
+    let polys = outline(g, v, stroke::scale_of(&v.ctm));
+    let mut b = found;
+    if polys.len() == 0 {
+        for &q in corners(g, v).iter() {
+            b = reach(b, through(to, q));
+        }
+        return b;
+    }
+    for poly in polys.iter() {
+        for &q in poly.points.iter() {
+            b = reach(b, through(to, q));
+        }
+    }
+    let width = resolve(&p.stroke_width, v.width, v.height);
+    if !p.stroked || width <= 0 || scale == 0 {
+        return b;
+    }
+    let onto = multiply(&[scale, 0, 0, scale, 0, 0], to);
+    let path = if p.non_scaling {
+        // The stroke is in the host coordinate space, and its box in the user space of `to`.
+        let Some(back) = invert(&v.ctm) else { return b };
+        stroked(&host(&polys, &v.ctm), p, width, &multiply(&onto, &multiply(&back, &HOST)))
+    } else {
+        stroked(&polys, p, width, &onto)
+    };
+    if let Some([x0, y0, x1, y1]) = path.extent() {
+        let units = |fine: i64| -> i64 { space::div(fine.saturating_mul(ONE / path::PER_UNIT), scale) };
+        b = reach(reach(b, (units(x0), units(y0))), (units(x1), units(y1)));
+    }
+    b
+}
+
+/// The corners of a shape that has no area to outline, which has a bounding box still (SVG 2 §8.10): a rectangle, circle or
+/// ellipse without a width or a height, and a single point.
+fn corners(g: &Geometry, v: &Viewport) -> Vec<(i64, i64)> {
+    let (w, h) = (v.width, v.height);
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    match g {
+        Geometry::Rect { x, y, width, height, .. } => {
+            let (x, y) = (resolve(x, w, h), resolve(y, w, h));
+            out.push((x, y));
+            out.push((x.saturating_add(resolve(width, w, h).max(0)), y.saturating_add(resolve(height, w, h).max(0))));
+        }
+        Geometry::Circle { cx, cy, .. } => out.push((resolve(cx, w, h), resolve(cy, w, h))),
+        Geometry::Ellipse { cx, cy, rx, ry } => {
+            // A radius that is auto is the other one.
+            let radius = |own: &Option<Length>, other: &Option<Length>| -> i64 {
+                match (own, other) {
+                    (Some(r), _) | (None, Some(r)) => resolve(r, w, h).max(0),
+                    (None, None) => 0,
+                }
+            };
+            let (x, y, ax, ay) = (resolve(cx, w, h), resolve(cy, w, h), radius(rx, ry), radius(ry, rx));
+            out.push((x.saturating_sub(ax), y.saturating_sub(ay)));
+            out.push((x.saturating_add(ax), y.saturating_add(ay)));
+        }
+        Geometry::Points { points, .. } => for &p in points.iter() {
+            out.push(p);
+        },
+        Geometry::Line { .. } | Geometry::Path { .. } => {}
+    }
+    out
+}
+
+/// Point `p` through `m`.
+fn through(m: &Affine, p: (i64, i64)) -> (i64, i64) {
+    (
+        space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]),
+        space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]),
+    )
 }
 
 /// Paints `items` of `scene` in viewport `base`, over at most `content` (layout units). Only patterns of numbers under
@@ -101,7 +323,13 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
     stack.push(base);
     // Transforms pushed within the current viewport, to restore at their pops.
     let mut saved: Vec<Affine> = Vec::new();
+    let places = places(items, base);
+    let mut next: usize = 0;
+    // The groups open that are wholly transparent, and those in them: nothing in them is drawn.
+    let mut unseen: usize = 0;
     for item in items.iter() {
+        let place = places.get(next);
+        next = next.saturating_add(1);
         let top = match stack.last() {
             Some(v) => *v,
             None => return,
@@ -111,18 +339,8 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                 if stack.len() >= MAX_STACK {
                     return;
                 }
-                let px = resolve(x, top.width, top.height);
-                let py = resolve(y, top.width, top.height);
-                let pw = resolve(width, top.width, top.height);
-                let ph = resolve(height, top.width, top.height);
-                let inner = match view_box {
-                    Some(vb) => view_transform(*vb, px, py, pw, ph, *align),
-                    None => [ONE, 0, 0, ONE, px, py],
-                };
-                let (iw, ih) = match view_box {
-                    Some(vb) => (vb[2], vb[3]),
-                    None => (pw, ph),
-                };
+                let of = area(&top, x, y, width, height);
+                let [px, py, pw, ph] = of;
                 // A clip to the viewport, where the transform keeps rectangles axis-aligned.
                 let axis_aligned = top.ctm[1] == 0 && top.ctm[2] == 0;
                 let clipped = *clip && axis_aligned;
@@ -132,7 +350,9 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                     let r = Rect { x0: geom::min(a.x, b.x), y0: geom::min(a.y, b.y), x1: geom::max(a.x, b.x), y1: geom::max(a.y, b.y) };
                     list.push_clip(r);
                 }
-                stack.push(Viewport { ctm: multiply(&top.ctm, &inner), width: iw, height: ih, clipped });
+                let (_, mut inner) = nested(&top, of, view_box, *align);
+                inner.clipped = clipped;
+                stack.push(inner);
             }
             Item::PopViewport => {
                 if stack.len() > 1 {
@@ -143,14 +363,13 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                     }
                 }
             }
-            Item::PushTransform(t) => {
+            Item::PushTransform(_) => {
                 if saved.len() >= MAX_STACK {
                     return;
                 }
                 saved.push(top.ctm);
-                let units = |side: i64| -> i32 { geom::clamp(space::mul(side, 64 * ONE) / ONE) };
-                if let (Some(m), Some(v)) = (matrix::in_viewport(t, units(top.width), units(top.height)), stack.last_mut()) {
-                    v.ctm = multiply(&top.ctm, &m);
+                if let (Some(p), Some(v)) = (place, stack.last_mut()) {
+                    v.ctm = multiply(&top.ctm, &p.map);
                 }
             }
             Item::PopTransform => {
@@ -160,13 +379,21 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                     }
                 }
             }
-            Item::PushGroup { opacity } => {
+            Item::PushGroup { opacity } => if *opacity == 0 || unseen > 0 {
+                unseen = unseen.saturating_add(1);
+            } else {
                 let o = space::mul(*opacity, 255 * ONE).saturating_add(ONE / 2) / ONE;
                 let alpha = if o < 0 { 0 } else if o > 255 { 255 } else { o as u8 };
                 list.push_layer(alpha, *content);
             }
-            Item::PopGroup => list.pop_layer(),
-            Item::Shape { geometry, painting } => shape(list, scene, geometry, painting, &top, patterns),
+            Item::PopGroup => if unseen > 0 {
+                unseen -= 1;
+            } else {
+                list.pop_layer();
+            },
+            Item::Shape { geometry, painting } => if painting.visible && unseen == 0 {
+                shape(list, scene, geometry, painting, &top, patterns);
+            },
         }
     }
     // Close what is still open.
@@ -213,7 +440,6 @@ fn shape(list: &mut DisplayList, scene: &Scene, g: &Geometry, p: &Painting, v: &
     if let Some(b) = brush(scene, &p.stroke, p.stroke_opacity, &p.color, &polys, v, patterns) {
         let width = resolve(&p.stroke_width, v.width, v.height);
         if width > 0 {
-            let mut path = Path::new();
             let mut lengths: Vec<i64> = Vec::new();
             for l in p.dashes.iter() {
                 lengths.push(resolve(l, v.width, v.height));
@@ -221,19 +447,25 @@ fn shape(list: &mut DisplayList, scene: &Scene, g: &Geometry, p: &Painting, v: &
             // A non-scaling stroke (SVG 2 §13.4.7) is drawn in the host coordinate space, CSS px: the outline is
             // mapped there first, and its width and dashes are in px.
             let (shapes, m) = if p.non_scaling { (host(&polys, &v.ctm), HOST) } else { (polys.clone(), v.ctm) };
-            let fine = stroke::scale_of(&m);
             let dashed = stroke::dashes(&shapes, &lengths, resolve(&p.dash_offset, v.width, v.height));
             let pieces = match &dashed {
                 Some(d) => d,
                 None => &shapes,
             };
-            let style = Stroke { width, cap: p.cap, join: p.join, miter_limit: p.miter_limit };
-            for poly in pieces.iter() {
-                stroke::stroke(&mut path, poly, &style, &m, fine);
-            }
-            paint_with(list, path, Rule::NonZero, b);
+            paint_with(list, stroked(pieces, p, width, &m), Rule::NonZero, b);
         }
     }
+}
+
+/// The stroke of `pieces`, `width` wide and in the style of `p`, through `m`.
+fn stroked(pieces: &[Poly], p: &Painting, width: i64, m: &Affine) -> Path {
+    let mut path = Path::new();
+    let fine = stroke::scale_of(m);
+    let style = Stroke { width, cap: p.cap, join: p.join, miter_limit: p.miter_limit };
+    for poly in pieces.iter() {
+        stroke::stroke(&mut path, poly, &style, m, fine);
+    }
+    path
 }
 
 /// What a fill or stroke paints with: a color, or a gradient or pattern over the shape (SVG 2 §13.2).
@@ -451,17 +683,22 @@ fn server(s: &svg::Server, opacity: i64, polys: &[Poly], v: &Viewport) -> Option
 }
 
 /// The bounding box of outlines in user units: (x0, y0, x1, y1); None if they have no points.
-fn bounds(polys: &[Poly]) -> Option<(i64, i64, i64, i64)> {
-    let mut b: Option<(i64, i64, i64, i64)> = None;
+fn bounds(polys: &[Poly]) -> Option<Extent> {
+    let mut b: Option<Extent> = None;
     for poly in polys.iter() {
         for &(x, y) in poly.points.iter() {
-            b = Some(match b {
-                None => (x, y, x, y),
-                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-            });
+            b = reach(b, (x, y));
         }
     }
     b
+}
+
+/// `b` made to take in point `p`.
+fn reach(b: Option<Extent>, p: (i64, i64)) -> Option<Extent> {
+    Some(match b {
+        None => (p.0, p.1, p.0, p.1),
+        Some((x0, y0, x1, y1)) => (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1)),
+    })
 }
 
 /// The inverse of affine `m` (fixed point); None if it is singular.
@@ -485,8 +722,7 @@ fn host(polys: &[Poly], m: &Affine) -> Vec<Poly> {
     for poly in polys.iter() {
         let mut points: Vec<(i64, i64)> = Vec::new();
         for &p in poly.points.iter() {
-            let x = space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]);
-            let y = space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]);
+            let (x, y) = through(m, p);
             points.push((x / 64, y / 64));
         }
         out.push(Poly { points, closed: poly.closed });

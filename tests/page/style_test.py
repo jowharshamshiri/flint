@@ -143,6 +143,17 @@ def used(page):
     page.same("""() => { const t = $('tr'); t.style.cssText = 'box-sizing: border-box; height: 20px; padding: 0'; return ['scale(2)', 'none', 'translate(50%, 10px) rotate(90deg)', 'skewX(45deg) matrix(1, 0, 0, 1, 3, 4)', 'scale(0.5) translate(3px)']
         .map(v => { t.style.transform = v; return getComputedStyle(t).transform; }); }""",
               ["matrix(2, 0, 0, 2, 0, 0)", "none", "matrix(0, 1, -1, 0, 20, 10)", "matrix(1, 0, 1, 1, 7, 4)", "matrix(0.5, 0, 0, 0.5, 1.5, 0)"], "a computed transform is one matrix")
+    page.same("""() => { const t = $('tr'); t.style.cssText = 'box-sizing: content-box; width: 40px; height: 20px; padding: 0 0 0 60px; transform: translateX(50%); transform-origin: 50% 100%';
+        return ['content-box', 'fill-box', 'border-box', 'stroke-box', 'view-box'].map(v => { t.style.transformBox = v; const s = getComputedStyle(t); return [s.transformBox, s.transform, s.transformOrigin]; }); }""",
+              [[v, "matrix(1, 0, 0, 1, %d, 0)" % (w / 2), "%dpx 20px" % (w / 2)] for v, w in (("content-box", 40), ("fill-box", 40), ("border-box", 100), ("stroke-box", 100), ("view-box", 100))],
+              "a transform's percentages are of the box that transform-box names")
+    page.same("""() => { const d = document.body.appendChild(document.createElement('div')); d.innerHTML = `<svg width=100 height=80><g opacity=0><rect x=10 y=10 width=20 height=10 stroke=red stroke-width=6 />
+        <rect x=20 y=10 width=20 height=10 visibility=hidden transform="translate(30 5)"/></g><svg width=50 height=50 viewBox="0 0 10 20"><path d="M0 0H4V2"/></svg><g></g><rect width=50 height=50 display=none /></svg>`;
+        const seen = [...d.querySelectorAll('g, rect, path')].map(e => ['view-box', 'fill-box', 'stroke-box'].map(v => { e.style.cssText = 'transform-origin: 50% 50%; transform-box: ' + v; return getComputedStyle(e).transformOrigin; }));
+        const g = d.querySelector('g'); g.style.cssText = 'transform-box: fill-box; transform: translate(50%, 100%)'; seen.push(getComputedStyle(g).transform); d.remove(); return seen; }""",
+              [["50px 40px", "30px 7.5px", "31.5px 9px"], ["50px 40px", "10px 5px", "13px 8px"], ["50px 40px", "10px 5px", "10px 5px"], ["5px 10px", "2px 1px", "2px 1px"],
+               ["50px 40px", "0px 0px", "0px 0px"], ["50% 50%"] * 3, "matrix(1, 0, 0, 1, 30, 15)"],
+              "  and of an SVG element's own box, seen or not, through the transforms in it, or of its viewport")
     page.same("() => { $('b').style.width = '10%'; return of('b', 'width'); }", ["80px"], "a change shows at once")
     page.same("""() => { const s = document.createElement('p').style; s.webkitFlexGrow = 2; const r = [s.WebkitFlexGrow, s['-webkit-flex-grow'], s.flexGrow]; s.WebkitOrder = 3; return [...r, s.cssText]; }""",
               ["2", "2", "2", "flex-grow: 2; order: 3;"], "a -webkit- name of a flexbox property is an attribute in each of its three forms, of the property itself")
