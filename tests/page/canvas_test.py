@@ -1,6 +1,6 @@
 """Canvas 2D as scripts and the page's picture show it, through `flint run` (docs/specification.md F11).
 
-    canvas_test.py FLINT
+    canvas_test.py FLINT [PART...]
 
 The pages are served by this driver on two loopback ports, two origins. FLINT is the launcher of a flint_runtime folder.
 """
@@ -186,6 +186,48 @@ def pictures(page):
     check(seen == [(255, 0, 0), (255, 255, 255), (0, 0, 255), (0, 0, 255), (255, 255, 255)], "the page shows each canvas's bitmap in its box, scaled to it", seen)
 
 
+def dashes(page):
+    """The first point of a closed subpath is a join before its dashes are cut (HTML, "trace a path"), so a dash that runs over it turns there
+    as at any other corner. SVG 2 §13.5.7 cuts each dash by itself, with its two ends there.
+
+    The path goes around from (20, 10) to (60, 10), (60, 40) and (20, 40): 140 units, 10 wide. Its first line covers y 5 to 15 from x 20 on, its
+    closing line x 15 to 25 from y 10 down. What is left of the corner is the square from (15, 5) to (20, 10), which a join alone paints: a
+    miter all of it, a round join within 5 of (20, 10), and a bevel the triangle (20, 10), (20, 5), (15, 10), where x + y > 25. The pixels
+    looked at are (15, 5), whose center is 6.4 from (20, 10); (16, 7), 4.3 from it with x + y = 24; and (19, 8), within all three."""
+    page.run("""() => { window.corner = (lengths, offset, join, draw) => { fresh(); c.lineWidth = 10; c.lineJoin = join; c.setLineDash(lengths); c.lineDashOffset = offset;
+      if (draw == 'rect') c.strokeRect(20, 10, 40, 30); else { c.beginPath(); c.moveTo(20, 10); c.lineTo(60, 10); c.lineTo(60, 40); c.lineTo(20, 40);
+        if (draw == 'open') c.lineTo(20, 10); else c.closePath(); c.stroke(); }
+      return [[15, 5], [16, 7], [19, 8]].map(([x, y]) => +(c.getImageData(x, y, 1, 1).data[3] > 127)); }; }""")
+    whole, none = [1, 1, 1], [0, 0, 0]
+    for lengths, offset, join, draw, wanted, what in [
+        # The pattern is 35 long, four times in 140: 10 of a dash are after the start and 10 before it.
+        ([20, 15], 10, "miter", "path", whole, "a dash over the start of a closed path has its miter there"),
+        ([20, 15], 10, "round", "path", [0, 1, 1], "or its round join"),
+        ([20, 15], 10, "bevel", "path", [0, 0, 1], "or its bevel"),
+        ([20, 15], 10, "miter", "rect", whole, "and so has a rectangle's"),
+        ([20, 15], 10, "miter", "open", none, "a path that comes back to its start and is not closed has two ends there"),
+        ([500, 5], 0, "miter", "path", whole, "a dash that is longer than the path goes all around"),
+        # 45 three times and 5 of a dash: a dash is at both ends.
+        ([30, 15], 0, "miter", "path", whole, "a dash that ends at the start joins the one that begins there"),
+        ([30, 15], -45, "miter", "path", whole, "with an offset of a whole pattern back too"),
+        ([30, 15], 45, "miter", "path", none, "but not where a gap ends at the start: 45 is not more than the pattern, so the last gap comes before 0"),
+        ([5, 5, 30, 5], 10, "miter", "path", none, "nor where a gap within the pattern does"),
+        # 40 three times and a dash of 20, whose end is the path's.
+        ([20, 20], 0, "miter", "path", none, "nor where one begins at the end"),
+        ([20, 15], 25, "miter", "path", none, "and nothing is there where a gap is over the start"),
+    ]:
+        page.same(f"() => corner({lengths}, {offset}, '{join}', '{draw}')", wanted, what)
+    page.same("() => { corner([20, 15], 10, 'miter', 'path'); return [[29, 10], [31, 10], [20, 19], [20, 21], [20, 7]].map(([x, y]) => +(c.getImageData(x, y, 1, 1).data[3] > 127)); }",
+              [1, 0, 1, 0, 1], "that dash is 10 long on each side of the corner")
+
+    for lengths in ["20 15", "500 5"]:
+        page.run(f"""() => {{ document.body.insertAdjacentHTML('beforeend', '<svg id=v width=100 height=50 style="position: absolute; left: 0; top: 0; background: #fff"><path d="M20 10h40v30h-40z" fill="none" stroke="#000" stroke-width="10" stroke-dasharray="{lengths}" stroke-dashoffset="10"/></svg>'); }}""")
+        rows = pixels(base64.b64decode(page.flint.ask("screenshot")["base64"]))
+        seen = [rows[y][x * 4] < 128 for x, y in [(15, 5), (16, 7), (19, 8), (25, 10), (20, 15)]]
+        check(seen == [False, False, False, True, True], f"SVG's dashes of {lengths} have two ends at the start", seen)
+        page.run("() => { $('v').remove(); }")
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     origins = [f"http://127.0.0.1:{server.server_port}" for server in servers]
@@ -197,7 +239,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), origins, folder)
         flint.ask("navigate", url=origins[0] + "/")
-        for part in [state, paths, text, matrices, costs, pictures, faces]:
+        for part in [state, paths, dashes, text, matrices, costs, pictures, faces]:
+            if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
+                continue
             try:
                 part(Page(flint, origins[0]))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
