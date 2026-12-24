@@ -179,6 +179,8 @@ The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Stan
 | `mimic` | can | Apache-2.0 |
 | `larder` | can | Apache-2.0 |
 | `nest` | can | Apache-2.0 |
+| `basilisk` | can | Apache-2.0 |
+| `tinseal` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
