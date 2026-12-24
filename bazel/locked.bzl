@@ -231,7 +231,6 @@ def _locked_impl(mctx):
             "wpt/service-workers/service-worker/resources/fetch-access-control.py",
             "wpt/service-workers/service-worker/resources/test-helpers.sub.js",
             "wpt/css/css-scroll-snap/support/common.js",
-            "wpt/css/css-transitions/support/helper.js",
             "wpt/wai-aria/scripts/aria-utils.js",
             "wpt/web-animations/resources/timing-utils.js",
             "wpt/web-animations/testcommon.js",
