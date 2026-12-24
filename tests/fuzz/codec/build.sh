@@ -29,6 +29,14 @@ trap 'rm -rf "$work"' EXIT
 sanitizers="-fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined"
 flags="$sanitizers -fsanitize-coverage=trace-pc -U_FORTIFY_SOURCE -O1 -g1 -fno-omit-frame-pointer"
 mkdir "$work/bin"
+# The toolchain's loader and shared libraries, which every program that is linked here runs with: the libraries' own builds run some, and the
+# host's AddressSanitizer may be one that ends at random where Linux spreads addresses over 32 bits.
+mkdir -p "$prefix/run"
+cp -L "$("$gcc" -print-file-name=ld-linux-x86-64.so.2)" "$prefix/run/loader"
+for library in libasan.so.8 libubsan.so.1 libstdc++.so.6 libgcc_s.so.1 libm.so.6 libc.so.6 libpthread.so.0 libdl.so.2 librt.so.1; do
+  file=$("$gcc" -print-file-name="$library")
+  [ "$file" != "$library" ] && cp -L "$file" "$prefix/run/$library"
+done
 "$gcc" -O2 -fPIC -c "$coverage" -o "$work/coverage.o"
 for compiler in gcc g++; do
   real=$gcc
@@ -39,14 +47,14 @@ for compiler in gcc g++; do
 for argument; do
   case \$argument in -c | -E | -S | -M | -MM) exec "$real" "\$@" $flags ;; esac
 done
-exec "$real" "\$@" $flags "$work/coverage.o"
+exec "$real" "\$@" $flags "$work/coverage.o" -Wl,--dynamic-linker=$prefix/run/loader -Wl,-rpath,$prefix/run
 END
   chmod +x "$work/bin/$target-$compiler"
 done
 PATH=$work/bin:$PATH
 bash "$script" "$target" "$prefix" "${libraries[@]}"
 
-mkdir -p "$prefix/bin" "$prefix/run"
+mkdir -p "$prefix/bin"
 archives=()
 for archive in harfbuzz freetype fribidi png16 jpeg lcms2 woff2dec brotlidec z; do archives+=("$prefix/lib/lib$archive.a"); done
 objects=()
@@ -58,10 +66,5 @@ done
 # Both paths are below PREFIX: Linux finds the loader from the folder that the program is started in.
 "$gxx" $sanitizers "${objects[@]}" "$work/coverage.o" "${archives[@]}" -lm -Wl,--dynamic-linker=run/loader -Wl,-rpath,'$ORIGIN/../run' \
   -o "$prefix/bin/flint-codec"
-cp -L "$("$gcc" -print-file-name=ld-linux-x86-64.so.2)" "$prefix/run/loader"
-for library in libasan.so.8 libubsan.so.1 libstdc++.so.6 libgcc_s.so.1 libm.so.6 libc.so.6 libpthread.so.0 libdl.so.2 librt.so.1; do
-  file=$("$gcc" -print-file-name="$library")
-  [ "$file" != "$library" ] && cp -L "$file" "$prefix/run/$library"
-done
 "$prefix/run/loader" --list "$prefix/bin/flint-codec" > "$work/list" || { cat "$work/list" >&2; exit 1; }
 ! grep -v 'bin/../run/\|linux-vdso\|loader' "$work/list" | grep -q . || { echo "the program takes what is not the toolchain's:" >&2; cat "$work/list" >&2; exit 1; }
