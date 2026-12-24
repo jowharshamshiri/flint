@@ -48,6 +48,9 @@ This adds the can NAME to one of flint's crates.
 
 7. Run `scripts/bootstrap.sh`, which acquires the can, and build the crate.
 
+If the crate proves limits of itself, as flint's do in `specs/Allows.antt`, the can has to state its own in a file of that name.
+Without it, each call to the can leaves a goal `...-effects : DoesNoOther (...)` that nothing proves. The can's author adds the file.
+
 ## Move to another version
 
 Change `version`, `released`, `sha256`, `commit` and `tree` in the entry, and run `scripts/bootstrap.sh`. The build refuses a can
