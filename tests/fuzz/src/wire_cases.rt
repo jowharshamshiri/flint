@@ -1,0 +1,156 @@
+//! The external protocol. A case is a byte that says how, a 2-byte number that says how the bytes are cut, and the bytes:
+//!
+//! - 0: a JSON text. The answer is whether it is accepted and the kinds, counts and texts of its values, or why it is refused.
+//! - 1: a stream of request lines, cut in pieces. The answer is what each line is.
+//! - 2: a stream of frames, cut in pieces. The answer is each frame's body.
+//! - 3: a configuration file, and an origin.
+
+use crate::{broken, Answer, Input};
+use std::vec::Vec;
+use wire::config;
+use wire::envelope::{self, Lines, Recent};
+use wire::frame::{self, Frames};
+use wire::json::{self, Kind, Refusal};
+use wire::origin::{self, PlainHttp};
+use wire::text::Text;
+
+/// The length of the next piece of a stream, by a generator that `state` is of.
+fn piece(state: &mut u32, left: usize) -> usize {
+    *state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let length = match (*state >> 16) % 4 {
+        0 => 1,
+        1 => ((*state >> 18) % 7) as usize,
+        2 => ((*state >> 18) % 200) as usize,
+        _ => left,
+    };
+    length.min(left)
+}
+
+fn document(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    match json::parse(bytes) {
+        Err(why) => out.raw(match why {
+            Refusal::Encoding => b"refused: encoding",
+            Refusal::Syntax => b"refused: syntax",
+            Refusal::Depth => b"refused: depth",
+            Refusal::DuplicateKey => b"refused: key",
+        }),
+        Ok(document) => {
+            out.raw(b"accepted");
+            for node in &document.nodes {
+                out.raw(b"\n");
+                out.raw(match node.kind {
+                    Kind::Null => b"null ",
+                    Kind::True => b"true ",
+                    Kind::False => b"false ",
+                    Kind::Number => b"number ",
+                    Kind::String => b"string ",
+                    Kind::Array => b"array ",
+                    Kind::Object => b"object ",
+                });
+                out.number(node.count as u64);
+                out.raw(b" ");
+                out.string(document.text_of(node.key));
+                out.raw(b" ");
+                if node.kind == Kind::String {
+                    out.string(document.text_of(node.span));
+                } else if node.kind == Kind::Number {
+                    out.raw(bytes.get(node.span.start..node.span.end).unwrap_or(b"?"));
+                }
+            }
+        }
+    }
+    out.bytes
+}
+
+/// What each of the stream's lines is, the stream pushed in pieces by `cuts`, or whole for none.
+fn lines(stream: &[u8], cuts: Option<u32>) -> Vec<u8> {
+    let mut out = Text::new();
+    let mut lines = Lines::new();
+    let mut recent = Recent::new();
+    let mut state = cuts.unwrap_or(0);
+    let mut rest = stream;
+    while rest.len() > 0 {
+        let length = if cuts.is_some() { piece(&mut state, rest.len()) } else { rest.len() };
+        let (now, after) = rest.split_at(length);
+        rest = after;
+        if !lines.push(now) {
+            out.raw(b"too long\n");
+            break;
+        }
+        while let Some(line) = lines.next() {
+            match envelope::parse(line, &mut recent) {
+                Ok(request) => {
+                    out.raw(&envelope::success(&request.id, b"{}"));
+                    out.raw(request.method.name());
+                }
+                Err(rejection) => match &rejection.id {
+                    Some(id) => out.raw(&envelope::failure(Some(id.as_slice()), rejection.code, rejection.message)),
+                    None => out.raw(&envelope::failure(None, rejection.code, rejection.message)),
+                },
+            }
+            out.raw(b"\n");
+        }
+    }
+    out.boolean(lines.partial());
+    out.bytes
+}
+
+fn frames(stream: &[u8], cuts: Option<u32>) -> Vec<u8> {
+    let mut out = Text::new();
+    let mut frames = Frames::new();
+    let mut state = cuts.unwrap_or(0);
+    let mut rest = stream;
+    while rest.len() > 0 {
+        let length = if cuts.is_some() { piece(&mut state, rest.len()) } else { rest.len() };
+        let (now, after) = rest.split_at(length);
+        rest = after;
+        let whole = frames.push(now);
+        while let Some(body) = frames.next() {
+            out.string(&body);
+            // What was a frame is one again.
+            match frame::frame(&body) {
+                Some(framed) => out.number(framed.len() as u64),
+                None => out.raw(b"no frame"),
+            }
+        }
+        if !whole {
+            out.raw(b"refused");
+            return out.bytes;
+        }
+    }
+    out.boolean(frames.between());
+    out.bytes
+}
+
+pub fn run(input: &mut Input) -> Answer {
+    let how = input.byte() % 4;
+    let cuts = input.short() as u32;
+    if how == 3 {
+        let source = input.bytes();
+        let mut out = Text::new();
+        match config::validate(source, PlainHttp::Loopback) {
+            Ok(config) => {
+                out.raw(b"valid ");
+                out.number(config.allow_origins.len() as u64);
+                out.number(config.timeout_ms as u64);
+            }
+            Err(problem) => {
+                out.string(&problem.field);
+                out.raw(problem.message);
+            }
+        }
+        out.boolean(config::is_pem_bundle(source));
+        out.boolean(origin::parse(input.all(), PlainHttp::Loopback).is_ok());
+        return Ok(out.bytes);
+    }
+    let bytes = input.all();
+    if how == 0 {
+        return Ok(document(bytes));
+    }
+    let (whole, cut) = if how == 1 { (lines(bytes, None), lines(bytes, Some(cuts))) } else { (frames(bytes, None), frames(bytes, Some(cuts))) };
+    if whole != cut {
+        return broken(b"a stream gives something else when it comes in other pieces");
+    }
+    Ok(whole)
+}

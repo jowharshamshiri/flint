@@ -1,0 +1,175 @@
+//! The internal protocol. A case is a byte for the child's role (0 network, 1 worker, 2 codec) and a 2-byte generation, then steps to
+//! its end, each a byte and what it needs. The answer has a line for each step, which the driver holds against a model of its own:
+//!
+//! - 0: the supervisor sends a request: `sent ID`, or `full`.
+//! - 1, a frame's body with its 4-byte length: the child's frame on that channel: the event, or the violation, after which a
+//!   supervisor ends the child, and this case ends.
+//! - 2, a 2-byte id: whether a cancel can be sent for it.
+//! - 3, a body with its length: the page's frame on a line to the helper: what it asks, or the violation, which ends this case.
+//! - 4, a 2-byte id: the last frame of the page's request was sent.
+//! - 5, a 2-byte id and a body with its length: the launcher's reply to that control request.
+//!
+//! After each step comes how many requests are open on the channel.
+
+use crate::{broken, Answer, Input};
+use std::vec::Vec;
+use wire::frame::{self, Frames};
+use wire::ipc::{self, Asked, Channel, Event, Role, Served, Violation, MAX_OUTSTANDING};
+use wire::text::Text;
+
+fn violation(out: &mut Text, violation: Violation) {
+    out.raw(b"violation ");
+    out.raw(match violation {
+        Violation::Length => b"length",
+        Violation::Malformed => b"malformed",
+        Violation::Kind => b"kind",
+        Violation::Id => b"id",
+        Violation::Sequence => b"sequence",
+        Violation::Generation => b"generation",
+        Violation::Budget => b"budget",
+    });
+}
+
+fn numbered(out: &mut Text, name: &[u8], number: u64) {
+    out.raw(name);
+    out.raw(b" ");
+    out.number(number);
+}
+
+fn event(out: &mut Text, event: &Event) {
+    match event {
+        Event::Reply { id, ok, streamed } => {
+            numbered(out, b"reply", *id);
+            out.raw(if *ok { b" ok" } else { b" failed" });
+            out.raw(if *streamed { b" streamed" } else { b"" });
+        }
+        Event::Chunk { id, length, eof, failed } => {
+            numbered(out, b"chunk", *id);
+            numbered(out, b" of", *length);
+            out.raw(if *eof { b" eof" } else { b"" });
+            out.raw(if *failed { b" failed" } else { b"" });
+        }
+        Event::Fatal { code } => {
+            out.raw(b"fatal ");
+            out.raw(code.name());
+        }
+        Event::Write => out.raw(b"write"),
+        Event::Page => out.raw(b"page"),
+    }
+}
+
+/// Whether `framed` is one whole frame that `ipc::parse` takes, with this id.
+fn is_sound(framed: Vec<u8>, id: u64) -> bool {
+    let mut frames = Frames::new();
+    if !frames.push(&framed) || !frames.between() {
+        return false;
+    }
+    let Some(body) = frames.next() else { return false };
+    match ipc::parse(body) {
+        Ok(frame) => frame.id == id && frames.next().is_none(),
+        Err(_) => false,
+    }
+}
+
+pub fn run(input: &mut Input) -> Answer {
+    let role = match input.byte() % 3 {
+        0 => Role::Network,
+        1 => Role::Worker,
+        _ => Role::Codec,
+    };
+    let generation = input.short() as u64;
+    let mut channel = Channel::new(role, generation);
+    let mut served = Served::new(role, generation);
+    let mut out = Text::new();
+    while !input.is_empty() {
+        let mut ended = false;
+        match input.byte() % 6 {
+            0 => match channel.request(b"{}") {
+                Some((id, framed)) => {
+                    numbered(&mut out, b"sent", id);
+                    if !is_sound(framed, id) {
+                        return broken(b"a request that the channel makes is no frame");
+                    }
+                }
+                None => out.raw(b"full"),
+            },
+            1 => match ipc::parse(input.bytes().to_vec()) {
+                Ok(frame) => {
+                    if frame::frame(ipc::payload_text(&frame)).is_none() {
+                        return broken(b"a frame's payload has no text");
+                    }
+                    match channel.receive(&frame) {
+                        Ok(got) => event(&mut out, &got),
+                        Err(why) => {
+                            violation(&mut out, why);
+                            ended = true;
+                        }
+                    }
+                }
+                Err(why) => {
+                    violation(&mut out, why);
+                    ended = true;
+                }
+            },
+            2 => {
+                let id = input.short() as u64;
+                match channel.cancel(id) {
+                    Some(framed) => {
+                        out.raw(b"cancel");
+                        if !is_sound(framed, id) {
+                            return broken(b"a cancel that the channel makes is no frame");
+                        }
+                    }
+                    None => out.raw(b"no cancel"),
+                }
+            }
+            3 => {
+                let asked = match ipc::parse(input.bytes().to_vec()) {
+                    Ok(frame) => served.receive(&frame),
+                    Err(why) => Err(why),
+                };
+                match asked {
+                    Ok(Asked::Request(id)) => {
+                        numbered(&mut out, b"asked", id);
+                        if !served.is_open(id) {
+                            return broken(b"a page's request is not open once it came");
+                        }
+                    }
+                    Ok(Asked::Cancel(id)) => numbered(&mut out, b"cancelled", id),
+                    Err(why) => {
+                        violation(&mut out, why);
+                        ended = true;
+                    }
+                }
+            }
+            4 => {
+                let id = input.short() as u64;
+                out.raw(if served.is_open(id) { b"closed" } else { b"was closed" });
+                served.close(id);
+                if served.is_open(id) {
+                    return broken(b"a page's request is open once it is closed");
+                }
+            }
+            _ => {
+                let id = input.short() as u64;
+                match ipc::parse(input.bytes().to_vec()) {
+                    Ok(frame) => match ipc::launcher_reply(&frame, id, generation) {
+                        Ok(()) => out.raw(b"done"),
+                        Err(None) => out.raw(b"refused"),
+                        Err(Some(why)) => violation(&mut out, why),
+                    },
+                    Err(why) => violation(&mut out, why),
+                }
+            }
+        }
+        if channel.open_requests() > MAX_OUTSTANDING {
+            return broken(b"more requests are open than may be");
+        }
+        numbered(&mut out, b", open", channel.open_requests() as u64);
+        out.raw(b"\n");
+        if ended {
+            break;
+        }
+    }
+    Ok(out.bytes)
+}
