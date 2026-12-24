@@ -231,3 +231,27 @@ bazel_in() {
   env -C "$folder" BAZELISK_BASE_URL=https://github.com/bazelbuild/bazel/releases/download BAZELISK_VERIFY_SHA256="$sum" \
     "$TOOLS/bazel" "${@:2}"
 }
+
+# The release that this checkout builds, from its one definition.
+release_version() {
+  local version
+  version=$(sed -En 's/^RELEASE = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$FLINT_ROOT/bazel/release.bzl")
+  [ -n "$version" ] || fail "bazel/release.bzl defines no RELEASE of the form 1.2.3"
+  echo "$version"
+}
+
+# ready_to_build: checks deps.lock, and that scripts/bootstrap.sh has set this checkout up.
+ready_to_build() {
+  need git jq
+  validate_lock
+  [ -x "$TOOLS/bazel" ] && [ -f "$FLINT_ROOT/.flint/bazelrc" ] && [ -x "$RATTLE/rattle/build/rattle" ] ||
+    fail "this checkout is not set up: run scripts/bootstrap.sh first"
+}
+
+# unchanged: fails if the checkout has a change that is not committed, since what is built of it names its commit.
+unchanged() {
+  local changes
+  changes=$(git -C "$FLINT_ROOT" status --porcelain) || fail "$FLINT_ROOT is no Git checkout, and a release names its commit"
+  [ -z "$changes" ] || fail "the checkout has changes that are not committed, and a release names its commit:
+$changes"
+}

@@ -27,6 +27,9 @@ scripts/bootstrap.sh
 scripts/bazel build //runtime:flint
 ```
 
+`scripts/build.sh --release` builds and proves everything that a release has, `scripts/test.sh --all` runs every test, and
+`scripts/package.sh` makes the archives in `dist/` ([docs/release.md](docs/release.md)).
+
 The build leaves the runtime in `bazel-bin/runtime/flint/`, whose `flint` runs `--version`, `--self-test` and
 `run --config PATH`. [docs/interfaces.md](docs/interfaces.md) describes the commands, the configuration's schema and
 which requests the build answers.
@@ -54,6 +57,7 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | [docs/trust-register.md](docs/trust-register.md) | What the proofs cover, and what they trust |
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |
 | [docs/bootstrap.md](docs/bootstrap.md), [docs/toolchain.md](docs/toolchain.md) | Setting up the toolchain, and changing it |
+| [docs/release.md](docs/release.md) | Making, signing and verifying a release |
 | [docs/probes.md](docs/probes.md) | The checks of what Rattle can do on a host |
 
 ## Licence

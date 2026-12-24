@@ -1,0 +1,32 @@
+# flint @RELEASE@
+
+flint is a headless web browser engine for x86-64 Linux. An application drives it over standard input and output, one JSON object a line: it
+opens pages, clicks, types, reads and takes pictures.
+
+## Try it
+
+```sh
+./flint --self-test
+python3 examples/greeting.py ./flint
+```
+
+The self-test checks that flint can isolate its pages on this host; if it cannot, the message says what is missing, and
+[docs/operator-guide.md](docs/operator-guide.md) what to do. The example needs Python 3 and nothing else. It starts its own web page on
+127.0.0.1:8443, fills in the form, and prints `success: Hello, Ada, in result.png of 1280 x 720`.
+
+## Documents
+
+| Document | What it is for |
+|---|---|
+| [docs/api-reference.md](docs/api-reference.md) | Every command, method, error and limit |
+| [docs/operator-guide.md](docs/operator-guide.md) | Checking the archive, isolation, origins, certificates, recovery, updates |
+| [docs/supported-profile.md](docs/supported-profile.md) | What pages may use |
+
+`schemas/` has the protocol as JSON Schema. `manifest.json` lists every file with its SHA-256, and `sbom.spdx.json` what flint is made of.
+
+## Licence
+
+flint is under the Apache License 2.0, in `LICENSE`. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), `licenses/` and `resources/fonts/` have the licences
+of what comes from others. glibc and FriBidi, under the LGPL 2.1 or later, are linked into flint's native programs:
+`flint-@RELEASE@-relink-linux-x86_64.tar.zst`, published beside this archive, has their sources and all that you need to link the programs with
+versions of your own.
