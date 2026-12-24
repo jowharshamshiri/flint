@@ -58,6 +58,7 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |
 | [docs/bootstrap.md](docs/bootstrap.md), [docs/toolchain.md](docs/toolchain.md) | Setting up the toolchain, and changing it |
 | [docs/release.md](docs/release.md) | Making, signing and verifying a release |
+| [docs/workloads.md](docs/workloads.md) | How time and memory are measured, and what is measured |
 | [docs/probes.md](docs/probes.md) | The checks of what Rattle can do on a host |
 
 ## Licence

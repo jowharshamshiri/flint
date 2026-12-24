@@ -15,8 +15,9 @@ three, and FriBidi into the codec helper. This archive has what you need to use 
 
 1. For another FriBidi, build it as a static library and put it in place of `lib/flint-codec/libfribidi.a`.
 2. For another glibc, have a compiler that links statically with it.
-3. Have GNU ld 2.45 or later behind the compiler. An older one links the objects without an error into programs that crash, so `relink.sh`
-   refuses it. The release itself was linked by [this toolchain](@TOOLCHAIN@).
+3. Have GNU ld 2.45 or later behind the compiler; `relink.sh` refuses an older one. The objects mark instructions that push an address
+   (`R_X86_64_GOTPCRELX` on `push`), which the linker may shorten. An older linker does not know the mark on a push: it writes a call in its
+   place, without an error, and the network helper crashes as it starts. The release itself was linked by [this toolchain](@TOOLCHAIN@).
 4. Link the programs into a new folder, with that compiler or your own `gcc`:
 
    ```sh
