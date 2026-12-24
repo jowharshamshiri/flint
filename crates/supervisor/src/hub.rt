@@ -21,6 +21,7 @@ use session::cookie::Context;
 use session::site;
 use session::storage::{Area, Storage};
 use session::whole;
+use std::collections::VecDeque;
 use std::vec::Vec;
 use transport::exchange::{self, Fetch, Header};
 use transport::route::{self, Route};
@@ -119,6 +120,8 @@ pub struct Hub {
     pub broker: Broker,
     /// The origins' storage: each page works on a copy of its own origin's, and says what it writes.
     pub storage: Storage,
+    /// How many requests may be made at once (`maxParallelRequests`), a navigation's own among them.
+    parallel: usize,
     pub worker: Option<Child>,
     /// None after one broke, until `restart_network`.
     pub network: Option<Child>,
@@ -126,6 +129,8 @@ pub struct Hub {
     /// The URL of the worker's document.
     pub page: Option<Url>,
     relays: Vec<Relay>,
+    /// The page's requests that wait for room, in order, by their ids on its line.
+    held: VecDeque<(u64, Fetch)>,
     /// The names that were resolved, each with its addresses and until when they are used.
     names: Vec<(Vec<u8>, Vec<Address>, u64)>,
     /// The page's codec jobs, each by the codec helper's id and the page's.
@@ -199,8 +204,10 @@ fn who(side: Side) -> Who {
 }
 
 impl Hub {
-    pub fn new(launcher: Launcher, broker: Broker, network: Child) -> Hub {
+    pub fn new(launcher: Launcher, broker: Broker, network: Child, parallel: usize) -> Hub {
         Hub {
+            parallel,
+            held: VecDeque::new(),
             launcher,
             broker,
             storage: Storage::new(),
@@ -238,6 +245,7 @@ impl Hub {
     /// what came. `input` watches standard input too: true once it can be read.
     #[unconfined]
     pub fn round(&mut self, input: bool, deadline: u64) -> Result<bool, (Who, Broken)> {
+        self.take_up()?;
         let mut watched: Vec<(u32, u16)> = Vec::new();
         let mut purposes: Vec<Watched> = Vec::new();
         if input {
@@ -464,8 +472,8 @@ impl Hub {
         if op == b"cookie" {
             let Some(header) = bytes(b"value") else { return false };
             let script = Context { http: false, same_site: true, top_level: true, safe_method: true };
-            // The jar decides, as it does for a response: one that it refuses is ignored.
-            let _ = self.broker.jar.set(&page, &header, os::now_s(), script);
+            // The jar decides, as it does for a response.
+            self.broker.keep(&page, &header, os::now_s(), script);
             return count == 3;
         }
         let area = match text(b"storage") {
@@ -597,12 +605,30 @@ impl Hub {
             Asked::Cancel(id) => return self.cancel(id),
         };
         let Some(fetch) = exchange::asked(frame) else { return violation(Violation::Malformed) };
-        let Some(page) = self.page.clone() else { return violation(Violation::Kind) };
         // The page speaks for its own document alone.
-        match page.origin() {
+        match self.page.as_ref().and_then(|page| page.origin()) {
             Some(origin) if origin == fetch.source_origin => {}
             _ => return violation(Violation::Malformed),
         }
+        self.held.push_back((id, fetch));
+        self.take_up()
+    }
+
+    /// Makes the page's requests that wait, as far as there is room beside those under way.
+    #[unconfined]
+    fn take_up(&mut self) -> Result<(), (Who, Broken)> {
+        while self.relays.len().saturating_add(if self.is_own_done() { 0 } else { 1 }) < self.parallel {
+            let Some((id, fetch)) = self.held.pop_front() else { return Ok(()) };
+            self.make(id, fetch)?;
+        }
+        Ok(())
+    }
+
+    /// Makes a request of the page's, if it may reach what it asks for.
+    #[unconfined]
+    fn make(&mut self, id: u64, fetch: Fetch) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
+        let Some(page) = self.page.clone() else { return violation(Violation::Kind) };
         let Ok(target) = url::parse(&fetch.url, None) else { return violation(Violation::Malformed) };
         if let Err(denial) = self.broker.allow.authorize_subresource(&page, &target) {
             return self.refuse(id, Code::PolicyDenied, denial.message());
@@ -671,6 +697,11 @@ impl Hub {
     /// frame of one that had ended crossed the page's word.
     #[unconfined]
     fn cancel(&mut self, id: u64) -> Result<(), (Who, Broken)> {
+        let held = self.held.len();
+        self.held.retain(|entry| entry.0 != id);
+        if self.held.len() < held {
+            return self.refuse(id, Code::NetworkError, b"the page gave the request up");
+        }
         let mut resolving = false;
         let mut number: Option<u64> = None;
         for relay in &mut self.relays {
@@ -697,6 +728,7 @@ impl Hub {
     /// Gives up everything that the page asked for: it is about to be replaced, or is gone.
     #[unconfined]
     pub fn drop_page(&mut self) {
+        self.held = VecDeque::new();
         for relay in &mut self.relays {
             if relay.dropped {
                 continue;
@@ -760,7 +792,7 @@ impl Hub {
                         Ok(response) => if credentials {
                             for header in &response.headers {
                                 if route::same_name(&header.name, b"set-cookie") {
-                                    let _ = self.broker.jar.set(&target, &header.value, os::now_s(), context);
+                                    self.broker.keep(&target, &header.value, os::now_s(), context);
                                 }
                             }
                         },
@@ -839,6 +871,9 @@ impl Hub {
             let _ = child::terminate(&mut self.launcher, network);
         }
         self.own = None;
+        for (id, _) in std::mem::replace(&mut self.held, VecDeque::new()) {
+            let _ = self.refuse(id, Code::NetworkError, b"the network helper broke");
+        }
         let relays = std::mem::replace(&mut self.relays, Vec::new());
         for relay in relays {
             if !relay.dropped {
@@ -852,8 +887,19 @@ impl Hub {
     }
 
     /// Makes a request of the supervisor's own of the network helper: `own_answer` gives the answer once all of it is here.
+    /// Where there is no room beside the page's, it takes the place of the one that the page made last: a navigation does not wait for
+    /// what the page that it leaves still loads.
     #[unconfined]
     pub fn begin_own(&mut self, payload: &[u8], max_body: usize) -> Result<(), Broken> {
+        if self.relays.len() >= self.parallel {
+            let last = self.relays.iter().filter(|relay| !relay.dropped).last().map(|relay| relay.page);
+            if let Some(id) = last {
+                match self.cancel(id) {
+                    Ok(()) | Err((Who::Worker, _)) | Err((Who::Codec, _)) => {}
+                    Err((Who::Network, broken)) => return Err(broken),
+                }
+            }
+        }
         let Some(network) = self.network.as_mut() else { return Err(Broken::Ended) };
         let id = network.ask(payload)?;
         self.own = Some(Awaited::new(id, max_body));
@@ -1040,7 +1086,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, parallel: _, held: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);
