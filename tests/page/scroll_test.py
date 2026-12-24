@@ -254,6 +254,45 @@ def leftward(flint, origin):
     check(seen == [0, 300], "a body that runs left to right has the page scroll to the right", seen)
 
 
+def bodies(flint, origin):
+    """The first body that is displayed gives the page its direction (CSS Writing Modes 4 §8) and the viewport its overflow (CSS Overflow 3
+    §3.3), and one that is not displayed neither."""
+    flint.ask("navigate", url=origin + "/rtl")
+    source = """(root, ways) => { document.documentElement.dir = root; document.body.remove();
+      for (const [style, dir] of ways) { const b = document.documentElement.appendChild(document.createElement('body')); b.dir = dir; b.style.cssText = style;
+        b.innerHTML = '<div style="width: 1580px; height: 900px"></div>'; }
+      scrollTo(-100, 0); const left = scrollX; scrollTo(100, 0); const right = scrollX, last = document.documentElement.lastElementChild; scrollTo(0, 0); last.scrollLeft = 50; last.scrollLeft = -50;
+      const own = last.scrollLeft; while (document.documentElement.lastElementChild.localName == 'body' && document.body != last) document.body.remove(); return [left, right, own]; }"""
+    shown, hidden = "margin: 0", "margin: 0; display: none"
+    for root, ways, wanted, what in [
+        ("rtl", [(hidden, "ltr")], [0, 0, 0], "without a body that is shown nothing is there to scroll"),
+        ("rtl", [(hidden, "ltr"), (shown, "rtl")], [-100, 0, 0], "a body that is not displayed does not give the page its direction, but the next"),
+        ("ltr", [(hidden, "rtl"), (shown, "ltr")], [0, 100, 0], "the other way around too"),
+        ("ltr", [(shown, "ltr"), (shown, "rtl")], [0, 100, 0], "of two that are the first does"),
+        ("rtl", [(hidden + "; overflow: hidden", "rtl"), (shown + "; overflow: hidden; width: 200px", "rtl")], [-100, 0, 0],
+         "and the overflow of the one that is shown is the viewport's, not its own"),
+    ]:
+        answer = flint.ask("evaluate", source=source, args=[root, ways])
+        check(answer == {"value": wanted}, what, answer)
+
+
+def into_view(flint, origin):
+    """The inline start and end that scrollIntoView goes to are those of what scrolls (CSSOM View, "scroll an element into view")."""
+    flint.ask("navigate", url=origin + "/other")
+    # 100px of 1000 in a port of 300, 400px from the left end of the content; then as much on the page, whose port is 1280px of 4000.
+    source = """(dir, inside, how) => { document.documentElement.dir = inside ? (dir == 'rtl' ? 'ltr' : 'rtl') : dir;
+      document.body.innerHTML = inside ? `<div id=s dir=${dir} style="width: 300px; height: 50px; overflow: auto"><div style="width: 1000px; height: 20px"><div id=e style="position: relative; width: 100px; height: 20px"></div></div></div>`
+        : '<div style="width: 4000px; height: 20px"><div id=e style="position: relative; width: 100px; height: 20px"></div></div>'; document.body.style.margin = 0;
+      const e = document.getElementById('e'), s = document.getElementById('s'), port = s ? s.getBoundingClientRect() : {left: 0, right: innerWidth}; e.style.left = (dir == 'rtl' ? -1 : 1) * (inside ? 400 : 1900) + 'px';
+      e.scrollIntoView({inline: how, block: 'nearest'}); const at = e.getBoundingClientRect(); const r = [at.left - port.left, port.right - at.right]; if (s) s.scrollLeft = 0; scrollTo(0, 0); return r; }"""
+    for inside, room in [(True, 200), (False, 1180)]:
+        where = "a box" if inside else "the page"
+        for how, ltr, rtl in [("start", [0, room], [room, 0]), ("end", [room, 0], [0, room]), ("center", [room / 2] * 2, [room / 2] * 2), ("nearest", [room, 0], [0, room])]:
+            for direction, wanted in [("ltr", ltr), ("rtl", rtl)]:
+                answer = flint.ask("evaluate", source=source, args=[direction, inside, how])
+                check(answer == {"value": wanted}, f"inline {how} in {where} that runs {direction}", answer)
+
+
 def goes_back(flint, origin):
     """A place to the left of the page's start is the history entry's, and back restores it."""
     flint.ask("navigate", url=origin + "/rtl")
@@ -264,7 +303,7 @@ def goes_back(flint, origin):
     check(answer == {"value": ["/rtl", -250.25, 40]}, "back scrolls a page to the left as it was", answer)
 
 
-PARTS = [scrolling, tables, grids, locals_, leftward, goes_back]
+PARTS = [scrolling, tables, grids, locals_, leftward, bodies, into_view, goes_back]
 
 
 def main():
