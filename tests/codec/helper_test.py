@@ -460,6 +460,21 @@ def main():
     result, _ = helper.job({"covers": {"fontId": math, "codePoints": [0x2205, 0xfe00, 0x2205, 0xfe01, 0xfe00]}})
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x01\x01\x00\x00", "covers: the font has U+2205 with U+FE00 and not with U+FE01")
     helper.job({"unloadFont": {"fontId": math}})
+    # AAT: a font with both kinds of layout tables ligates f and i by `morx` alone, once the directory names no `GSUB`, and by nothing without
+    # the two.
+    exo = wpt("css/css-fonts/support/fonts/Exo-DemiBold.otf")
+    def ligates(*hidden):
+        font = bytearray(exo)
+        for at in range(12, 12 + 16 * struct.unpack(">H", exo[4:6])[0], 16):
+            if exo[at:at + 4] in hidden:
+                font[at + 3] = ord("X")
+        result, _ = helper.job({"loadFont": {"bytes": b64(bytes(font))}})
+        loaded = result.get("font", {}).get("fontId")
+        result, _ = helper.job({"shapeText": {"variations": [], "before": [], "after": [], "script": "Latn", "fontId": loaded, "size": size,
+                                              "codePoints": [0x66, 0x69], "direction": "ltr", "language": "en", "features": []}})
+        helper.job({"unloadFont": {"fontId": loaded}})
+        return len(result.get("glyphs", [])) == 1
+    check(ligates(b"GSUB") and not ligates(b"GSUB", b"morx"), "shapeText shapes by a font's AAT tables")
     # Context: U+0639 ARABIC LETTER AIN alone takes its isolated form; with the same letter before and after it as
     # context, which gives no glyphs, its medial form.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/noto/NotoNaskhArabic-regular.woff2"))}})
