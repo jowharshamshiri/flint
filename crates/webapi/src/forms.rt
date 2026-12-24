@@ -141,20 +141,13 @@ pub struct Forms {
     firing: Vec<NodeId>,
     /// A radio button of the page has had a `form` attribute, whose form may come, go or be named anew.
     apart: bool,
-    /// The forms whose submit button is being clicked, while the listeners of the click run; and where one that such a listener submitted is
-    /// to go, unless the button submits it after that (§4.10.22.3, "plan to navigate": a form's later submission takes the place of one
-    /// that has not gone yet).
-    clicked: Vec<NodeId>,
-    held: Vec<(NodeId, Vec<u16>, Navigation)>,
-    /// How many submissions went.
-    sent: u64,
     /// The names by which script has found an element of a form in the form, oldest first (§4.10.3, "past names map").
     past: Vec<(NodeId, Vec<u16>, NodeId)>,
 }
 
 impl Forms {
     pub fn new() -> Forms {
-        Forms { states: HashMap::new(), gathering: Vec::new(), firing: Vec::new(), apart: false, clicked: Vec::new(), held: Vec::new(), sent: 0, past: Vec::new() }
+        Forms { states: HashMap::new(), gathering: Vec::new(), firing: Vec::new(), apart: false, past: Vec::new() }
     }
 
     pub fn forget(&mut self, node: NodeId) {
@@ -692,18 +685,16 @@ pub fn attribute_changed(host: &mut Window, element: NodeId, local: &[u16]) {
 /// An `option`'s value, and its text with white space stripped and collapsed (§4.10.10).
 pub fn option_text(dom: &Dom, option: NodeId) -> Vec<u16> {
     let mut whole: Vec<u16> = Vec::new();
-    for node in dom.subtree(option).unwrap_or(Vec::new()) {
-        let Ok(found) = dom.node(node) else { continue };
-        if !found.is_text() {
-            continue;
-        }
-        let in_script = match dom.parent_element(node) {
-            Ok(Some(parent)) => is_html(dom, parent, b"script"),
-            _ => false,
-        };
-        if let (Some(data), false) = (found.data(), in_script) {
+    let mut at = dom.first_child(option).unwrap_or(None);
+    for _ in 0..dom.capacity() {
+        let Some(node) = at else { break };
+        let Ok(found) = dom.node(node) else { break };
+        // A script and an image are passed over with all that is in them.
+        let skipped = found.is_html_element(b"img") || found.element().map_or(false, |element| element.is_script());
+        if let (Some(data), true) = (found.data(), found.is_text()) {
             whole.extend_from_slice(data);
         }
+        at = if skipped { dom.following_skipping_children(node, option) } else { dom.following(node, option) }.unwrap_or(None);
     }
     let mut out: Vec<u16> = Vec::new();
     for word in whole.split(|&unit| name::is_ascii_whitespace(unit)) {
@@ -737,6 +728,11 @@ pub fn options_of(host: &mut Window, select: NodeId) -> Result<Vec<(NodeId, bool
 pub fn shown(host: &Window, element: NodeId) -> Option<layout::tree::Control> {
     let dom = &host.nodes.dom;
     let text = |units: &[u16]| -> css::text::Text { css::text::from_dom(units) };
+    if is_html(dom, element, b"optgroup") {
+        // One that is in no select is no group of options.
+        html::elements::Elements::select_of(dom, element).ok()??;
+        return group_label(dom, element).map(|label| layout::tree::Control::Group(text(&label)));
+    }
     Some(match control_of(dom, element)? {
         Control::Input(InputType::Hidden | InputType::Image) | Control::Button | Control::FieldSet => return None,
         Control::Input(kind @ (InputType::Checkbox | InputType::Radio)) => {
@@ -765,7 +761,9 @@ pub fn shown(host: &Window, element: NodeId) -> Option<layout::tree::Control> {
         Control::Input(_) | Control::TextArea => {
             let value = value_of(host, element);
             if value.len() == 0 {
+                // A field of one line has none of the hint's line ends (§4.10.5.3.10), and one of several breaks its lines there.
                 let hint = attribute(dom, element, b"placeholder").unwrap_or(Vec::new());
+                let hint = if control_of(dom, element) == Some(Control::TextArea) { with_line_feeds(&hint) } else { without_line_ends(&hint) };
                 layout::tree::Control::Text { text: text(&hint), placeholder: true }
             } else if control_of(dom, element) == Some(Control::Input(InputType::Password)) {
                 let mut dots: Vec<u16> = Vec::new();
@@ -796,6 +794,14 @@ pub fn shown(host: &Window, element: NodeId) -> Option<layout::tree::Control> {
             layout::tree::Control::Menu { labels, chosen }
         }
     })
+}
+
+/// The label of a group of options (§4.10.9): the text of a legend that is its first element, or its attribute.
+fn group_label(dom: &Dom, group: NodeId) -> Option<Vec<u16>> {
+    match dom.element_children(group).unwrap_or(Vec::new()).first() {
+        Some(&first) if is_html(dom, first, b"legend") => Some(option_text(dom, first)),
+        _ => attribute(dom, group, b"label"),
+    }
 }
 
 /// Selects the options of a `select` that `chosen` says, and those alone.
@@ -967,6 +973,22 @@ fn off_step(value: u64, step: u64, base: u64) -> bool {
     less_than(slack, off) == Some(true) || less_than(off, js::number::negate(slack)) == Some(true)
 }
 
+/// Whether an option is in a group of its select.
+fn is_grouped(dom: &Dom, option: NodeId, select: NodeId) -> bool {
+    let mut at = dom.parent_element(option).unwrap_or(None);
+    for _ in 0..dom::node::MAX_DEPTH + 2 {
+        let Some(around) = at else { return false };
+        if around == select {
+            return false;
+        }
+        if is_html(dom, around, b"optgroup") {
+            return true;
+        }
+        at = dom.parent_element(around).unwrap_or(None);
+    }
+    false
+}
+
 /// What is wrong with a control's value.
 #[unconfined]
 pub fn validity(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Completion<u16> {
@@ -980,13 +1002,13 @@ pub fn validity(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Comp
     let required = has(dom, element, b"required");
     if let Some(Control::Select) = kind {
         if required {
-            // The placeholder label option counts as none (§4.10.7).
-            let many = has(dom, element, b"multiple");
+            // The placeholder label option counts as none (§4.10.7): one in no group, where one line is shown and one is taken.
+            let many = has(dom, element, b"multiple") || done!(agent, html::elements::Elements::display_size(dom, element)) != 1;
             let mut chosen = false;
             let mut first = true;
             for (option, selected) in done!(agent, options_of(&mut agent.host, element)) {
                 let dom = &agent.host.nodes.dom;
-                let placeholder = first && !many && option_value(dom, option).len() == 0 && dom.parent_element(option) == Ok(Some(element));
+                let placeholder = first && !many && option_value(dom, option).len() == 0 && !is_grouped(dom, option, element);
                 first = false;
                 chosen = chosen || (selected && !placeholder);
             }
@@ -1337,49 +1359,9 @@ pub fn submit(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>
     let number = crate::history::note_submission(&mut agent.host);
     let source = Source { policy, upgrades: agent.host.page.upgrades() };
     let to = Navigation::To { url: to, replace, form: Some(number), post, source };
-    if agent.host.page.forms.clicked.contains(&form) {
-        // The target is what it is now, whatever a listener makes of it after.
-        let target = done!(agent, frames::target_of(&agent.host, form, target));
-        agent.host.page.forms.held.retain(|(other, _, _)| *other != form);
-        agent.host.page.forms.held.push((form, target, to));
-        return Ok(());
-    }
-    agent.host.page.forms.sent = agent.host.page.forms.sent.wrapping_add(1);
-    frames::navigate_target(agent, form, target, to, false, budget)
-}
-
-/// Begins a click on an element: the form that it submits, if it is a submit button.
-pub fn click_begins(host: &mut Window, element: NodeId) -> Option<NodeId> {
-    if !is_submit(&host.nodes.dom, element) {
-        return None;
-    }
-    let form = owner_of(&host.nodes.dom, element)?;
-    host.page.forms.clicked.push(form);
-    Some(form)
-}
-
-/// The listeners of a click on a form's submit button have run: how many submissions went before.
-pub fn click_heard(host: &mut Window, form: NodeId) -> u64 {
-    if let Some(at) = host.page.forms.clicked.iter().rposition(|clicked| *clicked == form) {
-        host.page.forms.clicked.remove(at);
-    }
-    host.page.forms.sent
-}
-
-/// Ends the click: what a listener submitted goes where it was to, if the button submitted nothing.
-#[unconfined]
-pub fn click_ends(agent: &mut Agent<Window>, form: NodeId, before: u64, budget: u32) -> Completion<()> {
-    let forms = &mut agent.host.page.forms;
-    // One click on the button within another leaves it to that.
-    if forms.clicked.contains(&form) {
-        return Ok(());
-    }
-    let Some(at) = forms.held.iter().position(|(held, _, _)| *held == form) else { return Ok(()) };
-    let (_, target, to) = forms.held.remove(at);
-    if forms.sent != before || agent.host.nodes.dom.is_connected(form) != Ok(true) {
-        return Ok(());
-    }
-    frames::navigate_target(agent, form, Some(target), to, false, budget)
+    // The target is what it is now, whatever script makes of it after.
+    let target = done!(agent, frames::target_of(&agent.host, form, target));
+    crate::history::plan(agent, form, target, to)
 }
 
 /// What a submission asks before it is one: that the controls are valid, and that no listener cancels it.

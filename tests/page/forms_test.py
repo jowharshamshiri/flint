@@ -221,6 +221,21 @@ def attributes(page):
     page.same("() => { $('in').focus(); return [document.activeElement.id, $('i').inert]; }", ["b", True], "and takes no focus")
 
 
+def lists(page):
+    """What a list box shows of its groups, and what a click on it does."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/focus")
+    page.run("() => { document.body.innerHTML = `<select id=s size=4><optgroup id=g label=Animals><option>Lion</optgroup></select><select id=l size=4><optgroup label=x><legend>Animals</legend><option>Lion</optgroup></select>"
+             "<select id=n size=4><optgroup id=m><option>Lion</optgroup></select><select id=c size=2 onchange='window.changed = 1'><option>a<option id=o selected>b</select>"
+             "<textarea id=t rows=1 placeholder='a&#13;&#10;b&#13;c'></textarea><textarea id=u rows=1>a&#10;b&#10;c</textarea>`; }")
+    page.same("() => { const h = q => document.querySelector(q).getBoundingClientRect().height; return [h('#s option') === h('#l option'), h('#g') === 2 * h('#s option'), h('#l optgroup') === h('#g'), h('#m') === h('#n option'), $('t').scrollHeight === $('u').scrollHeight]; }",
+              [True, True, True, True, True], "a group has a line for its label, which its legend is or its attribute says, and a text area's hint keeps its lines")
+    page.same("() => { const s = document.createElement('style'); s.textContent = 'option { color: blue; background: green }'; document.head.append(s); const of = o => getComputedStyle(o).backgroundColor, [a, b] = [...$('c').options].map(of); return [a, a !== b]; }",
+              ["rgb(0, 128, 0)", True], "the option that is chosen shows it whatever the page's colors are")
+    page.click("#o")
+    page.same("() => { $('o').removeAttribute('selected'); return [$('c').value, window.changed === undefined]; }", ["b", True], "a click on the option that is chosen chooses it for good, and changes nothing")
+
+
 def valid(page):
     flint = page.flint
     flint.ask("navigate", url=page.origin + "/valid")
@@ -323,7 +338,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [editing, boxes, radios, turned, attributes, valid, submission, looks, sizes]:
+    for part in [editing, boxes, radios, turned, attributes, lists, valid, submission, looks, sizes]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:

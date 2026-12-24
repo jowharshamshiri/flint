@@ -1124,7 +1124,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 475 included, all at `page`, and 1,005 excluded; 61 included cases are partial.
+1,480 cases: 469 included, all at `page`, and 1,011 excluded; 62 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1152,7 +1152,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 22 |
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
 | `file-reading` | F07: Blob | Cases whose set-up makes a `File` | 4 |
-| `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too | 9 |
+| `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too; `textarea::placeholder`, by which three cases color a hint. That a text area's hint keeps its lines, `tests/page/forms_test.py` asks | 12 |
 | `abort` | §14: dependencies requiring an excluded feature | `focus-dynamic-type-change-on-blur.html`, which waits by the `get_signal` of testharness.js, an AbortController. What it asks of focus, `tests/page/forms_test.py` asks too | 20 |
 | `encodings` | F03: encoding UTF-8 only | Pages in EUC-JP and windows-1252; the subtest of `accept-charset="iso-8859-1"` | 2 |
 | `embedded-objects` | F14's frames | The focus of a document in an `object`; `submission-checks.window.html`, whose forms go to a `frame` element | 2 |
@@ -1160,7 +1160,8 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
 | `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
-| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests, and by subtest: below | 2 |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests and two submissions, and by subtest: below | 4 |
+| `over-budget` | §11: 100,000 live DOM nodes | `options-length-too-large.html`, whose select has 100,000 options; the page ends with RESOURCE_LIMIT | 1 |
 
 A case that was read and leaves by what its own page runs has a `needs` rule, which quotes the place.
 
@@ -1182,6 +1183,12 @@ It takes out `/focus/focus-visible-element-in-overflow-hidden-container.html` an
 references show that `focus()` does not scroll a box in which the element is seen already. The HTML Standard's last step of `focus()` is to "scroll a target
 into view" with "auto", "center" and "center", which brings the element's center to that of each box around it, seen or not. Both cases passed while
 Flint scrolled no farther than it must, against that step.
+
+It takes out `/html/semantics/forms/form-submission-0/form-double-submit-multiple-targets.html` and `form-submit-iframe-then-location-navigate.html`
+beside it. The first expects three submissions of one form, each to another frame, to go to all three, and the second a location that script sets after
+a submission to have the last word; each says of itself that this "is not explicitly specified". The HTML Standard's "plan to navigate" says: "If the form
+has a non-null planned navigation, remove it from its task queue", and then has the form go in a task. So a later submission of a form takes the place of
+one that has not gone yet, whatever its target. Both cases passed while Flint had submissions go at once, against that step.
 
 ## Test262: the F05 JavaScript profile
 
