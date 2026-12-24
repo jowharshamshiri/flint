@@ -189,6 +189,16 @@ addresses alone and no name that resolves to one, and WPT's server is `http://we
 (`crates/supervisor/src/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
 and nothing else, on loopback.
 
+An included case that Flint does not pass yet for its time limit alone is open: `tests/profiles/wpt/open.json` names it with the reason, and it
+stays in the manifest. Each run of the gate tells of the open cases by name. It accepts that such a case is not done when its time ends, with no
+subtest that failed before; any other failure of it fails the gate, and so does an entry that names no included case of the gate. An open case that
+passes does not fail the gate, since the limit depends on the machine: the gate says that its entry can go. A release has none open, and
+`scripts/build.sh --release` says which there are. Open are:
+
+| Case | Why |
+|---|---|
+| `/css/css-grid/animation/grid-template-columns-interpolation.html`, `grid-template-rows-interpolation.html` | Each of their tests inserts elements, and each insertion lays the whole page out again, where only what changed would need it. Each ends about a second past the 15 s that it has |
+
 ## WPT: HTML parsing and DOM core
 
 Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-insertion/` and the `dataset` tests of

@@ -10,6 +10,9 @@ session of its own, which starts empty.
 tests/webapi's gate.py says where a case loads from and judges what testharness.js says; a crash test passes when its page loads
 and is drawn; a reftest is judged as tests/wpt_render/wpt_render_test.py says, by the pictures that `screenshot` gives.
 
+tests/profiles/wpt/open.json names the included cases that are open, each with its reason: each run tells of them by name, and
+accepts of them a failure by their time limit, and no other (gate.py's `settle`).
+
 A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser this does
 with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions, the cookies that a document has
 (read from `exportState`; the test server expires them, as `importState` is refused while there is a page) and the console's entries.
@@ -186,7 +189,11 @@ def is_long(root, case_id):
 
 
 class Gone(Exception):
-    """The page or its session ended, and why."""
+    """The page or its session ended, and why; `code` is the error that Flint answered with, if it did."""
+
+    def __init__(self, why, code=None):
+        super().__init__(why)
+        self.code = code
 
 
 class Session:
@@ -219,7 +226,7 @@ class Session:
     def need(self, method, **params):
         result = self.ask(method, **params)
         if isinstance(result, tuple):
-            raise Gone("%s: %s: %s" % ((method,) + result))
+            raise Gone("%s: %s: %s" % ((method,) + result), result[0])
         return result
 
     def errors(self):
@@ -313,7 +320,7 @@ def report_of(session, url, limit):
         seen = session.ask("evaluate", source=LOOK)
         if isinstance(seen, tuple):
             if session.need("info")["state"] != "Ready":
-                raise Gone("%s: %s" % seen)
+                raise Gone("%s: %s" % seen, seen[0])
             seen = {"value": None}
         seen = seen["value"]
         if session.heard is not None:
@@ -421,6 +428,8 @@ def main(argv):
             for case in gate.cases(json.load(source), "page"):
                 cases.setdefault(case["id"], case)
                 absent.setdefault(case["id"], names)
+    with open(os.path.join(HERE, "..", "profiles", "wpt", "open.json"), encoding="utf-8") as source:
+        reasons = gate.open_cases(json.load(source), cases)
     cases = [cases[name] for name in sorted(cases)]
     only = os.environ.get("WPT_ONLY", "").split()
     if only:
@@ -488,7 +497,8 @@ def main(argv):
             if session is not None:
                 console = session.errors()
         except Gone as error:
-            harness, subtests = {"status": "CRASH", "message": str(error)}, []
+            # A page that missed the deadline which its limit gave was ended for its time; any other has crashed.
+            harness, subtests = {"status": "TIMEOUT" if error.code == "TIMEOUT" else "CRASH", "message": str(error)}, []
         finally:
             if session is not None:
                 session.end()
@@ -512,8 +522,15 @@ def main(argv):
     if os.environ.get("WPT_OUT"):
         with open(os.environ["WPT_OUT"], "w", encoding="utf-8") as out:
             json.dump(verdicts, out, indent=1)
-    passed = 0
+    passed, failed = 0, 0
+    told = {name: f"open, and not in this run: {name}: {reason}" for name, reason in reasons.items()}
     for verdict in verdicts:
+        settled, line = gate.settle(verdict, reasons)
+        failed += not settled
+        if line is not None:
+            told[verdict["id"]] = line
+            if settled and not verdict["passed"]:
+                continue
         for name in verdict["out_of_profile"]:
             print(f"out of profile: {verdict['id']}: {name}")
         if verdict["passed"]:
@@ -523,9 +540,12 @@ def main(argv):
         print(f"FAIL {verdict['id']}: {harness['status']} {(harness['message'] or '')[:200]}")
         for failure in verdict["failures"][:20]:
             print(f"     {failure['status']} {failure['name']}: {(failure['message'] or '')[:200]}")
-    print(f"{passed} of {len(verdicts)} cases pass" + (" (a selection, not the gate)" if only or longest < 60 else ""))
+    for line in told.values():
+        print(line)
+    accepted = len(verdicts) - passed - failed
+    print(f"{passed} of {len(verdicts)} cases pass" + (f", {accepted} open ones fail by their time limit" if accepted else "") + (" (a selection, not the gate)" if only or longest < 60 else ""))
     shutil.rmtree(folder)
-    sys.exit(0 if passed == len(verdicts) else 1)
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

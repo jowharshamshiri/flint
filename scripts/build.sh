@@ -11,3 +11,6 @@ source "$(dirname "$0")/lib.sh"
 ready_to_build
 bazel_in "$FLINT_ROOT" build //crates/... //native/... //runtime/...
 "$FLINT_ROOT/bazel-bin/runtime/flint/flint" --version
+# docs/conformance.md, "The page gate": a release has no open case.
+open=$(jq -r '.cases[] | "  \(.id): \(.reason)"' "$FLINT_ROOT/tests/profiles/wpt/open.json")
+[ -z "$open" ] || printf 'not ready to release, as tests/profiles/wpt/open.json has open cases:\n%s\n' "$open"

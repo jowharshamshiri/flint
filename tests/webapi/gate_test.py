@@ -1,8 +1,9 @@
 """Tests of the webapi gate (gate.py): its case selection and URLs, on the frozen manifest and the WPT snapshot, and how
 it judges a case, partial cases' out-of-profile subtests among them, with the rules file's absent names, each of which
-must be outside Flint's binding profile.
+must be outside Flint's binding profile; and which failures it accepts of the page gate's open cases, whose list OPEN is held to the
+manifests of that gate.
 
-    gate_test.py MANIFEST LOCALPATHS RULES BINDINGS
+    gate_test.py MANIFEST LOCALPATHS RULES BINDINGS OPEN PAGE_MANIFEST...
 """
 
 import json
@@ -25,7 +26,7 @@ def main(argv):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import gate
 
-    manifest_path, localpaths, rules_path, bindings_path = argv
+    manifest_path, localpaths, rules_path, bindings_path, open_path, *page_paths = argv
     root = os.path.dirname(os.path.dirname(os.path.realpath(localpaths)))
     sys.path.insert(0, os.path.join(root, "tools"))
     import localpaths  # noqa: F401 (puts the snapshot's tools/third_party on the path)
@@ -72,9 +73,60 @@ def main(argv):
     check(missing == [], f"every case loads from the snapshot {missing[:3]}")
     check(sum(1 for c in selected if gate.url(c["id"], item, ports).startswith("https:")) > 0, "some cases are https")
     judging(gate, rules_path, bindings_path, root)
+    opening(gate, open_path, page_paths)
     if FAILURES:
         sys.stderr.write(f"gate_test.py: {len(FAILURES)} failed\n")
         sys.exit(1)
+
+
+def opening(gate, open_path, page_paths):
+    """The open cases: the list's form, what is accepted of one, and that the list itself names cases of the page gate."""
+    included = {"/a.html", "/b.html"}
+
+    def refused(document, what):
+        try:
+            gate.open_cases(document, included)
+            check(False, what)
+        except gate.GateError as error:
+            check(True, f"{what}: {error}")
+
+    entry = {"id": "/a.html", "reason": "slow"}
+    check(gate.open_cases({"cases": []}, included) == {}, "the list may be empty")
+    reasons = gate.open_cases({"cases": [entry]}, included)
+    check(reasons == {"/a.html": "slow"}, "an entry gives its case a reason")
+    refused({"cases": [entry, {"id": "/c.html", "reason": "slow"}]}, "an entry that names no included case fails the gate")
+    refused({"cases": [entry, entry]}, "a case named twice does")
+    for wrong in [{"id": "/a.html"}, {"id": "/a.html", "reason": " "}, dict(entry, until="later"), "/a.html"]:
+        refused({"cases": [wrong]}, "an entry without its reason, or with more, does")
+    refused([entry], "and a list of another form")
+
+    def verdict(status, *subtests, of="/a.html"):
+        return gate.judge({"id": of}, {"status": status, "message": None}, [{"name": n, "status": s, "message": None} for n, s in subtests], {})
+
+    ended = [("one", "PASS"), ("two", "TIMEOUT"), ("three", "NOTRUN")]
+    for case, what in [(verdict("TIMEOUT", *ended), "with subtests that had not ended"), (verdict("TIMEOUT"), "that told of no subtest")]:
+        settled, line = gate.settle(case, reasons)
+        check(settled and "fails by its time limit: /a.html: slow" in line, f"an open case may fail by its time limit, {what}, and is told of by name")
+    settled, line = gate.settle(verdict("OK", ("one", "PASS")), reasons)
+    check(settled and "/a.html" in line and "can go" in line, "one that passes does not fail the gate, which says that its entry can go")
+    for case, what in [
+        (verdict("OK", ("one", "PASS"), ("two", "FAIL")), "a subtest that fails"),
+        (verdict("TIMEOUT", ("one", "FAIL"), ("two", "TIMEOUT")), "a subtest that failed before the time was over"),
+        (verdict("ERROR", ("one", "NOTRUN")), "an error"), (verdict("CRASH"), "a crash"), (verdict("OK", ("one", "TIMEOUT")), "a subtest's own time limit"),
+    ]:
+        settled, line = gate.settle(case, reasons)
+        check(not settled and "/a.html" in line, f"{what} fails the gate for an open case too")
+    check(gate.settle(verdict("TIMEOUT", *ended, of="/b.html"), reasons) == (False, None), "a time limit fails it for any other case")
+
+    included = set()
+    for path in page_paths:
+        with open(path, encoding="utf-8") as source:
+            included |= {case["id"] for case in gate.cases(json.load(source), "page")}
+    with open(open_path, encoding="utf-8") as source:
+        try:
+            check(True, f"the list has {len(gate.open_cases(json.load(source), included))} open cases, all of the page gate")
+        except gate.GateError as error:
+            check(False, str(error))
 
 
 def judging(gate, rules_path, bindings_path, root):

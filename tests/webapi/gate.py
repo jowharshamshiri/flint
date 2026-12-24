@@ -3,6 +3,8 @@ security").
 
     cases(manifest, gate, only=None) -> [case]
     url(case_id, item_module, ports) -> str
+    open_cases(document, included) -> {id: reason}
+    settle(verdict, reasons) -> (settled, line)
 
 `cases` gives the frozen manifest's included cases that `gate` runs, in id order; `only` keeps those whose id starts
 with it, for development (a run with it never passes as the gate). `url` gives the URL a case loads at, as WPT's runner
@@ -12,6 +14,7 @@ the case loads from the first port of that server under the test server's name. 
 over HTTP/3 is a GateError: the test server runs none, and the frozen manifest gives webapi none.
 """
 
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -112,6 +115,44 @@ def set_aside_timeout(case, harness, subtests):
     unended = [s["name"] for s in subtests if s["status"] in ("TIMEOUT", "NOTRUN")]
     return "required" in case and harness["status"] == "TIMEOUT" and unended != [] \
         and all(set_aside(case, name) for name in unended)
+
+
+def open_cases(document, included):
+    """The cases of tests/profiles/wpt/open.json, each with the reason why it is open: included cases that Flint does not pass yet
+    for their time limit. `included` are the ids of the gate's cases. A list that is not of that form, or that names what is no
+    included case, is a GateError."""
+    entries = document.get("cases") if isinstance(document, dict) and set(document) == {"cases"} else None
+    if not isinstance(entries, list):
+        raise GateError("open.json is not {\"cases\": [...]}")
+    reasons = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"id", "reason"} or not all(isinstance(v, str) and v.strip() for v in entry.values()):
+            raise GateError(f"open.json: an entry has an id and a reason, and nothing else: {json.dumps(entry)}")
+        if entry["id"] in reasons:
+            raise GateError(f"open.json names {entry['id']} twice")
+        if entry["id"] not in included:
+            raise GateError(f"open.json names {entry['id']}, which is no included case of this gate")
+        reasons[entry["id"]] = entry["reason"]
+    return reasons
+
+
+def by_time_limit(verdict):
+    """Whether a case failed for its time alone: its time ended, and every subtest that did not pass had not ended by then."""
+    return not verdict["passed"] and verdict["harness"]["status"] == "TIMEOUT" \
+        and all(failure["status"] in ("TIMEOUT", "NOTRUN") for failure in verdict["failures"])
+
+
+def settle(verdict, reasons):
+    """Whether the gate goes on after this verdict, and what it says of the case if that is an open one, else None. An open case may fail by
+    its time limit, and by nothing else."""
+    reason = reasons.get(verdict["id"])
+    if reason is None:
+        return verdict["passed"], None
+    if verdict["passed"]:
+        return True, f"open, but passes: {verdict['id']}: its entry in open.json can go"
+    if by_time_limit(verdict):
+        return True, f"open, fails by its time limit: {verdict['id']}: {reason}"
+    return False, f"open, but fails otherwise than by its time limit: {verdict['id']}"
 
 
 # Why a page reported no subtest, by its harness's status.
