@@ -154,10 +154,11 @@ def page_ends(launcher, defective, origin):
     check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
     session.end()
 
-    for method, params in {**ways, "console": {}}.items():
-        session = Session(launcher, origin)
+    hungry = {method: (params, Session(launcher, origin)) for method, params in {**ways, "console": {}}.items()}
+    for _, session in hungry.values():
         session.go("/hungry")
-        time.sleep(3)
+    time.sleep(3)
+    for method, (params, session) in hungry.items():
         answer, state = session.flint.ask(method, **params), session.state()
         check((isinstance(answer, dict) if method == "console" else answer == "RESOURCE_LIMIT") and state == "Failed",
               f"{method} of a page that a limit ended between commands leaves the session Failed", (answer, state))
