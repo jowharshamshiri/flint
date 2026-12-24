@@ -31,6 +31,10 @@ two</textarea><input id=ro readonly value=fixed><input id=off disabled><input id
 <select id=ms multiple size=3><option id=o1>x<option id=o2 selected>y<option>z</select></form>
 <script>log('c', 'click', 'input', 'change'); log('r2', 'input', 'change'); log('s', 'input', 'change'); log('ms', 'change');
 window.stop = 0; $('c').addEventListener('click', e => { if (stop) { seen.push($('c').checked); e.preventDefault(); } });</script>""",
+    "/radios": HEAD + LOG + """<input id=start><form><input type=radio name=g id=a><button id=b type=button>b</button><input type=radio name=g id=c>
+<input type=radio name=g id=d></form><form><input type=radio name=g id=e checked disabled><input type=radio name=g id=h><input type=radio name=g id=i></form>
+<div style="height:3000px"></div><input type=radio name=far id=j><div style="height:3000px"></div><input type=radio name=far id=k>""",
+    "/turned": HEAD + LOG + """<input id=t value=a><input id=o><script>log('t', 'change', 'blur'); $('t').addEventListener('change', e => { e.target.type = 'checkbox'; });</script>""",
     "/focus": HEAD + LOG + "<input id=a><input id=b autofocus accesskey=k><div id=i inert><button id=in>in</button></div>",
     "/valid": HEAD + LOG + """<form id=f action=/sent><input id=u name=u required><input id=e type=email name=e><input id=w name=w pattern="[a-z]{3}">
 <input id=n type=number name=n min=2 max=8 step=2 value=5><input id=url type=url><input id=len minlength=3><input type=checkbox id=c required>
@@ -154,6 +158,61 @@ def boxes(page):
               [5, "a b", 0, "select-one"], "a select takes another option")
 
 
+def radios(page):
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/radios")
+
+    def stops(key, count):
+        found = []
+        for _ in range(count):
+            flint.ask("key", key=key)
+            found.append(flint.ask("evaluate", source="() => document.activeElement.id")["value"])
+        return found
+
+    page.run("() => $('start').focus()")
+    seen = stops("Tab", 4)
+    check(seen == ["a", "b", "h", "j"], "Tab stops at the first button of a group in which none is checked", seen)
+    page.run("() => { $('c').checked = true; $('start').focus(); }")
+    seen = stops("Tab", 3)
+    check(seen == ["b", "c", "h"], "and at the checked one of another", seen)
+    seen = stops("Shift+Tab", 3)
+    check(seen == ["c", "b", "start"], "as Shift+Tab does", seen)
+    page.run("() => $('d').focus()")
+    seen = stops("Shift+Tab", 2)
+    check(seen == ["c", "b"], "from a button that is not checked it goes to the one that is", seen)
+    page.run("() => $('j').focus({ preventScroll: true })")
+    flint.ask("key", key="ArrowDown")
+    page.same("() => [document.activeElement.id, scrollY > 3000]", ["k", True], "an arrow shows the button that it goes to")
+
+
+def turned(page):
+    """A control whose type a listener changes as it loses the focus, or as it is changed, loses the focus once and gets it back by nobody."""
+    page.flint.ask("navigate", url=page.origin + "/turned")
+    wanted = [[False, True, 0, 1, True]]
+    kinds = ["search", "tel", "url", "email", "password", "number", "checkbox", "radio", "submit", "reset", "button"]
+    for capture in ("false", "true"):
+        for old, new in [("text", kind) for kind in kinds] + [(kind, "text") for kind in kinds]:
+            seen = page.run("""async () => {
+              const input = document.createElement("input"), tick = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+              input.type = "%s"; document.body.append(input);
+              let gained = 0, lost = 0;
+              input.addEventListener("blur", () => { lost++; input.type = "%s"; }, %s);
+              input.focus(); input.addEventListener("focus", () => gained++);
+              const had = document.activeElement === input && input.matches(":focus");
+              input.blur(); await tick();
+              const r = [input.matches(":focus"), document.activeElement === document.body, gained, lost, had && input.type === "%s"];
+              input.remove(); return [r]; }""" % (old, new, capture, new))
+            if seen != wanted:
+                check(False, f"{old} becomes {new} as it loses the focus", seen)
+    check(True, "a control that becomes another as it loses the focus has lost it")
+    page.click("#t")
+    page.flint.ask("key", key="End")
+    page.flint.ask("type", text="b")
+    page.click("#o")
+    page.same("() => [$('t').type, $('t').value, $('t').checked, document.activeElement.id, seen]",
+              ["checkbox", "ab", False, "o", ["t change", "t blur"]], "one that becomes a checkbox as it is changed goes on to lose the focus")
+
+
 def attributes(page):
     page.flint.ask("navigate", url=page.origin + "/focus")
     page.same("() => new Promise(r => requestAnimationFrame(() => r([document.activeElement.id, $('b').autofocus, $('b').accessKey])))", ["b", True, "k"],
@@ -264,7 +323,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [editing, boxes, attributes, valid, submission, looks, sizes]:
+    for part in [editing, boxes, radios, turned, attributes, valid, submission, looks, sizes]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:
