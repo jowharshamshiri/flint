@@ -228,6 +228,12 @@ def checked_answer(answer):
         # A longhand whose shorthand waits for its variables has the empty text (CSS Variables 1 §3.2), which no declaration parses from.
         if re.search(rb"[\w-]+: *(?:!important)?;", first):
             return b""
+        # A hex color as an origin is written as rgb() with commas, and an rgb() with spaces (CSS Color 5, "Serializing Origin Colors").
+        # Another text of the same case is then not seen.
+        def spaced(text):
+            return re.sub(rb"rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)", lambda m: b"rgb(" + b" ".join(m.group(1, 2, 3)) + (b" / " + m.group(4) if m.group(4) else b"") + b")", text)
+        if first != second and spaced(first) == spaced(second):
+            return b""
         broken(what.decode() + differing(first.decode(), second.decode()), "%s\n%s" % (first.decode(), second.decode()))
     if answer[:1] != b"\1":
         broken("an answer that is none", answer[:80])
