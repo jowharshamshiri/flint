@@ -648,6 +648,16 @@ The cases that need a script the bundled fonts do not cover:
 | `/css/css-text/word-break/word-break-keep-all-006.html` | Han | The same, with 、 between the pairs |
 | `/css/css-text/word-break/word-break-keep-all-007.html` | Han | The same as 005, under pre-wrap |
 | `/css/css-text/word-break/word-break-keep-all-008.html` | Han | The same as 005, under break-spaces |
+| `/css/css-text/word-break/word-break-break-all-004.html` | Arabic | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-break-all-007.html` | Myanmar | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-break-all-032.html` | Hangul (conjoining jamo) | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-bo-000.html` | Tibetan | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-hi-000.html` | Devanagari | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-km-000.html` | Khmer | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-lo-000.html` | Lao | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-tdd-000.html` | Tai Le | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-normal-th-000.html` | Thai | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/html/canvas/element/text/2d.text.draw.align.center.complex-shaping.html` | Tamil | A glyph of வ whose ink ends at its advance: aligned right at x 200, its last pixel is within a tenth of its width of 200 |
 | `/css/css-text/overflow-wrap/overflow-wrap-normal-keep-all-001.html` | Han: no bundled face maps U+6587 (font_coverage.py) | Ideographs 1em wide, which decide where keep-all and overflow-wrap wrap |
 | `/css/css-text/word-break/word-break-keep-all-003.html` | Thai: no bundled face maps U+0E01, U+0E02, U+0E04, U+0E0A, U+0E14, U+0E15 and 18 more (font_coverage.py) | Thai glyphs of a Thai font, whose widths decide where the line wraps |
 | `/html/canvas/element/text/2d.text.variationSelectors.html` | Symbols and emoji: no font of its page has U+2693, and no bundled face maps it | An anchor whose text form and emoji form, chosen by U+FE0E and U+FE0F, have two widths, as in the text and emoji fonts of a platform |
