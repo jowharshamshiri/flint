@@ -1255,7 +1255,6 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
 | `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
 | `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 1, below |
-| `implementation-approximated-math` | §5: ECMA-262 2026 edition | 1, below |
 | `exceeds-resource-budget` | §11: fuel 10 million steps per task, JS heap 128 MiB | 10, below |
 
 ### Cases of a later edition
@@ -1293,7 +1292,6 @@ add, is excluded by the Test262 feature that marks it.
 | Exclusion | ES2026 text | The cases |
 |---|---|---|
 | `implementation-defined-date-parse` | §21.4.3.2: a string outside the Date Time String Format and the toString and toUTCString forms may be read by implementation heuristics; Flint has none and returns NaN (docs/interfaces.md) | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
-| `implementation-approximated-math` | §21.3.2.14: Math.exp is implementation-approximated; Flint's is fdlibm's `e_exp.c` (FreeBSD msun), bit-identical to that file compiled with deps.lock's GCC 15.3 and `-ffp-contract=off`, which gives exp(1) one unit in the last place above Math.E | `test/staging/sm/Math/exp-exact.js`, which asserts Math.exp(1) === Math.E, by its own note not guaranteed by the specification |
 
 ### Resource budgets
 
