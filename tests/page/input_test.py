@@ -121,6 +121,22 @@ def pointing(page):
               "the shape that is there is the target, and has the pointer")
     page.same("() => { $('disc').setAttribute('pointer-events', 'visibleStroke'); return [document.elementFromPoint(750, 50).id, getComputedStyle($('disc')).pointerEvents]; }",
               ["square", "visibleStroke"], "unless its pointer-events leaves that part out")
+    page.run("() => { $('disc').removeAttribute('pointer-events'); last = null; }")
+    check(page.click("#disc") == {} and page.run("() => last.target.id") == "disc", "a shape is clicked itself")
+    box = flint.ask("rect", node=page.node("#disc"))["rect"]
+    check(box == {"x": 730, "y": 30, "width": 40, "height": 40}, "at the center of its box", box)
+    page.same("""() => { const s = document.createElement('div'); document.body.append(s); s.id = 'port';
+      s.style = 'position: absolute; left: 800px; top: 0; width: 100px; height: 100px; overflow: auto';
+      s.innerHTML = '<svg width=200 height=900 viewBox="0 0 100 450" style="display: block"><g id=turned transform="translate(10 400) rotate(90)">'
+        + '<rect id=deep width=20 height=10 stroke=red stroke-width=8 /></g><rect id=unseen width=9 height=9 visibility=hidden /><g id=hollow /></svg>';
+      const at = id => { const r = $(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height, $(id).getClientRects().length]; };
+      return [at('deep'), at('turned'), at('unseen'), at("hollow")]; }""",
+              [[800, 800, 20, 40, 1], [800, 800, 20, 40, 1], [800, 0, 18, 18, 1], [800, 0, 0, 0, 1]],
+              "the box of an element in an svg element is of its fills, through its transforms and viewport")
+    check(page.click("#deep") == {} and page.run("() => [last.target.id, $('port').scrollTop > 0]") == ["deep", True], "one out of view is scrolled to")
+    check(page.click("#unseen") == "NOT_INTERACTABLE", "and one that is hidden is not clicked")
+    check(flint.ask("wait", selector="#deep", state="visible", timeoutMs=1000)["node"] is not None
+          and flint.ask("wait", selector="#unseen", state="visible", timeoutMs=100) == "TIMEOUT", "wait tells the two apart")
     page.same("() => { const d = document.createElement('div'); document.body.append(d); d.id = 'gone'; d.textContent = 'x'; return 1; }", 1, "(made)")
     gone = page.node("#gone")
     page.run("() => { $('gone').remove(); }")
