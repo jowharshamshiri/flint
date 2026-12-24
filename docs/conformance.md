@@ -592,6 +592,7 @@ The cases that expect a behaviour Flint chose otherwise, where a frozen standard
 | `/css/css-color/color-mix-currentcolor-visited.html` | The same | The same | a visited link's `color-mix()` taking `currentcolor` from `a:visited` | the link unvisited |
 | `/css/css-color/oklch-l-almost-1.html` | CSS Color 4 #css-gamut-mapping: of the three algorithms, implementations "must use their chosen algorithm wherever CSS mandates that gamut mapping be performed" | Binary Search Gamut Mapping with Local MINDE (2026-12-21) | `oklch(99.9999% 0.2 45)` drawn white, as `oklch(1 0.2 45)` is | rgb(255, 251, 242): only a lightness of 100% or more maps to white |
 | `/css/css-color/xyz-d50-004.html` | The same | The same | `color(xyz-d50 0 1 0)` drawn as its sRGB coordinates rounded to six digits are | rgb(116, 255, 188) against rgb(115, 255, 188) |
+| `/css/css-color/color-mix-non-srgb-001.html` | The same | The same | `lch(50.28 87.41 87.62)`, which is past sRGB, drawn with its channels clipped: rgb(145, 116, 0) | rgb(143, 117, 0) |
 | `/css/css-images/image-light-dark.html` | CSS Color Adjustment 1: a box's used color scheme is the UA default when none of its listed schemes is supported | The light scheme only (2026-12-21) | `light-dark()`'s second image in the boxes of `color-scheme: dark` | its first image in every box |
 
 The case that expects metadata no standard places:
