@@ -43,10 +43,25 @@ The bundled fonts have Latin, Greek and Cyrillic letters. A page in another scri
 
 ## Forms and input
 
-Text fields, checkboxes, radio buttons, buttons, `select`, `textarea`, labels, validation, and submission are supported, with the events
-that a user's mouse and keyboard cause. Image maps do nothing: scripts read and set `useMap`, `isMap` and an area's `coords`, but a click on the picture
+| Supported | Not supported |
+|---|---|
+| `input` of the types `text`, `search`, `tel`, `url`, `email`, `password`, `number`, `checkbox`, `radio`, `hidden`, `submit`, `reset` and `button` | The types for dates, times, months and weeks, and `range`, `color` and `file`, each of which is a text field. `image`, which submits, but shows no picture. Uploading local files |
+| `button`, `textarea`, `select` with `option` and `optgroup`, as a menu or a list box, `fieldset`, `legend`, `label` | `meter`, `progress`, `output` and `datalist` as controls; a `select` that the page takes apart (`appearance: base-select`); `showPicker`; `contenteditable`; `command` and `commandfor` |
+| Submission by GET and POST, URL-encoded, multipart and as plain text, to the page or to a frame of its; `requestSubmit`, `submitter`, `formdata`; reset | `method=dialog` |
+| Validation by `required`, `type`, `min`, `max`, `step`, `minlength`, `maxlength` and `pattern`, custom messages, `ValidityState` | `:valid`, `:invalid`, `:required`, `:read-only`, `:placeholder-shown`, `::placeholder` and their like in a style sheet |
+| The selection in a field, by script and by the arrow keys | A selection of the page's own text, `Range`, the clipboard |
+| Focus: `focus()`, `blur()`, `tabindex`, `autofocus`, `inert`, `:focus` and `:focus-visible`, the Tab key through the page and its frames | The focus of an image map's areas |
+| Pointer, mouse, keyboard, focus and input events, as a click, a key and typed text cause them; a double click; what an event does when no listener cancels it | Touch, pen, wheel, drag and composition events; capture of the pointer; pointer lock; events that tell of more than one movement |
+
+A page is used through flint's commands. `click` presses the main button at the center of an element, and `key` presses one of twelve keys. No command
+moves the pointer alone, holds a button or a key, or presses a letter as a key: `type` puts text into a field, with `beforeinput`, `input` and, once
+the field is left, `change`, and without `keydown`. When the page changes under a pointer that stays, the page is told what is there then.
+
+Image maps do nothing: scripts read and set `useMap`, `isMap` and an area's `coords`, but a click on the picture
 goes to no `area`, and a link around it is followed without the place that was clicked. The mouse finds each SVG shape by its outline,
-and goes through what has `pointer-events: none`. Uploading local files is not.
+and goes through what has `pointer-events: none`.
+
+A form goes where it is sent by a task of its page: if it is submitted again before that, only the later submission goes.
 
 ## How flint shows itself
 
