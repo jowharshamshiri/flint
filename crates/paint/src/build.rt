@@ -47,6 +47,19 @@ struct Builder<'a, F: Fonts + Drop> {
     transformed: usize,
     /// Whether the list says where the boxes are, for `display::hits`, and not what they draw.
     hits: bool,
+    /// The part of the page that the list is for; None for all of it.
+    shown: Option<Shown>,
+}
+
+/// The part of the page that a list is rendered for: what is sure to draw nothing there may stay out of the list. Each box is judged by
+/// what it draws itself, and never for what is in it, which may be anywhere; clips, layers, transforms and outlines are always in the list.
+#[derive(Clone, Drop)]
+pub struct Shown {
+    /// In layout units of the page.
+    pub area: Rect,
+    /// By face number, how many times its font size away from its pen a glyph may draw; None, or no entry, where that is not known: such a
+    /// glyph is always in the list.
+    pub reaches: Vec<Option<i64>>,
 }
 
 /// What a box clips its content to: a rectangle, with rounded corners unless `radii` is square.
@@ -58,12 +71,12 @@ struct BoxClip {
 
 /// The display list of `tree` laid out as `layout`, with the decoded `images` that the tree's image numbers name,
 /// and the canvas color: the root element's background, or the body's when the root's is transparent (CSS
-/// Backgrounds 3 §2.11.2); white when both are.
-pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F, images: Vec<Image>) -> (DisplayList, Rgba) {
+/// Backgrounds 3 §2.11.2); white when both are. A list with `shown` is for that part of the page alone.
+pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F, images: Vec<Image>, shown: Option<Shown>) -> (DisplayList, Rgba) {
     let (hosts, hosted) = hosting(tree);
     let mut list = DisplayList::new();
     list.images = images;
-    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: false };
+    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: false, shown };
     let mut canvas = Rgba::WHITE;
     if let Some(root) = tree.root {
         let (c, from) = canvas_background(tree, root);
@@ -102,7 +115,7 @@ pub fn canvas_color(tree: &Tree) -> Rgba {
 /// that is not visible is nowhere.
 pub fn hit_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F) -> DisplayList {
     let (hosts, hosted) = hosting(tree);
-    let mut b = Builder { tree, layout, fonts, list: DisplayList::new(), glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: true };
+    let mut b = Builder { tree, layout, fonts, list: DisplayList::new(), glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: true, shown: None };
     if let Some(root) = tree.root {
         b.stacking_context(root, 0);
     }
@@ -1362,6 +1375,27 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         Some(())
     }
 
+    /// Whether what draws within `by` layout units of `rect` draws nothing in the part of the page that is shown. What is transformed
+    /// may be anywhere.
+    fn is_apart(&self, rect: &Rect, by: i64) -> bool {
+        let Some(shown) = &self.shown else { return false };
+        if self.transformed > 0 {
+            return false;
+        }
+        let area = &shown.area;
+        geom::wide(rect.x1).saturating_add(by) < geom::wide(area.x0)
+            || geom::wide(rect.y1).saturating_add(by) < geom::wide(area.y0)
+            || geom::wide(rect.x0).saturating_sub(by) > geom::wide(area.x1)
+            || geom::wide(rect.y0).saturating_sub(by) > geom::wide(area.y1)
+    }
+
+    /// Whether the background, the borders and the shadows of a box or a fragment at `rect` draw nothing in what is shown, its borders
+    /// reaching at most `borders` out of it.
+    fn is_box_apart(&self, rect: &Rect, decor: &layout::decor::Decor, borders: i64) -> bool {
+        // A border image may be drawn far outside (CSS Backgrounds 3 §5.4).
+        decor.border_image.image.parts.len() == 0 && self.is_apart(rect, background::reach(decor).saturating_add(borders))
+    }
+
     /// The background and borders of box `id`'s border box.
     fn background_and_borders(&mut self, id: BoxId) {
         let b = match self.tree.get(id) {
@@ -1414,6 +1448,16 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             return;
         }
         let rect = g.border_box;
+        // A cell's collapsed borders reach out past its box (`own_borders`).
+        let mut borders: i64 = 0;
+        if let Some(Some(collapsed)) = self.layout.collapsed.get(id) {
+            for side in collapsed.iter() {
+                borders = geom::max_i64(borders, geom::wide(side.width));
+            }
+        }
+        if self.is_box_apart(&rect, &b.style.decor, borders) {
+            return;
+        }
         let bw = g.border;
         let areas = Areas { border: rect, padding: g.padding_box(), content: g.content_box(), hidden: hidden_by_borders(&b.style, bw) };
         let current = b.style.color.clone();
@@ -1533,6 +1577,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         }
         if self.hits {
             self.list.items.push(display::Item::Hit { rect: *rect, owner: id });
+            return;
+        }
+        if self.is_box_apart(rect, &b.style.decor, 0) {
             return;
         }
         let (mut widths, padding) = match self.geometry(id) {
@@ -1904,6 +1951,14 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         // Each glyph is drawn on its baseline rounded to a whole pixel, its mask grid-fitted vertically to that
         // baseline, and from its pen's pixel corner across, its mask made for the pen's fraction of a pixel.
         for g in run.glyphs.iter() {
+            // The pixels that its pen and its edges are rounded to, and the one that hinting may move an edge by.
+            let reach = self.shown.as_ref().and_then(|shown| shown.reaches.get(g.face.0 as usize).copied()).flatten();
+            if let Some(reach) = reach {
+                let by = geom::wide(g.size).saturating_mul(reach).saturating_add(256);
+                if self.is_apart(&Rect { x0: g.x, y0: g.y, x1: g.x, y1: g.y }, by) {
+                    continue;
+                }
+            }
             if let Some(i) = self.glyph_mask(g) {
                 self.list.mask_at(geom::floor_px(g.x), geom::floor_px(g.y.saturating_add(32)), i, color);
             }
