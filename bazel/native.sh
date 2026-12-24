@@ -86,6 +86,11 @@ case $action in
     script=$1
     shift
     PATH=$bin:$PATH bash "$script" "$target" "$@"
+    # The archivers that the libraries' own builds run record the time of each symbol table and who built it, by default.
+    for library in "$1"/lib/*.a; do
+      "$bin/$target-objcopy" --enable-deterministic-archives --preserve-dates "$library"
+      "$bin/$target-ranlib" -D "$library"
+    done
     ;;
   check)
     check "$1"

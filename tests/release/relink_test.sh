@@ -4,6 +4,7 @@
 #
 #   relink_test.sh GCC ARCHIVE RELINK_ARCHIVE
 set -euo pipefail
+export LC_ALL=C TZ=UTC
 # Its real folder has the rest of the toolchain; the driver itself is a link to a wrapper that goes by the name it is called.
 gcc=$(dirname "$(realpath "$1")")/$(basename "$1") archive=$2 relink=$3 work=${TEST_TMPDIR:?Bazel sets TEST_TMPDIR}
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -16,6 +17,13 @@ for program in flint libexec/flint-network libexec/flint-codec; do
   cmp "$work/linked/$program" "$release/$program" || fail "$program is another when it is linked again"
 done
 echo "PASS programs"
+
+# The libraries hold nothing of the host that built them: no time of their symbol tables, and no time, user or group of a member.
+for library in "$kit"/lib/*/*.a; do
+  [ "$(head -c 48 "$library" | tail -c 24 | tr -d ' ')" = 000 ] || fail "$library has the time or the user of its build in its symbol table"
+  ! "${gcc%gcc}ar" tvO "$library" | grep -vE '^rw-r--r-- 0/0 +[0-9]+ Jan  1 00:00 1970 ' || fail "$library has the time or the user of its build in a member"
+done
+echo "PASS libraries"
 
 # FriBidi comes from the archive in lib/: with that of an empty one the codec helper does not link.
 cp "$kit/lib/flint-codec/libfribidi.a" "$work/kept.a"
