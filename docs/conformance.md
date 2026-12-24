@@ -728,7 +728,7 @@ say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/refe
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 156 cases give one to
+`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 158 cases give one to
 script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
