@@ -761,7 +761,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,144 cases: 1,860 included (1,514 at `webapi`, 346 at `page`), 4,284 excluded; 161 included cases are partial.
+6,144 cases: 1,853 included (1,462 at `webapi`, 391 at `page`), 4,291 excluded; 174 included cases are partial.
 
 ### Properties that only a script names
 
@@ -1039,6 +1039,10 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
   `complete` is true while "the img element's current request's state is completely available and its pending request is null", and the
   pending request is made after "Queue a microtask to perform the rest of this algorithm". Flint passed this subtest before it kept the two
   requests.
+- `update-src-complete.html`, whole, whose one test expects the same of an image that has loaded. Flint passed it before it kept the two requests.
+- "img with empty srcset" and "img with picture parent" of `null-image-source.html`, which expect no `error` event at an `img` without a source.
+  "If selected is null", the steps fire one where the element "has a src attribute or it uses srcset or picture". Flint passed both before it
+  told the element so.
 - "Without srcset" of `empty-src-no-current-request.html`, which expects a lazy image with an empty `src` to have no `error` event until it
   is inserted. "If selected is null", the steps queue the task that fires `error` and return, before the one that holds a lazy fetch.
 - Two subtests of `current-pixel-density/pixel-density-lifecycle.html`, which expect one request for an image whose `picture` is inserted a
@@ -1057,6 +1061,9 @@ and of the rest of `/html/semantics/`:
 - `document-metadata/the-style-element/no-browsing-context-import.html`, whose style element imports `/css/support/a-green.css` in a document
   of `createHTMLDocument`. The base URL of that is `about:blank`, against which no such URL parses. The webapi crate's own test
   `a_style_element_of_a_document_without_a_window_loads_what_it_imports` has one import an absolute URL.
+- `document-metadata/the-style-element/style-load-after-mutate.html`, which expects `load` at a style element whose `@import` names a file that
+  the snapshot does not have. "If the attempts to obtain any of the style sheet's critical subresources failed for any reason (e.g., DNS error,
+  HTTP 404 response, [...])", the event is `error`. Flint passed it before a sheet's load failed with what it imports.
 - `document-metadata/the-base-element/base_multiple.html`, which expects a link with an empty `target` to open where a `base` element says.
   "If element has a target attribute, then set target to that attribute's value"; a `base` element counts otherwise.
 
