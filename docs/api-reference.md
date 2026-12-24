@@ -198,6 +198,9 @@ guide and not a promise:
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text, so more than about
 22,000 short elements that are shown end it. `navigate` with `wait` `domcontentloaded` leaves the layout to the first command that needs it.
 
+Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
+counts.
+
 What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the 16 MiB of scripts.
 
 ## Snapshots
