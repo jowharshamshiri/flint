@@ -54,7 +54,7 @@ Without it, each call to the can leaves a goal `...-effects : DoesNoOther (...)`
 ## Move to another version
 
 Change `version`, `released`, `sha256`, `commit` and `tree` in the entry, and run `scripts/bootstrap.sh`. The build refuses a can
-whose `rack.toml` has another name or version than its entry.
+whose `rack.toml` has another name or version than its entry; `tests/deps/cans_test.sh` shows what is refused.
 
 ## What a build takes from a can
 

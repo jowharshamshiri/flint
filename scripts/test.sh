@@ -24,6 +24,7 @@ run() {
 }
 run "the third-party notices" "$FLINT_ROOT/tests/notices/notices_test.sh"
 run "an unrecorded dependency is refused" "$FLINT_ROOT/tests/deps/unrecorded_test.sh"
+run "a rattle can that is not what deps.lock says is refused" "$FLINT_ROOT/tests/deps/cans_test.sh"
 asked=$(bazel_in "$FLINT_ROOT" query --output=label 'attr(tags, "\bmanual\b", tests(//...))')
 mapfile -t asked <<< "$asked"
 [ -n "${asked[0]}" ] || fail "Bazel finds no test with the tag manual: this script reads the tags wrongly"

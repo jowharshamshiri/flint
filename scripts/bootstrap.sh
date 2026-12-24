@@ -149,6 +149,9 @@ bazel_in "$RATTLE/rattle" test //tests/runner/stack:stack_test
 phase "flint's build refuses an unrecorded dependency"
 "$FLINT_ROOT/tests/deps/unrecorded_test.sh"
 
+phase "flint's build refuses a rattle can that is not what deps.lock says"
+"$FLINT_ROOT/tests/deps/cans_test.sh"
+
 phase "the third-party notices list every derived file"
 "$FLINT_ROOT/tests/notices/notices_test.sh"
 

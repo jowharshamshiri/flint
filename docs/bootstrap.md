@@ -57,7 +57,7 @@ A second run installs the compiler again from the repository cache, and repeats 
 5. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
    `toolchain/rattle/rattle/build/rattle`, and fails unless its SHA-256 is the recorded one and it was built from
    the `rattle` entry's commit.
-6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/notices/notices_test.sh`, flint's crates and its probes,
+6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/cans_test.sh`, `tests/notices/notices_test.sh`, flint's crates and its probes,
    with every download blocked.
 
 ## What a run takes
