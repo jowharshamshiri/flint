@@ -1221,6 +1221,20 @@ Where a font does not list the features of small capitals, CSS Fonts 4 has them 
 ("Capitalization: the 'font-variant-caps' property"). Flint draws them at 0.7 of the font size. Petite capitals that a font does not list are small
 ones, and `unicase` makes them of the capitals alone. `tests/goldens/text/small-caps.html` has each value.
 
+## Borders and outlines
+
+CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the implementation, and how sides meet in a corner ("Line Patterns: the
+'border-style' properties"). Flint draws borders, and outlines as borders, as follows, in whole pixels, where t is the side's width.
+
+- `dotted` and `dashed`: marks with gaps of the same length, a dot t long and a dash 3t. A side has as many as come nearest to that and
+  fill it from end to end, so that it begins and ends with a mark, which is in the corner. A dash's ends are at the nearest pixel.
+  Dots are round where t is 3 px or more, else square.
+- `double`: two strokes, a third of t each, with the rest between them; solid where t is under 3 px.
+- Sides of one color that are solid, dotted, dashed or double are drawn at once, so that their corners show no seam. Others meet along the line from
+  the outer to the inner corner.
+
+`tests/goldens/flow/borders.html` works them out by hand.
+
 ## Golden images
 
 T04 compares Flint's rendering with golden PNGs that do not come from Flint. `tests/goldens` holds the cases, a
