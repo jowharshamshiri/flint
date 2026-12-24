@@ -131,7 +131,7 @@ class Parser(Target):
             pieces = yield bytes([scripting, 2, len(cuts) // 2]) + cuts + data
             answers = [whole, pieces]
         for answer in answers:
-            if answer[:1] != b"\1" and answer != b"\0ResourceLimit":
+            if answer[:1] != b"\1" and answer not in (b"\0ResourceLimit", b"\0TreeTooLong"):
                 broken("the parser says " + answer[1:].decode())
         if answers[0] != answers[-1]:
             broken("a document that comes in pieces is another tree", answers)
@@ -379,8 +379,22 @@ class Url(Target):
             broken("an answer that is none", answer)
         return out
 
-    def _again(self, fields):
-        """The URL's serialization is a URL, and the same one."""
+    @staticmethod
+    def _with_drive_letter(fields):
+        """What the text of a URL parses to that the protocol setter made one of a file. "Scheme state" with a state override sets the scheme and
+        returns, so that a path from before keeps `C|`; "path state" replaces the second code point of a Windows drive letter with `:` where the
+        scheme is "file" and the path is empty yet (URL Standard, "basic URL parser")."""
+        path = fields[5]
+        if fields[0] != b"file" or not re.match(rb"/[A-Za-z]\|(/|$)", path):
+            return fields
+        out, mended, front = list(fields), path[:2] + b":" + path[3:], b"file://" + (fields[3] or b"")
+        if not fields[8].startswith(front + path):
+            broken("a serialized URL has not its own host and path", fields[8])
+        out[5], out[8] = mended, front + mended + fields[8][len(front + path):]
+        return out
+
+    def _again(self, fields, wanted=None):
+        """The URL's serialization is a URL, and the same one, or `wanted`."""
         href = fields[8]
         if not href.isascii() or re.search(rb"[\0-\x1f\x7f]", href):
             broken("a serialized URL has what it cannot", href)
@@ -388,7 +402,7 @@ class Url(Target):
         again = self._fields(answer)
         if again is None:
             broken("a serialized URL is no URL", href)
-        if again != fields:
+        if again != (wanted or fields):
             broken("a serialized URL is another URL", (fields, again))
 
     def session(self, parts, program):
@@ -403,7 +417,7 @@ class Url(Target):
             answer = yield b"\2" + struct.pack(">I", len(href)) + href + struct.pack(">I", len(setter)) + setter + value
             fields = self._fields(answer)
             if fields is not None:
-                yield from self._again(fields)
+                yield from self._again(fields, self._with_drive_letter(fields) if setter == b"protocol" else None)
 
 
 # --- 6. The external protocol. ------------------------------------------------------------------------------------------------------
@@ -822,7 +836,9 @@ class Codec(Target):
               {"rasterGlyph": {"fontId": "0", "glyphId": "40", "size": 1024, "x": 3, "variations": []}}]
 
     def plain(self, answer):
-        return re.sub(rb'"(id|fontId|pid|parentPid)":"?-?[0-9]+"?', b"", answer)
+        # The sanitized helper has the coverage map for a descriptor, so that those which selfTest opens have other numbers. An error's
+        # number is negative, and stays.
+        return re.sub(rb'"(openPasswd|openWrite|socket)":[0-9]+', b"", re.sub(rb'"(id|fontId|pid|parentPid)":"?-?[0-9]+"?', b"", answer))
 
     def corpus(self):
         wpt = self.paths["wpt"]
@@ -902,6 +918,10 @@ class Codec(Target):
                 broken("a job fails with %s: %s" % (error["code"], error["message"]))
             return "error", frame["error"], b""
         ((name, value),) = frame["result"].items()
+        return name, value, (yield from self._streamed(number, frame))
+
+    def _streamed(self, number, frame):
+        """What the job's answer `frame` streams after itself, to its end."""
         streamed, following, data = frame["streamed"], 0, b""
         while streamed:
             chunk = self._reply((yield None), number, "chunk")
@@ -910,7 +930,7 @@ class Codec(Target):
             following += 1
             data += base64.b64decode(chunk["bytes"], validate=True)
             streamed = not chunk["eof"]
-        return name, value, data
+        return data
 
     @staticmethod
     def _reply(answer, number, kind):
@@ -941,6 +961,9 @@ class Codec(Target):
                 return
             if strict_json(answer) is None:
                 broken("a frame of the helper's is not the protocol's", answer[:200])
+            answer = json.loads(answer)
+            if answer["payload"]["ok"] is True:
+                yield from self._streamed(answer["id"], answer["payload"])
             return
         if what == b"image":
             name, value, pixels = yield from self._job(program, {"decodeImage": {"mime": mime.decode(), "bytes": base64.b64encode(data).decode()}})
