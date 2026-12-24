@@ -86,12 +86,19 @@ gets no verdict, so what ships rests on none.
 | `crates/supervisor` | `not total` | It serves until it is told to stop |
 | `crates/worker` | `not total` | It serves until its input ends |
 | `crates/supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
-| `crates/supervisor`: `os` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | Each system call of the supervisor's work is made here: the clocks, the session's id, its configuration's files, and its channels |
-| `crates/supervisor`: `broker` | `clock_gettime` | It asks how old a stored response or a cookie is |
-| `crates/supervisor`: `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers, by a deadline |
-| `crates/supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session: the configuration's files, the session's id, and the calls of `hub` |
+| `crates/supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
+| `crates/supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
+| `crates/supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
+| `crates/supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
+| `crates/supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
+| `crates/supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
+| `crates/supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
+| `crates/supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
+| `crates/supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
+| `crates/supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
+| `crates/supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
 | `crates/supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
-| `crates/supervisor`: `cli` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | It runs `serve` or `self_test`, as the arguments say |
+| `crates/supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | It runs `serve` or `self_test`, as the arguments say |
 | `crates/worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, and `wire`'s `pipe`'s `poll` and `clock_gettime`), and `main` is limited to them all |
 | `crates/worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
 | `crates/worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
