@@ -760,7 +760,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,144 cases: 1,871 included (1,528 at `webapi`, 343 at `page`), 4,273 excluded; 162 included cases are partial.
+6,144 cases: 1,860 included (1,514 at `webapi`, 346 at `page`), 4,284 excluded; 161 included cases are partial.
 
 ### Properties that only a script names
 
@@ -803,7 +803,7 @@ aside. That a property is not supported is no reason by itself; the reason is th
 - `page` first: a case whose pages embed or open another document (a frame, `object` or `embed`, `window.open`),
   submit a form, use a form control, or drive input through testdriver; and four cases of
   `html/semantics/scripting-1` in which one step is a click or the attributes of focus and input (`autofocus`, `inert`,
-  `accesskey`, `tabindex`), one that makes FormData of a form, and one that decodes an SVG image; and ten more that
+  `accesskey`, `tabindex`), one that makes FormData of a form, and six that show an SVG image, which the runner of `webapi` does not draw; and ten more that
   need a second document, a `select` element, a mouse event, scrolling or Canvas 2D. Frames, controls, forms, input, scrolling and what
   script draws are the page worker's.
 - `webapi`: every other testharness case or crashtest. A reftest compares pictures, which the page worker's gate makes, so
@@ -1016,6 +1016,8 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `printing` | §2 Excluded | Print reftests |
 | `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: two cases, and three subtests of a third |
 | `layout-observers` | F07: APIs outside profile absent | ResizeObserver and IntersectionObserver |
+| `image-decode` | F04, F07: APIs outside profile absent | `HTMLImageElement.decode()` |
+| `canvas-outside-profile` | F11's Canvas 2D | `toBlob` and `toDataURL` of a canvas |
 
 `either-outcome` leaves out the eleven cases of `/html/semantics/document-metadata/the-meta-element/` that ask for a dark color scheme by a
 `meta` element: a user agent supports the schemes it chooses (CSS Color Adjustment 1 §2.1), and Flint's is light alone.
