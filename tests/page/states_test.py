@@ -34,8 +34,13 @@ PAGES = {
     "/jobs": "<!doctype html><script>(function again() { Promise.resolve().then(again); })()</script>",
     "/image": "<!doctype html><img src=/never>",
     "/late": "<!doctype html><p id=p>text</p><script>onload = () => { document.querySelector('#p').textContent = 'Words of the load event'; }</script>",
+    # What the styles use comes late, and the load event waits for it.
+    "/styled": """<!doctype html><style>@font-face{font-family:late;src:url(font.ttf)} p{font:40px late;background:url(late.svg)}</style><p id=p>text</p>
+<script>onload = () => { document.querySelector('#p').textContent = 'Words in the font that came'; }</script>""",
     "/part": None,
 }
+# What the styles of /styled use; `main` adds the font.
+FILES = {"/late.svg": ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>')}
 RELEASED = threading.Event()
 BROKEN = threading.Event()
 
@@ -49,6 +54,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.4)
         if self.path == "/never":
             RELEASED.wait()
+            return
+        if self.path in FILES:
+            time.sleep(0.2)
+            kind, content = FILES[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
             return
         body = PAGES.get(self.path, PAGE)
         self.send_response(200)
@@ -220,14 +234,18 @@ def laid_out(launcher, origin):
         ("a click that no rule asks about", True, {}, ("click", None)),
         ("a script that reads", True, {}, ("evaluate", {"source": "() => [document.body.textContent, getComputedStyle(document.body).color]"})),
         ("text changed as the page loads", True, {"path": "/late"}, None),
+        ("a font and a picture of its styles that come late", True, {"path": "/styled"}, None),
         ("a script that changes the text", False, {}, ("evaluate", {"source": "() => { document.querySelector('#p').textContent = 'Other words'; }"})),
     ]:
         session = Session(launcher, origin, "Idle", TIMEOUT)
-        session.flint.ask("navigate", url=origin + params.pop("path", "/"), **params)
+        page = params.pop("path", "/")
+        session.flint.ask("navigate", url=origin + page, **params)
         node = session.node("#p")
         if then:
             method, given = then
             check(isinstance(session.flint.ask(method, **({"node": node} if given is None else given)), dict), f"{method} is answered")
+        if page == "/styled":
+            time.sleep(0.4)  # What came after the answer would have changed the page by now.
         answered(session, why, there)
         session.end()
 
@@ -328,6 +346,8 @@ def watchdog(launcher, origin):
 
 def main():
     launcher = launcher_of(sys.argv[1])
+    with open(os.path.join(os.path.dirname(launcher), "resources", "fonts", "NotoSansMono-Regular.ttf"), "rb") as font:
+        FILES["/font.ttf"] = ("font/ttf", font.read())
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
