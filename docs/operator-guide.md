@@ -10,6 +10,8 @@ How to install flint, decide what it may reach, and keep it running. [api-refere
 - An x86-64 processor with AVX2. Intel's have it since 2013 and AMD's since 2015, but for some low-cost models.
 - Linux 6.8 or later, with user namespaces and seccomp for ordinary users. No root, display, browser, language runtime or package manager.
 - 512 MiB of memory for each session.
+- A hard limit of the stack (`ulimit -H -s`) of 16 MiB or more, or none, which is Linux's default. The soft limit may be lower: flint sets its
+  own.
 
 ## Check the archive
 

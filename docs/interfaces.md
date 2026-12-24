@@ -49,7 +49,7 @@ What each process may do is in docs/trust-register.md, "The launcher boundary".
 |---|---|
 | 0 | `close`, the end of standard input, or the close that follows a request line over 16 MiB |
 | 2 | invalid arguments or configuration (`INVALID_ARGUMENTS`, `INVALID_CONFIG`) |
-| 3 | starting failed, or the host has no AVX2 or a kernel before 6.8 (`STARTUP`), a mechanism of isolation is missing (`STARTUP`, `SANDBOX`), or a self-test check failed (`SELF_TEST`) |
+| 3 | starting failed, the host has no AVX2 or a kernel before 6.8, or the caller's hard limit of the stack is under 16 MiB (`STARTUP`), a mechanism of isolation is missing (`STARTUP`, `SANDBOX`), or a self-test check failed (`SELF_TEST`) |
 | 4 | the supervisor cannot go on, or was killed (`FATAL`) |
 | 128 + n | `flint` received signal n (SIGTERM, SIGINT or SIGHUP), after ending every child |
 
