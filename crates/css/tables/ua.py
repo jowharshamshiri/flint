@@ -20,7 +20,9 @@ last heading, and this block, when that sentence ends in a colon):
 
 The presentational hints marked "only if border is not equivalent to zero" (a CSS comment in the rule or after it
 on its line) go to BORDERED instead: the cascade applies them, as presentational hints, only where the table's
-border attribute is not equivalent to zero, which no selector can say.
+border attribute is not equivalent to zero, which no selector can say. The hints that follow the first of them are
+LATER_HINTS, as rules as specific as one another go by their order. Between the first of them and the second are
+rules of tables alone and the second is of cells, so that it may come before those.
 
 The spec's markup is removed from each block (HTML comments, then tags) and its character references are
 decoded. //crates/css:ua_sheet_test runs this on the locked file and compares the output with the file in the tree.
@@ -68,14 +70,15 @@ MARKER = "only if border is not equivalent to zero"
 
 
 def split_bordered(text):
-    """The block's text without its BORDERED rules, and those rules."""
+    """The block's text before its first BORDERED rule, those rules, and the rest of its text."""
     kept = []
+    later = []
     bordered = []
     i = 0
     while i < len(text):
         open_at = text.find("{", i)
         if open_at < 0:
-            kept.append(text[i:])
+            (later if bordered else kept).append(text[i:])
             break
         close_at = text.find("}", open_at)
         line_end = text.find("\n", close_at)
@@ -84,13 +87,12 @@ def split_bordered(text):
         # The rule runs from the end of the previous rule's line to the end of its own closing line.
         start = i
         rule = text[start:line_end + 1]
-        kept.append(text[i:start])
         if MARKER in rule:
             bordered.append(rule.strip("\n"))
         else:
-            kept.append(rule)
+            (later if bordered else kept).append(rule)
         i = line_end + 1
-    return "".join(kept), bordered
+    return "".join(kept), bordered, "".join(later)
 
 
 def literal(name, sheet):
@@ -132,7 +134,7 @@ def main(argv):
     if start < 0 or end < 0:
         sys.exit("ua.py: no Rendering section in %s" % argv[0])
     section = source[start:end]
-    sheets = {"SHEET": [], "HINTS": [], "QUIRKS": [], "DROP_DOWN": [], "BORDERED": []}
+    sheets = {"SHEET": [], "HINTS": [], "QUIRKS": [], "DROP_DOWN": [], "BORDERED": [], "LATER_HINTS": []}
     previous_end = 0
     for m in BLOCK.finditer(section):
         sentence = intro(section, previous_end, m.start())
@@ -148,11 +150,15 @@ def main(argv):
         if kind is None:
             continue
         if kind == "HINTS" and MARKER in text:
-            text, bordered = split_bordered(text)
-            sheets["BORDERED"].append('@namespace "http://www.w3.org/1999/xhtml";\n\n' + "\n".join(bordered))
+            text, bordered, later = split_bordered(text)
+            namespace = '@namespace "http://www.w3.org/1999/xhtml";\n\n'
+            sheets["BORDERED"].append(namespace + "\n".join(bordered))
+            sheets["LATER_HINTS"].append(namespace + later.strip("\n"))
+        elif kind == "HINTS" and sheets["LATER_HINTS"]:
+            kind = "LATER_HINTS"
         sheets[kind].append(text.strip("\n"))
     counts = {k: len(v) for k, v in sheets.items()}
-    if counts != {"SHEET": 18, "HINTS": 6, "QUIRKS": 5, "DROP_DOWN": 2, "BORDERED": 1} or sheets["BORDERED"][0].count(MARKER) != 2:
+    if counts != {"SHEET": 18, "HINTS": 4, "QUIRKS": 5, "DROP_DOWN": 2, "BORDERED": 1, "LATER_HINTS": 3} or sheets["BORDERED"][0].count(MARKER) != 2:
         sys.exit("ua.py: unexpected blocks: %r" % counts)
     out = []
     out.append("// Derived from the WHATWG standards (BSD-3-Clause): licenses/whatwg.txt.")
@@ -162,8 +168,8 @@ def main(argv):
     out.append("//!")
     out.append("//! SHEET is the user agent style sheet; QUIRKS applies with it in quirks mode; DROP_DOWN applies to select")
     out.append("//! elements rendered as a drop-down box; HINTS are presentational hints (the author presentational hint origin),")
-    out.append("//! and BORDERED are presentational hints that apply where the table's border attribute is not equivalent to zero.")
-    for name in ["SHEET", "QUIRKS", "DROP_DOWN", "BORDERED", "HINTS"]:
+    out.append("//! BORDERED those that apply where the table's border attribute is not equivalent to zero, and LATER_HINTS those after them.")
+    for name in ["SHEET", "QUIRKS", "DROP_DOWN", "HINTS", "BORDERED", "LATER_HINTS"]:
         out.append("")
         out.extend(literal(name, "\n\n".join(sheets[name]) + "\n"))
     sys.stdout.write("\n".join(out) + "\n")
