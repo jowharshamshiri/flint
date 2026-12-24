@@ -197,7 +197,8 @@ acquire_all() {
 }
 
 # Writes the machine's Bazel settings: the repository cache, the download policy, Bazel's output root and the
-# processor share. FLINT_CPUS caps the processors a build uses (by default, all). flint's .bazelrc imports
+# shares of the processors and the memory. FLINT_CPUS caps the processors a build uses (by default, all), and FLINT_MEMORY_MB the memory that
+# its steps reserve together (by default, two thirds of the machine's); a step that reserves more than that runs alone. flint's .bazelrc imports
 # .flint/bazelrc; the toolchain's own workspace reads user.bazelrc, which also forbids a changed lock file.
 write_machine_bazelrc() {
   mkdir -p "$FLINT_ROOT/.flint" "$FLINT_CACHE/bazel"
@@ -215,6 +216,7 @@ write_machine_bazelrc() {
     # writes, so a file that the bootstrap acquired would be a miss; the SHA-256 that deps.lock records is the key.
     echo "common --repo_env=BAZEL_HTTP_RULES_URLS_AS_DEFAULT_CANONICAL_ID=0"
     [ -z "${FLINT_CPUS:-}" ] || echo "common --local_resources=cpu=$FLINT_CPUS"
+    [ -z "${FLINT_MEMORY_MB:-}" ] || echo "common --local_resources=memory=$FLINT_MEMORY_MB"
   )
   echo "$settings" > "$FLINT_ROOT/.flint/bazelrc"
   {

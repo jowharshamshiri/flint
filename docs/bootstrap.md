@@ -32,7 +32,8 @@ systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=2G -- scripts/boots
 | Setting | What it limits |
 |---|---|
 | `MemoryMax` | The run's memory; leave the rest of the machine what its other work needs |
-| `FLINT_CPUS` | The processors that Bazel uses; by default all, within the memory that Bazel hands out (two thirds of the machine's) |
+| `FLINT_CPUS` | The processors that Bazel uses; by default all, within the memory that Bazel hands out |
+| `FLINT_MEMORY_MB` | That memory, by default two thirds of the machine's: how much the steps of a build may reserve together. A step that reserves more, as a large crate's theorem does, runs alone. On a machine that does other work, set it with `MemoryMax` |
 | `taskset` | The processors that the compiler sees, which runs as many jobs as it sees processors |
 
 The log, under `FLINT_CACHE/logs`, records each phase: the host, the validated `deps.lock`, the toolchain's commit

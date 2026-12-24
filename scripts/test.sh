@@ -4,9 +4,10 @@
 #
 #   scripts/test.sh --all
 #
-# Among them are the runs that Bazel leaves out of `//...` because they are long or measure this host (the tag `manual`). Every test runs,
-# whichever fails before it, and the script fails if any did. The checkout has to have no uncommitted change, since the package's tests
-# build it.
+# Among them are the runs that Bazel leaves out of `//...` because they are long or measure this host (the tag `manual`). All is built first,
+# with its proofs, and no test runs if that fails: many measure time, which a proof beside them would blur. Then every test runs, whichever
+# fails before it, and the script fails if any did. The checkout has to have no uncommitted change, since the package's tests build it.
+# FLINT_CPUS caps the cases of Test262 that run at once; the result of each is in FLINT_CACHE/logs/test262.tsv.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 [ $# = 1 ] && [ "$1" = --all ] || fail "usage: scripts/test.sh --all"
@@ -23,6 +24,11 @@ run "an unrecorded dependency is refused" "$FLINT_ROOT/tests/deps/unrecorded_tes
 asked=$(bazel_in "$FLINT_ROOT" query --output=label 'attr(tags, "\bmanual\b", tests(//...))')
 mapfile -t asked <<< "$asked"
 [ -n "${asked[0]}" ] || fail "Bazel finds no test with the tag manual: this script reads the tags wrongly"
-run "Bazel's tests" bazel_in "$FLINT_ROOT" test --keep_going --workspace_status_command="$FLINT_ROOT/scripts/status.sh" -- //... "${asked[@]}"
+all=(--keep_going --workspace_status_command="$FLINT_ROOT/scripts/status.sh" -- //... "${asked[@]}")
+echo "== the build, with every proof"
+bazel_in "$FLINT_ROOT" build "${all[@]}" || fail "the build failed, so its tests did not run$([ ${#failed[@]} = 0 ] || printf '; failed before: %s' "${failed[*]}")"
+run "Bazel's tests" bazel_in "$FLINT_ROOT" test "${all[@]}"
+mkdir -p "$FLINT_CACHE/logs"
+run "Test262" bazel_in "$FLINT_ROOT" run //tests/test262:run -- "$FLINT_CACHE/logs/test262.tsv" --jobs "${FLINT_CPUS:-$(nproc)}"
 [ ${#failed[@]} = 0 ] || fail "failed: $(printf '%s; ' "${failed[@]}")"
 echo "all tests passed"
