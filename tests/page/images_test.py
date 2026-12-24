@@ -80,6 +80,12 @@ ZERO = [("width='100' height='0' viewBox='0 0 1 1'", "", [100, 100]), ("width='1
 for number, (root, _, _) in enumerate(ZERO):
     FILES[f"/zero{number}.svg"] = (SVG, f"<svg {NS} {root}/>")
 FILES["/zero"] = ("text/html", "<!doctype html><style>img { display: block }</style>" + "".join(f"<img src=zero{number}.svg style='{style}'>" for number, (_, style, _) in enumerate(ZERO)))
+# Files at two of their pixels to one of the page's, and the natural sizes that they have: the density is of a file's own width and height.
+DENSE = [("", [300, 150]), ("width='60'", [30, 150]), ("height='40'", [300, 20]), ("width='60' height='40'", [30, 20]), ("viewBox='0 0 2 1'", [300, 150]),
+         ("viewBox='0 0 1 1'", [150, 150]), ("width='60' viewBox='0 0 2 1'", [30, 15]), ("height='40' viewBox='0 0 2 1'", [40, 20])]
+for number, (root, _) in enumerate(DENSE):
+    FILES[f"/dense{number}.svg"] = (SVG, f"<svg {NS} {root}/>")
+FILES["/dense"] = ("text/html", "<!doctype html>" + "".join(f"<img srcset='dense{number}.svg 2x'>" for number in range(len(DENSE))))
 # A sheet that blocks rendering comes late: until then the page has no style that a transition goes from.
 FILES["/blocked"] = ("text/html", "<!doctype html><link rel=stylesheet href=late.css><p>x</p>")
 FILES["/late.css"] = ("text/css", "p { color: green; transition: 100s step-end }")
@@ -217,6 +223,13 @@ def zero(flint, origin):
     check(seen == [size for _, _, size in ZERO], "a file with a side of zero has the size that its view box and its box give", seen)
 
 
+def dense(flint, origin):
+    """The density divides the width and the height that a file has, not what the default object size gives it."""
+    flint.ask("navigate", url=origin + "/dense")
+    seen = flint.ask("evaluate", source="() => [...document.images].map(image => [image.naturalWidth, image.naturalHeight])", args=[]).get("value")
+    check(seen == [size for _, size in DENSE], "a file at a density of 2 has half of its own sizes and the whole of the default ones", seen)
+
+
 def blocked(flint, origin):
     """The first styles that count are those with the sheets that block rendering."""
     flint.ask("navigate", url=origin + "/blocked")
@@ -281,7 +294,7 @@ def held(folder, origin):
     flint.close()
 
 
-PARTS = [files, late, early, instead, zero, blocked, shown, chooses, lazy]
+PARTS = [files, late, early, instead, zero, dense, blocked, shown, chooses, lazy]
 
 
 def main():
