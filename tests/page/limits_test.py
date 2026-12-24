@@ -7,17 +7,31 @@ storage_test, steps of a task in commands_test and states_test, memory in memory
 loopback. FLINT is the launcher of a flint_runtime folder.
 """
 
+import gzip
 import http.server
 import json
 import os
 import sys
+import struct
 import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+
+MIB = 1024 * 1024
+
+
+def picture(side):
+    """A PNG of one color, `side` pixels each way."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = (b"\0" + b"\x80" * (4 * side)) * side
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+
 
 PLAIN = "<!doctype html><p id=p>home</p>"
 # Its last half comes only once the requests of its script have been seen: the document's own request is one of those at once.
@@ -51,14 +65,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def answer(self, url):
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        kind = {"/picture": "image/png", "/bytes": "text/plain", "/script": "text/javascript", "/module": "text/javascript"}.get(url.path)
+        self.send_header("Content-Type", kind or "text/html; charset=utf-8")
         if url.path == "/cookies":
             low, high = (int(n) for n in url.query.split("-"))
             for n in range(low, high):
                 self.send_header("Set-Cookie", f"c{n}=secret{n}")
         if url.path == "/long":
             self.send_header("Set-Cookie", "long=" + "s" * 4093)
-        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>"}.get(url.path, PLAIN).encode()
+        if url.path == "/picture":
+            return self.whole(PICTURE)
+        if url.path in ("/bytes", "/script", "/module"):
+            size = int(url.query.split("&")[0])
+            text = b"globalThis.ran = (globalThis.ran || 0) + 1;/*" + b"x" * (size - 47) + b"*/"
+            return self.whole(text, zipped=url.path == "/bytes")
+        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if url.path == "/slow":
@@ -68,6 +89,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.1)
         self.ended()
         self.wfile.write(body[-1:] if url.path == "/slow" else body)
+
+    def whole(self, body, zipped=False):
+        self.send_header("Content-Length", str(len(gzip.compress(body)) if zipped else len(body)))
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        self.ended()
+        self.wfile.write(gzip.compress(body) if zipped else body)
 
     def log_message(self, *args):
         pass
@@ -151,7 +180,123 @@ def nodes(launcher, origin):
         check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
 
 
-PARTS = [requests, cookies, nodes]
+def made(launcher, origin, folder, timeout=20000):
+    flint = Flint(launcher, [origin], folder, timeout)
+    flint.ask("navigate", url=origin + "/")
+    return flint
+
+
+def decoded(launcher, origin):
+    """64 MiB of decoded resources for a document: what would pass them fails, and the console says so. The next has them anew."""
+    told = "A resource was not loaded: with it the page's would be more than 64 MiB, the most they may"
+    get = "async sizes => { const out = []; for (const [n, size] of sizes.entries()) out.push(await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => r.text()).then(t => t.length, e => e.name)); return out; }"
+    show = "n => Promise.all([...Array(n).keys()].map(i => new Promise(done => { const p = new Image; p.onload = () => done(p.width); p.onerror = () => done('error'); p.src = '/picture?' + i; })))"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        fifth = 13 * MIB
+        answer = flint.ask("evaluate", source=get, args=[[fifth] * 4 + [11 * MIB]])
+        check(answer == {"value": [fifth] * 4 + [11 * MIB]} and errors(flint) == [], "a page may have 63 MiB, which came as much less", answer)
+        answer = flint.ask("evaluate", source=get, args=[[2 * MIB, 512 * 1024]])
+        check(answer == {"value": ["TypeError", 512 * 1024]} and errors(flint) == [told], "what would pass 64 MiB fails, and the console says why; what does not is there", (answer, errors(flint)))
+        flint.ask("navigate", url=origin + "/")
+        answer = flint.ask("evaluate", source=show, args=[5])
+        check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "the pixels of pictures count: the fifth of 14 MiB has none", answer)
+        check(errors(flint) == [told] * 2, "  and the console says so", errors(flint))
+        check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "  and the page is shown")
+
+
+def sources(launcher, origin):
+    """16 MiB of scripts and modules for a document."""
+    load = "kind => new Promise(done => { const s = document.createElement('script'); if (kind[0] === 'module') s.type = 'module'; s.onload = () => done(globalThis.ran); s.onerror = () => done('error'); s.src = `/${kind[0]}?${kind[1]}&${Math.random()}`; document.head.append(s); })"
+    with tempfile.TemporaryDirectory() as folder:
+        for kinds in [("script", "module"), ("module", "script")]:
+            flint = made(launcher, origin, folder)
+            answers = [flint.ask("evaluate", source=load, args=[[kind, 5 * MIB]]) for kind in (*kinds, kinds[0])]
+            check(answers == [{"value": 1}, {"value": 2}, {"value": 3}], f"a page may have 15 MiB of source, {kinds[0]}s and {kinds[1]}s together", answers)
+            check(isinstance(flint.ask("evaluate", source="() => { eval('1'); }"), dict), "  and what it evaluates, and the caller does, is none of it")
+            answer = flint.ask("evaluate", source=load, args=[[kinds[1], 2 * MIB]])
+            check(answer == "RESOURCE_LIMIT", f"a {kinds[1]} past 16 MiB ends the page with RESOURCE_LIMIT", answer)
+            check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
+def sheets(launcher, origin):
+    """100 style sheets that apply at once: of elements, imported and adopted."""
+    fill = "n => { for (let i = 0; i < n; i++) document.head.append(Object.assign(document.createElement('style'), {textContent: `p { top: ${i}px }`})); return document.styleSheets.length; }"
+    more = {
+        "of an element": "() => { document.head.append(Object.assign(document.createElement('style'), {textContent: 'p { left: 1px }'})); }",
+        "that is adopted": "() => { document.adoptedStyleSheets = [new CSSStyleSheet]; }",
+        "that is imported": "() => { document.styleSheets[0].insertRule('@import \"data:text/css,p{left:1px}\";', 0); return new Promise(r => setTimeout(r, 200)); }",
+        "that applies again": "() => { document.styleSheets[7].disabled = true; document.head.append(document.createElement('style')); document.styleSheets[7].disabled = false; }",
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        for what, source in more.items():
+            answer = flint.ask("evaluate", source=fill, args=[100])
+            check(answer == {"value": 100}, "a page may have 100 style sheets", answer)
+            answer = flint.ask("evaluate", source=source)
+            check(answer == "RESOURCE_LIMIT", f"one more {what} ends the page with RESOURCE_LIMIT", answer)
+            check(isinstance(flint.ask("navigate", url=origin + "/"), dict), "and the next is shown")
+        check(flint.close() == 0, "close ends flint with 0")
+
+
+def depth(launcher, origin):
+    """A tree 256 deep, by the parser and by script."""
+    grow = "n => { let at = document.body, depth = 2; while (depth < n) { at = at.appendChild(document.createElement('b')); depth++; } return depth; }"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        check(flint.ask("evaluate", source=grow, args=[256]) == {"value": 256}, "a tree may be 256 deep")
+        answer = flint.ask("evaluate", source="() => { let at = document.body; while (at.lastElementChild) at = at.lastElementChild; at.append('x'); }")
+        check(answer == "RESOURCE_LIMIT", "one node deeper ends the page with RESOURCE_LIMIT", answer)
+        answer = flint.ask("navigate", url=origin + "/deep")
+        check(answer == "RESOURCE_LIMIT", "a page that is deeper is RESOURCE_LIMIT", answer)
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
+def heap(launcher, origin):
+    """128 MiB of JavaScript's objects."""
+    hold = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        check(flint.ask("evaluate", source=hold, args=[100]) == {"value": 100}, "a page may hold 100 MiB")
+        check(flint.ask("evaluate", source=hold, args=[100]) == {"value": 100}, "  and as much again once it has let go of that")
+        answer = flint.ask("evaluate", source=hold, args=[130])
+        check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "130 MiB end it with RESOURCE_LIMIT", answer)
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
+def canvases(launcher, origin):
+    """32 MiB for a canvas's bitmap, and 64 MiB for all of them: one past that has none, as HTML has it, and the console says so."""
+    told = "A canvas past the limit of a canvas's pixels, or of all canvases', has no bitmap"
+    draw = """sizes => sizes.map(([w, h]) => { const c = document.createElement('canvas'); c.width = w; c.height = h; (globalThis.kept ||= []).push(c);
+        const x = c.getContext('2d'); x.fillStyle = 'red'; x.fillRect(0, 0, 1, 1); return x.getImageData(0, 0, 1, 1).data[0]; })"""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        check(flint.ask("evaluate", source=draw, args=[[[4096, 2048], [4096, 2048]]]) == {"value": [255, 255]} and errors(flint) == [], "a page may have two canvases of 32 MiB")
+        answer = flint.ask("evaluate", source=draw, args=[[[1, 1]]])
+        check(answer == {"value": [0]} and errors(flint) == [told], "one more has no bitmap, and the console says so", (answer, errors(flint)))
+        flint.ask("navigate", url=origin + "/")
+        answer = flint.ask("evaluate", source=draw, args=[[[4097, 2048]]])
+        check(answer == {"value": [0]} and errors(flint) == [told] * 2, "nor has one of more than 32 MiB", (answer, errors(flint)))
+        check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page goes on")
+
+
+def many(launcher, origin):
+    """512 requests of a document."""
+    told = "A request was not made: the page has made 512, the most it may"
+    ask = "async n => { let made = 0, failed = 0; for (let i = 0; i < n; i++) await fetch('/?' + i, {cache: 'no-store'}).then(() => made++, () => failed++); return [made, failed]; }"
+    with tempfile.TemporaryDirectory() as folder:
+        flint = made(launcher, origin, folder)
+        Handler.fresh()
+        answer = flint.ask("evaluate", source=ask, args=[512])
+        check(answer == {"value": [512, 0]} and errors(flint) == [] and Handler.seen == 512, "a page may make 512 requests", (answer, Handler.seen))
+        answer = flint.ask("evaluate", source=ask, args=[3])
+        check(answer == {"value": [0, 3]} and errors(flint) == [told] and Handler.seen == 512, "more fail and are not sent, and the console says why once", (answer, errors(flint), Handler.seen))
+        flint.ask("navigate", url=origin + "/")
+        check(flint.ask("evaluate", source=ask, args=[1]) == {"value": [1, 0]} and flint.close() == 0, "the next page has as many anew")
+
+
+PARTS = [requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
+PICTURE = picture(1900)
 
 
 def main():

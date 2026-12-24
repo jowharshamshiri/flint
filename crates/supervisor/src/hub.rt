@@ -28,7 +28,7 @@ use transport::route::{self, Route};
 use wire::errors::Code;
 use wire::json::Kind;
 use wire::ipc::{self, Asked, Event, Frame, FrameKind, Role, Violation};
-use wire::text::Text;
+use wire::text::{self, Text};
 
 /// How many bytes may wait for a process that does not read before what fills its queue is no longer read.
 const MAX_BACKLOG: usize = 4 * 1024 * 1024;
@@ -111,9 +111,27 @@ struct Relay {
     context: Context,
     credentials: bool,
     stage: Stage,
+    /// How many bytes of its body were counted in the page's.
+    counted: u64,
     /// The page gave it up, or is gone: what comes of it is dropped.
     dropped: bool,
 }
+
+/// A codec job of the page's.
+#[derive(Drop)]
+struct Job {
+    /// The codec helper's id of it, and the page's; None once the page was told how it ended.
+    codec: u64,
+    page: Option<u64>,
+    /// It decodes a picture.
+    decodes: bool,
+}
+
+/// The most that a page's resources may have in all, decoded (docs/specification.md §11).
+const MAX_DECODED: u64 = 64 * 1024 * 1024;
+
+/// What the console is told of a resource that would pass it.
+const OVER: &'static [u8] = b"A resource was not loaded: with it the page's would be more than 64 MiB, the most they may";
 
 pub struct Hub {
     pub launcher: Launcher,
@@ -133,8 +151,10 @@ pub struct Hub {
     held: VecDeque<(u64, Fetch)>,
     /// The names that were resolved, each with its addresses and until when they are used.
     names: Vec<(Vec<u8>, Vec<Address>, u64)>,
-    /// The page's codec jobs, each by the codec helper's id and the page's.
-    jobs: Vec<(u64, u64)>,
+    /// How many bytes the resources of the worker's page have, decoded: its document's, those of its requests, and its pictures' pixels.
+    decoded: u64,
+    /// The page's codec jobs.
+    jobs: Vec<Job>,
     /// The supervisor's own requests of the network helper and of the worker.
     own: Option<Awaited>,
     command: Option<Awaited>,
@@ -207,6 +227,7 @@ impl Hub {
     pub fn new(launcher: Launcher, broker: Broker, network: Child, parallel: usize) -> Hub {
         Hub {
             parallel,
+            decoded: 0,
             held: VecDeque::new(),
             launcher,
             broker,
@@ -660,7 +681,7 @@ impl Hub {
                     }
                 }
                 if let Some(number) = asked {
-                    self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage: Stage::Resolving(fetch), dropped: false });
+                    self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage: Stage::Resolving(fetch), counted: 0, dropped: false });
                     return Ok(());
                 }
                 (exchange::resolve_payload(&name), Stage::Resolving(fetch))
@@ -670,7 +691,7 @@ impl Hub {
         let Some(network) = self.network.as_mut() else { return self.refuse(id, Code::NetworkError, b"the network helper is gone") };
         match network.ask(&payload) {
             Ok(number) => {
-                self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage, dropped: false });
+                self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage, counted: 0, dropped: false });
                 Ok(())
             }
             Err(Broken::Violation(Violation::Id)) => self.refuse(id, Code::ResourceLimit, b"too many requests are open"),
@@ -749,9 +770,9 @@ impl Hub {
         let violation = |violation: Violation| (Who::Network, Broken::Violation(violation));
         let Some(network) = self.network.as_mut() else { return Ok(()) };
         let event = network.channel.receive(&frame).map_err(violation)?;
-        let (id, ok, last) = match event {
-            Event::Reply { id, ok, streamed } => (id, ok, !streamed),
-            Event::Chunk { id, eof, .. } => (id, true, eof),
+        let (id, ok, last, length) = match event {
+            Event::Reply { id, ok, streamed } => (id, ok, !streamed, 0),
+            Event::Chunk { id, eof, length, .. } => (id, true, eof, length),
             Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Network, Broken::Ended)),
         };
         if let Some(own) = self.own.as_mut() {
@@ -768,14 +789,25 @@ impl Hub {
         }
         self.relays = others;
         for relay in mine {
-            self.relay_says(relay, &frame, ok, last)?;
+            self.relay_says(relay, &frame, ok, last, length)?;
         }
         Ok(())
     }
 
-    /// What the network helper said of one of the page's requests.
+    /// Counts this much more that the page's resources have; false, and counts nothing, if they may not have it. The console is told.
+    fn holds(&mut self, more: u64) -> bool {
+        let sum = self.decoded.saturating_add(more);
+        if sum > MAX_DECODED {
+            self.broker.note(OVER.to_vec());
+            return false;
+        }
+        self.decoded = sum;
+        true
+    }
+
+    /// What the network helper said of one of the page's requests, with `length` bytes of its body.
     #[unconfined]
-    fn relay_says(&mut self, relay: Relay, frame: &Frame, ok: bool, last: bool) -> Result<(), (Who, Broken)> {
+    fn relay_says(&mut self, relay: Relay, frame: &Frame, ok: bool, last: bool, length: u64) -> Result<(), (Who, Broken)> {
         let violation = |violation: Violation| (Who::Network, Broken::Violation(violation));
         if relay.dropped {
             if !last {
@@ -783,7 +815,7 @@ impl Hub {
             }
             return Ok(());
         }
-        let Relay { page, network: number, url: target, context, credentials, stage, dropped: _ } = relay;
+        let Relay { page, network: number, url: target, context, credentials, stage, counted, dropped: _ } = relay;
         let fetch = match stage {
             Stage::Resolving(fetch) => fetch,
             Stage::Fetching(chunks) => {
@@ -800,12 +832,27 @@ impl Hub {
                         Err(exchange::Unbelievable::Malformed) => return Err(violation(Violation::Malformed)),
                     }
                 }
+                if !self.holds(length) {
+                    self.decoded = self.decoded.saturating_sub(counted);
+                    // What is still to come of it is dropped.
+                    if !last {
+                        if let Some(network) = self.network.as_mut() {
+                            if let Some(framed) = network.channel.cancel(number) {
+                                if !network.port.send(&framed) {
+                                    return Err((Who::Network, Broken::Ended));
+                                }
+                            }
+                        }
+                        self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(chunks), counted: 0, dropped: true });
+                    }
+                    return self.tell(FrameKind::Chunk, page, &cut_short(chunks.unwrap_or(0), Code::ResourceLimit, OVER), true);
+                }
                 if !last {
                     let passed = match chunks {
                         Some(count) => count.saturating_add(1),
                         None => 0,
                     };
-                    self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), dropped: false });
+                    self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), counted: counted.saturating_add(length), dropped: false });
                 }
                 return self.tell(frame.kind, page, ipc::payload_text(frame), last);
             }
@@ -833,7 +880,7 @@ impl Hub {
         let Some(network) = self.network.as_mut() else { return self.refuse(page, Code::NetworkError, b"the network helper is gone") };
         match network.ask(&payload) {
             Ok(number) => {
-                self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(None), dropped: false });
+                self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(None), counted: 0, dropped: false });
                 Ok(())
             }
             Err(Broken::Violation(Violation::Id)) => self.refuse(page, Code::ResourceLimit, b"too many requests are open"),
@@ -879,7 +926,7 @@ impl Hub {
             if !relay.dropped {
                 // A page that is gone meanwhile hears nothing.
                 let _ = match relay.stage {
-                    Stage::Fetching(Some(chunks)) => self.tell(FrameKind::Chunk, relay.page, &cut_short(chunks), true),
+                    Stage::Fetching(Some(chunks)) => self.tell(FrameKind::Chunk, relay.page, &cut_short(chunks, Code::NetworkError, b"the network helper broke"), true),
                     _ => self.refuse(relay.page, Code::NetworkError, b"the network helper broke"),
                 };
             }
@@ -940,6 +987,7 @@ impl Hub {
         let rest = own.body.split_off(length);
         let piece = std::mem::replace(&mut own.body, rest);
         own.taken = own.taken.saturating_add(length);
+        self.decoded = self.decoded.saturating_add(length as u64);
         if is_last {
             self.own = None;
         }
@@ -997,7 +1045,8 @@ impl Hub {
         let Some(codec) = self.codec.as_mut() else { return Ok(()) };
         match codec.ask(ipc::payload_text(frame)) {
             Ok(number) => {
-                self.jobs.push((number, id));
+                let decodes = frame.document.member(frame.payload, b"decodeImage").is_some();
+                self.jobs.push(Job { codec: number, page: Some(id), decodes });
                 Ok(())
             }
             Err(broken) => Err((Who::Codec, broken)),
@@ -1016,19 +1065,31 @@ impl Hub {
             Event::Chunk { id, eof, .. } => (id, eof),
             Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Codec, Broken::Ended)),
         };
-        let mut page: Option<u64> = None;
-        for &(job, asked) in &self.jobs {
-            if job == number {
-                page = Some(asked);
-            }
-        }
-        let Some(page) = page else { return Err((Who::Codec, Broken::Violation(Violation::Id))) };
+        let Some((asked, decodes)) = self.jobs.iter().find(|job| job.codec == number).map(|job| (job.page, job.decodes)) else {
+            return Err((Who::Codec, Broken::Violation(Violation::Id)));
+        };
         if last {
-            self.jobs.retain(|job| job.0 != number);
+            self.jobs.retain(|job| job.codec != number);
         }
+        // What the page was told the end of is dropped.
+        let Some(page) = asked else { return Ok(()) };
+        if decodes && !last && frame.kind == FrameKind::RenderReply && !self.holds(pixels_of(frame).saturating_mul(4)) {
+            for job in self.jobs.iter_mut() {
+                if job.codec == number {
+                    job.page = None;
+                }
+            }
+            return self.tell_job(FrameKind::RenderReply, page, &ipc::failure_payload(Code::ResourceLimit, OVER), true);
+        }
+        self.tell_job(frame.kind, page, ipc::payload_text(frame), last)
+    }
+
+    /// Gives the page a frame of a codec job of its own; the last one closes it.
+    #[unconfined]
+    fn tell_job(&mut self, kind: FrameKind, page: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
         let Some(lines) = self.worker.as_mut().and_then(|worker| worker.lines.as_mut()) else { return Ok(()) };
         let line = &mut lines.1;
-        let Some(framed) = line.served.frame(frame.kind, page, ipc::payload_text(frame)) else {
+        let Some(framed) = line.served.frame(kind, page, payload) else {
             return Err((Who::Codec, Broken::Violation(Violation::Length)));
         };
         if last {
@@ -1071,6 +1132,7 @@ impl Hub {
         let worker = child::spawn(&mut self.launcher, generation, Role::Worker)?;
         put(&mut self.launcher, &mut self.worker, worker);
         self.page = page;
+        self.decoded = 0;
         self.news = Vec::new();
         Ok(())
     }
@@ -1091,7 +1153,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, parallel: _, held: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);
@@ -1133,13 +1195,26 @@ pub fn start_network(launcher: &mut Launcher, ca_bundle: &[u8], deadline: u64) -
     Ok(network)
 }
 
-/// The payload of a chunk that ends a body in an error, after `chunks` others.
-fn cut_short(chunks: u64) -> Vec<u8> {
+/// How many pixels the picture has that a codec reply tells of; 0 if it tells of none.
+fn pixels_of(frame: &Frame) -> u64 {
+    let document = &frame.document;
+    let Some(result) = document.member(frame.payload, b"result").and_then(|at| document.member(at, b"image")) else { return 0 };
+    let side = |name: &[u8]| -> u64 {
+        let Some(node) = document.member(result, name).and_then(|at| document.node(at)) else { return 0 };
+        frame.source.get(node.span.start..node.span.end).and_then(|digits| text::integer(digits, 0, u32::MAX as u64)).unwrap_or(0)
+    };
+    side(b"width").saturating_mul(side(b"height"))
+}
+
+/// The payload of a chunk that ends a body in this error, after `chunks` others.
+fn cut_short(chunks: u64, code: Code, message: &[u8]) -> Vec<u8> {
     let mut out = Text::new();
     out.raw(b"{\"sequence\":");
     out.counter(chunks);
     out.raw(b",\"bytes\":\"\",\"eof\":true,\"error\":{\"code\":");
-    out.string(Code::NetworkError.name());
-    out.raw(b",\"message\":\"the network helper broke\"}}");
+    out.string(code.name());
+    out.raw(b",\"message\":");
+    out.string(message);
+    out.raw(b"}}");
     out.bytes
 }
