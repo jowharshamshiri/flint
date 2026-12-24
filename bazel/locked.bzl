@@ -42,6 +42,44 @@ snapshot_members = repository_rule(
     },
 )
 
+# What rack takes from a repository into a can, by the names of its guide. MODULE.bazel is left out: it is read only of
+# a module, and it names the toolchain that rack builds the can with, where flint builds it with its own.
+_CAN_FILES = ["BUILD.bazel", "LICENSE", "NOTICE", "README.md", "rack.toml", "lemmas", "proofs", "specs", "src"]
+
+def _can_impl(rctx):
+    # The repository is the can with its own BUILD.bazel, whose crate is @NAME//:NAME. That file names Rattle as @rattle
+    # and another can's crate as @OTHER//:OTHER. Here those are flint's Rattle and the cans that deps.lock pins, since
+    # one extension makes them all.
+    rctx.download_and_extract(
+        url = rctx.attr.url,
+        sha256 = rctx.attr.sha256,
+        type = "tar",
+        output = "snapshot",
+        strip_prefix = rctx.attr.can,
+    )
+    for name in _CAN_FILES:
+        if rctx.path("snapshot/" + name).exists:
+            rctx.rename("snapshot/" + name, name)
+    rctx.delete("snapshot")
+    for name in ["BUILD.bazel", "LICENSE", "rack.toml", "src"]:
+        if not rctx.path(name).exists:
+            fail("deps.lock's can {} has no {} at the root of {}".format(rctx.attr.can, name, rctx.attr.url))
+    manifest = rctx.read("rack.toml").split("\n")
+    for line in ['name = "{}"'.format(rctx.attr.can), 'version = "{}"'.format(rctx.attr.version)]:
+        if line not in manifest:
+            fail("deps.lock's can {} {}: its rack.toml does not say {}".format(rctx.attr.can, rctx.attr.version, line))
+
+# A rattle can of deps.lock, from the snapshot of its repository.
+_can = repository_rule(
+    implementation = _can_impl,
+    attrs = {
+        "can": attr.string(mandatory = True),
+        "version": attr.string(mandatory = True),
+        "url": attr.string(mandatory = True),
+        "sha256": attr.string(mandatory = True),
+    },
+)
+
 _TEST262_BUILD = """
 # Test262 (deps.lock: test262): its features list, its harness and its tests. A script finds the folder that holds
 # them as the folder of test262/features.txt.
@@ -327,6 +365,11 @@ def _locked_impl(mctx):
         members = ["test262/features.txt", "test262/harness", "test262/test"],
         build_file_content = _TEST262_BUILD,
     )
+
+    # The rattle cans that flint's crates use, each as @NAME//:NAME.
+    for entry in lock["entries"]:
+        if entry["kind"] == "can":
+            _can(name = entry["name"], can = entry["name"], version = entry["version"], url = entry["url"], sha256 = entry["sha256"])
 
     # Single data files, each as @NAME//file:downloaded.
     for name in [

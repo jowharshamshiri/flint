@@ -33,14 +33,16 @@ lock() {
 # The kinds of entry. A kind that is built from source needs build flags; the others record [] there.
 BUILT_KINDS='["library", "crate"]'
 KINDS='["toolchain", "tool", "rust-toolchain", "rust-dist", "crate", "bazel-archive", "bazel-patch",
-  "bazel-registry-file", "library", "data", "standard", "test-suite"]'
+  "bazel-registry-file", "library", "can", "data", "standard", "test-suite"]'
+# The kinds that are snapshots of a Git repository, with its commit and tree.
+SNAPSHOT_KINDS='["can", "standard", "test-suite"]'
 
 # Checks deps.lock's form, and fails naming the entry and the field that is wrong.
 validate_lock() {
   [ -f "$DEPS_LOCK" ] || fail "there is no deps.lock at $DEPS_LOCK"
   jq empty "$DEPS_LOCK" 2> /dev/null || fail "deps.lock is not JSON"
   local problems
-  problems=$(jq -r --argjson kinds "$KINDS" --argjson built "$BUILT_KINDS" '
+  problems=$(jq -r --argjson kinds "$KINDS" --argjson built "$BUILT_KINDS" --argjson snapshots "$SNAPSHOT_KINDS" '
     def field_problem($e; $f; test; $what): if ($e | test) then empty else "\($e.name // "an entry"): \($f) \($what)" end;
     (if .lock_version != 1 then "lock_version must be 1" else empty end),
     (if (.locked_on | type) != "string" or (.locked_on | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") | not)
@@ -60,7 +62,7 @@ validate_lock() {
       field_problem($e; "build_flags"; (.kind as $k | $built | index($k)) == null or (.build_flags | length) > 0; "must say how a \(.kind) is built"),
       field_problem($e; "origin"; .origin == "chosen" or .origin == "toolchain"; "must be chosen or toolchain"),
       field_problem($e; "commit"; (.commit == null) or (.commit | test("^[0-9a-f]{40}$")); "must be a full commit id"),
-      field_problem($e; "repository"; (.kind != "standard" and .kind != "test-suite") or .repository != null;
+      field_problem($e; "repository"; (.kind as $k | $snapshots | index($k)) == null or .repository != null;
         "must name the Git repository of a snapshot"),
       field_problem($e; "repository"; .repository == null or (.repository | test("^https://[^ ]+\\.git$"));
         "must be an https Git URL"),
