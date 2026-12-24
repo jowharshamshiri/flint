@@ -8,15 +8,6 @@ or of programs built from them, has to carry this document and `licenses/`.
 The second part, [Downloaded inputs](#downloaded-inputs), names what a build downloads and this repository does not
 hold.
 
-## musl
-
-- Licence: MIT, [licenses/musl.txt](licenses/musl.txt)
-- Copyright: © 2005-2020 Rich Felker, et al.
-- Source: scalbn.c of musl, <https://musl.libc.org/>
-- Changes: rewritten in Rattle.
-- Files:
-  - `crates/js/math/src/scaling.rt`: the product by a power of two
-
 ## the Unicode Character Database
 
 - Licence: Unicode-3.0, [licenses/unicode.txt](licenses/unicode.txt)
@@ -72,7 +63,7 @@ The source form of what a program built from this file has of the list is this f
 - Changes: some cases, as Rattle tests; a list of the suite's cases.
 - Files:
   - `crates/js/date/src/tests.rt`: cases of built-ins/Date
-  - `crates/js/math/src/tests.rt`: harness/byteConversionValues.js and cases of built-ins/Math
+  - `crates/js/math/src/tests.rt`: cases of built-ins/Math
   - `crates/js/regexp/src/tests.rt`: cases of built-ins/RegExp
   - `crates/js/string/src/tests.rt`: cases of built-ins/String
   - `crates/js/unicode/src/tests.rt`: code points of language/identifiers
@@ -152,6 +143,9 @@ records its licence there.
 Little CMS (`lcms2`) is compiled with GCC's `-fwrapv`, its source unchanged: it relies on sums of signed integers that wrap, which
 C leaves undefined (docs/trust-register.md).
 
+The JavaScript engine has the can `mathcan` built in, whose product by a power of two is made from musl's `scalbn`
+(© 2005-2020 Rich Felker, et al.), under the MIT licence: [licenses/musl.txt](licenses/musl.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -174,6 +168,7 @@ C leaves undefined (docs/trust-register.md).
 | `brotli` | library | MIT |
 | `woff2` | library | MIT |
 | `glibc` | library | LGPL-2.1-or-later |
+| `mathcan` | can | Apache-2.0, with a part made from musl (MIT) |
 | `shed` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
