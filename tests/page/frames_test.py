@@ -156,6 +156,9 @@ def loading(page):
               [7, "Inner", True, True, True, 3, True, True, "/inner", 200, 100], "the page reaches the frame's window, its realm and its size")
     page.same("() => [$('b').contentDocument.URL, $('b').contentWindow.base === document.baseURI, $('b').contentWindow.origin === origin]",
               ["about:srcdoc", True, True], "a srcdoc document has the page's base URL and origin")
+    page.same("""() => { const d = document.getElementById('b').contentDocument, b = d.createElement('base'); b.setAttribute('href', 'below');
+        const read = [b.href === new URL('below', location).href]; d.head.append(b); read.push(d.baseURI === b.href); b.remove(); return read; }""",
+              [True, True], "and its base element is resolved by that")
     page.same("() => { window.w = $('a').contentWindow; $('a').remove(); return [$ && w.closed, w.parent, w.top, length] }", [True, None, None, 2],
               "a frame that is taken away is closed")
     page.same("() => { let runs = 0; w.setTimeout(() => runs++, 0); return new Promise(r => setTimeout(() => r(runs), 50)) }", 0,

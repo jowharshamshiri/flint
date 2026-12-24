@@ -91,8 +91,9 @@ struct Load {
     blocks_scripts: bool,
     /// What an image's load is for.
     asked: Option<Asked>,
-    /// How many `@import` rules under its sheet still wait for theirs (§4.2.4.3, its critical subresources).
+    /// How many `@import` rules under its sheet still wait for theirs (§4.2.4.3, its critical subresources), and whether one failed.
     imports: u32,
+    import_failed: bool,
 }
 
 /// How far an image request is (§4.8.4.3, its state).
@@ -200,6 +201,18 @@ enum Due {
     Empty { object: Value, fires: bool },
 }
 
+/// What a `link` element asks for: it is fetched again once another of these is asked for (§4.6.7.4, §4.6.7.18, §4.6.7.24, "the appropriate
+/// times to fetch and process").
+#[derive(Clone, Drop, PartialEq, Eq)]
+struct Wanted {
+    purpose: Purpose,
+    destination: Destination,
+    is_module: bool,
+    href: Vec<u16>,
+    setting: script::CorsSetting,
+    alternate: bool,
+}
+
 /// The fetch of an `@import` rule's sheet.
 #[derive(Clone, Copy)]
 struct Import {
@@ -232,6 +245,8 @@ pub struct Resources {
     next: u64,
     /// The load that counts for each element: an earlier one of the element's gives nothing any more.
     latest: HashMap<NodeId, u64>,
+    /// What each connected `link` element asked for last.
+    wanted: HashMap<NodeId, Wanted>,
     /// The `link` elements that lost their `disabled` attribute: they are "explicitly enabled" (HTML §4.2.4).
     enabled: HashSet<NodeId>,
     /// The elements whose loads block rendering (§3.1.4, "render-blocking element set").
@@ -270,6 +285,7 @@ impl Resources {
             loads: HashMap::new(),
             next: 1,
             latest: HashMap::new(),
+            wanted: HashMap::new(),
             enabled: HashSet::new(),
             render_blocking: HashSet::new(),
             updates: HashMap::new(),
@@ -346,6 +362,7 @@ impl Resources {
     /// Forgets what belonged to a node that was released: the numbers of the pictures that it showed.
     pub fn forget(&mut self, node: NodeId) -> Vec<u64> {
         self.latest.remove(&node);
+        self.wanted.remove(&node);
         self.enabled.remove(&node);
         self.render_blocking.remove(&node);
         let mut shown: Vec<u64> = Vec::new();
@@ -364,6 +381,14 @@ impl Resources {
     /// An element's load has ended, or it is gone.
     pub fn unblock_rendering(&mut self, element: NodeId) {
         self.render_blocking.remove(&element);
+    }
+
+    /// What a load came to whose own file is there: it has failed if a sheet that it imports did.
+    fn came_to(&self, number: u64) -> Outcome {
+        match self.loads.get(&number) {
+            Some(load) if load.import_failed => Outcome::Failed,
+            _ => Outcome::Loaded,
+        }
     }
 
     /// Whether a load still waits for sheets that its own imports.
@@ -456,6 +481,7 @@ pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, from: Option<Nod
     agent.host.page.resources.unblock_rendering(element);
     if is_html(agent, element, b"link") || is_html(agent, element, b"style") {
         agent.host.page.resources.latest.remove(&element);
+        agent.host.page.resources.wanted.remove(&element);
         agent.host.page.styles.detach(element);
     }
     match from {
@@ -573,17 +599,24 @@ pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u1
     if is_html(agent, element, b"img") && is_relevant(local, old, new) {
         return update_image(agent, element, false);
     }
+    // `connected` reads the attributes of a `link` or a `style` element that the same operation put in the document.
+    let connects = agent.host.nodes.connecting.contains(&element);
+    // A sheet's media are those of its element's attribute, whatever they are (§4.2.4.3, §4.2.6).
+    if name::is(local, b"media") && (is_html(agent, element, b"link") || is_html(agent, element, b"style")) {
+        agent.host.page.styles.set_media(element, css::cascade::media_of(new));
+        return Ok(());
+    }
     if is_html(agent, element, b"link") {
         if name::is(local, b"disabled") && done!(agent, attribute(agent, element, b"disabled")).is_none() {
             agent.host.page.resources.enabled.insert(element);
         }
-        for one in [b"href".as_slice(), b"rel", b"crossorigin", b"type", b"media", b"disabled", b"as"] {
-            if name::is(local, one) {
+        for one in [b"href".as_slice(), b"rel", b"crossorigin", b"type", b"disabled", b"as"] {
+            if !connects && name::is(local, one) {
                 return update_link(agent, element);
             }
         }
     }
-    if is_html(agent, element, b"style") && (name::is(local, b"type") || name::is(local, b"media")) {
+    if is_html(agent, element, b"style") && name::is(local, b"type") && old != new && !connects {
         return update_style(agent, element);
     }
     if is_html(agent, element, b"source") {
@@ -699,13 +732,18 @@ pub fn block_rendering(agent: &mut Agent<Window>, element: NodeId, implicitly: b
 #[unconfined]
 fn begin(agent: &mut Agent<Window>, element: NodeId, purpose: Purpose) -> Completion<u64> {
     let object = nodes::object(agent, element)?;
-    let blocks_scripts = purpose == Purpose::Sheet && agent.host.page.scripting.by_parser;
-    if purpose == Purpose::Sheet {
+    // One whose media are not the page's keeps nothing waiting (§4.2.7, "contributes a script-blocking style sheet").
+    let counts = purpose == Purpose::Sheet && {
+        let media = done!(agent, attribute(agent, element, b"media"));
+        css::cascade::media_of(media.as_deref()).matches(&environment(&agent.host))
+    };
+    let blocks_scripts = counts && agent.host.page.scripting.by_parser;
+    if counts {
         block_rendering(agent, element, blocks_scripts)?;
     }
     let number = agent.host.page.resources.number();
     agent.host.page.resources.latest.insert(element, number);
-    agent.host.page.resources.loads.insert(number, Load { element, object, purpose, blocks_scripts, asked: None, imports: 0 });
+    agent.host.page.resources.loads.insert(number, Load { element, object, purpose, blocks_scripts, asked: None, imports: 0, import_failed: false });
     Ok(number)
 }
 
@@ -915,7 +953,7 @@ fn load_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pendi
     let object = nodes::object(agent, element)?;
     let resources = &mut agent.host.page.resources;
     let number = resources.number();
-    resources.loads.insert(number, Load { element, object, purpose: Purpose::Image, blocks_scripts: false, asked: Some(asked), imports: 0 });
+    resources.loads.insert(number, Load { element, object, purpose: Purpose::Image, blocks_scripts: false, asked: Some(asked), imports: 0, import_failed: false });
     let mut image = image;
     image.load = Some(number);
     if is_pending {
@@ -1217,37 +1255,48 @@ fn wants_sheet(agent: &Agent<Window>, element: NodeId) -> Result<bool, Exception
 #[unconfined]
 fn update_link(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     let connected = done!(agent, agent.host.nodes.dom.is_connected(element)) && done!(agent, in_page(agent, element));
-    agent.host.page.resources.latest.remove(&element);
     // The sheet that it has counts until another has come in its place.
     if !connected || !done!(agent, wants_sheet(agent, element)) {
         agent.host.page.styles.detach(element);
     }
     let href = done!(agent, attribute(agent, element, b"href")).unwrap_or(Vec::new());
     if !connected || href.len() == 0 {
+        forget_wanted(agent, element);
         return Ok(());
     }
     let rel = done!(agent, attribute(agent, element, b"rel")).unwrap_or(Vec::new());
     let kind = done!(agent, attribute(agent, element, b"type"));
     let alternate = done!(agent, is_alternate(agent, element));
     let disabled = done!(agent, attribute(agent, element, b"disabled")).is_some();
-    let (purpose, destination) = if has_keyword(&rel, b"stylesheet") {
-        if disabled || !is_css(kind.as_deref()) {
-            return Ok(());
-        }
-        (Purpose::Sheet, Destination::Style)
-    } else if has_keyword(&rel, b"preload") {
+    let is_preload = has_keyword(&rel, b"preload") && !has_keyword(&rel, b"stylesheet");
+    let is_module = has_keyword(&rel, b"modulepreload") && !has_keyword(&rel, b"stylesheet") && !is_preload;
+    let asks = if has_keyword(&rel, b"stylesheet") {
+        if disabled || !is_css(kind.as_deref()) { None } else { Some((Purpose::Sheet, Destination::Style)) }
+    } else if is_preload {
         // Without a destination that it knows, a preload asks for nothing (§4.6.7.18).
-        let Some(destination) = preloaded(done!(agent, attribute(agent, element, b"as")).as_deref(), kind.as_deref()) else { return Ok(()) };
-        (Purpose::Prefetch, destination)
-    } else if has_keyword(&rel, b"modulepreload") {
-        return preload_module(agent, element, &href);
+        preloaded(done!(agent, attribute(agent, element, b"as")).as_deref(), kind.as_deref()).map(|destination| (Purpose::Prefetch, destination))
+    } else if is_module {
+        Some((Purpose::Prefetch, Destination::Script))
     } else if has_keyword(&rel, b"icon") {
-        (Purpose::Prefetch, Destination::Image)
+        Some((Purpose::Prefetch, Destination::Image))
     } else if has_keyword(&rel, b"prefetch") {
-        (Purpose::Prefetch, Destination::Empty)
+        Some((Purpose::Prefetch, Destination::Empty))
     } else {
+        None
+    };
+    let Some((purpose, destination)) = asks else {
+        forget_wanted(agent, element);
         return Ok(());
     };
+    let setting = script::cors_setting(done!(agent, attribute(agent, element, b"crossorigin")).as_deref());
+    let wanted = Wanted { purpose, destination, is_module, href: href.clone(), setting, alternate };
+    if agent.host.page.resources.wanted.get(&element) == Some(&wanted) {
+        return Ok(());
+    }
+    agent.host.page.resources.wanted.insert(element, wanted);
+    if is_module {
+        return preload_module(agent, element, &href);
+    }
     let base = base_url(agent, element)?;
     let number = begin(agent, element, purpose)?;
     if alternate {
@@ -1259,10 +1308,16 @@ fn update_link(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     match url::parse(&units::utf8(&href), Some(&base)) {
         Ok(target) => {
             let request = done!(agent, request_of(agent, element, target, destination));
-            net::begin(agent, request, Goal::Element { number })
+            if is_preload { net::begin_preload(agent, request, Goal::Element { number }) } else { net::begin(agent, request, Goal::Element { number }) }
         }
         Err(_) => end_later(agent, number, Outcome::Failed),
     }
+}
+
+/// A `link` element asks for nothing any more: what it asked for before gives it no event.
+fn forget_wanted(agent: &mut Agent<Window>, element: NodeId) {
+    agent.host.page.resources.wanted.remove(&element);
+    agent.host.page.resources.latest.remove(&element);
 }
 
 /// "Update a `style` block" (§4.2.6): the element's text is its style sheet, where the page's policies allow it.
@@ -1295,13 +1350,19 @@ fn update_style(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     }
     let sheet = done!(agent, sheet_of(agent, element, &source));
     if !shown {
-        // A document that script made loads nothing: script reads the rules.
-        agent.host.page.styles.attach_unshown(element, sheet);
-        return Ok(());
+        // That of a document without a window shows nothing, but it loads what it imports, and script reads the rules.
+        let attached = agent.host.page.styles.attach_unshown(element, sheet);
+        let number = begin(agent, element, Purpose::Prefetch)?;
+        return end_style(agent, attached, number);
     }
-    let title = done!(agent, attribute(agent, element, b"title")).unwrap_or(Vec::new());
-    let attached = agent.host.page.styles.attach(element, sheet, None, true, &title, false);
+    let attached = attach(agent, element, sheet, None, true, false)?;
     let number = begin(agent, element, Purpose::Sheet)?;
+    end_style(agent, attached, number)
+}
+
+/// Loads what the sheet of a `style` element imports, for the load of the element, and ends that with it.
+#[unconfined]
+fn end_style(agent: &mut Agent<Window>, attached: u64, number: u64) -> Completion<()> {
     load_imports(agent, attached, Some(number))?;
     if agent.host.page.resources.waits_for_imports(number) {
         return Ok(());
@@ -1310,7 +1371,19 @@ fn update_style(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     if let Some(load) = agent.host.page.resources.loads.get_mut(&number) {
         load.blocks_scripts = false;
     }
-    end_later(agent, number, Outcome::Loaded)
+    let outcome = agent.host.page.resources.came_to(number);
+    end_later(agent, number, outcome)
+}
+
+/// Gives an element of the page's its style sheet ("add a CSS style sheet", CSSOM §6.2.3): the first with a title that is no alternate one
+/// says which of those with a title count, and those that came before it are among them.
+#[unconfined]
+fn attach(agent: &mut Agent<Window>, element: NodeId, sheet: Sheet, url: Option<Url>, origin_clean: bool, alternate: bool) -> Completion<u64> {
+    let title = done!(agent, attribute(agent, element, b"title")).unwrap_or(Vec::new());
+    if title.len() > 0 && !alternate && !agent.host.page.styles.has_preferred() {
+        cssom::prefer(agent, title.clone())?;
+    }
+    Ok(agent.host.page.styles.attach(element, sheet, url, origin_clean, &title))
 }
 
 /// The style sheet of a text, with the media that the element says.
@@ -1356,10 +1429,12 @@ pub fn load_imports(agent: &mut Agent<Window>, sheet: u64, load: Option<u64>) ->
     cssom::check_rules(agent)?;
     let mut asked: Vec<(usize, Vec<u16>)> = Vec::new();
     let mut own: Option<Url> = None;
+    let mut owner: Option<NodeId> = None;
     let mut policy = Policy::Empty;
     let mut depth: usize = 0;
     if let Some(entry) = agent.host.page.styles.get(sheet) {
         own = entry.url.clone();
+        owner = entry.owner;
         policy = entry.referrer_policy;
         depth = agent.host.page.styles.depth(sheet);
         for rule in entry.wanted_imports() {
@@ -1380,13 +1455,18 @@ pub fn load_imports(agent: &mut Agent<Window>, sheet: u64, load: Option<u64>) ->
     let base = match own {
         Some(url) => url,
         None => {
-            let document = agent.host.page.document;
-            base_url(agent, document)?
+            let node = owner.unwrap_or(agent.host.page.document);
+            base_url(agent, node)?
         }
     };
     for (rule, href) in asked {
         agent.host.page.styles.asked_for(sheet, rule);
-        let Ok(target) = url::parse(&units::utf8(&href), Some(&base)) else { continue };
+        let Ok(target) = url::parse(&units::utf8(&href), Some(&base)) else {
+            if let Some(waiting) = load.and_then(|load| agent.host.page.resources.loads.get_mut(&load)) {
+                waiting.import_failed = true;
+            }
+            continue;
+        };
         // The rule has its sheet at once, without rules until the response comes (CSSOM §6.4.4).
         let quirks = done!(agent, css::document::is_quirks(&agent.host.nodes.dom, agent.host.page.document));
         agent.host.page.styles.import(sheet, rule, Sheet::empty(sheet::Origin::Author, quirks), target.clone());
@@ -1407,10 +1487,12 @@ pub fn load_imports(agent: &mut Agent<Window>, sheet: u64, load: Option<u64>) ->
     Ok(())
 }
 
-/// The response of an `@import` rule's sheet has come. One that fails is no sheet, and the element's own has loaded all the same.
+/// The response of an `@import` rule's sheet has come. One that fails is no sheet, and the load of the element has failed with it, though the
+/// element's own sheet counts.
 #[unconfined]
 fn imported(agent: &mut Agent<Window>, import: Import, response: &Response, budget: u32) -> Completion<()> {
-    if done!(agent, is_sheet(agent, response)) {
+    let is_sheet = done!(agent, is_sheet(agent, response));
+    if is_sheet {
         let empty: Vec<u8> = Vec::new();
         let source = crate::body::utf8_decode(response.body.as_ref().unwrap_or(&empty));
         let quirks = done!(agent, css::document::is_quirks(&agent.host.nodes.dom, agent.host.page.document));
@@ -1424,23 +1506,26 @@ fn imported(agent: &mut Agent<Window>, import: Import, response: &Response, budg
     let Some(number) = import.load else { return Ok(()) };
     if let Some(waiting) = agent.host.page.resources.loads.get_mut(&number) {
         waiting.imports = waiting.imports.saturating_sub(1);
+        waiting.import_failed = waiting.import_failed || !is_sheet;
         if waiting.imports == 0 {
-            return finish(agent, number, Outcome::Loaded, budget);
+            let outcome = agent.host.page.resources.came_to(number);
+            return finish(agent, number, outcome, budget);
         }
     }
     Ok(())
 }
 
-/// Whether a response is a style sheet (§4.2.4.3): it succeeded, and is `text/css`, though a page in quirks mode takes one
-/// of its own origin whatever its type.
+/// Whether a response is a style sheet (§4.6.7.24): it succeeded, and is `text/css`, as one is that says no type or none that is well-formed
+/// (§4.6.6, the default type). A page in quirks mode takes one of its own origin whatever its type.
 fn is_sheet(agent: &Agent<Window>, response: &Response) -> Result<bool, Exception> {
     if response.is_error() || response.status < 200 || response.status > 299 {
         return Ok(false);
     }
-    if let Some(mime) = extract_mime_type(&response.headers) {
-        if mime.essence().as_slice() == b"text/css" {
+    match extract_mime_type(&response.headers) {
+        Some(mime) => if mime.essence().as_slice() == b"text/css" {
             return Ok(true);
-        }
+        },
+        None => return Ok(true),
     }
     let same_origin = match response.url_list.last() {
         Some(target) => Origin::of(target).same(&agent.host.page.origin),
@@ -1573,23 +1658,23 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
             }
         }
         Purpose::Sheet => {
-            let title = done!(agent, attribute(agent, element, b"title")).unwrap_or(Vec::new());
             let alternate = done!(agent, is_alternate(agent, element));
             if !done!(agent, is_sheet(agent, response)) {
                 // The document lists it all the same, without rules.
                 let sheet = done!(agent, sheet_of(agent, element, &[]));
-                agent.host.page.styles.attach(element, sheet, response.url_list.last().cloned(), response.kind != Kind::Opaque && !response.is_error(), &title, alternate);
+                attach(agent, element, sheet, response.url_list.last().cloned(), response.kind != Kind::Opaque && !response.is_error(), alternate)?;
                 return finish(agent, number, Outcome::Failed, budget);
             }
             let source = crate::body::utf8_decode(bytes);
             let sheet = done!(agent, sheet_of(agent, element, &source));
-            let attached = agent.host.page.styles.attach(element, sheet, response.url_list.last().cloned(), response.kind != Kind::Opaque, &title, alternate);
+            let attached = attach(agent, element, sheet, response.url_list.last().cloned(), response.kind != Kind::Opaque, alternate)?;
             agent.host.page.styles.set_referrer_policy(attached, response.headers.referrer_policy());
             load_imports(agent, attached, Some(number))?;
             if agent.host.page.resources.waits_for_imports(number) {
                 return Ok(());
             }
-            finish(agent, number, Outcome::Loaded, budget)
+            let outcome = agent.host.page.resources.came_to(number);
+            finish(agent, number, outcome, budget)
         }
         Purpose::Prefetch => {
             let outcome = if response.is_error() { Outcome::Failed } else { Outcome::Loaded };

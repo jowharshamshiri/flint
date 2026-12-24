@@ -11,7 +11,7 @@ use crate::construct::{self, ReferrerInit, Thrown};
 use crate::cors::Credentials;
 use crate::csp::{self, Violation, effective_directive};
 use crate::events::member_value;
-use crate::fetch::{CacheMode, Client, Exchange, Failure, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Referrer, Request, Response, Step};
+use crate::fetch::{is_http, CacheMode, Client, Exchange, Failure, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Referrer, Request, Response, Step};
 use crate::frames;
 use crate::files::{blob_object, blob_of, fulfilled};
 use crate::headers::{Guard, Headers, List, extract_mime_type};
@@ -22,6 +22,7 @@ use crate::modules;
 use crate::page::{LANGUAGE, random_uuid};
 use crate::reflect::base_url;
 use crate::request::Destination;
+use crate::sri;
 use crate::resources;
 use crate::scripting;
 use crate::sources::{self, Shown};
@@ -173,6 +174,23 @@ struct Fetching {
     readers: Vec<Reader>,
 }
 
+/// An entry of the document's map of preloaded resources (HTML §4.6.7.18): what a `link` element preloads, for the first request that asks
+/// for the same.
+#[derive(Drop)]
+struct Preload {
+    /// Its fetch.
+    fetch: u64,
+    url: Vec<u8>,
+    destination: Destination,
+    mode: Mode,
+    credentials: Credentials,
+    integrity: Vec<u16>,
+    /// Its response, once it has come.
+    response: Option<Response>,
+    /// The fetch that waits for it.
+    waits: Option<u64>,
+}
+
 /// The page's fetches, its memory cache and its preflight cache.
 #[derive(Drop)]
 pub struct Net {
@@ -182,6 +200,7 @@ pub struct Net {
     /// How many fetches count against `MAX_FETCHES`.
     made: u64,
     next_handed: u64,
+    preloads: Vec<Preload>,
     /// The exchanges that the host has not taken yet.
     exchanges: Vec<(u64, Exchange)>,
     /// Those that the line is making.
@@ -200,6 +219,7 @@ impl Net {
             next: 1,
             made: 0,
             next_handed: FIRST_HANDED,
+            preloads: Vec::new(),
             exchanges: Vec::new(),
             open: Vec::new(),
             news: VecDeque::new(),
@@ -298,9 +318,91 @@ pub fn begin(agent: &mut Agent<Window>, request: Request, goal: Goal) -> Complet
     begin_at(agent, request, goal, asked)
 }
 
+/// Starts the fetch of a preload, whose response is kept for the request that wants it.
+#[unconfined]
+pub fn begin_preload(agent: &mut Agent<Window>, request: Request, goal: Goal) -> Completion<()> {
+    let asked = sources::here(agent);
+    let net = &mut agent.host.page.net;
+    let url = request.url.serialize(true);
+    let (destination, mode, credentials) = (request.destination, request.mode, request.credentials);
+    net.preloads.retain(|entry| entry.waits.is_some() || !(entry.url == url && entry.destination == destination && entry.mode == mode && entry.credentials == credentials));
+    net.preloads.push(Preload { fetch: net.next, url, destination, mode, credentials, integrity: request.integrity.clone(), response: None, waits: None });
+    fetch_at(agent, request, goal, asked)
+}
+
+/// "Consume a preloaded resource" (HTML §4.6.7.18), for a request that Fetch's main fetch asks it for: whether there is one, for which the
+/// fetch of this number, which is under way, waits or has its response.
+#[unconfined]
+fn take_preload(agent: &mut Agent<Window>, request: &Request, fetch: u64) -> Completion<bool> {
+    let may = is_http(&request.url) && request.method.is(b"GET") && (!request.unsafe_request || request.headers.headers.len() == 0);
+    if !may || agent.host.page.net.preloads.len() == 0 {
+        return Ok(false);
+    }
+    let url = request.url.serialize(true);
+    let net = &mut agent.host.page.net;
+    let mut found: Option<Option<Response>> = None;
+    for entry in &mut net.preloads {
+        let is_same = entry.waits.is_none() && entry.url == url && entry.destination == request.destination && entry.mode == request.mode
+            && entry.credentials == request.credentials;
+        if found.is_none() && is_same && sri::may_consume(&request.integrity, &entry.integrity) {
+            entry.waits = Some(fetch);
+            found = Some(entry.response.take());
+        }
+    }
+    let Some(response) = found else { return Ok(false) };
+    if let Some(response) = response {
+        net.preloads.retain(|entry| entry.waits != Some(fetch));
+        net.news.push_back((fetch, News::Whole(response)));
+        end_later(agent)?;
+    }
+    Ok(true)
+}
+
+/// The response of a preload has come: it is kept, or is that of the fetch that waits for it.
+#[unconfined]
+fn preload_came(agent: &mut Agent<Window>, fetch: u64, response: &Response) -> Completion<()> {
+    let net = &mut agent.host.page.net;
+    let mut waits: Option<u64> = None;
+    for entry in &mut net.preloads {
+        if entry.fetch == fetch {
+            waits = entry.waits;
+            if waits.is_none() {
+                entry.response = Some(response.clone());
+            }
+        }
+    }
+    let Some(waits) = waits else { return Ok(()) };
+    net.preloads.retain(|entry| entry.fetch != fetch);
+    tell(agent, waits, News::Whole(response.clone()))
+}
+
 /// Starts a fetch that the script at `asked` asked for before.
 #[unconfined]
 pub fn begin_at(agent: &mut Agent<Window>, request: Request, goal: Goal, asked: Option<Shown>) -> Completion<()> {
+    let id = agent.host.page.net.next;
+    if take_preload(agent, &request, id)? {
+        let refused = is_refused(agent, request.clone());
+        let fetcher = machine(agent, request);
+        let net = &mut agent.host.page.net;
+        net.next = id.saturating_add(1);
+        net.fetches.insert(id, Fetching { fetcher, goal, asked, body: Vec::new(), readers: Vec::new() });
+        if refused {
+            // The page's policies count for what it has already.
+            withdraw(net, id);
+            for entry in &mut net.preloads {
+                if entry.waits == Some(id) {
+                    entry.waits = Some(NO_FETCH);
+                }
+            }
+            return tell(agent, id, News::Whole(Response::error(Failure::Network)));
+        }
+        return Ok(());
+    }
+    fetch_at(agent, request, goal, asked)
+}
+
+#[unconfined]
+fn fetch_at(agent: &mut Agent<Window>, request: Request, goal: Goal, asked: Option<Shown>) -> Completion<()> {
     let now = seconds(agent)?;
     let id = agent.host.page.net.next;
     agent.host.page.net.next = id.saturating_add(1);
@@ -387,7 +489,7 @@ pub fn is_refused(agent: &mut Agent<Window>, request: Request) -> bool {
     let place = sources::here(agent);
     agent.host.note(&found, effective, Resource::Url(url), &[], None, place);
     if verdict.blocked {
-        agent.host.log_error(b"The page's Content Security Policy blocks a module that was loaded before");
+        agent.host.log_error(b"The page's Content Security Policy blocks what was loaded before");
     }
     verdict.blocked
 }
@@ -765,6 +867,7 @@ pub fn hand_over(agent: &mut Agent<Window>, id: u64, realm: u32) -> Completion<O
 pub fn drop_all(agent: &mut Agent<Window>) {
     let net = &mut agent.host.page.net;
     net.exchanges.clear();
+    net.preloads.clear();
     net.news.clear();
     net.fetches.clear();
     give_up(agent, None);
@@ -881,6 +984,7 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
         News::End(whole) => return body_ended(agent, id, whole, budget),
     };
     let Some(fetching) = agent.host.page.net.fetches.remove(&id) else { return Ok(()) };
+    preload_came(agent, id, &response)?;
     match fetching.goal {
         Goal::Body => Err(Abrupt::Defect),
         Goal::Promise(promise) => {
