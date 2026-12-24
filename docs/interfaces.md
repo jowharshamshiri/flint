@@ -211,7 +211,10 @@ included) and ends the page, its worker and its codec helper, once that is over 
 generation ended, and answers `RESOURCE_LIMIT`; the console has the same words. A process that ends in any other way is
 `PROCESS_CRASH`, one that Rattle's runtime stops with SIGTRAP too, since a used-up stack ends so as well as refused memory. A session
 that is over the 480 MiB without a page ends with status 4 and a `FATAL` diagnostic. Each process may also have at most 1 GiB of
-address space (`RLIMIT_AS`), of which every Rattle program reserves 256 MiB that it does not use.
+address space (`RLIMIT_AS`), of which every Rattle program reserves 256 MiB that it does not use, and 16 MiB of stack
+(`RLIMIT_STACK`), whatever the caller's limit is. A caller whose hard limit is lower gets a `STARTUP` diagnostic and status 3, since
+the launcher cannot raise it. The deepest page that the limits allow, laid out from the deepest calls of a script, took a worker up to
+6.9 MiB (measured on 2026-12-24 with an unproved build).
 
 The launcher looks again after as long as it would take to fill the room that is left at 8 MiB a millisecond, and after 1 ms at the
 least. The 32 MiB up to 512 are for what is taken between two looks, and for what no look sees, such as pipes and page tables. They were

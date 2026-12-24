@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import random
+import resource
 import sys
 import struct
 import tempfile
@@ -280,6 +281,30 @@ def boxes(launcher, origin):
         check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
 
 
+def stack(launcher, origin):
+    """The deepest page that layout takes, laid out from as deep as a script's calls go, where the caller allows a program 4 MiB of stack."""
+    ask = """() => {
+        document.body.innerHTML = '<div style="display: table-cell"><span>'.repeat(125) + 'x';
+        let width;
+        const call = () => {
+            try { 'a'.replace(/a/, call); } catch (e) { if (width === undefined) width = document.body.offsetWidth; }
+            return '';
+        };
+        call();
+        return width > 0;
+    }"""
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    resource.setrlimit(resource.RLIMIT_STACK, (4 * MIB, hard))
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            flint = made(launcher, origin, folder)
+            answer = flint.ask("evaluate", source=ask)
+            check(answer == {"value": True}, "the deepest page is laid out from the deepest call with a caller's stack of 4 MiB", answer)
+            check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and is shown")
+    finally:
+        resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
+
+
 def heap(launcher, origin):
     """128 MiB of JavaScript's objects."""
     hold = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
@@ -374,7 +399,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, heap, canvases, many]
+PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, stack, heap, canvases, many]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 

@@ -40,7 +40,8 @@
 // budget (§11): the supervisor learns why when it has the generation ended.
 //
 // Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal, or the session is over its
-// budget without a page; 3 if the host has no AVX2 or a kernel before 6.8 (D02), or the
+// budget without a page; 3 if the host has no AVX2 or a kernel before 6.8 (D02), the
+// caller's hard limit of the stack is under what flint needs, or the
 // launcher cannot set up a mechanism that isolation needs, which it names on standard error without starting
 // anything; 128 + the signal's number after SIGTERM, SIGINT or SIGHUP, once every child has ended. If the launcher
 // itself is killed, each child is killed by the kernel (PR_SET_PDEATHSIG).
@@ -138,6 +139,22 @@ static void require_host(void) {
     diagnose("STARTUP", what, 0);
     _exit(3);
   }
+}
+
+// The stack of each program that the launcher starts, whose main thread runs on the one that Linux gives it. The deepest page that the
+// limits allow, laid out from the deepest calls of a script, took a worker up to 6.9 MiB.
+#define STACK_MIB 16
+
+// Gives this process that limit, which its children start with, whatever the caller's own (`ulimit -s`) is. Only a caller whose hard limit is
+// lower keeps an unprivileged launcher from it: refused, since the worker would be lost on a page that it has to take.
+static void require_stack(void) {
+  struct rlimit it = {.rlim_cur = (rlim_t)STACK_MIB << 20, .rlim_max = (rlim_t)STACK_MIB << 20};
+  if (setrlimit(RLIMIT_STACK, &it) == 0) return;
+  if (errno != EPERM) startup_failed("setting the limit of the stack");
+  char what[96];
+  snprintf(what, sizeof what, "the hard limit of the stack (ulimit -H -s) is under the %d MiB that flint needs", STACK_MIB);
+  diagnose("STARTUP", what, 0);
+  _exit(3);
 }
 
 // The number that a file of /proc/sys holds; -1 if the kernel does not have it.
@@ -996,6 +1013,7 @@ static void reap(void) {
 int main(int argc, char **argv) {
   (void)argc;
   require_host();
+  require_stack();
   // Descriptors 3 and above are the launcher's own from here on.
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];
