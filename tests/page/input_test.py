@@ -21,6 +21,10 @@ PAGES = {
     "/leaving": """<!doctype html><title>Leaving</title><a id=empty href="/empty">empty</a> <a id=download href="/download">download</a>
 <a id=two href="/two">two</a><iframe id=frame src="/two"></iframe><script>window.kept = 1</script>""",
     "/download": "<!doctype html><title>Download</title>",
+    "/clicks": """<!doctype html><title>Clicks</title><label id=l for=c>box</label><input type=checkbox id=c><button id=b>b</button><script>
+const $ = id => document.getElementById(id), seen = [];
+for (const id of ['l', 'c', 'b']) $(id).addEventListener('click', e => seen.push([id, e.pointerType, e.pointerId >= 0, e.isTrusted, e.detail, e instanceof PointerEvent]));
+</script>""",
     "/": """<!doctype html><title>Input</title><style>
 body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px; height: 30px }
 #a:hover { color: #f00 } #a:focus { width: 120px } #link:focus-visible { color: rgb(1, 2, 3) }
@@ -92,6 +96,19 @@ class Page:
 
     def url(self):
         return (self.flint.ask("info")["url"] or "").replace(self.origin, "")
+
+
+def clicks(page):
+    """What a click says of what made it."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/clicks")
+    page.click("#l")
+    page.same("() => seen.splice(0)", [["l", "mouse", True, True, 1, True], ["c", "mouse", True, True, 1, True]], "a label's click is its control's, with what it says")
+    page.same("() => { $('l').click(); return seen.splice(0); }", [["l", "", False, False, 0, True], ["c", "", False, False, 0, True]], "one that script made is not trusted there")
+    page.run("() => { for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup']) addEventListener(t, () => seen.push(t)); $('b').focus(); }")
+    flint.ask("key", key="Enter")
+    page.same("() => seen.splice(0)", [["b", "", False, True, 0, True]], "Enter on a button is a click that no pointer made, alone")
+    page.same("() => [$('c').checked, new PointerEvent('click').pointerId]", [False, 0], "each click of the label turned its box")
 
 
 def pointing(page):
@@ -275,7 +292,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [pointing, keys, links, leaving, history]:
+    for part in [clicks, pointing, keys, links, leaving, history]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:
