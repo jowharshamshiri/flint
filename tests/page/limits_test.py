@@ -334,7 +334,20 @@ def lines(launcher, origin):
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page is shown again without it")
 
 
-PARTS = [files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
+def console(launcher, origin):
+    """4 KiB for a message of the console, in UTF-8: a longer one is cut, and never within a character."""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher, [origin], folder)
+        flint.ask("navigate", url=origin + "/")
+        for what, text, kept in [("4096 bytes", "a" * 4096, 4096), ("4097 bytes", "a" * 4097, 4096), ("characters of two bytes", "\u00e9" * 3000, 2048),
+                                 ("the same after one byte", "a" + "\u00e9" * 3000, 2048), ("characters of four bytes after three", "aaa" + "\U0001f600" * 2000, 1026)]:
+            flint.ask("evaluate", source="text => { console.log(text); }", args=[text])
+            message = flint.ask("console")["entries"][-1]["message"]
+            check(message == text[:kept] and len(message.encode()) <= 4096, f"a console message of {what} has at most 4 KiB", (len(message), len(message.encode())))
+        check(flint.close() == 0, "close ends flint with 0")
+
+
+PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, heap, canvases, many]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 
