@@ -18,6 +18,7 @@ rules file under `tests/profiles/`; a test fails if the committed manifest is no
 | `css.json` | CSS parsing, selectors and cascade (F09) | `//tests/profiles/wpt:css_manifest_test` |
 | `layout-paint.json` | Layout and rendering (F10, F11) | `//tests/profiles/wpt:layout_paint_manifest_test` |
 | `webapi.json` | The event loop, Web APIs, scripts and security (F06, F07, F08, F14) | `//tests/profiles/wpt:webapi_manifest_test` |
+| `forms.json` | Forms, focus and input events (F12) | `//tests/profiles/wpt:forms_manifest_test` |
 
 WPT's own manifest code (`tools/manifest/sourcefile.py` of the snapshot) decides which files are tests, their type
 (testharness, reftest, crashtest, print-reftest, manual, visual) and their ids, variants included, so a case id is
@@ -181,7 +182,7 @@ whose helper is missing runs without it, and may still pass.
 
 ### The page gate
 
-The cases that run at `page`, of the four manifests html-dom.json, css.json, webapi.json and layout-paint.json, are `//tests/page:wpt_test`: each is a
+The cases that run at `page`, of the five manifests html-dom.json, css.json, webapi.json, layout-paint.json and forms.json, are `//tests/page:wpt_test`: each is a
 page that `flint run` navigates to in a session of its own, on WPT's own test server. testharness.js reports to its window, which
 `evaluate` reads; what testdriver.js asks for, a click, keys and simple pointer actions, is done with the commands `click`, `key` and
 `type`; pictures are those of `screenshot`. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
@@ -1118,6 +1119,55 @@ rejects, as RFC 9110 §5.5 allows. And it sets aside the three subtests of
 `either-outcome` sets aside four subtests of the same `ignore-content-type.any.html`, whose Content-Type has a CR or an LF
 inside. RFC 9110 §5.5 has a recipient "either reject the message or replace each of those characters with SP". Flint's
 network helper rejects it; Chrome and Firefox load the module.
+
+## WPT: forms, focus and input events
+
+Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
+
+1,480 cases: 480 included, all at `page`, and 1,000 excluded; 58 included cases are partial.
+
+Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
+
+### Exclusions
+
+| Name | Contract | What it removes | Cases |
+|---|---|---|---|
+| `not-automated` | §14: suite-native harnesses | Manual tests | 63 |
+| `tentative` | §3 D09 | Cases that WPT marks tentative | 238 |
+| `xml-documents` | §2: UTF-8 HTML | XHTML | 4 |
+| `forms-outside-profile` | F12's lists of controls and input types; "excluding local file upload" | An `input` of the type `date`, `month`, `week`, `time`, `datetime-local`, `range`, `color`, `image` or `file`; `meter`, `progress`, `output` and `datalist`; the `switch` attribute. By subtest, the same types and elements where a case goes through all of them, and a `datalist` ancestor | 102 |
+| `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
+| `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
+| `input-events-outside-profile` | F12's list of events | Touch, pen and wheel, with `touch-action`; `textInput`, composition and drag events | 134 |
+| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events | 68 |
+| `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
+| `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
+| `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
+| `shadow-dom` | F04, F07: the same | Shadow trees and `delegatesFocus` | 14 |
+| `custom-elements` | F04, F07: the same | Custom elements and `ElementInternals` | 1 |
+| `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
+| `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
+| `structured-clone` | F07: the same | Cases that are told by `postMessage` | 5 |
+| `top-layer` | F07, F12 | Modal dialogs | 2 |
+| `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 22 |
+| `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
+| `file-reading` | F07: Blob | Cases whose set-up makes a `File` | 4 |
+| `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too | 9 |
+| `abort` | §14: dependencies requiring an excluded feature | `focus-dynamic-type-change-on-blur.html`, which waits by the `get_signal` of testharness.js, an AbortController. What it asks of focus, `tests/page/forms_test.py` asks too | 20 |
+| `encodings` | F03: encoding UTF-8 only | Pages in EUC-JP and windows-1252; the subtest of `accept-charset="iso-8859-1"` | 2 |
+| `embedded-objects` | F14's frames | The focus of a document in an `object` | 1 |
+| `image-maps` | §9: the profile is finite, and names no image map | `autofocus-area.html` | 1 |
+| `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
+| `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
+| `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | By subtest: below | 0 |
+
+A case that was read and leaves by what its own page runs has a `needs` rule, which quotes the place.
+
+`contradicts-frozen-standard` sets aside one subtest of `/html/semantics/forms/the-input-element/input-stepdown-02.html`, "stepDown() on input with
+no initial value and positive min value". It expects 7 of an empty number field whose `min` is 7. In the HTML Standard's steps for `stepDown()` the value
+counts as 0, and becomes 7 by the minimum; then "If either the method invoked was the `stepDown()` method and value is greater than
+valueBeforeStepping, or the method invoked was the `stepUp()` method and value is less than valueBeforeStepping, then return". The field stays empty.
 
 ## Test262: the F05 JavaScript profile
 

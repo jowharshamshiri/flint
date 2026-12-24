@@ -200,6 +200,13 @@ def _locked_impl(mctx):
             "wpt/WebCryptoAPI/randomUUID.https.any.js",
             "wpt/webstorage",
             "wpt/xhr",
+            # Forms, focus and input events (tests/profiles/wpt/forms.json).
+            "wpt/focus",
+            "wpt/html/interaction/focus",
+            "wpt/html/semantics/forms",
+            "wpt/input-events",
+            "wpt/pointerevents",
+            "wpt/uievents",
             # WPT's own test server, which tests/webapi runs them against (test configuration only): its pages'
             # shared scripts and handlers, its certificates, and the packages it vendors that it imports; and the
             # Web IDL of the interfaces, which crates/webapi's binding tables are generated from.
@@ -218,7 +225,6 @@ def _locked_impl(mctx):
             "wpt/html/infrastructure/urls/terminology-0/resources/echo-referrer-text.py",
             "wpt/html/resources",
             "wpt/html/semantics/embedded-content/resources/common.js",
-            "wpt/html/semantics/forms/form-submission-0/resources/targetted-form.js",
             "wpt/preload/resources",
             "wpt/reporting/resources",
             "wpt/service-workers/service-worker/resources/empty-worker.js",

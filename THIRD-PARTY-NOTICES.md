@@ -74,6 +74,7 @@ The source form of what a program built from this file has of the list is this f
   - `crates/webapi/src/mime_tests.rt`: mimesniff/mime-types/resources
   - `crates/webapi/src/urlencoded_tests.rt`: url/urlencoded-parser.any.js
   - `tests/profiles/wpt/css.json`: the cases of CSS parsing, selectors and cascade
+  - `tests/profiles/wpt/forms.json`: the cases of forms, focus and input events
   - `tests/profiles/wpt/html-dom.json`: the cases of HTML parsing and DOM
   - `tests/profiles/wpt/layout-paint.json`: the cases of layout and rendering
   - `tests/profiles/wpt/webapi.json`: the cases of the Web APIs
