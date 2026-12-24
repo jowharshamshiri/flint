@@ -94,6 +94,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = url.path
         if path == "/ok":
             self.send(200, b"hello", [("Content-Type", "text/html")])
+        elif path.startswith("/empty/"):
+            self.send(int(path[len("/empty/"):]), b"", [("Set-Cookie", "empty=1; Path=/")])
+        elif path == "/download":
+            self.send(200, b"<p>kept", [("Content-Type", "text/html"), ("Content-Disposition", 'Attachment; filename="a.html"')])
+        elif path == "/archive":
+            self.send(200, bytes(range(256)), [("Content-Type", "application/octet-stream"), ("Content-Disposition", "attachment")])
         elif path == "/missing":
             self.send(404, b"not here", [("Content-Type", "text/plain")])
         elif path.startswith("/redirect/"):

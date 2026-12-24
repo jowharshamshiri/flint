@@ -100,6 +100,10 @@ Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a doc
 A command that makes the page navigate is answered once the new document has loaded, or with what the navigation failed with. One
 page is all there is, so a link goes there whatever its `target` names, and one with `download` nowhere.
 
+A response that has no document to show leaves the page, its generation and the history as they are (HTML, "navigate"). Status 204 or 205
+ends a page's own navigation, and is `NO_DOCUMENT` for `navigate`, `back`, `forward` and `reload`, which have no document to answer with. A
+download (`Content-Disposition: attachment`) is `UNSUPPORTED`, in the console if the page went there by itself. A frame stays as it is after either.
+
 A navigation that a page starts by itself, by a timer or a request's answer, settles by itself. Until its document has arrived,
 commands have the page that is there, and a later navigation of the page's or of the caller's takes its place. Its document is
 committed once a worker has it, and is still loading then. `info` tells where the session is, and the console what the navigation
@@ -373,7 +377,7 @@ mean, and where requests may connect.
 | Module | Public interface |
 |---|---|
 | `exchange` | `Fetch`, `fetch_payload`, `resolve_payload`, `trust_payload`; `response(frame) -> Result<Response, Unbelievable>`, `Response {status, status_text, url, headers}`, `failure(frame)`, `chunk_bytes(frame)`, `resolved(frame)`, `address_of`, `address_text`; `Method {new, get, head, post, options, name, is, is_safe}` (an HTTP token of at most 64 bytes, never CONNECT, TRACE or TRACK), `Destination`, `Header`; `MAX_HEADER_BYTES` (64 KiB), `MAX_BODY_BYTES` (16 MiB) |
-| `route` | `route(url) -> Option<Route>` (`Literal` or `Resolve`), `permitted(host, addresses)` (all or none), `header`, `same_name`, `is_redirect`, `redirect_method`, `MAX_REDIRECTS` (10) |
+| `route` | `route(url) -> Option<Route>` (`Literal` or `Resolve`), `permitted(host, addresses)` (all or none), `header`, `same_name`, `is_attachment` (a `Content-Disposition` that makes a response a download), `is_without_document` (204 and 205), `is_redirect`, `redirect_method`, `MAX_REDIRECTS` (10) |
 | `base64` | `decode` (canonical, padded), `push` |
 | `cache` | `Cache {new(limit, generation), begin, lookup -> Lookup, store, freshen, invalidate, bytes}`, `Lookup {Miss, Fresh, Stale}` (a stale entry with its validators, if any, and its response, which force-cache and only-if-cached may serve), `http_date`: the bounded memory cache of one page (D13), RFC 9111's private cache keyed by generation, origin and URL, within a byte limit |
 

@@ -153,6 +153,16 @@ def transport(fixture, flint):
     check(info["state"] == "Ready" and info["url"] == f"{https}/ok?three" and info["generation"] == reload["result"]["generation"],
           "info names the committed document")
 
+    # A response without a document to show leaves the page, its generation and the history as they are.
+    for path, wanted in (("/empty/204", "NO_DOCUMENT"), ("/empty/205", "NO_DOCUMENT"), ("/download", "UNSUPPORTED"), ("/archive", "UNSUPPORTED")):
+        answer = flint.ask("navigate", {"url": f"{https}{path}"})
+        check(code(answer) == wanted and paths(fixture)[-1] == path, f"{path} is asked for, and answered as {wanted}")
+        check(flint.ask("info")["result"] == info, f"{path} leaves the page that is there")
+    check(code(flint.ask("forward")) == "NO_HISTORY", "and adds no entry to the history")
+    back = flint.ask("back")
+    check(back["ok"] and back["result"]["url"] == f"{https}/ok?two" and cookie_sent(fixture, "/ok?two") == "empty=1",
+          "the entry before is still the one before, and the response's cookie was kept")
+
 
 def state(fixture, flint, folder, runtime, ca):
     https = fixture.origin()

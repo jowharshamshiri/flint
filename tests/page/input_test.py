@@ -15,7 +15,12 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 
+# The paths that were asked for, in order.
+ASKED = []
 PAGES = {
+    "/leaving": """<!doctype html><title>Leaving</title><a id=empty href="/empty">empty</a> <a id=download href="/download">download</a>
+<a id=two href="/two">two</a><iframe id=frame src="/two"></iframe><script>window.kept = 1</script>""",
+    "/download": "<!doctype html><title>Download</title>",
     "/": """<!doctype html><title>Input</title><style>
 body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px; height: 30px }
 #a:hover { color: #f00 } #a:focus { width: 120px } #link:focus-visible { color: rgb(1, 2, 3) }
@@ -50,9 +55,13 @@ onpopstate = e => pops.push(e.state && e.state.n); onhashchange = e => pops.push
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = PAGES.get(self.path.split("?")[0], "")
-        self.send_response(200 if body else 404)
+        path = self.path.split("?")[0]
+        ASKED.append(path)
+        body = PAGES.get(path, "")
+        self.send_response(204 if path == "/empty" else 200 if body else 404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if path == "/download":
+            self.send_header("Content-Disposition", "attachment")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body.encode())
@@ -181,6 +190,28 @@ def links(page):
     check(flint.ask("forward")["url"].endswith("/two"), "forward goes on")
 
 
+def leaving(page):
+    """Navigations whose response has no document to show: the page and the frame that are there stay."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/leaving")
+    info = flint.ask("info")
+    check(page.click("#empty") == {} and ASKED[-1] == "/empty", "a link to a response without a document is followed", ASKED[-1])
+    check(flint.ask("info") == info and page.run("() => window.kept") == 1, "and leaves the page")
+    check(page.click("#download") == "UNSUPPORTED" and ASKED[-1] == "/download", "a link to a download is UNSUPPORTED", ASKED[-1])
+    check(flint.ask("info") == info and page.run("() => window.kept") == 1, "and leaves the page too")
+    # By the page itself, while a wait goes on.
+    page.run("() => { setTimeout(() => { location.href = '/empty'; }, 50); setTimeout(() => { document.body.append(Object.assign(document.createElement('b'), {id: 'late'})); }, 600); }")
+    check(isinstance(flint.ask("wait", selector="#late", state="attached", timeoutMs=5000), dict) and ASKED[-1] == "/empty", "a wait goes on over one", ASKED[-1])
+    for path in ("/empty", "/download"):
+        page.run(f"() => {{ $ = id => document.getElementById(id); $('frame').src = '{path}'; }}")
+        until = time.monotonic() + 3
+        while ASKED[-1] != path and time.monotonic() < until:
+            time.sleep(0.05)
+        page.run("() => new Promise(done => setTimeout(done, 200))")
+        page.same("() => $('frame').contentDocument.title", "Two", f"a frame stays at {path}")
+    check(page.click("#two") == {} and page.url() == "/two", "and a link to a document is followed after", page.url())
+
+
 def history(page):
     flint = page.flint
     done = flint.ask("navigate", url=page.origin + "/chain")
@@ -220,7 +251,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [pointing, keys, links, history]:
+    for part in [pointing, keys, links, leaving, history]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:

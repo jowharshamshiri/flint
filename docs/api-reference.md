@@ -102,7 +102,8 @@ An optional parameter has a question mark.
 
 **Navigation.** `navigate` follows up to 10 redirects, each checked against `allowOrigins` before it is requested. An HTTP error such as 404
 is a success with that `status`, and its page is loaded. Unless it waits for `domcontentloaded` alone, the answer comes once the page is laid
-out too, so that a picture or a click finds it ready. `back` and `forward` load the entry's document again and scroll it to where it was.
+out too, so that a picture or a click finds it ready. A response that has no document to show leaves the page, its generation and the history as they are:
+status 204 or 205 is `NO_DOCUMENT`, and a download, which has `Content-Disposition: attachment`, is `UNSUPPORTED`. `back` and `forward` load the entry's document again and scroll it to where it was.
 
 **Input.** `click` scrolls the element into view and clicks its center as a user would. It fails with `NOT_INTERACTABLE` if the element
 is hidden, disabled, or covered there. What has `pointer-events: none` covers nothing, and is not clicked itself.
@@ -123,13 +124,13 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 |---|---|---|
 | `INVALID_REQUEST` | The request does not fit the protocol. Nothing changed | Mend the request |
 | `DUPLICATE_ID` | The id was used among the last 1024 requests. Nothing changed | Use a new id |
-| `UNSUPPORTED` | The document is not UTF-8 HTML or text, or has a security policy that flint does not implement | |
+| `UNSUPPORTED` | The document is not UTF-8 HTML or text, or has a security policy that flint does not implement; or the response is a download, and the page stays | |
 | `POLICY_DENIED` | The origin is not allowed, or its name resolves to a private address. Nothing was sent | Check `allowOrigins` |
 | `TLS_ERROR` | The certificate or the TLS connection was refused | Check `caBundle` |
 | `NETWORK_ERROR` | The connection or the response failed | Navigate again if that is safe |
 | `TIMEOUT` | The command did not end in time | See below |
 | `RESOURCE_LIMIT` | A limit was reached | See [Limits](#limits) |
-| `NO_DOCUMENT` | There is no page | Navigate |
+| `NO_DOCUMENT` | There is no page; or the response to `navigate`, `back`, `forward` or `reload` is 204 or 205, and the page stays | Navigate |
 | `NO_HISTORY` | There is no entry that way | |
 | `INVALID_SELECTOR` | The selector does not parse | |
 | `STALE_NODE` | The node's document is gone, or the node is | Query again |
@@ -139,7 +140,8 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 | `PROCESS_CRASH` | A process of the session ended unexpectedly | Navigate again; report it |
 | `INTERNAL` | A defect in flint | Report it |
 
-**After an error the page may be gone.** `TIMEOUT` of anything but `wait`, `PROCESS_CRASH`, a failed navigation, and a `RESOURCE_LIMIT` that ends
+**After an error the page may be gone.** `TIMEOUT` of anything but `wait`, `PROCESS_CRASH`, a navigation that failed otherwise than by
+`POLICY_DENIED` or a response without a document to show, and a `RESOURCE_LIMIT` that ends
 the page leave the session Failed; `info` tells. The session goes on with the next `navigate`.
 
 **flint never repeats a command, or a request that may change something at a server.** A GET, or another request whose method is without such
