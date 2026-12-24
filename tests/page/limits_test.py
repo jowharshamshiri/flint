@@ -203,6 +203,12 @@ def decoded(launcher, origin):
         answer = flint.ask("evaluate", source=show, args=[5])
         check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "the pixels of pictures count: the fifth of 14 MiB has none", answer)
         check(errors(flint) == [told] * 2, "  and the console says so", errors(flint))
+        flint.ask("navigate", url=origin + "/")
+        held = """async n => { const url = await (await fetch('/picture')).blob().then(b => b.arrayBuffer()).then(b => btoa(String.fromCharCode(...new Uint8Array(b))));
+            return Promise.all([...Array(n).keys()].map(i => new Promise(done => { const p = new Image; p.onload = () => done(p.width); p.onerror = () => done('error');
+                p.src = `data:image/png;n=${i};base64,${url}`; }))); }"""
+        answer = flint.ask("evaluate", source=held, args=[5])
+        check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "and those of data: URLs, which are no requests", answer)
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "  and the page is shown")
 
 

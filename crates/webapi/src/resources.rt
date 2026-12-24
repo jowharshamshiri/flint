@@ -2,6 +2,8 @@
 //! elements, the style sheets of `link` and `style` elements, and what `link` prefetches, each with its `load` or `error`
 //! event.
 //!
+//! An `img` element has a current request and, while another image is to take the place of one that it shows, a pending one (§4.8.4.3).
+//!
 //! An image's bytes are decoded outside the page (docs/specification.md §3's codec helper): the page's host takes each
 //! `Decode` and answers it with `decoded`, and an image that does not decode has failed.
 
@@ -9,6 +11,7 @@ use crate::cors::Credentials;
 use crate::csp::{self, Inline};
 use crate::cssom;
 use crate::events::fire;
+use crate::frames;
 use crate::fetch::{Kind, Mode, Referrer, Request, Response};
 use crate::headers::extract_mime_type;
 use crate::interfaces::{I_EVENT, I_HTML_IMAGE_ELEMENT};
@@ -16,6 +19,7 @@ use crate::mime;
 use crate::modules::{self, Origins};
 use crate::net::{self, Goal};
 use crate::nodes::{self, done};
+use crate::pictures::{Key, Picture};
 use crate::realm::{NEW_IMAGE, UPDATE_IMAGE};
 use crate::reflect::{base_url, has_keyword, referrer_policy};
 use crate::request::Destination;
@@ -46,6 +50,9 @@ use std::vec::Vec;
 
 /// The number of the tasks that fire the events of elements whose loads need no response, in the page's event loop.
 pub const ELEMENT_TASK: u64 = (1 << 63) + 3;
+
+/// The density of an image that is shown at one of its pixels to a CSS pixel, in millionths.
+const ONE: u64 = 1_000_000;
 
 /// How deep `@import` rules may nest: those of a sheet deeper than this load nothing, as `css` applies none of them.
 const MAX_IMPORT_DEPTH: usize = 16;
@@ -82,36 +89,103 @@ struct Load {
     purpose: Purpose,
     /// Whether the scripts that the parser meets wait for it.
     blocks_scripts: bool,
+    /// What an image's load is for.
+    asked: Option<Asked>,
     /// How many `@import` rules under its sheet still wait for theirs (§4.2.4.3, its critical subresources).
     imports: u32,
 }
 
-/// An `img` element's image (§4.8.4.3 "image request").
+/// How far an image request is (§4.8.4.3, its state).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Unavailable,
+    Complete,
+    Broken,
+}
+
+/// An image request of an `img` element's (§4.8.4.3).
 #[derive(Clone, Drop)]
 pub struct Image {
-    /// The URL it was asked for by, as `currentSrc` says it.
+    /// Its current URL, as `currentSrc` says it.
     pub url: Vec<u16>,
+    state: State,
     /// How many of its pixels are shown to a CSS pixel, in millionths.
     density: u64,
-    /// Its width and height in pixels, once it has decoded.
-    size: Option<(u32, u32)>,
-    /// It has come, or failed.
-    complete: bool,
-    /// Its response was one that script may read ("CORS-same-origin").
-    pub readable: bool,
+    /// The number of its picture, once that has decoded.
+    pub picture: Option<u64>,
+    /// The number of its load, until that ends.
+    load: Option<u64>,
 }
 
 impl Image {
-    /// Whether it was asked for and does not come, or is no image.
-    pub fn has_failed(&self) -> bool {
-        self.complete && self.size.is_none() && !self.url.is_empty()
+    fn new(url: Vec<u16>, density: u64) -> Image {
+        Image { url, state: State::Unavailable, density, picture: None, load: None }
+    }
+
+    /// Whether all of it came and decoded.
+    pub fn is_shown(&self) -> bool {
+        self.state == State::Complete
+    }
+
+    /// Whether what was asked for does not come, or is no image.
+    pub fn is_broken(&self) -> bool {
+        self.state == State::Broken
     }
 
     /// A length of its own in layout units, as the element shows it.
     pub fn shown_length(&self, length: Option<i32>) -> Option<i32> {
-        let shown = (length? as i64).saturating_mul(1_000_000).checked_div(i64::try_from(self.density).ok()?)?;
+        let shown = (length? as i128).saturating_mul(ONE as i128).checked_div(self.density as i128)?;
         i32::try_from(shown).ok()
     }
+}
+
+/// The images of an `img` element (§4.8.4.3).
+#[derive(Clone, Drop)]
+pub struct Images {
+    pub current: Image,
+    pending: Option<Image>,
+    /// The source that was selected last, as it was written.
+    last_source: Option<Vec<u16>>,
+    /// The number of the last update of its image data: an earlier one does nothing any more.
+    update: u64,
+}
+
+/// What the load of an image is for beside showing it.
+#[derive(Clone, Drop)]
+struct Asked {
+    /// Its name in the list of available images.
+    key: Key,
+    /// The number of its fetch; none for a picture that the page had.
+    fetch: Option<u64>,
+    /// Whether its end fires an event.
+    fires: bool,
+    /// Whether script may read its response ("CORS-same-origin").
+    readable: bool,
+    /// For a change of the environment (§4.8.4.3.13): the source that was selected, and the element's last update when it was.
+    environment: Option<(Vec<u16>, u64)>,
+}
+
+/// An update of an element's image data that waits for its microtask.
+#[derive(Drop)]
+struct Update {
+    /// The element's object.
+    object: Value,
+    /// Where the script was that changed it.
+    asked: Option<Shown>,
+    /// The URL of its current request when the update began, and whether it fires no event for the same one ("maybe omit events").
+    previous: Vec<u16>,
+    omits: bool,
+}
+
+/// What a task does for an element.
+#[derive(Drop)]
+enum Due {
+    /// Ends the load of this number.
+    End(u64, Outcome),
+    /// Gives the current request of an `img` element a URL, and fires an event at it.
+    Says { object: Value, url: Vec<u16>, outcome: Outcome, fires: bool },
+    /// Takes the URL of an `img` element's current request away, which has no source, and fires `error` if the element asks for one.
+    Empty { object: Value, fires: bool },
 }
 
 /// The fetch of an `@import` rule's sheet.
@@ -126,7 +200,7 @@ struct Import {
 
 /// A size in image pixels in CSS pixels, at `density` millionths of a pixel to one.
 fn over(size: u32, density: u64) -> u32 {
-    match (size as u64).saturating_mul(1_000_000).checked_div(density) {
+    match (size as u64).saturating_mul(ONE).checked_div(density) {
         Some(shown) => u32::try_from(shown).unwrap_or(u32::MAX),
         None => 0,
     }
@@ -151,11 +225,11 @@ pub struct Resources {
     /// The elements whose loads block rendering (§3.1.4, "render-blocking element set").
     render_blocking: HashSet<NodeId>,
     /// The image updates that wait for their microtask.
-    updates: HashMap<u64, (Value, Option<Shown>)>,
-    pub images: HashMap<NodeId, Image>,
+    updates: HashMap<u64, Update>,
+    pub images: HashMap<NodeId, Images>,
     imports: HashMap<u64, Import>,
-    /// The loads that ended without a response, each with what it came to: a task fires each one's event.
-    due: VecDeque<(u64, Outcome)>,
+    /// What the tasks of elements are to do, in order.
+    due: VecDeque<Due>,
     /// The images that the page's host has not taken yet.
     decodes: Vec<Decode>,
     /// The fetches of images and fonts that the page's styles use, by their loads' numbers, and every URL that one was made for.
@@ -166,7 +240,7 @@ pub struct Resources {
     /// Whether what the document's styles use was asked for before its first frame.
     foreseen: bool,
     /// The images of styles that came, each by the number of its `Decode`, with its URL.
-    pub style_images: HashMap<u64, Vec<u8>>,
+    style_images: HashMap<u64, Vec<u8>>,
     /// The fonts that came, each by the number of its load with its URL, which the page's host has not taken yet.
     fonts: Vec<(u64, Vec<u8>, Vec<u8>)>,
 }
@@ -204,19 +278,26 @@ impl Resources {
         for (_, load) in &self.loads {
             out.push(load.object);
         }
-        for (_, (object, _)) in &self.updates {
-            out.push(*object);
+        for (_, update) in &self.updates {
+            out.push(update.object);
+        }
+        for due in &self.due {
+            match due {
+                Due::End(..) => {}
+                Due::Says { object, .. } | Due::Empty { object, .. } => out.push(*object),
+            }
         }
     }
 
-    /// Whether the document's load event waits: for an image or a style sheet, though not for a prefetch.
+    /// Whether the document's load event waits: for an image or a style sheet, though not for a prefetch, nor for an image that a change
+    /// of the environment asks for.
     pub fn delays_load(&self) -> bool {
         for (_, load) in &self.loads {
-            if load.purpose != Purpose::Prefetch {
+            if load.purpose != Purpose::Prefetch && !matches!(&load.asked, Some(asked) if asked.environment.is_some()) {
                 return true;
             }
         }
-        self.updates.len() > 0
+        self.updates.len() > 0 || self.due.iter().any(|due| !matches!(due, Due::End(..)))
     }
 
     /// Whether an image or a font that the page's styles used as it loaded is still on its way. What they come to use later, as
@@ -246,23 +327,21 @@ impl Resources {
         std::mem::replace(&mut self.fonts, Vec::new())
     }
 
-    /// An `img` element's natural width and height in CSS pixels, zero until its image has come.
-    pub fn natural_size(&self, element: NodeId) -> (u32, u32) {
-        let Some(image) = self.images.get(&element) else { return (0, 0) };
-        let (Some((width, height)), true) = (image.size, image.complete) else { return (0, 0) };
-        (over(width, image.density), over(height, image.density))
-    }
-
     pub fn has_decodes(&self) -> bool {
         self.decodes.len() > 0
     }
 
-    /// Forgets what belonged to a node that was released.
-    pub fn forget(&mut self, node: NodeId) {
+    /// Forgets what belonged to a node that was released: the numbers of the pictures that it showed.
+    pub fn forget(&mut self, node: NodeId) -> Vec<u64> {
         self.latest.remove(&node);
-        self.images.remove(&node);
         self.enabled.remove(&node);
         self.render_blocking.remove(&node);
+        let mut shown: Vec<u64> = Vec::new();
+        if let Some(images) = self.images.remove(&node) {
+            shown.extend(images.current.picture);
+            shown.extend(images.pending.and_then(|image| image.picture));
+        }
+        shown
     }
 
     /// Whether the page is not to be shown before a load has ended.
@@ -275,15 +354,6 @@ impl Resources {
         self.render_blocking.remove(&element);
     }
 
-    /// The URL of the picture that a `Decode` is of.
-    pub fn url_of(&self, number: u64) -> Option<Vec<u8>> {
-        if let Some(url) = self.style_images.get(&number) {
-            return Some(url.clone());
-        }
-        let load = self.loads.get(&number)?;
-        Some(units::utf8(&self.images.get(&load.element)?.url))
-    }
-
     /// Whether a load still waits for sheets that its own imports.
     fn waits_for_imports(&self, number: u64) -> bool {
         match self.loads.get(&number) {
@@ -292,11 +362,15 @@ impl Resources {
         }
     }
 
-    fn number(&mut self, element: NodeId) -> u64 {
+    fn number(&mut self) -> u64 {
         let number = self.next;
         self.next = number.saturating_add(1);
-        self.latest.insert(element, number);
         number
+    }
+
+    /// The images of an `img` element, which has a current request from the first.
+    fn images_of(&mut self, element: NodeId) -> &mut Images {
+        self.images.entry(element).or_insert(Images { current: Image::new(Vec::new(), ONE), pending: None, last_source: None, update: 0 })
     }
 
     /// Whether `number` is the load that counts for its element.
@@ -329,16 +403,25 @@ fn is_html(agent: &Agent<Window>, element: NodeId, local: &[u8]) -> bool {
 /// An element that script or the parser made, with the attributes it has.
 #[unconfined]
 pub fn appeared(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
-    if is_html(agent, element, b"img") && !agent.host.page.resources.latest.contains_key(&element) {
-        let asks = done!(agent, attribute(agent, element, b"src")).is_some() || done!(agent, attribute(agent, element, b"srcset")).is_some();
-        if asks {
-            return update_image(agent, element);
+    if is_html(agent, element, b"img") {
+        let is_new = !agent.host.page.resources.images.contains_key(&element);
+        let asks = is_new && (done!(agent, attribute(agent, element, b"src")).is_some() || done!(agent, attribute(agent, element, b"srcset")).is_some());
+        if asks || picture_of(agent, element).is_some() {
+            return update_image(agent, element, false);
         }
     }
     if is_html(agent, element, b"source") {
-        return update_picture(agent, element);
+        if let Some(picture) = picture_of(agent, element) {
+            return update_picture(agent, picture, None);
+        }
     }
     Ok(())
+}
+
+/// The `picture` element that an element is a child of.
+fn picture_of(agent: &Agent<Window>, element: NodeId) -> Option<NodeId> {
+    let parent = agent.host.nodes.dom.node(element).ok()?.parent?;
+    if is_html(agent, parent, b"picture") { Some(parent) } else { None }
 }
 
 /// An element was connected: a `link` or `style` element has its style sheet from then on. The parser's `style` element
@@ -354,15 +437,84 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     Ok(())
 }
 
-/// An element was removed from the page's document: it has no style sheet there.
+/// An element was removed from the tree: it has no style sheet, and one that left a `picture` changes the images there, or its own.
+/// `from` is where the removed tree was, for its root.
 #[unconfined]
-pub fn disconnected(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+pub fn disconnected(agent: &mut Agent<Window>, element: NodeId, from: Option<NodeId>) -> Completion<()> {
     agent.host.page.resources.unblock_rendering(element);
     if is_html(agent, element, b"link") || is_html(agent, element, b"style") {
         agent.host.page.resources.latest.remove(&element);
         agent.host.page.styles.detach(element);
     }
+    match from {
+        Some(from) => left(agent, element, from),
+        None => Ok(()),
+    }
+}
+
+/// An `img` or a `source` element left the parent it had (§4.8.2, §4.8.3, the removing and the moving steps).
+#[unconfined]
+fn left(agent: &mut Agent<Window>, element: NodeId, from: NodeId) -> Completion<()> {
+    if !is_html(agent, from, b"picture") {
+        return Ok(());
+    }
+    if is_html(agent, element, b"img") {
+        return update_image(agent, element, false);
+    }
+    if is_html(agent, element, b"source") {
+        return update_picture(agent, from, None);
+    }
     Ok(())
+}
+
+/// An `img` element came from the document of another window, or from one of none: what it shows comes with it, and it asks again.
+#[unconfined]
+pub fn adopted(agent: &mut Agent<Window>, element: NodeId, old_document: NodeId) -> Completion<()> {
+    if !is_html(agent, element, b"img") {
+        return Ok(());
+    }
+    let own = agent.host.page.realm;
+    if let Some(old) = frames::home(agent, old_document) {
+        if old != own && agent.host.local(old).is_some() {
+            let before = frames::enter_state(agent, old)?;
+            let brought = give_up(agent, element);
+            frames::leave(agent, before)?;
+            if let Some((images, picture)) = brought {
+                let mut images = images;
+                images.current.picture = None;
+                if let Some((picture, readable)) = picture {
+                    let number = agent.host.page.resources.number();
+                    agent.host.page.view.pictures.add(number, picture, readable);
+                    images.current.picture = Some(number);
+                }
+                agent.host.page.resources.images.insert(element, images);
+            }
+        }
+    }
+    if agent.host.page.resources.images.contains_key(&element) || done!(agent, attribute(agent, element, b"src")).is_some()
+        || done!(agent, uses_image_set(&agent.host.nodes.dom, element))
+    {
+        return update_image(agent, element, false);
+    }
+    Ok(())
+}
+
+/// Takes an `img` element's images from the entered document, with the picture that it shows and whether script may read that; its loads
+/// end there.
+#[unconfined]
+fn give_up(agent: &mut Agent<Window>, element: NodeId) -> Option<(Images, Option<(Picture, bool)>)> {
+    let images = agent.host.page.resources.images.remove(&element)?;
+    let pictures = &agent.host.page.view.pictures;
+    let shown = images.current.picture.filter(|_| images.current.is_shown());
+    let picture = shown.and_then(|number| Some((pictures.get(number)?.clone(), pictures.is_readable(number))));
+    let mut kept = images.clone();
+    kept.pending = None;
+    kept.current.load = None;
+    if let Some(pending) = &images.pending {
+        abort(agent, pending);
+    }
+    abort(agent, &images.current);
+    Some((kept, picture))
 }
 
 /// The children of an element changed.
@@ -383,19 +535,28 @@ pub fn children_parsed(agent: &mut Agent<Window>, element: NodeId) -> Completion
     Ok(())
 }
 
+/// Whether a change of an `img` element's attribute is one of its relevant mutations (§4.8.3): any of what says its sources, and one of
+/// `crossorigin` or `referrerpolicy` to another state.
+fn is_relevant(local: &[u16], old: Option<&[u16]>, new: Option<&[u16]>) -> bool {
+    if name::is(local, b"src") || name::is(local, b"srcset") || name::is(local, b"sizes") {
+        return true;
+    }
+    if name::is(local, b"crossorigin") {
+        return script::cors_setting(old) != script::cors_setting(new);
+    }
+    let policy = |given: Option<&[u16]>| given.map_or(Policy::Empty, |given| referrer::named(&units::utf8(given)));
+    name::is(local, b"referrerpolicy") && policy(old) != policy(new)
+}
+
 /// An attribute of no namespace changed.
 #[unconfined]
-pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u16]) -> Completion<()> {
+pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u16], old: Option<&[u16]>, new: Option<&[u16]>) -> Completion<()> {
     // The parser gives an element its attributes before it is anywhere: `appeared` and `connected` read them.
     if agent.host.page.scripting.by_parser {
         return Ok(());
     }
-    if is_html(agent, element, b"img") {
-        for one in [b"src".as_slice(), b"srcset", b"sizes", b"crossorigin"] {
-            if name::is(local, one) {
-                return update_image(agent, element);
-            }
-        }
+    if is_html(agent, element, b"img") && is_relevant(local, old, new) {
+        return update_image(agent, element, false);
     }
     if is_html(agent, element, b"link") {
         if name::is(local, b"disabled") && done!(agent, attribute(agent, element, b"disabled")).is_none() {
@@ -411,57 +572,43 @@ pub fn attribute_changed(agent: &mut Agent<Window>, element: NodeId, local: &[u1
         return update_style(agent, element);
     }
     if is_html(agent, element, b"source") {
-        return update_picture(agent, element);
-    }
-    Ok(())
-}
-
-/// A `source` element changed: the images of its `picture` are updated.
-#[unconfined]
-fn update_picture(agent: &mut Agent<Window>, source: NodeId) -> Completion<()> {
-    let Some(parent) = done!(agent, agent.host.nodes.dom.node(source).map(|node| node.parent)) else { return Ok(()) };
-    if !is_html(agent, parent, b"picture") {
-        return Ok(());
-    }
-    let children = done!(agent, agent.host.nodes.dom.children(parent)).clone();
-    for &child in &children {
-        if is_html(agent, child, b"img") {
-            update_image(agent, child)?;
+        for one in [b"srcset".as_slice(), b"sizes", b"media", b"type", b"width", b"height"] {
+            if name::is(local, one) {
+                if let Some(picture) = picture_of(agent, element) {
+                    return update_picture(agent, picture, Some(element));
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// The moving steps of an element (§2.1.4): a style sheet's place is another, and the images of a `picture` choose again once it has
-/// another `source` or image (§4.8.4.3.7, "relevant mutations"). `from` is where the moved tree was, for its root.
+/// Updates the images of a `picture` element: those after `source`, or all.
+#[unconfined]
+fn update_picture(agent: &mut Agent<Window>, picture: NodeId, source: Option<NodeId>) -> Completion<()> {
+    let children = done!(agent, agent.host.nodes.dom.children(picture)).clone();
+    let mut counts = source.is_none();
+    for &child in &children {
+        if counts && is_html(agent, child, b"img") {
+            update_image(agent, child, false)?;
+        }
+        counts = counts || Some(child) == source;
+    }
+    Ok(())
+}
+
+/// The moving steps of an element (§2.1.4): a style sheet's place is another, and an image or a `source` that left a `picture` counts for
+/// it no more. `from` is where the moved tree was, for its root.
 #[unconfined]
 pub fn moved(agent: &mut Agent<Window>, element: NodeId, from: Option<NodeId>) -> Completion<()> {
     if is_html(agent, element, b"link") || is_html(agent, element, b"style") {
         agent.host.page.styles.order_has_changed();
         return Ok(());
     }
-    let is_source = is_html(agent, element, b"source");
-    if !is_source && !is_html(agent, element, b"img") {
-        return Ok(());
+    match from {
+        Some(from) => left(agent, element, from),
+        None => Ok(()),
     }
-    let Some(from) = from else { return Ok(()) };
-    let to = done!(agent, agent.host.nodes.dom.node(element).map(|node| node.parent));
-    for parent in [Some(from), to] {
-        let Some(parent) = parent else { continue };
-        if !is_html(agent, parent, b"picture") {
-            continue;
-        }
-        if !is_source {
-            return update_image(agent, element);
-        }
-        let children = done!(agent, agent.host.nodes.dom.children(parent)).clone();
-        for &child in &children {
-            if is_html(agent, child, b"img") {
-                update_image(agent, child)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The mode and credentials mode of "create a potential-CORS request" (§2.5.1) for an element.
@@ -541,15 +688,22 @@ fn begin(agent: &mut Agent<Window>, element: NodeId, purpose: Purpose) -> Comple
     if purpose == Purpose::Sheet {
         block_rendering(agent, element, blocks_scripts)?;
     }
-    let number = agent.host.page.resources.number(element);
-    agent.host.page.resources.loads.insert(number, Load { element, object, purpose, blocks_scripts, imports: 0 });
+    let number = agent.host.page.resources.number();
+    agent.host.page.resources.latest.insert(element, number);
+    agent.host.page.resources.loads.insert(number, Load { element, object, purpose, blocks_scripts, asked: None, imports: 0 });
     Ok(number)
 }
 
 /// Ends a load that has no response: a task fires its event.
 #[unconfined]
 fn end_later(agent: &mut Agent<Window>, number: u64, outcome: Outcome) -> Completion<()> {
-    agent.host.page.resources.due.push_back((number, outcome));
+    queue_due(agent, Due::End(number, outcome))
+}
+
+/// Queues a task for an element.
+#[unconfined]
+fn queue_due(agent: &mut Agent<Window>, due: Due) -> Completion<()> {
+    agent.host.page.resources.due.push_back(due);
     let now = agent.host.elapsed()?;
     agent.host.queue(ELEMENT_TASK, now);
     Ok(())
@@ -557,21 +711,76 @@ fn end_later(agent: &mut Agent<Window>, number: u64, outcome: Outcome) -> Comple
 
 // ---- Images
 
-/// "Update the image data" (§4.8.4.3.5): the rest of its steps wait for the script that runs, as a microtask, and only the
-/// last update counts.
+/// "Update the image data" (§4.8.4.3.5), for the images of a document that has a window: another's wait until it has one, which their
+/// adoption brings. One in the list of available images is shown at once, and else the rest waits for the script that runs, as a
+/// microtask, and only the last update counts. Where it `omits` events it fires none for the URL that the element shows already.
 #[unconfined]
-fn update_image(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+fn update_image(agent: &mut Agent<Window>, element: NodeId, omits: bool) -> Completion<()> {
     if !done!(agent, in_page(agent, element)) {
         return Ok(());
     }
     let object = nodes::object(agent, element)?;
-    let number = agent.host.page.resources.number(element);
-    let asked = sources::here(agent);
-    agent.host.page.resources.updates.insert(number, (object, asked));
-    if let Some(image) = agent.host.page.resources.images.get_mut(&element) {
-        image.complete = false;
+    let number = agent.host.page.resources.number();
+    let images = agent.host.page.resources.images_of(element);
+    images.update = number;
+    let previous = images.current.url.clone();
+    let source = done!(agent, attribute(agent, element, b"src")).unwrap_or(Vec::new());
+    if source.len() > 0 && !done!(agent, uses_image_set(&agent.host.nodes.dom, element)) {
+        let base = base_url(agent, element)?;
+        agent.host.page.resources.images_of(element).last_source = Some(source.clone());
+        if let Ok(target) = url::parse(&units::utf8(&source), Some(&base)) {
+            let key = done!(agent, key_of(agent, element, &target));
+            if let Some(picture) = agent.host.page.view.pictures.find(&key) {
+                // It is held before what the element shows lets go of it, which may be the same.
+                agent.host.page.view.pictures.hold(picture);
+                let mut image = Image::new(Vec::new(), ONE);
+                image.state = State::Complete;
+                image.picture = Some(picture);
+                replace_images(agent, element, image);
+                let url = units::units(&key.url);
+                let fires = !omits || previous != url;
+                return queue_due(agent, Due::Says { object, url, outcome: Outcome::Loaded, fires });
+            }
+        }
     }
+    let asked = sources::here(agent);
+    agent.host.page.resources.updates.insert(number, Update { object, asked, previous, omits });
     queue_function(agent, UPDATE_IMAGE, &[Value::Number(from_u64(number))])
+}
+
+/// The name that the list of available images has for what an `img` element asks for.
+fn key_of(agent: &Agent<Window>, element: NodeId, target: &Url) -> Result<Key, Exception> {
+    Ok(Key { url: target.serialize(true), setting: script::cors_setting(attribute(agent, element, b"crossorigin")?.as_deref()) })
+}
+
+/// "Abort the image request" (§4.8.4.3.5): its load ends without an event, and it lets go of its picture.
+#[unconfined]
+fn abort(agent: &mut Agent<Window>, image: &Image) {
+    if let Some(number) = image.load {
+        if let Some(load) = agent.host.page.resources.loads.remove(&number) {
+            if let Some(fetch) = load.asked.and_then(|asked| asked.fetch) {
+                net::terminate(agent, fetch);
+            }
+        }
+        agent.host.page.resources.decodes.retain(|job| job.number != number);
+    }
+    if let Some(picture) = image.picture {
+        agent.host.page.view.pictures.release(picture);
+    }
+}
+
+/// Aborts both requests of an `img` element, whose current one is `image` from now on.
+#[unconfined]
+fn replace_images(agent: &mut Agent<Window>, element: NodeId, image: Image) {
+    let images = agent.host.page.resources.images_of(element);
+    let current = std::mem::replace(&mut images.current, image);
+    let pending = images.pending.take();
+    abort(agent, &current);
+    if let Some(pending) = pending {
+        abort(agent, &pending);
+    }
+    agent.host.page.make_room();
+    agent.host.page.view.changed();
 }
 
 /// The image source of an `img` element (§4.8.4.3.6 "update the source set"): the first `source` element of its `picture`
@@ -602,7 +811,10 @@ fn source_of(agent: &Agent<Window>, element: NodeId) -> Result<Option<srcset::Ch
                         continue;
                     }
                 }
-                let sizes = attribute(agent, child, b"sizes")?.unwrap_or(Vec::new());
+                let sizes = match attribute(agent, child, b"sizes")? {
+                    Some(sizes) => sizes,
+                    None => attribute(agent, element, b"sizes")?.unwrap_or(Vec::new()),
+                };
                 return Ok(srcset::select(&set, None, &sizes, &env));
             }
         }
@@ -613,39 +825,202 @@ fn source_of(agent: &Agent<Window>, element: NodeId) -> Result<Option<srcset::Ch
     Ok(srcset::select(&set, src.as_deref(), &sizes, &env))
 }
 
-/// The microtask of an image's update.
+/// The microtask of an image's update: the rest of "update the image data".
 #[unconfined]
 pub fn run_update(agent: &mut Agent<Window>, update: u64) -> Completion<()> {
-    let Some((object, asked)) = agent.host.page.resources.updates.remove(&update) else { return Ok(()) };
-    let Some(element) = nodes::node_of(agent, object) else { return Err(Abrupt::Defect) };
-    if !agent.host.page.resources.counts(element, update) {
-        return load_if_done(agent);
+    let Some(given) = agent.host.page.resources.updates.remove(&update) else { return Ok(()) };
+    let Some(element) = nodes::node_of(agent, given.object) else { return Err(Abrupt::Defect) };
+    if agent.host.page.resources.images_of(element).update == update {
+        update_now(agent, element, given)?;
     }
-    let Some(chosen) = done!(agent, source_of(agent, element)) else {
-        agent.host.page.resources.images.remove(&element);
-        // An element that asks for an image and names none has failed (step 9).
-        if done!(agent, attribute(agent, element, b"src")).is_some() {
-            let number = begin(agent, element, Purpose::Image)?;
-            return end_later(agent, number, Outcome::Failed);
-        }
-        return load_if_done(agent);
+    load_if_done(agent)
+}
+
+#[unconfined]
+fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Completion<()> {
+    let object = given.object;
+    let chosen = done!(agent, source_of(agent, element));
+    agent.host.page.resources.images_of(element).last_source = chosen.as_ref().map(|chosen| chosen.url.clone());
+    let Some(chosen) = chosen else {
+        let mut image = Image::new(given.previous.clone(), ONE);
+        image.state = State::Broken;
+        replace_images(agent, element, image);
+        return queue_due(agent, Due::Empty { object, fires: !given.omits || given.previous.len() > 0 });
     };
     let base = base_url(agent, element)?;
-    let parsed = url::parse(&units::utf8(&chosen.url), Some(&base));
-    let shown = match &parsed {
-        Ok(target) => units::units(&target.serialize(true)),
-        Err(_) => chosen.url.clone(),
+    let Ok(target) = url::parse(&units::utf8(&chosen.url), Some(&base)) else {
+        let mut image = Image::new(given.previous.clone(), chosen.density);
+        image.state = State::Broken;
+        replace_images(agent, element, image);
+        let fires = !given.omits || given.previous != chosen.url;
+        return queue_due(agent, Due::Says { object, url: chosen.url, outcome: Outcome::Failed, fires });
     };
-    agent.host.page.resources.images.insert(element, Image { url: shown, density: chosen.density, size: None, complete: false, readable: false });
-    let number = begin(agent, element, Purpose::Image)?;
-    match parsed {
-        Ok(target) => {
-            let mut request = done!(agent, request_of(agent, element, target, Destination::Image));
-            request.from_image_set = done!(agent, uses_image_set(&agent.host.nodes.dom, element));
-            net::begin_at(agent, request, Goal::Element { number }, asked)
+    let key = done!(agent, key_of(agent, element, &target));
+    let url = units::units(&key.url);
+    let images = agent.host.page.resources.images_of(element);
+    if let Some(pending) = &mut images.pending {
+        if pending.url == url {
+            pending.density = chosen.density;
+            return Ok(());
         }
-        Err(_) => end_later(agent, number, Outcome::Failed),
     }
+    let is_pending = images.current.is_shown();
+    let before = images.pending.take();
+    if let Some(before) = before {
+        abort(agent, &before);
+    }
+    let fires = !given.omits || given.previous != url;
+    let image = Image::new(url, chosen.density);
+    let asked = Asked { key, fetch: None, fires, readable: false, environment: None };
+    fetch_image(agent, element, image, is_pending, asked, target, given.asked)
+}
+
+/// Gives an `img` element another request, its pending or its current one, and fetches its image.
+#[unconfined]
+fn fetch_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pending: bool, asked: Asked, target: Url, place: Option<Shown>) -> Completion<()> {
+    let mut request = done!(agent, request_of(agent, element, target, Destination::Image));
+    request.from_image_set = done!(agent, uses_image_set(&agent.host.nodes.dom, element));
+    let mut asked = asked;
+    asked.fetch = Some(agent.host.page.net.next_number());
+    let number = load_image(agent, element, image, is_pending, asked)?;
+    net::begin_at(agent, request, Goal::Element { number }, place)
+}
+
+/// Gives an `img` element another request with a load, whose number it gives.
+#[unconfined]
+fn load_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pending: bool, asked: Asked) -> Completion<u64> {
+    let object = nodes::object(agent, element)?;
+    let resources = &mut agent.host.page.resources;
+    let number = resources.number();
+    resources.loads.insert(number, Load { element, object, purpose: Purpose::Image, blocks_scripts: false, asked: Some(asked), imports: 0 });
+    let mut image = image;
+    image.load = Some(number);
+    if is_pending {
+        resources.images_of(element).pending = Some(image);
+    } else {
+        let before = std::mem::replace(&mut resources.images_of(element).current, image);
+        abort(agent, &before);
+        agent.host.page.make_room();
+        agent.host.page.view.changed();
+    }
+    Ok(number)
+}
+
+/// The viewport has another size: the images that choose among sources choose again (§4.8.4.3.13, "react to changes in the environment").
+#[unconfined]
+pub fn environment_changed(agent: &mut Agent<Window>) -> Completion<()> {
+    let mut elements: Vec<NodeId> = Vec::new();
+    for (&element, images) in &agent.host.page.resources.images {
+        if images.pending.is_none() {
+            elements.push(element);
+        }
+    }
+    elements.sort();
+    for &element in &elements {
+        if is_html(agent, element, b"img") && done!(agent, in_page(agent, element)) && done!(agent, uses_image_set(&agent.host.nodes.dom, element)) {
+            choose_again(agent, element)?;
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn choose_again(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
+    let Some(chosen) = done!(agent, source_of(agent, element)) else { return Ok(()) };
+    let images = agent.host.page.resources.images_of(element);
+    let update = images.update;
+    // One whose update still waits for its microtask chooses there.
+    if agent.host.page.resources.updates.contains_key(&update) {
+        return Ok(());
+    }
+    let images = agent.host.page.resources.images_of(element);
+    if images.last_source.as_ref() == Some(&chosen.url) && images.current.density == chosen.density {
+        return Ok(());
+    }
+    let base = base_url(agent, element)?;
+    let Ok(target) = url::parse(&units::utf8(&chosen.url), Some(&base)) else { return Ok(()) };
+    let key = done!(agent, key_of(agent, element, &target));
+    let image = Image::new(units::units(&key.url), chosen.density);
+    let found = agent.host.page.view.pictures.find(&key);
+    let asked = Asked { key, fetch: None, fires: true, readable: false, environment: Some((chosen.url, update)) };
+    let Some(picture) = found else {
+        let place = sources::here(agent);
+        return fetch_image(agent, element, image, true, asked, target, place);
+    };
+    agent.host.page.view.pictures.hold(picture);
+    let mut image = image;
+    image.picture = Some(picture);
+    let number = load_image(agent, element, image, true, asked)?;
+    end_later(agent, number, Outcome::Loaded)
+}
+
+/// The end of an image's load: a pending request becomes the current one, and the event fires in the same task.
+#[unconfined]
+fn image_ended(agent: &mut Agent<Window>, number: u64, load: &Load, outcome: Outcome, budget: u32) -> Completion<()> {
+    let (element, Some(asked)) = (load.element, &load.asked) else { return Err(Abrupt::Defect) };
+    let images = agent.host.page.resources.images_of(element);
+    let is_pending = matches!(&images.pending, Some(pending) if pending.load == Some(number));
+    if is_pending {
+        let Some(pending) = images.pending.take() else { return Err(Abrupt::Defect) };
+        if outcome == Outcome::Failed && asked.environment.is_some() {
+            abort(agent, &pending);
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut images.current, pending);
+        abort(agent, &before);
+    }
+    let images = agent.host.page.resources.images_of(element);
+    images.current.load = None;
+    match outcome {
+        Outcome::Loaded => {
+            images.current.state = State::Complete;
+            if let Some((source, update)) = &asked.environment {
+                if images.update == *update {
+                    images.last_source = Some(source.clone());
+                }
+            }
+            if let Some(picture) = images.current.picture {
+                agent.host.page.view.pictures.list(asked.key.clone(), picture);
+            }
+        }
+        Outcome::Failed => {
+            images.current.state = State::Broken;
+            if let Some(picture) = images.current.picture.take() {
+                agent.host.page.view.pictures.release(picture);
+            }
+        }
+    }
+    agent.host.page.make_room();
+    agent.host.page.view.changed();
+    if asked.fires { fire_outcome(agent, load.object, element, outcome, budget) } else { Ok(()) }
+}
+
+/// Fires `load` or `error` at an element, whose object lives until then.
+#[unconfined]
+fn fire_outcome(agent: &mut Agent<Window>, object: Value, element: NodeId, outcome: Outcome, budget: u32) -> Completion<()> {
+    agent.roots.push(object);
+    let event: &[u8] = if outcome == Outcome::Loaded { b"load" } else { b"error" };
+    let fired = fire(agent, Target::Node(element), None, event, I_EVENT, (false, false), &[], budget);
+    agent.roots.pop();
+    fired?;
+    Ok(())
+}
+
+/// The picture that an `img` element shows, with its request.
+pub fn shown_picture(host: &Window, element: NodeId) -> Option<(&Image, &Picture)> {
+    let image = &host.page.resources.images.get(&element)?.current;
+    if !image.is_shown() {
+        return None;
+    }
+    Some((image, host.page.view.pictures.get(image.picture?)?))
+}
+
+/// An `img` element's natural width and height in CSS pixels (§4.8.4.3, "density-corrected natural width and height"), zero while it shows
+/// no image.
+pub fn natural_size(host: &Window, element: NodeId) -> (u32, u32) {
+    let Some((image, picture)) = shown_picture(host, element) else { return (0, 0) };
+    let Some((width, height)) = picture.size() else { return (0, 0) };
+    (over(width, image.density), over(height, image.density))
 }
 
 /// Whether an `img` element uses `srcset` or `picture` (§4.8.4.3).
@@ -659,14 +1034,15 @@ fn uses_image_set(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
     }
 }
 
-/// The `complete` attribute (§4.8.4.4): whether the element asks for no image, or its image has come or failed.
+/// The `complete` attribute (§4.8.4.4): whether the element asks for no image, or its image has come or failed and no other is to come.
 pub fn is_complete(agent: &Agent<Window>, element: NodeId) -> Result<bool, Exception> {
-    let resources = &agent.host.page.resources;
-    if let Some(number) = resources.latest.get(&element) {
-        return Ok(!resources.updates.contains_key(number) && !resources.loads.contains_key(number));
+    if attribute(agent, element, b"srcset")?.is_none() && attribute(agent, element, b"src")?.unwrap_or(Vec::new()).len() == 0 {
+        return Ok(true);
     }
-    let src = attribute(agent, element, b"src")?;
-    Ok(src.unwrap_or(Vec::new()).len() == 0 && attribute(agent, element, b"srcset")?.is_none())
+    Ok(match agent.host.page.resources.images.get(&element) {
+        Some(images) => images.pending.is_none() && images.current.state != State::Unavailable,
+        None => false,
+    })
 }
 
 /// The text that a dimension attribute's setter writes (§2.6.1): 0 for a number that is no `unsigned long` an attribute holds.
@@ -730,20 +1106,30 @@ fn is_svg_file(response: &Response) -> bool {
     }
 }
 
-/// The answer to a `Decode`: the image's width and height, or None if it does not decode.
+/// The answer to a `Decode`: the picture, or None if it does not decode.
 #[unconfined]
-pub fn decoded(agent: &mut Agent<Window>, number: u64, size: Option<(u32, u32)>) -> Completion<()> {
-    let element = match agent.host.page.resources.loads.get(&number) {
-        Some(load) => load.element,
-        None => return Ok(()),
-    };
-    let counts = agent.host.page.resources.counts(element, number);
-    if let Some(image) = agent.host.page.resources.images.get_mut(&element) {
-        if counts {
-            image.size = size;
+pub fn decoded(agent: &mut Agent<Window>, number: u64, picture: Option<Picture>) -> Completion<()> {
+    if let Some(url) = agent.host.page.resources.style_images.remove(&number) {
+        if let (Some(picture), Ok(target)) = (picture, url::parse(&url, None)) {
+            // A style's picture is only painted.
+            agent.host.page.view.pictures.add(number, picture, false);
+            agent.host.page.view.pictures.style(target.serialize(false), number);
+            agent.host.page.view.changed();
         }
+        return Ok(());
     }
-    end_later(agent, number, if size.is_some() { Outcome::Loaded } else { Outcome::Failed })
+    let (element, readable) = match agent.host.page.resources.loads.get(&number) {
+        Some(Load { element, asked: Some(asked), .. }) => (*element, asked.readable),
+        _ => return Ok(()),
+    };
+    let Some(picture) = picture else { return end_later(agent, number, Outcome::Failed) };
+    agent.host.page.view.pictures.add(number, picture, readable);
+    let images = agent.host.page.resources.images_of(element);
+    match &mut images.pending {
+        Some(pending) if pending.load == Some(number) => pending.picture = Some(number),
+        _ => images.current.picture = Some(number),
+    }
+    end_later(agent, number, Outcome::Loaded)
 }
 
 // ---- Style sheets
@@ -1138,7 +1524,7 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
         Some(load) => (load.element, load.purpose),
         None => return Err(Abrupt::Defect),
     };
-    if !agent.host.page.resources.counts(element, number) {
+    if purpose != Purpose::Image && !agent.host.page.resources.counts(element, number) {
         return finish(agent, number, Outcome::Failed, budget);
     }
     let empty: Vec<u8> = Vec::new();
@@ -1149,8 +1535,8 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
             let kind = if response.is_error() { None } else if is_svg_file(response) { Some(SVG) } else { image_type(bytes) };
             match kind {
                 Some(mime) => {
-                    if let Some(image) = agent.host.page.resources.images.get_mut(&element) {
-                        image.readable = response.kind != Kind::Opaque;
+                    if let Some(Load { asked: Some(asked), .. }) = agent.host.page.resources.loads.get_mut(&number) {
+                        asked.readable = response.kind != Kind::Opaque;
                     }
                     let fragment = response.url_list.last().and_then(|url| url.fragment.clone());
                     agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment });
@@ -1188,26 +1574,35 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
 /// The steps of an `ELEMENT_TASK`.
 #[unconfined]
 pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
-    let Some((number, outcome)) = agent.host.page.resources.due.pop_front() else { return Err(Abrupt::Defect) };
-    finish(agent, number, outcome, budget)
+    let Some(due) = agent.host.page.resources.due.pop_front() else { return Err(Abrupt::Defect) };
+    let (object, url, outcome, fires) = match due {
+        Due::End(number, outcome) => return finish(agent, number, outcome, budget),
+        Due::Says { object, url, outcome, fires } => (object, url, outcome, fires),
+        Due::Empty { object, fires } => {
+            let Some(element) = nodes::node_of(agent, object) else { return Err(Abrupt::Defect) };
+            let asks = done!(agent, attribute(agent, element, b"src")).is_some() || done!(agent, uses_image_set(&agent.host.nodes.dom, element));
+            (object, Vec::new(), Outcome::Failed, fires && asks)
+        }
+    };
+    let Some(element) = nodes::node_of(agent, object) else { return Err(Abrupt::Defect) };
+    agent.host.page.resources.images_of(element).current.url = url;
+    if fires {
+        fire_outcome(agent, object, element, outcome, budget)?;
+    }
+    load_if_done(agent)
 }
 
-/// Ends a load: its element's event fires if the load still counts, and what waited for it goes on.
+/// Ends a load, unless it was aborted: its element's event fires if the load still counts, and what waited for it goes on.
 #[unconfined]
 fn finish(agent: &mut Agent<Window>, number: u64, outcome: Outcome, budget: u32) -> Completion<()> {
-    let Some(load) = agent.host.page.resources.loads.remove(&number) else { return Err(Abrupt::Defect) };
+    let Some(load) = agent.host.page.resources.loads.remove(&number) else { return Ok(()) };
+    if load.purpose == Purpose::Image {
+        image_ended(agent, number, &load, outcome, budget)?;
+        return load_if_done(agent);
+    }
     agent.host.page.resources.unblock_rendering(load.element);
     if agent.host.page.resources.counts(load.element, number) {
-        if load.purpose == Purpose::Image {
-            if let Some(image) = agent.host.page.resources.images.get_mut(&load.element) {
-                image.complete = true;
-            }
-        }
-        agent.roots.push(load.object);
-        let event: &[u8] = if outcome == Outcome::Loaded { b"load" } else { b"error" };
-        let fired = fire(agent, Target::Node(load.element), None, event, I_EVENT, (false, false), &[], budget);
-        agent.roots.pop();
-        fired?;
+        fire_outcome(agent, load.object, load.element, outcome, budget)?;
     }
     if load.blocks_scripts {
         // The parser, or the scripts after it, may have waited for the sheet.

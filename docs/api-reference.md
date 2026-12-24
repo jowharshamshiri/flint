@@ -164,13 +164,13 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the sta
 | Steps of one task | 10,000,000 | Stops the task, and says so in the console; ends the page if a command waits for it |
 | Nested calls | 1024 | The script gets a RangeError |
 | Pending timers | 256 | The script gets a QuotaExceededError |
-| Requests of a document | 512 | The request fails, and the console says so |
+| Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512 | The request fails, and the console says so |
 | Requests at once | 8, or `maxParallelRequests` | The request waits |
 | A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT`. A resource fails |
 | All resources of a document, decoded, with the pixels of pictures | 64 MiB | The resource fails, and the console says so |
 | Headers of a response | 64 KiB | As for a resource |
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
-| Memory cache | 16 MiB | Older entries go |
+| Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |
 | `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all | The script gets a QuotaExceededError |
 | Cookies | 300, of 4096 bytes each | The cookie is not kept, and the console says so |
 | Redirects of a navigation | 10 | `NETWORK_ERROR` |

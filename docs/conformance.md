@@ -1000,7 +1000,8 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
 | `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
-| `image-formats` | §5: libpng, libjpeg-turbo | A case that waits for GIF images to load |
+| `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and the seven subtests of `update-the-source-set.html` whose `source` names the type `image/gif` |
+| `contradicts-frozen-standard` | §3 D09 | `/html/semantics/embedded-content/the-img-element/remove-attribute-src.html`, which expects `currentSrc` to be empty as soon as the `src` attribute is removed: the HTML Standard empties it in a task, "Change the current request's current URL to the empty string" |
 | `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
 | `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
 | `ancestor-origins` | F07: APIs outside profile absent | `Location.ancestorOrigins` |

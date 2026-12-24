@@ -1,6 +1,7 @@
-"""SVG files that `img` elements show, and when a page's fonts and pictures are there, through `flint run` (docs/specification.md F11).
+"""What `img` elements show, SVG files among it, and when a page's fonts and pictures are there, through `flint run`
+(docs/specification.md F11, HTML §4.8.4.3).
 
-    images_test.py FLINT
+    images_test.py FLINT [PART...]
 
 Colors are read from the screenshot's pixels. The pages are served by this driver on loopback. FLINT is the launcher of a
 flint_runtime folder.
@@ -51,10 +52,10 @@ FILES = {
 }
 
 
-def png(color):
-    """A PNG file of one pixel."""
+def png(color, side=1):
+    """A PNG file of one color, so many pixels wide and high."""
     out = b"\x89PNG\r\n\x1a\n"
-    for kind, data in [(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(b"\0" + bytes(color))), (b"IEND", b"")]:
+    for kind, data in [(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress((b"\0" + bytes(color) * side) * side)), (b"IEND", b"")]:
         out += struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     return out
 
@@ -82,6 +83,13 @@ FILES["/zero"] = ("text/html", "<!doctype html><style>img { display: block }</st
 # A sheet that blocks rendering comes late: until then the page has no style that a transition goes from.
 FILES["/blocked"] = ("text/html", "<!doctype html><link rel=stylesheet href=late.css><p>x</p>")
 FILES["/late.css"] = ("text/css", "p { color: green; transition: 100s step-end }")
+FILES["/green.png"], FILES["/red.png"], FILES["/late-red.png"] = [("image/png", png(color, 40)) for color in (GREEN, RED, RED)]
+FILES["/shown"] = ("text/html", """<!doctype html><style>body { margin: 0 } img { position: absolute; left: 0 }</style>
+<picture><source srcset="green.png 2x"><img id=a style="top: 0"></picture><img id=b src=green.png style="top: 40px">
+<img id=c src=green.png style="top: 100px; width: 200px; height: 100px; border: 5px solid; transform: scale(0.5)">""")
+FILES["/choosing"] = ("text/html", """<!doctype html><style>body { margin: 0 }</style><picture><source media="(max-width: 200px)" srcset=red.png>
+<img src=green.png style="display: block"></picture>""")
+FILES["/chooses"] = ("text/html", """<!doctype html><iframe src=choosing style="width: 300px; height: 100px"></iframe>""")
 ASKED = []
 EARLY = threading.Event()
 HELD = threading.Event()
@@ -138,6 +146,29 @@ def pixels(png):
     return rows
 
 
+def files(flint, origin):
+    """SVG files as `img` elements show them."""
+    flint.ask("navigate", url=origin + "/")
+    rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+    for x, y, color, what in [
+        (39, 19, GREEN, "a file is drawn at its natural size"), (41, 10, WHITE, "and no further"),
+        (79, 59, GREEN, "one with a natural size and no view box is scaled whole"),
+        (50, 120, WHITE, "object-fit keeps a view box's ratio"), (50, 150, BLUE, "within its box"),
+        (10, 210, GREEN, "the URL's fragment is the file's :target"), (10, 230, RED, "and another gives another picture"),
+        (5, 250, BLUE, "an element that is used is drawn where it is"), (25, 250, BLUE, "and where it is used"),
+        (15, 250, WHITE, "and not between"), (10, 270, GREEN, "a file's script does not run"),
+        (99, 349, BLUE, "a width follows from the height and the ratio"), (101, 325, WHITE, "and no more"),
+        (210, 10, BLUE, "a file's shapes are over the background of its root"), (239, 19, GREEN, "which covers the picture, in its own color"), (241, 10, WHITE, "and no more"),
+        (300, 18, BLUE, "a picture 100 by 12.5 px is as wide as its box wherever that begins"), (399, 18, BLUE, "on both sides"),
+        (350, 12, BLUE, "and has no gap to the next"), (350, 13, BLUE, "below"), (350, 25, WHITE, "and ends with it"),
+        (19, 409, GREEN, "a 2x source has half its natural size"), (21, 405, WHITE, "in each direction"),
+    ]:
+        check(tuple(rows[y][x * 4:x * 4 + 3]) == color, what, (x, y, tuple(rows[y][x * 4:x * 4 + 4])))
+    check("/asked.png" not in ASKED, "nothing that a file names is fetched", ASKED)
+    failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
+    check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
+
+
 def late(flint, origin):
     """The answer to navigate comes with the fonts and pictures that the page's styles use."""
     flint.ask("navigate", url=origin + "/late")
@@ -188,6 +219,35 @@ def blocked(flint, origin):
     check(seen == "rgb(0, 128, 0)", "no transition goes from what a page is before its sheets are there", seen)
 
 
+def shown(flint, origin):
+    """An image is drawn and measured by the source that its element has chosen, and stays until the one after it has come."""
+    flint.ask("navigate", url=origin + "/shown")
+    drawn = lambda: pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+    color = lambda rows, x, y: tuple(rows[y][x * 4:x * 4 + 3])
+    rows = drawn()
+    check((color(rows, 19, 19), color(rows, 21, 10)) == (GREEN, WHITE), "a picture's 2x source has half its natural size", color(rows, 21, 10))
+    sizes = flint.ask("evaluate", source="() => [a.width, b.width, c.width, c.height, c.naturalWidth]", args=[]).get("value")
+    check(sizes == [20, 40, 200, 100, 40], "width and height are of the content box, without its transform", sizes)
+    seen = flint.ask("evaluate", source="""async () => { b.src = 'late-red.png'; await null; const before = [b.complete, b.naturalWidth, b.currentSrc.endsWith('green.png')];
+        window.came = new Promise(r => { b.onload = r }); return before; }""", args=[]).get("value")
+    check(seen == [False, 40, True], "an image stays the element's until the one after it has come", seen)
+    check(color(drawn(), 30, 60) == GREEN, "and is drawn until then")
+    flint.ask("evaluate", source="async () => { await came }", args=[])
+    check(color(drawn(), 30, 60) == RED, "when the other takes its place")
+    before = ASKED.count("/green.png")
+    seen = flint.ask("evaluate", source="() => { const i = new Image; i.src = 'green.png'; return [i.complete, i.naturalWidth]; }", args=[]).get("value")
+    time.sleep(0.2)
+    check(seen == [True, 40] and ASKED.count("/green.png") == before, "one that the document had is there at once, and is not asked for again", (seen, ASKED))
+
+
+def chooses(flint, origin):
+    """The images of a frame choose among their sources again when it has another size."""
+    flint.ask("navigate", url=origin + "/chooses")
+    seen = flint.ask("evaluate", source="""async () => { const f = document.querySelector('iframe'), i = f.contentDocument.querySelector('img'), out = [i.currentSrc];
+        const came = new Promise(r => { i.onload = r }); f.style.width = '150px'; await came; out.push(i.currentSrc); return out.map(u => u.split('/').pop()); }""", args=[]).get("value")
+    check(seen == ["green.png", "red.png"], "another size of the viewport has an image choose again", seen)
+
+
 def held(folder, origin):
     """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
     flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
@@ -200,7 +260,11 @@ def held(folder, origin):
     flint.close()
 
 
+PARTS = [files, late, early, instead, zero, blocked, shown, chooses]
+
+
 def main():
+    wanted = sys.argv[2:]
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     fonts = os.path.join(os.path.dirname(launcher_of(sys.argv[1])), "resources", "fonts")
@@ -209,32 +273,13 @@ def main():
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        flint.ask("navigate", url=origin + "/")
-        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
-        for x, y, color, what in [
-            (39, 19, GREEN, "a file is drawn at its natural size"), (41, 10, WHITE, "and no further"),
-            (79, 59, GREEN, "one with a natural size and no view box is scaled whole"),
-            (50, 120, WHITE, "object-fit keeps a view box's ratio"), (50, 150, BLUE, "within its box"),
-            (10, 210, GREEN, "the URL's fragment is the file's :target"), (10, 230, RED, "and another gives another picture"),
-            (5, 250, BLUE, "an element that is used is drawn where it is"), (25, 250, BLUE, "and where it is used"),
-            (15, 250, WHITE, "and not between"), (10, 270, GREEN, "a file's script does not run"),
-            (99, 349, BLUE, "a width follows from the height and the ratio"), (101, 325, WHITE, "and no more"),
-            (210, 10, BLUE, "a file's shapes are over the background of its root"), (239, 19, GREEN, "which covers the picture, in its own color"), (241, 10, WHITE, "and no more"),
-            (300, 18, BLUE, "a picture 100 by 12.5 px is as wide as its box wherever that begins"), (399, 18, BLUE, "on both sides"),
-            (350, 12, BLUE, "and has no gap to the next"), (350, 13, BLUE, "below"), (350, 25, WHITE, "and ends with it"),
-            (19, 409, GREEN, "a 2x source has half its natural size"), (21, 405, WHITE, "in each direction"),
-        ]:
-            check(tuple(rows[y][x * 4:x * 4 + 3]) == color, what, (x, y, tuple(rows[y][x * 4:x * 4 + 4])))
-        check("/asked.png" not in ASKED, "nothing that a file names is fetched", ASKED)
-        failed = flint.ask("evaluate", source="() => failed.sort()", args=[])
-        check(failed == {"value": ["broken.svg", "other.svg", "typeless.svg"]}, "what is no SVG file fails", failed)
-        late(flint, origin)
-        early(flint, origin)
-        instead(flint, origin)
-        zero(flint, origin)
-        blocked(flint, origin)
+        for part in PARTS:
+            if not wanted or part.__name__ in wanted:
+                ASKED.clear()
+                part(flint, origin)
         flint.close()
-        held(folder, origin)
+        if not wanted or "held" in wanted:
+            held(folder, origin)
     server.shutdown()
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0

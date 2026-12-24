@@ -1,0 +1,194 @@
+//! The decoded pictures of a document, each by the number of the load that brought it, and its list of available images (HTML
+//! §4.8.4.3.3): an `img` element that asks for a URL which the list has shows it at once.
+//!
+//! A picture stays while something shows it, or while the list has it. What the list alone keeps is part of the session's one memory
+//! cache (docs/specification.md D13, §11), whose bytes `make_room` keeps it within: the picture that was shown longest ago goes first.
+
+use crate::drawing;
+use crate::script::CorsSetting;
+use layout::svg::Drawing;
+use paint::shade::Image;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// What an image file decodes to.
+#[derive(Clone, Drop)]
+pub enum Picture {
+    /// The pixels of a PNG or JPEG file.
+    Pixels(Image),
+    /// An SVG file, which takes so many bytes.
+    Drawing(Drawing, usize),
+}
+
+impl Picture {
+    /// Its natural width and height in image pixels; None for one that is larger than can be counted.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        match self {
+            Picture::Pixels(image) => Some((u32::try_from(image.width).ok()?, u32::try_from(image.height).ok()?)),
+            Picture::Drawing(found, _) => Some(drawing::size(found)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Picture::Pixels(image) => image.data.len(),
+            Picture::Drawing(_, bytes) => *bytes,
+        }
+    }
+}
+
+/// How the list of available images names one: its URL and the state of the `crossorigin` attribute that asked for it. The origin that the
+/// standard has beside a CORS state is the document's own, which stays the same.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Key {
+    pub url: Vec<u8>,
+    pub setting: CorsSetting,
+}
+
+#[derive(Drop)]
+struct Kept {
+    picture: Picture,
+    /// Whether script may read it: its response was CORS-same-origin.
+    readable: bool,
+    /// How many requests and styles show it.
+    holders: u32,
+    /// Its name in the list of available images, if it is there.
+    listed: Option<Key>,
+    /// When the last of them let go of it, by `Pictures::clock`.
+    since: u64,
+}
+
+#[derive(Drop)]
+pub struct Pictures {
+    kept: HashMap<u64, Kept>,
+    /// The numbers of the pictures in the list of available images, by their URLs: one for each CORS state that asked for it.
+    available: HashMap<Vec<u8>, Vec<u64>>,
+    /// The pictures of the document's styles, by their URLs without a fragment.
+    styled: HashMap<Vec<u8>, u64>,
+    /// The bytes of what nothing shows.
+    idle: usize,
+    clock: u64,
+}
+
+impl Pictures {
+    pub fn new() -> Pictures {
+        Pictures { kept: HashMap::new(), available: HashMap::new(), styled: HashMap::new(), idle: 0, clock: 0 }
+    }
+
+    /// Takes a picture that came, which its one holder shows.
+    pub fn add(&mut self, number: u64, picture: Picture, readable: bool) {
+        self.kept.insert(number, Kept { picture, readable, holders: 1, listed: None, since: 0 });
+    }
+
+    pub fn get(&self, number: u64) -> Option<&Picture> {
+        Some(&self.kept.get(&number)?.picture)
+    }
+
+    pub fn is_readable(&self, number: u64) -> bool {
+        self.kept.get(&number).map_or(false, |kept| kept.readable)
+    }
+
+    /// Another shows it.
+    pub fn hold(&mut self, number: u64) {
+        let Some(kept) = self.kept.get_mut(&number) else { return };
+        if kept.holders == 0 {
+            self.idle = self.idle.saturating_sub(kept.picture.bytes());
+        }
+        kept.holders = kept.holders.saturating_add(1);
+    }
+
+    /// One of those that show it does no longer: what nothing shows and the list does not have goes.
+    pub fn release(&mut self, number: u64) {
+        let Some(kept) = self.kept.get_mut(&number) else { return };
+        kept.holders = kept.holders.saturating_sub(1);
+        if kept.holders > 0 {
+            return;
+        }
+        if kept.listed.is_none() {
+            self.kept.remove(&number);
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
+        kept.since = self.clock;
+        self.idle = self.idle.saturating_add(kept.picture.bytes());
+    }
+
+    /// Puts a picture that is shown in the list of available images, in the place of the one that has its name there.
+    pub fn list(&mut self, key: Key, number: u64) {
+        match self.find(&key) {
+            Some(old) => if old == number { return } else { self.unlist(old) },
+            None => {}
+        }
+        let Some(kept) = self.kept.get_mut(&number) else { return };
+        kept.listed = Some(key.clone());
+        let mut numbers = self.available.remove(&key.url).unwrap_or(Vec::new());
+        numbers.push(number);
+        self.available.insert(key.url, numbers);
+    }
+
+    /// The picture that the list of available images has for this.
+    pub fn find(&self, key: &Key) -> Option<u64> {
+        for &number in self.available.get(&key.url)? {
+            if self.kept.get(&number).map_or(false, |kept| kept.listed.as_ref() == Some(key)) {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    fn unlist(&mut self, number: u64) {
+        let Some(kept) = self.kept.get_mut(&number) else { return };
+        let Some(key) = kept.listed.take() else { return };
+        let is_idle = kept.holders == 0;
+        let bytes = kept.picture.bytes();
+        if let Some(numbers) = self.available.remove(&key.url) {
+            let mut others = numbers;
+            others.retain(|&other| other != number);
+            if others.len() > 0 {
+                self.available.insert(key.url, others);
+            }
+        }
+        if is_idle {
+            self.idle = self.idle.saturating_sub(bytes);
+            self.kept.remove(&number);
+        }
+    }
+
+    /// Has a picture that came be the one of the document's styles at this URL.
+    pub fn style(&mut self, url: Vec<u8>, number: u64) {
+        if let Some(old) = self.styled.insert(url, number) {
+            self.release(old);
+        }
+    }
+
+    /// The number and the pixels of the picture that the document's styles have at this URL.
+    pub fn styled(&self, url: &[u8]) -> Option<(u64, &Image)> {
+        let number = *self.styled.get(url)?;
+        match self.get(number)? {
+            Picture::Pixels(image) => Some((number, image)),
+            Picture::Drawing(..) => None,
+        }
+    }
+
+    /// How many bytes the pictures take that nothing shows.
+    pub fn idle(&self) -> usize {
+        self.idle
+    }
+
+    /// Drops pictures that nothing shows until those left take at most `most` bytes, the one that was shown longest ago first.
+    pub fn make_room(&mut self, most: usize) {
+        for _ in 0..self.kept.len() {
+            if self.idle <= most {
+                return;
+            }
+            let mut first: Option<(u64, u64)> = None;
+            for (&number, kept) in &self.kept {
+                if kept.holders == 0 && first.map_or(true, |(since, _)| kept.since < since) {
+                    first = Some((kept.since, number));
+                }
+            }
+            let Some((_, number)) = first else { return };
+            self.unlist(number);
+        }
+    }
+}
