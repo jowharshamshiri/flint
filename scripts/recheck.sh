@@ -60,9 +60,9 @@ for program; do
   while IFS=$'\x1f' read -r repository package crate; do
     folder=$bin/${repository:+external/$repository/}$package
     # A program has no steps for other crates to share, so what lies there of them is an older build's. A verdict checks its own part of
-    # each crate of the library, so it reads no typing step of one.
+    # each crate of Rattle's library, so it reads no typing step of one. It reads that of every other crate, a pinned one's too.
     steps=(contracts theorem typing)
-    [ -z "$repository" ] || steps=(contracts theorem)
+    [ "$repository" != rattle+ ] || steps=(contracts theorem)
     [ "$package" != "$program" ] || steps=(theorem verdict)
     for step in "${steps[@]}"; do
       [ -d "$folder/$crate.$step.cache" ] || fail "$folder/$crate.$step.cache: there is no such proof of $package"
