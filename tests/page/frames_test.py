@@ -232,6 +232,30 @@ def pointing(page):
     check(order == ["f button", "f text", "after", "before"], "the Tab key goes through a frame's document in its place", order)
 
 
+def focus(page):
+    """The focus is in one document of the page, which the elements around it lead to, and its window is told (HTML §6.6.4)."""
+    page.go("/empty")
+    page.same("""async () => { const seen = window.seen = [], made = async (d, id) => { const f = d.createElement('iframe'); f.id = id; f.srcdoc = '<input id=' + id + 'in>';
+            const loaded = new Promise(r => { f.onload = r; }); d.body.append(f); await loaded; return f; };
+        document.body.innerHTML = '<input id=top>'; const f = window.f = await made(document, 'f'), g = await made(f.contentDocument, 'g'), h = await made(document, 'h');
+        const input = f => f.contentDocument.querySelector('input'); window.ins = [document.getElementById('top'), input(f), input(g), input(h)];
+        window.at = () => [document, f.contentDocument, g.contentDocument, h.contentDocument].map(d => d.activeElement === d.body ? '' : d.activeElement.id);
+        for (const [n, w] of [['page', window], ['f', f.contentWindow], ['g', g.contentWindow], ['h', h.contentWindow]]) for (const t of ['focus', 'blur', 'focusin', 'focusout'])
+            w.addEventListener(t, e => seen.push([t, e.target === w ? n : e.target.id, e.relatedTarget && e.relatedTarget.id, e.view === w, e.composed].join()), true);
+        ins[0].focus(); seen.length = 0; ins[2].focus(); return [seen.splice(0), at()]; }""",
+              [["blur,top,,true,true", "focusout,top,,true,true", "blur,page,,true,true", "focus,g,,true,true", "focus,gin,,true,true", "focusin,gin,,true,true"], ["f", "g", "gin", ""]],
+              "the focus goes into a frame's document, and each frame around it holds it")
+    page.same("() => { ins[3].focus(); return [seen.splice(0), at()]; }",
+              [["blur,gin,,true,true", "focusout,gin,,true,true", "blur,g,,true,true", "focus,h,,true,true", "focus,hin,,true,true", "focusin,hin,,true,true"], ["h", "", "", "hin"]],
+              "and from there into another's, where none that it left holds it")
+    page.same("() => { ins[2].focus(); seen.length = 0; f.focus(); return [seen.splice(0), at()]; }", [[], ["f", "g", "gin", ""]], "a frame that holds it already keeps it where it is")
+    page.same("() => { ins[2].addEventListener('blur', () => ins[3].focus(), { once: true }); ins[0].focus(); return at(); }", ["h", "", "", "hin"], "a listener that moves it has the last word")
+    page.same("() => { ins[0].focus(); f.style.display = 'none'; ins[1].focus(); return at(); }", ["top", "", "", ""], "what is in a frame that is not shown takes none")
+    page.same("""async () => { document.activeElement.blur(); const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin'; f.srcdoc = '<input autofocus>';
+        const loaded = new Promise(r => { f.onload = r; }); document.body.append(f); await loaded; for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+        return document.activeElement === document.body; }""", True, "and autofocus does nothing in a sandbox without scripts")
+
+
 def referrers(page):
     def sent(markup, path):
         SEEN.clear()
@@ -425,7 +449,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, resizing, pointing, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
+    for part in [loading, history, painting, resizing, pointing, focus, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:

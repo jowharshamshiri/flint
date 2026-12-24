@@ -50,6 +50,21 @@ for (const type of TYPES) $('a').addEventListener(type, e => seen.push(type));
 $('off').addEventListener('click', e => e.preventDefault());
 window.last = null; document.addEventListener('click', e => { last = e; });
 </script>""",
+    "/focusing": """<!doctype html><title>Focusing</title><style>body { margin: 0 } #box { width: 400px; height: 200px; overflow: auto }</style>
+<div id=box><div style="height: 1000px"></div><div id=in tabindex=0 style="height: 20px">in</div><div style="height: 1000px"></div></div>
+<button id=x tabindex=1>x</button><button id=y tabindex=2>y</button><p id=text>text</p><button id=z tabindex=3>z</button><input id=t>
+<svg width=100 height=20><a id=drawn tabindex=0><rect width=9 height=9 /></a><a id=linked href="#q"></a><a id=plain></a><defs><a id=never tabindex=0></a></defs></svg>
+<script>const $ = id => document.getElementById(id), at = () => document.activeElement.id;</script>""",
+    "/crossing": """<!doctype html><title>Crossing</title><style>body { margin: 0 } div { width: 100px; height: 40px } #lid { position: absolute; left: 0; top: 0; display: none } #lid:hover { width: 101px }
+#shy:hover { display: none }</style><div id=lid></div><div id=box><div id=in></div></div><iframe id=f srcdoc="<!doctype html><style>body { margin: 0 } #p { height: 40px }</style><div id=p></div>"
+ style="display: block; border: 0; height: 40px"></iframe><div id=shy></div><script>const $ = id => document.getElementById(id), seen = [];
+const hear = (d, kinds) => { for (const kind of ['pointer', 'mouse']) for (const t of kinds) d.addEventListener(kind + t, e => e.target.id && seen.push(kind[0] + t + ' ' + e.target.id + (e.relatedTarget ? ' ' + (e.relatedTarget.id || 'root') : '')), true); };
+hear(document, ['over', 'out', 'enter', 'leave', 'down', 'up', 'move']); onload = () => hear($('f').contentDocument, ['over', 'out', 'enter', 'leave']);
+const frames = async n => { for (let i = 0; i < n; i++) await new Promise(requestAnimationFrame); };</script>""",
+    "/asking": """<!doctype html><title>Asking</title><input id=one autofocus><input id=two autofocus><link rel=stylesheet href="/slow.css">""",
+    "/again": """<!doctype html><title>Again</title><input id=one autofocus><input id=two autofocus>
+<script>const one = document.getElementById('one'); one.remove(); document.body.prepend(one);</script>""",
+    "/slow.css": "#one { display: none }",
     "/two": "<!doctype html><title>Two</title><p id=p>two</p><a id=back href='/'>back</a>",
     "/chain": "<!doctype html><script>location.href = '/chain2'</script>",
     "/chain2": "<!doctype html><script>onload = () => location.replace('/two?end')</script>",
@@ -64,8 +79,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         ASKED.append(path)
         body = PAGES.get(path, "")
+        if path == "/slow.css":
+            time.sleep(0.4)
         self.send_response(204 if path == "/empty" else 200 if body else 404)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", "text/css" if path.endswith(".css") else "text/html; charset=utf-8")
         if path == "/download":
             self.send_header("Content-Disposition", "attachment")
         self.send_header("Content-Length", str(len(body)))
@@ -170,6 +187,28 @@ def pointing(page):
               True, "as a MouseEvent of script's does, and an Event does not")
 
 
+def crossing(page):
+    """What the pointer is over when the page changes under it."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/crossing")
+    page.run("() => { $('in').addEventListener('pointerdown', () => $('in').remove(), { once: true }); }")
+    page.click("#in")
+    page.same("() => seen.splice(0)", ["pover in", "penter box", "penter in", "mover in", "menter box", "menter in", "pmove in", "mmove in", "pdown in",
+                                       "pover box", "mover box", "mdown box", "pup box", "mup box"],
+              "an element that is taken away hears no more, and what is under the pointer then is told so, but not that it was entered again")
+    page.same("async () => { $('lid').style.display = 'block'; await frames(3); return [seen.splice(0), $('lid').offsetWidth]; }",
+              [["pout box lid", "pleave box lid", "pover lid box", "penter lid box", "mout box lid", "mleave box lid", "mover lid box", "menter lid box"], 101],
+              "a change of the page under a pointer that stays is told with a frame")
+    page.same("async () => { $('lid').remove(); await frames(3); return seen.splice(0); }", ["pover box", "penter box", "mover box", "menter box"], "as is what comes to light")
+    page.click("#f")
+    page.same("() => seen.splice(0).filter(s => s.endsWith(' p') || s.includes(' p '))", ["pover p", "penter p", "mover p", "menter p"], "a frame's document has the pointer")
+    page.click("#shy")
+    page.same("() => seen.splice(0).filter(s => s.endsWith(' p') || s.includes(' p '))", ["pout p", "pleave p", "mout p", "mleave p"], "until it leaves the frame")
+    page.run("() => frames(5)")
+    page.same("async () => { seen.length = 0; await new Promise(r => setTimeout(r, 300)); return seen.length <= 4; }", True,
+              "a style that takes an element from under the pointer does not go on by itself")
+
+
 def keys(page):
     flint = page.flint
     flint.ask("navigate", url=page.origin + "/")
@@ -206,6 +245,42 @@ def keys(page):
     flint.ask("key", key="Enter")
     check(page.url() == "/two", "Enter on a link follows it", page.url())
     check(flint.ask("key", key="a") == "INVALID_REQUEST", "key refuses a key that is not the protocol's")
+
+
+def focusing(page):
+    """Where the focus goes, what it shows and what is scrolled to it (HTML §6.6)."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/focusing")
+    page.same("() => { $('in').focus(); const seen = [$('box').scrollTop]; $('box').scrollTop = 0; $('in').focus(); seen.push($('box').scrollTop); return seen; }",
+              [910, 0], "focus() brings an element to the middle, and one that has the focus nowhere")
+    page.same("() => { $('x').focus(); $('in').focus({ preventScroll: true }); $('in').focus(); return $('box').scrollTop; }", 0,
+              "nor one that got it without scrolling")
+    page.same("() => { $('x').focus(); $('box').scrollTop = 1000; $('in').focus(); return $('box').scrollTop; }", 910, "though one that is seen as it is goes there too")
+    ring = "() => { const seen = []; for (const id of ['y', 't']) { $(id).focus(); seen.push($(id).matches(':focus-visible')); } return seen; }"
+    page.same(ring, [True, True], "script's focus is shown to a user who has done nothing")
+    page.click("#x")
+    page.same(ring, [False, True], "but only where text goes to one at the pointer")
+    flint.ask("key", key="Escape")
+    page.same(ring, [True, True], "and again to one at the keyboard")
+    page.run("() => { $('y').focus(); $('y').disabled = true; $('y').blur(); }")
+    flint.ask("key", key="Tab")
+    page.same(at := "() => at()", "z", "Tab goes on from an element that can have the focus no more")
+    page.run("() => { $('y').disabled = false; $('y').focus(); $('y').disabled = true; $('y').blur(); }")
+    flint.ask("key", key="Shift+Tab")
+    page.same(at, "x", "and back from it")
+    page.click("#text")
+    page.same(at, "", "a click on what takes no focus takes it away")
+    flint.ask("key", key="Tab")
+    page.same(at, "z", "and Tab goes on from what was clicked")
+    page.same("() => ['drawn', 'linked', 'plain', 'never'].map(id => { $('x').focus(); $(id).focus(); return at() === id; })", [True, True, False, False],
+              "an element drawn in an SVG has the focus where its tabindex or its href says so")
+    page.same("() => { const of = (name, space) => document.createElementNS('http://www.w3.org/' + space, name).tabIndex, big = $('text'); "
+              "big.setAttribute('tabindex', '2147483648'); return [...['a', 'frame', 'object', 'input', 'div'].map(n => of(n, '1999/xhtml')), "
+              "of('a', '2000/svg'), of('a', '1998/Math/MathML'), of('g', '2000/svg'), big.tabIndex]; }",
+              [0, 0, 0, 0, -1, 0, 0, -1, -1], "tabIndex goes by what the element is, where its attribute says nothing that is a long")
+    for path, why in [("/asking", "autofocus waits for a style sheet that scripts wait for"), ("/again", "an element that came again asks last")]:
+        flint.ask("navigate", url=page.origin + path)
+        page.same("async () => { for (let i = 0; i < 50 && document.activeElement === document.body; i++) await new Promise(r => setTimeout(r, 20)); return document.activeElement.id; }", "two", why)
 
 
 def links(page):
@@ -292,7 +367,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [clicks, pointing, keys, links, leaving, history]:
+    for part in [clicks, pointing, crossing, keys, focusing, links, leaving, history]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
             try:

@@ -1124,7 +1124,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 480 included, all at `page`, and 1,000 excluded; 61 included cases are partial.
+1,480 cases: 476 included, all at `page`, and 1,004 excluded; 60 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1139,7 +1139,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
 | `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
 | `input-events-outside-profile` | F12's list of events | Touch, pen and wheel, with `touch-action`; `textInput`, composition and drag events | 134 |
-| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events | 68 |
+| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events |70 |
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
@@ -1160,7 +1160,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
 | `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
-| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | By subtest: below | 0 |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests, and by subtest: below | 2 |
 
 A case that was read and leaves by what its own page runs has a `needs` rule, which quotes the place.
 
@@ -1172,6 +1172,15 @@ valueBeforeStepping, or the method invoked was the `stepUp()` method and value i
 It sets aside one of `/html/semantics/forms/the-input-element/radio-click-events.html` too, which expects a click on a radio button that is checked to fire
 neither `input` nor `change`. The standard's input activation behavior of a radio button makes no exception for one: "If the element is not connected, then
 return", and then both events are fired.
+
+It sets aside four of `/html/semantics/forms/the-label-element/forward-focus-to-associated-element.html`, which expect `focus()` of a label that cannot
+have the focus to give it to the label's control. In the HTML Standard `focus()` runs the focusing steps for the element, which take the result of
+"get the focusable area" for one that is no focusable area: that has steps for an `area`, a scrollable region, the document element, a navigable, its
+container and a shadow host, none for a label, and "Otherwise, return null". The subtests of a label with a `tabindex` stay in.
+
+It takes out `/focus/focus-visible-element-in-overflow-hidden-container.html` and `/focus/focus-large-element-in-overflow-hidden-container.html`, whose
+references show that `focus()` does not scroll a box in which the element is seen already. The HTML Standard's last step of `focus()` is to "scroll a target
+into view" with "auto", "center" and "center", which brings the element's center to that of each box around it, seen or not.
 
 ## Test262: the F05 JavaScript profile
 

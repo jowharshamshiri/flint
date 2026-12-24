@@ -16,7 +16,7 @@ use crate::view;
 use crate::window::Window;
 use css::matching::{self, Attributes};
 use dom::events::Target;
-use dom::name;
+use dom::name::{self, Namespace};
 use dom::node::{Dom, NodeId};
 use js::agent::{Abrupt, Agent, Completion, MAX_ACTIVATIONS};
 use js::builtins::argument;
@@ -24,7 +24,7 @@ use js::number::{divide, to_int32, to_uint32};
 use js::value::{Value, from_i64, from_u32};
 use layout::geom::Rect;
 use layout::tree;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 
 /// How far an arrow key scrolls the page, in layout units.
@@ -36,16 +36,45 @@ pub const SELECT_TASK: u64 = (1 << 63) + 6;
 /// The pointer that the operator moves (Pointer Events §4.1: a mouse's is always the same).
 const POINTER: u32 = 1;
 
+/// What the pointer is over, as the events of one kind have told of it.
+#[derive(Drop)]
+struct Over {
+    /// The element that was last told that the pointer is over it. One that leaves its place is so no more, and hears nothing of it.
+    on: Option<NodeId>,
+    /// The elements that were told that the pointer entered them, outermost first.
+    within: Vec<NodeId>,
+}
+
+impl Over {
+    fn forget(&mut self, node: NodeId) {
+        if self.on == Some(node) {
+            self.on = None;
+        }
+        self.within.retain(|entered| *entered != node);
+    }
+}
+
 /// Where the pointer and the focus are.
 #[derive(Drop)]
 pub struct Input {
     focused: Option<NodeId>,
-    /// Whether the focus came from the keyboard or from script, which shows it (`:focus-visible`).
+    /// Whether the focus is shown (`:focus-visible`).
     shown: bool,
-    hovered: Option<NodeId>,
+    /// What had the focus last, or was pressed or gone to by a fragment since: the Tab key goes on from there (HTML §6.6.3, "sequential
+    /// focus navigation starting point").
+    start: Option<NodeId>,
+    /// The last that the user did was with the pointer, and not with the keyboard. Kept for the page's own document alone.
+    by_pointer: bool,
+    /// What the pointer's own events have told of it, and what the mouse's.
+    pointer: Over,
+    mouse: Over,
+    /// Where the pointer is in the viewport, in layout units, if it is over the document; and how often the styles had changed when it
+    /// was last looked for there.
+    at: Option<(i32, i32)>,
+    looked: u64,
     active: Option<NodeId>,
     /// What the pointer pressed last, and the elements around it, innermost first: where keys scroll while nothing in particular has
-    /// the focus, or what is left of it (HTML §6.6.3, "sequential focus navigation starting point").
+    /// the focus, or what is left of it.
     pressed: Vec<NodeId>,
     /// Elements whose `click()` is running (HTML §6.4.5, "click in progress flag").
     clicking: Vec<NodeId>,
@@ -60,13 +89,13 @@ pub struct Input {
 
 impl Input {
     pub fn new() -> Input {
-        Input { focused: None, shown: false, hovered: None, active: None, pressed: Vec::new(), clicking: Vec::new(), fragment_due: false, autofocus: Vec::new(), autofocused: false, selected: VecDeque::new() }
+        Input { focused: None, shown: false, start: None, by_pointer: false, pointer: Over { on: None, within: Vec::new() }, mouse: Over { on: None, within: Vec::new() }, at: None, looked: 0, active: None, pressed: Vec::new(), clicking: Vec::new(), fragment_due: false, autofocus: Vec::new(), autofocused: false, selected: VecDeque::new() }
     }
 
     /// Where the pointer and the focus are, as a click brings them there, without its events.
     #[cfg(test)]
     pub fn put(&mut self, hovered: Option<NodeId>, active: Option<NodeId>, focused: Option<NodeId>) {
-        self.hovered = hovered;
+        self.pointer.within = hovered.into_iter().collect();
         self.active = active;
         self.focused = focused;
     }
@@ -79,12 +108,15 @@ impl Input {
 
     /// Forgets a node that was released.
     pub fn forget(&mut self, node: NodeId) {
-        for place in [&mut self.focused, &mut self.hovered, &mut self.active] {
+        for place in [&mut self.focused, &mut self.start, &mut self.active] {
             if *place == Some(node) {
                 *place = None;
             }
         }
+        self.pointer.forget(node);
+        self.mouse.forget(node);
         self.pressed.retain(|pressed| *pressed != node);
+        self.autofocus.retain(|waiting| *waiting != node);
     }
 }
 
@@ -116,7 +148,7 @@ pub fn state(host: &Window) -> Attributes {
     checked.extend(host.nodes.elements.known_options());
     checked.sort();
     Attributes {
-        hovered: connected(host, host.page.input.hovered),
+        hovered: connected(host, host.page.input.pointer.within.last().copied()),
         active: connected(host, host.page.input.active),
         focused: focused(host),
         focus_shown: host.page.input.shown,
@@ -130,6 +162,7 @@ pub fn state(host: &Window) -> Attributes {
 #[unconfined]
 pub fn show_fragment(agent: &mut Agent<Window>) -> Completion<()> {
     if let Some(element) = indicated(&agent.host) {
+        agent.host.page.input.start = Some(element);
         return geometry::into_view(agent, element, 0, 3);
     }
     let top = match &agent.host.page.url.fragment {
@@ -156,7 +189,7 @@ fn tab_index(dom: &Dom, element: NodeId) -> Option<i64> {
 /// Whether an element has the focus of its own accord (HTML §6.6.2), whatever its `tabindex`.
 fn is_control(dom: &Dom, element: NodeId) -> bool {
     let Ok(node) = dom.node(element) else { return false };
-    if node.is_html_element(b"a") || node.is_html_element(b"area") {
+    if node.is_html_element(b"a") || node.is_html_element(b"area") || is_other_link(dom, element) {
         return has_attribute(dom, element, b"href");
     }
     if node.is_html_element(b"input") {
@@ -167,6 +200,23 @@ fn is_control(dom: &Dom, element: NodeId) -> bool {
     }
     node.is_html_element(b"button") || node.is_html_element(b"select") || node.is_html_element(b"textarea") || node.is_html_element(b"iframe")
         || summary_for(dom, element).is_some()
+}
+
+/// Whether an element is an `a` of SVG or MathML.
+fn is_other_link(dom: &Dom, element: NodeId) -> bool {
+    match dom.element(element) {
+        Ok(found) => (found.namespace == Namespace::Svg || found.namespace == Namespace::MathMl) && name::is(&found.local, b"a"),
+        Err(_) => false,
+    }
+}
+
+/// The `tabIndex` of an element whose `tabindex` says none (HTML §6.6.3): by what it is alone, whether or not it can have the focus.
+fn default_tab_index(dom: &Dom, element: NodeId) -> i64 {
+    let named = match dom.element(element) {
+        Ok(found) => [b"a".as_slice(), b"area", b"button", b"frame", b"iframe", b"input", b"object", b"select", b"textarea"].iter().any(|name| found.is_html(name)),
+        Err(_) => false,
+    };
+    if named || is_other_link(dom, element) || summary_for(dom, element).is_some() { 0 } else { -1 }
 }
 
 /// The `details` element whose summary an element is (HTML §4.11.2, "summary for its parent details").
@@ -191,7 +241,7 @@ pub fn is_disabled(host: &Window, element: NodeId) -> bool {
     matching::is_disabled(&host.nodes.dom, element) == Ok(true)
 }
 
-/// Whether an element's first box is one that shows; false in a page that has no boxes.
+/// Whether an element's first box is one that shows, or what it draws in an SVG one; false in a page that has no boxes.
 #[unconfined]
 fn is_shown(host: &mut Window, element: NodeId) -> bool {
     if view::update(host).is_err() {
@@ -200,7 +250,7 @@ fn is_shown(host: &mut Window, element: NodeId) -> bool {
     let Some(rendered) = host.page.view.rendered() else { return false };
     match geometry::box_of(&rendered.tree, element) {
         Some(id) => tree::is_visible(&rendered.tree, id),
-        None => inspect::scene_of(&rendered.tree, &rendered.layout, element).and_then(|(_, scene, _)| scene.element(element)).map_or(false, |found| found.visible),
+        None => matches!(rendered::is_drawn(host, element), Ok(true)),
     }
 }
 
@@ -228,65 +278,161 @@ fn element_value(agent: &mut Agent<Window>, element: Option<NodeId>) -> Completi
 }
 
 #[unconfined]
-fn focus_event(agent: &mut Agent<Window>, target: NodeId, kind: &[u8], bubbles: bool, other: Option<NodeId>, budget: u32) -> Completion<()> {
+fn focus_event(agent: &mut Agent<Window>, target: Target, kind: &[u8], bubbles: bool, other: Option<NodeId>, budget: u32) -> Completion<()> {
     let other = element_value(agent, other)?;
     let window = agent.host.page.this;
-    events::fire(agent, Target::Node(target), None, kind, I_FOCUS_EVENT, (bubbles, false),
+    events::fire(agent, target, None, kind, I_FOCUS_EVENT, (bubbles, false),
         &[(FOCUS_EVENT_RELATED_TARGET, other), (UI_EVENT_VIEW, window)], budget)?;
     Ok(())
 }
 
-/// Gives an element the focus, or takes it from the one that has it (§6.6.4, "focus update steps").
-#[unconfined]
-fn move_focus(agent: &mut Agent<Window>, to: Option<NodeId>, shown: bool, budget: u32) -> Completion<()> {
-    let from = focused(&agent.host);
-    if from == to {
-        agent.host.page.input.focused = to;
-        return Ok(());
-    }
-    // Whether it can have the focus is asked before what had it loses it: a style may show it for as long as that has it.
-    if let Some(to) = to {
-        if !is_focusable(&mut agent.host, to) {
-            return Ok(());
+/// The realm of the document that has the page's focus, itself or an element in it: the innermost one that the focus leads to.
+fn holder(host: &Window) -> u32 {
+    let mut realm: u32 = 0;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        let Some(local) = host.local(realm) else { break };
+        let inner = match local.input.focused {
+            Some(element) if host.nodes.dom.is_connected(element) == Ok(true) => host.frames.realm_in(element),
+            _ => None,
+        };
+        match inner {
+            Some(inner) if host.local(inner).map_or(false, |local| local.active) => realm = inner,
+            _ => break,
         }
     }
-    agent.host.page.input.focused = None;
-    if let Some(from) = from {
-        // A text that the user edited is one that is done with now (HTML §4.10.5.5).
-        forms::commit(agent, from, budget)?;
-        focus_event(agent, from, b"blur", false, to, budget)?;
-        focus_event(agent, from, b"focusout", true, to, budget)?;
-    }
-    // A listener may have moved the focus, or taken the element away.
-    let Some(to) = to else { return Ok(()) };
-    if agent.host.page.input.focused.is_some() || connected(&agent.host, Some(to)).is_none() {
-        return Ok(());
-    }
-    agent.host.page.input.focused = Some(to);
-    agent.host.page.input.shown = shown;
-    if agent.host.frames.realm_in(to).is_some() {
-        // The document in a frame has it then, whose own element, if one has the focus there, was told when it got it.
-        return hold_focus(agent, budget);
-    }
-    hold_focus(agent, budget)?;
-    focus_event(agent, to, b"focus", false, from, budget)?;
-    if focused(&agent.host) == Some(to) {
-        focus_event(agent, to, b"focusin", true, from, budget)?;
-    }
-    Ok(())
+    realm
 }
 
-/// Has the frame that the entered document is in, and those around it, have the focus of their own documents (§6.6.2, "focus chain").
-#[unconfined]
-fn hold_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
-    let Some((parent, element)) = agent.host.page.around else { return Ok(()) };
-    if !agent.host.page.active || budget == 0 {
-        return Ok(());
+/// Where the focus is in the document of a realm.
+fn input_of(host: &mut Window, realm: u32) -> Option<&mut Input> {
+    if host.page.realm == realm {
+        return Some(&mut host.page.input);
     }
-    let before = frames::enter(agent, parent)?;
-    let moved = if focused(&agent.host) == Some(element) { hold_focus(agent, budget - 1) } else { move_focus(agent, Some(element), false, budget - 1) };
-    frames::leave(agent, before)
-        .and(moved)
+    match host.frames.others_mut().get_mut(&realm) {
+        Some(local) => Some(&mut local.input),
+        None => None,
+    }
+}
+
+/// Has a document, and each that it is in, say that nothing in it has the focus.
+fn let_go(host: &mut Window, realm: u32) {
+    let mut at = realm;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        if let Some(input) = input_of(host, at) {
+            input.focused = None;
+        }
+        let Some((parent, _)) = host.local(at).and_then(|local| local.around) else { break };
+        at = parent;
+    }
+}
+
+/// Has each frame that the entered document is in have the focus of the document around it (§6.6.2, "focus chain").
+fn hold(host: &mut Window) {
+    let mut around = host.page.around;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        let Some((parent, element)) = around else { break };
+        if let Some(input) = input_of(host, parent) {
+            input.focused = Some(element);
+        }
+        around = host.local(parent).and_then(|local| local.around);
+    }
+}
+
+/// Whether each frame that the entered document is in can have the focus.
+#[unconfined]
+fn can_hold(host: &mut Window) -> bool {
+    let own = host.page.realm;
+    let mut can = host.page.active;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        let Some((parent, element)) = host.page.around else { break };
+        can = can && frames::swap(host, parent) && is_focusable(host, element);
+        if !can {
+            break;
+        }
+    }
+    frames::swap(host, own);
+    can
+}
+
+/// Gives the focus to an element of the entered document, or with none to the document itself (§6.6.4, "focus update steps"): whether it
+/// moved. Another document that had it loses it first, and each of the two windows is told.
+#[unconfined]
+fn move_focus(agent: &mut Agent<Window>, to: Option<NodeId>, shown: bool, budget: u32) -> Completion<bool> {
+    let own = agent.host.page.realm;
+    let from = focused(&agent.host);
+    let at = holder(&agent.host);
+    if from == to && (to.is_some() || at == own) {
+        agent.host.page.input.focused = to;
+        return Ok(false);
+    }
+    // Whether it can have the focus is asked before what had it loses it: a style may show it for as long as that has it.
+    if !can_hold(&mut agent.host) {
+        return Ok(false);
+    }
+    if let Some(to) = to {
+        if !is_focusable(&mut agent.host, to) {
+            return Ok(false);
+        }
+        // For a frame it is the document there that has it.
+        if let Some(inner) = agent.host.frames.realm_in(to) {
+            if agent.host.local(inner).map_or(false, |local| local.active) {
+                if budget == 0 {
+                    return Ok(false);
+                }
+                let before = frames::enter(agent, inner)?;
+                let moved = move_focus(agent, None, false, budget - 1);
+                frames::leave(agent, before)?;
+                return moved;
+            }
+        }
+    }
+    let apart = at != own;
+    let before = frames::enter(agent, at)?;
+    let mut told = Ok(());
+    if let Some(from) = focused(&agent.host) {
+        let other = if apart { None } else { to };
+        agent.host.page.input.focused = None;
+        // A text that the user edited is one that is done with now (HTML §4.10.5.5).
+        told = forms::commit(agent, from, budget);
+        for (kind, bubbles) in [(b"blur".as_slice(), false), (b"focusout".as_slice(), true)] {
+            if told.is_ok() {
+                told = focus_event(agent, Target::Node(from), kind, bubbles, other, budget);
+            }
+        }
+    }
+    if apart && told.is_ok() && agent.host.page.input.focused.is_none() {
+        let window = agent.host.page.window;
+        told = focus_event(agent, Target::Host(window), b"blur", false, None, budget);
+    }
+    let lost = agent.host.page.input.focused.is_none();
+    frames::leave(agent, before)?;
+    told?;
+    // A listener may have moved the focus, or taken the element or its document away.
+    let now = holder(&agent.host);
+    let moved = now != at && agent.host.local(at).map_or(false, |local| local.active);
+    if !lost || moved || !agent.host.page.active || (to.is_some() && connected(&agent.host, to).is_none()) {
+        return Ok(true);
+    }
+    if apart {
+        let_go(&mut agent.host, at);
+        hold(&mut agent.host);
+        agent.host.page.input.focused = None;
+        let window = agent.host.page.window;
+        focus_event(agent, Target::Host(window), b"focus", false, None, budget)?;
+        if holder(&agent.host) != own || agent.host.page.input.focused.is_some() || (to.is_some() && connected(&agent.host, to).is_none()) {
+            return Ok(true);
+        }
+    }
+    let Some(to) = to else { return Ok(true) };
+    agent.host.page.input.focused = Some(to);
+    agent.host.page.input.start = Some(to);
+    agent.host.page.input.shown = shown;
+    let other = if apart { None } else { from };
+    focus_event(agent, Target::Node(to), b"focus", false, other, budget)?;
+    if focused(&agent.host) == Some(to) {
+        focus_event(agent, Target::Node(to), b"focusin", true, other, budget)?;
+    }
+    Ok(true)
 }
 
 /// The realm of the document that keys go to: that of the innermost frame that has the focus.
@@ -310,13 +456,14 @@ fn focused_realm(host: &Window) -> u32 {
 #[unconfined]
 fn focus(agent: &mut Agent<Window>, element: NodeId, options: Value, budget: u32) -> Completion<()> {
     let still = events::member_flag(agent, options, b"preventScroll", budget)? == Some(true);
-    let shown = events::member_flag(agent, options, b"focusVisible", budget)?.unwrap_or(true);
-    if !is_focusable(&mut agent.host, element) {
-        return Ok(());
-    }
-    move_focus(agent, Some(element), shown, budget)?;
-    if !still && focused(&agent.host) == Some(element) {
-        geometry::into_view(agent, element, 3, 3)?;
+    // Without a word of the script's, it is shown where text goes, and unless the user is at the pointer (Selectors 4 §9.5).
+    let shown = match events::member_flag(agent, options, b"focusVisible", budget)? {
+        Some(shown) => shown,
+        None => forms::control_of(&agent.host.nodes.dom, element).map_or(false, |kind| kind.is_text())
+            || !input_of(&mut agent.host, 0).map_or(false, |input| input.by_pointer),
+    };
+    if move_focus(agent, Some(element), shown, budget)? && !still && focused(&agent.host) == Some(element) {
+        geometry::into_view(agent, element, 1, 1)?;
     }
     Ok(())
 }
@@ -327,15 +474,26 @@ pub fn connected_element(agent: &mut Agent<Window>, element: NodeId) {
     if host.page.input.autofocused || !has_attribute(&host.nodes.dom, element, b"autofocus") || connected(host, Some(element)).is_none() {
         return;
     }
+    // A sandbox that runs no scripts has no automatic features either (HTML §7.1.5).
+    if !host.page.scripted {
+        return;
+    }
+    // One that comes again comes last.
+    host.page.input.autofocus.retain(|waiting| *waiting != element);
     host.page.input.autofocus.push(element);
     host.events.want_frame();
+}
+
+/// Whether an element that asked for the focus may get it with the next frame: not while a style sheet that scripts wait for still loads.
+pub fn may_autofocus(host: &Window) -> bool {
+    host.page.input.autofocus.len() > 0 && !host.page.input.autofocused && !host.page.resources.blocks_scripts()
 }
 
 /// Gives the focus to the first element that asked for it, unless something has it or the URL names an element (HTML §6.6.7, "flush
 /// autofocus candidates").
 #[unconfined]
 pub fn flush_autofocus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
-    if agent.host.page.input.autofocus.len() == 0 || agent.host.page.input.autofocused {
+    if !may_autofocus(&agent.host) {
         return Ok(());
     }
     if focused(&agent.host).is_some() || indicated(&agent.host).is_some() {
@@ -345,7 +503,8 @@ pub fn flush_autofocus(agent: &mut Agent<Window>, budget: u32) -> Completion<()>
     for element in std::mem::replace(&mut agent.host.page.input.autofocus, Vec::new()) {
         if is_focusable(&mut agent.host, element) {
             agent.host.page.input.autofocused = true;
-            return move_focus(agent, Some(element), true, budget);
+            move_focus(agent, Some(element), true, budget)?;
+            return Ok(());
         }
     }
     Ok(())
@@ -362,8 +521,10 @@ fn is_inert(dom: &Dom, element: NodeId) -> bool {
     })
 }
 
-/// An element that is taken away loses the focus with no event ("removing steps", HTML §6.6.4).
+/// An element that is taken away loses the focus with no event ("removing steps", HTML §6.6.4), and the pointer.
 pub fn removed(host: &mut Window, node: NodeId) {
+    host.page.input.pointer.forget(node);
+    host.page.input.mouse.forget(node);
     if host.page.input.focused == Some(node) {
         host.page.input.focused = None;
     }
@@ -376,12 +537,13 @@ pub fn may_lose_focus(host: &Window) -> bool {
 
 /// Takes the focus from an element that can no more have it, as a frame does ("update the rendering", §8.1.7.3).
 #[unconfined]
-pub fn fix_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+fn fix_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
     let Some(element) = focused(&agent.host) else { return Ok(()) };
     if is_focusable(&mut agent.host, element) {
         return Ok(());
     }
-    move_focus(agent, None, false, budget)
+    move_focus(agent, None, false, budget)?;
+    Ok(())
 }
 
 /// The elements that the Tab key goes through, in order (§6.6.3, "sequential focus navigation").
@@ -435,11 +597,61 @@ fn one_of_each_group(host: &Window, order: Vec<NodeId>) -> Vec<NodeId> {
     out
 }
 
+/// Where in `order` the Tab key goes from an element that is not in it: to what follows it in its document, or comes before it, and past
+/// the end of a frame's document to what follows the frame ("sequential navigation search algorithm", by DOM).
+#[unconfined]
+fn beside(host: &mut Window, order: &[(u32, NodeId)], from: NodeId, back: bool) -> Option<usize> {
+    let own = host.page.realm;
+    let mut from = from;
+    let mut found: Option<usize> = None;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        let mut places: HashMap<NodeId, usize> = HashMap::new();
+        for (place, element) in host.nodes.dom.descendant_elements(host.page.document).unwrap_or(Vec::new()).into_iter().enumerate() {
+            places.insert(element, place);
+        }
+        if let Some(&start) = places.get(&from) {
+            let mut nearest: Option<usize> = None;
+            for (index, &(realm, element)) in order.iter().enumerate() {
+                let Some(&place) = here(host, realm, element).and_then(|element| places.get(&element)) else { continue };
+                // Of a frame's own elements, the first in the order is the nearest one on, and the last the nearest one back.
+                let nearer = if back { place < start && nearest.map_or(true, |nearest| place >= nearest) }
+                    else { place > start && nearest.map_or(true, |nearest| place < nearest) };
+                if nearer {
+                    nearest = Some(place);
+                    found = Some(index);
+                }
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+        let Some((parent, element)) = host.page.around else { break };
+        if !frames::swap(host, parent) {
+            break;
+        }
+        from = element;
+    }
+    frames::swap(host, own);
+    found
+}
+
+/// What an element of the document of `realm` is in the entered one: itself, or the frame there that it is in.
+fn here(host: &Window, realm: u32, element: NodeId) -> Option<NodeId> {
+    let mut at = (realm, element);
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        if at.0 == host.page.realm {
+            return Some(at.1);
+        }
+        at = host.local(at.0)?.around?;
+    }
+    None
+}
+
 /// Moves the focus to the next element, or back to the one before; from the last it goes around.
 #[unconfined]
 fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
     let own = agent.host.page.realm;
-    let from = focused(&agent.host);
+    let from = focused(&agent.host).or(connected(&agent.host, agent.host.page.input.start));
     let mut order: Vec<(u32, NodeId)> = Vec::new();
     let before = frames::enter_state(agent, 0)?;
     whole_order(&mut agent.host, &mut order, 0);
@@ -452,8 +664,10 @@ fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
     let next = match (place, back) {
         (Some(place), false) => place.saturating_add(1) % count,
         (Some(place), true) => if place == 0 { count - 1 } else { place - 1 },
-        (None, false) => 0,
-        (None, true) => count - 1,
+        (None, _) => match from.and_then(|from| beside(&mut agent.host, &order, from, back)) {
+            Some(found) => found,
+            None => if back { count - 1 } else { 0 },
+        },
     };
     let Some(&(realm, to)) = order.get(next) else { return Ok(()) };
     let before = frames::enter(agent, realm)?;
@@ -718,37 +932,124 @@ fn path_of(dom: &Dom, element: Option<NodeId>) -> Vec<NodeId> {
     out
 }
 
-/// Moves the pointer over an element (UI Events §4.3.4, Pointer Events §4.2).
+/// Tells of the pointer, by the events of one kind, that it is over `to` now, or with none over nothing of the document: what it was over
+/// and what it left, then what it is over and what it entered (UI Events §4.3.4, Pointer Events §4.2).
 #[unconfined]
-fn point_at(agent: &mut Agent<Window>, element: NodeId, at: Pointer, budget: u32) -> Completion<()> {
-    let from = connected(&agent.host, agent.host.page.input.hovered);
-    agent.host.page.input.hovered = Some(element);
-    if from != Some(element) {
-        let before = path_of(&agent.host.nodes.dom, from);
-        let after = path_of(&agent.host.nodes.dom, Some(element));
-        for (is_pointer, out, leave, over, enter) in [
-            (true, b"pointerout".as_slice(), b"pointerleave".as_slice(), b"pointerover".as_slice(), b"pointerenter".as_slice()),
-            (false, b"mouseout", b"mouseleave", b"mouseover", b"mouseenter"),
-        ] {
-            if let Some(from) = from {
-                mouse(agent, from, out, at, (is_pointer, true), Some(element), budget)?;
-                for &left in before.iter().rev() {
-                    if !after.contains(&left) {
-                        mouse(agent, left, leave, at, (is_pointer, false), Some(element), budget)?;
-                    }
-                }
-            }
-            mouse(agent, element, over, at, (is_pointer, true), from, budget)?;
-            for &entered in &after {
-                if !before.contains(&entered) {
-                    mouse(agent, entered, enter, at, (is_pointer, false), from, budget)?;
-                }
+fn cross(agent: &mut Agent<Window>, is_pointer: bool, to: Option<NodeId>, at: Pointer, budget: u32) -> Completion<()> {
+    let [out, leave, over, enter] = if is_pointer {
+        [b"pointerout".as_slice(), b"pointerleave".as_slice(), b"pointerover".as_slice(), b"pointerenter".as_slice()]
+    } else {
+        [b"mouseout".as_slice(), b"mouseleave".as_slice(), b"mouseover".as_slice(), b"mouseenter".as_slice()]
+    };
+    let after = path_of(&agent.host.nodes.dom, to);
+    let input = &mut agent.host.page.input;
+    let told = if is_pointer { &mut input.pointer } else { &mut input.mouse };
+    let from = told.on;
+    if from == to {
+        return Ok(());
+    }
+    told.on = to;
+    let before = std::mem::replace(&mut told.within, after.clone());
+    // A listener may take away what the next event would be for.
+    if let Some(from) = connected(&agent.host, from) {
+        mouse(agent, from, out, at, (is_pointer, true), to, budget)?;
+    }
+    for &left in before.iter().rev() {
+        if !after.contains(&left) && connected(&agent.host, Some(left)).is_some() {
+            mouse(agent, left, leave, at, (is_pointer, false), to, budget)?;
+        }
+    }
+    let Some(to) = connected(&agent.host, to) else { return Ok(()) };
+    mouse(agent, to, over, at, (is_pointer, true), from, budget)?;
+    for &entered in &after {
+        if !before.contains(&entered) && connected(&agent.host, Some(entered)).is_some() {
+            mouse(agent, entered, enter, at, (is_pointer, false), from, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finds what is under the pointer, which is at `at` of the viewport or with none out of the document, and tells of what changed: the
+/// element that is there then. What the pointer left with a frame is told in the frame's document.
+#[unconfined]
+fn track(agent: &mut Agent<Window>, at: Option<Pointer>, budget: u32) -> Completion<Option<NodeId>> {
+    let place = at.unwrap_or(Pointer { x: 0, y: 0, buttons: 0 });
+    let hit = under(agent, at)?;
+    let left = agent.host.page.input.pointer.on;
+    if left != hit && budget > 0 {
+        if let Some(inner) = left.and_then(|left| agent.host.frames.realm_in(left)) {
+            if agent.host.local(inner).map_or(false, |local| local.active) {
+                let before = frames::enter(agent, inner)?;
+                let told = track(agent, None, budget - 1);
+                frames::leave(agent, before)?;
+                told?;
             }
         }
     }
-    mouse(agent, element, b"pointermove", at, (true, true), None, budget)?;
-    mouse(agent, element, b"mousemove", at, (false, true), None, budget)?;
+    agent.host.page.input.at = at.map(|at| (at.x, at.y));
+    cross(agent, true, hit, place, budget)?;
+    let hit = still(agent, hit, at)?;
+    cross(agent, false, hit, place, budget)?;
+    still(agent, hit, at)
+}
+
+/// What was under the pointer, or what is there now that it is gone.
+#[unconfined]
+fn still(agent: &mut Agent<Window>, hit: Option<NodeId>, at: Option<Pointer>) -> Completion<Option<NodeId>> {
+    if connected(&agent.host, hit).is_some() { Ok(hit) } else { under(agent, at) }
+}
+
+/// Moves the pointer to a point of the viewport: the element that it is over then.
+#[unconfined]
+fn point_at(agent: &mut Agent<Window>, at: Pointer, budget: u32) -> Completion<Option<NodeId>> {
+    if let Some(over) = track(agent, Some(at), budget)? {
+        mouse(agent, over, b"pointermove", at, (true, true), None, budget)?;
+    }
+    if let Some(over) = track(agent, Some(at), budget)? {
+        mouse(agent, over, b"mousemove", at, (false, true), None, budget)?;
+    }
+    track(agent, Some(at), budget)
+}
+
+/// Whether what is under the pointer, which stays where it is, may be another than was last told.
+pub fn may_cross(host: &Window) -> bool {
+    host.page.input.at.is_some() && host.fonts.is_some() && (host.page.styles.has_changed() || host.page.styles.changes != host.page.input.looked)
+}
+
+/// Tells of what a change of the page brought under the pointer, as a frame does (Pointer Events §4.2.3, "boundary events caused by layout
+/// changes").
+#[unconfined]
+fn follow(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let Some((x, y)) = agent.host.page.input.at else { return Ok(()) };
+    if may_cross(&agent.host) {
+        follow_at(agent, Pointer { x, y, buttons: 0 }, budget)?;
+    }
     Ok(())
+}
+
+#[unconfined]
+fn follow_at(agent: &mut Agent<Window>, at: Pointer, budget: u32) -> Completion<()> {
+    let hit = track(agent, Some(at), budget)?;
+    // What the pointer's own place changed is seen here, so that a style that moves an element from under it asks for no frame after frame.
+    if !agent.host.page.styles.has_changed() {
+        under(agent, Some(at))?;
+    }
+    agent.host.page.input.looked = agent.host.page.styles.changes;
+    let Some((inner, (x, y))) = hit.and_then(|hit| within_frame(&agent.host, hit, (at.x, at.y))) else { return Ok(()) };
+    if budget == 0 || agent.host.local(inner).map_or(true, |local| !local.active) {
+        return Ok(());
+    }
+    let before = frames::enter(agent, inner)?;
+    let told = follow_at(agent, Pointer { x, y, buttons: 0 }, budget - 1);
+    frames::leave(agent, before)?;
+    told
+}
+
+/// What a frame does for the focus and the pointer, once the page is as it is to be shown.
+#[unconfined]
+pub fn keep_up(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    follow(agent, budget)?;
+    fix_focus(agent, budget)
 }
 
 /// The nearest element around one, or itself, that can be focused.
@@ -780,7 +1081,7 @@ fn center(rect: &Rect) -> (i32, i32) {
 
 /// Where in the viewport a click on an element goes: its center, if that is where the element is seen (§8.2).
 #[unconfined]
-fn aim(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<(NodeId, (i32, i32)), Refusal>> {
+fn aim(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<(i32, i32), Refusal>> {
     if agent.host.nodes.dom.node(element).is_err() {
         return Ok(Err(Refusal::Stale));
     }
@@ -814,7 +1115,14 @@ fn aim(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<(NodeId,
     if agent.host.nodes.dom.is_inclusive_ancestor(element, hit) != Ok(true) {
         return Ok(Err(Refusal::Unreachable));
     }
-    Ok(Ok((hit, (x, y))))
+    Ok(Ok((x, y)))
+}
+
+/// Notes whether what the user does now is done with the pointer or with the keyboard.
+fn by_pointer(host: &mut Window, is_so: bool) {
+    if let Some(input) = input_of(host, 0) {
+        input.by_pointer = is_so;
+    }
 }
 
 /// Clicks an element as a user does with a mouse (§8.2): the operator's `click`.
@@ -822,44 +1130,47 @@ fn aim(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<(NodeId,
 pub fn click(agent: &mut Agent<Window>, element: NodeId) -> Completion<Result<(), Refusal>> {
     let budget = MAX_ACTIVATIONS;
     match aim(agent, element)? {
-        Ok((hit, at)) => {
-            click_at(agent, hit, at, budget)?;
+        Ok(at) => {
+            by_pointer(&mut agent.host, true);
+            click_at(agent, at, budget)?;
             Ok(Ok(()))
         }
         Err(refusal) => Ok(Err(refusal)),
     }
 }
 
-/// Clicks at a point of the entered document's viewport, where `hit` is. In a frame's box the click is the frame's document's.
+/// Clicks at a point of the entered document's viewport. In a frame's box the click is the frame's document's.
 #[unconfined]
-fn click_at(agent: &mut Agent<Window>, hit: NodeId, at: (i32, i32), budget: u32) -> Completion<()> {
+fn click_at(agent: &mut Agent<Window>, at: (i32, i32), budget: u32) -> Completion<()> {
     let (x, y) = at;
-    if let Some((realm, within)) = within_frame(&agent.host, hit, at) {
-        point_at(agent, hit, Pointer { x, y, buttons: 0 }, budget)?;
+    let up = Pointer { x, y, buttons: 0 };
+    let down = Pointer { x, y, buttons: 1 };
+    let Some(pointed) = point_at(agent, up, budget)? else {
+        move_focus(agent, None, false, budget)?;
+        return Ok(());
+    };
+    if let Some((realm, within)) = within_frame(&agent.host, pointed, at) {
         if agent.host.local(realm).map_or(true, |local| !local.active) || budget == 0 {
             return Ok(());
         }
         let before = frames::enter(agent, realm)?;
-        let clicked = match under(agent, Pointer { x: within.0, y: within.1, buttons: 0 }) {
-            Ok(Some(inner)) => click_at(agent, inner, within, budget - 1),
-            Ok(None) => hold_focus(agent, budget),
-            Err(abrupt) => Err(abrupt),
-        };
+        let clicked = click_at(agent, within, budget - 1);
         frames::leave(agent, before)?;
         return clicked;
     }
-    let up = Pointer { x, y, buttons: 0 };
-    let down = Pointer { x, y, buttons: 1 };
-    point_at(agent, hit, up, budget)?;
-    // What the events so far did may have moved what is there.
-    let pressed = match under(agent, up)? {
-        Some(pressed) => pressed,
-        None => return Ok(()),
-    };
+    let mut pressed = pointed;
     agent.host.page.input.active = Some(pressed);
-    agent.host.page.input.pressed = around(&agent.host.nodes.dom, pressed);
-    // A canceled pointerdown keeps the mouse events from being fired (Pointer Events §11.3).
+    // A canceled pointerdown keeps the mouse events from being fired (Pointer Events §11.3). What each event did may have moved what is
+    // there, so the next one asks again.
     let compatible = mouse(agent, pressed, b"pointerdown", down, (true, true), None, budget)?;
+    if compatible {
+        if let Some(under) = track(agent, Some(down), budget)? {
+            pressed = under;
+            agent.host.page.input.active = Some(pressed);
+        }
+    }
+    agent.host.page.input.start = Some(pressed);
+    agent.host.page.input.pressed = around(&agent.host.nodes.dom, pressed);
     if compatible && mouse(agent, pressed, b"mousedown", down, (false, true), None, budget)? {
         let to = focusable_around(&mut agent.host, pressed);
         // A field that takes text shows its focus however it came (Selectors 4 §9.5).
@@ -868,16 +1179,16 @@ fn click_at(agent: &mut Agent<Window>, hit: NodeId, at: (i32, i32), budget: u32)
             None => false,
         };
         move_focus(agent, to, shows, budget)?;
-        if to.is_none() {
-            hold_focus(agent, budget)?;
-        }
         press_option(agent, pressed, budget)?;
     }
-    let released = under(agent, up)?;
-    if let Some(released) = released {
-        mouse(agent, released, b"pointerup", up, (true, true), None, budget)?;
-        if compatible {
-            mouse(agent, released, b"mouseup", up, (false, true), None, budget)?;
+    let mut released = track(agent, Some(down), budget)?;
+    if let Some(over) = released {
+        mouse(agent, over, b"pointerup", up, (true, true), None, budget)?;
+    }
+    if compatible {
+        released = track(agent, Some(up), budget)?;
+        if let Some(over) = released {
+            mouse(agent, over, b"mouseup", up, (false, true), None, budget)?;
         }
     }
     agent.host.page.input.active = None;
@@ -910,7 +1221,8 @@ fn within_frame(host: &Window, element: NodeId, at: (i32, i32)) -> Option<(u32, 
 
 /// What is under the pointer now.
 #[unconfined]
-fn under(agent: &mut Agent<Window>, at: Pointer) -> Completion<Option<NodeId>> {
+fn under(agent: &mut Agent<Window>, at: Option<Pointer>) -> Completion<Option<NodeId>> {
+    let Some(at) = at else { return Ok(None) };
     if view::update(&mut agent.host).is_err() {
         return Ok(None);
     }
@@ -1141,6 +1453,7 @@ pub fn press(agent: &mut Agent<Window>, named: &[u8]) -> Completion<bool> {
         }
     }
     let Some(key) = found else { return Ok(false) };
+    by_pointer(&mut agent.host, false);
     let before = frames::enter(agent, focused_realm(&agent.host))?;
     let pressed = press_here(agent, named, key, budget);
     frames::leave(agent, before)?;
@@ -1311,8 +1624,8 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
         }
         _ => {
             let index = match tab_index(&agent.host.nodes.dom, node) {
-                Some(index) => index,
-                None => if is_control(&agent.host.nodes.dom, node) { 0 } else { -1 },
+                Some(index) if index >= -2147483648 && index <= 2147483647 => index,
+                _ => default_tab_index(&agent.host.nodes.dom, node),
             };
             Value::Number(from_i64(index))
         }
