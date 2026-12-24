@@ -5,6 +5,7 @@
 The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
 """
 
+import base64
 import http.server
 import os
 import sys
@@ -14,6 +15,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from images_test import pixels  # noqa: E402
 from input_test import Page  # noqa: E402
 
 # Ways in which a style sheet might send an attribute's value (CSS Values 5, "attr() security"): of each, the style of an element whose
@@ -99,6 +101,12 @@ z</pre><div id=m>a<div></div><span class=i> in </span><span class=u>straße</spa
 <script>window.seen = []; const $ = id => document.getElementById(id); for (const t of ['transitionrun', 'transitionstart', 'transitionend', 'animationstart', 'animationiteration', 'animationend'])
 document.addEventListener(t, e => seen.push([e.target.id, e.type, e.propertyName || e.animationName, Math.round(e.elapsedTime * 1000), e.isTrusted, e.constructor.name]));
 const ends = type => new Promise(r => document.addEventListener(type, () => r(), { once: true }));</script>""",
+    # Black that fades over white, a red square that moves by 4px a second along y 100 to 120, and a color that goes to another: 40s each.
+    "/moving": """<!doctype html><style>body { margin: 0 } div { position: absolute } @keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+@keyframes move { from { transform: none } to { transform: translateX(160px) } } @keyframes turn { from { background: rgb(0, 0, 0) } to { background: rgb(200, 100, 0) } }
+#f { width: 100px; height: 100px; background: #000; animation: fade } #m { top: 100px; width: 20px; height: 20px; background: #f00; animation: move }
+#c { left: 200px; width: 100px; height: 100px; animation: turn } div { animation-duration: 40s !important; animation-timing-function: linear !important; animation-play-state: paused !important }
+.go div { animation-play-state: running !important }</style><div id=f></div><div id=m></div><div id=c></div>""",
     "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
 @media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
 <script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
@@ -363,13 +371,43 @@ def routes(page):
     check(hits <= own, "no request holds an attribute's value, nor tells it by which address it is for", sorted(hits - own))
 
 
+def moving(page):
+    """A picture shows the animations at the time that it is taken at: what is expected is worked out from the keyframes alone."""
+    flint = page.flint
+    flint.ask("navigate", url=page.origin + "/moving")
+
+    def picture():
+        rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        red = [x for x in range(200) if tuple(rows[110][x * 4:x * 4 + 3]) == (255, 0, 0)]
+        return rows[50][50 * 4], (red[0], red[-1] + 1) if red else None, tuple(rows[50][250 * 4:250 * 4 + 3])
+
+    for seconds, gray, square, color in [(0, 0, (0, 20), (0, 0, 0)), (10, 63.75, (40, 60), (50, 25, 0)), (30, 191.25, (120, 140), (150, 75, 0)), (20, 127.5, (80, 100), (100, 50, 0))]:
+        page.run("() => { for (const e of document.querySelectorAll('div')) e.style.animationDelay = '%ds'; }" % -seconds)
+        seen = picture()
+        check(abs(seen[0] - gray) <= 1 and seen[1] == square and all(abs(a - b) <= 1 for a, b in zip(seen[2], color)),
+              f"a picture {seconds}s into an animation has its opacity, place and color", seen)
+    # As they run: by this driver's clock, between the time since the answer to their start and that since it was asked for, a few frames wide.
+    page.run("() => { for (const e of document.querySelectorAll('div')) e.style.animationDelay = ''; }")
+    asked = time.monotonic()
+    page.run("() => { document.body.className = 'go'; }")
+    began, last = time.monotonic(), -1
+    for _ in range(3):
+        time.sleep(0.4)
+        before = time.monotonic()
+        seen = picture()
+        least, most = max(before - began - 0.1, 0), time.monotonic() - asked + 0.1
+        check(least / 40 * 255 - 1 <= seen[0] <= most / 40 * 255 + 1 and least * 4 - 1 <= seen[1][0] <= most * 4 + 1 and seen[0] > last,
+              "and pictures follow it as it runs", (seen, least, most))
+        last = seen[0]
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [used, text, long, motion, rules, names, sheets, alternate, pseudo, many, between, routes]:
+        for part in [used, text, long, motion, moving, rules, names, sheets, alternate, pseudo, many, between, routes]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
