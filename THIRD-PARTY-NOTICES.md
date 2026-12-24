@@ -18,7 +18,6 @@ hold.
   - `crates/font/src/unicode.rt`: line breaking properties
   - `crates/js/regexp/src/tables.rt`: case folding and the properties of regular expressions
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
-  - `crates/js/unicode/src/tables.rt`: identifiers
   - `crates/layout/src/casing.rt`: segmentation, widths and Greek letters
   - `crates/layout/src/grapheme_cases.rt`: GraphemeBreakTest.txt
   - `crates/policy/src/unicode.rt`: domain names (UTS #46)
@@ -63,7 +62,6 @@ The source form of what a program built from this file has of the list is this f
   - `crates/js/math/src/tests.rt`: cases of built-ins/Math
   - `crates/js/regexp/src/tests.rt`: cases of built-ins/RegExp
   - `crates/js/string/src/tests.rt`: cases of built-ins/String
-  - `crates/js/unicode/src/tests.rt`: code points of language/identifiers
   - `tests/profiles/test262/manifest.tsv`: the suite's cases
 
 ## the WHATWG standards
@@ -142,6 +140,9 @@ C leaves undefined (docs/trust-register.md).
 The JavaScript engine has the can `mathcan` built in, whose product by a power of two is made from musl's `scalbn`
 (© 2005-2020 Rich Felker, et al.), under the MIT licence: [licenses/musl.txt](licenses/musl.txt).
 
+The JavaScript engine has the can `diamondback` built in, whose table of characters is made from the Unicode Character Database
+(© 1991-2026 Unicode, Inc.), under the Unicode License V3: [licenses/unicode.txt](licenses/unicode.txt).
+
 The HTML and XML parsers have the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
@@ -184,6 +185,7 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
+| `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |

@@ -518,17 +518,16 @@ runs the frozen CSS manifest's css-values pages as WPT's parsing and computed-va
 ## The JavaScript engine's crates
 
 The engine of F05 is a set of crates under `crates/js`, each `#![total]` and [proved](trust-register.md#what-proved-means). Source text flows through them
-in this order: `js_lexer` and `js_parser` make a syntax tree with the grammar's early errors; `js_compiler` analyses
+in this order: the can `diamondback` makes a syntax tree with the grammar's early errors; `js_compiler` analyses
 its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
-The leaf crates never call user code: `js_number` (digits to doubles), `js_unicode` (identifier properties),
+The leaf crates never call user code: `js_number` (digits to doubles),
 `js_regexp`, `js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (UTF-16 text over
 the can unicoil's case mapping and normalization) and `js_date`. Identifiers and regular expressions have Unicode 17.0.0's data, strings 18.0.0's
 (docs/trust-register.md says why).
 
 | Crate | Public interface |
 |---|---|
-| `js_parser` | `parse(source, Goals) -> Parsed` (a flat `ast::Ast`, its root, and the lexer's UTF-16 units and digits) or a `SyntaxError` naming where and why; `parse_dynamic_function` for CreateDynamicFunction; `MAX_DEPTH`, the nesting budget |
-| `js_compiler` | `compile(source, ast, root, units, digits, Goal, strict) -> Unit` or a `CompileError` (`Redeclaration`, `UndeclaredExport`, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function |
+| `js_compiler` | `compile(source, tree, Goal, strict) -> Unit` or a `CompileError` (`Pattern`, for a regular expression that is not valid, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function |
 | `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
 | `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
 | `js_math` | the Math functions that are JavaScript's own, on double bits: `round`, `sign`, `clz32`, `imul`, `pow`; and `Random` |

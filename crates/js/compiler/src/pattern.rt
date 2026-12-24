@@ -6,31 +6,36 @@ use crate::emit::{Emitter, Exit, Name, Patch, Store, internal};
 use crate::expr::Reference;
 use crate::{CompileError, deeper};
 use js_bytecode::Op;
-use js_parser::ast::{self, Tag};
+use diamondback::{Kind as Syntax, Node, Nodes};
+use std::vec::Vec;
 
 impl<'a> Emitter<'a> {
     /// Evaluates a target's reference before its value (§13.15.5.5 step 1, §8.6.3 for bindings): a pattern has
     /// none, a declaration's name resolves (for `var` by name, at run time), an assignment target is evaluated.
-    pub fn prepare_target(&mut self, target: usize, scope: usize, mode: Store, depth: u32) -> Result<Option<Reference>, CompileError> {
+    pub fn prepare_target(&mut self, target: Node<'a>, scope: usize, mode: Store, depth: u32) -> Result<Option<Reference<'a>>, CompileError> {
         let d = deeper(depth)?;
         let inner = self.unparenthesized(target)?;
-        let node = self.node(inner)?;
-        if node.tag == Tag::ArrayPattern || node.tag == Tag::ObjectPattern {
-            return Ok(None);
+        match inner.kind() {
+            Syntax::ArrayPattern(_) | Syntax::ObjectPattern(_) => Ok(None),
+            Syntax::Identifier(_) => {
+                if mode == Store::Assign {
+                    return Ok(Some(self.reference(inner, scope, d)?));
+                }
+                let parts = self.prepare_name(inner, mode)?;
+                Ok(Some(Reference::Name(inner, parts)))
+            }
+            _ => {
+                if mode != Store::Assign {
+                    return internal();
+                }
+                Ok(Some(self.reference(inner, scope, d)?))
+            }
         }
-        if mode == Store::Assign {
-            return Ok(Some(self.reference(inner, scope, d)?));
-        }
-        if node.tag != Tag::Identifier {
-            return internal();
-        }
-        let parts = self.prepare_name(inner, mode)?;
-        Ok(Some(Reference::Name(inner, parts)))
     }
 
     /// With a prepared target's parts and then its value on the stack: stores the value and pops it, or binds a
     /// pattern target to it.
-    pub fn finish_target(&mut self, target: usize, reference: Option<Reference>, scope: usize, mode: Store, depth: u32)
+    pub fn finish_target(&mut self, target: Node<'a>, reference: Option<Reference<'a>>, scope: usize, mode: Store, depth: u32)
         -> Result<(), CompileError>
     {
         let d = deeper(depth)?;
@@ -49,26 +54,25 @@ impl<'a> Emitter<'a> {
 
     /// With a value on the stack that may be undefined: replaces undefined by the default `default`, which an
     /// anonymous function or class takes the name of `target` from.
-    pub fn default_value(&mut self, target: usize, default: usize, scope: usize, depth: u32) -> Result<(), CompileError> {
+    pub fn default_value(&mut self, target: Node<'a>, default: Node<'a>, scope: usize, depth: u32) -> Result<(), CompileError> {
         let d = deeper(depth)?;
         let skip = self.jump(Op::JumpIfNotUndefined(0), 0)?;
         self.emit(Op::Pop, -1)?;
         let inner = self.unparenthesized(target)?;
-        let name = if self.node(inner)?.tag == Tag::Identifier { self.name_for(inner, default)? } else { Name::None };
+        let name = self.name_for(inner, default)?;
         self.named(default, scope, name, d)?;
         self.patch_here(skip)
     }
 
     /// Binds or assigns the value on top of the stack to `target` (consuming it): a pattern, or a simple target
     /// whose reference is evaluated after the value (as for-in and for-of heads and catch parameters do).
-    pub fn bind_pattern(&mut self, target: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+    pub fn bind_pattern(&mut self, target: Node<'a>, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
         let d = deeper(depth)?;
         let inner = self.unparenthesized(target)?;
-        let node = self.node(inner)?;
-        match node.tag {
-            Tag::ArrayPattern => self.array_pattern(inner, scope, mode, d),
-            Tag::ObjectPattern => self.object_pattern(inner, scope, mode, d),
-            Tag::Call => {
+        match inner.kind() {
+            Syntax::ArrayPattern(elements) => self.array_pattern(elements, scope, mode, d),
+            Syntax::ObjectPattern(properties) => self.object_pattern(properties, scope, mode, d),
+            Syntax::Call { .. } => {
                 // A for-in or for-of head of non-strict code (Annex B.3.6): the value is never stored.
                 self.call_target(inner, scope, d)?;
                 self.emit(Op::Pop, -1)?;
@@ -97,10 +101,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn object_pattern(&mut self, index: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+    /// A target and its default, if it has one.
+    fn target_of(&self, node: Node<'a>) -> (Node<'a>, Option<Node<'a>>) {
+        match node.kind() {
+            Syntax::Default { target, value } => (target, Some(value)),
+            _ => (node, None),
+        }
+    }
+
+    fn object_pattern(&mut self, properties: Nodes<'a>, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
         let d = deeper(depth)?;
-        let node = self.node(index)?;
-        let count = self.count(node.a)?;
+        let count = properties.len();
         let base = match self.stack().checked_sub(1) {
             Some(base) => base,
             None => return internal(),
@@ -108,8 +119,10 @@ impl<'a> Emitter<'a> {
         self.emit(Op::RequireObjectCoercible(u32::MAX), 0)?;
         let mut has_rest = false;
         if count > 0 {
-            let last = self.node(self.item(node.a, count - 1)?)?;
-            has_rest = last.flags & 0xff == ast::PROPERTY_SPREAD;
+            has_rest = match self.item(properties, count - 1)?.kind() {
+                Syntax::Rest(_) => true,
+                _ => false,
+            };
         }
         // With a rest element, the keys taken so far are kept in an array, which it excludes.
         let extra: u32 = if has_rest { 1 } else { 0 };
@@ -118,9 +131,9 @@ impl<'a> Emitter<'a> {
         }
         let mut i = 0;
         while i < count {
-            let property = self.node(self.item(node.a, i)?)?;
-            if property.flags & 0xff == ast::PROPERTY_SPREAD {
-                let reference = self.prepare_target(property.a, scope, mode, d)?;
+            let property = self.item(properties, i)?.kind();
+            if let Syntax::Rest(rest) = property {
+                let reference = self.prepare_target(rest, scope, mode, d)?;
                 let parts = match reference {
                     Some(reference) => reference.parts(),
                     None => return internal(),
@@ -130,19 +143,13 @@ impl<'a> Emitter<'a> {
                 self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
                 self.emit(Op::Pick(crate::plus(parts, 2)?), 1)?;
                 self.emit(Op::CopyDataProperties(true), -2)?;
-                self.finish_target(property.a, reference, scope, mode, d)?;
+                self.finish_target(rest, reference, scope, mode, d)?;
                 i += 1;
                 continue;
             }
-            let computed = property.flags & ast::PROPERTY_COMPUTED != 0;
-            let element = property.b;
-            let element_node = self.node(element)?;
-            let (target, default) = if element_node.tag == Tag::AssignmentPattern {
-                (element_node.a, element_node.b)
-            } else {
-                (element, ast::NOTHING)
-            };
-            match self.static_key(property.a, computed)? {
+            let Syntax::Property { key, value, is_computed, .. } = property else { return internal() };
+            let (target, default) = self.target_of(value);
+            match self.static_key(key, is_computed)? {
                 Some(name) => {
                     if has_rest {
                         self.emit(Op::String(name), 1)?;
@@ -155,13 +162,13 @@ impl<'a> Emitter<'a> {
                     };
                     self.emit(Op::Pick(crate::plus(parts, extra)?), 1)?;
                     self.emit(Op::GetProperty(name), 0)?;
-                    if default != ast::NOTHING {
+                    if let Some(default) = default {
                         self.default_value(target, default, scope, d)?;
                     }
                     self.finish_target(target, reference, scope, mode, d)?;
                 }
                 None => {
-                    self.dynamic_key(property.a, scope, d)?;
+                    self.dynamic_key(key, scope, d)?;
                     if has_rest {
                         // [object, excluded, key] → the key appended to the excluded keys.
                         self.emit(Op::Pick(1), 1)?;
@@ -177,7 +184,7 @@ impl<'a> Emitter<'a> {
                     self.emit(Op::Pick(crate::plus(crate::plus(parts, 1)?, extra)?), 1)?;
                     self.emit(Op::Pick(crate::plus(parts, 1)?), 1)?;
                     self.emit(Op::GetElement, -1)?;
-                    if default != ast::NOTHING {
+                    if let Some(default) = default {
                         self.default_value(target, default, scope, d)?;
                     }
                     self.finish_target(target, reference, scope, mode, d)?;
@@ -219,10 +226,9 @@ impl<'a> Emitter<'a> {
         self.patch_here(have)
     }
 
-    fn array_pattern(&mut self, index: usize, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
+    fn array_pattern(&mut self, elements: Nodes<'a>, scope: usize, mode: Store, depth: u32) -> Result<(), CompileError> {
         let d = deeper(depth)?;
-        let node = self.node(index)?;
-        let count = self.count(node.a)?;
+        let count = elements.len();
         let done = self.temporary()?;
         self.emit(Op::GetIterator, 1)?;
         let iterator_depth = self.stack();
@@ -236,16 +242,15 @@ impl<'a> Emitter<'a> {
         let start = self.position();
         let mut i = 0;
         while i < count {
-            let element = self.item(node.a, i)?;
-            if element == ast::NOTHING {
+            let element = self.item(elements, i)?;
+            let kind = element.kind();
+            if let Syntax::Hole = kind {
                 self.next_element(done, 0)?;
                 self.emit(Op::Pop, -1)?;
                 i += 1;
                 continue;
             }
-            let element_node = self.node(element)?;
-            if element_node.tag == Tag::RestElement {
-                let target = element_node.a;
+            if let Syntax::Rest(target) = kind {
                 let reference = self.prepare_target(target, scope, mode, d)?;
                 let parts = match reference {
                     Some(reference) => reference.parts(),
@@ -280,18 +285,14 @@ impl<'a> Emitter<'a> {
                 i += 1;
                 continue;
             }
-            let (target, default) = if element_node.tag == Tag::AssignmentPattern {
-                (element_node.a, element_node.b)
-            } else {
-                (element, ast::NOTHING)
-            };
+            let (target, default) = self.target_of(element);
             let reference = self.prepare_target(target, scope, mode, d)?;
             let parts = match reference {
                 Some(reference) => reference.parts(),
                 None => 0,
             };
             self.next_element(done, parts)?;
-            if default != ast::NOTHING {
+            if let Some(default) = default {
                 self.default_value(target, default, scope, d)?;
             }
             self.finish_target(target, reference, scope, mode, d)?;
