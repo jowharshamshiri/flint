@@ -1139,7 +1139,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 469 included, all at `page`, and 1,011 excluded; 62 included cases are partial.
+1,480 cases: 462 included, all at `page`, and 1,018 excluded; 64 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1154,7 +1154,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
 | `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
 | `input-events-outside-profile` | F12's list of events | Touch, pen and wheel, with `touch-action`; `textInput`, composition and drag events | 134 |
-| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events |70 |
+| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events. `query` finds nothing in a frame, so what a case asks of an element there leaves too | 76 |
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
@@ -1175,7 +1175,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
 | `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
-| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests and two submissions, and by subtest: below | 4 |
+| `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests, two submissions and `email-value-idn.html`, and by subtest: below | 5 |
 | `over-budget` | §11: 100,000 live DOM nodes | `options-length-too-large.html`, whose select has 100,000 options; the page ends with RESOURCE_LIMIT | 1 |
 
 A case that was read and leaves by what its own page runs has a `needs` rule, which quotes the place.
@@ -1204,6 +1204,10 @@ beside it. The first expects three submissions of one form, each to another fram
 a submission to have the last word; each says of itself that this "is not explicitly specified". The HTML Standard's "plan to navigate" says: "If the form
 has a non-null planned navigation, remove it from its task queue", and then has the form go in a task. So a later submission of a form takes the place of
 one that has not gone yet, whatever its target. Both cases passed while Flint had submissions go at once, against that step.
+
+It takes out `/html/semantics/forms/the-input-element/email-value-idn.html`, which expects the domain of an address in the `value` attribute to be converted
+to ASCII. The value sanitization algorithm of the HTML Standard's E-mail state is: "Strip newlines from the value, then strip leading and trailing ASCII
+whitespace from the value." It converts nothing; punycode is spoken of only for what the user interface shows and takes.
 
 ## Test262: the F05 JavaScript profile
 
