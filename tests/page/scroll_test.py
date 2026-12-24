@@ -151,7 +151,7 @@ const b = $('back'), at = x => { b.scrollLeft = x; return b.scrollLeft; }, r = [
          [310, 0, -60, -205, -210, 5], "a box that runs right to left scrolls to the left of where it starts, and to its padding there")
     same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=held style="position: sticky; top: 10px; display: block; height: 20px">');
 scrollTo(0, 500); $('held').focus(); const still = scrollY; $('held').scrollIntoView(); const start = scrollY; $('held').remove(); scrollTo(0, 0); return [still, start]; }""",
-         [500, 510], "a sticky box is scrolled to from where it is seen, no farther than it must")
+         [162, 172], "a sticky box is scrolled to from where it is seen: focus() brings its middle, at 522, to the viewport's, and scrollIntoView() its start to the top")
     same("""() => { document.body.insertAdjacentHTML('afterbegin', '<input id=line style="width: 50px" value="' + 'abcdefghij'.repeat(5) + '"><textarea id=area rows=2 cols=8>' + 'word '.repeat(20) + '</textarea>'); const l = $('line');
 l.scrollLeft = 10; const some = l.scrollLeft; l.scrollBy({ left: 5 }); const more = l.scrollLeft; l.scrollLeft = 1e6; const most = l.scrollLeft; l.scrollLeft = 0; l.focus(); l.setSelectionRange(0, 0); return [some, more, most > 200]; }""",
          [10, 15, True], "a text control scrolls its text")
