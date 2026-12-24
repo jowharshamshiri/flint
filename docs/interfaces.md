@@ -159,7 +159,8 @@ or its document's; none with `rel=noreferrer`. The page names the policy, and th
 the request before it, and its own `Referrer-Policy` counts from then on. A document that is loaded again has the referrer it had.
 
 A page whose policy says `upgrade-insecure-requests` says so with each navigation that it asks for: the supervisor then goes over HTTPS to the
-page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to.
+page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to. Every navigation, of the
+page or of a frame, carries `Upgrade-Insecure-Requests: 1`, by which a server knows that flint upgrades.
 
 Every request carries `User-Agent: flint/1.0.0` and its cookies; every response's `Set-Cookie` is stored, a
 redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.json`): the cookie jar and
