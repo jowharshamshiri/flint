@@ -114,6 +114,11 @@ return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), see
          "and not one that is hidden")
     same("() => { const l = $('span').getClientRects(); return [l.length > 1, l.length === [...l].length, l[0] === l[0], "
          "l[0] instanceof DOMRect, l.item(99)]; }", [True, True, True, True, None], "getClientRects gives a rectangle a line")
+    same("""() => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'position: absolute; left: 0; top: 0; width: 200px; font: 10px/10px monospace';
+        d.innerHTML = '<a>x<b style="display: block; width: 50px; height: 20px; margin-left: 30px; position: relative; z-index: -1"></b><b style="display: block; height: 0"></b>x</a>'; const a = d.firstChild;
+        const all = [...a.getClientRects()].map(r => [r.width, r.height]), whole = a.getBoundingClientRect(); const names = (x, y) => document.elementsFromPoint(x, y).map(e => e.localName);
+        const seen = [all.length, all[1], all[3], whole.width, names(150, 20).slice(0, 2), names(40, 20).includes('a'), names(150, 20)[0]]; d.remove(); return seen; }""",
+         [5, [50, 20], [200, 0], 80, ["a", "div"], True, "a"], "an inline box that blocks split has them among its rectangles, and is where they are, as wide as what holds it")
     same("() => { const r = new DOMRect(1, 2, -3, 4); r.width = -5; return [r.left, r.right, r.top, r.bottom, JSON.stringify(DOMRect.fromRect({x: 1}))]; }",
          [-4, 1, 2, 6, '{"x":1,"y":0,"width":0,"height":0,"top":0,"right":1,"bottom":0,"left":1}'], "a DOMRect's sides follow its size")
     same("""async () => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'width: 50px; height: 50px; overflow: auto'; d.innerHTML = '<div style="height: 300px"></div>'; const seen = [];
