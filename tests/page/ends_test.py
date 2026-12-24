@@ -1,10 +1,11 @@
-"""What a session does when a helper dies, through `flint run` (docs/specification.md §7, N09, F16, T06).
+"""What a session does when a helper dies or its page ends, through `flint run` (docs/specification.md §7, N09, F16, T06).
 
-    ends_test.py FLINT [PART...]
+    ends_test.py FLINT DEFECTIVE [PART...]
 
 `network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
-navigation works. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder; with PARTs, only
-those run.
+navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. The pages are served by this
+driver on loopback. FLINT is the launcher of a flint_runtime folder, and DEFECTIVE that of one whose worker ends its page in a defect
+(tests/children/defective.c); with PARTs, only those run.
 """
 
 import http.server
@@ -26,6 +27,8 @@ PAGES = {
     # Its document has all come while its script still runs.
     "/busy": PAGE + "<script>for (const until = Date.now() + 800; Date.now() < until;) {}</script><p id=after>after</p>",
     "/broken": None,
+    # Its script takes more memory than it may, by itself, once the page has loaded.
+    "/hungry": PAGE + "<script>onload = () => setTimeout(() => { const all = []; for (;;) all.push(new Array(10000).fill(1)); }, 100);</script>",
 }
 # Set once a request came whose answer does not.
 HANGS = threading.Event()
@@ -110,7 +113,7 @@ def arrived(answer):
     return isinstance(answer, dict) and answer.get("status") == 200
 
 
-def network_dies(launcher, origin):
+def network_dies(launcher, _, origin):
     """Each command during which the network helper dies: what it answers, the session's state then, and the next navigation."""
     fetched = "() => fetch('/hang').then(r => r.status, e => e.name)"
     for what, event, after, act, good, state in [
@@ -136,20 +139,44 @@ def network_dies(launcher, origin):
         session.end()
 
 
-PARTS = [network_dies]
+def page_ends(launcher, defective, origin):
+    """A page that ends leaves the session Failed, and says why once."""
+    ways = {"evaluate": {"source": "() => 1"}, "text": {"node": {"generation": "1", "nodeId": "1"}}, "query": {"selector": "p"}, "screenshot": {}}
+    session = Session(defective, origin)
+    check(arrived(session.go("/")) and session.state() == "Ready", "a page is Ready before its defect")
+    answer, state = session.run("() => 1"), session.state()
+    check(answer == "INTERNAL" and state == "Failed", "a page that a defect ends is INTERNAL, and the session Failed", (answer, state))
+    for method, params in ways.items():
+        answer = session.flint.ask(method, **params)
+        check(answer == "NO_DOCUMENT", f"and {method} finds no document", answer)
+    check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
+    session.end()
+
+    for method, params in {**ways, "console": {}}.items():
+        session = Session(launcher, origin)
+        session.go("/hungry")
+        time.sleep(3)
+        answer, state = session.flint.ask(method, **params), session.state()
+        check((isinstance(answer, dict) if method == "console" else answer == "RESOURCE_LIMIT") and state == "Failed",
+              f"{method} of a page that a limit ended between commands leaves the session Failed", (answer, state))
+        check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
+        session.end()
+
+
+PARTS = [network_dies, page_ends]
 
 
 def main():
-    launcher = launcher_of(sys.argv[1])
+    launcher, defective = launcher_of(sys.argv[1]), launcher_of(sys.argv[2])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     for part in PARTS:
-        if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
+        if sys.argv[3:] and part.__name__ not in sys.argv[3:]:
             continue
         try:
-            part(launcher, origin)
+            part(launcher, defective, origin)
         except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:
             check(False, f"{part.__name__} went to its end", repr(error))
     RELEASED.set()
