@@ -329,7 +329,9 @@ and FreeType draws the outline at the same coordinates. The supervisor's font cl
 `font-weight`, `font-stretch` and `font-style` (CSS Fonts 4 §7.2, step 2): wght, wdth, and ital or slnt.
 
 Bytes that do not decode fail with `UNSUPPORTED`, inputs over a limit with `RESOURCE_LIMIT`, a fontId or glyphId
-that names nothing with `INVALID_REQUEST`. The helper decides nothing (docs/trust-register.md, "The codec helper").
+that names nothing with `INVALID_REQUEST`. No file ends the helper: a font whose variation tables FreeType refuses is not
+loaded (`UNSUPPORTED`), a run whose glyphs would pass a frame's 16 MiB and a file that the helper has no memory left for are
+over a limit, and a glyph that a font's tables name and the font lacks is .notdef. The helper decides nothing (docs/trust-register.md, "The codec helper").
 
 ## The `wire` crate
 

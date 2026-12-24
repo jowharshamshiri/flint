@@ -124,7 +124,8 @@ run ./configure --host="$target" --disable-shared --enable-static --disable-docs
 run make -j"$jobs" -C lib
 run make -C lib install DESTDIR="$stage"
 
-# brotli and woff2 publish no release archives; their snapshots are compiled directly, decoders only.
+# brotli and woff2 publish no release archives; their snapshots are compiled directly, decoders only. woff2's has exceptions, by which
+# woff2_decode.cc learns that memory ran out.
 unpack brotli "$brotli"
 cd "$work/brotli"
 archive libbrotlidec.a "$target-gcc" "-std=c99 -Ic/include $hardening" c/common/*.c c/dec/*.c
@@ -134,7 +135,7 @@ cp c/include/brotli/*.h "$installed/include/brotli/"
 unpack woff2 "$woff2"
 cd "$work/woff2"
 cp "$shim" "$shim_header" .
-archive libwoff2dec.a "$target-g++" "-std=c++11 -Iinclude -I$installed/include $hardening -fno-exceptions" \
+archive libwoff2dec.a "$target-g++" "-std=c++11 -Iinclude -I$installed/include $hardening" \
   src/table_tags.cc src/variable_length.cc src/woff2_common.cc src/woff2_dec.cc src/woff2_out.cc woff2_decode.cc
 cp woff2_decode.h "$installed/include/"
 

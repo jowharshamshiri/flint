@@ -263,6 +263,9 @@ static uint32_t *code_points_of(const struct json *object, size_t *count) {
 // ---------------------------------------------------------------------------------------------------------------
 // Images.
 
+// The helper's memory is bounded (native/launcher), and what a page's file asks for is no reason to end.
+static const char no_room[] = "there is no memory left to decode it with";
+
 static uint8_t premultiply(uint8_t c, uint8_t a) { return (uint8_t)(((unsigned)c * a + 127) / 255); }
 
 // Sends `pixels` (premultiplied RGBA8, width × height) as job `id`'s image.
@@ -511,9 +514,12 @@ static void png_to_srgb(png_structp png, png_infop info, bool gray, unsigned cha
 static void decode_png(uint64_t id, const unsigned char *bytes, size_t length) {
   struct png_source source = {bytes, length, 0};
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_quiet);
-  if (png == NULL) quit(4, "out of memory");
-  png_infop info = png_create_info_struct(png);
-  if (info == NULL) quit(4, "out of memory");
+  png_infop info = png == NULL ? NULL : png_create_info_struct(png);
+  if (info == NULL) {
+    png_destroy_read_struct(&png, NULL, NULL);
+    send_error(id, "RESOURCE_LIMIT", no_room);
+    return;
+  }
   unsigned char *volatile pixels = NULL;
   png_bytep *volatile rows = NULL;
   if (setjmp(png_jmpbuf(png))) {
@@ -548,7 +554,13 @@ static void decode_png(uint64_t id, const unsigned char *bytes, size_t length) {
   size_t size = (size_t)width * height * 4;
   pixels = malloc(size);
   rows = malloc(height * sizeof *rows);
-  if (pixels == NULL || rows == NULL) quit(4, "out of memory");
+  if (pixels == NULL || rows == NULL) {
+    png_destroy_read_struct(&png, &info, NULL);
+    free(pixels);
+    free(rows);
+    send_error(id, "RESOURCE_LIMIT", no_room);
+    return;
+  }
   for (png_uint_32 y = 0; y < height; y++) rows[y] = pixels + (size_t)y * width * 4;
   png_read_image(png, rows);
   png_to_srgb(png, info, gray, pixels, (size_t)width * height);
@@ -609,7 +621,12 @@ static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) 
   jpeg_start_decompress(&info);
   size_t stride = (size_t)info.output_width * 4;
   pixels = malloc(stride * info.output_height);
-  if (pixels == NULL) quit(4, "out of memory");
+  if (pixels == NULL) {
+    jpeg_destroy_decompress(&info);
+    free(profile);
+    send_error(id, "RESOURCE_LIMIT", no_room);
+    return;
+  }
   while (info.output_scanline < info.output_height) {
     JSAMPROW row = pixels + stride * info.output_scanline;
     jpeg_read_scanlines(&info, &row, 1);
@@ -627,7 +644,14 @@ static void decode_jpeg(uint64_t id, const unsigned char *bytes, size_t length) 
       cmsHTRANSFORM t = to_srgb(p, info.saw_Adobe_marker ? TYPE_CMYK_8_REV : TYPE_CMYK_8, TYPE_RGBA_8);
       if (t != NULL) {
         unsigned char *rgba = malloc(stride * info.output_height);
-        if (rgba == NULL) quit(4, "out of memory");
+        if (rgba == NULL) {
+          cmsDeleteTransform(t);
+          jpeg_destroy_decompress(&info);
+          free(pixels);
+          free(profile);
+          send_error(id, "RESOURCE_LIMIT", no_room);
+          return;
+        }
         cmsDoTransform(t, pixels, rgba, (cmsUInt32Number)count);
         cmsDeleteTransform(t);
         for (size_t i = 0; i < count; i++) rgba[i * 4 + 3] = 255;
@@ -822,7 +846,37 @@ static uint64_t next_loaded = BUNDLED;
 static uint64_t loaded_ids[LOADED_FONTS];
 static size_t loaded_bytes;
 
-// Makes `f` a font of `bytes` (which it takes); false if FreeType or HarfBuzz cannot read them.
+// Sets `f`'s variation axes in HarfBuzz and FreeType alike; false if FreeType refuses the font's variation tables.
+static bool vary(struct font *f, const hb_variation_t *variations, unsigned count) {
+  hb_font_set_variations(f->shaper, variations, count);
+  if (!FT_HAS_MULTIPLE_MASTERS(f->face)) return true;
+  // FreeType draws at HarfBuzz's normalized coordinates (after avar), 2.14 numbers as 16.16 ones; none for the
+  // default instance.
+  unsigned length;
+  const int *normalized = hb_font_get_var_coords_normalized(f->shaper, &length);
+  FT_Fixed coordinates[MAX_AXES];
+  if (length > MAX_AXES) length = MAX_AXES;
+  for (unsigned k = 0; k < length; k++) coordinates[k] = (FT_Fixed)normalized[k] * 4;
+  return FT_Set_Var_Blend_Coordinates(f->face, length, length > 0 ? coordinates : NULL) == 0;
+}
+
+// Sets `f`'s size to `size` (26.6) in both FreeType and HarfBuzz; false if FreeType refuses it for the font.
+static bool set_size(struct font *f, uint64_t size) {
+  if (FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)size, 72, 72) != 0) return false;
+  hb_font_set_scale(f->shaper, (int)size, (int)size);
+  hb_font_set_ptem(f->shaper, (float)size / 64.0f);
+  return true;
+}
+
+static void close_font(struct font *f) {
+  hb_font_destroy(f->shaper);
+  FT_Done_Face(f->face);
+  free(f->bytes);
+  *f = (struct font){0};
+}
+
+// Makes `f` a font of `bytes` (which it takes); false if FreeType or HarfBuzz cannot read them, or if FreeType can draw it at no
+// size or not even at its default instance, as where its variation tables are broken.
 static bool open_font(struct font *f, unsigned char *bytes, size_t length) {
   FT_Face face;
   if (FT_New_Memory_Face(library, bytes, (FT_Long)length, 0, &face) != 0) {
@@ -841,14 +895,22 @@ static bool open_font(struct font *f, unsigned char *bytes, size_t length) {
   hb_face_destroy(hb_face);
   hb_ot_font_set_funcs(shaper);
   *f = (struct font){.used = true, .bytes = bytes, .length = length, .face = face, .shaper = shaper};
+  // FreeType reads the tables of a variable font's outlines once it knows its axes and is given a place on each: here each one's default.
+  bool sound = true;
+  if (FT_HAS_MULTIPLE_MASTERS(face)) {
+    FT_MM_Var *axes;
+    sound = FT_Get_MM_Var(face, &axes) == 0;
+    if (sound) {
+      FT_Fixed defaults[MAX_AXES] = {0};
+      sound = FT_Set_Var_Blend_Coordinates(face, axes->num_axis < MAX_AXES ? axes->num_axis : MAX_AXES, defaults) == 0;
+      FT_Done_MM_Var(library, axes);
+    }
+  }
+  if (!sound || !vary(f, NULL, 0) || !set_size(f, 16 * 64)) {
+    close_font(f);
+    return false;
+  }
   return true;
-}
-
-static void close_font(struct font *f) {
-  hb_font_destroy(f->shaper);
-  FT_Done_Face(f->face);
-  free(f->bytes);
-  *f = (struct font){0};
 }
 
 // Reads a whole bundled font file (to free); NULL if it cannot.
@@ -901,13 +963,6 @@ static struct font *font_of(uint64_t id) {
   return NULL;
 }
 
-// Sets `f`'s size to `size` (26.6) in both FreeType and HarfBuzz.
-static void set_size(struct font *f, uint64_t size) {
-  if (FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)size, 72, 72) != 0) quit(4, "FreeType could not set a size");
-  hb_font_set_scale(f->shaper, (int)size, (int)size);
-  hb_font_set_ptem(f->shaper, (float)size / 64.0f);
-}
-
 // A four-character tag member of U+20 to U+7E, as HarfBuzz's tag.
 static hb_tag_t tag_of(const struct json *object, const char *what) {
   size_t length;
@@ -922,8 +977,8 @@ static hb_tag_t tag_of(const struct json *object, const char *what) {
 // Sets `f`'s variation axes to a job's variations, each a tag and its value in thousandths of the axis's unit, in
 // HarfBuzz and FreeType alike; an axis the job does not name takes its default, and HarfBuzz clamps each value to
 // the font's range (CSS Fonts 4 §7.2: clamped to the values that are supported by the font). An axis the font
-// does not have is ignored.
-static void set_variations(struct font *f, const struct json *job) {
+// does not have is ignored. A font whose tables are broken at these values alone is drawn at its default instance; false if not even so.
+static bool set_variations(struct font *f, const struct json *job) {
   const struct json *list = json_member(job, "variations");
   if (list == NULL || list->kind != JSON_ARRAY) malformed("a job's variations are not an array");
   hb_variation_t variations[MAX_VARIATIONS];
@@ -946,19 +1001,7 @@ static void set_variations(struct font *f, const struct json *job) {
     if (count == MAX_VARIATIONS) malformed("more than 16 variations");
     variations[count++] = (hb_variation_t){.tag = tag, .value = (negative ? -(float)value : (float)value) / 1000.0f};
   }
-  hb_font_set_variations(f->shaper, variations, count);
-  if (FT_HAS_MULTIPLE_MASTERS(f->face)) {
-    // FreeType draws at HarfBuzz's normalized coordinates (after avar), 2.14 numbers as 16.16 ones; none for the
-    // default instance.
-    unsigned length;
-    const int *normalized = hb_font_get_var_coords_normalized(f->shaper, &length);
-    FT_Fixed coordinates[MAX_AXES];
-    if (length > MAX_AXES) length = MAX_AXES;
-    for (unsigned k = 0; k < length; k++) coordinates[k] = (FT_Fixed)normalized[k] * 4;
-    if (FT_Set_Var_Blend_Coordinates(f->face, length, length > 0 ? coordinates : NULL) != 0) {
-      quit(4, "FreeType could not set a font's variation");
-    }
-  }
+  return vary(f, variations, count) || vary(f, NULL, 0);
 }
 
 static bool font_job(const struct json *job, struct font **f, uint64_t *size, uint64_t id) {
@@ -968,8 +1011,10 @@ static bool font_job(const struct json *job, struct font **f, uint64_t *size, ui
     send_error(id, "INVALID_REQUEST", "no font has this fontId");
     return false;
   }
-  set_variations(*f, job);
-  set_size(*f, *size);
+  if (!set_variations(*f, job) || !set_size(*f, *size)) {
+    send_error(id, "UNSUPPORTED", "FreeType cannot draw the font at this size and variation");
+    return false;
+  }
   return true;
 }
 
@@ -1287,11 +1332,19 @@ static void serve_shape_text(uint64_t id, const struct json *job) {
   unsigned n;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buffer, &n);
   hb_glyph_position_t *position = hb_buffer_get_glyph_positions(buffer, &n);
+  // A font's tables may name glyphs that it has none of, each .notdef then, and may make thousands of glyphs of one.
+  uint32_t glyphs = f->face->num_glyphs > 0 ? (uint32_t)f->face->num_glyphs : 0;
   struct text r = {0};
   puts_text(&r, "\"glyphs\":[");
   for (unsigned i = 0; i < n; i++) {
+    if (r.length > MAX_FRAME - 4096) {
+      free(r.bytes);
+      hb_buffer_destroy(buffer);
+      send_error(id, "RESOURCE_LIMIT", "the run's glyphs are more than a frame may hold");
+      return;
+    }
     puts_text(&r, i == 0 ? "{\"glyphId\":\"" : ",{\"glyphId\":\"");
-    put_u64(&r, info[i].codepoint);
+    put_u64(&r, info[i].codepoint < glyphs ? info[i].codepoint : 0);
     puts_text(&r, "\",\"cluster\":\"");
     put_u64(&r, info[i].cluster - before_count);
     puts_text(&r, "\",\"advance\":");
@@ -1345,7 +1398,10 @@ static void serve_raster_glyph(uint64_t id, const struct json *job) {
   FT_Bitmap *bitmap = &slot->bitmap;
   size_t w = bitmap->width, h = bitmap->rows;
   unsigned char *alpha = malloc(w * h + 1);
-  if (alpha == NULL) quit(4, "out of memory");
+  if (alpha == NULL) {
+    send_error(id, "RESOURCE_LIMIT", "there is no memory left for the glyph's coverage");
+    return;
+  }
   for (size_t row = 0; row < h; row++) {
     const unsigned char *from = bitmap->pitch >= 0 ? bitmap->buffer + row * (size_t)bitmap->pitch
                                                    : bitmap->buffer + (h - 1 - row) * (size_t)-bitmap->pitch;

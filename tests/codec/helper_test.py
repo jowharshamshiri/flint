@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import random
+import resource
 import struct
 import subprocess
 import sys
@@ -32,9 +33,9 @@ def check(condition, what):
 
 
 class Helper:
-    def __init__(self, path, fonts):
+    def __init__(self, path, fonts, limits=None):
         self.process = subprocess.Popen([path, fonts], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, env={})
+                                        stderr=subprocess.PIPE, env={}, preexec_fn=limits)
         self.next_id = 1
 
     def send(self, kind, payload):
@@ -228,6 +229,85 @@ def jpeg_size(data):
     raise ValueError("no frame header")
 
 
+def tables_of(font):
+    """A TrueType or OpenType font's tables, by their tags."""
+    count, = struct.unpack(">H", font[4:6])
+    entries = [struct.unpack(">4sIII", font[at:at + 16]) for at in range(12, 12 + 16 * count, 16)]
+    return {tag: font[offset:offset + length] for tag, _, offset, length in entries}
+
+
+def font_of(version, tables):
+    """A font of these tables. No checksum is right, which no library here minds."""
+    directory, body, at = b"", b"", 12 + 16 * len(tables)
+    for tag, data in sorted(tables.items()):
+        directory += struct.pack(">4sIII", tag, 0, at + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    return version + struct.pack(">HHHH", len(tables), 0, 0, 0) + directory + body
+
+
+def multiplying(glyph, replacements):
+    """A GSUB table whose feature ccmp, which is always on, replaces `glyph` by `replacements`."""
+    script = struct.pack(">H4sH", 1, b"DFLT", 8) + struct.pack(">HH", 4, 0) + struct.pack(">HHHH", 0, 0xffff, 1, 0)
+    feature = struct.pack(">H4sH", 1, b"ccmp", 8) + struct.pack(">HHH", 0, 1, 0)
+    sequence = struct.pack(">H", len(replacements)) + b"".join(struct.pack(">H", g) for g in replacements)
+    subtable = struct.pack(">HHHH", 1, 8 + len(sequence), 1, 8) + sequence + struct.pack(">HHH", 1, 1, glyph)
+    lookup = struct.pack(">HH", 1, 4) + struct.pack(">HHHH", 2, 0, 1, 8) + subtable
+    return struct.pack(">IHHH", 0x10000, 10, 10 + len(script), 10 + len(script) + len(feature)) + script + feature + lookup
+
+
+def hostile_fonts(path, fonts, wpt):
+    """Fonts that ask for more than there is or name what they have not: each is refused, or drawn without, and the helper goes on. It has the
+    address space that the launcher gives it."""
+    helper = Helper(path, fonts, lambda: resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30)))
+    size = 16 * 64
+
+    def load(font):
+        while len(font) > 8 << 20:
+            result, _ = helper.job({"part": {"bytes": b64(font[:8 << 20])}})
+            assert "part" in result, result
+            font = font[8 << 20:]
+        return helper.job({"loadFont": {"bytes": b64(font)}})[0]
+
+    def shape(font_id, points):
+        return helper.job({"shapeText": {"variations": [], "before": [], "after": [], "script": "Latn", "fontId": font_id, "size": size,
+                                         "codePoints": points, "direction": "ltr", "language": "en", "features": []}})[0]
+
+    # Glyph variations of no version that there is.
+    variable = wpt("css/css-fonts/resources/avar/DesignSpaceWarpTestAvar1[opsz,wdth,wght].ttf")
+    tables = tables_of(variable)
+    tables[b"gvar"] = b"\xff\xff" + tables[b"gvar"][2:]
+    result = load(font_of(variable[:4], tables))
+    check(result.get("error", {}).get("code") == "UNSUPPORTED", f"loadFont of a font with a broken gvar table: UNSUPPORTED ({result})")
+    font = load(variable)["font"]["fontId"]
+    result, _ = helper.job({"fontMetrics": {"fontId": font, "size": size, "variations": [{"tag": "wght", "value": 900000}]}})
+    check("metrics" in result, "fontMetrics of the same font with the table that it has")
+
+    # A font that makes 64 glyphs of one, and 65536 of that one: more glyphs than a frame may tell of.
+    ahem = wpt("fonts/Ahem.ttf")
+    x = int(shape(load(ahem)["font"]["fontId"], [ord("X")])["glyphs"][0]["glyphId"])
+    many = load(font_of(ahem[:4], {**tables_of(ahem), b"GSUB": multiplying(x, [x] * 64)}))["font"]["fontId"]
+    check(len(shape(many, [ord("X")]).get("glyphs", [])) == 64, "shapeText: a font makes 64 glyphs of one")
+    result = shape(many, [ord("X")] * 65536)
+    check(result.get("error", {}).get("code") == "RESOURCE_LIMIT", f"shapeText of more glyphs than a frame holds: RESOURCE_LIMIT ({str(result)[:200]})")
+
+    # A font that makes a glyph that it has none of: .notdef, which can be drawn.
+    lacking = load(font_of(ahem[:4], {**tables_of(ahem), b"GSUB": multiplying(x, [0xfffe])}))["font"]["fontId"]
+    glyphs = shape(lacking, [ord("X")]).get("glyphs", [])
+    check([g["glyphId"] for g in glyphs] == ["0"], f"shapeText of a glyph that the font lacks: .notdef ({glyphs})")
+
+    # A WOFF2 file of 12 MiB whose one table is to take 1.1 GiB: under a hundred times the file, which its decoder allows.
+    claimed, packed = 1100 << 20, bytes(12 << 20)
+    varint = bytes([0x80 | claimed >> shift & 127 for shift in (28, 21, 14, 7)] + [claimed & 127])
+    directory = b"\x3f" + b"abcd" + varint
+    length = 48 + len(directory) + len(packed)
+    padding = -length % 4
+    header = struct.pack(">4s4sIHHIIHHIIIII", b"wOF2", b"\0\1\0\0", length + padding, 1, 0, 1 << 20, len(packed), 1, 0, 0, 0, 0, 0, 0)
+    result = load(header + directory + packed + bytes(padding))
+    check(result.get("error", {}).get("code") == "RESOURCE_LIMIT", f"loadFont of a WOFF2 file that asks for 1.1 GiB: RESOURCE_LIMIT ({result})")
+
+    check(helper.job({"fontAxes": {"fontId": "0"}})[0].get("axes") == [] and helper.close() == 0, "the helper goes on after each")
+
+
 def b64(data):
     return base64.b64encode(data).decode()
 
@@ -408,6 +488,8 @@ def main():
     answers = [helper.job({"encodePng": {"width": 1280, "height": 720, "bytes": b64(part)}}) for part in parts]
     check([list(result) for result, _ in answers] == [["rows"], ["rows"], ["png"]] and answers[2][1] == encoded, "encodePng of rows in three jobs: the same PNG")
     check(helper.job({"encodePng": {"width": 1280, "height": 720, "bytes": b64(noise)}})[1] == encoded, "encodePng after it: the same again")
+
+    hostile_fonts(helper_path, fonts, wpt)
 
     # Fonts. Ahem, loaded from TrueType: every glyph is a square of 1 em, ascent 0.8 em, descent 0.2 em.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/Ahem.ttf"))}})
