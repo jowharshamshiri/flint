@@ -1199,7 +1199,8 @@ where `python3` is deps.lock's Python (`@python`) and `TEST262` the root of the 
 CSS Text Decoration 4 leaves the pattern of a decoration line, and most of its place, to the implementation (§2.2, §2.4, "Text Decoration Line
 Uniformity"). Flint draws them as follows, in whole pixels, where t is the thickness.
 
-- Thickness: a length, or a percentage of the decorating box's font size, rounded to whole pixels, at least 1. `auto` and `from-font` are the underline
+- Thickness: a length, or a percentage of the decorating box's font size, rounded to whole pixels, at least 1. `thin`, `medium` and `thick` are 1, 3
+  and 5 px, as for borders. `auto` and `from-font` are the underline
   thickness of the decorating box's first available font, rounded alike.
 - Place: an underline begins at the font's underline position and goes down from there. An overline ends where one of the font's own thickness,
   which begins at the font's ascent, ends, and goes up from there. A line-through is about the middle of the x-height.
