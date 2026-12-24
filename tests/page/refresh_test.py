@@ -118,6 +118,11 @@ def frames(page):
         seen = page.run(show, f"<iframe src={path}></iframe>", "Next")
         check(seen == ["Next", 0], f"a frame whose document is {path} goes on, and leaves no entry", seen)
         check(page.at() == "/around", "  and the page around it stays", page.at())
+    for path in ["/meta", "/header"]:
+        page.go("/around")
+        seen = page.run("""path => new Promise(done => { const f = document.createElement('iframe'), seen = []; setTimeout(() => done(seen), 1500);
+            f.onload = () => { seen.push(f.contentDocument.title); if (seen.length === 2) done(seen); }; f.src = path; document.body.append(f); })""", path)
+        check(seen == [path[1:].capitalize(), "Next"], f"the load event of a frame fires for {path} and for where it goes", seen)
     page.go("/around")
     page.run(show, "<iframe sandbox=allow-same-origin src=/meta></iframe>", "Meta")
     seen = page.run("() => new Promise(done => setTimeout(() => done(document.querySelector('iframe').contentDocument.title), 200))")
