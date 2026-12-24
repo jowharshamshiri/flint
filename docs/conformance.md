@@ -181,7 +181,7 @@ whose helper is missing runs without it, and may still pass.
 
 ### The page gate
 
-The cases that run at `page`, of the three manifests html-dom.json, css.json and webapi.json, are `//tests/page:wpt_test`: each is a
+The cases that run at `page`, of the four manifests html-dom.json, css.json, webapi.json and layout-paint.json, are `//tests/page:wpt_test`: each is a
 page that `flint run` navigates to in a session of its own, on WPT's own test server. testharness.js reports to its window, which
 `evaluate` reads; what testdriver.js asks for, a click, keys and simple pointer actions, is done with the commands `click`, `key` and
 `type`; pictures are those of `screenshot`. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
