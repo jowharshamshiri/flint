@@ -21,6 +21,8 @@ from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 
 PLAIN = "<!doctype html><p id=p>home</p>"
 # Its last half comes only once the requests of its script have been seen: the document's own request is one of those at once.
+# Elements that are not displayed and the text in each. With the document, its type, html, head and body they are 100,000 nodes.
+MOST_NODES = "<!doctype html><body>" + "<i hidden>x</i>" * 49997 + "<i hidden></i>"
 SLOW = "<!doctype html><script>for (let i = 0; i < 12; i++) fetch('/wait?' + i);</script>"
 
 
@@ -56,7 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Set-Cookie", f"c{n}=secret{n}")
         if url.path == "/long":
             self.send_header("Set-Cookie", "long=" + "s" * 4093)
-        body = (SLOW if url.path == "/slow" else PLAIN).encode()
+        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>"}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if url.path == "/slow":
@@ -136,7 +138,20 @@ def cookies(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [requests, cookies]
+def nodes(launcher, origin):
+    """100,000 nodes that are live, by the parser and by script. A page of them loads in time that grows as its length does."""
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher, [origin], folder, 20000)
+        answer = flint.ask("navigate", url=origin + "/most-nodes")
+        check(isinstance(answer, dict), "a page may have 100,000 nodes", answer)
+        check(flint.ask("evaluate", source="() => document.querySelectorAll('i').length") == {"value": 49998}, "  which are all there")
+        check(flint.ask("evaluate", source="() => { document.createTextNode('x'); }") == "RESOURCE_LIMIT", "script's one more ends the page with RESOURCE_LIMIT")
+        answer = flint.ask("navigate", url=origin + "/too-many-nodes")
+        check(answer == "RESOURCE_LIMIT", "a page of 100,001 is RESOURCE_LIMIT", answer)
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
+PARTS = [requests, cookies, nodes]
 
 
 def main():
