@@ -169,6 +169,7 @@ The JavaScript engine has the can `mathcan` built in, whose product by a power o
 | `woff2` | library | MIT |
 | `glibc` | library | LGPL-2.1-or-later |
 | `mathcan` | can | Apache-2.0, with a part made from musl (MIT) |
+| `almanac` | can | Apache-2.0 |
 | `shed` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |

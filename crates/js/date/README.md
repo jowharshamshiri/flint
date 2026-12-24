@@ -23,6 +23,10 @@ an `i32`.
 | `to_iso_string(t) -> Option<Vec<u16>>` | Date.prototype.toISOString (§21.4.4.36, the format of §21.4.1.32): `2019-01-01T00:00:00.000Z`, with the six-digit signed year outside 0 to 9999; `None` where it throws a RangeError, for NaN and for a year beyond ±999,999 |
 | `parse(units: &[u16]) -> u64` | Date.parse (§21.4.3.2): the Date Time String Format of §21.4.1.32 in all its forms (date-only forms as UTC, date-time forms without an offset as local time, `24:00` as the end of the day, `-000000` refused, a day past its month's end refused), and the forms that `to_date_string`, `to_date_part` and `to_utc_string` produce, so that each of those and `to_iso_string` round-trips; in `to_date_string`'s form any `GMT+HHMM` or `GMT-HHMM` offset applies and any name in parentheses, or none, is taken, and the day's name is not checked against the date. NaN for anything else |
 
+The calendar and the ISO 8601 form are those of the can [almanac](https://github.com/jowharshamshiri/almanac). What is here is ECMA-262's: its
+arithmetic on doubles, its string forms, what `Date.parse` takes beside that form, and years that the can does not hold, which
+go through it by the calendar's period of 400 years.
+
 The engine supplies the time now, from its host's clock (Date.now, `new Date()`), and the conversions of its arguments; this crate does
 the arithmetic and text. Strings are UTF-16 code units (`Vec<u16>`).
 
