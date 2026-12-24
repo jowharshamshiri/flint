@@ -1,0 +1,145 @@
+"""The memory of a session: its processes have at most 512 MiB in use together (docs/specification.md §11).
+
+    memory_test.py FLINT GREEDY_WORKER GREEDY_SUPERVISOR TRAPPED_WORKER [PART...]
+
+`ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `natively` has a
+page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
+RESOURCE_LIMIT, and the same session goes on. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
+worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
+FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
+"""
+
+import http.server
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+
+MIB = 1024 * 1024
+MOST = 512 * MIB
+MESSAGE = "the page was ended: the session has used up its 512 MiB of memory"
+# A sheet of 16 MiB whose tokens are one letter each and make no rule: it is within every limit that counts.
+PAGES = {
+    "/": "<!doctype html><p id=p>home</p>",
+    "/tokens": "<!doctype html><style>" + "a " * (8 * MIB - 100) + "</style><p>p</p>",
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = PAGES[self.path].encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+def processes(flint):
+    """The processes of a session by their names: the launcher and its children."""
+    pids = [flint.process.pid]
+    with open(f"/proc/{pids[0]}/task/{pids[0]}/children", encoding="ascii") as children:
+        pids += [int(pid) for pid in children.read().split()]
+    named = {}
+    for pid in pids:
+        with open(f"/proc/{pid}/comm", encoding="ascii") as comm:
+            named[comm.read().strip()] = pid
+    return named
+
+
+class Meter:
+    """What these processes have in use together, looked at as often as this host does it: the most of it."""
+
+    def __init__(self, pids):
+        self.files = [open(f"/proc/{pid}/statm", "rb", buffering=0) for pid in pids]
+        self.most = self.looks = 0
+        self.on = True
+        self.thread = threading.Thread(target=self.run)
+        self.thread.start()
+
+    def run(self):
+        page = os.sysconf("SC_PAGESIZE")
+        while self.on:
+            total = 0
+            for file in self.files:
+                try:
+                    total += int(os.pread(file.fileno(), 64, 0).split()[1]) * page
+                except (OSError, IndexError):
+                    pass
+            self.most = max(self.most, total)
+            self.looks += 1
+
+    def end(self):
+        self.on = False
+        self.thread.join()
+        for file in self.files:
+            file.close()
+        return self.most
+
+
+def ceiling(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        for round_ in range(5):
+            flint = Flint(launchers[1], [origin], folder)
+            named = processes(flint)
+            meter = Meter(named.values())
+            answer = flint.ask("viewport", width=800, height=600)
+            most = meter.end()
+            check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that takes memory without an end is RESOURCE_LIMIT", answer)
+            check(300 * MIB < most <= MOST, f"at most 512 MiB were in use: {most / MIB:.0f}, by {meter.looks} looks", most)
+            check(processes(flint).get("flint-superviso") == named["flint-superviso"] and flint.close() == 0, "and the supervisor went on until its close")
+
+
+def natively(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 60000)
+        supervisor = processes(flint)["flint-superviso"]
+        for path in PAGES:
+            if path != "/":
+                answer = flint.ask("navigate", url=origin + path)
+                check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", f"a page that uses up the memory is RESOURCE_LIMIT ({path})", answer)
+                answer = flint.ask("navigate", url=origin + "/")
+                check(isinstance(answer, dict) and flint.ask("text", node=flint.ask("query", selector="#p")["node"]) == {"text": "home"}, "and the next is shown", answer)
+                check([entry["message"] for entry in flint.ask("console")["entries"]] == [MESSAGE], "and the console says what became of the first")
+        check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
+
+
+def without_a_page(launchers, origin):
+    done = subprocess.run([launchers[2], "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env={})
+    check(done.returncode == 4 and done.stdout == "" and '"code":"FATAL"' in done.stderr and "more memory" in done.stderr,
+          "a session that is over its memory without a page ends with 4, and says so", (done.returncode, done.stderr))
+
+
+def crash(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[3], [origin], folder)
+        answer = flint.ask("viewport", width=800, height=600)
+        check(answer == "PROCESS_CRASH" and flint.ask("info")["state"] == "Failed", "a worker that ends by SIGTRAP with memory to spare has crashed", answer)
+        check(flint.close() == 0, "close ends flint with 0")
+
+
+def main():
+    launchers = [launcher_of(given) for given in sys.argv[1:5]]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    for part in [ceiling, natively, without_a_page, crash]:
+        if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
+            part(launchers, origin)
+    server.shutdown()
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

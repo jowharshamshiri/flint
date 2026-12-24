@@ -183,10 +183,26 @@ ends the run with status 4.
 |---|---|
 | `{"op":"spawn","role":"worker"}`, `"network"` or `"codec"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them |
 | `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends (a writer of `.in`, which kept the child's reads waiting, and a reader of `.out`) and removes their names |
-| `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it |
+| `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it, and says why it ended: `{"ended":"memory"}` if the launcher had ended it for the session's memory (below), else `{"ended":"other"}` |
 
-Each reply, on descriptor 3, is `{"ok":true,"streamed":false,"result":{}}` or `{"ok":false,"error":{...}}`, with
-the request's id and generation. `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
+Each reply, on descriptor 3, is `{"ok":true,"streamed":false,"result":{}}`, for `terminate` with what it says in `result`,
+or `{"ok":false,"error":{...}}`, with the request's id and generation.
+
+#### The session's memory
+
+Section 11 gives a session 512 MiB for all its processes. The launcher adds up what they have resident (`/proc/PID/statm`, its own
+included) and ends the page, its worker and its codec helper, once that is over 480 MiB. The supervisor hears of it when it has the
+generation ended, and answers `RESOURCE_LIMIT`; the console has the same words. A process that ends in any other way is
+`PROCESS_CRASH`, one that Rattle's runtime stops with SIGTRAP too, since a used-up stack ends so as well as refused memory. A session
+that is over the 480 MiB without a page ends with status 4 and a `FATAL` diagnostic. Each process may also have at most 1 GiB of
+address space (`RLIMIT_AS`), of which every Rattle program reserves 256 MiB that it does not use.
+
+The launcher looks again after as long as it would take to fill the room that is left at 8 MiB a millisecond, and after 1 ms at the
+least. The 32 MiB up to 512 are for what is taken between two looks, and for what no look sees, such as pipes and page tables. They were
+measured on 2026-12-24 (12 processors, Linux 7.0.14) with `tests/children/greedy.c`, a worker that does nothing but touch new pages,
+which that host gives at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
+was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. An idle session is looked at 17 times a second, for 0.15%
+of a processor. `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
 the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 
 ### Worker requests

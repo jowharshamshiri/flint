@@ -20,7 +20,7 @@ use automation::result;
 use automation::state::{self, Admission, State};
 use automation::wait;
 use crate::broker::{Broker, Failure, Fetched, Trip};
-use crate::child::{Broken, Launcher};
+use crate::child::{Broken, Ended, Launcher};
 use crate::hub::{self, Awaited, Hub, News, Piece, Who};
 use crate::os::{self, Read};
 use crate::cli::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
@@ -170,20 +170,27 @@ fn resize(hub: &mut Hub, viewport: Viewport, deadline: u64) -> Asked {
     }
 }
 
-/// Ends the worker after it broke, failed or missed a deadline; the session is Failed. False if the launcher could
-/// not end it, after which the supervisor cannot go on.
+/// Ends the worker after it broke, failed or missed a deadline; the session is Failed: whether the launcher had ended it for its
+/// memory, which the console is told too. An error if the launcher could not end it, after which the supervisor cannot go on.
 #[unconfined]
-fn retire(session: &mut Session, broken: Broken) -> bool {
+fn retire(session: &mut Session, broken: Broken) -> Result<Ended, Broken> {
+    let ended = fail_session(session);
     let mut message = Text::new();
     message.raw(b"the page worker was ended: ");
-    message.raw(broken.message());
+    let starved = broken == Broken::Ended && ended == Ok(Ended::Memory);
+    message.raw(if starved { b"the session's memory is used up" } else { broken.message() });
+    if starved {
+        let generation = session.next_generation.saturating_sub(1);
+        session.console.push(generation, b"error", STARVED.to_vec());
+    }
     os::line(os::STDERR, &envelope::diagnostic(Diagnostic::ChildTerminated, b"", &message.bytes));
-    fail_session(session)
+    ended
 }
 
-/// The session has no document any more, and no navigation under way: it is Failed. False if the launcher could not end the worker.
+/// The session has no document any more, and no navigation under way: it is Failed: how the worker ended, or an error if
+/// the launcher could not end it.
 #[unconfined]
-fn fail_session(session: &mut Session) -> bool {
+fn fail_session(session: &mut Session) -> Result<Ended, Broken> {
     session.state = State::Failed;
     session.document = None;
     session.travel = None;
@@ -194,8 +201,9 @@ fn fail_session(session: &mut Session) -> bool {
 /// Answers a command whose worker, or codec helper, broke: the worker is ended.
 #[unconfined]
 fn broke(session: &mut Session, id: &[u8], who: Who, broken: Broken) -> Handled {
-    let fatal = !retire(session, broken);
-    let (code, message) = broken_code(who, broken);
+    let ended = retire(session, broken);
+    let (code, message) = broken_code(who, broken, ended == Ok(Ended::Memory));
+    let fatal = ended.is_err();
     Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
 }
 
@@ -212,8 +220,13 @@ fn answer(response: Vec<u8>) -> Handled {
     Handled { response, close: false, fatal: false }
 }
 
-fn broken_code(who: Who, broken: Broken) -> (Code, &'static [u8]) {
+/// What a page that the launcher ended for the session's memory is told as.
+const STARVED: &'static [u8] = b"the page was ended: the session has used up its 512 MiB of memory";
+
+/// What a process that broke is told as; `starved` says that the session ran out of memory (docs/specification.md §11).
+fn broken_code(who: Who, broken: Broken, starved: bool) -> (Code, &'static [u8]) {
     match (who, broken) {
+        (Who::Worker | Who::Codec, Broken::Ended) if starved => (Code::ResourceLimit, STARVED),
         (Who::Worker, Broken::Timeout) => (Code::Timeout, b"the page worker missed the deadline and was ended"),
         (Who::Worker, Broken::Violation(_)) => (Code::ProcessCrash, b"the page worker broke the internal protocol and was ended"),
         (Who::Worker, _) => (Code::ProcessCrash, b"the page worker crashed"),
@@ -406,8 +419,9 @@ fn astray(code: Code, message: &[u8], fatal: bool) -> Astray {
 /// The page worker broke: it is ended.
 #[unconfined]
 fn lost(session: &mut Session, who: Who, broken: Broken) -> Astray {
-    let fatal = !retire(session, broken);
-    let (code, message) = broken_code(who, broken);
+    let ended = retire(session, broken);
+    let (code, message) = broken_code(who, broken, ended == Ok(Ended::Memory));
+    let fatal = ended.is_err();
     astray(code, message, fatal)
 }
 
@@ -418,13 +432,13 @@ fn failed(session: &mut Session, failure: Failure) -> Astray {
         // Nothing was sent: nothing changes.
         Failure::Denied(message) => Astray { code: Code::PolicyDenied, message: message.to_vec(), denied: true, fatal: false },
         Failure::Failed(code, message) => {
-            let fatal = !fail_session(session);
+            let fatal = fail_session(session).is_err();
             astray(code, message, fatal)
         }
         Failure::Broken(broken) => {
             let ended = fail_session(session);
-            let fatal = !restart_network(session) || !ended;
-            let (code, message) = broken_code(Who::Network, broken);
+            let fatal = !restart_network(session) || ended.is_err();
+            let (code, message) = broken_code(Who::Network, broken, false);
             astray(code, message, fatal)
         }
     }
@@ -527,7 +541,7 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
                 },
                 // The document is not one that the page shows: it has failed, as one that was not fetched.
                 Asked::Refused(code, message) => {
-                    let fatal = !retire(session, Broken::Refused);
+                    let fatal = retire(session, Broken::Refused).is_err();
                     return Err(astray(code, &message, fatal));
                 }
                 Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
@@ -587,7 +601,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
     session.document = None;
     if let Err(broken) = session.hub.start_worker(generation, Some(fetched.url.clone())) {
         session.state = State::Failed;
-        let (code, message) = broken_code(Who::Worker, broken);
+        let (code, message) = broken_code(Who::Worker, broken, false);
         return Err(astray(code, message, broken == Broken::Refused));
     }
     let count = session.history.entries.len();
@@ -675,7 +689,7 @@ fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astr
         }
         (_, true) => Err(lost(session, who, broken)),
         // The page that is left ends sooner.
-        (_, false) => if session.hub.end_worker() { Ok(()) } else { Err(astray(Code::Internal, b"the launcher could not end a child", true)) },
+        (_, false) => if session.hub.end_worker().is_ok() { Ok(()) } else { Err(astray(Code::Internal, b"the launcher could not end a child", true)) },
     }
 }
 
@@ -689,7 +703,7 @@ fn loaded(session: &mut Session, wait: &[u8], deadline: u64) -> Result<(), Astra
     match ask(&mut session.hub, &load.bytes, 0, deadline) {
         Asked::Done(_) => Ok(()),
         Asked::Refused(code, message) => {
-            let fatal = !retire(session, Broken::Refused);
+            let fatal = retire(session, Broken::Refused).is_err();
             Err(astray(code, &message, fatal))
         }
         Asked::Broke(who, broken) => Err(lost(session, who, broken)),
@@ -878,7 +892,7 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
         match ask(&mut session.hub, traverse, 0, deadline) {
             Asked::Done(_) => follow(session, deadline),
             Asked::Refused(code, message) => {
-                let fatal = !retire(session, Broken::Refused);
+                let fatal = retire(session, Broken::Refused).is_err();
                 Err(astray(code, &message, fatal))
             }
             Asked::Broke(who, broken) => Err(lost(session, who, broken)),
@@ -1009,7 +1023,7 @@ fn page_answer(session: &mut Session, request: &Request, asked: Asked, acts: boo
         Asked::Refused(code, message) => {
             // A script that ran past a limit ended the page (§8.2).
             let ended = code == Code::ResourceLimit && message.starts_with(b"the page ended");
-            let fatal = ended && !retire(session, Broken::Refused);
+            let fatal = ended && retire(session, Broken::Refused).is_err();
             Handled { response: envelope::failure(Some(id), code, &message), close: false, fatal }
         }
         Asked::Broke(who, broken) => broke(session, id, who, broken),
@@ -1328,7 +1342,7 @@ fn serve(mut session: Session) -> u8 {
             Ok(ready) => ready,
             Err((who, broken)) => {
                 let went_on = if who != Who::Network {
-                    retire(&mut session, broken)
+                    retire(&mut session, broken).is_ok()
                 } else if session.travel.is_some() {
                     match unsettled(&mut session, who, broken) {
                         Ok(()) => true,

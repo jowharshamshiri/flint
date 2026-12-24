@@ -36,7 +36,11 @@
 // the system calls of their allowlists, answer the denied calls below with EPERM so that a program sees the
 // refusal, and kill the process for any other call (§12 S01).
 //
-// Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal; 3 if the
+// It looks at the memory that they have in use together, sooner the less room is left, and ends the page when that passes the session's
+// budget (§11): the supervisor learns why when it has the generation ended.
+//
+// Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal, or the session is over its
+// budget without a page; 3 if the
 // launcher cannot set up a mechanism that isolation needs, which it names on standard error without starting
 // anything; 128 + the signal's number after SIGTERM, SIGINT or SIGHUP, once every child has ended. If the launcher
 // itself is killed, each child is killed by the kernel (PR_SET_PDEATHSIG).
@@ -69,6 +73,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // The supervisor's private folder descriptor (above), and the descriptor that holds a program while it is
@@ -78,6 +83,12 @@ enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 // A control frame is short; anything longer is a broken supervisor.
 #define MAX_CONTROL_FRAME 512
 #define MAX_CHILDREN 8
+
+// The memory that the session's processes may have in use together (docs/specification.md §11: 512 MiB), less what they may take
+// between two looks at it and what no look sees, such as pipes and page tables (docs/interfaces.md says how that was measured).
+#define BUDGET_KIB (480L * 1024)
+// The next look comes before a process could fill the room that is left: faster than any was measured to, in KiB a millisecond.
+#define FILL_KIB_PER_MS (8L * 1024)
 
 // ---------------------------------------------------------------------------------------------------------------
 // Diagnostics: one JSON line on standard error (wire-v1.json, "diagnostic"), with no host path.
@@ -460,7 +471,9 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   arrange(fds, count);
   if (syscall(SYS_close_range, (unsigned)count, PROGRAM_FD - 1, 0) != 0) sandbox_failed("closing descriptors");
   if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
-  limit(RLIMIT_CORE, 0, "RLIMIT_CORE");
+  // 1 and not 0: a core pattern that is a pipe, as Ubuntu's, ignores 0 and would be given the page's memory (core(5)). Linux
+  // takes 1 as no dump at all (fs/coredump.c), and a dump to a file needs more than a byte.
+  limit(RLIMIT_CORE, 1, "RLIMIT_CORE");
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
   if (role != SUPERVISOR) {
@@ -504,6 +517,8 @@ static pid_t start(enum role role, int program, int *fds, int count, char **argv
 
 struct child {
   pid_t pid;  // 0 once reaped
+  bool used;     // whether the supervisor has yet to end the generation: its place is not given to another until then
+  bool over;     // the launcher ended it since the session's memory was over the budget
   enum role role;
   uint64_t generation;
   int keep_in;   // the launcher's writer of w<generation>.in, until the supervisor has attached
@@ -539,7 +554,7 @@ static bool drain_lines(void) {
 
 static struct child *find(uint64_t generation) {
   for (int i = 0; i < MAX_CHILDREN; i++) {
-    if (children[i].pid != 0 && children[i].generation == generation) return &children[i];
+    if (children[i].used && children[i].generation == generation) return &children[i];
   }
   return NULL;
 }
@@ -581,7 +596,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
   if (find(generation) != NULL) return "the generation already has a child";
   struct child *slot = NULL;
   for (int i = 0; i < MAX_CHILDREN && slot == NULL; i++) {
-    if (children[i].pid == 0) slot = &children[i];
+    if (!children[i].used) slot = &children[i];
   }
   if (slot == NULL) return "too many children";
   if (role == WORKER) {
@@ -598,7 +613,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     unlinkat(folder, in, 0);
     return "making the worker's output FIFO";
   }
-  *slot = (struct child){.pid = 0, .role = role, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true};
+  *slot = (struct child){.pid = 0, .used = true, .role = role, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true};
   // Readers first, so that the writers' opens do not wait: the child's standard input is a reader of .in. Until the
   // supervisor has opened its own end, the launcher holds a writer of .in, so that the child's first read waits for
   // the supervisor rather than finding no writer and the end of its input; and a reader of .out, so that the child's
@@ -632,6 +647,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
   if (child_out >= 0) close(child_out);
   if (failure != NULL) {
     forget_names(slot);
+    slot->used = false;
     errno = saved;
   }
   return failure;
@@ -728,14 +744,15 @@ static bool parse_control(const char *frame, struct control *c) {
   return *at == '\0';
 }
 
-static bool reply(const struct control *c, const char *failure, int error) {
+// Answers a control request with `result`, an object's JSON text, or with what failed.
+static bool reply(const struct control *c, const char *result, const char *failure, int error) {
   char body[MAX_CONTROL_FRAME + 64];
   int length;
   if (failure == NULL) {
     length = snprintf(body, sizeof body,
                       "{\"v\":1,\"kind\":\"reply\",\"id\":\"%s\",\"generation\":\"%s\",\"payload\":"
-                      "{\"ok\":true,\"streamed\":false,\"result\":{}}}",
-                      c->id, c->generation_text);
+                      "{\"ok\":true,\"streamed\":false,\"result\":%s}}",
+                      c->id, c->generation_text, result);
   } else {
     length = snprintf(body, sizeof body,
                       "{\"v\":1,\"kind\":\"reply\",\"id\":\"%s\",\"generation\":\"%s\",\"payload\":"
@@ -768,21 +785,85 @@ static enum served serve_control(int from) {
   switch (c.op) {
     case SPAWN: {
       const char *failure = spawn_child(c.generation, c.role);
-      replied = reply(&c, failure, failure == NULL ? 0 : errno);
+      replied = reply(&c, "{}", failure, failure == NULL ? 0 : errno);
       break;
     }
     case ATTACHED:
       // A child that has already ended was reaped, which removed its names; the supervisor sees its channel end.
       if (child != NULL) forget_names(child);
-      replied = reply(&c, NULL, 0);
+      replied = reply(&c, "{}", NULL, 0);
       break;
-    case TERMINATE:
-      // A child that has already ended has nothing left to end.
-      if (child != NULL) end_child(child);
-      replied = reply(&c, NULL, 0);
+    case TERMINATE: {
+      // A child that has already ended has nothing left to end but its place.
+      bool memory = false;
+      if (child != NULL) {
+        end_child(child);
+        memory = child->over;
+        child->used = false;
+      }
+      replied = reply(&c, memory ? "{\"ended\":\"memory\"}" : "{\"ended\":\"other\"}", NULL, 0);
       break;
+    }
   }
   return replied ? SERVED : BROKEN;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The session's memory.
+
+// The memory that a process has in use, in KiB; 0 for one that is gone.
+static long in_use(pid_t pid) {
+  char path[32], text[64];
+  snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  ssize_t got = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (got <= 0) return 0;
+  text[got] = '\0';
+  long size, resident;
+  if (sscanf(text, "%ld %ld", &size, &resident) != 2) return 0;
+  return resident * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
+// What all of the session's processes have in use together.
+static long session_in_use(void) {
+  long sum = in_use(getpid());
+  if (supervisor != 0) sum += in_use(supervisor);
+  for (int i = 0; i < MAX_CHILDREN; i++) {
+    if (children[i].pid != 0) sum += in_use(children[i].pid);
+  }
+  return sum;
+}
+
+static _Noreturn void finish(int code);
+
+// Keeps the session within its budget: over it, the page ends, which is its worker and the codec helper that works for it alone; and
+// the session, if it is over the budget without them. Returns after how many milliseconds to look again.
+static int keep_budget(void) {
+  long used = session_in_use();
+  if (used > BUDGET_KIB) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+      struct child *c = &children[i];
+      if (c->pid != 0 && c->role != NETWORK) {
+        end_child(c);
+        c->over = true;
+      }
+    }
+    used = session_in_use();
+    if (used > BUDGET_KIB) {
+      diagnose("FATAL", "the session's processes took more memory than it may have, without a page", 0);
+      finish(4);
+    }
+  }
+  long pause = (BUDGET_KIB - used) / FILL_KIB_PER_MS;
+  return pause < 1 ? 1 : (int)pause;
+}
+
+static long now_ms(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) startup_failed("reading the clock");
+  return now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -943,8 +1024,15 @@ int main(int argc, char **argv) {
   int requests = to_launcher[0];
 
   struct pollfd watched[2] = {{.fd = signals, .events = POLLIN}, {.fd = requests, .events = POLLIN}};
+  long look = now_ms();
   for (;;) {
-    if (poll(watched, 2, -1) < 0) {
+    long now = now_ms();
+    if (now >= look) {
+      int pause = keep_budget();
+      look = now_ms() + pause;
+      now = look - pause;
+    }
+    if (poll(watched, 2, (int)(look - now)) < 0) {
       if (errno == EINTR) continue;
       diagnose("FATAL", "poll", errno);
       finish(4);
