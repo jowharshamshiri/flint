@@ -1124,7 +1124,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 476 included, all at `page`, and 1,004 excluded; 60 included cases are partial.
+1,480 cases: 475 included, all at `page`, and 1,005 excluded; 61 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1155,7 +1155,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too | 9 |
 | `abort` | §14: dependencies requiring an excluded feature | `focus-dynamic-type-change-on-blur.html`, which waits by the `get_signal` of testharness.js, an AbortController. What it asks of focus, `tests/page/forms_test.py` asks too | 20 |
 | `encodings` | F03: encoding UTF-8 only | Pages in EUC-JP and windows-1252; the subtest of `accept-charset="iso-8859-1"` | 2 |
-| `embedded-objects` | F14's frames | The focus of a document in an `object` | 1 |
+| `embedded-objects` | F14's frames | The focus of a document in an `object`; `submission-checks.window.html`, whose forms go to a `frame` element | 2 |
 | `image-maps` | §9: the profile is finite, and names no image map | `autofocus-area.html` | 1 |
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
 | `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
@@ -1180,7 +1180,8 @@ container and a shadow host, none for a label, and "Otherwise, return null". The
 
 It takes out `/focus/focus-visible-element-in-overflow-hidden-container.html` and `/focus/focus-large-element-in-overflow-hidden-container.html`, whose
 references show that `focus()` does not scroll a box in which the element is seen already. The HTML Standard's last step of `focus()` is to "scroll a target
-into view" with "auto", "center" and "center", which brings the element's center to that of each box around it, seen or not.
+into view" with "auto", "center" and "center", which brings the element's center to that of each box around it, seen or not. Both cases passed while
+Flint scrolled no farther than it must, against that step.
 
 ## Test262: the F05 JavaScript profile
 

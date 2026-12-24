@@ -141,15 +141,55 @@ pub struct Forms {
     firing: Vec<NodeId>,
     /// A radio button of the page has had a `form` attribute, whose form may come, go or be named anew.
     apart: bool,
+    /// The forms whose submit button is being clicked, while the listeners of the click run; and where one that such a listener submitted is
+    /// to go, unless the button submits it after that (§4.10.22.3, "plan to navigate": a form's later submission takes the place of one
+    /// that has not gone yet).
+    clicked: Vec<NodeId>,
+    held: Vec<(NodeId, Vec<u16>, Navigation)>,
+    /// How many submissions went.
+    sent: u64,
+    /// The names by which script has found an element of a form in the form, oldest first (§4.10.3, "past names map").
+    past: Vec<(NodeId, Vec<u16>, NodeId)>,
 }
 
 impl Forms {
     pub fn new() -> Forms {
-        Forms { states: HashMap::new(), gathering: Vec::new(), firing: Vec::new(), apart: false }
+        Forms { states: HashMap::new(), gathering: Vec::new(), firing: Vec::new(), apart: false, clicked: Vec::new(), held: Vec::new(), sent: 0, past: Vec::new() }
     }
 
     pub fn forget(&mut self, node: NodeId) {
         self.states.remove(&node);
+        self.past.retain(|(form, _, element)| *form != node && *element != node);
+    }
+
+    /// Notes that script found `element` in `form` by this name.
+    pub fn found(&mut self, form: NodeId, wanted: &[u16], element: NodeId) {
+        for (of, name, was) in &mut self.past {
+            if *of == form && name.as_slice() == wanted {
+                *was = element;
+                return;
+            }
+        }
+        self.past.push((form, wanted.to_vec(), element));
+    }
+
+    /// The names by which script has found elements of a form, and the elements.
+    pub fn past_names(&self, dom: &Dom, form: NodeId) -> Vec<(Vec<u16>, NodeId)> {
+        let mut out: Vec<(Vec<u16>, NodeId)> = Vec::new();
+        for (of, name, element) in &self.past {
+            if *of == form && owner_of(dom, *element) == Some(form) {
+                out.push((name.clone(), *element));
+            }
+        }
+        out
+    }
+
+    /// An element's form may be another now: the names that script found it by in a form that is not its own are forgotten.
+    fn part(&mut self, dom: &Dom, element: NodeId) {
+        if self.past.iter().any(|(_, _, of)| *of == element) {
+            let owner = owner_of(dom, element);
+            self.past.retain(|(form, _, of)| *of != element || Some(*form) == owner);
+        }
     }
 
     fn state(&mut self, element: NodeId) -> &mut State {
@@ -268,8 +308,15 @@ pub fn button_type(dom: &Dom, element: NodeId) -> InputType {
         InputType::Reset
     } else if name::equal_ignoring_ascii_case(&written, &name::ascii(b"button")) {
         InputType::Button
-    } else {
+    } else if name::equal_ignoring_ascii_case(&written, &name::ascii(b"submit")) {
         InputType::Submit
+    } else {
+        // The "auto state".
+        let in_select = match dom.parent_element(element) {
+            Ok(Some(parent)) => is_html(dom, parent, b"select"),
+            _ => false,
+        };
+        if in_select || has(dom, element, b"command") || has(dom, element, b"commandfor") { InputType::Button } else { InputType::Submit }
     }
 }
 
@@ -593,6 +640,7 @@ pub fn placed(host: &mut Window, element: NodeId) {
 /// An element went out of a tree, from under `old_ancestor`. A radio button's group is settled if its form is another now: one outside of
 /// what was removed, or one that it named.
 pub fn removed(host: &mut Window, element: NodeId, old_ancestor: NodeId) {
+    host.page.forms.part(&host.nodes.dom, element);
     let dom = &host.nodes.dom;
     if is_html(dom, element, b"form") {
         settle_apart(host);
@@ -630,6 +678,9 @@ pub fn attribute_changed(host: &mut Window, element: NodeId, local: &[u16]) {
                     state.checked = None;
                 }
             }
+        }
+        if is(b"form") {
+            host.page.forms.part(&host.nodes.dom, element);
         }
         if has(&host.nodes.dom, element, b"form") && control_of(&host.nodes.dom, element) == Some(Control::Input(InputType::Radio)) {
             host.page.forms.apart = true;
@@ -1093,9 +1144,20 @@ pub fn message(host: &Window, element: NodeId, wrong: u16) -> Vec<u16> {
 
 // ---- Submission (§4.10.22)
 
-/// The entries that a form submits, with the button that submits it (§4.10.22.4); None while they are being gathered already.
+/// The entries that a form submits, with the button that submits it (§4.10.22.4); None while they are being gathered already. The form may
+/// be another document's, which knows what its controls hold.
 #[unconfined]
 pub fn entries_of(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, budget: u32) -> Completion<Option<FormData>> {
+    let document = done!(agent, agent.host.nodes.dom.node_document(form));
+    let own = agent.host.page.realm;
+    let before = frames::enter(agent, agent.host.realm_of_document(document).unwrap_or(own))?;
+    let found = entries_here(agent, form, submitter, budget);
+    frames::leave(agent, before)?;
+    found
+}
+
+#[unconfined]
+fn entries_here(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, budget: u32) -> Completion<Option<FormData>> {
     if agent.host.page.forms.gathering.contains(&form) {
         return Ok(None);
     }
@@ -1152,7 +1214,13 @@ fn gather(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>, bu
         }
         let is_charset = kind == Control::Input(InputType::Hidden) && name::equal_ignoring_ascii_case(&named, &name::ascii(b"_charset_"));
         add(&named, if is_charset { name::ascii(b"UTF-8") } else { value_of(host, element) });
-        if let (true, Some(direction)) = (kind.is_text(), attribute(dom, element, b"dirname")) {
+        // Every control with text has it but a number field, and so do a hidden field and an `input` that submits.
+        let directed = match kind {
+            Control::Input(InputType::Number) => false,
+            Control::Input(InputType::Hidden | InputType::Submit) => true,
+            _ => kind.is_text(),
+        };
+        if let (true, Some(direction)) = (directed, attribute(dom, element, b"dirname")) {
             if direction.len() > 0 {
                 let rtl = css::matching::is_rtl(dom, &input::state(host), element) == Ok(true);
                 add(&direction, name::ascii(if rtl { b"rtl" } else { b"ltr" }));
@@ -1227,7 +1295,7 @@ pub fn submit(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>
     };
     let verdict = csp::should_block_form_submission(&agent.host.page.policies, &asked, agent.host.page.upgrades());
     agent.host.note(&verdict.violations, b"form-action", Resource::Url(to.clone()), &[], Some(form), None);
-    if verdict.blocked || (to.scheme != b"http" && to.scheme != b"https") {
+    if verdict.blocked || (to.scheme != b"http" && to.scheme != b"https" && to.scheme != b"about") {
         return Ok(());
     }
     let mut pairs: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
@@ -1267,7 +1335,51 @@ pub fn submit(agent: &mut Agent<Window>, form: NodeId, submitter: Option<NodeId>
     // A form that a document submits before it has loaded takes the entry's place, if the document itself is what goes.
     let replace = !agent.host.page.scripting.is_loaded() && done!(agent, frames::is_own_target(agent, form, target.clone()));
     let number = crate::history::note_submission(&mut agent.host);
-    frames::navigate_target(agent, form, target, Navigation::To { url: to, replace, form: Some(number), post, source: Source { policy, upgrades: agent.host.page.upgrades() } }, false, budget)
+    let source = Source { policy, upgrades: agent.host.page.upgrades() };
+    let to = Navigation::To { url: to, replace, form: Some(number), post, source };
+    if agent.host.page.forms.clicked.contains(&form) {
+        // The target is what it is now, whatever a listener makes of it after.
+        let target = done!(agent, frames::target_of(&agent.host, form, target));
+        agent.host.page.forms.held.retain(|(other, _, _)| *other != form);
+        agent.host.page.forms.held.push((form, target, to));
+        return Ok(());
+    }
+    agent.host.page.forms.sent = agent.host.page.forms.sent.wrapping_add(1);
+    frames::navigate_target(agent, form, target, to, false, budget)
+}
+
+/// Begins a click on an element: the form that it submits, if it is a submit button.
+pub fn click_begins(host: &mut Window, element: NodeId) -> Option<NodeId> {
+    if !is_submit(&host.nodes.dom, element) {
+        return None;
+    }
+    let form = owner_of(&host.nodes.dom, element)?;
+    host.page.forms.clicked.push(form);
+    Some(form)
+}
+
+/// The listeners of a click on a form's submit button have run: how many submissions went before.
+pub fn click_heard(host: &mut Window, form: NodeId) -> u64 {
+    if let Some(at) = host.page.forms.clicked.iter().rposition(|clicked| *clicked == form) {
+        host.page.forms.clicked.remove(at);
+    }
+    host.page.forms.sent
+}
+
+/// Ends the click: what a listener submitted goes where it was to, if the button submitted nothing.
+#[unconfined]
+pub fn click_ends(agent: &mut Agent<Window>, form: NodeId, before: u64, budget: u32) -> Completion<()> {
+    let forms = &mut agent.host.page.forms;
+    // One click on the button within another leaves it to that.
+    if forms.clicked.contains(&form) {
+        return Ok(());
+    }
+    let Some(at) = forms.held.iter().position(|(held, _, _)| *held == form) else { return Ok(()) };
+    let (_, target, to) = forms.held.remove(at);
+    if forms.sent != before || agent.host.nodes.dom.is_connected(form) != Ok(true) {
+        return Ok(());
+    }
+    frames::navigate_target(agent, form, Some(target), to, false, budget)
 }
 
 /// What a submission asks before it is one: that the controls are valid, and that no listener cancels it.
@@ -1309,7 +1421,8 @@ pub fn reset(agent: &mut Agent<Window>, form: NodeId, budget: u32) -> Completion
     Ok(())
 }
 
-/// Submits a form as the Enter key in one of its fields does (§4.10.22.2, "implicit submission").
+/// Submits a form as the Enter key in one of its fields does (§4.10.22.2, "implicit submission"): with the form's button, or else, from a
+/// field that takes text, if no other does.
 #[unconfined]
 pub fn submit_implicitly(agent: &mut Agent<Window>, field: NodeId, budget: u32) -> Completion<()> {
     let Some(form) = owner_of(&agent.host.nodes.dom, field) else { return Ok(()) };
@@ -1324,7 +1437,8 @@ pub fn submit_implicitly(agent: &mut Agent<Window>, field: NodeId, budget: u32) 
             }
         }
     }
-    if fields > 1 { Ok(()) } else { submit(agent, form, None, false, budget) }
+    let types = control_of(&agent.host.nodes.dom, field).map_or(false, |kind| kind.is_text());
+    if fields > 1 || !types { Ok(()) } else { submit(agent, form, None, false, budget) }
 }
 
 // ---- Labels (§4.10.4)

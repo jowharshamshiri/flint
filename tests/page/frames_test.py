@@ -319,6 +319,14 @@ def forms(page):
     check(seen == [None, [["form-action", page.origin + away]]], "a form that is redirected where form-action does not let it is blocked, and that is told", seen)
     seen = page.run(send, "/away?to=/inner")
     check(seen == ["Inner", []], "and one that is redirected where it does goes there", seen)
+    page.go("/empty")
+    seen = page.run("""async () => { document.body.innerHTML = '<iframe name=one></iframe><iframe name=two></iframe><form target=one action="/inner"><button></button></form>'; const [one, two] = document.querySelectorAll('iframe'), form = document.forms[0], seen = [];
+        one.onload = () => seen.push('one'); two.onload = () => seen.push('two'); form.onclick = () => { form.submit(); form.target = 'two'; }; form.firstChild.click(); seen.push('clicked'); await new Promise(r => setTimeout(r, 300)); return [...seen, two.contentDocument.title]; }""")
+    check(seen == ["clicked", "two", "Inner"], "a form that is submitted again before it went goes where the last says", seen)
+    seen = page.run("""async () => { const f = document.createElement('iframe'); f.srcdoc = '<form action="about:blank"><input name=a><input type=checkbox name=b><button></button></form>'; const loaded = () => new Promise(r => { f.onload = r; });
+        let done = loaded(); document.body.append(f); await done; const d = f.contentDocument, form = d.forms[0]; form.a.value = 'x'; form.b.checked = true; const seen = [...new FormData(form)];
+        form.onreset = e => seen.push(e.constructor === f.contentWindow.Event); document.body.append(form); form.reset(); d.body.append(form); done = loaded(); form.lastChild.click(); await done; return [...seen, f.contentWindow.location.protocol]; }""")
+    check(seen == [["a", "x"], ["b", "on"], True, "about:"], "a form of another document gives what its controls hold, an event of its own realm, and goes to an empty document", seen)
 
 
 def domains(page):
