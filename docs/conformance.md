@@ -594,6 +594,8 @@ The cases that expect a behaviour Flint chose otherwise, where a frozen standard
 | `/css/css-color/xyz-d50-004.html` | The same | The same | `color(xyz-d50 0 1 0)` drawn as its sRGB coordinates rounded to six digits are | rgb(116, 255, 188) against rgb(115, 255, 188) |
 | `/css/css-color/color-mix-non-srgb-001.html` | The same | The same | `lch(50.28 87.41 87.62)`, which is past sRGB, drawn with its channels clipped: rgb(145, 116, 0) | rgb(143, 117, 0) |
 | `/css/css-images/image-light-dark.html` | CSS Color Adjustment 1: a box's used color scheme is the UA default when none of its listed schemes is supported | The light scheme only (2026-12-21) | `light-dark()`'s second image in the boxes of `color-scheme: dark` | its first image in every box |
+| `/css/css-color/light-dark-currentcolor-in-color.html` | The same | The same | `light-dark(red, currentColor)` under `color-scheme: dark` to be its second color | its first, red |
+| `/css/css-color/light-dark-image.html`, 21 subtests; `color-mix-variadic-computed-integration.html` and `color-mix-variadic-invalidation.html` beside it, one each; `system-color-support.html`, 12 | The same | The same | the second image or color of `light-dark()`, and other system colors, under `color-scheme: dark` | those of the light scheme |
 
 The case that expects metadata no standard places:
 
