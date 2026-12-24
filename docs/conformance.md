@@ -852,8 +852,9 @@ page's scripts. It keeps 170 interfaces:
   `scrollIntoView`, `scrollTo` and its like on elements and the window, `elementFromPoint`, `scrollingElement`, and `DOMRect`,
   `DOMRectReadOnly` and `DOMRectList`. F10's scrolling and §8.2's `scroll` show them, and cases of the `page` gate use them. A
   scroll is instant whatever its `behavior`.
-- Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData` and
-  `TextMetrics`. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
+- Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData`,
+  `TextMetrics`, and `DOMMatrix` with `DOMMatrixReadOnly`, which `getTransform` gives: its numbers (`a` to `f`, `m11` to `m44`), `is2D`,
+  `isIdentity`, `toFloat32Array` and `toFloat64Array`, without a constructor, transform methods or a text form. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
   `save` and `restore`, `fillText` and `measureText` with `font`, `textAlign`, `textBaseline` and `direction`, `drawImage` of an
   `img` or a `canvas`, and image data in sRGB bytes. Gradients, patterns, `Path2D`, shadows, filters, compositing modes, stroked
   text, `toDataURL` and `toBlob` are not in F11 and do not exist. A canvas has at most 8 388 608 pixels, and all of them 64 MiB: one

@@ -99,7 +99,7 @@ class Tables:
             flags |= UNENUMERABLE
         alias = _value(interface, "LegacyWindowAlias")
         if alias is not None:
-            self.aliases.append((alias, number))
+            self.aliases += [(name, number) for name in ([alias] if isinstance(alias, str) else alias)]
         constructor = 0
         if interface["constructors"]:
             constructor = self._function(f"NEW_{constant(name)}", number, F_CONSTRUCTOR, interface["length"], 0)

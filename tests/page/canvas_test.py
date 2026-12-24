@@ -54,7 +54,7 @@ def state(page):
               [["rgba(255, 0, 0, 0.5)", "#00ff00", 2.5, 1, "round", "italic 700 32px Unknown, serif", [1, 2, 3, 1, 2, 3]], "#000000", 1, "butt", "10px sans-serif", []],
               "what it takes is kept, what it does not is ignored, and save and restore keep it all")
     page.same("""() => { $('c').width = 0; c.lineWidth = 3; c.save(); c.lineWidth = 5; c.fillStyle = '#f00'; const set = c.lineWidth; c.restore(); const back = [c.lineWidth, c.fillStyle]; c.restore();
-        fresh(); return [set, back]; }""", [5, [3, "#000000"]], "and so they do for a canvas without a pixel")
+        c.scale(2, 3); c.save(); c.rotate(1); c.restore(); const now = c.getTransform(); fresh(); return [set, back, now.a, now.d, c.getTransform().isIdentity]; }""", [5, [3, "#000000"], 2, 3, True], "and so they do for a canvas without a pixel")
     page.same("""() => { fresh(); const set = given => { c.font = '20px serif'; c.font = given; return c.font; }; const root = document.documentElement.style; root.fontSize = '5px'; $('c').style.fontSize = '20px';
         const found = [set('2rem serif'), set('2em serif'), set('var(--x, 10px serif)'), set('attr(data-x type(*), 10px serif)')]; root.fontSize = $('c').style.fontSize = ''; return found; }""",
               ["10px serif", "40px serif", "20px serif", "20px serif"], "a font's lengths are of the element's font or the root's, and a variable is no font")
@@ -103,6 +103,30 @@ def text(page):
               "alignment, direction, baseline and the transform place it, and no width at all shows none")
 
 
+def matrices(page):
+    page.same("""() => { fresh(); const m = c.getTransform(); c.scale(2, 3); c.translate(1, -1); const n = c.getTransform(); return [m instanceof DOMMatrix, m instanceof DOMMatrixReadOnly, m.isIdentity, m.is2D, n.isIdentity,
+        [...n.toFloat32Array()], n.toFloat64Array().constructor.name, [n.a, n.b, n.c, n.d, n.e, n.f], [n.m11, n.m22, n.m33, n.m41, n.m42, n.m44], m.a, m !== c.getTransform()]; }""",
+              [True, True, True, True, False, [2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1, 0, 2, -3, 0, 1], "Float64Array", [2, 0, 0, 3, 2, -3], [2, 3, 1, 2, -3, 1], 1, True], "getTransform gives the transform as it is then, as a DOMMatrix")
+    page.same("""() => { fresh(); const m = c.getTransform(); m.a = 0.1; m.m42 = 7; const both = [m.m11, m.f, m.toFloat32Array()[0] === Math.fround(0.1), m.toFloat64Array()[0]]; c.setTransform(m); c.fillStyle = '#f00'; c.setTransform(c.getTransform());
+        c.fillRect(0, 0, 100, 1); const seen = [at(5, 7), at(5, 6), at(12, 7)]; return [both, seen]; }""",
+              [[0.1, 7, True, 0.1], ["255,0,0,255", "0,0,0,0", "0,0,0,0"]], "a and m11 are one number, and setTransform takes the matrix back")
+    page.same("""() => { const flat = set => { const m = c.getTransform(); set(m); return m.is2D; }; fresh(); const m = c.getTransform(); m.m13 = 5; m.m13 = 0; const o = c.getTransform(); o.m12 = -0;
+        return [flat(m => m.m13 = 1), flat(m => m.m34 = NaN), flat(m => m.m33 = 0), flat(m => m.m44 = 2), flat(m => { m.m13 = -0; m.m33 = 1; m.m21 = 4; m.m41 = Infinity; }), m.is2D, m.isIdentity, o.isIdentity, Object.is(o.b, -0)]; }""",
+              [False, False, False, False, True, False, True, True, True], "a number that no 2D transform has makes a matrix 3D for good, and a zero of either sign is none")
+    page.same("""() => [thrown(() => new DOMMatrix()), 'multiply' in DOMMatrixReadOnly.prototype, WebKitCSSMatrix === DOMMatrix, SVGMatrix === DOMMatrix, thrown(() => { 'use strict'; c.getTransform().is2D = 1; })]""",
+              ["TypeError", False, True, True, "TypeError"], "what the profile leaves out of the interface is absent")
+
+
+def costs(page):
+    # Were each paid as a fill of the whole bitmap, of 4 million pixels, 2,560 of them would be a task's 10 million steps.
+    page.same("""() => { const e = document.createElement('canvas'); e.width = e.height = 2000; const d = e.getContext('2d'); d.fillStyle = '#f00'; for (let i = 0; i < 20000; i++) { d.beginPath(); d.rect(i % 1900, 5, 10, 10); d.fill(); }
+        return at(1000, 10, d); }""", "255,0,0,255", "many small fills of a large canvas are within a task's steps")
+    # Each costs what it could touch, 3,906 steps, though its color shows nothing and so takes no time.
+    page.run("""() => { window.filled = 0; setTimeout(() => { const e = document.createElement('canvas'); e.width = e.height = 2000; const d = e.getContext('2d'); d.fillStyle = 'transparent';
+        for (; window.filled < 100000; window.filled++) d.fillRect(0, 0, 2000, 2000); }); }""")
+    page.same("() => new Promise(done => setTimeout(() => done(window.filled > 2000 && window.filled < 3000), 20))", True, "and fills of all of it without end are stopped")
+
+
 def pictures(page):
     page.same("""() => { fresh(); c.drawImage($('own'), 0, 0); const whole = [at(2, 5), at(7, 5), at(11, 5)]; c.drawImage($('own'), 5, 0, 5, 10, 20, 0, 20, 20); c.drawImage($('own'), 50, 0, 40, 40);
         return [whole, at(22, 10), at(38, 10), at(60, 20), at(80, 20)]; }""",
@@ -135,7 +159,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), origins, folder)
         flint.ask("navigate", url=origins[0] + "/")
-        for part in [state, paths, text, pictures]:
+        for part in [state, paths, text, matrices, costs, pictures]:
             try:
                 part(Page(flint, origins[0]))
             except (AssertionError, KeyError, TypeError, ValueError) as error:

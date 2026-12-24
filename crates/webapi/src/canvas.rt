@@ -11,6 +11,7 @@ use crate::events::member_value;
 use crate::exception;
 use crate::frames;
 use crate::interfaces::*;
+use crate::matrix::{self, Matrix};
 use crate::nodes::{done, object};
 use crate::things::{self, Thing};
 use crate::view::Measures;
@@ -21,7 +22,7 @@ use css::decl::Block;
 use css::document::Computer;
 use css::props;
 use css::space::{self, ONE};
-use css::svg::Affine;
+use css::svg::{Affine, IDENTITY, multiply as multiply_transforms};
 use css::text::{self as csstext, Num, Text};
 use css::parse::Stream;
 use css::values::{Cv, Unit};
@@ -44,7 +45,7 @@ use layout::inline::style_metrics;
 use layout::style::BoxStyle;
 use layout::text::{CssMetrics, FaceId, Fonts, GlyphMask};
 use layout::tree::{self, NoImages};
-use paint::canvas::{Canvas, MAX_SAVED};
+use paint::canvas::{Canvas, MAX_SAVED, rotation};
 use paint::color::{self as painted, Rgba};
 use paint::display::{self, DisplayList};
 use paint::shade::Image;
@@ -89,6 +90,7 @@ struct Look {
     baseline: usize,
     direction: usize,
     font: Text,
+    transform: Affine,
 }
 
 impl Look {
@@ -107,6 +109,7 @@ impl Look {
             baseline: 3,
             direction: 2,
             font: csstext::ascii(b"10px sans-serif"),
+            transform: IDENTITY,
         }
     }
 }
@@ -199,6 +202,11 @@ fn fixed(bits: u64) -> i64 {
         return FAR * ONE;
     }
     to_i64_exact(integer_or_infinity(multiply(bits, from_i64(ONE)))).unwrap_or(0)
+}
+
+/// A number of the fixed point that drawing uses as a double.
+fn double(fixed: i64) -> u64 {
+    divide(from_i64(fixed), from_i64(ONE))
 }
 
 /// A length in layout units as a double, in pixels.
@@ -776,7 +784,7 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
     let host = &mut agent.host;
     let (Some(fonts), Some(drawn)) = (&mut host.fonts, host.canvases.drawn.get_mut(&element)) else { return Ok(()) };
     let Some(canvas) = &mut drawn.canvas else { return Ok(()) };
-    let m = canvas.current_transform();
+    let m = look.transform;
     let width = (line.width as i64).saturating_mul(ONE / 64);
     if width <= most && m[1] == 0 && m[2] == 0 && m[0] == m[3] && m[0] > 0 {
         // Upright text is drawn at the size it has on the bitmap.
@@ -785,10 +793,11 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
             units(space::mul(m[0], at_x).saturating_add(m[4])).saturating_add(space::mul(across as i64, m[0])),
             units(space::mul(m[3], at_y).saturating_add(m[5])).saturating_add(space::mul(down as i64, m[0])),
         );
+        let mut cost: u64 = 0;
         for (mask, x, y) in &masks(fonts, &line, start, m[0]) {
-            canvas.fill_glyph(mask, *x, *y);
+            cost = cost.saturating_add(canvas.fill_glyph(mask, *x, *y));
         }
-        return Ok(());
+        return pay(agent, cost);
     }
     // Any other is drawn upright first, and that picture through the transform.
     let drawn_masks = masks(fonts, &line, (0, 0), ONE);
@@ -799,8 +808,9 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
     }
     let Ok(mut upright) = Canvas::new(wide, high) else { return Ok(()) };
     upright.set_fill(canvas.fill_color());
+    let mut cost: u64 = 0;
     for (mask, x, y) in &drawn_masks {
-        upright.fill_glyph(mask, x.saturating_sub(x0), y.saturating_sub(y0));
+        cost = cost.saturating_add(upright.fill_glyph(mask, x.saturating_sub(x0), y.saturating_sub(y0)));
     }
     let squeeze = if width > most { space::div(most, width) } else { ONE };
     let pixels = |n: i32| -> i64 { (n as i64).saturating_mul(ONE) };
@@ -811,8 +821,8 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
         space::mul(pixels(side(wide)), squeeze),
         pixels(side(high)),
     );
-    canvas.draw_image(&upright.bitmap(), (0, 0, pixels(side(wide)), pixels(side(high))), place);
-    Ok(())
+    cost = cost.saturating_add(canvas.draw_image(&upright.bitmap(), (0, 0, pixels(side(wide)), pixels(side(high))), place));
+    pay(agent, cost)
 }
 
 /// measureText(text): the line's width, and what its glyphs and its font reach from the point it is drawn at.
@@ -963,10 +973,11 @@ fn draw_image(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], b
     let from = (space::mul(from[0], across), space::mul(from[1], down), space::mul(from[2], across), space::mul(from[3], down));
     let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
     drawn.clean = drawn.clean && source.clean;
-    if let Some(canvas) = &mut drawn.canvas {
-        canvas.draw_image(&source.image, from, (to[0], to[1], to[2], to[3]));
-    }
-    Ok(())
+    let cost = match &mut drawn.canvas {
+        Some(canvas) => canvas.draw_image(&source.image, from, (to[0], to[1], to[2], to[3])),
+        None => 0,
+    };
+    pay(agent, cost)
 }
 
 /// getImageData(sx, sy, sw, sh, settings).
@@ -1300,11 +1311,38 @@ fn takes(id: u32) -> Option<usize> {
     })
 }
 
+/// The context's transform.
+fn transform_of(agent: &Agent<Window>, element: NodeId) -> Affine {
+    agent.host.canvases.drawn.get(&element).map_or(IDENTITY, |drawn| drawn.look.transform)
+}
+
+/// Gives the context, and its bitmap if it has one, a transform.
+fn turn(agent: &mut Agent<Window>, element: NodeId, to: Affine) {
+    if let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) {
+        drawn.look.transform = to;
+        if let Some(canvas) = &mut drawn.canvas {
+            canvas.set_transform(to);
+        }
+    }
+}
+
 /// Draws, or adds to the path or the transform, by numbers.
 #[unconfined]
 fn by_numbers(agent: &mut Agent<Window>, id: u32, element: NodeId, count: usize, arguments: &[Value], budget: u32) -> Completion<()> {
     let Some(n) = numbers(agent, arguments, 0, count, budget)? else { return Ok(()) };
     let around = to_boolean(&agent.heap, argument(arguments, count));
+    let by: Option<Affine> = match (id, n.as_slice()) {
+        (CANVAS_RENDERING_CONTEXT_2D_ROTATE, &[angle]) => Some(rotation(angle)),
+        (CANVAS_RENDERING_CONTEXT_2D_SCALE, &[x, y]) => Some([x, 0, 0, y, 0, 0]),
+        (CANVAS_RENDERING_CONTEXT_2D_TRANSLATE, &[x, y]) => Some([ONE, 0, 0, ONE, x, y]),
+        (CANVAS_RENDERING_CONTEXT_2D_TRANSFORM, &[a, b, c, d, e, f]) => Some([a, b, c, d, e, f]),
+        _ => None,
+    };
+    if let Some(by) = by {
+        let now = transform_of(agent, element);
+        turn(agent, element, multiply_transforms(&now, &by));
+        return Ok(());
+    }
     let radius = match (id, n.as_slice()) {
         (CANVAS_RENDERING_CONTEXT_2D_ARC, &[_, _, r, ..]) => r,
         (CANVAS_RENDERING_CONTEXT_2D_ARC_TO, &[_, _, _, _, r]) => r,
@@ -1315,44 +1353,37 @@ fn by_numbers(agent: &mut Agent<Window>, id: u32, element: NodeId, count: usize,
         return Err(exception::throw(agent, b"IndexSizeError", b"The radius is negative"));
     }
     let Some(c) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) else { return Ok(()) };
+    let before = c.points();
+    let mut cost: u64 = 0;
     match (id, n.as_slice()) {
-        (CANVAS_RENDERING_CONTEXT_2D_ROTATE, &[angle]) => c.rotate(angle),
-        (CANVAS_RENDERING_CONTEXT_2D_SCALE, &[x, y]) => c.scale(x, y),
-        (CANVAS_RENDERING_CONTEXT_2D_TRANSLATE, &[x, y]) => c.translate(x, y),
         (CANVAS_RENDERING_CONTEXT_2D_MOVE_TO, &[x, y]) => c.move_to(x, y),
         (CANVAS_RENDERING_CONTEXT_2D_LINE_TO, &[x, y]) => c.line_to(x, y),
-        (CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT, &[x, y, w, h]) => c.clear_rect(x, y, w, h),
-        (CANVAS_RENDERING_CONTEXT_2D_FILL_RECT, &[x, y, w, h]) => c.fill_rect(x, y, w, h),
-        (CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT, &[x, y, w, h]) => c.stroke_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT, &[x, y, w, h]) => cost = c.clear_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_FILL_RECT, &[x, y, w, h]) => cost = c.fill_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT, &[x, y, w, h]) => cost = c.stroke_rect(x, y, w, h),
         (CANVAS_RENDERING_CONTEXT_2D_RECT, &[x, y, w, h]) => c.rect(x, y, w, h),
         (CANVAS_RENDERING_CONTEXT_2D_QUADRATIC_CURVE_TO, &[cx, cy, x, y]) => c.quadratic_curve_to(cx, cy, x, y),
         (CANVAS_RENDERING_CONTEXT_2D_ARC, &[x, y, r, start, end]) => c.arc(x, y, r, start, end, around),
         (CANVAS_RENDERING_CONTEXT_2D_ARC_TO, &[x1, y1, x2, y2, r]) => c.arc_to(x1, y1, x2, y2, r),
-        (CANVAS_RENDERING_CONTEXT_2D_TRANSFORM, &[a, b, cc, d, e, f]) => c.transform([a, b, cc, d, e, f]),
         (CANVAS_RENDERING_CONTEXT_2D_BEZIER_CURVE_TO, &[ax, ay, bx, by, x, y]) => c.bezier_curve_to(ax, ay, bx, by, x, y),
         (CANVAS_RENDERING_CONTEXT_2D_ELLIPSE, &[x, y, rx, ry, turn, start, end]) => c.ellipse(x, y, rx, ry, turn, start, end, around),
         _ => return Err(Abrupt::Defect),
     }
-    Ok(())
+    // A curve is as many lines as it is flattened to.
+    let added = c.points().saturating_sub(before) as u64;
+    pay(agent, cost.saturating_add(added))
 }
 
-/// Pays for an operation that may touch every pixel of the bitmap.
+/// Pays for what drawing cost (`paint::canvas`), once it is done: one drawing's work is within bounds, and the next has to be paid too.
 #[unconfined]
-fn pay(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
-    let pixels = match agent.host.canvases.drawn.get(&element) {
-        Some(drawn) => (drawn.width as u64).saturating_mul(drawn.height as u64).min(MAX_PIXELS),
-        None => 0,
-    };
-    agent.charge_text(pixels / 16)
+fn pay(agent: &mut Agent<Window>, cost: u64) -> Completion<()> {
+    agent.charge_text(cost)
 }
 
 /// The operations of the context.
 #[unconfined]
 fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Value], budget: u32) -> Completion<Value> {
     if let Some(count) = takes(id) {
-        if id == CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT || id == CANVAS_RENDERING_CONTEXT_2D_FILL_RECT || id == CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT {
-            pay(agent, element)?;
-        }
         by_numbers(agent, id, element, count, arguments, budget)?;
         agent.host.events.want_frame();
         return Ok(Value::Undefined);
@@ -1360,12 +1391,10 @@ fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Val
     let first = argument(arguments, 0);
     match id {
         CANVAS_RENDERING_CONTEXT_2D_FILL_TEXT => {
-            pay(agent, element)?;
             fill_text(agent, element, arguments, budget)?;
         }
         CANVAS_RENDERING_CONTEXT_2D_MEASURE_TEXT => return measure_text(agent, element, arguments, budget),
         CANVAS_RENDERING_CONTEXT_2D_DRAW_IMAGE => {
-            pay(agent, element)?;
             draw_image(agent, element, arguments, budget)?;
         }
         CANVAS_RENDERING_CONTEXT_2D_GET_IMAGE_DATA => return get_image_data(agent, element, arguments, budget),
@@ -1383,31 +1412,39 @@ fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Val
             let bytes = room(agent, width.unsigned_abs(), height.unsigned_abs())?;
             return image_data_of(agent, width.unsigned_abs() as u32, height.unsigned_abs() as u32, &vec![0; bytes], Value::Undefined, budget);
         }
+        CANVAS_RENDERING_CONTEXT_2D_GET_TRANSFORM => {
+            let now = transform_of(agent, element);
+            return matrix::object(agent, Matrix::of_2d(&now.map(double)), budget);
+        }
         CANVAS_RENDERING_CONTEXT_2D_SET_TRANSFORM => {
             if let Some(matrix) = matrix_of(agent, arguments, budget)? {
-                if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
-                    canvas.set_transform(matrix);
-                }
+                turn(agent, element, matrix);
             }
         }
+        CANVAS_RENDERING_CONTEXT_2D_RESET_TRANSFORM => turn(agent, element, IDENTITY),
         CANVAS_RENDERING_CONTEXT_2D_FILL | CANVAS_RENDERING_CONTEXT_2D_CLIP => {
             let even_odd = is_even_odd(agent, first, budget)?;
-            pay(agent, element)?;
+            let mut cost: u64 = 0;
             if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
                 if id == CANVAS_RENDERING_CONTEXT_2D_FILL {
-                    canvas.fill(even_odd);
+                    cost = canvas.fill(even_odd);
                 } else {
-                    canvas.clip(even_odd);
+                    cost = canvas.clip(even_odd);
                     if canvas.clip_bytes() > MAX_BYTES {
                         return Err(Abrupt::Heap);
                     }
                 }
             }
+            pay(agent, cost)?;
+        }
+        CANVAS_RENDERING_CONTEXT_2D_STROKE => {
+            let cost = match agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
+                Some(canvas) => canvas.stroke(),
+                None => 0,
+            };
+            pay(agent, cost)?;
         }
         _ => {
-            if id == CANVAS_RENDERING_CONTEXT_2D_STROKE {
-                pay(agent, element)?;
-            }
             let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
             match id {
                 CANVAS_RENDERING_CONTEXT_2D_SAVE => {
@@ -1431,10 +1468,8 @@ fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Val
                 }
                 _ => if let Some(canvas) = &mut drawn.canvas {
                     match id {
-                        CANVAS_RENDERING_CONTEXT_2D_RESET_TRANSFORM => canvas.reset_transform(),
                         CANVAS_RENDERING_CONTEXT_2D_BEGIN_PATH => canvas.begin_path(),
                         CANVAS_RENDERING_CONTEXT_2D_CLOSE_PATH => canvas.close_path(),
-                        CANVAS_RENDERING_CONTEXT_2D_STROKE => canvas.stroke(),
                         _ => return Err(Abrupt::Defect),
                     }
                 },

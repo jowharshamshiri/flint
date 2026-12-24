@@ -57,6 +57,8 @@ def main(argv):
                         ("text", g.ATTRIBUTE, 2, 3, g.UNFORGEABLE), ("toString", g.STRINGIFIER, 4, 0, g.UNFORGEABLE),
                         ("run", g.OPERATION, 5, 1, g.UNSCOPABLE), ("load", g.OPERATION, 6, 1, g.STATIC)],
           "constants, attributes, a stringifier, overloads together and a static operation")
+    check(tables("[Exposed=Window, LegacyWindowAlias=One] interface A {}; [Exposed=Window, LegacyWindowAlias=(Two,Three)] interface B {};").aliases
+          == [("One", 0), ("Two", 1), ("Three", 1)], "an interface has one alias or several")
     check([f[0] for f in t.functions] == ["A_SIZE", "A_TEXT", "SET_A_TEXT", "A_TO_STRING", "A_RUN", "STATIC_A_LOAD", "NEW_B"]
           and t.functions[5][4] == g.F_STATIC | g.F_PROMISE and t.functions[6][1:4] == (1, g.F_CONSTRUCTOR, 1),
           "each function has a name, its interface, its kind, what it requires and its flags")
