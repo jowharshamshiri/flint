@@ -22,12 +22,15 @@ body { margin: 0 } #a { position: absolute; left: 10px; top: 10px; width: 100px;
 #cover { position: absolute; left: 300px; top: 0; width: 100px; height: 100px } #under { position: absolute; left: 320px; top: 20px; width: 20px; height: 20px }
 #far { position: absolute; left: 0; top: 3000px } #hidden { visibility: hidden } #none { display: none }
 #details { position: absolute; left: 500px; top: 0 }
+#veiled, #veil { position: absolute; left: 600px; top: 0; width: 100px; height: 100px } #veil { pointer-events: none }
+#knob { position: absolute; left: 0; top: 0; width: 10px; height: 10px; pointer-events: auto }
 </style>
 <div id=outer><div id=a tabindex=0>press <b id=inner>me</b></div></div><div id=under>u</div><div id=cover>c</div>
 <p id=links style="padding-top: 200px"><a id=link href="/two">two</a> <a id=off href="/two">stopped</a> <a id=hash href="#far">far</a>
 <a id=script href="javascript:window.ran = 1">run</a> <a id=denied href="https://not-allowed.example/">denied</a> <a id=plain>plain</a></p>
 <span id=hidden>h</span><span id=none>n</span><button id=button disabled>no</button><div id=far tabindex=2>far away</div>
 <details id=details><summary id=summary>sum</summary>inside</details><div id=empty></div>
+<div id=veiled>v</div><div id=veil><i id=knob>k</i></div>
 <script>window.seen = [];
 const TYPES = ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'focus',
   'focusin', 'pointerup', 'mouseup', 'click', 'blur', 'focusout', 'pointerout', 'pointerleave', 'mouseout', 'mouseleave', 'keydown', 'keypress', 'keyup'];
@@ -96,6 +99,11 @@ def pointing(page):
               "the element has the pointer and the focus, and selectors see it")
     for selector, why in [("#under", "covered"), ("#hidden", "hidden"), ("#none", "without a box"), ("#button", "disabled"), ("#empty", "empty")]:
         check(page.click(selector) == "NOT_INTERACTABLE", f"an element that is {why} is NOT_INTERACTABLE")
+    check(page.click("#veiled") == {} and page.run("() => last.target.id") == "veiled", "a click goes through what has no pointer events")
+    check(page.click("#veil") == "NOT_INTERACTABLE", "which is not clicked itself")
+    page.same("() => { $('veiled').style.pointerEvents = 'none'; const on = document.elementFromPoint(650, 50); $('veiled').style.pointerEvents = ''; "
+              "return [document.elementFromPoint(605, 5).id, document.elementFromPoint(650, 50).id, on.localName]; }", ["knob", "veiled", "p"],
+              "what is in it may have them again, and elementFromPoint sees each change")
     page.same("() => { const d = document.createElement('div'); document.body.append(d); d.id = 'gone'; d.textContent = 'x'; return 1; }", 1, "(made)")
     gone = page.node("#gone")
     page.run("() => { $('gone').remove(); }")

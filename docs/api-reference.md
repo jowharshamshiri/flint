@@ -105,8 +105,10 @@ is a success with that `status`, and its page is loaded. Unless it waits for `do
 out too, so that a picture or a click finds it ready. `back` and `forward` load the entry's document again and scroll it to where it was.
 
 **Input.** `click` scrolls the element into view and clicks its center as a user would. It fails with `NOT_INTERACTABLE` if the element
-is hidden, disabled, or covered there. `type` puts text into the field that has the focus, so click the field first. When
-an action makes the page navigate, the answer comes once the new document has loaded.
+is hidden, disabled, or covered there. What has `pointer-events: none` covers nothing, and is not clicked itself.
+`type` puts text into the field that has the focus, so click the field first. When
+an action makes the page navigate, the answer comes once the new document has loaded. If the response is 204 or 205 the action has succeeded, and the
+page stays. If it is a download, the page stays and the answer is `UNSUPPORTED`.
 
 **`evaluate`** takes a JavaScript function expression, calls it with `args`, and awaits a promise. The value is what `JSON.stringify` would
 write: undefined is null, and a function, a cycle or a number that is not finite is `SERIALIZATION`.

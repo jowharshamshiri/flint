@@ -42,7 +42,7 @@ The bundled fonts have Latin, Greek and Cyrillic letters. A page in another scri
 ## Forms and input
 
 Text fields, checkboxes, radio buttons, buttons, `select`, `textarea`, labels, validation, and submission are supported, with the events
-that a user's mouse and keyboard cause. Uploading local files is not.
+that a user's mouse and keyboard cause. The mouse goes through what has `pointer-events: none`. Uploading local files is not.
 
 ## How flint shows itself
 
