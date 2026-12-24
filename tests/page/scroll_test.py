@@ -114,6 +114,9 @@ return [$('box').scrollLeft, $('box').scrollTop, rect('inner'), rect('out'), see
          "const seen = ['scale(100)', 'translate(100px, 100px) scale(-100)', 'rotate(90deg) scale(100) translateY(-1px)', 'scale(0)'].map(t => { d.style.transform = t; "
          "return [[50, 9], [50, 10], [50, 109], [50, 110]].map(([x, y]) => document.elementFromPoint(x, y) === d); }); d.remove(); return seen; }",
          [[False, True, True, False], [False, False, True, True], [False, True, True, False], [False] * 4], "to the pixel where the transform magnifies")
+    same("() => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'position: absolute; left: 50px; top: 60px'; d.innerHTML = '<p style=\"position: fixed; margin: 0; left: 7px; top: 9px\"></p>'; "
+         "const p = d.firstChild, seen = [p.offsetParent, p.offsetLeft === 7]; d.style.transform = 'translate(3px)'; seen.push(p.offsetParent === d, p.offsetLeft, p.offsetTop); d.remove(); return seen; }",
+         [None, True, True, 7, 9], "what is fixed has an offsetParent where a transform contains it")
     same("() => { $('fixed').style.visibility = 'hidden'; const r = at(25, 25); $('fixed').style.visibility = ''; return r; }", "tall",
          "and not one that is hidden")
     same("() => { const l = $('span').getClientRects(); return [l.length > 1, l.length === [...l].length, l[0] === l[0], "
