@@ -36,7 +36,7 @@ PAGES = {
     "/busy": PAGE + "<script>for (const until = Date.now() + 800; Date.now() < until;) {}</script><p id=after>after</p>",
     "/broken": None,
     # Its script takes more memory than it may, by itself, once the page has loaded.
-    "/hungry": PAGE + "<script>onload = () => setTimeout(() => { const all = []; for (;;) all.push(new Array(10000).fill(1)); }, 100);</script>",
+    "/hungry": PAGE + "<script>onload = () => setTimeout(() => { const all = []; for (;;) all.push('x'.repeat(100000) + all.length); }, 100);</script>",
 }
 
 
@@ -314,12 +314,16 @@ def page_ends(runtimes, origin):
     check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
     session.end()
 
-    hungry = {method: (params, Session(runtimes.shipped, origin)) for method, params in {**ways, "console": {}}.items()}
+    # The page takes its memory in one task, which begins between two commands. A command that comes meanwhile is answered once the page
+    # has ended, and one that came before that as ever: the first answer that is another tells of the end.
+    hungry = {method: (params, Session(runtimes.shipped, origin, 60000)) for method, params in {**ways, "console": {}}.items()}
     for _, session in hungry.values():
         session.go("/hungry")
-    time.sleep(3)
     for method, (params, session) in hungry.items():
         answer, state = session.flint.ask(method, **params), session.state()
+        until = time.monotonic() + 60
+        while isinstance(answer, dict) and state == "Ready" and time.monotonic() < until:
+            answer, state = session.flint.ask(method, **params), session.state()
         check((isinstance(answer, dict) if method == "console" else answer == "RESOURCE_LIMIT") and state == "Failed",
               f"{method} of a page that a limit ended between commands leaves the session Failed", (answer, state))
         check(arrived(session.go("/")) and session.state() == "Ready", "and the next navigation works")
