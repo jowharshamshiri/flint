@@ -120,8 +120,8 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# The compiler driver, by which bazel/native.bzl finds the toolchain's folder.
-exports_files(["bin/x86_64-buildroot-linux-gnu-gcc"], visibility = ["//visibility:public"])
+# The compiler driver, by which bazel/native.bzl finds the toolchain's folder, and the disassembler that tests/fuzz reads a program with.
+exports_files(["bin/x86_64-buildroot-linux-gnu-gcc", "bin/x86_64-buildroot-linux-gnu-objdump"], visibility = ["//visibility:public"])
 """
 
 _FONT_BUILD = """
