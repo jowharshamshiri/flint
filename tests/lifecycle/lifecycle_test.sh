@@ -1,7 +1,7 @@
 #!/bin/bash
 # Process lifecycle (docs/specification.md §8.1, §11 N08, F16): the end of input and close exit 0 and end every
-# child; SIGTERM ends every child and flint within 2 s; SIGKILL of flint leaves no child behind; a supervisor that
-# is killed ends the run with status 4 and no child left.
+# child; a process that is stopped goes on when it is continued; SIGTERM ends every child and flint within 2 s;
+# SIGKILL of flint leaves no child behind; a supervisor that is killed ends the run with status 4 and no child left.
 #
 #   lifecycle_test.sh RUNTIME_FLINT
 source "$(dirname "$0")/harness.sh"
@@ -20,6 +20,24 @@ finish
 [ "$STATUS" = 0 ] || fail "end_of_input: exited with $STATUS"
 gone $kids || fail "end_of_input: children outlived flint"
 echo "PASS end_of_input"
+
+# As a shell's job control does, or a host that is suspended: each process waits on where it was.
+begin stopped
+for pid in "$LAUNCHER_PID" $kids; do
+  name=$(cat "/proc/$pid/comm")
+  kill -STOP "$pid"
+  sleep 0.1
+  kill -CONT "$pid"
+  sleep 0.2
+  ! gone "$pid" || fail "stopped: $name ended after it was stopped and continued"
+done
+send '{"id":"1","method":"info","params":{}}'
+receive
+[[ $REPLY == '{"id":"1","ok":true,'* ]] || fail "stopped: flint answers $REPLY"
+[ "$(children "$LAUNCHER_PID")" = "$kids" ] || fail "stopped: flint has other children than before"
+finish
+[ "$STATUS" = 0 ] || fail "stopped: exited with $STATUS"
+echo "PASS stopped"
 
 begin sigterm
 started=$(date +%s%N)
