@@ -4,20 +4,25 @@ F16, T06).
     ends_test.py FLINT DEFECTIVE BREAKING CA [PART...]
 
 `network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
-navigation works. `restart_hangs` has the next one hang as it starts, while a command waits. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
+navigation works. `restart_hangs` has the next one hang as it starts, while a command waits. `network_breaks` and `codec_breaks` have a
+helper break the internal protocol, by a malformed frame, one that is too large and one out of turn, and `codec_dies` ends the codec
+helper: what the caller is told, what is left of the session, and that the next navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
 each point of a navigation of the page's own. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime
 folder, and DEFECTIVE that of one whose worker ends its page in a defect (tests/children/defective.c), BREAKING that of one whose helpers break as a test asks (tests/children/breaks.c), CA a CA bundle; with PARTs, only those run.
 """
 
 import http.server
+import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
@@ -33,6 +38,16 @@ PAGES = {
     # Its script takes more memory than it may, by itself, once the page has loaded.
     "/hungry": PAGE + "<script>onload = () => setTimeout(() => { const all = []; for (;;) all.push(new Array(10000).fill(1)); }, 100);</script>",
 }
+
+
+def png(width):
+    """A PNG file of one row."""
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, data in [(b"IHDR", struct.pack(">IIBBBBB", width, 1, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(bytes(1 + 3 * width))), (b"IEND", b"")]:
+        out += struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return out
+
+
 # Set once a request came whose answer does not.
 HANGS = threading.Event()
 SERVED = threading.Event()
@@ -45,7 +60,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             HANGS.set()
             RELEASED.wait()
             return
+        if self.path.startswith("/wide-"):
+            body = png(int(self.path[6:]))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = PAGES.get(self.path, PAGE)
+        if self.path.startswith("/picture-"):
+            body += f"<img id=i src=/wide-{self.path[9:]}>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body) if body else 100000))
@@ -72,6 +97,15 @@ class Session:
 
     def run(self, source):
         return self.flint.ask("evaluate", source=source)
+
+    def told(self, method, **params):
+        """The code and the message that a method is refused with; its result otherwise."""
+        flint = self.flint
+        flint.next += 1
+        flint.process.stdin.write(json.dumps({"id": str(flint.next), "method": method, "params": params}).encode() + b"\n")
+        flint.process.stdin.flush()
+        answer = json.loads(flint.process.stdout.readline())
+        return answer["result"] if answer["ok"] else (answer["error"]["code"], answer["error"]["message"])
 
     def state(self):
         return self.flint.ask("info")["state"]
@@ -179,6 +213,58 @@ def restart_hangs(runtimes, origin):
             connection.close()
 
 
+WAYS = [("a malformed frame", "malformed", 301), ("a frame that is too large", "large", 302), ("a frame out of turn", "again", 303)]
+
+
+def network_breaks(runtimes, origin):
+    broke = ("PROCESS_CRASH", "the network helper broke the internal protocol and was started again")
+    for what, name, _ in WAYS:
+        session = Session(runtimes.breaking, origin)
+        session.go("/")
+        first = session.child("flint-network")
+        answer = session.run(f"() => fetch('/break-{name}').then(r => r.text()).then(() => 'came', e => e.name)")
+        check(answer == {"value": "TypeError"} and session.state() == "Ready", f"{what} of the network helper fails the page's fetch, and the page stays", answer)
+        second = session.child("flint-network")
+        answer = session.told("navigate", url=origin + "/break-" + name)
+        check(answer == broke and session.state() == "Failed", "a navigation is told of it, and the session is Failed", answer)
+        check(len({first, second, session.child("flint-network")}) == 3, "each time another helper is started")
+        check(arrived(session.go("/other")) and session.state() == "Ready", "and the next navigation works")
+        session.end()
+
+
+def codec_breaks(runtimes, origin):
+    broke = ("PROCESS_CRASH", "the page's codec helper broke and the page was ended")
+    for what, _, width in WAYS:
+        session = Session(runtimes.breaking, origin)
+        session.go("/")
+        network = session.child("flint-network")
+        answer = session.told("navigate", url=f"{origin}/picture-{width}")
+        check(answer == broke and session.state() == "Failed", f"{what} of the codec helper ends its page, and the navigation is told of it", answer)
+        check("flint-codec" not in session.children().values(), "and the helper ends with it")
+        shown = session.go("/picture-300"), session.run("() => document.querySelector('#i').naturalWidth")
+        check(arrived(shown[0]) and shown[1] == {"value": 300} and session.child("flint-network") == network, "and the next navigation works, pictures too", shown)
+        session.end()
+
+
+def codec_dies(runtimes, origin):
+    broke = ("PROCESS_CRASH", "the page's codec helper broke and the page was ended")
+    session = Session(runtimes.shipped, origin)
+    session.go("/picture-300")
+    network, killer = session.child("flint-network"), session.kill_once("flint-codec", HANGS)
+    answer = session.told("evaluate", source="() => fetch('/hang').then(r => r.status, e => e.name)")
+    killer.join()
+    check(answer == broke and session.state() == "Failed", "a codec helper that dies during a command ends its page, and the command is told of it", answer)
+    check(arrived(session.go("/picture-300")) and session.child("flint-network") == network, "and the next navigation works")
+    os.kill(session.child("flint-codec"), signal.SIGKILL)
+    until = time.monotonic() + 3
+    while session.state() != "Failed" and time.monotonic() < until:
+        time.sleep(0.02)
+    check(session.state() == "Failed", "one that dies between commands ends its page too")
+    shown = session.go("/picture-300"), session.run("() => document.querySelector('#i').naturalWidth")
+    check(arrived(shown[0]) and shown[1] == {"value": 300}, "and the next navigation works, pictures too", shown)
+    session.end()
+
+
 def page_ends(runtimes, origin):
     """A page that ends leaves the session Failed, and says why once."""
     ways = {"evaluate": {"source": "() => 1"}, "text": {"node": {"generation": "1", "nodeId": "1"}}, "query": {"selector": "p"}, "screenshot": {}}
@@ -228,7 +314,7 @@ def closes(runtimes, origin):
         session.folder.cleanup()
 
 
-PARTS = [network_dies, restart_hangs, page_ends, closes]
+PARTS = [network_dies, restart_hangs, network_breaks, codec_breaks, codec_dies, page_ends, closes]
 
 
 class Runtimes:

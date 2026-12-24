@@ -1,6 +1,11 @@
-// The network helper that ships, linked again with this file: it hangs as it starts when the test says so (tests/page:ends_test).
+// The network helper and the codec helper that ship, each linked again with this file: they serve as those do until a test asks for a
+// break (tests/page:ends_test).
 //
-// The trust roots that a test gives may have the line `driver=PORT`. The helper then connects to 127.0.0.1:PORT before it sends its
+// A response to a URL that has /break-malformed, /break-large or /break-again in it, or a picture that is 301, 302 or 303 pixels wide,
+// breaks the internal protocol in place of its reply: by a frame that is none of the protocol's, by a header that announces more than a
+// frame may have, or by a second reply to the same request.
+//
+// The network helper can hang as it starts. The trust roots that a test gives may have the line `driver=PORT`. The helper then connects to 127.0.0.1:PORT before it sends its
 // first frame, the answer to them, and sends that once the driver has sent a byte.
 
 #define _GNU_SOURCE
@@ -43,7 +48,21 @@ static void ask_driver(void) {
   close(fd);
 }
 
+static bool has(const struct text *body, const char *part) { return memmem(body->bytes, body->length, part, strlen(part)) != NULL; }
+
 void __wrap_write_frame(const struct text *body) {
   if (driver != 0) ask_driver();
+  if (has(body, "/break-malformed") || has(body, "\"image\":{\"width\":301,")) {
+    static char other[] = "{\"v\":1,\"kind\":\"reply\"}";
+    __real_write_frame(&(struct text){.bytes = other, .length = sizeof other - 1});
+    return;
+  }
+  if (has(body, "/break-large") || has(body, "\"image\":{\"width\":302,")) {
+    // 16 MiB + 1 bytes.
+    static const char header[4] = {1, 0, 0, 1};
+    if (write(1, header, sizeof header) != sizeof header) _exit(1);
+    return;
+  }
   __real_write_frame(body);
+  if (has(body, "/break-again") || has(body, "\"image\":{\"width\":303,")) __real_write_frame(body);
 }
