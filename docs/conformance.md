@@ -1000,8 +1000,8 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
 | `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
-| `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and the seven subtests of `update-the-source-set.html` whose `source` names the type `image/gif` |
-| `contradicts-frozen-standard` | §3 D09 | `/html/semantics/embedded-content/the-img-element/remove-attribute-src.html`, which expects `currentSrc` to be empty as soon as the `src` attribute is removed: the HTML Standard empties it in a task, "Change the current request's current URL to the empty string" |
+| `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and eight subtests of `update-the-source-set.html`, whose `source` names the type `image/gif`, or in one `image/x-icon` |
+| `contradicts-frozen-standard` | §3 D09 | One case and nine subtests of `/html/semantics/embedded-content/the-img-element/`, whose expectation the frozen HTML Standard contradicts: below |
 | `test-proxy` | §3 D09: WPT exercises the actual executable | One subtest that needs the proxy WPT's runner puts before its server |
 | `either-outcome` | §14: the same | Subtests where the frozen standards permit what they expect and what Flint does: below |
 | `ancestor-origins` | F07: APIs outside profile absent | `Location.ancestorOrigins` |
@@ -1022,6 +1022,24 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 
 `either-outcome` leaves out the eleven cases of `/html/semantics/document-metadata/the-meta-element/` that ask for a dark color scheme by a
 `meta` element: a user agent supports the schemes it chooses (CSS Color Adjustment 1 §2.1), and Flint's is light alone.
+
+`contradicts-frozen-standard` takes out, of `/html/semantics/embedded-content/the-img-element/`:
+
+- `remove-attribute-src.html`, which expects `currentSrc` to be empty as soon as the `src` attribute is removed. The HTML Standard empties it
+  in a task: "Change the current request's current URL to the empty string."
+- Two subtests of `relevant-mutations.html`, which expect a `source` put after an `img` or taken from there to change nothing. The insertion
+  and the removing steps of `source` count for "each child of parent's children, if child is an img element".
+- Four more of its subtests, which expect a `picture` that is inserted with its `img` to change nothing. The insertion steps run for each
+  descendant that comes with it, and those of `img` say: "If insertedNode's parent is a picture element, then, count this as a relevant
+  mutation for insertedNode."
+- "async pending request test" of `img.complete.html`, which expects `complete` to be false as soon as a loaded image has another `src`.
+  `complete` is true while "the img element's current request's state is completely available and its pending request is null", and the
+  pending request is made after "Queue a microtask to perform the rest of this algorithm". Flint passed this subtest before it kept the two
+  requests.
+- Two subtests of `current-pixel-density/pixel-density-lifecycle.html`, which expect one request for an image whose `picture` is inserted a
+  microtask after the image got its source. The insertion counts, as above. The current request has the same URL then, but is unavailable,
+  and there is no pending request: the steps that ask for nothing more are for a pending request, or for a current one that "is partially
+  available".
 
 `contradicts-the-standard` sets aside three subtests of
 `/content-security-policy/style-src/inline-style-allowed-while-cloning-objects.sub.html`, whose policy is
