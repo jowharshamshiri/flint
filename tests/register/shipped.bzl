@@ -73,5 +73,8 @@ def _shipped_crates_impl(ctx):
 shipped_crates = rule(
     doc = "NAME.json has each crate that the targets of `of` are made of, without those that only tests use, in the order that they are linked. It builds and proves none of them.",
     implementation = _shipped_crates_impl,
-    attrs = {"of": attr.label_list(mandatory = True, aspects = [_crates])},
+    attrs = {
+        # A crate's proofs are validations of whatever depends on it, but for its tools: with cfg = "exec" none runs for a list of crates.
+        "of": attr.label_list(mandatory = True, aspects = [_crates], cfg = "exec"),
+    },
 )
