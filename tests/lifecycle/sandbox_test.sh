@@ -1,15 +1,17 @@
 #!/bin/bash
 # Isolation (docs/specification.md §12 S01, §8.1 --self-test, §13): `flint --self-test` passes, and fails closed
-# with status 3 when namespaces or seccomp are denied, naming the setting of the host that does; a worker cannot open a socket, start or execute a program,
+# with status 3 when namespaces or seccomp are denied, naming the setting of the host that does, or the host has no AVX2 or a kernel
+# before 6.8 (§3 D02), naming that; a worker cannot open a socket, start or execute a program,
 # open the host's files or map executable memory; the network helper reports its isolation, reading a link
 # among what it is refused; and the codec helper reports its own, with no network and only the bundled fonts.
 #
-#   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY
+#   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY LACKING
 source "$(dirname "$0")/harness.sh"
 rt=$(runtime "$1")
 escape_rt=$(runtime "$2")
 escape=$3
 deny=$4
+lacking=$5
 plain_config "$work/flint.json"
 
 out=$("$rt/flint" --self-test 2> "$STDERR_FILE") || fail "--self-test exited with $?: $out"
@@ -52,6 +54,24 @@ fi
 if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
   refused_by kernel/apparmor_restrict_unprivileged_userns=1 "the host lets a program use user namespaces only by an AppArmor profile, and flint has none: kernel.apparmor_restrict_unprivileged_userns is not 0"
 fi
+
+# A host that flint does not run on (D02) has what it lacks named.
+unmet() {
+  local what=$1 says=$2 status=0
+  "$lacking" "$what" "$rt/flint" --self-test > "$work/out" 2> "$STDERR_FILE" || status=$?
+  [ "$status" = 3 ] && [ ! -s "$work/out" ] || fail "unmet $what: exited with $status"
+  [ "$(cat "$STDERR_FILE")" = "{\"level\":\"error\",\"code\":\"STARTUP\",\"message\":\"launcher: $says\"}" ] ||
+    fail "unmet $what: said $(cat "$STDERR_FILE")"
+  echo "PASS unmet $what"
+}
+unmet avx2 "the host's processor lacks AVX2, which flint needs"
+unmet kernel=6.7.12-generic "the host's kernel is Linux 6.7, and flint needs 6.8 or later"
+unmet kernel=5.15.0 "the host's kernel is Linux 5.15, and flint needs 6.8 or later"
+for release in 6.8.0 6.10.1 7.0.0-rc1; do
+  out=$("$lacking" "kernel=$release" "$rt/flint" --self-test 2> "$STDERR_FILE") || fail "kernel $release: exited with $?"
+  [[ $out == '{"selfTest":"passed",'* ]] || fail "kernel $release: printed $out"
+  echo "PASS kernel $release"
+done
 
 # The escape child, outside any sandbox, reports what it could do: the test can see an escape.
 frame='{"v":1,"kind":"request","id":"1","generation":"0","payload":{"command":{"method":"viewport","params":{"width":1280,"height":720}}}}'

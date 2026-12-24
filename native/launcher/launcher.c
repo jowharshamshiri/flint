@@ -40,7 +40,7 @@
 // budget (§11): the supervisor learns why when it has the generation ended.
 //
 // Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal, or the session is over its
-// budget without a page; 3 if the
+// budget without a page; 3 if the host has no AVX2 or a kernel before 6.8 (D02), or the
 // launcher cannot set up a mechanism that isolation needs, which it names on standard error without starting
 // anything; 128 + the signal's number after SIGTERM, SIGINT or SIGHUP, once every child has ended. If the launcher
 // itself is killed, each child is killed by the kernel (PR_SET_PDEATHSIG).
@@ -72,6 +72,7 @@
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -111,6 +112,32 @@ static _Noreturn void sandbox_failed(const char *what) {
 static _Noreturn void startup_failed(const char *what) {
   diagnose("STARTUP", what, errno);
   _exit(3);
+}
+
+// The oldest kernel that flint runs on (docs/specification.md §3 D02).
+enum { KERNEL_MAJOR = 6, KERNEL_MINOR = 8 };
+
+// Fails closed: the host is none that flint runs on (D02). Each program that the launcher starts is built for AVX2, and would end at its
+// first such instruction without a word; the launcher itself is not.
+static void require_host(void) {
+  __builtin_cpu_init();
+  if (!__builtin_cpu_supports("avx2")) {
+    diagnose("STARTUP", "the host's processor lacks AVX2, which flint needs", 0);
+    _exit(3);
+  }
+  struct utsname host;
+  if (uname(&host) != 0) startup_failed("reading the kernel's release");
+  int major = 0, minor = 0;
+  if (sscanf(host.release, "%d.%d", &major, &minor) != 2) {
+    diagnose("STARTUP", "the kernel's release is not a version", 0);
+    _exit(3);
+  }
+  if (major < KERNEL_MAJOR || (major == KERNEL_MAJOR && minor < KERNEL_MINOR)) {
+    char what[96];
+    snprintf(what, sizeof what, "the host's kernel is Linux %d.%d, and flint needs %d.%d or later", major, minor, KERNEL_MAJOR, KERNEL_MINOR);
+    diagnose("STARTUP", what, 0);
+    _exit(3);
+  }
 }
 
 // The number that a file of /proc/sys holds; -1 if the kernel does not have it.
@@ -968,6 +995,7 @@ static void reap(void) {
 
 int main(int argc, char **argv) {
   (void)argc;
+  require_host();
   // Descriptors 3 and above are the launcher's own from here on.
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];

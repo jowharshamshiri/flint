@@ -7,7 +7,8 @@ How to install flint, decide what it may reach, and keep it running. [api-refere
 
 ## What the host needs
 
-- Linux on x86-64, with user namespaces and seccomp for ordinary users. No root, display, browser, language runtime or package manager.
+- An x86-64 processor with AVX2. Intel's have it since 2013 and AMD's since 2015, but for some low-cost models.
+- Linux 6.8 or later, with user namespaces and seccomp for ordinary users. No root, display, browser, language runtime or package manager.
 - 512 MiB of memory for each session.
 
 ## Check the archive
@@ -30,7 +31,8 @@ cd flint-1.0.0-linux-x86_64
 ./flint --self-test
 ```
 
-The self-test uses no network and exits with 0 if flint can isolate its processes here. Nothing is installed outside the folder; delete the folder to remove
+The self-test uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
+runs on, it says which, and so does every other start of flint. Nothing is installed outside the folder; delete the folder to remove
 flint. Unpacking needs the `zstd` tool.
 
 ## Let flint isolate its pages
