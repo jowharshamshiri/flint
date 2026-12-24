@@ -837,6 +837,11 @@ sealed from GitHub logins (the D-Bus session bus disabled, a `gh` with no login 
 
 - CSP: `securitypolicyviolation` events are in the profile, as how CSP Level 3 enforcement reports to the
   document. Delivering reports over the network (`report-uri`, `report-to`, the Reporting API) is not.
+- `upgrade-insecure-requests` is in the profile (F08, F14), as Upgrade Insecure Requests states it: a document whose enforced policy has it, by
+  a header or a `meta` element, and the frames made in it, ask over HTTPS for what they name by an `http:` URL. That holds for subresources,
+  for what a frame shows, for every form's submission, and for a navigation of the page to the host and port that it is of; and for each
+  redirect on the way. Another navigation goes where it says. An upgraded URL is asked of the session's `allowOrigins` as any other, and what
+  is not upgraded is mixed content as ever. Each navigation carries `Upgrade-Insecure-Requests: 1` (§3.2.1): flint keeps no list of HSTS hosts.
 - Encodings: TextDecoder and TextEncoder are UTF-8 only (F03, "Encoding UTF-8 only"); any other label is a
   RangeError. A case whose own page declares another encoding is excluded, as is one whose every subtest needs one; where
   some subtests are UTF-8, the others are set aside.

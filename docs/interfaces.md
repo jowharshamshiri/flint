@@ -158,6 +158,9 @@ redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.js
 localStorage, in a stable order; a key or value with a lone surrogate is written as its code units (`{"units":[...]}`). One longer than a line may be is `RESOURCE_LIMIT`. `importState` checks the whole snapshot first (version, limits, each origin one
 of `allowOrigins`, each cookie's fields and that an allowed origin could have set it) and replaces the jar and
 localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, naming the field, and nothing changes.
+A page whose policy says `upgrade-insecure-requests` says so with each navigation that it asks for: the supervisor then goes over HTTPS to the
+page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to.
+
 
 ## Internal protocol (§8.3)
 
@@ -254,7 +257,7 @@ before the answer to what caused them. One of another origin than the document's
 | `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel |
 | `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
 | `{"moved":{"delta":N}}` | the page went to another entry of its document |
-| `{"navigate":{"url","replace","post","policy"}}`, `post` null or a form's `{"type","body"}`, `policy` the referrer policy, or empty; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
+| `{"navigate":{"url","replace","form","post","policy","upgrade"}}`, `form` null or the number of a form's submission, `post` null or its `{"type","body"}`, `policy` the referrer policy, or empty, `upgrade` whether the document upgrades its insecure requests; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
 
 ### A page's requests and jobs
 
@@ -601,7 +604,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `construct` | `request_url`, `referrer -> ReferrerInit`, `mode`, `cache`, `method`, `no_cors_method`, `body`, `response_init`, `redirect_status`, `is_reason_phrase`, each a `Thrown` (TypeError or RangeError) when it fails: the checks of the Request and Response constructors (Fetch §5.4, §5.5) |
 | `cors` | `needs_preflight`, `preflight_headers`, `preflight_allows -> Option<Allowance {methods, header_names, max_age}>`, `check(response_headers, origin, Credentials)`, `exposed_names`, `basic_filtered`, `cors_filtered`: the CORS protocol (§3.2, §4.9, §4.10) |
 | `crypto` | `uuid(random) -> Vec<u8>`, `random_values_allowed(ArrayKind, byte_length) -> Result<(), Refusal>`, `MAX_RANDOM_BYTES` (65536): randomUUID and getRandomValues (Web Cryptography §10.1) |
-| `csp` | `parse(units, Delivery, Disposition) -> Policy`, `List {policies, self_origin}`, `unimplemented(policy)`; `report_request` (report-only policies' violations), `should_block_request`, `should_block_response`, `should_block_inline`, `should_block_eval`, `should_block_base`, `should_block_form_submission`, each a `Verdict {blocked, violations}`; `is_nonceable`, `url_matches`, `effective_directive`: Content Security Policy Level 3's checks for the directives F08 names |
+| `csp` | `parse(units, Delivery, Disposition) -> Policy`, `List {policies, self_origin}`, `unimplemented(policy)`, `is_unsupported(list)`: a directive that has a document refused; `upgrades(list)`: whether it upgrades its insecure requests; `report_request` (report-only policies' violations), `should_block_request`, `should_block_response`, `should_block_inline`, `should_block_eval`, `should_block_base`, `should_block_form_submission`, each a `Verdict {blocked, violations}`; `is_nonceable`, `url_matches`, `effective_directive`: Content Security Policy Level 3's checks for the directives F08 names |
 | `cssom` | `Styles {attach(element, sheet, url, origin_clean, title, alternate), import, detach, used, ...}`, `PageSheet`, `Declarations`, `Used`, `sheet_object(agent, number)`, `module_sheet(agent, source, base)`, `property`, `is_styles`, `member`, `of_node`: the page's style sheets and which of them count, their rules and declarations as script sees them, the sheets a document adopts, and getComputedStyle, over `css` (CSSOM §6, §7) |
 | `details` | `Details`, `changed(agent, element)`, `run_task`, `TOGGLE_TASK`: the toggle event of a `details` element (HTML §4.11.1) |
 | `drawing` | `read(bytes, fragment)`: an SVG file as a `layout::svg::Drawing`: its `use` elements hold copies of what they name, `:target` is what the URL's fragment names, no script runs and nothing is loaded; `size(drawing)`: its natural size, or what the default object size of 300 × 150 gives it |
