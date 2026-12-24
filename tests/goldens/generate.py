@@ -12,8 +12,9 @@ Each folder of goldens names the kind of source it draws (KINDS):
   in the page. Each line is `size WIDTH HEIGHT`, which comes first and once, or `rect X Y WIDTH HEIGHT COLOR
   LABEL...`, an axis-aligned rectangle in CSS pixels filled with an opaque color, `#rrggbb`. The image starts
   white, as a page's canvas does, and the rectangles are filled in order, each over those before it. A line that starts
-  with `#` is a comment.
-- text/NAME.rects: the same, for text and bidi pages set in Ahem, whose glyphs are boxes of known places.
+  with `#` is a comment. What is no rectangle is a line `shape X Y WIDTH HEIGHT ELEMENT`, one SVG element in the image's
+  coordinates, clipped to that box and drawn as an svg page's are, over what the lines before it drew.
+- text/NAME.rects: the same, for text, bidi and decoration pages set in Ahem, whose glyphs are boxes of known places.
 - canvas/NAME.canvas: a Canvas 2D script, one call a line, drawn as HTML's Canvas 2D says and shown over white.
 - svg/NAME.html: a page of svg elements, its size in `<meta name=size content="WIDTH HEIGHT">`, drawn as SVG 2 says.
 
@@ -76,8 +77,18 @@ def draw_rects(path):
                 for row in range(y, y + h):
                     start = (row * size[0] + x) * 3
                     image[start:start + w * 3] = pixel * w
+            elif words[0] == "shape":
+                nodes = parse_svgs("<svg>" + text.split(None, 5)[5] + "</svg>") if len(words) > 5 else []
+                if size is None or len(nodes) != 1 or len(nodes[0][2]) != 1:
+                    fail(where + ": `shape X Y WIDTH HEIGHT ELEMENT` comes after the size and has one element")
+                x, y, w, h = (int(v) for v in words[1:5])
+                surface = Surface(size[0], size[1])
+                surface.px = [[*image[i:i + 3], 255] for i in range(0, len(image), 3)]
+                box = [[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]]
+                draw_svg_node(surface, nodes[0][2][0], (1, 0, 0, 1, 0, 0), DEFAULTS, region(box, "nonzero"), size)
+                image = bytearray(b for p in surface.px for b in p[:3])
             else:
-                fail(where + ": a line is `size ...` or `rect ...`, not %r" % words[0])
+                fail(where + ": a line is `size ...`, `rect ...` or `shape ...`, not %r" % words[0])
     if size is None:
         fail(os.path.basename(path) + " gives no size")
     return size[0], size[1], bytes(image)

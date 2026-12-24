@@ -1183,6 +1183,25 @@ python3 -I tests/profiles/test262/manifest.py --write TEST262/features.txt deps.
 
 where `python3` is deps.lock's Python (`@python`) and `TEST262` the root of the snapshot.
 
+## Text decoration lines
+
+CSS Text Decoration 4 leaves the pattern of a decoration line, and most of its place, to the implementation (§2.2, §2.4, "Text Decoration Line
+Uniformity"). Flint draws them as follows, in whole pixels, where t is the thickness.
+
+- Thickness: a length, or a percentage of the decorating box's font size, rounded to whole pixels, at least 1. `auto` and `from-font` are the underline
+  thickness of the decorating box's first available font, rounded alike.
+- Place: an underline begins at the font's underline position and goes down from there. An overline ends where one of the font's own thickness,
+  which begins at the font's ascent, ends, and goes up from there. A line-through is about the middle of the x-height.
+- What is taller than t goes away from the text: down from an underline, up from an overline, and both ways from a line-through.
+- `double`: two strokes of t with a gap of t between them.
+- `dotted`: dots t long with gaps of t, round where t is 3 px or more, else square.
+- `dashed`: dashes 3t long with gaps of 3t.
+- `wavy`: a stroke t thick along cubic curves. With s the larger of t and 2 px, a wave is 4s long, and its crests are s above and below its middle.
+- A pattern begins where the decorated text of its line begins, or that of the decorating box's part on the line, and goes on through all of it, whatever
+  boxes are in it. It is cut where the text ends.
+
+`tests/goldens/text/decorations.html` works them out by hand.
+
 ## Golden images
 
 T04 compares Flint's rendering with golden PNGs that do not come from Flint. `tests/goldens` holds the cases, a
@@ -1192,8 +1211,9 @@ out by hand from the frozen standards; `canvas/NAME.canvas`, a Canvas 2D script 
 each is its golden.
 
 `tests/goldens/generate.py` draws the goldens. It shares no code with `crates/paint` and runs on deps.lock's Python
-with only its standard library. A flow golden is its rectangles filled in order over white. Canvas and SVG goldens
-come from its reference rasterizer, which draws as follows:
+with only its standard library. A flow or text golden is its rectangles filled in order over white. Its `.rects` gives what
+is no rectangle, such as a wavy underline, as an SVG shape. Shapes and the canvas and SVG goldens come from the reference
+rasterizer, which draws as follows:
 
 - Geometry: shapes, paths and Canvas 2D calls as SVG 2 and HTML define them. Curves and arcs are flattened to chords
   within 1/1000 px. A stroke is the union of its segments' rectangles, its joins (miter within the miter limit,

@@ -34,6 +34,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Sizes: `width`, `height`, their `min-` and `max-` forms, `aspect-ratio`, and `size`, `min-size` and `max-size`, which set both directions at once | `calc-size()`, and `stretch()` and `fit-content()` as sizes |
 | Animations and transitions of transforms, opacity and colors | Animations of other properties |
 | Borders, shadows, gradients, clipping, opacity | 3D transforms and filters |
+| Underlines, overlines and lines through text, in each style and any thickness | Their offset, and gaps in them around letters |
 | PNG, JPEG, and SVG shapes, in HTML and as pictures | Other picture formats, audio, video |
 | Canvas 2D: shapes, text, images, transforms, pixels. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
 | Text in any direction; Noto Sans, Serif and Mono, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
