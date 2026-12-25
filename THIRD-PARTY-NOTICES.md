@@ -144,6 +144,9 @@ The JavaScript engine has the can `diamondback` built in, whose table of charact
 The HTML parser has the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
+The Web APIs have the can `canister` built in, which follows the Fetch Standard's processor of data: URLs and the URL Standard
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
+
 The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Standard and has its list of JavaScript MIME types
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
@@ -193,6 +196,7 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `vertebra` | can | Apache-2.0 |
+| `canister` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
