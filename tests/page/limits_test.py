@@ -143,7 +143,7 @@ def requests(launcher, origin):
 def cookies(launcher, origin):
     """300 cookies, of 4 KiB each: one that is not kept is told in the console, without what it holds."""
     full = f"A cookie of {origin} was not stored: the session holds 300, the most it may"
-    long = f"A cookie of {origin} was not stored: its name and value are longer than 4096 bytes"
+    long = f"A cookie of {origin} was not stored: its name and value are longer than 4096 bytes, or its path than 1024"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher, [origin], folder)
         for low in range(0, 300, 100):

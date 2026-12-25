@@ -8,13 +8,12 @@
 //! only with the former, so a refused snapshot changes nothing. A cookie that has expired by `now` is checked, then
 //! left out.
 
-use crate::cookie::{self, Cookie, Jar, SameSite};
-use crate::site;
+use crate::cookie;
 use crate::storage::{self, Area, Item, Storage, Unfilled};
 use crate::whole;
+use crumbs::{Address, Cookie, CookieError, Jar, Parts, SameSite};
 use jaws::{Kind, Value};
-use policy::host::Host;
-use policy::url;
+use policy::url::{self, Url};
 use std::vec::Vec;
 use wire::origin::{self, PlainHttp};
 use wire::text::{self, Text};
@@ -42,16 +41,16 @@ fn owned(bytes: &[u8]) -> Vec<u8> {
 
 /// Whether cookie `a` sorts before `b`: by domain, path, name, then creation order.
 fn cookie_before(a: &Cookie, b: &Cookie) -> bool {
-    if !same(a.domain.as_slice(), b.domain.as_slice()) {
-        return storage::before(a.domain.as_slice(), b.domain.as_slice());
+    if a.domain() != b.domain() {
+        return storage::before(a.domain().as_bytes(), b.domain().as_bytes());
     }
-    if !same(a.path.as_slice(), b.path.as_slice()) {
-        return storage::before(a.path.as_slice(), b.path.as_slice());
+    if a.path() != b.path() {
+        return storage::before(a.path().as_bytes(), b.path().as_bytes());
     }
-    if !same(a.name.as_slice(), b.name.as_slice()) {
-        return storage::before(a.name.as_slice(), b.name.as_slice());
+    if !same(a.name(), b.name()) {
+        return storage::before(a.name(), b.name());
     }
-    a.creation < b.creation
+    a.order() < b.order()
 }
 
 /// The indices of `count` things in the order that `first` picks: each time, the first of those left.
@@ -116,47 +115,64 @@ fn order_origins(origins: &[storage::Origin]) -> Vec<usize> {
 fn same_site_name(value: SameSite) -> &'static [u8] {
     match value {
         SameSite::Strict => b"Strict",
-        SameSite::Lax => b"Lax",
+        // A cookie that does not say is treated as Lax.
+        SameSite::Lax | SameSite::Unset => b"Lax",
         SameSite::None => b"None",
     }
 }
 
-/// Writes a cookie (snapshot-v1.json's `cookie`).
-pub fn push_cookie(out: &mut Text, c: &Cookie) {
+/// Writes a cookie (snapshot-v1.json's `cookie`), with this value.
+fn push_cookie(out: &mut Text, c: &Cookie, value: &[u8]) {
     out.raw(b"{");
     out.key(b"name");
-    out.string(c.name.as_slice());
+    out.string(c.name());
     out.raw(b",");
     out.key(b"value");
-    out.string(c.value.as_slice());
+    out.string(value);
     out.raw(b",");
     out.key(b"domain");
-    out.string(c.domain.as_slice());
+    out.string(c.domain().as_bytes());
     out.raw(b",");
     out.key(b"hostOnly");
-    out.boolean(c.host_only);
+    out.boolean(c.is_host_only());
     out.raw(b",");
     out.key(b"path");
-    out.string(c.path.as_slice());
+    out.string(c.path().as_bytes());
     out.raw(b",");
     out.key(b"secure");
-    out.boolean(c.secure);
+    out.boolean(c.is_secure());
     out.raw(b",");
     out.key(b"httpOnly");
-    out.boolean(c.http_only);
+    out.boolean(c.is_http_only());
     out.raw(b",");
     out.key(b"sameSite");
-    out.string(same_site_name(c.same_site));
+    out.string(same_site_name(c.same_site()));
     out.raw(b",");
     out.key(b"expiresAt");
-    match c.expires {
+    match c.expires() {
         Some(at) => out.number(at),
         None => out.raw(b"null"),
     }
     out.raw(b",");
     out.key(b"creationOrder");
-    out.counter(c.creation);
+    out.counter(c.order());
     out.raw(b"}");
+}
+
+/// Writes the cookies that a page at `url` has a copy of, as an array's elements: those of its host, whatever their path, those
+/// that scripts may not read without their value.
+pub fn push_page_cookies(out: &mut Text, jar: &Jar, url: &Url) {
+    let Some(page) = cookie::address(url) else { return };
+    let mut first = true;
+    for c in jar.cookies() {
+        if cookie::is_copied(c, &page) {
+            if !first {
+                out.raw(b",");
+            }
+            first = false;
+            push_cookie(out, c, if c.is_http_only() { b"" } else { c.value() });
+        }
+    }
 }
 
 /// Writes a key or a value: a string, or where that would not keep it, since it has a lone surrogate, `{"units":[...]}`, its
@@ -184,7 +200,7 @@ fn push_stored(out: &mut Text, bytes: &[u8]) {
 pub fn export(jar: &Jar, local: &Storage) -> Vec<u8> {
     let mut out = Text::new();
     out.raw(b"{\"version\":1,\"cookies\":[");
-    let cookies = jar.cookies.as_slice();
+    let cookies = jar.cookies();
     let mut first = true;
     for &index in order_cookies(cookies).as_slice() {
         if index >= cookies.len() {
@@ -195,7 +211,7 @@ pub fn export(jar: &Jar, local: &Storage) -> Vec<u8> {
             out.raw(b",");
         }
         first = false;
-        push_cookie(&mut out, c);
+        push_cookie(&mut out, c, c.value());
     }
     out.raw(b"],\"origins\":[");
     let origins = local.origins.as_slice();
@@ -255,22 +271,18 @@ fn problem(field: Vec<u8>, message: &'static [u8]) -> Problem {
 }
 
 /// The string at member `name` of `object`.
+fn text_member<'a>(object: Value<'a>, name: &str) -> Option<&'a str> {
+    object.get(name)?.as_str()
+}
+
+/// The bytes of the string at member `name` of `object`.
 fn string_member<'a>(object: Value<'a>, name: &str) -> Option<&'a [u8]> {
-    Some(object.get(name)?.as_str()?.as_bytes())
+    Some(text_member(object, name)?.as_bytes())
 }
 
 /// The boolean at member `name` of `object`.
 fn boolean_member(object: Value<'_>, name: &str) -> Option<bool> {
     object.get(name)?.as_bool()
-}
-
-fn contains(text: &[u8], byte: u8) -> bool {
-    for &b in text {
-        if b == byte {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether `list` holds `text`.
@@ -324,13 +336,14 @@ pub fn read_cookies(list: Value<'_>, allowed: &[Vec<u8>]) -> Result<Vec<Cookie>,
         let n = cookies.len();
         let cookie = import_cookie(object, n, hosts.as_slice())?;
         for earlier in cookies.as_slice() {
-            if same(earlier.name.as_slice(), cookie.name.as_slice())
-                && same(earlier.domain.as_slice(), cookie.domain.as_slice())
-                && same(earlier.path.as_slice(), cookie.path.as_slice())
+            if same(earlier.name(), cookie.name())
+                && earlier.domain() == cookie.domain()
+                && earlier.is_host_only() == cookie.is_host_only()
+                && earlier.path() == cookie.path()
             {
-                return Err(problem(field(b"cookies", Some(n), b""), b"two cookies have the same name, domain and path"));
+                return Err(problem(field(b"cookies", Some(n), b""), b"two cookies have the same name, domain, hostOnly and path"));
             }
-            if earlier.creation == cookie.creation {
+            if earlier.order() == cookie.order() {
                 return Err(problem(field(b"cookies", Some(n), b"creationOrder"), b"two cookies have the same creationOrder"));
             }
         }
@@ -339,62 +352,44 @@ pub fn read_cookies(list: Value<'_>, allowed: &[Vec<u8>]) -> Result<Vec<Cookie>,
     Ok(cookies)
 }
 
-/// An allowed origin's host, serialized, and whether it is a domain name.
-#[derive(Drop)]
-struct AllowedHost {
-    text: Vec<u8>,
-    is_name: bool,
-}
-
-/// Whether `text` could be a cookie's name or value as a Set-Cookie leaves it: no control but tab, no `;`, and no
-/// space or tab at either end.
-fn is_cookie_text(text: &[u8]) -> bool {
-    for &b in text {
-        if (b < 0x20 && b != 0x09) || b == 0x7f || b == b';' {
-            return false;
-        }
-    }
-    let ends_spaced = text.len() > 0
-        && (text[0] == b' ' || text[0] == b'\t' || text[text.len() - 1] == b' ' || text[text.len() - 1] == b'\t');
-    !ends_spaced
-}
-
-/// The host of each allowed origin.
-fn allowed_hosts(allowed: &[Vec<u8>]) -> Vec<AllowedHost> {
-    let mut hosts: Vec<AllowedHost> = Vec::new();
+/// The address of each allowed origin.
+fn allowed_hosts(allowed: &[Vec<u8>]) -> Vec<Address> {
+    let mut hosts: Vec<Address> = Vec::new();
     for text in allowed {
         let Ok(parsed) = url::parse(text.as_slice(), None) else { continue };
-        let Some(host) = &parsed.host else { continue };
-        let mut serialized: Vec<u8> = Vec::new();
-        host.serialize(&mut serialized);
-        let is_name = match host {
-            Host::Domain(_) => true,
-            _ => false,
-        };
-        hosts.push(AllowedHost { text: serialized, is_name });
+        let Some(host) = cookie::address(&parsed) else { continue };
+        hosts.push(host);
     }
     hosts
 }
 
-/// Whether some allowed host could have set a cookie for `domain`, host-only or not.
-fn in_scope(hosts: &[AllowedHost], domain: &[u8], host_only: bool) -> bool {
-    if !host_only && site::is_public_suffix(domain) {
-        return false;
-    }
-    for allowed in hosts {
-        let host = allowed.text.as_slice();
-        if same(host, domain) {
+/// Whether some allowed host could have set the cookie.
+fn in_scope(hosts: &[Address], cookie: &Cookie) -> bool {
+    for host in hosts {
+        if cookie.is_for(host) {
             return true;
-        }
-        if !host_only && allowed.is_name && host.len() > domain.len() {
-            let cut = host.len() - domain.len();
-            if host[cut - 1] == b'.' && same(&host[cut..], domain) {
-                return true;
-            }
         }
     }
     false
 }
+
+/// The member that is wrong with a cookie which no jar takes, or none if it may be one of several, and what is wrong with it.
+fn fault(error: CookieError) -> (&'static [u8], &'static [u8]) {
+    match error {
+        CookieError::Control => (b"", b"a cookie's name, value and path must have no control character but a tab"),
+        CookieError::Empty => (b"value", b"a cookie must have a name or a value"),
+        CookieError::TooLong => (b"", b"a cookie's name and value must be at most 4096 bytes together, and its path at most 1024"),
+        CookieError::Text => (b"name", b"a cookie's name and value must be as a Set-Cookie gives them"),
+        CookieError::Domain | CookieError::PublicSuffix => (b"domain", OUT_OF_SCOPE),
+        CookieError::Path => (b"path", b"a cookie's path must start with / and be ASCII"),
+        CookieError::SameSite => (b"sameSite", b"a SameSite=None cookie must be secure"),
+        CookieError::Prefix => (b"name", b"a cookie must have what the prefix of its name promises"),
+        // These are of a cookie that a response or a script sets, or of a jar.
+        CookieError::NotSecure | CookieError::HttpOnly | CookieError::Shadows | CookieError::Full => (b"", b"a cookie must be one that a jar takes"),
+    }
+}
+
+const OUT_OF_SCOPE: &[u8] = b"a cookie's domain must be one that an allowed origin could set";
 
 const COOKIE_MEMBERS: [&str; 10] = [
     "name", "value", "domain", "hostOnly", "path", "secure", "httpOnly", "sameSite", "expiresAt",
@@ -402,7 +397,7 @@ const COOKIE_MEMBERS: [&str; 10] = [
 ];
 
 /// Checks the nth cookie, and gives it.
-fn import_cookie(object: Value<'_>, n: usize, hosts: &[AllowedHost]) -> Result<Cookie, Problem> {
+fn import_cookie(object: Value<'_>, n: usize, hosts: &[Address]) -> Result<Cookie, Problem> {
     if object.kind() != Kind::Object {
         return Err(problem(field(b"cookies", Some(n), b""), b"a cookie must be an object"));
     }
@@ -415,27 +410,15 @@ fn import_cookie(object: Value<'_>, n: usize, hosts: &[AllowedHost]) -> Result<C
     let Some(value) = string_member(object, "value") else {
         return Err(problem(field(b"cookies", Some(n), b"value"), b"a cookie's value must be a string"));
     };
-    if !is_cookie_text(name) || !is_cookie_text(value) || contains(name, b'=') {
-        return Err(problem(field(b"cookies", Some(n), b"name"), b"a cookie's name and value must be as a Set-Cookie gives them"));
-    }
-    if name.len() + value.len() > cookie::MAX_NAME_VALUE || (name.len() == 0 && value.len() == 0) {
-        return Err(problem(field(b"cookies", Some(n), b"value"), b"a cookie's name and value must be 1 to 4096 bytes together"));
-    }
-    let Some(domain) = string_member(object, "domain") else {
+    let Some(domain) = text_member(object, "domain") else {
         return Err(problem(field(b"cookies", Some(n), b"domain"), b"a cookie's domain must be a string"));
     };
     let Some(host_only) = boolean_member(object, "hostOnly") else {
         return Err(problem(field(b"cookies", Some(n), b"hostOnly"), b"a cookie's hostOnly must be a boolean"));
     };
-    if !in_scope(hosts, domain, host_only) {
-        return Err(problem(field(b"cookies", Some(n), b"domain"), b"a cookie's domain must be one that an allowed origin could set"));
-    }
-    let Some(path) = string_member(object, "path") else {
+    let Some(path) = text_member(object, "path") else {
         return Err(problem(field(b"cookies", Some(n), b"path"), b"a cookie's path must be a string"));
     };
-    if path.len() == 0 || path[0] != b'/' || !is_cookie_text(path) {
-        return Err(problem(field(b"cookies", Some(n), b"path"), b"a cookie's path must start with /"));
-    }
     let Some(secure) = boolean_member(object, "secure") else {
         return Err(problem(field(b"cookies", Some(n), b"secure"), b"a cookie's secure must be a boolean"));
     };
@@ -457,15 +440,6 @@ fn import_cookie(object: Value<'_>, n: usize, hosts: &[AllowedHost]) -> Result<C
         }
         None => return Err(problem(field(b"cookies", Some(n), b"sameSite"), b"a cookie's sameSite must be Strict, Lax or None")),
     };
-    if same_site == SameSite::None && !secure {
-        return Err(problem(field(b"cookies", Some(n), b"sameSite"), b"a SameSite=None cookie must be secure"));
-    }
-    if (starts_lower(name, b"__secure-") || starts_lower(name, b"__host-")) && !secure {
-        return Err(problem(field(b"cookies", Some(n), b"name"), b"a __Secure- or __Host- cookie must be secure"));
-    }
-    if starts_lower(name, b"__host-") && !(host_only && same(path, b"/")) {
-        return Err(problem(field(b"cookies", Some(n), b"name"), b"a __Host- cookie must be host-only with path /"));
-    }
     let Some(expires_at) = object.get("expiresAt") else {
         return Err(problem(field(b"cookies", Some(n), b"expiresAt"), b"a cookie's expiresAt is required"));
     };
@@ -479,34 +453,30 @@ fn import_cookie(object: Value<'_>, n: usize, hosts: &[AllowedHost]) -> Result<C
     let Some(creation) = text::counter(order_text) else {
         return Err(problem(field(b"cookies", Some(n), b"creationOrder"), b"a cookie's creationOrder must be a decimal string"));
     };
-    Ok(Cookie {
-        name: owned(name),
-        value: owned(value),
-        domain: owned(domain),
-        host_only,
-        path: owned(path),
-        secure,
-        http_only,
-        same_site,
+    let parts = Parts {
+        name,
+        value,
+        domain,
+        is_host_only: host_only,
+        path,
         expires,
-        creation,
-    })
-}
-
-fn starts_lower(text: &[u8], prefix: &[u8]) -> bool {
-    if text.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        let b = text[i];
-        let lowered = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
-        if lowered != prefix[i] {
-            return false;
+        is_secure: secure,
+        is_http_only: http_only,
+        same_site,
+        order: creation,
+    };
+    let cookie = match Cookie::new(parts) {
+        Ok(cookie) => cookie,
+        Err(error) => {
+            let (member, message) = fault(error);
+            return Err(problem(field(b"cookies", Some(n), member), message));
         }
-        i += 1;
+    };
+    // A domain has one form, in lower case.
+    if cookie.domain() != domain || !in_scope(hosts, &cookie) {
+        return Err(problem(field(b"cookies", Some(n), b"domain"), OUT_OF_SCOPE));
     }
-    true
+    Ok(cookie)
 }
 
 /// Checks a snapshot and builds its state. `allowed` holds the allowed origins, serialized; `session_size` is what
@@ -584,19 +554,9 @@ pub fn import(
         }
     }
 
-    let mut kept: Vec<Cookie> = Vec::new();
-    let mut next: u64 = 0;
-    for c in cookies.as_slice() {
-        if c.creation >= next {
-            next = c.creation.saturating_add(1);
-        }
-        let expired = match c.expires {
-            Some(at) => at <= now,
-            None => false,
-        };
-        if !expired {
-            kept.push(c.clone());
-        }
-    }
-    Ok((Jar::from_parts(kept, next), local))
+    let Ok(mut jar) = cookie::jar_of(&cookies) else {
+        return Err(problem(owned(b"snapshot.cookies"), b"a snapshot's cookies must be ones that a jar has room for"));
+    };
+    jar.purge(now);
+    Ok((jar, local))
 }

@@ -183,7 +183,7 @@ alt-svc, DNS-over-HTTPS or trust-store support). It holds no policy decision: it
 ask (`schemas/ipc-v1.json`: `trust`, `resolve`, `fetch`, `cancel`) and nothing else. Every decision is the proved
 supervisor side's: which URLs (the allowlist, `crates/policy/src/allow.rt`), which addresses (S02,
 `crates/policy/src/address.rt` and `crates/transport/src/route.rt`), which headers and cookies
-(`crates/session/src/cookie.rt`), which redirects (`crates/supervisor/src/broker.rt`), and the limits. Review of the
+(`crates/session/src/cookie.rt`, and the can crumbs), which redirects (`crates/supervisor/src/broker.rt`), and the limits. Review of the
 adapter: it parses only the supervisor's frames, follows no redirect, resolves for curl nothing
 (each fetch names its addresses through `CURLOPT_RESOLVE`), reads no environment, and enforces only the limits and
 deadline the fetch gives it.

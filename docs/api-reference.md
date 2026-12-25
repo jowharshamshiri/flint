@@ -172,7 +172,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the sta
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
 | Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |
 | `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all | The script gets a QuotaExceededError |
-| Cookies | 300, of 4096 bytes each | The cookie is not kept, and the console says so |
+| Cookies | 300, each of 4096 bytes of name and value and 1024 of path | The cookie is not kept, and the console says so |
 | Redirects of a navigation | 10 | `NETWORK_ERROR` |
 | History entries | 100 | The oldest goes |
 | Matches of `queryAll` | 1000 | `RESOURCE_LIMIT`; the page stays |

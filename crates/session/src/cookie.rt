@@ -1,679 +1,88 @@
-//! Cookies (docs/specification.md §7 Cookie, F13): parsing Set-Cookie, the cookie jar's storage model and the
-//! cookies of a request, as RFC 6265 section 5 says, with what RFC 6265bis adds and browsers do: SameSite, Secure
-//! cookies only from secure URLs, no insecure cookie over a secure one, the `__Secure-`, `__Host-`,
-//! `__Http-` and `__Host-Http-` prefixes,
-//! expiry at most 400 days ahead, and at most 4096 bytes of name and value. A Set-Cookie that is not UTF-8 is ignored,
-//! so that every cookie the jar holds goes into a snapshot and comes back from it exactly.
+//! The session's cookies (docs/specification.md §7 Cookie, F13). Reading Set-Cookie, the jar and the cookies of a request are
+//! the can crumbs'. Here is what flint adds: a request's address with its public suffix by the frozen list, the session's
+//! limits and what the console says of them, and the cookies that a page has a copy of.
 //!
-//! A URL is secure if its scheme is https. Times are seconds since the Unix epoch. A cookie without SameSite, or with
-//! a value that is not Strict, Lax or None, is Lax, as current browsers treat it. The jar holds at most 300 cookies:
-//! a new cookie that would be the 301st is refused, and `set` says so, rather than another being dropped.
+//! The jar holds at most 300 cookies: a new one that would be the 301st is refused, rather than another being dropped. A
+//! Set-Cookie that is not UTF-8 is refused, so that every cookie of the jar goes into a snapshot and comes back from it exactly.
+//! Times are seconds since the Unix epoch.
 
 use crate::site;
-use almanac::Moment;
+use crumbs::{Address, Context, Cookie, CookieError, Jar, Options};
 use policy::host::Host;
 use policy::url::Url;
 use std::vec::Vec;
 
 pub const MAX_COOKIES: usize = 300;
-pub const MAX_NAME_VALUE: usize = 4096;
-pub const MAX_ATTRIBUTE_VALUE: usize = 1024;
-/// 400 days.
-pub const MAX_AGE: u64 = 400 * 24 * 3600;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SameSite {
-    Strict,
-    Lax,
-    None,
+/// An empty jar with the session's limits.
+pub fn jar() -> Jar {
+    Jar::with(Options::new().max_cookies(MAX_COOKIES).max_per_domain(MAX_COOKIES).refuse_when_full())
 }
 
-#[derive(Clone, Drop)]
-pub struct Cookie {
-    pub name: Vec<u8>,
-    pub value: Vec<u8>,
-    /// Lowercase ASCII, as the URL parser serializes a host.
-    pub domain: Vec<u8>,
-    pub host_only: bool,
-    pub path: Vec<u8>,
-    pub secure: bool,
-    pub http_only: bool,
-    pub same_site: SameSite,
-    /// None for a session cookie.
-    pub expires: Option<u64>,
-    /// The order in which the jar first stored a cookie of this name, domain and path.
-    pub creation: u64,
-}
-
-/// Where a cookie comes from or goes to.
-#[derive(Clone, Copy)]
-pub struct Context {
-    /// An HTTP response or request, rather than a script (document.cookie).
-    pub http: bool,
-    /// The request's initiator and its URL are same site, or the script's document is same site with the top level.
-    pub same_site: bool,
-    /// A top-level navigation.
-    pub top_level: bool,
-    /// The request's method is safe (GET, HEAD, OPTIONS, TRACE).
-    pub safe_method: bool,
-}
-
-/// What became of a Set-Cookie.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Stored,
-    /// The cookie is malformed or not allowed here, as the RFC says to ignore it.
-    Ignored,
-    /// The jar already holds MAX_COOKIES cookies.
-    Full,
-    /// Its name and value are longer than MAX_NAME_VALUE.
-    TooLong,
-}
-
-impl Outcome {
-    /// What the console is told of a cookie of `origin` that a limit of the session kept out (docs/specification.md §11); None for
-    /// one that was stored, or that no jar would take.
-    pub fn told(self, origin: &[u8]) -> Option<Vec<u8>> {
-        let why: &[u8] = match self {
-            Outcome::Stored | Outcome::Ignored => return None,
-            Outcome::Full => b" was not stored: the session holds 300, the most it may",
-            Outcome::TooLong => b" was not stored: its name and value are longer than 4096 bytes",
-        };
-        let mut message = owned(b"A cookie of ");
-        message.extend_from_slice(origin);
-        message.extend_from_slice(why);
-        Some(message)
+/// A jar of these cookies, each with the creation order that it has.
+pub fn jar_of(cookies: &[Cookie]) -> Result<Jar, CookieError> {
+    // The jar numbers a cookie anew that comes after one of a later order.
+    let mut places: Vec<(u64, usize)> = Vec::new();
+    for i in 0..cookies.len() {
+        places.push((cookies[i].order(), i));
     }
-}
-
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a == b
-}
-
-fn lower(b: u8) -> u8 {
-    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
-}
-
-/// Whether `text` is `name`, ASCII case-insensitively; `name` is lowercase.
-fn is_named(text: &[u8], name: &[u8]) -> bool {
-    if text.len() != name.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < text.len() {
-        if lower(text[i]) != name[i] {
-            return false;
+    places.sort_unstable();
+    let mut jar = jar();
+    for (_, i) in places {
+        if let Some(cookie) = cookies.get(i) {
+            jar.insert(cookie.clone())?;
         }
-        i += 1;
     }
-    true
+    Ok(jar)
 }
 
-/// Whether `text` starts with `prefix`, ASCII case-insensitively; `prefix` is lowercase.
-fn starts_named(text: &[u8], prefix: &[u8]) -> bool {
-    text.len() >= prefix.len() && is_named(&text[..prefix.len()], prefix)
-}
-
-fn is_space(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-/// `text` without leading and trailing spaces and tabs.
-fn trim(text: &[u8]) -> &[u8] {
-    let mut start = 0;
-    while start < text.len() && is_space(text[start]) {
-        start += 1;
-    }
-    let mut end = text.len();
-    while end > start && is_space(text[end - 1]) {
-        end -= 1;
-    }
-    &text[start..end]
-}
-
-fn find(text: &[u8], byte: u8) -> Option<usize>
-    ensures { (i : ℕ) → result ≡ Some i → i < length text.now }
-{
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == byte {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_digit(b: u8) -> bool
-    ensures { result ≡ true → (48 ≤ b) × (b ≤ 57) }
-{
-    b >= b'0' && b <= b'9'
-}
-
-/// The time that an Expires names (RFC 6265 section 5.1.1), in seconds since the epoch, and 0 for one before it, which has
-/// passed as well; `None` if `text` is no date.
-fn expiry(text: &[u8]) -> Option<u64> {
-    let moment = Moment::parse_cookie(text).ok()?;
-    let seconds = moment.unix_seconds();
-    Some(if seconds < 0 { 0 } else { seconds as u64 })
-}
-
-// Domains and paths.
-
-fn is_ip(host: &Host) -> bool {
+/// Where a request for `url` goes, as its cookies see it. None if its host is no domain name or IP address, which has none.
+pub fn address(url: &Url) -> Option<Address> {
+    let host = url.host.as_ref()?;
+    let mut text: Vec<u8> = Vec::new();
+    host.serialize(&mut text);
+    let name = str::from_utf8(&text).ok()?;
+    let path = if url.opaque_path { "" } else { str::from_utf8(&url.path).ok()? };
+    let made = if url.scheme.as_slice() == b"https" { Address::https(name, path) } else { Address::http(name, path) };
+    let address = made.ok()?;
     match host {
-        Host::Ipv4(_) => true,
-        Host::Ipv6(_) => true,
-        _ => false,
+        Host::Domain(domain) => address.public_suffix(str::from_utf8(site::public_suffix(domain)).ok()?).ok(),
+        Host::Ipv4(_) | Host::Ipv6(_) => Some(address),
+        _ => None,
     }
 }
 
-/// Domain matching: `host` is `domain`, or ends with `.domain` and is a domain name rather than an IP address.
-fn domain_matches(host: &[u8], host_is_name: bool, domain: &[u8]) -> bool {
-    if same(host, domain) {
-        return true;
-    }
-    if !host_is_name || domain.len() == 0 || host.len() <= domain.len() {
-        return false;
-    }
-    let cut = host.len() - domain.len();
-    host[cut - 1] == b'.' && same(&host[cut..], domain)
-}
-
-/// Path matching: `path` is `cookie_path`, or under it.
-fn path_matches(path: &[u8], cookie_path: &[u8]) -> bool {
-    if same(path, cookie_path) {
-        return true;
-    }
-    if path.len() <= cookie_path.len() || !same(&path[..cookie_path.len()], cookie_path) {
-        return false;
-    }
-    (cookie_path.len() > 0 && cookie_path[cookie_path.len() - 1] == b'/') || path[cookie_path.len()] == b'/'
-}
-
-/// A URL's path for cookies: its serialized path, or `/` if it has none.
-fn request_path(url: &Url) -> &[u8] {
-    if url.path.len() == 0 || url.opaque_path {
-        b"/"
-    } else {
-        url.path.as_slice()
-    }
-}
-
-/// The default-path of a URL: its path up to its last `/`, or `/` if that would be empty.
-fn default_path(url: &Url) -> Vec<u8> {
-    let path = request_path(url);
-    let mut out: Vec<u8> = Vec::new();
-    if path.len() == 0 || path[0] != b'/' {
-        out.push(b'/');
-        return out;
-    }
-    let mut last = 0;
-    let mut i = 0;
-    while i < path.len() {
-        if path[i] == b'/' {
-            last = i;
-        }
-        i += 1;
-    }
-    if last == 0 {
-        out.push(b'/');
-    } else {
-        out.extend_from_slice(&path[..last]);
-    }
-    out
-}
-
-fn is_secure(url: &Url) -> bool {
-    same(url.scheme.as_slice(), b"https")
-}
-
-/// A cookie as Set-Cookie gives it, before the storage model.
-#[derive(Drop)]
-struct Parsed {
-    name: Vec<u8>,
-    value: Vec<u8>,
-    expires: Option<u64>,
-    max_age: Option<u64>,
-    domain: Option<Vec<u8>>,
-    path: Option<Vec<u8>>,
-    secure: bool,
-    http_only: bool,
-    same_site: SameSite,
-}
-
-fn owned(bytes: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(bytes);
-    out
-}
-
-/// Whether a byte may not appear in a Set-Cookie at all: a control other than tab.
-fn is_forbidden(b: u8) -> bool {
-    (b < 0x20 && b != 0x09) || b == 0x7f
-}
-
-/// Parses a Set-Cookie value (RFC 6265bis section 5.6) at time `now`; else what becomes of one that does not parse.
-fn parse(header: &[u8], now: u64) -> Result<Parsed, Outcome> {
-    // A cookie is kept as UTF-8, so that a snapshot gives it back exactly; any other is refused.
+/// Gives the jar the cookie of a Set-Cookie that came for `url`; an error says why it did not take it.
+pub fn set(jar: &mut Jar, url: &Url, header: &[u8], now: u64, context: Context) -> Result<(), CookieError> {
     if str::from_utf8(header).is_err() {
-        return Err(Outcome::Ignored);
+        return Err(CookieError::Text);
     }
-    for &b in header {
-        if is_forbidden(b) {
-            return Err(Outcome::Ignored);
-        }
-    }
-    let (pair, mut rest) = match find(header, b';') {
-        Some(at) => (&header[..at], &header[at..]),
-        None => (header, &header[header.len()..]),
-    };
-    let (name, value) = match find(pair, b'=') {
-        Some(at) => (trim(&pair[..at]), trim(&pair[at + 1..])),
-        None => (&pair[..0], trim(pair)),
-    };
-    if name.len() + value.len() > MAX_NAME_VALUE {
-        return Err(Outcome::TooLong);
-    }
-    if name.len() == 0 && value.len() == 0 {
-        return Err(Outcome::Ignored);
-    }
-    let mut parsed = Parsed {
-        name: owned(name),
-        value: owned(value),
-        expires: None,
-        max_age: None,
-        domain: None,
-        path: None,
-        secure: false,
-        http_only: false,
-        same_site: SameSite::Lax,
-    };
-    while rest.len() > 0 {
-        // `rest` starts with the `;` before the next attribute.
-        let tail = &rest[1..];
-        let (attribute, next) = match find(tail, b';') {
-            Some(at) => (&tail[..at], &tail[at..]),
-            None => (tail, &tail[tail.len()..]),
-        };
-        rest = next;
-        let (key, value) = match find(attribute, b'=') {
-            Some(at) => (trim(&attribute[..at]), trim(&attribute[at + 1..])),
-            None => (trim(attribute), &attribute[..0]),
-        };
-        if value.len() > MAX_ATTRIBUTE_VALUE {
-            continue;
-        }
-        if is_named(key, b"expires") {
-            if let Some(date) = expiry(value) {
-                parsed.expires = Some(date);
-            }
-        } else if is_named(key, b"max-age") {
-            if value.len() > 0 && (is_digit(value[0]) || value[0] == b'-') {
-                let negative = value[0] == b'-';
-                let digits = if negative { &value[1..] } else { value };
-                let mut valid = digits.len() > 0;
-                let mut seconds: u64 = 0;
-                for &d in digits {
-                    if !is_digit(d) {
-                        valid = false;
-                    } else if seconds <= MAX_AGE {
-                        seconds = seconds * 10 + (d - b'0') as u64;
-                    }
-                }
-                if valid {
-                    // A Max-Age of zero or less makes the cookie already expired.
-                    parsed.max_age = Some(if negative || seconds == 0 {
-                        0
-                    } else {
-                        now.saturating_add(if seconds > MAX_AGE { MAX_AGE } else { seconds })
-                    });
-                }
-            }
-        } else if is_named(key, b"domain") {
-            if value.len() > 0 {
-                let bare = if value[0] == b'.' { &value[1..] } else { value };
-                let mut domain: Vec<u8> = Vec::new();
-                for &b in bare {
-                    domain.push(lower(b));
-                }
-                parsed.domain = Some(domain);
-            }
-        } else if is_named(key, b"path") {
-            parsed.path = if value.len() > 0 && value[0] == b'/' { Some(owned(value)) } else { None };
-        } else if is_named(key, b"secure") {
-            parsed.secure = true;
-        } else if is_named(key, b"httponly") {
-            parsed.http_only = true;
-        } else if is_named(key, b"samesite") {
-            parsed.same_site = if is_named(value, b"none") {
-                SameSite::None
-            } else if is_named(value, b"strict") {
-                SameSite::Strict
-            } else {
-                SameSite::Lax
-            };
-        }
-    }
-    Ok(parsed)
+    let from = address(url).ok_or(CookieError::Domain)?;
+    jar.receive_in(&from, header, now, context)
 }
 
-/// The jar's cookies, in the order stored.
-#[derive(Clone, Drop)]
-pub struct Jar {
-    pub cookies: Vec<Cookie>,
-    next_creation: u64,
+/// The Cookie header of a request for `url`, or what a script of it reads; None if there are none.
+pub fn header(jar: &mut Jar, url: &Url, now: u64, context: Context) -> Option<Vec<u8>> {
+    let to = address(url)?;
+    jar.header_in(&to, now, context)
 }
 
-fn has_prefix(name: &[u8], value: &[u8], prefix: &[u8]) -> bool {
-    starts_named(name, prefix) || (name.len() == 0 && starts_named(value, prefix))
+/// What the console is told of a cookie of `origin` that a limit of the session kept out (docs/specification.md §11); None for
+/// one that no jar would take.
+pub fn told(error: CookieError, origin: &[u8]) -> Option<Vec<u8>> {
+    let why: &[u8] = match error {
+        CookieError::Full => b" was not stored: the session holds 300, the most it may",
+        CookieError::TooLong => b" was not stored: its name and value are longer than 4096 bytes, or its path than 1024",
+        _ => return None,
+    };
+    let mut message = b"A cookie of ".to_vec();
+    message.extend_from_slice(origin);
+    message.extend_from_slice(why);
+    Some(message)
 }
 
-impl Jar {
-    pub fn new() -> Jar {
-        Jar { cookies: Vec::new(), next_creation: 0 }
-    }
-
-    /// A jar of `cookies`, the next to be stored getting creation order `next`.
-    pub fn from_parts(cookies: Vec<Cookie>, next: u64) -> Jar {
-        Jar { cookies, next_creation: next }
-    }
-
-    /// Removes every cookie that has expired at `now`.
-    pub fn purge(&mut self, now: u64) {
-        let mut kept: Vec<Cookie> = Vec::new();
-        for cookie in self.cookies.as_slice() {
-            let expired = match cookie.expires {
-                Some(at) => at <= now,
-                None => false,
-            };
-            if !expired {
-                kept.push(cookie.clone());
-            }
-        }
-        self.cookies = kept;
-    }
-
-    fn index_of(&self, name: &[u8], domain: &[u8], path: &[u8]) -> Option<usize> {
-        let cookies = self.cookies.as_slice();
-        let mut i = 0;
-        while i < cookies.len() {
-            let cookie = &cookies[i];
-            if same(cookie.name.as_slice(), name) && same(cookie.domain.as_slice(), domain)
-                && same(cookie.path.as_slice(), path)
-            {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// Stores the cookie of a Set-Cookie value received for `url` (the storage model, RFC 6265bis section 5.7).
-    pub fn set(&mut self, url: &Url, header: &[u8], now: u64, context: Context) -> Outcome {
-        let parsed = match parse(header, now) {
-            Ok(parsed) => parsed,
-            Err(outcome) => return outcome,
-        };
-        let Some(host) = &url.host else { return Outcome::Ignored };
-        let host_is_name = match host {
-            Host::Domain(_) => true,
-            _ => false,
-        };
-        if !host_is_name && !is_ip(host) {
-            return Outcome::Ignored;
-        }
-        let mut host_text: Vec<u8> = Vec::new();
-        host.serialize(&mut host_text);
-        let secure_url = is_secure(url);
-
-        // Expiry: Max-Age over Expires, and never more than 400 days ahead.
-        let expires = match parsed.max_age {
-            Some(at) => Some(at),
-            None => match parsed.expires {
-                Some(at) => Some(if at > now.saturating_add(MAX_AGE) { now.saturating_add(MAX_AGE) } else { at }),
-                None => None,
-            },
-        };
-
-        // Domain: a public suffix is allowed only as the host itself, and then the cookie is host-only.
-        let mut domain_attribute: Vec<u8> = match &parsed.domain {
-            Some(domain) => domain.clone(),
-            None => Vec::new(),
-        };
-        for &b in domain_attribute.as_slice() {
-            if b >= 0x80 {
-                return Outcome::Ignored;
-            }
-        }
-        if domain_attribute.len() > 0 && site::is_public_suffix(domain_attribute.as_slice()) {
-            if same(domain_attribute.as_slice(), host_text.as_slice()) {
-                domain_attribute = Vec::new();
-            } else {
-                return Outcome::Ignored;
-            }
-        }
-        let (domain, host_only) = if domain_attribute.len() > 0 {
-            if !domain_matches(host_text.as_slice(), host_is_name, domain_attribute.as_slice()) {
-                return Outcome::Ignored;
-            }
-            (domain_attribute, false)
-        } else {
-            (host_text.clone(), true)
-        };
-        let path = match &parsed.path {
-            Some(path) => path.clone(),
-            None => default_path(url),
-        };
-
-        if parsed.secure && !secure_url {
-            return Outcome::Ignored;
-        }
-        if parsed.http_only && !context.http {
-            return Outcome::Ignored;
-        }
-        // An insecure cookie may not shadow a secure one of the same name that covers it.
-        if !parsed.secure && !secure_url {
-            for old in self.cookies.as_slice() {
-                if old.secure
-                    && same(old.name.as_slice(), parsed.name.as_slice())
-                    && (domain_matches(old.domain.as_slice(), true, domain.as_slice())
-                        || domain_matches(domain.as_slice(), true, old.domain.as_slice()))
-                    && path_matches(path.as_slice(), old.path.as_slice())
-                {
-                    return Outcome::Ignored;
-                }
-            }
-        }
-        if parsed.same_site == SameSite::None && !parsed.secure {
-            return Outcome::Ignored;
-        }
-        if parsed.same_site != SameSite::None && !context.same_site && !(context.http && context.top_level) {
-            return Outcome::Ignored;
-        }
-        if has_prefix(parsed.name.as_slice(), parsed.value.as_slice(), b"__secure-") && !parsed.secure {
-            return Outcome::Ignored;
-        }
-        if has_prefix(parsed.name.as_slice(), parsed.value.as_slice(), b"__host-")
-            && !(parsed.secure && host_only && parsed.path.as_deref() == Some(b"/".as_slice()))
-        {
-            return Outcome::Ignored;
-        }
-
-        // These say that a server set the cookie, out of script's reach.
-        if (has_prefix(parsed.name.as_slice(), parsed.value.as_slice(), b"__http-")
-            || has_prefix(parsed.name.as_slice(), parsed.value.as_slice(), b"__host-http-"))
-            && !(parsed.secure && parsed.http_only)
-        {
-            return Outcome::Ignored;
-        }
-
-        self.purge(now);
-        let mut creation = self.next_creation;
-        let existing = self.index_of(parsed.name.as_slice(), domain.as_slice(), path.as_slice());
-        if let Some(at) = existing {
-            if at < self.cookies.len() {
-                let old = &self.cookies.as_slice()[at];
-                if old.http_only && !context.http {
-                    return Outcome::Ignored;
-                }
-                creation = old.creation;
-            }
-        } else if self.cookies.len() >= MAX_COOKIES {
-            return Outcome::Full;
-        }
-        let cookie = Cookie {
-            name: parsed.name,
-            value: parsed.value,
-            domain,
-            host_only,
-            path,
-            secure: parsed.secure,
-            http_only: parsed.http_only,
-            same_site: parsed.same_site,
-            expires,
-            creation,
-        };
-        self.replace(existing, cookie);
-        if existing.is_none() {
-            self.next_creation = self.next_creation.saturating_add(1);
-        }
-        self.purge(now);
-        Outcome::Stored
-    }
-
-    /// Puts `cookie` in the place of the cookie at `at`, or after the others.
-    fn replace(&mut self, at: Option<usize>, cookie: Cookie) {
-        let mut out: Vec<Cookie> = Vec::new();
-        let mut placed = false;
-        let cookies = self.cookies.as_slice();
-        let mut i = 0;
-        while i < cookies.len() {
-            if at == Some(i) && !placed {
-                out.push(cookie.clone());
-                placed = true;
-            } else {
-                out.push(cookies[i].clone());
-            }
-            i += 1;
-        }
-        if !placed {
-            out.push(cookie);
-        }
-        self.cookies = out;
-    }
-
-    /// What a page at `url` keeps a copy of: the cookies of its host, whatever their path, those that scripts may not read
-    /// without their value.
-    pub fn copy_for(&self, url: &Url) -> Jar {
-        let mut kept: Vec<Cookie> = Vec::new();
-        let Some(host) = &url.host else { return Jar::from_parts(kept, self.next_creation) };
-        let host_is_name = match host {
-            Host::Domain(_) => true,
-            _ => false,
-        };
-        let mut host_text: Vec<u8> = Vec::new();
-        host.serialize(&mut host_text);
-        for cookie in self.cookies.as_slice() {
-            let is_own = if cookie.host_only {
-                same(host_text.as_slice(), cookie.domain.as_slice())
-            } else {
-                domain_matches(host_text.as_slice(), host_is_name, cookie.domain.as_slice())
-            };
-            // One without a name would have nothing left of it.
-            if is_own && !(cookie.http_only && cookie.name.len() == 0) {
-                let mut copy = cookie.clone();
-                if copy.http_only {
-                    copy.value = Vec::new();
-                }
-                kept.push(copy);
-            }
-        }
-        Jar::from_parts(kept, self.next_creation)
-    }
-
-    /// The cookies to send with a request for `url` or to show a script (RFC 6265bis section 5.8.3): longer paths
-    /// first, then the earlier stored, each as `name=value` (or the value alone if it has no name), joined by `; `.
-    pub fn header(&mut self, url: &Url, now: u64, context: Context) -> Vec<u8> {
-        self.purge(now);
-        let mut out: Vec<u8> = Vec::new();
-        let Some(host) = &url.host else { return out };
-        let host_is_name = match host {
-            Host::Domain(_) => true,
-            _ => false,
-        };
-        let mut host_text: Vec<u8> = Vec::new();
-        host.serialize(&mut host_text);
-        let path = request_path(url);
-        let secure_url = is_secure(url);
-        let lax_allowed = context.http && context.top_level && context.safe_method;
-
-        let mut chosen: Vec<usize> = Vec::new();
-        let cookies = self.cookies.as_slice();
-        let mut i = 0;
-        while i < cookies.len() {
-            let cookie = &cookies[i];
-            let domain_ok = if cookie.host_only {
-                same(host_text.as_slice(), cookie.domain.as_slice())
-            } else {
-                domain_matches(host_text.as_slice(), host_is_name, cookie.domain.as_slice())
-            };
-            let same_site_ok = context.same_site
-                || cookie.same_site == SameSite::None
-                || (cookie.same_site == SameSite::Lax && lax_allowed);
-            if domain_ok
-                && path_matches(path, cookie.path.as_slice())
-                && (!cookie.secure || secure_url)
-                && (!cookie.http_only || context.http)
-                && same_site_ok
-            {
-                chosen.push(i);
-            }
-            i += 1;
-        }
-
-        // Selection sort by (longer path, earlier creation): the jar is small, and this keeps the order total.
-        let mut written = 0;
-        let mut used: Vec<bool> = Vec::new();
-        let mut u = 0;
-        while u < chosen.len() {
-            used.push(false);
-            u += 1;
-        }
-        while written < chosen.len() {
-            let mut best = chosen.len();
-            let mut c = 0;
-            while c < chosen.len() && c < used.len() {
-                if !used[c] {
-                    if best == chosen.len() {
-                        best = c;
-                    } else if best < chosen.len() && chosen[c] < cookies.len() && chosen[best] < cookies.len() {
-                        let candidate = &cookies[chosen[c]];
-                        let current = &cookies[chosen[best]];
-                        if candidate.path.len() > current.path.len()
-                            || (candidate.path.len() == current.path.len() && candidate.creation < current.creation)
-                        {
-                            best = c;
-                        }
-                    }
-                }
-                c += 1;
-            }
-            if best >= chosen.len() || best >= used.len() || chosen[best] >= cookies.len() {
-                break;
-            }
-            used[best] = true;
-            let cookie = &cookies[chosen[best]];
-            if written > 0 {
-                out.extend_from_slice(b"; ");
-            }
-            if cookie.name.len() > 0 {
-                out.extend_from_slice(cookie.name.as_slice());
-                out.push(b'=');
-            }
-            out.extend_from_slice(cookie.value.as_slice());
-            written += 1;
-        }
-        out
-    }
+/// Whether a page at `address` has a copy of the cookie: it is of the page's host, whatever its path.
+pub fn is_copied(cookie: &Cookie, address: &Address) -> bool {
+    // A page gets an HttpOnly cookie without its value. One without a name would have nothing left of it.
+    cookie.is_for(address) && !(cookie.is_http_only() && cookie.name().len() == 0)
 }

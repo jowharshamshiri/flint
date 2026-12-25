@@ -197,6 +197,7 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `vertebra` | can | Apache-2.0 |
 | `canister` | can | Apache-2.0 |
+| `crumbs` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |

@@ -191,7 +191,7 @@ Identifiers are unsigned 64-bit counters serialized as decimal strings (maximum 
 | Node | nodeId; generation; kind Document/Element/Text/Comment/DocumentType/Fragment; parent nullable; children ordered IDs; element namespace/name/ordered attributes; text data; detached nodes may remain reachable until GC |
 | Node handle | {generation, nodeId}; valid only while generation matches and node is retained; clicks also require connectedness; never reuse node IDs within generation |
 | Request | requestId; generation; sourceOrigin; destination URL; method; ordered header pairs; body bytes; kind document/script/style/image/font/fetch; redirectCount; status; monotonic deadline |
-| Cookie | name, value, domain, hostOnly, path, secure, httpOnly, sameSite, expiresAt nullable, creation order; uniqueness (name,domain,path), checked per origin and cookie rules |
+| Cookie | name, value, domain, hostOnly, path, secure, httpOnly, sameSite, expiresAt nullable, creation order; uniqueness (name,domain,hostOnly,path), checked per origin and cookie rules |
 | Storage | origin→map of UTF-16 DOMString keys/values; localStorage persists across same-session navigations; sessionStorage is separate per top-level session; quota measured as UTF-8 encoded snapshot size |
 | Layout | nodeId, rect{x,y,w,h} in CSS pixels, fragment order, clip, stacking order; hidden/nonplaced nodes have no box |
 | Console | sequence ID, generation, severity, UTF-8 message (max 4 KiB); bounded last 128 entries; no network headers or credentials |
