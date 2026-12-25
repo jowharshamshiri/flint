@@ -28,7 +28,7 @@ crates state what some of their functions compute:
 |---|---|
 | `crates/wire` | `src/frame.rt`: a frame's 4-byte header is its length in big-endian order, and reading one gives that length, or nothing for 0 or over 16 MiB |
 | `crates/js/string` | `src/utf16.rt`: `is_well_formed` and `to_well_formed` give what `specs/Lib.antt` defines from ECMA-262 §6.1.4.2 and §22.1.3.32 |
-| `crates/font` | `src/linebreak.rt`: there is one line-break opportunity for each character |
+| `crates/font` | `src/linebreak.rt`: there is one line-break opportunity for each character, and none before the first |
 
 So a proved crate is not shown to follow the standard that it implements. That a URL parses as the URL Standard says,
 that a style sheet cascades or that a script computes the right value rests on tests: each crate's `#[test]` functions, and the
