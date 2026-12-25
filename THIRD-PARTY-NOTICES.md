@@ -200,6 +200,7 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `canister` | can | Apache-2.0 |
 | `crumbs` | can | Apache-2.0 |
 | `coral` | can | Apache-2.0, with matrices and names of colors from CSS Color 4 (W3C-Software-2023) |
+| `snip` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
