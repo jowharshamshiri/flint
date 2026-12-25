@@ -26,6 +26,10 @@ const PIXELS_PER_WORK: u64 = 16;
 /// The least length, in user units, that gives a line a direction: 2^-16.
 const MIN_STEP: i64 = 65536;
 
+/// The most steps that a path keeps: 56 MiB of them, at 56 bytes each. It is as many as the lines of a drawing may be, so a longer one is
+/// taken as one of too many lines, which draws nothing.
+pub const MAX_STEPS: usize = MAX_LINES;
+
 /// A drawing takes more work than the script can pay for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spent;
@@ -37,6 +41,11 @@ fn took(drawn: Result<Drawn, DrawError>) -> Result<u64, Spent> {
         Err(DrawError::TooMuch) => Err(Spent),
         Err(_) => Ok(MAX_LINES as u64),
     }
+}
+
+/// What a drawing of a path took that has more steps than it may.
+fn too_long(most: u64) -> Result<u64, Spent> {
+    if most < MAX_LINES as u64 { Err(Spent) } else { Ok(MAX_LINES as u64) }
 }
 
 /// A point in fixed point as the can's.
@@ -78,6 +87,49 @@ impl State {
             clip: None,
         }
     }
+
+    /// The global alpha, of 255.
+    fn share(&self) -> u8 {
+        let a = space::mul(self.alpha, 255 * ONE).saturating_add(ONE / 2) / ONE;
+        if a < 0 { 0 } else if a > 255 { 255 } else { a as u8 }
+    }
+
+    /// A color at the global alpha.
+    fn faded(&self, c: Pixel) -> Pixel {
+        c.scaled(self.share())
+    }
+
+    /// Whether a gap of the dash pattern ends right where a subpath begins, which takes the join there away (HTML, "trace a path"): the can joins
+    /// the dashes on both sides of that point. Before an offset of 0 there is no gap; one of whole patterns has the last gap there, as HTML takes
+    /// the pattern from an offset only while that is more.
+    fn begins_behind_a_gap(&self) -> bool {
+        let lengths = &self.dashes;
+        let mut total: i64 = 0;
+        for &l in lengths.iter() {
+            total = total.saturating_add(l);
+        }
+        // An odd count repeats once.
+        let rounds: usize = if lengths.len() % 2 == 1 { 2 } else { 1 };
+        total = total.saturating_mul(if rounds == 2 { 2 } else { 1 });
+        if total <= 0 {
+            return false;
+        }
+        let mut left = self.dash_offset.rem_euclid(total);
+        if left == 0 {
+            return self.dash_offset > 0;
+        }
+        let mut is_dash = true;
+        for _ in 0..rounds {
+            for &l in lengths.iter() {
+                left = left.saturating_sub(l);
+                is_dash = !is_dash;
+                if left <= 0 {
+                    return left == 0 && is_dash;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// A canvas: its bitmap and its context's state.
@@ -88,6 +140,8 @@ pub struct Canvas {
     saved: Vec<State>,
     /// The current path, in pixels; where it goes on from, and where its last subpath began, in fixed point: None before its first point.
     path: Path,
+    /// Whether steps of it were left out, which `MAX_STEPS` has no room for.
+    is_long: bool,
     at: Option<(i64, i64)>,
     start: (i64, i64),
     /// The clipping regions of the state and the saved ones, each its coverage of every pixel. A state's is the last of those
@@ -138,6 +192,7 @@ impl Canvas {
             state: State::new(),
             saved: Vec::new(),
             path: Path::new(),
+            is_long: false,
             at: None,
             start: (0, 0),
             clips: Vec::new(),
@@ -259,12 +314,22 @@ impl Canvas {
 
     pub fn begin_path(&mut self) {
         self.path = Path::new();
+        self.is_long = false;
         self.at = None;
+    }
+
+    /// Adds a step to the path, if there is room.
+    fn add(&mut self, step: Step) {
+        if self.path.steps().len() < MAX_STEPS {
+            self.path.push(&step);
+        } else {
+            self.is_long = true;
+        }
     }
 
     pub fn move_to(&mut self, x: i64, y: i64) {
         let p = map(&self.state.transform, (x, y));
-        self.path.move_to(real(p.0, p.1));
+        self.add(Step::Move(real(p.0, p.1)));
         self.at = Some(p);
         self.start = p;
     }
@@ -272,7 +337,7 @@ impl Canvas {
     /// `lineTo`: with no subpath, as `moveTo`.
     pub fn line_to(&mut self, x: i64, y: i64) {
         let p = map(&self.state.transform, (x, y));
-        self.path.line_to(real(p.0, p.1));
+        self.add(Step::Line(real(p.0, p.1)));
         self.reached(p, p);
     }
 
@@ -287,7 +352,7 @@ impl Canvas {
     /// `closePath`: what follows begins where the subpath did.
     pub fn close_path(&mut self) {
         if self.at.is_some() {
-            self.path.close();
+            self.add(Step::Close);
             self.at = Some(self.start);
         }
     }
@@ -295,14 +360,14 @@ impl Canvas {
     pub fn quadratic_curve_to(&mut self, cx: i64, cy: i64, x: i64, y: i64) {
         let t = self.state.transform;
         let (q, end) = (map(&t, (cx, cy)), map(&t, (x, y)));
-        self.path.quad_to(real(q.0, q.1), real(end.0, end.1));
+        self.add(Step::Quad(real(q.0, q.1), real(end.0, end.1)));
         self.reached(q, end);
     }
 
     pub fn bezier_curve_to(&mut self, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) {
         let t = self.state.transform;
         let (a, b, end) = (map(&t, (c1x, c1y)), map(&t, (c2x, c2y)), map(&t, (x, y)));
-        self.path.cubic_to(real(a.0, a.1), real(b.0, b.1), real(end.0, end.1));
+        self.add(Step::Cubic(real(a.0, a.1), real(b.0, b.1), real(end.0, end.1)));
         self.reached(a, end);
     }
 
@@ -346,7 +411,7 @@ impl Canvas {
         self.line_to(start.0, start.1);
         let t = self.state.transform;
         let arc = Arc::new(real(r, r), 0.0, false, sin < 0, real(end.0, end.1));
-        self.path.push(&Step::Arc(arc).mapped(&shapes::matrix_from(&t)));
+        self.add(Step::Arc(arc).mapped(&shapes::matrix_from(&t)));
         self.at = Some(map(&t, end));
     }
 
@@ -391,11 +456,11 @@ impl Canvas {
         for step in arc.mapped(&shapes::matrix_from(&self.state.transform)).steps().iter() {
             let to = match *step {
                 Step::Move(to) => {
-                    self.path.line_to(to);
+                    self.add(Step::Line(to));
                     to
                 }
                 _ => {
-                    self.path.push(step);
+                    self.add(*step);
                     step.end().unwrap_or(Point::new(0.0, 0.0))
                 }
             };
@@ -412,7 +477,7 @@ impl Canvas {
         if work > most {
             return Err(Spent);
         }
-        let ink = Paint::pixel(self.faded(self.state.fill));
+        let ink = Paint::pixel(self.state.faded(self.state.fill));
         if let Ok(shape) = Mask::from_data(mask.left, mask.top, mask.width, mask.height, mask.alpha.clone()) {
             let clip = region(&self.state, &self.clips);
             self.picture.lay(&shape, x, y, &ink, clip);
@@ -425,96 +490,22 @@ impl Canvas {
         self.state.fill
     }
 
-    /// The global alpha, of 255.
-    fn alpha(&self) -> u8 {
-        let a = space::mul(self.state.alpha, 255 * ONE).saturating_add(ONE / 2) / ONE;
-        if a < 0 { 0 } else if a > 255 { 255 } else { a as u8 }
-    }
-
-    /// A color at the global alpha.
-    fn faded(&self, c: Pixel) -> Pixel {
-        c.scaled(self.alpha())
-    }
-
-    /// Fills `path`, in pixels, through the clip, with work of `most` at most.
-    fn draw(&mut self, path: &Path, rule: Rule, paint: &Paint, most: u64) -> Result<u64, Spent> {
-        let clip = region(&self.state, &self.clips);
-        let (w, h) = (self.picture.width(), self.picture.height());
-        took(self.picture.part(0, 0, w, h).with_max_work(most).fill(path, rule, paint, &Matrix::identity(), clip))
-    }
-
     /// `fill(rule)`: the current path, by the nonzero or even-odd rule. `most` is the most work that it may take; it gives what it took.
     pub fn fill(&mut self, even_odd: bool, most: u64) -> Result<u64, Spent> {
-        let path = self.path.clone();
-        let c = Paint::pixel(self.faded(self.state.fill));
-        self.draw(&path, if even_odd { Rule::EvenOdd } else { Rule::NonZero }, &c, most)
-    }
-
-    /// Strokes `path` (pixels) with a pen in the current transform's space, so that its width and shape transform with it. Lines without a length are
-    /// taken out first, and then the subpaths without a line (HTML, "trace a path").
-    fn draw_stroke(&mut self, path: &Path, most: u64) -> Result<u64, Spent> {
-        let t = self.state.transform;
-        let Some(back) = inverse(&t) else { return Ok(0) };
-        let user = with_lines(&path.mapped(&shapes::matrix_from(&back)));
-        let user = if self.begins_behind_a_gap() { shapes::opened(&user) } else { user };
-        let cap = match self.state.cap {
-            1 => Cap::Round,
-            2 => Cap::Square,
-            _ => Cap::Butt,
-        };
-        let join = match self.state.join {
-            1 => Join::Round,
-            2 => Join::Bevel,
-            _ => Join::Miter,
-        };
-        let mut lengths: Vec<f64> = Vec::new();
-        for &l in self.state.dashes.iter() {
-            lengths.push(space::to_real(l));
+        if self.is_long {
+            return too_long(most);
         }
-        let pen = Stroke::new(space::to_real(self.state.line_width)).cap(cap).join(join).miter_limit(space::to_real(self.state.miter_limit));
-        let pen = pen.dashes(&lengths, space::to_real(self.state.dash_offset));
-        let c = Paint::pixel(self.faded(self.state.stroke));
+        let c = Paint::pixel(self.state.faded(self.state.fill));
         let clip = region(&self.state, &self.clips);
-        let (w, h) = (self.picture.width(), self.picture.height());
-        took(self.picture.part(0, 0, w, h).with_max_work(most).stroke(&user, &pen, &c, &shapes::matrix_from(&t), clip))
-    }
-
-    /// Whether a gap of the dash pattern ends right where a subpath begins, which takes the join there away (HTML, "trace a path"): the can joins
-    /// the dashes on both sides of that point. Before an offset of 0 there is no gap; one of whole patterns has the last gap there, as HTML takes
-    /// the pattern from an offset only while that is more.
-    fn begins_behind_a_gap(&self) -> bool {
-        let lengths = &self.state.dashes;
-        let mut total: i64 = 0;
-        for &l in lengths.iter() {
-            total = total.saturating_add(l);
-        }
-        // An odd count repeats once.
-        let rounds: usize = if lengths.len() % 2 == 1 { 2 } else { 1 };
-        total = total.saturating_mul(if rounds == 2 { 2 } else { 1 });
-        if total <= 0 {
-            return false;
-        }
-        let mut left = self.state.dash_offset.rem_euclid(total);
-        if left == 0 {
-            return self.state.dash_offset > 0;
-        }
-        let mut is_dash = true;
-        for _ in 0..rounds {
-            for &l in lengths.iter() {
-                left = left.saturating_sub(l);
-                is_dash = !is_dash;
-                if left <= 0 {
-                    return left == 0 && is_dash;
-                }
-            }
-        }
-        false
+        draw(&mut self.picture, clip, &self.path, if even_odd { Rule::EvenOdd } else { Rule::NonZero }, &c, most)
     }
 
     /// `stroke()`: the current path's stroke; as `fill`.
     pub fn stroke(&mut self, most: u64) -> Result<u64, Spent> {
-        let path = self.path.clone();
-        self.draw_stroke(&path, most)
+        if self.is_long {
+            return too_long(most);
+        }
+        draw_stroke(&mut self.picture, &self.state, &self.clips, &self.path, most)
     }
 
     /// The rectangle `(x, y, w, h)` in pixels.
@@ -531,26 +522,30 @@ impl Canvas {
 
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, most: u64) -> Result<u64, Spent> {
         let path = self.rect_path(x, y, w, h);
-        let c = Paint::pixel(self.faded(self.state.fill));
-        self.draw(&path, Rule::NonZero, &c, most)
+        let c = Paint::pixel(self.state.faded(self.state.fill));
+        draw(&mut self.picture, region(&self.state, &self.clips), &path, Rule::NonZero, &c, most)
     }
 
     pub fn stroke_rect(&mut self, x: i64, y: i64, w: i64, h: i64, most: u64) -> Result<u64, Spent> {
         let path = self.rect_path(x, y, w, h);
-        self.draw_stroke(&path, most)
+        draw_stroke(&mut self.picture, &self.state, &self.clips, &path, most)
     }
 
     /// `clearRect`: the rectangle's pixels made transparent, as much as it covers them (through the clip).
     pub fn clear_rect(&mut self, x: i64, y: i64, w: i64, h: i64, most: u64) -> Result<u64, Spent> {
         let path = self.rect_path(x, y, w, h);
-        self.draw(&path, Rule::NonZero, &Paint::pixel(Pixel::new(0, 0, 0, 255)).blend(Blend::Erase), most)
+        draw(&mut self.picture, region(&self.state, &self.clips), &path, Rule::NonZero, &Paint::pixel(Pixel::new(0, 0, 0, 255)).blend(Blend::Erase), most)
     }
 
     /// `clip(rule)`: the clipping region becomes its intersection with the current path. As `fill`; a path of too many lines covers nothing.
     pub fn clip(&mut self, even_odd: bool, most: u64) -> Result<u64, Spent> {
+        if self.is_long && most < MAX_LINES as u64 {
+            return Err(Spent);
+        }
         let (w, h) = (self.picture.width(), self.picture.height());
         let rule = if even_odd { Rule::EvenOdd } else { Rule::NonZero };
-        let (cover, work) = match Mask::measured(0, 0, w, h, &self.path, rule, &Matrix::identity(), most) {
+        let measured = if self.is_long { Err(DrawError::TooLong) } else { Mask::measured(0, 0, w, h, &self.path, rule, &Matrix::identity(), most) };
+        let (cover, work) = match measured {
             Ok((cover, drawn)) => (cover, drawn.work()),
             Err(DrawError::TooMuch) => return Err(Spent),
             Err(_) => match Mask::new(0, 0, w, h, &Path::new(), rule, &Matrix::identity()) {
@@ -590,8 +585,8 @@ impl Canvas {
         let to = Matrix::translate(space::to_real(dx), space::to_real(dy));
         let place = from.then(&scale).then(&to).then(&shapes::matrix_from(&self.state.transform));
         let path = self.rect_path(dx, dy, dw, dh);
-        let paint = Paint::picture(image, &place, Spread::Pad).opacity(shapes::quotient(self.alpha() as i64, 255));
-        self.draw(&path, Rule::NonZero, &paint, most)
+        let paint = Paint::picture(image, &place, Spread::Pad).opacity(shapes::quotient(self.state.share() as i64, 255));
+        draw(&mut self.picture, region(&self.state, &self.clips), &path, Rule::NonZero, &paint, most)
     }
 
     /// `getImageData(x, y, w, h)`: straight RGBA bytes, row by row; transparent black outside the bitmap.
@@ -623,6 +618,46 @@ impl Canvas {
             }
         }
     }
+}
+
+/// Fills `path`, in pixels, through `clip`, with work of `most` at most.
+fn draw(picture: &mut Picture, clip: Option<&Mask>, path: &Path, rule: Rule, paint: &Paint, most: u64) -> Result<u64, Spent> {
+    let (w, h) = (picture.width(), picture.height());
+    took(picture.part(0, 0, w, h).with_max_work(most).fill(path, rule, paint, &Matrix::identity(), clip))
+}
+
+/// Strokes `path` (pixels) with the state's pen, in the current transform's space, so that its width and shape transform with it. Lines without a length
+/// are taken out first, and then the subpaths without a line (HTML, "trace a path").
+fn draw_stroke(picture: &mut Picture, state: &State, clips: &[Mask], path: &Path, most: u64) -> Result<u64, Spent> {
+    // Each step is gone through before the can counts what is left of them.
+    let steps = path.steps().len() as u64;
+    if steps > most {
+        return Err(Spent);
+    }
+    let Some(back) = inverse(&state.transform) else { return Ok(0) };
+    let user = with_lines(&path.mapped(&shapes::matrix_from(&back)));
+    let user = if state.begins_behind_a_gap() { shapes::opened(&user) } else { user };
+    let cap = match state.cap {
+        1 => Cap::Round,
+        2 => Cap::Square,
+        _ => Cap::Butt,
+    };
+    let join = match state.join {
+        1 => Join::Round,
+        2 => Join::Bevel,
+        _ => Join::Miter,
+    };
+    let mut lengths: Vec<f64> = Vec::new();
+    for &l in state.dashes.iter() {
+        lengths.push(space::to_real(l));
+    }
+    let pen = Stroke::new(space::to_real(state.line_width)).cap(cap).join(join).miter_limit(space::to_real(state.miter_limit));
+    let pen = pen.dashes(&lengths, space::to_real(state.dash_offset));
+    let c = Paint::pixel(state.faded(state.stroke));
+    let (w, h) = (picture.width(), picture.height());
+    let part = &mut picture.part(0, 0, w, h).with_max_work(most);
+    let work = took(part.stroke(&user, &pen, &c, &shapes::matrix_from(&state.transform), region(state, clips)))?;
+    Ok(work.max(steps))
 }
 
 /// The clipping region of `state` among `clips`.
