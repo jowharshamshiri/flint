@@ -558,7 +558,7 @@ loading it continues) or `run_module`; each starts with the whole fuel.
 | Fuel | 10,000,000 steps per task | the task stops; no `catch` sees it |
 | Stack | 1,024 function activations at once | a RangeError, which code can catch |
 | Heap | 128 MiB of JavaScript heap, live or not yet collected | the task stops; no `catch` sees it. The 128 MiB is the cap whatever the collector does: it reserves 16 MiB of it, collecting at the latest once the heap passes 112 MiB, and a task that starts above 112 MiB collects first |
-| A match | 128 MiB for the ways that a regular expression may still go back to, beside the heap; up to three times that for a moment, as their list grows | the task stops as for the heap |
+| A match | 240 MiB for the ways that a regular expression may still go back to, beside the heap: some 2.6 million iterations of a simple quantifier | the task stops as for the heap |
 
 A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration), and
 each unit of a builtin's or the regexp matcher's work (an element visited, 64 code units of text scanned or written,
