@@ -138,6 +138,9 @@ The JavaScript engine has the can `mathcan` built in, whose product by a power o
 The JavaScript engine has the can `diamondback` built in, whose table of characters is made from the Unicode Character Database
 (© 1991-2026 Unicode, Inc.), under the Unicode License V3: [licenses/unicode.txt](licenses/unicode.txt).
 
+The HTML parser is the can `hatch`, which follows the algorithms of the HTML Standard and has its tables of elements, attributes and doctypes
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
+
 The HTML parser has the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
@@ -201,6 +204,7 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `crumbs` | can | Apache-2.0 |
 | `coral` | can | Apache-2.0, with matrices and names of colors from CSS Color 4 (W3C-Software-2023) |
 | `snip` | can | Apache-2.0 |
+| `hatch` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |

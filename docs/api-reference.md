@@ -160,6 +160,10 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Memory of all the session's processes | 512 MiB | Ends the page |
 | DOM nodes of a document | 100,000 | Ends the page |
 | DOM depth | 256 | Ends the page |
+| Elements that markup has open at once, those within `template` elements counted together | 512 | Ends the page |
+| Attributes of an element in markup, those that a tag repeats among them | 1024 | Ends the page |
+| Copies of formatting elements that markup does not nest right, such as `b` in `<b><p></b>` | 16,777,216 characters of their attributes' names and values, and 32 for each attribute, for one document or one piece of markup that script sets | Ends the page |
+| Nodes looked at for the places that `<template for>` fills | 16,777,216 for one document or one piece of markup that script sets | Ends the page |
 | Style sheets that apply | 100 | Ends the page |
 | CSS rules | 100,000, with 2,000,000 declarations and parts of their values | Ends the page |
 | JavaScript heap | 128 MiB | Ends the page |

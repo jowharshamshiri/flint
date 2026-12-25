@@ -1,28 +1,23 @@
-//! The HTML parser: the input stream, the tokenizer and the tree builder together (HTML Standard, "Parsing HTML
-//! documents", "Parsing HTML fragments").
+//! A page's HTML parser: the can hatch's, with what a page adds to it. After each token come the steps that HTML gives
+//! select, option and selectedcontent (`elements`), before the next one can change the tree again; the place of a script's
+//! text is kept for its errors; and a parser may be one that document.open made, or one for a document of text.
 //!
-//! A document's parser takes its bytes in chunks (`feed`, `end`) and runs until it needs more input, reaches a
-//! script end tag, or stops. At a script end tag it yields the script element to the host, which prepares it;
-//! a script it runs may call document.write, which inserts characters at the insertion point (`write`) and runs
-//! the parser over them (`run_nested`). The host then reports the script done (`script_done`), and parsing goes
-//! on. A host that runs no script reports each one done at once.
-//!
-//! `document.write` is supported for scripts that the parser itself is running (F03); with no insertion point it
-//! would open the document, which the profile leaves out, so `write` refuses with NotSupported.
+//! A document's parser takes its bytes in chunks (`feed`, `end`) and runs until it needs more input, reaches a script end
+//! tag, or stops. At a script end tag it yields the script element to the host, which prepares it; a script it runs may call
+//! document.write, which inserts characters at the insertion point (`write`), and the host runs the parser over them (`run`
+//! again, which goes no further than they do). The host then reports the script done (`script_done`), and parsing goes on. A
+//! host that runs no script reports each one done at once.
 
 use crate::elements::Elements;
-use crate::input::Input;
-use crate::tokenizer::{State, Stuck, Token, Tokenizer};
-use crate::tree::{Flow, Location, Mode, Tok, TreeBuilder, is_html_encoding};
-use nest::name::{self, Namespace};
-use nest::node::{Dom, Exception, Mode as QuirksMode, NodeId};
+use hatch::{HtmlError, Options, Progress};
+use nest::node::{Dom, Exception, NodeId};
 use std::vec::Vec;
 
 /// What running the parser came to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Yield {
-    /// The input holds nothing more to parse until more is fed (or, for a nested run, the parser reached the
-    /// insertion point).
+    /// The input holds nothing more to parse until more is fed, or until the script is done that the parser is at. A parser
+    /// that is paused (`is_paused`) needs no more, but to be run again.
     NeedInput,
     /// A script element's end tag: the host prepares the element, then calls `script_done`.
     Script(NodeId),
@@ -32,537 +27,277 @@ pub enum Yield {
 
 #[derive(Drop)]
 pub struct Parser {
-    pub input: Input,
-    pub tokenizer: Tokenizer,
-    pub tree: TreeBuilder,
-    script_nesting: u32,
-    stopped: bool,
+    parser: hatch::Parser,
     /// Whether document.open made the parser (HTML §8.4.1), so that document.close may end its input.
     script_created: bool,
-    /// The label of the encoding that a meta element declared, if one did (the host decides whether the
-    /// document can go on: only UTF-8 is supported).
-    pub declared_encoding: Option<Vec<u32>>,
-    /// The line and the column, from 1, at which the text of the `script` or `style` element read last starts.
-    pub text_place: (u32, u32),
-    /// The token that a script came in the middle of.
-    held: Option<Tok>,
-    /// The first bytes of a text document's, until the `pre` that the text is put into is there, and whether they are all.
-    text: Option<Vec<u8>>,
-    text_ends: bool,
+    /// Whether document.close put an explicit EOF at the end of the input, which `run` has not come to: writes still go before it.
+    closing: bool,
+    /// Whether all that comes is text, whatever markup is in it.
+    is_text: bool,
+    paused: bool,
+    /// Whether more came after the end of the input.
+    overfed: bool,
+    /// A bound on the tokens of what came, eight for each byte or unit.
+    tokens: usize,
+    /// The line and the column, from 1, at which the text of the `script` or `style` element read last starts, and the element.
+    text_place: (u32, u32),
+    placed: Option<NodeId>,
 }
 
-/// Code points of a DOMString: surrogate pairs joined, lone surrogates kept as they are.
-pub fn code_points(text: &[u16]) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let u = text[i] as u32;
-        if u >= 0xD800 && u <= 0xDBFF && i + 1 < text.len() {
-            let next = text[i + 1] as u32;
-            if next >= 0xDC00 && next <= 0xDFFF {
-                out.push(0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00));
-                i += 2;
-                continue;
-            }
+/// The exception that a page's script would see of `error`: a limit is one of the store.
+pub fn exception(error: HtmlError) -> Exception {
+    match error {
+        HtmlError::TooManyNodes | HtmlError::TooDeep | HtmlError::TooManyAttributes | HtmlError::TooMuchCopying
+            | HtmlError::TooMuchPatching => Exception::ResourceLimit,
+        HtmlError::InvalidNode => Exception::Stale,
+        HtmlError::NotAtScript => Exception::NotSupported,
+        HtmlError::InvalidContext | HtmlError::Ended | HtmlError::NotDone => Exception::InvalidState,
+        HtmlError::Tree(exception) => exception,
+    }
+}
+
+/// `text` as markup that stands for it in a `pre`. A NUL is U+FFFD, as the tokenizer's PLAINTEXT state has it.
+fn escaped(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &byte in text {
+        match byte {
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            0 => out.extend_from_slice(b"\xef\xbf\xbd"),
+            _ => out.push(byte),
         }
-        out.push(u);
-        i += 1;
     }
     out
 }
 
+/// Whether `node` is an element whose text is a script or a style sheet.
+fn has_source(dom: &Dom, node: NodeId) -> Result<bool, Exception> {
+    let node = dom.node(node)?;
+    Ok(match node.element() {
+        Some(element) => (element.namespace.is_html() || element.namespace == nest::name::Namespace::Svg)
+            && (nest::name::is(&element.local, b"script") || nest::name::is(&element.local, b"style")),
+        None => false,
+    })
+}
+
 impl Parser {
-    /// A parser for `document`, as navigation creates one; `scripting` says whether scripting is enabled for it.
-    pub fn for_document(document: NodeId, scripting: bool) -> Parser {
-        let mut tree = TreeBuilder::new(document);
-        tree.scripting_disabled = !scripting;
+    fn with(document: NodeId, options: Options) -> Parser {
+        Parser::of(hatch::Parser::new(document, options))
+    }
+
+    fn of(parser: hatch::Parser) -> Parser {
         Parser {
-            input: Input::new(),
-            tokenizer: Tokenizer::new(),
-            tree,
-            script_nesting: 0,
-            stopped: false,
+            parser,
             script_created: false,
-            declared_encoding: None,
+            closing: false,
+            is_text: false,
+            paused: false,
+            overfed: false,
+            tokens: 32,
             text_place: (1, 1),
-            held: None,
-            text: None,
-            text_ends: false,
+            placed: None,
         }
     }
 
+    /// A parser for `document` that a host without a page uses; `scripting` says whether scripting is enabled for it.
+    pub fn for_document(document: NodeId, scripting: bool) -> Parser {
+        Parser::with(document, Options::new().scripting(scripting))
+    }
+
+    /// A parser for a page's `document`, as navigation creates one. It stops where it puts something into a `script` element,
+    /// whose script the host runs before the rest of the token (`is_paused`).
+    pub fn for_page(document: NodeId, scripting: bool) -> Parser {
+        Parser::with(document, Options::new().scripting(scripting).pause_in_scripts(true))
+    }
+
     /// A parser for a document of text (HTML §7.4.5, "loading text documents"): all that it is fed is the text of a `pre`, whatever
-    /// markup is in it.
+    /// markup is in it. Such a document is not in quirks mode, as an `iframe`'s `srcdoc` is not.
     pub fn for_text(document: NodeId) -> Parser {
-        let mut parser = Parser::for_document(document, false);
-        parser.tree.cannot_change_mode = true;
-        parser.text = Some(Vec::new());
+        let mut parser = Parser::with(document, Options::new().srcdoc(true));
+        // The line feed after the tag is dropped, and the text's own first one is not.
+        parser.feed(b"<pre>\n");
+        parser.is_text = true;
         parser
     }
 
-    /// A script-created parser for `document` (HTML §8.4.1, the document open steps): its input empty and open, with
-    /// the insertion point at its end, so that document.write adds to it.
+    /// A script-created parser for `document` (HTML §8.4.1, the document open steps): its input empty and open, so that
+    /// document.write adds to its end.
     pub fn script_created(document: NodeId, scripting: bool) -> Parser {
-        let mut parser = Parser::for_document(document, scripting);
-        parser.input.set_insertion_point_here();
+        let mut parser = Parser::for_page(document, scripting);
         parser.script_created = true;
         parser
     }
 
-    /// Has the parser stop where it puts something into a `script` element, whose script the host runs before the rest of the
-    /// token: it needs no input then, but to be run again (`is_paused`).
-    pub fn pause_for_scripts(&mut self) {
-        self.tree.pauses = true;
-    }
-
     /// Whether the parser stopped in the middle of a token.
     pub fn is_paused(&self) -> bool {
-        self.held.is_some()
-    }
-
-    pub fn is_script_created(&self) -> bool {
-        self.script_created
+        self.paused
     }
 
     /// document.close (HTML §8.4.2): an explicit EOF at the end of a script-created parser's input. The host then
     /// runs the parser, unless a parsing-blocking script is pending.
-    pub fn close_script_created(&mut self) -> Result<(), Exception> {
+    pub fn close_script_created(&mut self) -> Result<(), HtmlError> {
         if !self.script_created {
-            return Err(Exception::InvalidState);
+            return Err(HtmlError::Tree(Exception::InvalidState));
         }
-        self.input.close();
+        self.closing = true;
         Ok(())
     }
 
-    /// Appends bytes of the document.
+    fn expect(&mut self, units: usize) {
+        self.tokens = self.tokens.saturating_add(units.saturating_mul(8));
+    }
+
+    /// Appends bytes of the document. What comes after `end` has the next run fail with `Ended`.
     pub fn feed(&mut self, bytes: &[u8]) {
-        match &mut self.text {
-            Some(text) => text.extend_from_slice(bytes),
-            None => self.input.feed(bytes),
+        let fed = if self.is_text {
+            let markup = escaped(bytes);
+            self.expect(markup.len());
+            self.parser.feed(&markup)
+        } else {
+            self.expect(bytes.len());
+            self.parser.feed(bytes)
+        };
+        if fed.is_err() {
+            self.overfed = true;
         }
     }
 
     /// The end of the document's bytes.
     pub fn end(&mut self) {
-        if self.text.is_some() {
-            self.text_ends = true;
-        } else {
-            self.input.close();
+        self.parser.end();
+    }
+
+    /// Runs until the input runs out, or what was written if the parser is at a script; a script element ends; or parsing stops.
+    /// After each token come the HTML element steps of what it changed.
+    pub fn run(&mut self, dom: &mut Dom, elements: &mut Elements) -> Result<Yield, HtmlError> {
+        if self.overfed {
+            return Err(HtmlError::Ended);
         }
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    /// Runs until the input runs out, a script element ends, or parsing stops.
-    pub fn run(&mut self, dom: &mut Dom, elements: &mut Elements) -> Result<Yield, Exception> {
-        self.input.limit_to_insertion_point(false);
-        if let Some(text) = self.text.take() {
-            // As if the tokenizer had emitted the start tag of a `pre` and a line feed, which is dropped after it.
-            self.input.feed(b"<pre>\n");
-            self.pump(dom, elements)?;
-            self.tokenizer.state = State::Plaintext;
-            self.input.feed(&text);
-            if self.text_ends {
-                self.input.close();
-            }
-        }
-        self.pump(dom, elements)
-    }
-
-    /// Runs over what document.write inserted, up to the insertion point.
-    pub fn run_nested(&mut self, dom: &mut Dom, elements: &mut Elements) -> Result<Yield, Exception> {
-        self.input.limit_to_insertion_point(true);
-        let result = self.pump(dom, elements);
-        self.input.limit_to_insertion_point(false);
-        result
-    }
-
-    /// Runs the tokenizer and tree builder; after each token, the HTML element steps of what it changed.
-    fn pump(&mut self, dom: &mut Dom, elements: &mut Elements) -> Result<Yield, Exception> {
-        if self.stopped {
-            return Ok(Yield::Done);
-        }
-        // Every token takes a step of the tokenizer, or was left by the last run's final step.
-        let mut fuel = self.input.steps_bound();
-        loop {
-            if fuel == 0 {
-                return Err(Exception::Corrupt);
-            }
+        self.paused = false;
+        let mut fuel = self.tokens;
+        while fuel > 0 {
             fuel -= 1;
-            if let Some(token) = self.held.take() {
-                let outcome = self.handle_whole(dom, token)?;
-                elements.process(dom, &self.tree.open)?;
-                match outcome {
-                    Some(y) => return Ok(y),
-                    None => continue,
+            let open = self.parser.open().len();
+            let last = self.parser.open().last().copied();
+            let progress = self.parser.step(dom)?;
+            self.note_place(dom, open, last, progress)?;
+            elements.process(dom, self.parser.open())?;
+            match progress {
+                Progress::Token => {}
+                Progress::NeedInput => {
+                    if !self.closing || self.parser.is_at_script() {
+                        return Ok(Yield::NeedInput);
+                    }
+                    // All before the explicit EOF is read, and it is next.
+                    self.closing = false;
+                    self.parser.end();
                 }
-            }
-            self.tokenizer.cdata_allowed = match self.tree.adjusted_current() {
-                Some(node) => self.tree.parser_namespace(dom, node)? != Namespace::Html,
-                None => false,
-            };
-            let token = match self.tokenizer.next_token(&mut self.input) {
-                Ok(Some(token)) => token,
-                Ok(None) => {
-                    self.tree.flush_pending_text(dom)?;
-                    elements.process(dom, &self.tree.open)?;
+                Progress::Script(script) => return Ok(Yield::Script(script)),
+                Progress::Done => {
+                    elements.left_out.extend_from_slice(self.parser.left_out());
+                    return Ok(Yield::Done);
+                }
+                Progress::Paused => {
+                    self.paused = true;
                     return Ok(Yield::NeedInput);
                 }
-                Err(Stuck) => return Err(Exception::Corrupt),
-            };
-            let outcome = self.handle(dom, token)?;
-            elements.process(dom, &self.tree.open)?;
-            match outcome {
-                Some(y) => return Ok(y),
-                None => {}
             }
         }
+        Err(HtmlError::Tree(Exception::Corrupt))
     }
 
-    /// Handles one token from the tokenizer; Some when the run is to yield.
-    fn handle(&mut self, dom: &mut Dom, token: Token) -> Result<Option<Yield>, Exception> {
-        let token = match token {
-            Token::Characters(run) => {
-                // Those that foster parenting may bring to a script wait for the token after them.
-                for c in run {
-                    self.tree.process(dom, &Tok::Char(c))?;
-                }
-                return Ok(None);
-            }
-            Token::StartTag(tag) => {
-                let is_meta = crate::tree::tag_is(&tag.name, b"meta");
-                if is_meta {
-                    self.note_meta_encoding(&tag);
-                }
-                Tok::Start(tag)
-            }
-            Token::EndTag(tag) => Tok::End(tag),
-            Token::Comment(data) => Tok::Comment(data),
-            Token::ProcessingInstruction { target, data } => Tok::Pi { target, data },
-            Token::Doctype(d) => Tok::Doctype(d),
-            Token::Eof => Tok::Eof,
+    /// Keeps where the text starts of an element that the last token opened, `before` it as many being open and `last` the last of
+    /// them: the token may have closed that one, as a `style` does a `colgroup`. Where fewer are open, the last was open before. The
+    /// place of a `script` which its own tag ended is where that tag did.
+    fn note_place(&mut self, dom: &Dom, before: usize, last: Option<NodeId>, progress: Progress) -> Result<(), HtmlError> {
+        let open = self.parser.open();
+        let opened = match progress {
+            Progress::Script(script) => Some(script),
+            _ => if open.len() >= before && open.last().copied() != last { open.last().copied() } else { None },
         };
-        self.handle_whole(dom, token)
+        let Some(element) = opened else { return Ok(()) };
+        if self.placed != opened && has_source(dom, element)? {
+            self.placed = opened;
+            self.text_place = self.parser.position();
+        }
+        Ok(())
     }
 
-    /// Handles a token that is no character, or goes on with one that a script came in the middle of.
-    fn handle_whole(&mut self, dom: &mut Dom, token: Tok) -> Result<Option<Yield>, Exception> {
-        let flow = self.tree.process(dom, &token)?;
-        if flow == Flow::Pause {
-            self.held = Some(token);
-            return Ok(Some(Yield::NeedInput));
-        }
-        if let Tok::Eof = token {
-            return match flow {
-                Flow::Stop | Flow::Done => {
-                    self.stop(dom)?;
-                    Ok(Some(Yield::Done))
-                }
-                Flow::Script(_) | Flow::Reprocess | Flow::Pause => Err(Exception::Corrupt),
-            };
-        }
-        self.after(dom, flow)
+    /// The line and the column, from 1, at which the text of the `script` or `style` element read last starts.
+    pub fn text_place(&self) -> (u32, u32) {
+        self.text_place
     }
 
-    fn after(&mut self, dom: &mut Dom, flow: Flow) -> Result<Option<Yield>, Exception> {
-        if let Some(state) = self.tree.tokenizer_state.take() {
-            if state == State::ScriptData || state == State::Rawtext {
-                self.tree.text_begins = true;
-            }
-            self.tokenizer.state = state;
-        }
-        if self.tree.text_begins {
-            self.tree.text_begins = false;
-            self.text_place = self.input.line_and_column();
-        }
-        match flow {
-            Flow::Done | Flow::Reprocess | Flow::Pause => Ok(None),
-            Flow::Stop => {
-                self.stop(dom)?;
-                Ok(Some(Yield::Done))
-            }
-            Flow::Script(script) => {
-                self.tree.flush_pending_text(dom)?;
-                self.input.save_and_set_insertion_point();
-                if self.script_nesting == u32::MAX {
-                    return Err(Exception::Corrupt);
-                }
-                self.script_nesting += 1;
-                Ok(Some(Yield::Script(script)))
-            }
-        }
+    /// The label of the encoding that a meta element declared, if one did: the host decides whether the document can go on, since
+    /// only UTF-8 is supported.
+    pub fn declared_encoding(&self) -> Option<&str> {
+        self.parser.declared_encoding()
     }
 
     /// The host runs a script now that the parser waited for: the insertion point is where the parser stopped. It then
     /// calls `script_done`.
-    pub fn begin_script(&mut self) -> Result<(), Exception> {
-        if self.script_nesting == u32::MAX {
-            return Err(Exception::Corrupt);
-        }
-        self.input.save_and_set_insertion_point();
-        self.script_nesting += 1;
-        Ok(())
+    pub fn begin_script(&mut self) {
+        self.parser.begin_script();
     }
 
     /// The host has prepared the script element that the parser yielded (and run it, if it did).
-    pub fn script_done(&mut self) -> Result<(), Exception> {
-        if self.script_nesting == 0 {
-            return Err(Exception::InvalidState);
-        }
-        self.script_nesting -= 1;
-        if !self.input.restore_insertion_point() {
-            return Err(Exception::Corrupt);
-        }
-        Ok(())
+    pub fn script_done(&mut self) -> Result<(), HtmlError> {
+        self.parser.script_done()
     }
 
-    /// Whether a script that the parser is running may write to it: the insertion point is defined.
-    pub fn can_write(&self) -> bool {
-        self.input.has_insertion_point() && !self.stopped
+    /// document.write and writeln: inserts the text at the insertion point, which is at the script that the parser runs, or at the
+    /// end of a script-created parser's input. `NotAtScript` if there is none. The host then runs the parser (unless a
+    /// parsing-blocking script is pending).
+    pub fn write(&mut self, text: &[u16]) -> Result<(), HtmlError> {
+        self.expect(text.len());
+        if self.script_created && !self.parser.is_at_script() {
+            self.parser.feed_utf16(text)
+        } else {
+            self.parser.insert(text)
+        }
     }
 
-    /// document.write and writeln: inserts the code points at the insertion point. The host then runs
-    /// `run_nested` (unless a parsing-blocking script is pending).
-    pub fn write(&mut self, text: &[u16]) -> Result<(), Exception> {
-        if !self.can_write() {
-            return Err(Exception::NotSupported);
-        }
-        let chars = code_points(text);
-        if !self.input.insert_at_insertion_point(&chars) {
-            return Err(Exception::Corrupt);
-        }
-        Ok(())
-    }
-
-    /// "Stop parsing": the insertion point is undefined and every open element popped.
-    fn stop(&mut self, dom: &mut Dom) -> Result<(), Exception> {
-        self.tree.flush_pending_text(dom)?;
-        self.input.clear_insertion_point();
-        let mut fuel = self.tree.open.len();
+    /// Reads `text` as the whole input, past every script; with `starts`, each of those counts as started, and never runs.
+    fn read_whole(&mut self, dom: &mut Dom, elements: &mut Elements, text: &[u16], starts: bool) -> Result<(), HtmlError> {
+        self.expect(text.len());
+        self.parser.feed_utf16(text)?;
+        self.parser.end();
+        // Each script element the run yields at took characters of the input.
+        let mut fuel = text.len().saturating_add(1);
         while fuel > 0 {
             fuel -= 1;
-            self.tree.pop(dom)?;
-        }
-        self.stopped = true;
-        Ok(())
-    }
-
-    /// Records a meta element's declared encoding label (charset, or a Content-Type http-equiv's charset).
-    fn note_meta_encoding(&mut self, tag: &crate::tokenizer::Tag) {
-        if self.declared_encoding.is_some() {
-            return;
-        }
-        let mut content: Option<&[u32]> = None;
-        let mut says_type = false;
-        for a in &tag.attributes {
-            if crate::tree::tag_is(&a.name, b"charset") {
-                let mut label: Vec<u32> = Vec::new();
-                label.extend_from_slice(&a.value);
-                self.declared_encoding = Some(label);
-                return;
-            }
-            if crate::tree::tag_is(&a.name, b"content") {
-                content = Some(&a.value);
-            }
-            if crate::tree::tag_is(&a.name, b"http-equiv") {
-                let mut lower: Vec<u32> = Vec::new();
-                for &c in &a.value {
-                    lower.push(if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c });
+            match self.run(dom, elements)? {
+                Yield::Done => return Ok(()),
+                Yield::Script(script) => {
+                    if starts {
+                        // One that its end tag prepares in a document without scripting has started (HTML §8.5.3).
+                        let state = dom.element(script)?.script;
+                        dom.set_script_state(script, nest::node::ScriptState { already_started: true, ..state })?;
+                    }
+                    self.script_done()?;
                 }
-                says_type = crate::tree::tag_is(&lower, b"content-type");
+                Yield::NeedInput => return Err(HtmlError::Tree(Exception::Corrupt)),
             }
         }
-        if says_type {
-            if let Some(content) = content {
-                self.declared_encoding = encoding_of_content(content);
-            }
-        }
+        Err(HtmlError::Tree(Exception::Corrupt))
     }
-}
-
-/// Where `encoding_of_content` is in its text.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Charset {
-    /// It has read this many letters of `charset`.
-    Name(usize),
-    BeforeEquals,
-    BeforeValue,
-    Quoted(u32),
-    Unquoted,
-}
-
-/// "Extract a character encoding from a meta element" (the HTML Standard, §2.4.5): the label that the text of a `content`
-/// attribute gives after `charset=`.
-pub fn encoding_of_content(content: &[u32]) -> Option<Vec<u32>> {
-    let name = b"charset";
-    let mut label: Vec<u32> = Vec::new();
-    let mut at = Charset::Name(0);
-    for &c in content {
-        let is_space = c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20;
-        let lower = if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c };
-        at = match at {
-            Charset::Name(read) => {
-                let matches = match name.get(read) {
-                    Some(&wanted) => lower == wanted as u32,
-                    None => false,
-                };
-                if matches && read == 6 {
-                    Charset::BeforeEquals
-                } else if matches && read < 6 {
-                    Charset::Name(read + 1)
-                } else {
-                    // No other letter of the word is its first.
-                    Charset::Name(if lower == 0x63 { 1 } else { 0 })
-                }
-            }
-            Charset::BeforeEquals => if c == 0x3D {
-                Charset::BeforeValue
-            } else if is_space {
-                Charset::BeforeEquals
-            } else {
-                Charset::Name(if lower == 0x63 { 1 } else { 0 })
-            },
-            Charset::BeforeValue => if is_space {
-                Charset::BeforeValue
-            } else if c == 0x22 || c == 0x27 {
-                Charset::Quoted(c)
-            } else {
-                label.push(c);
-                Charset::Unquoted
-            },
-            Charset::Quoted(quote) => {
-                if c == quote {
-                    return Some(label);
-                }
-                label.push(c);
-                at
-            }
-            Charset::Unquoted => {
-                if is_space || c == 0x3B {
-                    return Some(label);
-                }
-                label.push(c);
-                at
-            }
-        };
-    }
-    if at == Charset::Unquoted { Some(label) } else { None }
-}
-
-/// The parser context element of a fragment parse whose target is `target`: the target if it is an element, the
-/// host of a template's contents otherwise.
-fn context_element(dom: &Dom, target: NodeId) -> Result<NodeId, Exception> {
-    let node = dom.node(target)?;
-    if node.is_element() {
-        return Ok(target);
-    }
-    match node.kind {
-        nest::node::Kind::Fragment { host: Some(h) } => Ok(h),
-        _ => Err(Exception::InvalidState),
-    }
-}
-
-/// What "prepare the script element" does at the end tag of one that is in no document yet (§4.12.1.1 steps 2 to 4): it has no
-/// parser any more, and is async unless it says otherwise.
-fn release_script(dom: &mut Dom, script: NodeId) -> Result<(), Exception> {
-    if dom.element(script)?.script.already_started {
-        return Ok(());
-    }
-    let is_async = dom.attribute_value(script, b"async")?.is_some();
-    dom.set_script_state(script, nest::node::ScriptState { already_started: false, parser_inserted: false, force_async: !is_async })
 }
 
 /// The HTML fragment parsing algorithm: parses `text` in the context of `target`, without declarative shadow roots, and returns
 /// the DocumentFragment that holds the result. No script runs as it is parsed; with `runs_scripts`, those in the result run once
 /// they are inserted into a document.
 pub fn parse_fragment(dom: &mut Dom, elements: &mut Elements, target: NodeId, text: &[u16], scripting: bool, runs_scripts: bool)
-    -> Result<NodeId, Exception>
+    -> Result<NodeId, HtmlError>
 {
-    let context = context_element(dom, target)?;
-    let context_document = dom.node(context)?.document;
-    let temp = dom.create_document(true, b"text/html")?;
-    dom.set_mode(temp, dom.document_data(context_document)?.mode)?;
-    dom.set_inert(temp, true)?;
-    let target_document = dom.node(target)?.document;
-    let fragment = dom.create_fragment(target_document)?;
-    let mut parser = Parser::for_document(temp, scripting);
-    parser.tree.context = Some(context);
-    parser.tree.script_target_is_document = !runs_scripts;
-    let e = dom.element(context)?;
-    if e.namespace.is_html() {
-        let local = &e.local;
-        if name::is(local, b"title") || name::is(local, b"textarea") {
-            parser.tokenizer.state = State::Rcdata;
-        } else if name::is(local, b"style") || name::is(local, b"xmp") || name::is(local, b"iframe")
-            || name::is(local, b"noembed") || name::is(local, b"noframes")
-        {
-            parser.tokenizer.state = State::Rawtext;
-        } else if name::is(local, b"script") {
-            parser.tokenizer.state = State::ScriptData;
-        } else if name::is(local, b"noscript") {
-            if scripting {
-                parser.tokenizer.state = State::Rawtext;
-            }
-        } else if name::is(local, b"plaintext") {
-            parser.tokenizer.state = State::Plaintext;
-        }
-    }
-    if e.namespace == Namespace::MathMl && name::is(&e.local, b"annotation-xml") {
-        // The start tag that made the context, by which it is an HTML integration point or not, is one with its attributes.
-        if let Some(encoding) = dom.attribute_value(context, b"encoding")? {
-            if is_html_encoding(&encoding) {
-                parser.tree.integration_points.push(context);
-            }
-        }
-    }
-    let is_template = e.is_html(b"template");
-    let root = dom.create_element(temp, Namespace::Html, None, name::ascii(b"html"))?;
-    dom.insert(root, temp, None, false)?;
-    parser.tree.open.push(root);
-    parser.tree.redirect.push((root, Location { parent: fragment, before: None }));
-    if is_template {
-        parser.tree.template_modes.push(Mode::InTemplate);
-    }
-    parser.tree.mode = Mode::Initial;
-    parser.tree.reset_insertion_mode(dom)?;
-    // The form element pointer: the nearest inclusive ancestor of the context element that is a form.
-    let mut at = Some(context);
-    let mut fuel = nest::node::MAX_DEPTH + 2;
-    while let Some(node) = at {
-        if fuel == 0 {
-            return Err(Exception::Corrupt);
-        }
-        fuel -= 1;
-        if dom.node(node)?.is_html_element(b"form") {
-            parser.tree.form = Some(node);
-            break;
-        }
-        at = dom.node(node)?.parent;
-    }
-    let chars = code_points(text);
-    parser.input.feed_chars(&chars);
-    parser.input.close();
-    // Each script element the run yields at took characters of the input.
-    let mut fuel = chars.len().saturating_add(1);
-    loop {
-        if fuel == 0 {
-            return Err(Exception::Corrupt);
-        }
-        fuel -= 1;
-        match parser.run(dom, elements)? {
-            Yield::Done => break,
-            Yield::Script(script) => {
-                release_script(dom, script)?;
-                parser.script_done()?
-            }
-            Yield::NeedInput => return Err(Exception::Corrupt),
-        }
-    }
-    dom.adopt(fragment, target_document)?;
-    // The document that the parser built in is no part of the result, and nothing else has it.
-    elements.process(dom, &[])?;
-    dom.release_whole(temp)?;
-    Ok(fragment)
+    let options = Options::new().scripting(scripting).run_scripts(runs_scripts);
+    let mut parser = Parser::of(hatch::Parser::for_fragment(dom, target, options)?);
+    parser.read_whole(dom, elements, text, false)?;
+    parser.parser.into_fragment(dom)
+}
+
+/// `Document.parseHTMLUnsafe(html)`: a new HTML document parsed from the string, scripts not run.
+pub fn parse_text(dom: &mut Dom, elements: &mut Elements, text: &[u16]) -> Result<NodeId, HtmlError> {
+    let document = dom.create_document(true, b"text/html")?;
+    Parser::for_document(document, false).read_whole(dom, elements, text, true)?;
+    Ok(document)
 }

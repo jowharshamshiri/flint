@@ -434,6 +434,7 @@ HEAP = "The page's JavaScript heap is more than 128 MiB"
 STEPS = "Script that a command waits for ran past the page's limit of steps"
 NODES = "The document has more than 100000 nodes, or nodes that are more than 256 deep"
 RULES = "The page's style sheets hold more than 100000 rules, or too many declarations"
+DEEP = "The document's markup nests nodes more than 256 deep, or has more than 512 elements open at once"
 BOXES = "The page has boxes more than 512 levels within one another, an SVG picture's elements more than 256, or too many boxes"
 
 
@@ -462,7 +463,7 @@ def named(launcher, origin):
             flint.ask("navigate", url=origin + "/")
             seen = [message for _, _, _, message in told(flint)[before:]]
             check(answers[-1] == "RESOURCE_LIMIT" and seen == [line], f"the console names the limit of {what}, once", (answers, seen))
-        for path, line in [("/too-many-nodes", NODES), ("/deep", NODES), ("/boxes", BOXES), ("/right-to-left", "A line of text from right to left has more than 262144 characters")]:
+        for path, line in [("/too-many-nodes", NODES), ("/deep", DEEP), ("/boxes", BOXES), ("/right-to-left", "A line of text from right to left has more than 262144 characters")]:
             before = len(told(flint))
             answer = flint.ask("navigate", url=origin + path)
             flint.ask("navigate", url=origin + "/")
