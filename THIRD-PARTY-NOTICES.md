@@ -38,7 +38,6 @@ The source form of what a program built from this file has of the list is this f
 - Source: <https://github.com/web-platform-tests/wpt/tree/6b199f22bf686136202e5c769181b37d5eff4fea>
 - Changes: data and test cases, as Rattle tables and tests; lists of the suite's cases and subtests.
 - Files:
-  - `crates/css/src/space_tests.rt`: colors of css/css-color
   - `crates/webapi/src/encodings.rt`: encoding/resources/encodings.js
   - `crates/webapi/src/importmap_tests.rt`: import-maps/data-driven/resources
   - `crates/webapi/src/interfaces.rt`: interfaces/*.idl
@@ -80,13 +79,11 @@ The source form of what a program built from this file has of the list is this f
 
 - Licence: W3C-Software-2023, the W3C Software and Document License, [licenses/w3c-software.txt](licenses/w3c-software.txt)
 - Copyright: © 2026 World Wide Web Consortium
-- Source: CSS Color 4 and CSS Text 3, <https://github.com/w3c/csswg-drafts/tree/fbcb8f4a4c3f7dbd37fece6253854d61ec59d34a>;
+- Source: CSS Text 3, <https://github.com/w3c/csswg-drafts/tree/fbcb8f4a4c3f7dbd37fece6253854d61ec59d34a>;
   MathML Core, <https://github.com/w3c/mathml-core/tree/5acfeced07cbf28aab6d81588c5ca832ccd8bd1f>; and the
   specifications that the head of `crates/webapi/src/interfaces.rt` names
-- Changes: tables of Flint's own form; the sample code's matrices, with arithmetic of Flint's own.
+- Changes: tables of Flint's own form.
 - Files:
-  - `crates/css/src/colors.rt`: CSS Color 4's named colors
-  - `crates/css/src/space.rt`: the matrices of CSS Color 4's sample code
   - `crates/layout/src/casing.rt`: CSS Text 3's Appendices F and G, MathML Core's Appendix C.1
   - `crates/webapi/src/interfaces.rt`: Web IDL
 
@@ -159,6 +156,10 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 Layout and line breaking have the can `kink` built in, whose tables are made from the Unicode Character Database 18.0.0 (© 1991-2026 Unicode, Inc.),
 under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 
+CSS and painting have the can `coral` built in. It includes material copied from or derived from
+[CSS Color Module Level 4](https://www.w3.org/TR/2026/CRD-css-color-4-20261217/) (Copyright © 2026 World Wide Web Consortium), the matrices of
+its color spaces and its named colors, under the W3C Software and Document License: [licenses/w3c-software.txt](licenses/w3c-software.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -198,6 +199,7 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 | `vertebra` | can | Apache-2.0 |
 | `canister` | can | Apache-2.0 |
 | `crumbs` | can | Apache-2.0 |
+| `coral` | can | Apache-2.0, with matrices and names of colors from CSS Color 4 (W3C-Software-2023) |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |

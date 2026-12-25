@@ -320,9 +320,6 @@ def _locked_impl(mctx):
         url = csswg["url"],
         sha256 = csswg["sha256"],
         members = [
-            # The named colors and system colors of CSS Color 4, which crates/css/tables/generate.py turns into
-            # crates/css/src/colors.rt.
-            "csswg-drafts/css-color-4/Overview.bs",
             # CSS Text 3's Appendix G, the small Kana mappings, which crates/layout/tables/casing.py turns into
             # crates/layout/src/casing.rt.
             "csswg-drafts/css-text-3/Overview.bs",
