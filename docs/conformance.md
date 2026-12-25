@@ -637,6 +637,7 @@ The cases that expect a behaviour Flint chose otherwise, where a frozen standard
 | `/css/css-color/color-mix-currentcolor-visited.html` | The same | The same | a visited link's `color-mix()` taking `currentcolor` from `a:visited` | the link unvisited |
 | `/css/css-backgrounds/background-image-gradient-currentcolor-visited.html` | The same | The same | a visited link's gradient to take `currentcolor` from `a:visited` | the link unvisited |
 | `/css/css-color/oklch-l-almost-1.html` | CSS Color 4 #css-gamut-mapping: of the three algorithms, implementations "must use their chosen algorithm wherever CSS mandates that gamut mapping be performed" | Binary Search Gamut Mapping with Local MINDE (2026-12-21) | `oklch(99.9999% 0.2 45)` drawn white, as `oklch(1 0.2 45)` is | rgb(255, 251, 242): only a lightness of 100% or more maps to white |
+| `/css/css-color/oklab-l-almost-1.html` | The same: white is for a lightness "greater than or equal to 100%" (#pseudo-binsearch) | The same | `oklab(99.9999% 0.15 0.15)` drawn white, as `oklab(1 0.15 0.15)` is | rgb(255, 251, 242) |
 | `/css/css-color/xyz-d50-004.html` | The same | The same | `color(xyz-d50 0 1 0)` drawn as its sRGB coordinates rounded to six digits are | rgb(116, 255, 188) against rgb(115, 255, 188) |
 | `/css/css-color/color-mix-non-srgb-001.html` | The same | The same | `lch(50.28 87.41 87.62)`, which is past sRGB, drawn with its channels clipped: rgb(145, 116, 0) | rgb(143, 117, 0) |
 | `/html/canvas/element/manual/wide-gamut-canvas/canvas-display-p3-drawImage.https.html`, the 4 subtests of its SVG picture | The same | The same | `color(display-p3 1 0 0)`, which is past sRGB, drawn with its channels clipped: rgb(255, 0, 0) | rgb(255, 11, 12) |
@@ -680,6 +681,7 @@ The cases that need a script the bundled fonts do not cover:
 | `/css/css-text/word-break/word-break-keep-all-008.html` | Han | The same as 005, under break-spaces |
 | `/css/css-text/word-break/word-break-break-all-004.html` | Arabic | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
 | `/css/css-text/word-break/word-break-break-all-007.html` | Myanmar | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
+| `/css/css-text/word-break/word-break-break-all-008.html` | Devanagari | The three words on one line of a 390px box at 36px, when the page's script measures them to make the box 5px narrower; in .notdef they are 407px wide |
 | `/css/css-text/word-break/word-break-break-all-032.html` | Hangul (conjoining jamo) | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
 | `/css/css-text/word-break/word-break-normal-bo-000.html` | Tibetan | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
 | `/css/css-text/word-break/word-break-normal-hi-000.html` | Devanagari | The line breaks in a 390px box at 36px where the reference has its `br`, by the widths of the script's glyphs |
