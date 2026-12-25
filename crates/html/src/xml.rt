@@ -1,474 +1,157 @@
-//! XML documents (XML 1.0, Namespaces in XML 1.0), as an SVG file shown as a picture needs them (docs/specification.md F11):
-//! UTF-8 bytes to a document tree, or nothing for bytes that are not well formed.
+//! XML documents (XML 1.0, Namespaces in XML 1.0), as frames and SVG pictures need them (docs/specification.md F11): the can
+//! vertebra reads the bytes, or refuses them, and its tree is copied into the DOM.
 //!
-//! The tree has the elements, attributes and character data; comments and processing instructions are read and left out. Of a
-//! document type declaration, the internal general entities count whose text is plain, as drawing programs declare the
-//! namespaces they write; nothing outside the file is read.
+//! The DOM gets the elements, attributes and character data; comments, processing instructions and the document type are left out.
 
-use nest::name::{self, DomString, Namespace};
-use nest::node::{Attribute, Dom, NodeId};
+use nest::name::{DomString, Namespace};
+use nest::node::{self, Dom, NodeId};
 use std::vec::Vec;
+use vertebra::{Attribute, Document, Element, Kind, Nodes, XmlError, XmlErrorKind};
 
-/// The bytes are not a well-formed document of the kind read here, or one deeper or larger than a document may be.
+/// Why bytes become no document.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Malformed;
+pub enum Refused {
+    /// They are not a well-formed document, or one that refers to what is outside of it.
+    Xml(XmlError),
+    /// The document is deeper or larger than the DOM lets one be, or its namespaces are.
+    TooLarge,
+}
 
-/// The most bytes that references to a document's own entities may stand for, all together.
-const MAX_EXPANDED: usize = 1024 * 1024;
+/// The most UTF-16 units that the names of namespaces may take in a document's nodes, each of which has its own copy.
+const MAX_NAMESPACES: usize = 16 * 1024 * 1024;
 
-/// An element that has begun and not ended: its node, its name as written, and how many namespaces were declared around it.
+/// An element whose contents are being copied: what is left of them, and its node.
 #[derive(Clone, Copy)]
 struct Open<'a> {
+    left: Nodes<'a>,
     node: NodeId,
-    name: &'a [u8],
-    declared: usize,
 }
 
-#[derive(Drop)]
-struct Reader<'a> {
-    /// The document type's entities: each one's name and its text.
-    entities: Vec<(&'a [u8], &'a [u8])>,
-    expanded: usize,
-    /// The namespace declarations in force, innermost last: each one's prefix, empty for the default, and its URL.
-    declared: Vec<(&'a [u8], DomString)>,
-    open: Vec<Open<'a>>,
-    /// The document element has begun.
-    begun: bool,
-}
-
-fn is_space(byte: u8) -> bool {
-    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
-}
-
-/// `text` without its first `count` bytes.
-fn after(text: &[u8], count: usize) -> &[u8] {
-    match text.get(count..) {
-        Some(rest) => rest,
-        None => &[],
-    }
-}
-
-/// The first `count` bytes of `text`, and the rest.
-fn cut(text: &[u8], count: usize) -> (&[u8], &[u8]) {
-    text.split_at(if count < text.len() { count } else { text.len() })
-}
-
-/// Where `wanted` first is in `text`.
-fn find(text: &[u8], wanted: &[u8]) -> Option<usize> {
-    for at in 0..text.len() {
-        if after(text, at).starts_with(wanted) {
-            return Some(at);
-        }
-    }
-    None
-}
-
-/// `text` from its first byte that is not white space.
-fn trimmed(text: &[u8]) -> &[u8] {
-    let mut count: usize = 0;
-    for &byte in text {
-        if !is_space(byte) {
-            break;
-        }
-        count = count.saturating_add(1);
-    }
-    after(text, count)
-}
-
-/// The name that `text` begins with, and the rest. Characters beyond ASCII are taken as a name's; none that markup uses is.
-fn named(text: &[u8]) -> Result<(&[u8], &[u8]), Malformed> {
-    let mut count: usize = 0;
-    for &byte in text {
-        let inside = byte.is_ascii_alphanumeric() || byte >= 0x80 || byte == b'_' || byte == b':' || byte == b'-' || byte == b'.';
-        if !inside {
-            break;
-        }
-        count = count.saturating_add(1);
-    }
-    match text.first() {
-        Some(&first) if count > 0 && !first.is_ascii_digit() && first != b'-' && first != b'.' => Ok(cut(text, count)),
-        _ => Err(Malformed),
-    }
-}
-
-/// The text in quotes that `text` begins with, and what follows it.
-fn quoted(text: &[u8]) -> Result<(&[u8], &[u8]), Malformed> {
-    let quote: &[u8] = match text.first() {
-        Some(b'"') => b"\"",
-        Some(b'\'') => b"'",
-        _ => return Err(Malformed),
-    };
-    let inner = after(text, 1);
-    let Some(end) = find(inner, quote) else { return Err(Malformed) };
-    let (value, rest) = cut(inner, end);
-    Ok((value, after(rest, 1)))
-}
-
-fn push_code_point(out: &mut DomString, point: u32) {
-    if point >= 0x10000 && point <= 0x10ffff {
-        let beyond = point - 0x10000;
-        out.push((0xd800 + beyond / 1024) as u16);
-        out.push((0xdc00 + beyond % 1024) as u16);
-    } else if point < 0x10000 {
-        out.push(point as u16);
-    }
-}
-
-/// Whether a code point may be in a document (XML 1.0 §2.2).
-fn is_char(point: u32) -> bool {
-    point == 9 || point == 10 || point == 13 || (point >= 0x20 && point <= 0xd7ff) || (point >= 0xe000 && point <= 0xfffd)
-        || (point >= 0x10000 && point <= 0x10ffff)
-}
-
-/// Adds UTF-8 text without references: line ends are LF (§2.11), and white space in an attribute's value is spaces (§3.3.3).
-fn push_text(out: &mut DomString, text: &[u8], attribute: bool) -> Result<(), Malformed> {
-    let Ok(text) = std::str::from_utf8(text) else { return Err(Malformed) };
-    let mut returned = false;
-    for c in text.chars() {
-        let point = c as u32;
-        if !is_char(point) {
-            return Err(Malformed);
-        }
-        let follows = returned && point == 10;
-        returned = point == 13;
-        if follows {
-            continue;
-        }
-        let ends = point == 13 || point == 10;
-        push_code_point(out, if attribute && (ends || point == 9) { 0x20 } else if ends { 10 } else { point });
-    }
-    Ok(())
-}
-
-/// The code point of a character reference, `text` what is between `&#` and `;`.
-fn referred(text: &[u8]) -> Result<u32, Malformed> {
-    let (digits, base) = match text.first() {
-        Some(b'x') => (after(text, 1), 16u32),
-        _ => (text, 10u32),
-    };
-    if digits.len() == 0 {
-        return Err(Malformed);
-    }
-    let mut point: u32 = 0;
-    for &byte in digits {
-        let digit = match byte {
-            b'0'..=b'9' => (byte - b'0') as u32,
-            b'a'..=b'f' if base == 16 => (byte - b'a') as u32 + 10,
-            b'A'..=b'F' if base == 16 => (byte - b'A') as u32 + 10,
-            _ => return Err(Malformed),
-        };
-        point = point.saturating_mul(base).saturating_add(digit);
-    }
-    if is_char(point) { Ok(point) } else { Err(Malformed) }
-}
-
-/// The character of an entity that every document has (XML 1.0 §4.6), or None if `name` is not one of the five.
-fn predefined(name: &[u8]) -> Option<char> {
-    let name = if name == b"lt" {
-        "lt;"
-    } else if name == b"gt" {
-        "gt;"
-    } else if name == b"amp" {
-        "amp;"
-    } else if name == b"quot" {
-        "quot;"
-    } else if name == b"apos" {
-        "apos;"
-    } else {
-        return None;
-    };
-    Some(ampersnake::named(name)?.first())
-}
-
-/// A name's prefix, empty without one, and its local part.
-fn split_name(name: &[u8]) -> Result<(&[u8], &[u8]), Malformed> {
-    let Some(colon) = find(name, b":") else { return Ok((&[], name)) };
-    let (prefix, rest) = cut(name, colon);
-    let local = after(rest, 1);
-    if prefix.len() == 0 || local.len() == 0 || find(local, b":").is_some() {
-        return Err(Malformed);
-    }
-    Ok((prefix, local))
-}
-
-fn units(text: &[u8]) -> Result<DomString, Malformed> {
+fn units(text: &str) -> DomString {
     let mut out: DomString = Vec::new();
-    push_text(&mut out, text, false)?;
-    Ok(out)
+    let mut buffer = [0u16; 2];
+    for c in text.chars() {
+        out.extend_from_slice(c.encode_utf16(&mut buffer));
+    }
+    out
 }
 
-/// The prefix as the DOM has it.
-fn dom_prefix(prefix: &[u8]) -> Result<Option<DomString>, Malformed> {
-    Ok(if prefix.len() == 0 { None } else { Some(units(prefix)?) })
+fn prefix_units(prefix: &str) -> Option<DomString> {
+    if prefix.len() == 0 { None } else { Some(units(prefix)) }
 }
 
-impl<'a> Reader<'a> {
-    /// The URL that a prefix stands for here; None for a prefix that nothing declares.
-    fn url_of(&self, prefix: &[u8]) -> Option<DomString> {
-        if prefix == b"xml" {
-            return Some(name::ascii(name::XML_NS));
-        }
-        let mut found: Option<DomString> = None;
-        for (declared, url) in &self.declared {
-            if *declared == prefix {
-                found = Some(url.clone());
-            }
-        }
-        if found.is_none() && prefix.len() == 0 {
-            return Some(Vec::new());
-        }
-        found
+/// Reads `bytes` into a new document of `dom`. If it cannot, `dom` has no more nodes than before.
+pub fn parse(dom: &mut Dom, content_type: &[u8], bytes: &[u8]) -> Result<NodeId, Refused> {
+    let read = match read(bytes) {
+        Ok(read) => read,
+        Err(error) => return Err(Refused::Xml(error)),
+    };
+    let Ok(document) = dom.create_document(false, content_type) else { return Err(Refused::TooLarge) };
+    if fill(dom, document, read.root()).is_none() {
+        // What was copied hangs on the document. Nothing else refers to it yet.
+        let _ = dom.release_tree(document);
+        return Err(Refused::TooLarge);
     }
+    Ok(document)
+}
 
-    /// Adds text with its references taken for what they stand for.
-    fn push_referring(&mut self, out: &mut DomString, text: &[u8], attribute: bool) -> Result<(), Malformed> {
-        let mut first = true;
-        for piece in text.split(|&byte| byte == b'&') {
-            if first {
-                first = false;
-                push_text(out, piece, attribute)?;
-                continue;
-            }
-            let Some(end) = find(piece, b";") else { return Err(Malformed) };
-            let (reference, rest) = cut(piece, end);
-            if reference.first() == Some(&b'#') {
-                push_code_point(out, referred(after(reference, 1))?);
-            } else if let Some(c) = predefined(reference) {
-                push_code_point(out, c as u32);
-            } else {
-                // The first declaration of an entity counts (§4.2).
-                let mut value: Option<&'a [u8]> = None;
-                for &(known, stands_for) in &self.entities {
-                    if value.is_none() && known == reference {
-                        value = Some(stands_for);
-                    }
-                }
-                let Some(value) = value else { return Err(Malformed) };
-                self.expanded = self.expanded.saturating_add(value.len());
-                if self.expanded > MAX_EXPANDED {
-                    return Err(Malformed);
-                }
-                push_text(out, value, attribute)?;
-            }
-            push_text(out, after(rest, 1), attribute)?;
-        }
-        Ok(())
+/// Reads bytes that are UTF-8 as that, whatever encoding they declare, as files do that are plain ASCII.
+fn read(bytes: &[u8]) -> Result<Document, XmlError> {
+    let refused = match vertebra::parse(bytes) {
+        Ok(document) => return Ok(document),
+        Err(error) => error,
+    };
+    let is_of_encoding = refused.kind() == XmlErrorKind::UnsupportedEncoding || refused.kind() == XmlErrorKind::EncodingMismatch;
+    match std::str::from_utf8(bytes) {
+        Ok(text) if is_of_encoding => vertebra::parse_str(text),
+        _ => Err(refused),
     }
+}
 
-    /// Reads a document type declaration, `text` what follows `<!DOCTYPE`, and gives what follows its end.
-    fn doctype(&mut self, text: &'a [u8]) -> Result<&'a [u8], Malformed> {
-        let mut rest = text;
-        let mut inside = false;
-        // Each round takes at least a byte.
-        for _ in 0..text.len() {
-            rest = trimmed(rest);
-            if !inside && rest.starts_with(b">") {
-                return Ok(after(rest, 1));
-            } else if !inside && rest.starts_with(b"[") {
-                inside = true;
-                rest = after(rest, 1);
-            } else if inside && rest.starts_with(b"]") {
-                inside = false;
-                rest = after(rest, 1);
-            } else if rest.starts_with(b"\"") || rest.starts_with(b"'") {
-                rest = quoted(rest)?.1;
-            } else if inside && rest.starts_with(b"<!--") {
-                rest = past(after(rest, 4), b"-->")?;
-            } else if inside && rest.starts_with(b"<?") {
-                rest = past(after(rest, 2), b"?>")?;
-            } else if inside && rest.starts_with(b"<!ENTITY") {
-                rest = self.entity(after(rest, 8))?;
-            } else if rest.len() == 0 {
-                return Err(Malformed);
-            } else {
-                rest = after(rest, 1);
+/// Copies `root` and all in it into `document`. None if the DOM has no room.
+fn fill(dom: &mut Dom, document: NodeId, root: Element<'_>) -> Option<()> {
+    let mut namespaces = MAX_NAMESPACES;
+    let node = copy(dom, document, document, root, &mut namespaces)?;
+    let mut open: Vec<Open<'_>> = Vec::new();
+    open.push(Open { left: root.nodes(), node });
+    // It ends when no element is open.
+    for _ in 0..usize::MAX {
+        let Some(mut last) = open.pop() else { break };
+        let Some(next) = last.left.next() else { continue };
+        open.push(last);
+        match next.kind() {
+            Kind::Element(element) => {
+                let node = copy(dom, document, last.node, element, &mut namespaces)?;
+                open.push(Open { left: element.nodes(), node });
             }
-        }
-        Err(Malformed)
-    }
-
-    /// Reads an entity's declaration: a general one whose text is plain is kept, and a reference to any other is an error.
-    fn entity(&mut self, text: &'a [u8]) -> Result<&'a [u8], Malformed> {
-        let rest = trimmed(text);
-        if rest.starts_with(b"%") {
-            return Ok(rest);
-        }
-        let (known, rest) = named(rest)?;
-        let rest = trimmed(rest);
-        if !rest.starts_with(b"\"") && !rest.starts_with(b"'") {
-            return Ok(rest);
-        }
-        let (value, rest) = quoted(rest)?;
-        if find(value, b"<").is_none() && find(value, b"&").is_none() && find(value, b"%").is_none() {
-            self.entities.push((known, value));
-        }
-        Ok(rest)
-    }
-
-    /// Reads a start tag, `text` what follows its `<`, makes its element, and gives what follows its end.
-    fn start(&mut self, dom: &mut Dom, document: NodeId, text: &'a [u8]) -> Result<&'a [u8], Malformed> {
-        let parent = match self.open.last() {
-            Some(open) => open.node,
-            None => {
-                if self.begun {
-                    return Err(Malformed);
-                }
-                document
+            Kind::Text(text) => {
+                let node = dom.create_text(document, units(text)).ok()?;
+                attach(dom, node, last.node)?;
             }
-        };
-        self.begun = true;
-        let declared = self.declared.len();
-        let (tag, mut rest) = named(text)?;
-        let mut given: Vec<(&'a [u8], DomString)> = Vec::new();
-        let mut empty = false;
-        let mut ended = false;
-        // Each round takes an attribute, or the tag's end.
-        for _ in 0..text.len() {
-            let next = trimmed(rest);
-            if next.starts_with(b">") || next.starts_with(b"/>") {
-                empty = next.starts_with(b"/");
-                rest = after(next, if empty { 2 } else { 1 });
-                ended = true;
+            Kind::Comment(_) | Kind::Instruction(_, _) => {}
+        }
+    }
+    Some(())
+}
+
+/// Puts a new node into the tree, or gives it back.
+fn attach(dom: &mut Dom, node: NodeId, parent: NodeId) -> Option<()> {
+    if dom.append_child(node, parent).is_err() {
+        let _ = dom.release_tree(node);
+        return None;
+    }
+    Some(())
+}
+
+/// Copies an element with its attributes, and gives its node.
+fn copy(dom: &mut Dom, document: NodeId, parent: NodeId, element: Element<'_>, namespaces: &mut usize) -> Option<NodeId> {
+    let namespace = namespace_of(element.namespace(), namespaces)?;
+    let node = dom.create_element(document, namespace, prefix_units(element.prefix()), units(element.name())).ok()?;
+    if add_attributes(dom, node, element, namespaces).is_none() {
+        let _ = dom.release_tree(node);
+        return None;
+    }
+    attach(dom, node, parent)?;
+    Some(node)
+}
+
+/// Adds an element's attributes and namespace declarations in the order of the text, those of the document type last.
+fn add_attributes(dom: &mut Dom, node: NodeId, element: Element<'_>, namespaces: &mut usize) -> Option<()> {
+    let mut declarations: Vec<Attribute<'_>> = Vec::new();
+    for declaration in element.declarations() {
+        declarations.push(declaration);
+    }
+    let mut next: usize = 0;
+    for attribute in element.attributes() {
+        for index in next..declarations.len() {
+            let Some(&before) = declarations.get(index) else { break };
+            if before.is_default() || !attribute.is_default() && before.range().0 > attribute.range().0 {
                 break;
             }
-            if next.len() == rest.len() {
-                return Err(Malformed);
-            }
-            let (attribute, next) = named(next)?;
-            let next = trimmed(next);
-            if !next.starts_with(b"=") {
-                return Err(Malformed);
-            }
-            let (value, next) = quoted(trimmed(after(next, 1)))?;
-            if find(value, b"<").is_some() {
-                return Err(Malformed);
-            }
-            for (known, _) in &given {
-                if *known == attribute {
-                    return Err(Malformed);
-                }
-            }
-            let mut read: DomString = Vec::new();
-            self.push_referring(&mut read, value, true)?;
-            if attribute == b"xmlns" {
-                self.declared.push((&[], read.clone()));
-            } else if attribute.starts_with(b"xmlns:") {
-                self.declared.push((after(attribute, 6), read.clone()));
-            }
-            given.push((attribute, read));
-            rest = next;
+            add(dom, node, before, namespaces)?;
+            next = index.saturating_add(1);
         }
-        if !ended {
-            return Err(Malformed);
-        }
-        let (prefix, local) = split_name(tag)?;
-        let Some(url) = self.url_of(prefix) else { return Err(Malformed) };
-        let made = dom.create_element(document, Namespace::from_url(&url), dom_prefix(prefix)?, units(local)?);
-        let Ok(element) = made else { return Err(Malformed) };
-        for (attribute, value) in given {
-            let (prefix, local) = split_name(attribute)?;
-            // An attribute without a prefix is in no namespace (Namespaces §6.2).
-            let namespace = if attribute == b"xmlns" || prefix == b"xmlns" {
-                Namespace::Xmlns
-            } else if prefix.len() == 0 {
-                Namespace::None
-            } else {
-                match self.url_of(prefix) {
-                    Some(url) => Namespace::from_url(&url),
-                    None => return Err(Malformed),
-                }
-            };
-            if dom.append_attribute(element, Attribute::new(namespace, dom_prefix(prefix)?, units(local)?, value)).is_err() {
-                return Err(Malformed);
-            }
-        }
-        if dom.append_child(element, parent).is_err() {
-            return Err(Malformed);
-        }
-        if empty {
-            self.declared.truncate(declared);
-        } else {
-            self.open.push(Open { node: element, name: tag, declared });
-        }
-        Ok(rest)
+        add(dom, node, attribute, namespaces)?;
     }
-
-    /// Adds character data to the element that is open.
-    fn text(&mut self, dom: &mut Dom, document: NodeId, data: DomString) -> Result<(), Malformed> {
-        let Some(open) = self.open.last() else { return Err(Malformed) };
-        let parent = open.node;
-        if data.len() == 0 {
-            return Ok(());
+    for index in next..declarations.len() {
+        if let Some(&rest) = declarations.get(index) {
+            add(dom, node, rest, namespaces)?;
         }
-        let Ok(node) = dom.create_text(document, data) else { return Err(Malformed) };
-        if dom.append_child(node, parent).is_err() {
-            return Err(Malformed);
-        }
-        Ok(())
     }
-
-    /// Reads one piece of the document, and gives what follows it.
-    fn piece(&mut self, dom: &mut Dom, document: NodeId, text: &'a [u8]) -> Result<&'a [u8], Malformed> {
-        if !text.starts_with(b"<") {
-            let end = find(text, b"<").unwrap_or(text.len());
-            let (data, rest) = cut(text, end);
-            if self.open.len() == 0 {
-                return if trimmed(data).len() == 0 { Ok(rest) } else { Err(Malformed) };
-            }
-            let mut read: DomString = Vec::new();
-            self.push_referring(&mut read, data, false)?;
-            self.text(dom, document, read)?;
-            return Ok(rest);
-        }
-        if text.starts_with(b"<!--") {
-            return past(after(text, 4), b"-->");
-        }
-        if text.starts_with(b"<?") {
-            return past(after(text, 2), b"?>");
-        }
-        if text.starts_with(b"<![CDATA[") {
-            let inner = after(text, 9);
-            let Some(end) = find(inner, b"]]>") else { return Err(Malformed) };
-            let (data, rest) = cut(inner, end);
-            self.text(dom, document, units(data)?)?;
-            return Ok(after(rest, 3));
-        }
-        if text.starts_with(b"<!DOCTYPE") && !self.begun {
-            return self.doctype(after(text, 9));
-        }
-        if text.starts_with(b"</") {
-            let (tag, rest) = named(after(text, 2))?;
-            let rest = trimmed(rest);
-            let Some(open) = self.open.pop() else { return Err(Malformed) };
-            if open.name != tag || !rest.starts_with(b">") {
-                return Err(Malformed);
-            }
-            self.declared.truncate(open.declared);
-            return Ok(after(rest, 1));
-        }
-        self.start(dom, document, after(text, 1))
-    }
+    Some(())
 }
 
-/// What follows the first `end` in `text`.
-fn past<'a>(text: &'a [u8], end: &[u8]) -> Result<&'a [u8], Malformed> {
-    match find(text, end) {
-        Some(at) => Ok(after(text, at.saturating_add(end.len()))),
-        None => Err(Malformed),
-    }
+fn add(dom: &mut Dom, node: NodeId, attribute: Attribute<'_>, namespaces: &mut usize) -> Option<()> {
+    let namespace = namespace_of(attribute.namespace(), namespaces)?;
+    let made = node::Attribute::new(namespace, prefix_units(attribute.prefix()), units(attribute.name()), units(attribute.value()));
+    dom.append_attribute(node, made).ok()
 }
 
-/// Reads `bytes` into a new document of `dom`.
-pub fn parse(dom: &mut Dom, content_type: &[u8], bytes: &[u8]) -> Result<NodeId, Malformed> {
-    let Ok(document) = dom.create_document(false, content_type) else { return Err(Malformed) };
-    let mut rest = if bytes.starts_with(b"\xef\xbb\xbf") { after(bytes, 3) } else { bytes };
-    let mut reader = Reader { entities: Vec::new(), expanded: 0, declared: Vec::new(), open: Vec::new(), begun: false };
-    // Each piece takes at least a byte.
-    for _ in 0..bytes.len() {
-        if rest.len() == 0 {
-            break;
-        }
-        rest = reader.piece(dom, document, rest)?;
+/// The namespace of this name. None if nodes have too many copies of such names, of which `left` more units may be made.
+fn namespace_of(name: &str, left: &mut usize) -> Option<Namespace> {
+    if name.len() > *left {
+        return None;
     }
-    if rest.len() == 0 && reader.begun && reader.open.len() == 0 { Ok(document) } else { Err(Malformed) }
+    *left -= name.len();
+    Some(Namespace::from_url(&units(name)))
 }

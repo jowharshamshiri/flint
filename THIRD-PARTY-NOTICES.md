@@ -141,7 +141,7 @@ The JavaScript engine has the can `mathcan` built in, whose product by a power o
 The JavaScript engine has the can `diamondback` built in, whose table of characters is made from the Unicode Character Database
 (© 1991-2026 Unicode, Inc.), under the Unicode License V3: [licenses/unicode.txt](licenses/unicode.txt).
 
-The HTML and XML parsers have the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
+The HTML parser has the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
 The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Standard and has its list of JavaScript MIME types
@@ -188,6 +188,7 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
+| `vertebra` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
