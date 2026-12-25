@@ -147,6 +147,9 @@ The HTML parser has the can `ampersnake` built in, whose table of named characte
 The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Standard and has its list of JavaScript MIME types
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
+The network's messages and the Web APIs have the can `copperhead` built in, which follows algorithms of the Fetch Standard
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
+
 JavaScript's strings, domain names and layout have the can `unicoil` built in, whose tables are made from the Unicode Character
 Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 
@@ -182,6 +185,7 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 | `jaws` | can | Apache-2.0 |
 | `mimic` | can | Apache-2.0 |
 | `larder` | can | Apache-2.0 |
+| `copperhead` | can | Apache-2.0 |
 | `nest` | can | Apache-2.0 |
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |

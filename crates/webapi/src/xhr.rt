@@ -6,12 +6,14 @@
 use crate::body::Extracted;
 use crate::cors::Credentials;
 use crate::fetch::{Mode, Request};
-use crate::headers::{self, List};
+use crate::headers;
 use crate::mime;
+use copperhead::{Headers, Method};
 use mimic::MimeType;
 use policy::origin::Origin;
 use policy::url::Url;
 use std::vec::Vec;
+use transport::exchange;
 
 /// readyState (§3.3).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub enum Thrown {
     Network,
     Abort,
     Timeout,
+    /// The author request headers have no room for another.
+    TooLarge,
 }
 
 /// The kinds of request error (§3.6.2's request error steps).
@@ -84,9 +88,9 @@ pub struct Xhr {
     pub timed_out: bool,
     /// How many bytes the last progress event told of.
     told: Option<u64>,
-    pub method: Vec<u8>,
+    pub method: Method,
     pub url: Option<Url>,
-    pub author_headers: List,
+    pub author_headers: Headers,
     pub body: Option<Vec<u8>>,
     pub timeout: u32,
     pub with_credentials: bool,
@@ -95,7 +99,7 @@ pub struct Xhr {
     /// The response's status, status message and headers once they arrive; none before, and for a network error.
     pub status: u16,
     pub status_text: Vec<u8>,
-    pub response_headers: List,
+    pub response_headers: Headers,
     pub response_url: Option<Url>,
     pub received: Vec<u8>,
     /// The request ended in an error: it has no response.
@@ -124,16 +128,16 @@ impl Xhr {
             upload_complete: false,
             timed_out: false,
             told: None,
-            method: Vec::new(),
+            method: Method::get(),
             url: None,
-            author_headers: List::new(),
+            author_headers: Headers::new(),
             body: None,
             timeout: 0,
             with_credentials: false,
             response_type: Vec::new(),
             status: 0,
             status_text: Vec::new(),
-            response_headers: List::new(),
+            response_headers: Headers::new(),
             response_url: None,
             received: Vec::new(),
             failed: false,
@@ -144,7 +148,7 @@ impl Xhr {
     fn forget_response(&mut self) {
         self.status = 0;
         self.status_text = Vec::new();
-        self.response_headers = List::new();
+        self.response_headers = Headers::new();
         self.response_url = None;
         self.received = Vec::new();
         self.failed = false;
@@ -153,20 +157,21 @@ impl Xhr {
     /// open() (§3.5.1), with the URL already parsed against the document (`None` if it failed) and `asynchronous`
     /// false only when the script passed false; `window` says the global is a Window.
     pub fn open(&mut self, method: &[u8], url: Option<Url>, asynchronous: bool, window: bool) -> Result<Vec<Event>, Thrown> {
-        if !headers::is_method(method) {
-            return Err(Thrown::Syntax);
-        }
-        if headers::is_forbidden_method(method) {
+        let Ok(method) = Method::normalized(method) else { return Err(Thrown::Syntax) };
+        if exchange::is_forbidden_method(method.name()) {
             return Err(Thrown::Security);
+        }
+        if exchange::method(method.name()).is_none() {
+            return Err(Thrown::Syntax);
         }
         let Some(parsed) = url else { return Err(Thrown::Syntax) };
         if !asynchronous && window && (self.timeout != 0 || self.response_type.len() > 0) {
             return Err(Thrown::InvalidAccess);
         }
         self.send_invoked = false;
-        self.method = headers::normalize_method(method);
+        self.method = method;
         self.url = Some(parsed);
-        self.author_headers = List::new();
+        self.author_headers = Headers::new();
         self.body = None;
         self.synchronous = !asynchronous;
         self.upload_listener = false;
@@ -185,14 +190,13 @@ impl Xhr {
             return Err(Thrown::InvalidState);
         }
         let value = headers::normalize(value);
-        if !headers::is_name(name) || !headers::is_value(&value) {
+        if !copperhead::is_name(name) || !copperhead::is_value(&value) {
             return Err(Thrown::Syntax);
         }
         if headers::is_forbidden_request_header(name, &value) {
             return Ok(());
         }
-        self.author_headers.combine(name, &value);
-        Ok(())
+        self.author_headers.combine(name, &value).map_err(|_| Thrown::TooLarge)
     }
 
     /// The timeout setter (§3.5.3): a synchronous request of a Window cannot have one.
@@ -265,34 +269,31 @@ impl Xhr {
             return Err(Thrown::InvalidState);
         }
         let Some(url) = self.url.clone() else { return Err(Thrown::InvalidState) };
-        let body = if self.method.as_slice() == b"GET" || self.method.as_slice() == b"HEAD" { None } else { body };
+        let body = if self.method.name() == b"GET" || self.method.name() == b"HEAD" { None } else { body };
         self.body = None;
         if let Some(extracted) = &body {
             self.body = Some(extracted.bytes.clone());
-            match self.author_headers.get(b"Content-Type") {
+            match headers::get(&self.author_headers, b"Content-Type") {
                 Some(original) => {
                     if string {
                         if let Ok(mut record) = MimeType::parse(&original) {
                             let other = record.parameter("charset").map_or(false, |charset| !charset.eq_ignore_ascii_case(b"UTF-8"));
                             if other && record.set_parameter("charset", b"UTF-8").is_ok() {
-                                self.author_headers.set(b"Content-Type", &record.to_bytes());
+                                self.author_headers.set(b"Content-Type", &record.to_bytes()).map_err(|_| Thrown::TooLarge)?;
                             }
                         }
                     }
                 }
                 None => {
                     if let Some(kind) = &extracted.kind {
-                        self.author_headers.set(b"Content-Type", kind);
+                        self.author_headers.set(b"Content-Type", kind).map_err(|_| Thrown::TooLarge)?;
                     }
                 }
             }
         }
         self.upload_listener = !self.synchronous && self.body.is_some() && upload_listeners;
         let mut request = Request::new(url, origin);
-        request.method = match transport::exchange::Method::new(&self.method) {
-            Some(m) => m,
-            None => return Err(Thrown::Syntax),
-        };
+        request.method = self.method.clone();
         request.headers = self.author_headers.clone();
         request.unsafe_request = true;
         request.body = self.body.clone();
@@ -374,7 +375,7 @@ impl Xhr {
 
     /// processResponse (§3.5.6) for a response that is no network error: its status, status message, headers as a
     /// script sees them, and URL; the state is headers received. Then `after_headers`.
-    pub fn headers_received(&mut self, status: u16, status_text: &[u8], response_headers: List, response_url: Option<Url>) -> Vec<Event> {
+    pub fn headers_received(&mut self, status: u16, status_text: &[u8], response_headers: Headers, response_url: Option<Url>) -> Vec<Event> {
         self.status = status;
         self.status_text = copy(status_text);
         self.response_headers = response_headers;
@@ -446,15 +447,15 @@ impl Xhr {
 
     /// getResponseHeader() (§3.6.4): the value of `name` in the response's headers, combined.
     pub fn get_response_header(&self, name: &[u8]) -> Option<Vec<u8>> {
-        self.response_headers.get(name)
+        headers::get(&self.response_headers, name)
     }
 
     /// getAllResponseHeaders() (§3.6.5): the headers sorted and combined, ordered by their names uppercased, each
     /// as `name: value` and CR LF.
     pub fn get_all_response_headers(&self) -> Vec<u8> {
-        let combined = self.response_headers.sort_and_combine();
+        let combined = self.response_headers.sorted();
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for (n, v) in combined.headers.iter() {
+        for (n, v) in combined.iter() {
             let key = n.to_ascii_uppercase();
             let mut at = pairs.len();
             for (i, (other, _)) in pairs.iter().enumerate() {
@@ -470,7 +471,7 @@ impl Xhr {
                 }
             }
             pairs.truncate(at);
-            pairs.push((n.clone(), v.clone()));
+            pairs.push((n.to_vec(), v.to_vec()));
             pairs.extend_from_slice(&rest);
         }
         let mut out: Vec<u8> = Vec::new();

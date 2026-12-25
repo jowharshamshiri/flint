@@ -14,7 +14,7 @@ use crate::events::member_value;
 use crate::fetch::{is_http, CacheMode, Client, Exchange, Failure, Fetcher, Kind, Mode, Outcome, PreflightCache, RedirectMode, Referrer, Request, Response, Step};
 use crate::frames;
 use crate::files::{blob_object, blob_of, fulfilled};
-use crate::headers::{Guard, Headers, List, extract_mime_type};
+use crate::headers::{self, Guard, Guarded, extract_mime_type};
 use crate::interfaces::*;
 use crate::line::{self, Ended, Line, MAX_OPEN, now_ms};
 use crate::modules;
@@ -26,10 +26,11 @@ use crate::resources;
 use crate::scripting;
 use crate::sources::{self, Shown};
 use crate::text as units;
-use crate::things::{Thing, add, byte_string, new_headers};
+use crate::things::{self, Thing, add, byte_string, new_headers};
 use crate::violations::Resource;
 use crate::window::{Window, text};
 use crate::xhr_api;
+use copperhead::{Headers, Method};
 use js::agent::{Abrupt, Agent, Clock, Completion};
 use js::builtins::argument;
 use js::builtins::json::JsonFn;
@@ -46,7 +47,7 @@ use session::site::same_site;
 use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 use transport::cache::Cache;
-use transport::exchange::{Fetch, Header, Method};
+use transport::exchange::{Fetch, Header, header_list};
 use transport::route::{self, Route};
 
 /// The number of the tasks that end fetches, in the page's event loop.
@@ -334,7 +335,7 @@ pub fn begin_preload(agent: &mut Agent<Window>, request: Request, goal: Goal) ->
 /// fetch of this number, which is under way, waits or has its response.
 #[unconfined]
 fn take_preload(agent: &mut Agent<Window>, request: &Request, fetch: u64) -> Completion<bool> {
-    let may = is_http(&request.url) && request.method.is(b"GET") && (!request.unsafe_request || request.headers.headers.len() == 0);
+    let may = is_http(&request.url) && request.method.name() == b"GET" && (!request.unsafe_request || request.headers.is_empty());
     if !may || agent.host.page.net.preloads.len() == 0 {
         return Ok(false);
     }
@@ -570,13 +571,15 @@ fn asked(agent: &mut Agent<Window>, exchange: &Exchange, now: u64) -> Option<Fet
     let clock = now_ms()?;
     let context = context(&page, exchange);
     // Headers of one name go as one, their values in order (RFC 9110 §5.3).
-    let mut combined = List::new();
-    for (name, value) in &exchange.headers.headers {
-        combined.combine(name, value);
+    let mut combined = Headers::with_max_size(exchange.headers.max_size());
+    for (name, value) in exchange.headers.iter() {
+        if combined.combine(name, value).is_err() {
+            return None;
+        }
     }
     let mut headers: Vec<Header> = Vec::new();
-    for (name, value) in combined.headers {
-        headers.push(Header { name, value });
+    for (name, value) in combined.iter() {
+        headers.push(Header { name: name.to_vec(), value: value.to_vec() });
     }
     let line = agent.host.line.as_ref()?;
     if exchange.credentials && !line.brokered {
@@ -614,12 +617,11 @@ fn context(page: &Url, exchange: &Exchange) -> Context {
 fn outcome_of(host: &mut Window, exchange: &Exchange, ended: Ended, now: u64) -> Outcome {
     let Ok((head, body)) = ended else { return Outcome::Failed };
     let context = context(host.page.source(), exchange);
-    let mut list = List::new();
-    for header in &head.headers {
-        if exchange.credentials && header.name.eq_ignore_ascii_case(b"set-cookie") {
-            host.jar.set(&exchange.url, &header.value, now, context);
+    let Ok(list) = header_list(&head.headers) else { return Outcome::Failed };
+    if exchange.credentials {
+        for cookie in list.all(b"Set-Cookie") {
+            host.jar.set(&exchange.url, cookie, now, context);
         }
-        list.append(&header.name, &header.value);
     }
     Outcome::Response { status: head.status, status_text: head.status_text, headers: list, body }
 }
@@ -1272,10 +1274,10 @@ fn read(agent: &mut Agent<Window>, bytes: &[u8], reading: Reading, mime: Option<
 
 /// The header list of the Headers `handle`.
 #[unconfined]
-fn headers_of(agent: &Agent<Window>, handle: u64) -> List {
+fn headers_of(agent: &Agent<Window>, handle: u64) -> Headers {
     match agent.host.things.thing(handle) {
         Some(Thing::Headers(headers)) => headers.list.clone(),
-        _ => List::new(),
+        _ => Headers::new(),
     }
 }
 
@@ -1283,9 +1285,9 @@ fn headers_of(agent: &Agent<Window>, handle: u64) -> List {
 
 /// A new Headers object of a list with this guard: its handle and itself.
 #[unconfined]
-fn headers_object(agent: &mut Agent<Window>, list: List, guard: Guard) -> Completion<(u64, Value)> {
+fn headers_object(agent: &mut Agent<Window>, list: Headers, guard: Guard) -> Completion<(u64, Value)> {
     let prototype = agent.host.page.interfaces.prototype(I_HEADERS);
-    add(agent, I_HEADERS as u32, prototype, Thing::Headers(Headers { list, guard }), Value::Undefined)
+    add(agent, I_HEADERS as u32, prototype, Thing::Headers(Guarded { list, guard }), Value::Undefined)
 }
 
 /// The object of a response, whose Headers have this guard.
@@ -1553,10 +1555,9 @@ fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32
     }
     if let Some(written) = &given.method {
         let method = match construct::method(written) {
-            Ok(name) => Method::new(&name),
+            Ok(method) => method,
             Err(why) => return Err(thrown(agent, why, b"The method is not one that a script may use")),
         };
-        let Some(method) = method else { return Err(agent.type_error(b"The method is not one")) };
         state.request.method = method;
     }
     if let Err(why) = construct::no_cors_method(state.request.mode, state.request.method.name()) {
@@ -1564,11 +1565,11 @@ fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32
     }
     // The headers are filled again under the guard of the mode, whether or not init gave some.
     let guard = if state.request.mode == Mode::NoCors { Guard::RequestNoCors } else { Guard::Request };
-    let mut headers = Headers::new(guard);
+    let mut headers = Guarded::new(guard);
     if given.headers == Value::Undefined {
-        for (name, value) in &state.request.headers.headers {
-            if headers.append(name, value).is_err() {
-                return Err(Abrupt::Defect);
+        for (name, value) in state.request.headers.iter() {
+            if let Err(why) = headers.append(name, value) {
+                return Err(things::refused(agent, why));
             }
         }
     } else {
@@ -1582,8 +1583,10 @@ fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32
     if gives_body {
         let made = extracted(agent, given.body, budget)?;
         if let Some(kind) = &made.kind {
-            if !headers.list.contains(b"Content-Type") && headers.append(b"Content-Type", kind).is_err() {
-                return Err(Abrupt::Defect);
+            if !headers.list.contains(b"Content-Type") {
+                if let Err(why) = headers.append(b"Content-Type", kind) {
+                    return Err(things::refused(agent, why));
+                }
             }
         }
         state.request.body = Some(made.bytes);
@@ -1632,7 +1635,9 @@ fn new_response(agent: &mut Agent<Window>, made: Option<Extracted>, init: Value,
     if let Some(body) = made {
         if let Some(kind) = &body.kind {
             if !headers.list.contains(b"Content-Type") {
-                headers.list.append(b"Content-Type", kind);
+                if let Err(why) = headers.list.append(b"Content-Type", kind) {
+                    return Err(things::refused(agent, headers::Thrown::of(why)));
+                }
             }
         }
         bytes = Some(body.bytes);
@@ -1671,7 +1676,9 @@ fn make_response(agent: &mut Agent<Window>, id: u32, arguments: &[Value], new_ta
             }
             let mut response = new_response(agent, None, Value::Undefined, budget)?;
             response.status = status;
-            response.headers.append(b"Location", &url.serialize(true));
+            if let Err(why) = response.headers.append(b"Location", &url.serialize(true)) {
+                return Err(things::refused(agent, headers::Thrown::of(why)));
+            }
             response_object(agent, response, Guard::Immutable, None)
         }
         STATIC_RESPONSE_JSON => {
