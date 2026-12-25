@@ -1,4 +1,4 @@
-"""Compares the policy crate's URL parser with WPT's url/resources/urltestdata.json, and the URL API's setters with
+"""Compares flint's URL parser, the can slither's as the policy crate reads bytes with it, with WPT's url/resources/urltestdata.json, and the URL API's setters with
 setters_tests.json (docs/specification.md F01, F07, T01).
 
     url_test.py RUNNER URLTESTDATA SETTERSDATA [HOSTDATA...]
@@ -117,6 +117,22 @@ def setter_cases(path):
     return cases
 
 
+def reads_a_long_file_url(runner):
+    """Whether a file URL with a long first segment and 100,000 times "/b/.." after it is read in time. Each ".." read the whole
+    first segment once, which took this one 19 s."""
+    case = {"input": "file:///" + "a" * 500_000 + "/b/.." * 100_000}
+    try:
+        run = subprocess.run([runner], input=case_frame(case), capture_output=True, check=False, timeout=10)
+    except subprocess.TimeoutExpired:
+        print("FAIL a long file URL: not read in 10 s")
+        return False
+    answers = read_answers(run.stdout) if run.returncode == 0 else []
+    if len(answers) != 1 or answers[0] is None or getters(answers[0])["pathname"] != "/" + "a" * 500_000 + "/":
+        print("FAIL a long file URL: another answer than expected")
+        return False
+    return True
+
+
 def main():
     runner, data_path, setters_path, host_paths = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     with open(data_path, encoding="utf-8") as data:
@@ -152,6 +168,8 @@ def main():
                 print(f"FAIL {described}: {name} expected {case[name]!r}, got {value!r}")
                 break
     print(f"{len(cases) - failed} of {len(cases)} cases pass")
+    if not reads_a_long_file_url(runner):
+        failed += 1
     return 1 if failed else 0
 
 

@@ -17,7 +17,6 @@ hold.
 - Files:
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
   - `crates/layout/src/casing.rt`: no-break characters, widths and Greek letters
-  - `crates/policy/src/unicode.rt`: domain names (UTS #46)
 
 ## the Public Suffix List
 
@@ -154,7 +153,7 @@ The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Stan
 The network's messages and the Web APIs have the can `copperhead` built in, which follows algorithms of the Fetch Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
-JavaScript's strings, domain names and layout have the can `unicoil` built in, whose tables are made from the Unicode Character
+JavaScript's strings, the can `forktongue` and layout have the can `unicoil` built in, whose tables are made from the Unicode Character
 Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 
 Layout and line breaking have the can `kink` built in, whose tables are made from the Unicode Character Database 18.0.0 (© 1991-2026 Unicode, Inc.),
@@ -163,6 +162,12 @@ under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 CSS and painting have the can `coral` built in. It includes material copied from or derived from
 [CSS Color Module Level 4](https://www.w3.org/TR/2026/CRD-css-color-4-20261217/) (Copyright © 2026 World Wide Web Consortium), the matrices of
 its color spaces and its named colors, under the W3C Software and Document License: [licenses/w3c-software.txt](licenses/w3c-software.txt).
+
+URLs have the can `forktongue` built in, whose table is made from Unicode's IDNA Mapping Table 18.0.0 (© 1991-2026 Unicode, Inc.), under
+the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
+
+URLs, forms and origins have the can `slither` built in, which follows the URL Standard and has its percent-encode sets
+(© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
 | Input | Kind | Licence |
 |---|---|---|
@@ -200,6 +205,8 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `squiggle` | can | Apache-2.0 |
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
+| `slither` | can | Apache-2.0 |
+| `forktongue` | can | Apache-2.0, with a table made from Unicode's data file (Unicode-3.0) |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `vertebra` | can | Apache-2.0 |
 | `canister` | can | Apache-2.0 |
@@ -215,7 +222,6 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `ca-bundle` | data | MPL-2.0 |
 | `public-suffix-list` | data | MPL-2.0 |
 | `w3c-xml-stylesheet` | data | W3C Document License |
-| `unicode-idna-mapping` | data | Unicode-3.0 |
 | `unicode-data` | data | Unicode-3.0 |
 | `unicode-east-asian-width` | data | Unicode-3.0 |
 | `unicode-emoji-data` | data | Unicode-3.0 |

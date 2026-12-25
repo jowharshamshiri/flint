@@ -371,7 +371,6 @@ def _locked_impl(mctx):
 
     # Single data files, each as @NAME//file:downloaded.
     for name in [
-        "unicode-idna-mapping",
         "unicode-data",
         "unicode-east-asian-width",
         "unicode-emoji-data",

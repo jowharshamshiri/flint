@@ -375,16 +375,13 @@ their messages with it, so each text has one definition.
 
 | Module | Public interface |
 |---|---|
-| `url` | `parse(input, base: Option<&Url>) -> Result<Url, Failure>` (the WHATWG basic URL parser); `Url {scheme, username, password, host, port, opaque_path, path, query, fragment}`; `serialize(fragment)`, `origin()` (tuple origins; a blob URL's inner origin), `effective_port`, `is_special`, `has_credentials`, `cannot_have_credentials_or_port`; the URL API's setters, the parser run with a state override (`set_protocol`, `set_username`, `set_password`, `set_host(value, hostname)`, `set_port`, `set_pathname`, `set_search`, `set_hash`) and getters (`protocol`, `hostname`, `host_and_port`, `port_text`, `search`, `hash`); `is_special`, `default_port`, `push_decimal` |
-| `host` | `parse(text, special) -> Result<Host, Failure>`; `Host {Domain, Ipv4, Ipv6, Opaque, Empty}`, `serialize`; `push_ipv4` |
-| `idna` | `to_ascii(&[u8]) -> Option<Vec<u8>>`: UTS #46 ToASCII as the URL standard runs it, on Unicode 18.0.0: its mapping table is `unicode.rt`, generated from deps.lock by `tables/generate.py`; normalization and the characters' properties are the can unicoil's ([cans.md](cans.md)) |
-| `percent` | `Set` (the URL standard's percent-encode sets), `push`, `push_all`, `decode`, `escape_at`, `hex_value` |
+| `url` | `parse(bytes, base: Option<&Url>) -> Result<Url, UrlError>`: the can slither's `Url` ([cans.md](cans.md)) from bytes, those that are not UTF-8 percent-encoded; `origin(url) -> Option<Vec<u8>>`, a tuple origin's serialization; `upgrade(url)`, from http to https; what the getters of the web's `URL` give: `protocol`, `hostname`, `host_and_port`, `port_text`, `search`, `hash`. Its setters are slither's `web` |
 | `address` | `Address {V4, V6}`, `Class`, `class_v4`, `class_v6`, `permits(host, address)`: a domain only at public addresses; a literal address only at itself, never link-local, unspecified or multicast |
-| `origin` | `Origin {tuple, scheme, host, port}`, `of(url)`, `opaque`, `same`, `serialize`, `is_potentially_trustworthy`; `host_text`; `url_is_potentially_trustworthy`: origins as pages have them, and Secure Contexts' trust (§3) |
-| `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_header(value)`, `value(policy, from, to) -> Option<Vec<u8>>`, `hides_origin(policy, from, to)`, `Source {url, policy}`: the referrer policies, and the `Referer` and `Origin` that each gives (Referrer Policy §3, §8; Fetch §3.2) |
+| `origin` | `Origin`: `of(url)`, `opaque`, `tuple() -> Option<&slither::Origin>`, `same`, `serialize`, `is_potentially_trustworthy`; `url_is_potentially_trustworthy`: origins as pages have them, and Secure Contexts' trust (§3) |
+| `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_header(value)`, `value(policy, from, to) -> Option<Vec<u8>>`, `hides_origin(policy, from, to)`, `without_credentials(url)`, `Source {url, policy}`: the referrer policies, and the `Referer` and `Origin` that each gives (Referrer Policy §3, §8; Fetch §3.2) |
 | `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
 
-Tests: `//crates/policy:policy_test`, `//crates/policy:unicode_tables_test`, and `//tests/url:url_test` (WPT's
+Tests: `//crates/policy:policy_test` and `//tests/url:url_test` (WPT's
 urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
 ## The `transport` crate
@@ -648,7 +645,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `text` | `utf8(units)`, `units(bytes)`: UTF-16 strings and UTF-8; `whole(units)`, `units_of_whole(bytes)`: a string and the bytes that keep it whole, its lone surrogates too |
 | `things` | `Things`, `Thing`, `make`, `new_headers`, `byte_string`, `member`, `next`: URL, URLSearchParams, TextEncoder, TextDecoder and Headers as scripts see them, with their iterators |
 | `traversal` | `Traversers`, `create`, `member`: NodeIterator and TreeWalker, whose filters are script (DOM §6) |
-| `urlencoded` | `parse(bytes)`, `serialize(pairs)`, `SearchParams {list, from_string, append, delete, get, get_all, has, set, sort, serialize}`: application/x-www-form-urlencoded and URLSearchParams' list (URL §5, §6.2) |
+| `urlencoded` | `parse(bytes)`, `serialize(pairs)`, `SearchParams {list, from_string, append, delete, get, get_all, has, set, sort, serialize}`: application/x-www-form-urlencoded, by the can slither's `form`, on UTF-16, and URLSearchParams' list (URL §5, §6.2) |
 | `violations` | `Noted`, `Resource`, `report_first(agent, budget)`: what the page's policies refused, as `securitypolicyviolation` events (CSP §5) |
 | `window` | `Window {page(url, policies, secure) -> Agent<Window>, elapsed, log, take_messages, pass}`, `step(agent) -> Step` (`Again`, `Task(id)`, `Wait(microseconds)`, `Idle`), `report(agent, error, budget)`, which fires an error event at the Window before it writes to the console, `Message {error, text}`, `MAX_MESSAGES` (1000), `MAX_MESSAGE`: the page's Window as the engine's host, a step of its event loop with its microtask checkpoint, and the console that a script's errors reach |
 | `xhr` | `Xhr {new, open, set_request_header, set_timeout, set_with_credentials, set_response_type, override_mime_type, final_mime_type, send -> (fetch::Request, events), still_sending, request_body_sent, headers_received, after_headers, body_chunk, end_of_body, request_error, abort, after_abort, get_response_header, get_all_response_headers}`, `State`, `Event`, `Target`, `Progress`, `Failure`, `Thrown`: XMLHttpRequest's state and the events each step fires, in order, with the bindings asking again where a handler may have reopened or aborted it (XHR §3) |

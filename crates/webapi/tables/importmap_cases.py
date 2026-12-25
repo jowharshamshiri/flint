@@ -57,7 +57,7 @@ def main():
         "    let mut resolved: Vec<Resolution> = Vec::new();",
         "    importmap::merge(&mut registered, &parsed, &resolved);",
         "    match (importmap::resolve(&registered, &base, specifier, &mut resolved), expected) {",
-        "        (Ok(u), Some(e)) => u.serialize(true).as_slice() == e,",
+        "        (Ok(u), Some(e)) => u.to_string().into_bytes().as_slice() == e,",
         "        (Err(importmap::Error::Type(_)), None) => true,",
         "        _ => false,",
         "    }",
