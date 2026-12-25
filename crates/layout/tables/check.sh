@@ -1,18 +1,13 @@
 #!/bin/bash
-# Checks that crates/layout/src/casing.rt is what crates/layout/tables/casing.py makes from deps.lock's files, and
-# crates/layout/src/grapheme_cases.rt what crates/layout/tables/grapheme_cases.py makes from GraphemeBreakTest.txt:
-# check.sh PYTHON CASING TABLES CASES_SCRIPT CASES GRAPHEME_TEST UNICODE_DATA WORD_BREAK CSS_TEXT_3 ITALIC
-# EAST_ASIAN_WIDTH EMOJI_DATA GRAPHEME_BREAK DERIVED_CORE_PROPERTIES, each a runfiles path.
+# Checks that crates/layout/src/casing.rt is what crates/layout/tables/casing.py makes from deps.lock's files:
+# check.sh PYTHON CASING TABLES UNICODE_DATA CSS_TEXT_3 ITALIC EAST_ASIAN_WIDTH EMOJI_DATA, each a runfiles path.
 set -euo pipefail
 runfiles=${RUNFILES_DIR:-$0.runfiles}
 path() { echo "$runfiles/$1"; }
 python=$(path "$1")
 casing=$(path "$2")
 tables=$(path "$3")
-cases_script=$(path "$4")
-cases=$(path "$5")
-grapheme_test=$(path "$6")
-shift 6
+shift 3
 inputs=()
 for input in "$@"; do
   inputs+=("$(path "$input")")
@@ -32,11 +27,4 @@ if grep -qwE '120486|122773' <<< "$italic"; then
   echo "casing.rt's italic mappings have U+1D6A6 or U+1DF95, which MathML Core's Appendix C.1 does not" >&2
   exit 1
 fi
-generated_cases=$(mktemp "${TEST_TMPDIR:-/tmp}/grapheme_cases.XXXXXX")
-"$python" -I "$cases_script" "$grapheme_test" > "$generated_cases"
-if ! cmp -s "$generated_cases" "$cases"; then
-  echo "crates/layout/src/grapheme_cases.rt is not what crates/layout/tables/grapheme_cases.py makes from GraphemeBreakTest.txt:" >&2
-  diff "$generated_cases" "$cases" | head -n 20 >&2
-  exit 1
-fi
-echo "crates/layout/src/casing.rt and grapheme_cases.rt are generated from deps.lock's Unicode 18.0.0 files, CSS Text 3 and MathML Core"
+echo "crates/layout/src/casing.rt is generated from deps.lock's Unicode 18.0.0 files, CSS Text 3 and MathML Core"

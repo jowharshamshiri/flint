@@ -1,13 +1,13 @@
 """Writes crates/layout/src/casing.rt, the data text-transform needs (CSS Text 3 §2.1), from deps.lock's files.
 
-    casing.py UnicodeData.txt WordBreakProperty.txt css-text-3/Overview.bs \
-        mathml-core/tables/mathvariants-italic.html EastAsianWidth.txt emoji-data.txt \
-        GraphemeBreakProperty.txt DerivedCoreProperties.txt > crates/layout/src/casing.rt
+    casing.py UnicodeData.txt css-text-3/Overview.bs mathml-core/tables/mathvariants-italic.html \
+        EastAsianWidth.txt emoji-data.txt > crates/layout/src/casing.rt
 
 tests: //crates/layout:casing_tables_test runs this on the locked files and compares the output with the file in
 the tree, so the tables are always those of the locked data.
 
-Case mappings and the properties that the can unicoil has are not here: crates/layout/src/transform.rt asks it.
+Case mappings and the properties that the can unicoil has are not here, nor how text is cut into clusters and words, which the can kink
+has: crates/layout/src/transform.rt asks them.
 
 CLASS_STARTS and CLASS_VALUES are a range table of each code point's class bits, below. WIDE_FROM and WIDE_TO map a
 code point to its full-width form (CSS Text 3 §2.1.1): the target of each <wide> decomposition from its decomposed
@@ -30,12 +30,6 @@ import sys
 LAST = 0x10FFFF
 # Class bits.
 CLASSES = [
-    ("AHLETTER", "Word_Break ALetter or Hebrew_Letter (UAX #29's AHLetter)."),
-    ("NUMERIC", "Word_Break Numeric."),
-    ("WORD_OTHER", "Word_Break Katakana or ExtendNumLet, which join words as AHLetter and Numeric do."),
-    ("EXTEND", "Word_Break Extend, Format or ZWJ, which belong to the character before (UAX #29 WB4)."),
-    ("MID_LETTER", "Word_Break MidLetter, MidNumLet or Single_Quote: within a word between two AHLetter (WB6, WB7)."),
-    ("MID_NUM", "Word_Break MidNum, MidNumLet or Single_Quote: within a word between two Numeric (WB11, WB12)."),
     ("NO_BREAK", "A <noBreak> compatibility decomposition: a no-break character, after which UAX #14 forbids a break "
      "(LB12, not tailorable)."),
     ("SPACE_DISCARDING", "In CSS Text 3's space-discarding character set (its draft Appendix F), for Flint's segment "
@@ -43,15 +37,7 @@ CLASSES = [
     ("EAST_ASIAN_WIDE", "East_Asian_Width Fullwidth, Wide or Halfwidth, but an Emoji (which the segment break "
      "transformation takes as Ambiguous)."),
     ("EAST_ASIAN_AMBIGUOUS", "East_Asian_Width Ambiguous, or an Emoji of East_Asian_Width Wide or Neutral."),
-    ("EXTENDED_PICTOGRAPHIC", "Extended_Pictographic, for UAX #29's rule GB11."),
 ]
-# UAX #29's Grapheme_Cluster_Break, a field of the class bits from GCB_SHIFT, and Indic_Conjunct_Break, a field from
-# INCB_SHIFT; each value's number is its place in the list, from 1 (0 is Other or None).
-GCB_SHIFT = 28
-GCB_VALUES = ["CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T",
-              "LV", "LVT"]
-INCB_SHIFT = 25
-INCB_VALUES = ["Consonant", "Linker", "Extend"]
 BIT = {name: 1 << i for i, (name, _) in enumerate(CLASSES)}
 
 # The combining diacritics of Greek uppercasing.
@@ -122,32 +108,12 @@ def code_points(text):
 
 
 def main():
-    (data_path, word_path, spec_path, italic_path, width_path, emoji_path, grapheme_path, derived_path) = sys.argv[1:9]
+    (data_path, spec_path, italic_path, width_path, emoji_path) = sys.argv[1:6]
     data = unicode_data(data_path)
-    words = properties(word_path, ["ALetter", "Hebrew_Letter", "Numeric", "Katakana", "ExtendNumLet", "Extend",
-                                   "Format", "ZWJ", "MidLetter", "MidNumLet", "Single_Quote", "MidNum"])
     classes = [0] * (LAST + 1)
     for code, (_, decomposition, _) in data.items():
         if decomposition.startswith("<noBreak>"):
             classes[code] |= BIT["NO_BREAK"]
-    for code in properties(emoji_path, ["Extended_Pictographic"])["Extended_Pictographic"]:
-        classes[code] |= BIT["EXTENDED_PICTOGRAPHIC"]
-    grapheme = properties(grapheme_path, GCB_VALUES)
-    for number, value in enumerate(GCB_VALUES, 1):
-        if not grapheme[value]:
-            sys.exit(f"casing.py: GraphemeBreakProperty.txt has no code point of {value}")
-        for code in grapheme[value]:
-            classes[code] |= number << GCB_SHIFT
-    conjunct = {value: set() for value in INCB_VALUES}
-    for f in rows(derived_path):
-        if len(f) > 2 and f[1] == "InCB" and f[2] in conjunct:
-            first, _, last = f[0].partition("..")
-            conjunct[f[2]].update(range(int(first, 16), int(last or first, 16) + 1))
-    for number, value in enumerate(INCB_VALUES, 1):
-        if not conjunct[value]:
-            sys.exit(f"casing.py: DerivedCoreProperties.txt has no code point of InCB={value}")
-        for code in conjunct[value]:
-            classes[code] |= number << INCB_SHIFT
     # East_Asian_Width: N where the file lists nothing (its @missing line), and Emoji of W or N taken as A.
     widths = properties(width_path, ["F", "W", "H", "A", "N", "Na"])
     emoji = properties(emoji_path, ["Emoji"])["Emoji"]
@@ -173,13 +139,6 @@ def main():
     for first, last in discarding:
         for code in range(int(first, 16), int(last, 16) + 1):
             classes[code] |= BIT["SPACE_DISCARDING"]
-    for name, bit in [("ALetter", "AHLETTER"), ("Hebrew_Letter", "AHLETTER"), ("Numeric", "NUMERIC"),
-                      ("Katakana", "WORD_OTHER"), ("ExtendNumLet", "WORD_OTHER"), ("Extend", "EXTEND"),
-                      ("Format", "EXTEND"), ("ZWJ", "EXTEND"), ("MidLetter", "MID_LETTER"),
-                      ("MidNumLet", "MID_LETTER"), ("Single_Quote", "MID_LETTER"), ("MidNum", "MID_NUM"),
-                      ("MidNumLet", "MID_NUM"), ("Single_Quote", "MID_NUM")]:
-        for code in words[name]:
-            classes[code] |= BIT[bit]
     starts, values = [], []
     for code in range(LAST + 1):
         if code == 0 or classes[code] != classes[code - 1]:
@@ -242,18 +201,11 @@ def main():
     out.write("// Copyright © 2026 World Wide Web Consortium. https://www.w3.org/copyright/software-license-2023/\n")
     out.write("\n")
     out.write("//! Generated by crates/layout/tables/casing.py from deps.lock's Unicode 18.0.0 UnicodeData.txt,\n")
-    out.write("//! WordBreakProperty.txt, EastAsianWidth.txt, emoji-data.txt, GraphemeBreakProperty.txt and\n")
-    out.write("//! DerivedCoreProperties.txt, CSS Text 3's Appendix G and draft Appendix F and\n")
+    out.write("//! EastAsianWidth.txt and emoji-data.txt, CSS Text 3's Appendix G and draft Appendix F and\n")
     out.write("//! MathML Core's Appendix C.1: do not edit.\n")
     out.write("//! //crates/layout:casing_tables_test checks that it is what they generate.\n\n")
     for name, what in CLASSES:
         out.write(f"/// {what}\npub const {name}: u32 = {BIT[name]};\n")
-    out.write(f"/// Where a class value's Grapheme_Cluster_Break field starts (four bits; 0 is Other).\npub const GCB_SHIFT: u32 = {GCB_SHIFT};\n")
-    for number, value in enumerate(GCB_VALUES, 1):
-        out.write(f"/// Grapheme_Cluster_Break={value}.\npub const GCB_{value.upper()}: u32 = {number};\n")
-    out.write(f"/// Where a class value's Indic_Conjunct_Break field starts (two bits; 0 is None).\npub const INCB_SHIFT: u32 = {INCB_SHIFT};\n")
-    for number, value in enumerate(INCB_VALUES, 1):
-        out.write(f"/// Indic_Conjunct_Break={value}.\npub const INCB_{value.upper()}: u32 = {number};\n")
     for name, bit, what in [("ACCENT", ACCENT, "A Greek accent: tonos, oxia, varia, perispomeni or their like."),
                             ("DIALYTIKA", DIALYTIKA, "The dialytika."),
                             ("YPOGEGRAMMENI", YPOGEGRAMMENI, "The ypogegrammeni."),

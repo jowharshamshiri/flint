@@ -15,11 +15,9 @@ hold.
 - Source: Unicode 17.0.0 and 18.0.0, <https://www.unicode.org/Public/>
 - Changes: the properties that Flint uses, as tables of its own form.
 - Files:
-  - `crates/font/src/unicode.rt`: line breaking properties
   - `crates/js/regexp/src/tables.rt`: case folding and the properties of regular expressions
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
-  - `crates/layout/src/casing.rt`: segmentation, widths and Greek letters
-  - `crates/layout/src/grapheme_cases.rt`: GraphemeBreakTest.txt
+  - `crates/layout/src/casing.rt`: no-break characters, widths and Greek letters
   - `crates/policy/src/unicode.rt`: domain names (UTS #46)
 
 ## the Public Suffix List
@@ -152,6 +150,9 @@ The Web APIs have the can `mimic` built in, which follows the MIME Sniffing Stan
 JavaScript's strings, domain names and layout have the can `unicoil` built in, whose tables are made from the Unicode Character
 Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 
+Layout and line breaking have the can `kink` built in, whose tables are made from the Unicode Character Database 18.0.0 (© 1991-2026 Unicode, Inc.),
+under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
+
 | Input | Kind | Licence |
 |---|---|---|
 | `rattle` | toolchain | Apache-2.0 (and the notices of rattle/NOTICE, antt/NOTICE.md, x86-model) |
@@ -185,6 +186,7 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
+| `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
@@ -194,10 +196,6 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-idna-mapping` | data | Unicode-3.0 |
 | `unicode-data` | data | Unicode-3.0 |
-| `unicode-grapheme-break` | data | Unicode-3.0 |
-| `unicode-derived-core-properties` | data | Unicode-3.0 |
-| `unicode-grapheme-break-test` | data | Unicode-3.0 |
-| `unicode-word-break` | data | Unicode-3.0 |
 | `unicode17-data` | data | Unicode-3.0 |
 | `unicode17-derived-core-properties` | data | Unicode-3.0 |
 | `unicode17-prop-list` | data | Unicode-3.0 |
@@ -211,10 +209,8 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 | `unicode17-emoji-data` | data | Unicode-3.0 |
 | `unicode17-emoji-sequences` | data | Unicode-3.0 |
 | `unicode17-emoji-zwj-sequences` | data | Unicode-3.0 |
-| `unicode-line-break` | data | Unicode-3.0 |
 | `unicode-east-asian-width` | data | Unicode-3.0 |
 | `unicode-emoji-data` | data | Unicode-3.0 |
-| `unicode-line-break-test` | data | Unicode-3.0 |
 | `ecma262-2026` | standard | Ecma text copyright policy (alternative copyright notice); source under Ecma's MIT-style software policy |
 | `whatwg-html` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
 | `whatwg-dom` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
