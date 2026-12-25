@@ -102,6 +102,7 @@ def no_reason(kind, module="::inside"):
 def main():
     case("a crate whose one assumption has its reason", None)
     case("a mark", no_reason("#[unconfined]") + "waits)", add("\n#[unconfined]\n#[derive(Clone)]\npub fn waits() {}\n"))
+    case("a hint to the compiler", None, add("\n#[inline]\nfn short() {}\n"))
     case("a mark on a method", no_reason("#[partial]") + "spins)", add("\nimpl X {\n    /// It spins.\n    #[partial]\n    pub(crate) fn spins(&self) {}\n}\n"))
     case("a mark with a reason", None, add("\n#[unconfined]\nfn waits() {}\n"), rows=["| `crates/a`: `inside` | `poll`, `#[unconfined]` | It waits. |"])
     case("a mark with the whole crate's reason", None, add("\n#[unconfined]\nfn waits() {}\n"), rows=ROWS + ["| `crates/a` | `#[unconfined]` | It waits. |"])

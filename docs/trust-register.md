@@ -97,6 +97,7 @@ gets no verdict, so what ships rests on none.
 | `@basilisk` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `@tinseal`: `check`, `hash`, `read` | `#[partial]` | They write a hash, the hashes of an attribute or an error as text to a formatter, as `@jaws` does |
 | `@diamondback`: `error` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
+| `@coral`: `css` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `crates/supervisor` | `not total` | It serves until it is told to stop |
 | `crates/worker` | `not total` | It serves until its input ends |
 | `crates/supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
