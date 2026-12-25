@@ -1,16 +1,17 @@
 //! Gradients (CSS Images 4 §3, CSS Color 4 §12): a gradient value drawn in a tile of a given size becomes a
-//! shader's gradient. Its geometry is resolved against the tile; its stops are placed as §3.5.3 fixes them up; and
-//! its colors are interpolated, premultiplied, in its color space, with its hue method and its hints, by stops
-//! added between the written ones wherever that interpolation is not linear in sRGB.
+//! gradient of the can scrawl. Its geometry is resolved against the tile, and its stops are placed as §3.5.3 fixes
+//! them up; the can interpolates its colors, premultiplied, in its color space, with its hue method and its hints.
 
-use crate::color::Rgba;
-use crate::shade::{self, between, Curve, Gradient, Shape, Stop};
+use crate::shade::{Shading, Varies};
+use crate::shapes;
 use css::calc::{self, Resolve};
-use coral::{Hue, Mix, Space};
+use coral::{Color as Shade, Hue, Space};
 use css::color::{self, Color};
 use css::space::{self, ONE};
 use css::text::{self, Num, Text};
 use css::values::{self, Cv, Value};
+use scrawl::{Gradient, Pixel, Spread};
+use squiggle::{Matrix, Point};
 use std::vec::Vec;
 
 /// The most written stops and hints a gradient keeps.
@@ -21,6 +22,41 @@ enum Kind {
     Linear,
     Radial,
     Conic,
+}
+
+/// Where a gradient's places lie, in layout units.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// From `(x0, y0)` at 0 to `(x1, y1)` at 1, constant across that line.
+    Linear { x0: i64, y0: i64, x1: i64, y1: i64 },
+    /// 0 at the center `(cx, cy)`, 1 on the ellipse of radii `rx` and `ry`.
+    Radial { cx: i64, cy: i64, rx: i64, ry: i64 },
+    /// The angle around `(cx, cy)` from `start` degrees (fixed point) clockwise from up, as a fraction of a turn.
+    Conic { cx: i64, cy: i64, start: i64 },
+}
+
+impl Shape {
+    /// The can's gradient of this shape, without stops, and along which axes it changes.
+    fn gradient(&self) -> Shading {
+        let at = |x: i64, y: i64| Point::new(shapes::px_wide(x), shapes::px_wide(y));
+        let origin = Point::new(0.0, 0.0);
+        match *self {
+            Shape::Linear { x0, y0, x1, y1 } => {
+                let varies = if y0 == y1 { Varies::XOnly } else if x0 == x1 { Varies::YOnly } else { Varies::Both };
+                Shading { gradient: Gradient::linear(at(x0, y0), at(x1, y1)), varies }
+            }
+            // An ellipse without a width or a height has its last color everywhere (CSS Images 3 §3.2.3), as a line without a length has.
+            Shape::Radial { rx, ry, .. } if rx <= 0 || ry <= 0 => Shading { gradient: Gradient::linear(origin, origin), varies: Varies::Both },
+            Shape::Radial { cx, cy, rx, ry } => {
+                let place = Matrix::scale(shapes::px_wide(rx), shapes::px_wide(ry)).then(&Matrix::translate(shapes::px_wide(cx), shapes::px_wide(cy)));
+                Shading { gradient: Gradient::radial(origin, 1.0, origin).mapped(&place), varies: Varies::Both }
+            }
+            // The can counts from the x axis.
+            Shape::Conic { cx, cy, start } => {
+                Shading { gradient: Gradient::conic(at(cx, cy), space::to_real(start.saturating_sub(90 * ONE))), varies: Varies::Both }
+            }
+        }
+    }
 }
 
 /// A color stop or hint as written: a stop's color (a hint has none), and its position in px (degrees for a
@@ -203,7 +239,7 @@ fn units(n: Num) -> i64 {
 
 /// The gradient `image` (a gradient function and its arguments) in a tile of `w × h` layout units, with
 /// `currentcolor` as `current`; None if `image` is no gradient.
-pub fn gradient(image: &Value, w: i32, h: i32, current: &Color) -> Option<Gradient> {
+pub fn gradient(image: &Value, w: i32, h: i32, current: &Color) -> Option<Shading> {
     let name = match image.parts.first() {
         Some(Cv::Function { name, .. }) => text::copy(name),
         _ => return None,
@@ -315,9 +351,9 @@ pub fn gradient(image: &Value, w: i32, h: i32, current: &Color) -> Option<Gradie
     let stops = place(&written, basis);
     if repeating {
         if let Some(c) = degenerate_average(&written, &stops, current) {
-            let mut one: Vec<Stop> = Vec::new();
-            one.push(Stop { at: 0, color: c, curve: None });
-            return Some(Gradient { shape, stops: one, repeating: false, reflect: false });
+            let [r, g, b, a] = c.straight();
+            let one = Gradient::linear(Point::new(0.0, 0.0), Point::new(0.0, 0.0)).stop(0.0, Shade::rgb8(r, g, b).with_alpha(shapes::quotient(a as i64, 255)));
+            return Some(Shading { gradient: one, varies: Varies::Both });
         }
     }
     let interpolation = match method {
@@ -331,21 +367,19 @@ pub fn gradient(image: &Value, w: i32, h: i32, current: &Color) -> Option<Gradie
         }
     };
     let total = if basis.micros > 0 { basis.micros } else { 1 };
-    let resolved = colors(&written, &stops, current, interpolation, hue, total);
-    if resolved.len() == 0 {
-        return None;
-    }
-    Some(Gradient { shape, stops: resolved, repeating, reflect: false })
+    let Shading { gradient, varies } = shape.gradient();
+    let gradient = colors(gradient.mixed_in(interpolation, hue), &written, &stops, current, total)?;
+    Some(Shading { gradient: if repeating { gradient.spread(Spread::Repeat) } else { gradient }, varies })
 }
 
 /// The color of a repeating gradient whose first and last color stops lie at one position (`at`, the stops' used
 /// positions): the average of a gradient of the same stops spaced evenly, a solid image (CSS Images 3 §3.4.2, which
 /// CSS Images 4 §3.5 keeps). Each adjacent pair of stops weighs half the distance between them, in premultiplied
 /// sRGBA: the end stops count once and the others twice, over 2(n − 1). None if the stops span a distance.
-fn degenerate_average(written: &[Written], at: &[i64], current: &Color) -> Option<Rgba> {
+fn degenerate_average(written: &[Written], at: &[i64], current: &Color) -> Option<Pixel> {
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
-    let mut colors: Vec<Rgba> = Vec::new();
+    let mut colors: Vec<Pixel> = Vec::new();
     let mut i: usize = 0;
     while i < written.len() && i < at.len() {
         if let Some(c) = &written[i].color {
@@ -353,7 +387,7 @@ fn degenerate_average(written: &[Written], at: &[i64], current: &Color) -> Optio
                 first = Some(at[i]);
             }
             last = Some(at[i]);
-            colors.push(crate::color::of_css(c, current).unwrap_or(Rgba::TRANSPARENT));
+            colors.push(crate::color::of_css(c, current).unwrap_or(Pixel::transparent()));
         }
         i += 1;
     }
@@ -370,16 +404,17 @@ fn degenerate_average(written: &[Written], at: &[i64], current: &Color) -> Optio
     while k < n {
         let w: u64 = if k == 0 || k + 1 == n { 1 } else { 2 };
         if let Some(c) = colors.get(k) {
-            sum[0] = sum[0].saturating_add((c.r as u64).saturating_mul(w));
-            sum[1] = sum[1].saturating_add((c.g as u64).saturating_mul(w));
-            sum[2] = sum[2].saturating_add((c.b as u64).saturating_mul(w));
-            sum[3] = sum[3].saturating_add((c.a as u64).saturating_mul(w));
+            let [r, g, b, a] = c.channels();
+            sum[0] = sum[0].saturating_add((r as u64).saturating_mul(w));
+            sum[1] = sum[1].saturating_add((g as u64).saturating_mul(w));
+            sum[2] = sum[2].saturating_add((b as u64).saturating_mul(w));
+            sum[3] = sum[3].saturating_add((a as u64).saturating_mul(w));
         }
         k += 1;
     }
     let d = (n as u64).saturating_sub(1).saturating_mul(2);
-    let alpha = weighted(sum[3], d);
-    Some(Rgba { r: weighted(sum[0], d).min(alpha), g: weighted(sum[1], d).min(alpha), b: weighted(sum[2], d).min(alpha), a: alpha })
+    let [r, g, b, a] = sum;
+    Some(Pixel::premultiplied(weighted(r, d), weighted(g, d), weighted(b, d), weighted(a, d)))
 }
 
 /// `sum / d`, rounded, as a channel.
@@ -505,81 +540,26 @@ fn small(n: usize) -> i64 {
     if n > 1099511627776 { 1099511627776 } else { n as i64 }
 }
 
-/// The shader's stops: the written stops' colors at their positions (as fractions of `total`), with stops added
-/// between them for a hint or an interpolation that is not linear in sRGB.
-fn colors(written: &[Written], at: &[i64], current: &Color, s: Space, hue: Hue, total: i64) -> Vec<Stop> {
-    let mut out: Vec<Stop> = Vec::new();
-    let linear = s == Space::Srgb;
-    // The previous stop: its index among the written ones; and a hint since it.
-    let mut previous: Option<usize> = None;
+/// `gradient` with the written stops' colors at their positions (as fractions of `total`), and their hints; None without a stop.
+fn colors(gradient: Gradient, written: &[Written], at: &[i64], current: &Color, total: i64) -> Option<Gradient> {
+    let mut out = gradient;
     let mut hint: Option<i64> = None;
-    let mut i: usize = 0;
-    while i < written.len() && i < at.len() {
-        let pos = at[i];
-        match &written[i].color {
-            None => hint = Some(pos),
-            Some(c) => {
-                let here = c.resolve(current).value;
-                match previous {
-                    None => {
-                        let only = Mix::new(here, here, s, hue);
-                        shade::push_stop(&mut out, Stop { at: frac(pos, total), color: between(only, 0), curve: None });
-                    }
-                    Some(p) => {
-                        let before = match written.get(p) {
-                            Some(Written { color: Some(pc), .. }) => pc.resolve(current).value,
-                            _ => here,
-                        };
-                        let mix = Mix::new(before, here, s, hue);
-                        let start = match at.get(p) {
-                            Some(&v) => v,
-                            None => pos,
-                        };
-                        let span = pos.saturating_sub(start);
-                        // The segment starts at its first stop's color as this segment sees it: a component that stop
-                        // has as `none` comes from this segment's other end (CSS Color 4 §12.2), so the color may
-                        // change at the stop, as the previous segment ended it.
-                        let first = between(mix, 0);
-                        let changed = match out.last() {
-                            Some(l) => !l.color.same(&first),
-                            None => true,
-                        };
-                        if changed {
-                            shade::push_stop(&mut out, Stop { at: frac(start, total), color: first, curve: None });
-                        }
-                        // A segment that is not a straight line in sRGB is evaluated in its own space at each point.
-                        let simple = linear && hint.is_none() && hue == Hue::Shorter;
-                        let curve = if span > 0 && !simple {
-                            // The hint, as a fraction of the segment.
-                            let h = match hint {
-                                Some(hp) => Some(space::ratio(hp.saturating_sub(start), span)),
-                                None => None,
-                            };
-                            Some(Curve { mix, hint: h })
-                        } else {
-                            None
-                        };
-                        let end_w = match hint {
-                            Some(hp) => {
-                                if span <= 0 && hp >= pos { 0 } else { ONE }
-                            }
-                            None => ONE,
-                        };
-                        shade::push_stop(&mut out, Stop { at: frac(pos, total), color: between(mix, end_w), curve });
-                    }
-                }
-                previous = Some(i);
-                hint = None;
-            }
-        }
-        i += 1;
+    let mut any = false;
+    for (one, &pos) in written.iter().zip(at.iter()) {
+        let Some(c) = &one.color else {
+            hint = Some(pos);
+            continue;
+        };
+        let color = c.resolve(current).value;
+        let place = shapes::quotient(pos, total);
+        out = match hint {
+            Some(middle) => out.stop_after(shapes::quotient(middle, total), place, color),
+            None => out.stop(place, color),
+        };
+        hint = None;
+        any = true;
     }
-    out
-}
-
-/// `p` as a fraction of `total`, in fixed point.
-fn frac(p: i64, total: i64) -> i64 {
-    space::ratio(p, total)
+    if any { Some(out) } else { None }
 }
 
 /// A linear gradient's line (CSS Images 4 §3.1): from the angle or side, through the box's center, as long as the

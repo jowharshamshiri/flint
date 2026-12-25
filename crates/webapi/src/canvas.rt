@@ -48,12 +48,12 @@ use layout::text::{CssMetrics, FaceId, Fonts, GlyphMask};
 use layout::tree::{self, NoImages};
 use nest::name;
 use nest::node::{Dom, NodeId};
-use paint::canvas::{Canvas, MAX_SAVED, rotation};
-use paint::color::{self as painted, Rgba};
+use paint::canvas::{Canvas, MAX_SAVED, Spent, rotation};
+use paint::color as painted;
 use paint::display::{self, DisplayList};
-use paint::shade::Image;
-use paint::surface::{Surface, side};
+use paint::shapes::{self, side};
 use paint::svg;
+use scrawl::{Picture as Bitmap, Pixel};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::vec::Vec;
@@ -139,15 +139,6 @@ pub struct Canvases {
     drawn: HashMap<NodeId, Drawn>,
 }
 
-/// Premultiplied pixels over black.
-fn over_black(data: &mut Vec<u8>) {
-    for pixel in data.chunks_mut(4) {
-        if let Some(alpha) = pixel.get_mut(3) {
-            *alpha = 255;
-        }
-    }
-}
-
 impl Canvases {
     pub fn new() -> Canvases {
         Canvases { drawn: HashMap::new() }
@@ -162,12 +153,15 @@ impl Canvases {
     }
 
     /// The bitmap of an element.
-    pub fn picture(&self, element: NodeId) -> Option<Image> {
+    pub fn picture(&self, element: NodeId) -> Option<Bitmap> {
         let drawn = self.drawn.get(&element)?;
-        let mut image = drawn.canvas.as_ref()?.bitmap();
-        if drawn.opaque {
-            over_black(&mut image.data);
+        let own = &drawn.canvas.as_ref()?.picture;
+        if !drawn.opaque {
+            return Some(own.clone());
         }
+        let mut image = Bitmap::new(own.width(), own.height()).ok()?;
+        image.clear(painted::black());
+        image.draw(own, 0, 0, 255, None);
         Some(image)
     }
 
@@ -185,7 +179,7 @@ impl Canvases {
         let mut taken = (pixels as usize).saturating_mul(4);
         for drawn in self.drawn.values() {
             if let Some(canvas) = &drawn.canvas {
-                taken = taken.saturating_add(canvas.surface.data().len());
+                taken = taken.saturating_add(canvas.picture.data().len());
             }
         }
         if taken > MAX_BYTES {
@@ -509,8 +503,8 @@ fn color_text(given: &Color) -> Text {
     out
 }
 
-fn ink(given: &Color) -> Rgba {
-    painted::of_css(given, given).unwrap_or(Rgba::BLACK)
+fn ink(given: &Color) -> Pixel {
+    painted::of_css(given, given).unwrap_or(painted::black())
 }
 
 // ---- Text
@@ -792,6 +786,8 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
     let Some(look) = agent.host.canvases.drawn.get(&element).map(|drawn| drawn.look.clone()) else { return Err(Abrupt::Defect) };
     let Some(line) = line_of(agent, element, &look, &given)? else { return Ok(()) };
     let (across, down) = anchor(&line, &look);
+    let allowed = work_left(agent);
+    let mut rest = allowed;
     let host = &mut agent.host;
     let (Some(fonts), Some(drawn)) = (&mut host.fonts, host.canvases.drawn.get_mut(&element)) else { return Ok(()) };
     let Some(canvas) = &mut drawn.canvas else { return Ok(()) };
@@ -804,11 +800,11 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
             units(space::mul(m[0], at_x).saturating_add(m[4])).saturating_add(space::mul(across as i64, m[0])),
             units(space::mul(m[3], at_y).saturating_add(m[5])).saturating_add(space::mul(down as i64, m[0])),
         );
-        let mut cost: u64 = 0;
         for (mask, x, y) in &masks(fonts, &line, start, m[0]) {
-            cost = cost.saturating_add(canvas.fill_glyph(mask, *x, *y));
+            let Ok(work) = canvas.fill_glyph(mask, *x, *y, rest) else { return pay(agent, Err(Spent)) };
+            rest = rest.saturating_sub(work);
         }
-        return pay(agent, cost);
+        return pay(agent, Ok(allowed.saturating_sub(rest)));
     }
     // Any other is drawn upright first, and that picture through the transform.
     let drawn_masks = masks(fonts, &line, (0, 0), ONE);
@@ -819,9 +815,9 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
     }
     let Ok(mut upright) = Canvas::new(wide, high) else { return Ok(()) };
     upright.set_fill(canvas.fill_color());
-    let mut cost: u64 = 0;
     for (mask, x, y) in &drawn_masks {
-        cost = cost.saturating_add(upright.fill_glyph(mask, x.saturating_sub(x0), y.saturating_sub(y0)));
+        let Ok(work) = upright.fill_glyph(mask, x.saturating_sub(x0), y.saturating_sub(y0), rest) else { return pay(agent, Err(Spent)) };
+        rest = rest.saturating_sub(work);
     }
     let squeeze = if width > most { space::div(most, width) } else { ONE };
     let pixels = |n: i32| -> i64 { (n as i64).saturating_mul(ONE) };
@@ -832,8 +828,8 @@ fn fill_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], bu
         space::mul(pixels(side(wide)), squeeze),
         pixels(side(high)),
     );
-    cost = cost.saturating_add(canvas.draw_image(&upright.bitmap(), (0, 0, pixels(side(wide)), pixels(side(high))), place));
-    pay(agent, cost)
+    let Ok(work) = canvas.draw_image(&upright.picture, (0, 0, pixels(side(wide)), pixels(side(high))), place, rest) else { return pay(agent, Err(Spent)) };
+    pay(agent, Ok(allowed.saturating_sub(rest).saturating_add(work)))
 }
 
 /// measureText(text): the line's width, and what its glyphs and its font reach from the point it is drawn at.
@@ -876,23 +872,23 @@ fn measure_text(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value],
 /// A picture that is drawn: its pixels, the size that its element's coordinates are of, and whether script may read it.
 #[derive(Drop)]
 struct Source {
-    image: Image,
+    image: Bitmap,
     width: u32,
     height: u32,
     clean: bool,
 }
 
 /// The pixels of an SVG file at its natural size.
-fn rastered(found: &layout::svg::Drawing) -> Option<Image> {
+fn rastered(found: &layout::svg::Drawing) -> Option<Bitmap> {
     let (width, height) = drawing::size(found);
     if (width as u64).saturating_mul(height as u64) > MAX_PIXELS {
         return None;
     }
-    let mut surface = Surface::new(width as usize, height as usize).ok()?;
+    let mut picture = shapes::picture(width as usize, height as usize).ok()?;
     let mut list = DisplayList::new();
     svg::paint(&mut list, &found.scene, &Rect::px(0, 0, side(width as usize), side(height as usize)));
-    display::render(&list, &mut surface, 0, 0).ok()?;
-    Some(Image { width: surface.width(), height: surface.height(), data: surface.data().to_vec() })
+    display::render(&list, &mut picture, 0, 0).ok()?;
+    Some(picture)
 }
 
 /// "Check the usability of the image argument" (§4.12.5.1.14): None for one that is not there yet, which draws nothing.
@@ -985,16 +981,17 @@ fn draw_image(agent: &mut Agent<Window>, element: NodeId, arguments: &[Value], b
         from[side + 2] = last.saturating_sub(first);
     }
     // Into the picture's own pixels, of which an img of another density has more or fewer.
-    let across = space::ratio(side(source.image.width) as i64, source.width as i64);
-    let down = space::ratio(side(source.image.height) as i64, source.height as i64);
+    let across = space::ratio(geom::count(source.image.width()), source.width as i64);
+    let down = space::ratio(geom::count(source.image.height()), source.height as i64);
     let from = (space::mul(from[0], across), space::mul(from[1], down), space::mul(from[2], across), space::mul(from[3], down));
+    let most = work_left(agent);
     let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };
     drawn.clean = drawn.clean && source.clean;
-    let cost = match &mut drawn.canvas {
-        Some(canvas) => canvas.draw_image(&source.image, from, (to[0], to[1], to[2], to[3])),
-        None => 0,
+    let work = match &mut drawn.canvas {
+        Some(canvas) => canvas.draw_image(&source.image, from, (to[0], to[1], to[2], to[3]), most),
+        None => Ok(0),
     };
-    pay(agent, cost)
+    pay(agent, work)
 }
 
 /// getImageData(sx, sy, sw, sh, settings).
@@ -1369,15 +1366,16 @@ fn by_numbers(agent: &mut Agent<Window>, id: u32, element: NodeId, count: usize,
     if radius < 0 {
         return Err(exception::throw(agent, b"IndexSizeError", b"The radius is negative"));
     }
+    let most = work_left(agent);
     let Some(c) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) else { return Ok(()) };
-    let before = c.points();
-    let mut cost: u64 = 0;
+    // What only adds to the path is paid by its call, and by each drawing of the path.
+    let mut work: Result<u64, Spent> = Ok(0);
     match (id, n.as_slice()) {
         (CANVAS_RENDERING_CONTEXT_2D_MOVE_TO, &[x, y]) => c.move_to(x, y),
         (CANVAS_RENDERING_CONTEXT_2D_LINE_TO, &[x, y]) => c.line_to(x, y),
-        (CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT, &[x, y, w, h]) => cost = c.clear_rect(x, y, w, h),
-        (CANVAS_RENDERING_CONTEXT_2D_FILL_RECT, &[x, y, w, h]) => cost = c.fill_rect(x, y, w, h),
-        (CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT, &[x, y, w, h]) => cost = c.stroke_rect(x, y, w, h),
+        (CANVAS_RENDERING_CONTEXT_2D_CLEAR_RECT, &[x, y, w, h]) => work = c.clear_rect(x, y, w, h, most),
+        (CANVAS_RENDERING_CONTEXT_2D_FILL_RECT, &[x, y, w, h]) => work = c.fill_rect(x, y, w, h, most),
+        (CANVAS_RENDERING_CONTEXT_2D_STROKE_RECT, &[x, y, w, h]) => work = c.stroke_rect(x, y, w, h, most),
         (CANVAS_RENDERING_CONTEXT_2D_RECT, &[x, y, w, h]) => c.rect(x, y, w, h),
         (CANVAS_RENDERING_CONTEXT_2D_QUADRATIC_CURVE_TO, &[cx, cy, x, y]) => c.quadratic_curve_to(cx, cy, x, y),
         (CANVAS_RENDERING_CONTEXT_2D_ARC, &[x, y, r, start, end]) => c.arc(x, y, r, start, end, around),
@@ -1386,15 +1384,24 @@ fn by_numbers(agent: &mut Agent<Window>, id: u32, element: NodeId, count: usize,
         (CANVAS_RENDERING_CONTEXT_2D_ELLIPSE, &[x, y, rx, ry, turn, start, end]) => c.ellipse(x, y, rx, ry, turn, start, end, around),
         _ => return Err(Abrupt::Defect),
     }
-    // A curve is as many lines as it is flattened to.
-    let added = c.points().saturating_sub(before) as u64;
-    pay(agent, cost.saturating_add(added))
+    pay(agent, work)
 }
 
-/// Pays for what drawing cost (`paint::canvas`), once it is done: one drawing's work is within bounds, and the next has to be paid too.
+/// The work of a drawing (`paint::canvas`) that a step of the script's fuel pays for (docs/interfaces.md, "A fuel step is charged").
+const WORK_PER_STEP: u64 = 1;
+
+/// The most work that the task's fuel still pays for.
+fn work_left(agent: &Agent<Window>) -> u64 {
+    agent.fuel.saturating_mul(WORK_PER_STEP)
+}
+
+/// Pays for the work that a drawing took. One that would have taken more than there was fuel for, and drew nothing, ends the task.
 #[unconfined]
-fn pay(agent: &mut Agent<Window>, cost: u64) -> Completion<()> {
-    agent.charge_text(cost)
+fn pay(agent: &mut Agent<Window>, work: Result<u64, Spent>) -> Completion<()> {
+    match work {
+        Ok(work) => agent.charge(work / WORK_PER_STEP),
+        Err(Spent) => agent.charge(u64::MAX),
+    }
 }
 
 /// The operations of the context.
@@ -1441,25 +1448,27 @@ fn operate(agent: &mut Agent<Window>, id: u32, element: NodeId, arguments: &[Val
         CANVAS_RENDERING_CONTEXT_2D_RESET_TRANSFORM => turn(agent, element, IDENTITY),
         CANVAS_RENDERING_CONTEXT_2D_FILL | CANVAS_RENDERING_CONTEXT_2D_CLIP => {
             let even_odd = is_even_odd(agent, first, budget)?;
-            let mut cost: u64 = 0;
+            let most = work_left(agent);
+            let mut work: Result<u64, Spent> = Ok(0);
             if let Some(canvas) = agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
                 if id == CANVAS_RENDERING_CONTEXT_2D_FILL {
-                    cost = canvas.fill(even_odd);
+                    work = canvas.fill(even_odd, most);
                 } else {
-                    cost = canvas.clip(even_odd);
+                    work = canvas.clip(even_odd, most);
                     if canvas.clip_bytes() > MAX_BYTES {
                         return Err(agent.host.pass(b"A canvas's clips are more than 64 MiB"));
                     }
                 }
             }
-            pay(agent, cost)?;
+            pay(agent, work)?;
         }
         CANVAS_RENDERING_CONTEXT_2D_STROKE => {
-            let cost = match agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
-                Some(canvas) => canvas.stroke(),
-                None => 0,
+            let most = work_left(agent);
+            let work = match agent.host.canvases.drawn.get_mut(&element).and_then(|drawn| drawn.canvas.as_mut()) {
+                Some(canvas) => canvas.stroke(most),
+                None => Ok(0),
             };
-            pay(agent, cost)?;
+            pay(agent, work)?;
         }
         _ => {
             let Some(drawn) = agent.host.canvases.drawn.get_mut(&element) else { return Err(Abrupt::Defect) };

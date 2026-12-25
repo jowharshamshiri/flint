@@ -203,6 +203,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |
 | `squiggle` | can | Apache-2.0 |
+| `scrawl` | can | Apache-2.0 |
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `slither` | can | Apache-2.0 |

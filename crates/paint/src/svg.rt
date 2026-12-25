@@ -1,16 +1,14 @@
-//! Painting an SVG scene (SVG 2 §9, §13; docs/specification.md F11): each shape's outline, flattened to polylines in
-//! user units, filled by its fill rule and stroked by its stroke's width, joins, caps and dashes, mapped through
-//! its viewports and transforms into the outer `svg` element's content box.
+//! Painting an SVG scene (SVG 2 §9, §13; docs/specification.md F11): each shape's outline, in user units, filled by its
+//! fill rule and stroked by its stroke's width, joins, caps and dashes, mapped through its viewports and transforms into
+//! the outer `svg` element's content box. The can scrawl draws outlines and strokes ([cans.md](../../../docs/cans.md)).
 //!
-//! Geometry is fixed point with 32 fraction bits (`css::space::ONE`) in user units until it is mapped to layout
-//! units (1/64 px) for a path fill.
+//! Lengths and transforms are fixed point with 32 fraction bits (`css::space::ONE`), the transforms to layout units
+//! (1/64 px); outlines are the can's, in doubles.
 
-use crate::color::{self, Rgba};
+use crate::color;
 use crate::display::{self, DisplayList};
-use crate::path::{self, Path, Rule};
-use crate::shade::{Gradient, Image, Shader, Shape, Source, Stop, Tile};
-use crate::stroke::{self, Poly, Stroke};
-use crate::surface::Surface;
+use crate::shade::{Shader, Shading, Source, Tile, Varies};
+use crate::shapes;
 use css::color::Color;
 use css::space::{self, ONE};
 use css::svg::{affine, multiply, Affine, IDENTITY};
@@ -18,7 +16,8 @@ use layout::geom::{self, Rect};
 use layout::matrix::{self, Matrix, Reference};
 use layout::svg::{self, Element, Geometry, Item, Length, Paint, Painting, Scene, Target};
 use nest::node::NodeId;
-use squiggle::{Fit, Point as At, Step, Steps, ViewBox};
+use scrawl::{Cap, Gradient, Join, Path, Picture, Pixel, Rule, Spread, Stroke};
+use squiggle::{Fit, Matrix as Map, Point as At, Step, Steps, ViewBox};
 use std::vec::Vec;
 
 /// The most viewports and transforms open at once.
@@ -119,7 +118,7 @@ pub fn reference_box(scene: &Scene, content: &Rect, node: NodeId, reference: Ref
     };
     let Some(with_stroke) = by_content(reference) else { return Some([0, 0, around.width, around.height]) };
     let first = if e.transformed { e.first.saturating_add(1) } else { e.first };
-    Some(rectangle(extent(&scene.items, &places, first, e.end, stroke::scale_of(&around.ctm), with_stroke)))
+    Some(rectangle(extent(&scene.items, &places, first, e.end, scale_of(&around.ctm), with_stroke)))
 }
 
 /// Whether the reference box that `reference` names is of an element's own content, with its strokes or without: an SVG
@@ -205,7 +204,7 @@ fn places(items: &[Item], base: Viewport) -> Vec<Place> {
         let Some(Item::PushTransform(t)) = items.get(i) else { continue };
         let Some(with_stroke) = by_content(t.reference) else { continue };
         let scale = match out.get(i) {
-            Some(place) => stroke::scale_of(&place.around.ctm),
+            Some(place) => scale_of(&place.around.ctm),
             None => 0,
         };
         let of = rectangle(extent(items, &out, i.saturating_add(1), items.len(), scale, with_stroke));
@@ -248,36 +247,42 @@ fn extent(items: &[Item], places: &[Place], first: usize, end: usize, scale: i64
 /// `found` made to take in a shape in viewport `v`, through `to`; and its stroke, measured at `scale` layout units to a unit,
 /// unless that is 0. Dashes do not change a stroke's bounding box (SVG 2 §8.10).
 fn with_shape(found: Option<Extent>, g: &Geometry, p: &Painting, v: &Viewport, to: &Affine, scale: i64) -> Option<Extent> {
-    let polys = outline(g, v, stroke::scale_of(&v.ctm));
+    let path = outline(g, v);
     let mut b = found;
-    if polys.len() == 0 {
+    if path.steps().is_empty() {
         for &q in corners(g, v).iter() {
             b = reach(b, through(to, q));
         }
         return b;
     }
-    for poly in polys.iter() {
-        for &q in poly.points.iter() {
-            b = reach(b, through(to, q));
-        }
-    }
+    let onto = shapes::matrix_from(to);
+    b = joined(b, bounds(&path.mapped(&onto)));
     let width = resolve(&p.stroke_width, v.width, v.height);
-    if !p.stroked || width <= 0 || scale == 0 {
+    if !p.stroked || width <= 0 || scale <= 0 {
         return b;
     }
-    let onto = multiply(&[scale, 0, 0, scale, 0, 0], to);
-    let path = if p.non_scaling {
-        // The stroke is in the host coordinate space, and its box in the user space of `to`.
+    // The stroke is drawn as large as it is on the page, and its box brought back.
+    let stroke = pen(p, width);
+    let (outline, back) = if p.non_scaling {
+        // It is in the host coordinate space, and its box in the user space of `to`.
         let Some(back) = invert(&v.ctm) else { return b };
-        stroked(&host(&polys, &v.ctm), p, width, &multiply(&onto, &multiply(&back, &HOST)))
+        (path.mapped(&shapes::to_pixels(&v.ctm)).stroked(&stroke, &Map::identity()), Map::scale(64.0, 64.0).then(&shapes::matrix_from(&back)).then(&onto))
     } else {
-        stroked(&polys, p, width, &onto)
+        let (large, small) = (space::to_real(scale), shapes::quotient(ONE, scale));
+        (path.stroked(&stroke, &onto.then(&Map::scale(large, large)).then(&Map::scale(0.015625, 0.015625))), Map::scale(64.0, 64.0).then(&Map::scale(small, small)))
     };
-    if let Some([x0, y0, x1, y1]) = path.extent() {
-        let units = |fine: i64| -> i64 { space::div(fine.saturating_mul(ONE / path::PER_UNIT), scale) };
-        b = reach(reach(b, (units(x0), units(y0))), (units(x1), units(y1)));
+    match outline {
+        Ok(outline) => joined(b, bounds(&outline.mapped(&back))),
+        Err(_) => b,
     }
-    b
+}
+
+/// The box around two.
+fn joined(a: Option<Extent>, b: Option<Extent>) -> Option<Extent> {
+    match b {
+        Some((x0, y0, x1, y1)) => reach(reach(a, (x0, y0)), (x1, y1)),
+        None => a,
+    }
 }
 
 /// The corners of a shape that has no area to outline, which has a bounding box still (SVG 2 §8.10): a rectangle, circle or
@@ -357,8 +362,8 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
                 let axis_aligned = top.ctm[1] == 0 && top.ctm[2] == 0;
                 let clipped = *clip && axis_aligned;
                 if clipped {
-                    let a = stroke::apply(&top.ctm, (px, py));
-                    let b = stroke::apply(&top.ctm, (px.saturating_add(pw), py.saturating_add(ph)));
+                    let a = apply(&top.ctm, (px, py));
+                    let b = apply(&top.ctm, (px.saturating_add(pw), py.saturating_add(ph)));
                     let r = Rect { x0: geom::min(a.x, b.x), y0: geom::min(a.y, b.y), x1: geom::max(a.x, b.x), y1: geom::max(a.y, b.y) };
                     list.push_clip(r);
                 }
@@ -423,7 +428,7 @@ fn draw(list: &mut DisplayList, scene: &Scene, items: &[Item], base: Viewport, c
 
 /// A paint's color at an opacity (fixed point), with `currentcolor` as `current`; None for none, or a paint
 /// server with no fallback (paint servers draw their fallback here).
-fn paint_color(p: &Paint, opacity: i64, current: &Color) -> Option<Rgba> {
+fn paint_color(p: &Paint, opacity: i64, current: &Color) -> Option<Pixel> {
     let c = match p {
         Paint::None | Paint::Server(_) | Paint::Pattern(_) => return None,
         Paint::Color(c) => c,
@@ -435,53 +440,63 @@ fn paint_color(p: &Paint, opacity: i64, current: &Color) -> Option<Rgba> {
     let rgba = color::of_css(c, current)?;
     let o = space::mul(opacity.max(0).min(ONE), 255 * ONE).saturating_add(ONE / 2) / ONE;
     let k = if o < 0 { 0 } else if o > 255 { 255 } else { o as u8 };
-    Some(rgba.scale(k))
+    Some(rgba.scaled(k))
 }
 
 fn shape(list: &mut DisplayList, scene: &Scene, g: &Geometry, p: &Painting, v: &Viewport, patterns: usize) {
-    let detail = stroke::scale_of(&v.ctm);
-    let polys = outline(g, v, detail);
-    if polys.len() == 0 {
+    let path = outline(g, v);
+    if path.steps().is_empty() {
         return;
     }
-    if let Some(b) = brush(scene, &p.fill, p.fill_opacity, &p.color, &polys, v, patterns) {
-        paint_with(list, interior(&polys, v), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, b);
+    if let Some(b) = brush(scene, &p.fill, p.fill_opacity, &p.color, &path, v, patterns) {
+        paint_with(list, path.mapped(&shapes::to_pixels(&v.ctm)), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, b);
     }
-    if let Some(b) = brush(scene, &p.stroke, p.stroke_opacity, &p.color, &polys, v, patterns) {
-        if let Some(path) = perimeter(&polys, p, v) {
-            paint_with(list, path, Rule::NonZero, b);
+    if let Some(b) = brush(scene, &p.stroke, p.stroke_opacity, &p.color, &path, v, patterns) {
+        if let Some(edge) = perimeter(&path, p, v) {
+            paint_with(list, edge, Rule::NonZero, b);
         }
     }
 }
 
-/// The interior of the shape of outline `polys` in viewport `v`: a fill closes every subpath.
-fn interior(polys: &[Poly], v: &Viewport) -> Path {
-    let mut path = Path::new();
-    for poly in polys.iter() {
-        stroke::add(&mut path, &v.ctm, &poly.points);
-    }
-    path
+/// The pen of a stroke `width` wide in the style of `p`, without its dashes.
+fn pen(p: &Painting, width: i64) -> Stroke {
+    let cap = match p.cap {
+        1 => Cap::Round,
+        2 => Cap::Square,
+        _ => Cap::Butt,
+    };
+    let join = match p.join {
+        1 => Join::Round,
+        2 => Join::Bevel,
+        _ => Join::Miter,
+    };
+    Stroke::new(space::to_real(width)).cap(cap).join(join).miter_limit(space::to_real(p.miter_limit))
 }
 
-/// The stroke of the shape of outline `polys` in viewport `v`, with its dashes; None for one without a width.
-fn perimeter(polys: &Vec<Poly>, p: &Painting, v: &Viewport) -> Option<Path> {
+/// The stroke of the shape of outline `path` in viewport `v`, on the page, with its dashes; None for one without a width, or with more lines than
+/// the can draws.
+fn perimeter(path: &Path, p: &Painting, v: &Viewport) -> Option<Path> {
     let width = resolve(&p.stroke_width, v.width, v.height);
     if width <= 0 {
         return None;
     }
-    let mut lengths: Vec<i64> = Vec::new();
+    let mut lengths: Vec<f64> = Vec::new();
     for l in p.dashes.iter() {
-        lengths.push(resolve(l, v.width, v.height));
+        lengths.push(space::to_real(resolve(l, v.width, v.height)));
     }
-    // A non-scaling stroke (SVG 2 §13.4.7) is drawn in the host coordinate space, CSS px: the outline is
-    // mapped there first, and its width and dashes are in px.
-    let (shapes, m) = if p.non_scaling { (host(polys, &v.ctm), HOST) } else { (polys.clone(), v.ctm) };
-    let dashed = stroke::dashes(&shapes, &lengths, resolve(&p.dash_offset, v.width, v.height), false);
-    let pieces = match &dashed {
-        Some(d) => d,
-        None => &shapes,
+    let stroke = pen(p, width);
+    // SVG cuts each dash by itself (SVG 2 §13.5.7), and the can joins the two where a closed subpath begins: an open one that goes back there
+    // has the same dashes, each with its ends. A pattern that leaves nothing out is none, and the subpath stays closed.
+    let is_dashed = lengths.iter().any(|&l| l > 0.0) && !lengths.iter().any(|&l| l < 0.0);
+    let (path, stroke) = if is_dashed {
+        (shapes::opened(path), stroke.dashes(&lengths, space::to_real(resolve(&p.dash_offset, v.width, v.height))))
+    } else {
+        (path.clone(), stroke)
     };
-    Some(stroked(pieces, p, width, &m))
+    let page = shapes::to_pixels(&v.ctm);
+    // A non-scaling stroke (SVG 2 §13.4.7) is drawn in the host coordinate space, CSS px: the outline is mapped there first, and its width and
+    // dashes are in px.
+    if p.non_scaling { path.mapped(&page).stroked(&stroke, &Map::identity()).ok() } else { path.stroked(&stroke, &page).ok() }
 }
 
 /// Adds where a pointer hits a shape in viewport `v`: over its fill and over its stroke, as `target` says.
@@ -489,16 +504,16 @@ fn hit_shape(list: &mut DisplayList, g: &Geometry, p: &Painting, target: &Target
     if !target.fill && !target.stroke {
         return;
     }
-    let polys = outline(g, v, stroke::scale_of(&v.ctm));
-    if polys.len() == 0 {
+    let path = outline(g, v);
+    if path.steps().is_empty() {
         return;
     }
     if target.fill {
-        list.hit_path(interior(&polys, v), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, target.node);
+        list.hit_path(path.mapped(&shapes::to_pixels(&v.ctm)), if p.even_odd { Rule::EvenOdd } else { Rule::NonZero }, target.node);
     }
     if target.stroke {
-        if let Some(path) = perimeter(&polys, p, v) {
-            list.hit_path(path, Rule::NonZero, target.node);
+        if let Some(edge) = perimeter(&path, p, v) {
+            list.hit_path(edge, Rule::NonZero, target.node);
         }
     }
 }
@@ -532,14 +547,20 @@ fn bounds_of(scene: &Scene, places: &[Place], base: Viewport, e: &Element) -> (O
         None => Place { around: base, map: IDENTITY },
     };
     let (first, ctm) = if e.transformed { (e.first.saturating_add(1), multiply(&place.around.ctm, &place.map)) } else { (e.first, place.around.ctm) };
-    (extent(&scene.items, places, first, e.end, stroke::scale_of(&place.around.ctm), false), ctm)
+    (extent(&scene.items, places, first, e.end, scale_of(&place.around.ctm), false), ctm)
 }
 
 /// Adds the bounding box of element `e` of `scene`, whose items are at `places`, as where a pointer hits it.
 fn hit_bounds(list: &mut DisplayList, scene: &Scene, places: &[Place], base: Viewport, e: &Element) {
     if let (Some((x0, y0, x1, y1)), ctm) = bounds_of(scene, places, base, e) {
+        let real = |x: i64, y: i64| At::new(space::to_real(x), space::to_real(y));
         let mut path = Path::new();
-        stroke::add(&mut path, &ctm, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        path.move_to(real(x0, y0));
+        path.line_to(real(x1, y0));
+        path.line_to(real(x1, y1));
+        path.line_to(real(x0, y1));
+        path.close();
+        let path = path.mapped(&shapes::to_pixels(&ctm));
         list.hit_path(path, Rule::NonZero, e.node);
     }
 }
@@ -553,30 +574,19 @@ pub fn page_box(scene: &Scene, content: &Rect, node: NodeId) -> Option<Rect> {
     let places = places(&scene.items, base);
     let (found, ctm) = bounds_of(scene, &places, base, e);
     let (x0, y0, x1, y1) = found.unwrap_or((0, 0, 0, 0));
-    let first = stroke::apply(&ctm, (x0, y0));
+    let first = apply(&ctm, (x0, y0));
     let mut out = Rect { x0: first.x, y0: first.y, x1: first.x, y1: first.y };
     for corner in [(x1, y0), (x1, y1), (x0, y1)] {
-        let p = stroke::apply(&ctm, corner);
+        let p = apply(&ctm, corner);
         out = Rect { x0: geom::min(out.x0, p.x), y0: geom::min(out.y0, p.y), x1: geom::max(out.x1, p.x), y1: geom::max(out.y1, p.y) };
     }
     Some(out)
 }
 
-/// The stroke of `pieces`, `width` wide and in the style of `p`, through `m`.
-fn stroked(pieces: &[Poly], p: &Painting, width: i64, m: &Affine) -> Path {
-    let mut path = Path::new();
-    let fine = stroke::scale_of(m);
-    let style = Stroke { width, cap: p.cap, join: p.join, miter_limit: p.miter_limit };
-    for poly in pieces.iter() {
-        stroke::stroke(&mut path, poly, &style, m, fine);
-    }
-    path
-}
-
 /// What a fill or stroke paints with: a color, or a gradient or pattern over the shape (SVG 2 §13.2).
 #[derive(Clone, Drop)]
 enum Brush {
-    Solid(Rgba),
+    Solid(Pixel),
     Shaded(Gradient),
     Tiled(Tiled),
 }
@@ -584,7 +594,7 @@ enum Brush {
 /// A pattern's tile, drawn at the device's resolution, and where it repeats.
 #[derive(Clone, Drop)]
 struct Tiled {
-    image: Image,
+    image: Picture,
     /// The tile's rectangle in the pattern's space, in layout units.
     tile: Tile,
     /// The map from the pattern's space to the page.
@@ -595,11 +605,11 @@ struct Tiled {
 /// The longest side of a pattern's tile, in device pixels; a larger one is drawn coarser.
 const MAX_TILE: i64 = 4096;
 
-/// Pattern `n` of `scene` as a brush for the shape of outline `polys` (SVG 2 §14.4): one tile of its content drawn at
+/// Pattern `n` of `scene` as a brush for the shape of outline `path` (SVG 2 §14.4): one tile of its content drawn at
 /// the size it has on the device; None for a tile or a bounding box with no area, which paints nothing.
-fn pattern(scene: &Scene, n: usize, opacity: i64, polys: &[Poly], v: &Viewport) -> Option<Brush> {
+fn pattern(scene: &Scene, n: usize, opacity: i64, path: &Path, v: &Viewport) -> Option<Brush> {
     let p = scene.patterns.get(n)?;
-    let (bx0, by0, bx1, by1) = bounds(polys)?;
+    let (bx0, by0, bx1, by1) = bounds(path)?;
     let (bw, bh) = (bx1.saturating_sub(bx0), by1.saturating_sub(by0));
     if (!p.user_space || p.content_in_box && p.view_box.is_none()) && (bw <= 0 || bh <= 0) {
         return None;
@@ -644,14 +654,10 @@ fn pattern(scene: &Scene, n: usize, opacity: i64, polys: &[Poly], v: &Viewport) 
     let mut list = DisplayList::new();
     let whole = Rect { x0: 0, y0: 0, x1: geom::clamp(tw.saturating_mul(64)), y1: geom::clamp(th.saturating_mul(64)) };
     draw(&mut list, scene, &p.items, base, &whole, n, false);
-    let mut surface = match Surface::new(tw as usize, th as usize) {
-        Ok(s) => s,
-        Err(_) => return None,
-    };
-    if display::render(&list, &mut surface, 0, 0).is_err() {
+    let Ok(mut image) = shapes::picture(tw as usize, th as usize) else { return None };
+    if display::render(&list, &mut image, 0, 0).is_err() {
         return None;
     }
-    let image = Image { width: tw as usize, height: th as usize, data: surface.data().to_vec() };
     let units = |a: i64| -> i64 { space::mul(a, 64 * ONE).saturating_add(ONE / 2) / ONE };
     let tile = Tile { x: units(x), y: units(y), width: units(w).max(1), height: units(h).max(1), step_x: units(w).max(1), step_y: units(h).max(1), repeat_x: true, repeat_y: true };
     // The map takes layout units of the pattern's space: 64 to a user unit.
@@ -673,7 +679,7 @@ fn paint_with(list: &mut DisplayList, path: Path, rule: Rule, b: Brush) {
                 Some(m) => m,
                 None => return,
             };
-            let bounds = path.bounds();
+            let Some(bounds) = shapes::bounds(&path) else { return };
             let layered = t.alpha < 255;
             if layered {
                 list.push_layer(t.alpha, bounds);
@@ -681,53 +687,30 @@ fn paint_with(list: &mut DisplayList, path: Path, rule: Rule, b: Brush) {
             let image = list.images.len();
             list.images.push(t.image);
             list.push_transform(t.to_page);
-            list.fill(path.transformed(&inverse), rule, Shader { source: Source::Image { image, flip: false }, tile: t.tile, crop: None });
+            list.fill(path.mapped(&shapes::matrix_of(&inverse)), rule, Shader { source: Source::Image { image, flip: false }, tile: t.tile, crop: None });
             list.pop_transform();
             if layered {
                 list.pop_layer();
             }
         }
         Brush::Shaded(g) => {
-            let r = path.bounds();
+            let Some(r) = shapes::bounds(&path) else { return };
             let (x, y) = (geom::wide(r.x0).saturating_sub(64), geom::wide(r.y0).saturating_sub(64));
             let (w, h) = (geom::wide(r.x1).saturating_sub(x).saturating_add(64), geom::wide(r.y1).saturating_sub(y).saturating_add(64));
-            // The gradient's map takes the tile's coordinates: its origin is put back first.
-            let g = at_origin(g, x, y);
+            // A shader's gradient is in pixels from its tile's top left.
+            let gradient = g.mapped(&Map::translate(shapes::px_wide(0i64.saturating_sub(x)), shapes::px_wide(0i64.saturating_sub(y))));
             let tile = Tile { x, y, width: w, height: h, step_x: w, step_y: h, repeat_x: false, repeat_y: false };
-            list.fill(path, rule, Shader { source: Source::Gradient(g), tile, crop: None });
+            list.fill(path, rule, Shader { source: Source::Gradient(Shading { gradient, varies: Varies::Both }), tile, crop: None });
         }
     }
 }
 
-/// `g` with its map from layout units taking coordinates relative to `(x, y)`.
-fn at_origin(g: Gradient, x: i64, y: i64) -> Gradient {
-    let shape = match g.shape {
-        Shape::SvgLinear { inverse, x1, y1, x2, y2 } => Shape::SvgLinear { inverse: moved(&inverse, x, y), x1, y1, x2, y2 },
-        Shape::SvgRadial { inverse, cx, cy, r, fx, fy } => Shape::SvgRadial { inverse: moved(&inverse, x, y), cx, cy, r, fx, fy },
-        other => other,
-    };
-    Gradient { shape, stops: g.stops, repeating: g.repeating, reflect: g.reflect }
-}
-
-/// A map from layout units made to take coordinates relative to `(x, y)`.
-fn moved(m: &[i64; 6], x: i64, y: i64) -> [i64; 6] {
-    let (fx, fy) = (x.saturating_mul(ONE), y.saturating_mul(ONE));
-    [
-        m[0],
-        m[1],
-        m[2],
-        m[3],
-        m[4].saturating_add(space::mul(m[0], fx)).saturating_add(space::mul(m[2], fy)),
-        m[5].saturating_add(space::mul(m[1], fx)).saturating_add(space::mul(m[3], fy)),
-    ]
-}
-
-/// A fill or stroke of opacity `opacity` as a brush for the shape of outline `polys`: a color, the fallback of a URL
+/// A fill or stroke of opacity `opacity` as a brush for the shape of outline `path`: a color, the fallback of a URL
 /// that names no gradient, or the gradient (nothing for one without stops, or on a bounding box with no area).
-fn brush(scene: &Scene, p: &Paint, opacity: i64, current: &Color, polys: &[Poly], v: &Viewport, patterns: usize) -> Option<Brush> {
+fn brush(scene: &Scene, p: &Paint, opacity: i64, current: &Color, path: &Path, v: &Viewport, patterns: usize) -> Option<Brush> {
     match p {
-        Paint::Pattern(n) => if *n < patterns { pattern(scene, *n, opacity, polys, v) } else { None },
-        Paint::Server(s) => server(s, opacity, polys, v),
+        Paint::Pattern(n) => if *n < patterns { pattern(scene, *n, opacity, path, v) } else { None },
+        Paint::Server(s) => server(s, opacity, path, v),
         _ => match paint_color(p, opacity, current) {
             Some(c) => Some(Brush::Solid(c)),
             None => None,
@@ -738,27 +721,28 @@ fn brush(scene: &Scene, p: &Paint, opacity: i64, current: &Color, polys: &[Poly]
 /// A gradient paint server as a brush (SVG 2 §14): its stops at their offsets, padded to 0 and 1 by the first and
 /// last so that a spread repeats the whole vector, in a space mapped onto the shape by its bounding box (unless in
 /// user space), the gradient transform and the current transform.
-fn server(s: &svg::Server, opacity: i64, polys: &[Poly], v: &Viewport) -> Option<Brush> {
-    let mut stops: Vec<Stop> = Vec::new();
+fn server(s: &svg::Server, opacity: i64, path: &Path, v: &Viewport) -> Option<Brush> {
+    let mut stops: Vec<(f64, coral::Color)> = Vec::new();
+    let opacity = space::to_real(opacity.max(0).min(ONE));
     for st in s.stops.iter() {
-        let base = color::of_css(&st.color, &st.color)?;
-        let alpha = space::mul(st.opacity, opacity.max(0).min(ONE));
-        let k = space::mul(alpha, 255 * ONE).saturating_add(ONE / 2) / ONE;
-        let c = base.scale(if k < 0 { 0 } else if k > 255 { 255 } else { k as u8 });
+        let color = st.color.resolve(&st.color);
+        // One whose color is not known yet paints nothing.
+        let [_, _, _, own] = color.to_rgb8()?;
+        let color = color.value.with_alpha(shapes::product(shapes::product(shapes::quotient(own as i64, 255), space::to_real(st.opacity)), opacity));
         if stops.len() == 0 && st.offset > 0 {
-            stops.push(Stop { at: 0, color: c, curve: None });
+            stops.push((0.0, color));
         }
-        stops.push(Stop { at: st.offset, color: c, curve: None });
+        stops.push((space::to_real(st.offset), color));
     }
-    let last = *stops.last()?;
-    if stops.len() == 1 || last.at < ONE {
-        stops.push(Stop { at: ONE, color: last.color, curve: None });
+    let (at, last) = *stops.last()?;
+    if stops.len() == 1 || at < 1.0 {
+        stops.push((1.0, last));
     }
     // The space the gradient's lengths are in: the bounding box, or the user space.
     let (to_user, w, h) = if s.user_space {
         (IDENTITY, v.width, v.height)
     } else {
-        let (bx0, by0, bx1, by1) = bounds(polys)?;
+        let (bx0, by0, bx1, by1) = bounds(path)?;
         let (bw, bh) = (bx1.saturating_sub(bx0), by1.saturating_sub(by0));
         if bw <= 0 || bh <= 0 {
             return None;
@@ -766,13 +750,15 @@ fn server(s: &svg::Server, opacity: i64, polys: &[Poly], v: &Viewport) -> Option
         ([bw, 0, 0, bh, bx0, by0], ONE, ONE)
     };
     let to_page = multiply(&v.ctm, &multiply(&s.transform, &to_user));
-    let inverse = invert(&to_page)?;
+    // One that flattens the plane leaves nothing of the gradient.
+    invert(&to_page)?;
     let c: [i64; 5] = [resolve(&s.coords[0], w, h), resolve(&s.coords[1], w, h), resolve(&s.coords[2], w, h), resolve(&s.coords[3], w, h), resolve(&s.coords[4], w, h)];
-    let shape = if s.radial {
+    let real = |x: i64, y: i64| At::new(space::to_real(x), space::to_real(y));
+    let gradient = if s.radial {
         let (cx, cy, r) = (c[0], c[1], c[2]);
         if r <= 0 {
             // A radius of zero paints the last stop's color (SVG 2 §14.3.2).
-            return Some(Brush::Solid(last.color));
+            return Some(Brush::Solid(Pixel::of(last)));
         }
         // A focal point on or outside the circle moves onto it, just inside (SVG 1.1 §13.2.3).
         let (mut fx, mut fy) = (c[3], c[4]);
@@ -783,22 +769,26 @@ fn server(s: &svg::Server, opacity: i64, polys: &[Poly], v: &Viewport) -> Option
             fx = cx.saturating_add(space::mul(ox, space::div(inside, off)));
             fy = cy.saturating_add(space::mul(oy, space::div(inside, off)));
         }
-        Shape::SvgRadial { inverse, cx, cy, r, fx, fy }
+        Gradient::radial(real(cx, cy), space::to_real(r), real(fx, fy))
     } else {
-        Shape::SvgLinear { inverse, x1: c[0], y1: c[1], x2: c[2], y2: c[3] }
+        Gradient::linear(real(c[0], c[1]), real(c[2], c[3]))
     };
-    Some(Brush::Shaded(Gradient { shape, stops, repeating: s.spread != 0, reflect: s.spread == 1 }))
+    let mut gradient = gradient.spread(match s.spread {
+        0 => Spread::Pad,
+        1 => Spread::Reflect,
+        _ => Spread::Repeat,
+    });
+    for &(at, color) in stops.iter() {
+        gradient = gradient.stop(at, color);
+    }
+    Some(Brush::Shaded(gradient.mapped(&shapes::to_pixels(&to_page))))
 }
 
-/// The bounding box of outlines in user units: (x0, y0, x1, y1); None if they have no points.
-fn bounds(polys: &[Poly]) -> Option<Extent> {
-    let mut b: Option<Extent> = None;
-    for poly in polys.iter() {
-        for &(x, y) in poly.points.iter() {
-            b = reach(b, (x, y));
-        }
-    }
-    b
+/// The bounding box of a path, in fixed point: (x0, y0, x1, y1); None if it draws nothing.
+fn bounds(path: &Path) -> Option<Extent> {
+    let (low, high) = path.bounds()?;
+    let at = |v: f64| space::geometry_of_real(v);
+    Some((at(low.x()), at(low.y()), at(high.x()), at(high.y())))
 }
 
 /// `b` made to take in point `p`.
@@ -821,27 +811,28 @@ fn invert(m: &Affine) -> Option<[i64; 6]> {
     Some([a, b, c, d, e, f])
 }
 
-/// The map from fixed-point CSS px to fixed-point layout units, 64 to the px.
-const HOST: Affine = [64 * ONE, 0, 0, 64 * ONE, 0, 0];
-
-/// Polylines in user units mapped through `m` into the host coordinate space, in fixed-point CSS px.
-fn host(polys: &[Poly], m: &Affine) -> Vec<Poly> {
-    let mut out: Vec<Poly> = Vec::new();
-    for poly in polys.iter() {
-        let mut points: Vec<(i64, i64)> = Vec::new();
-        for &p in poly.points.iter() {
-            let (x, y) = through(m, p);
-            points.push((x / 64, y / 64));
-        }
-        out.push(Poly { points, closed: poly.closed });
-    }
-    out
+/// A point through `m`, as layout units, to the nearest: a scale that fixed point holds a little low (0.2) must not
+/// move a point a whole unit.
+fn apply(m: &Affine, p: (i64, i64)) -> geom::Point {
+    let x = space::mul(m[0], p.0).saturating_add(space::mul(m[2], p.1)).saturating_add(m[4]);
+    let y = space::mul(m[1], p.0).saturating_add(space::mul(m[3], p.1)).saturating_add(m[5]);
+    geom::Point { x: geom::clamp(nearest(x)), y: geom::clamp(nearest(y)) }
 }
-
-/// A shape's outline: its subpaths as polylines in user units (SVG 2 §10's equivalent paths).
-fn outline(g: &Geometry, v: &Viewport, detail: i64) -> Vec<Poly> {
+/// A fixed-point value to the nearest whole number, halves up.
+fn nearest(v: i64) -> i64 {
+    v.saturating_add(ONE / 2).div_euclid(ONE)
+}
+/// How many layout units one user unit spans through `m`, at most: for choosing how finely to flatten curves.
+fn scale_of(m: &Affine) -> i64 {
+    let a = m[0].saturating_abs().saturating_add(m[1].saturating_abs());
+    let b = m[2].saturating_abs().saturating_add(m[3].saturating_abs());
+    if a > b { a } else { b }
+}
+/// A shape's outline in user units (SVG 2 §10's equivalent paths); without steps for one that is not drawn.
+fn outline(g: &Geometry, v: &Viewport) -> Path {
     let (w, h) = (v.width, v.height);
-    let mut out: Vec<Poly> = Vec::new();
+    let real = |x: i64, y: i64| At::new(space::to_real(x), space::to_real(y));
+    let mut out = Path::new();
     match g {
         Geometry::Rect { x, y, width, height, rx, ry } => {
             let (x0, y0) = (resolve(x, w, h), resolve(y, w, h));
@@ -850,137 +841,62 @@ fn outline(g: &Geometry, v: &Viewport, detail: i64) -> Vec<Poly> {
                 return out;
             }
             // rx and ry: each auto takes the other; both clamp to half the side (SVG 2 §10.2).
-            let (mut ax, mut ay) = match (rx, ry) {
-                (Some(a), Some(b)) => (resolve(a, w, h), resolve(b, w, h)),
-                (Some(a), None) => (resolve(a, w, h), resolve(a, w, h)),
-                (None, Some(b)) => (resolve(b, w, h), resolve(b, w, h)),
-                (None, None) => (0, 0),
-            };
-            ax = ax.max(0).min(rw / 2);
-            ay = ay.max(0).min(rh / 2);
-            let (x1, y1) = (x0.saturating_add(rw), y0.saturating_add(rh));
-            let mut points: Vec<(i64, i64)> = Vec::new();
+            let (ax, ay) = both(rx, ry, w, h);
+            let (ax, ay) = (ax.max(0).min(rw / 2), ay.max(0).min(rh / 2));
+            let (corner, size) = (real(x0, y0), real(rw, rh));
             if ax == 0 || ay == 0 {
-                points.push((x0, y0));
-                points.push((x1, y0));
-                points.push((x1, y1));
-                points.push((x0, y1));
+                out.rect(corner.x(), corner.y(), size.x(), size.y());
             } else {
-                points.push((x0.saturating_add(ax), y0));
-                points.push((x1.saturating_sub(ax), y0));
-                stroke::arc(&mut points, x1.saturating_sub(ax), y0.saturating_add(ay), ax, ay, 0, 270 * ONE, 90 * ONE, detail);
-                stroke::push_point(&mut points, (x1, y1.saturating_sub(ay)));
-                stroke::arc(&mut points, x1.saturating_sub(ax), y1.saturating_sub(ay), ax, ay, 0, 0, 90 * ONE, detail);
-                stroke::push_point(&mut points, (x0.saturating_add(ax), y1));
-                stroke::arc(&mut points, x0.saturating_add(ax), y1.saturating_sub(ay), ax, ay, 0, 90 * ONE, 90 * ONE, detail);
-                stroke::push_point(&mut points, (x0, y0.saturating_add(ay)));
-                stroke::arc(&mut points, x0.saturating_add(ax), y0.saturating_add(ay), ax, ay, 0, 180 * ONE, 90 * ONE, detail);
+                let radius = real(ax, ay);
+                out.rounded_rect(corner.x(), corner.y(), size.x(), size.y(), [radius, radius, radius, radius]);
             }
-            out.push(Poly { points, closed: true });
         }
         Geometry::Circle { cx, cy, r } => {
-            let rr = resolve(r, w, h);
-            if rr > 0 {
-                out.push(stroke::ellipse(resolve(cx, w, h), resolve(cy, w, h), rr, rr, detail));
+            let r = resolve(r, w, h);
+            if r > 0 {
+                out.ellipse(real(resolve(cx, w, h), resolve(cy, w, h)), real(r, r));
             }
         }
         Geometry::Ellipse { cx, cy, rx, ry } => {
-            let (ax, ay) = match (rx, ry) {
-                (Some(a), Some(b)) => (resolve(a, w, h), resolve(b, w, h)),
-                (Some(a), None) => (resolve(a, w, h), resolve(a, w, h)),
-                (None, Some(b)) => (resolve(b, w, h), resolve(b, w, h)),
-                (None, None) => (0, 0),
-            };
+            let (ax, ay) = both(rx, ry, w, h);
             if ax > 0 && ay > 0 {
-                out.push(stroke::ellipse(resolve(cx, w, h), resolve(cy, w, h), ax, ay, detail));
+                out.ellipse(real(resolve(cx, w, h), resolve(cy, w, h)), real(ax, ay));
             }
         }
         Geometry::Line { x1, y1, x2, y2 } => {
-            let mut points: Vec<(i64, i64)> = Vec::new();
-            points.push((resolve(x1, w, h), resolve(y1, w, h)));
-            points.push((resolve(x2, w, h), resolve(y2, w, h)));
-            out.push(Poly { points, closed: false });
+            out.move_to(real(resolve(x1, w, h), resolve(y1, w, h)));
+            out.line_to(real(resolve(x2, w, h), resolve(y2, w, h)));
         }
         Geometry::Points { points, closed } => {
             if points.len() >= 2 {
-                out.push(Poly { points: points.clone(), closed: *closed });
+                for &(x, y) in points.iter() {
+                    out.line_to(real(x, y));
+                }
+                if *closed {
+                    out.close();
+                }
             }
         }
-        Geometry::Path { d } => {
-            out = path_data(d.as_str(), detail);
-        }
+        Geometry::Path { d } => out = path_data(d.as_str()),
     }
     out
 }
 
-/// A point in fixed point.
-fn fixed(p: At) -> (i64, i64) {
-    (space::geometry_of_real(p.x()), space::geometry_of_real(p.y()))
+/// Two radii, of which each that is auto is the other.
+fn both(rx: &Option<Length>, ry: &Option<Length>, w: i64, h: i64) -> (i64, i64) {
+    match (rx, ry) {
+        (Some(a), Some(b)) => (resolve(a, w, h), resolve(b, w, h)),
+        (Some(r), None) | (None, Some(r)) => (resolve(r, w, h), resolve(r, w, h)),
+        (None, None) => (0, 0),
+    }
 }
 
-/// A path's data (SVG 2 §9.3): its subpaths as polylines. A mistake ends it, and what came before is kept.
-pub(crate) fn path_data(d: &str, detail: i64) -> Vec<Poly> {
-    let mut out: Vec<Poly> = Vec::new();
-    let mut current: Vec<(i64, i64)> = Vec::new();
-    let mut at = (0i64, 0i64);
-    let mut start = (0i64, 0i64);
+/// A path's data (SVG 2 §9.3). A mistake ends it, and what came before is kept.
+pub(crate) fn path_data(d: &str) -> Path {
+    let mut out = Path::new();
     for step in Steps::new(d) {
         let Ok(step) = step else { break };
-        match step {
-            Step::Move(to) => {
-                if current.len() > 0 {
-                    out.push(Poly { points: current.clone(), closed: false });
-                }
-                current = Vec::new();
-                at = fixed(to);
-                start = at;
-                stroke::push_point(&mut current, at);
-            }
-            Step::Line(to) => {
-                at = fixed(to);
-                stroke::push_point(&mut current, at);
-            }
-            Step::Cubic(first, second, to) => {
-                let end = fixed(to);
-                stroke::cubic(&mut current, at, fixed(first), fixed(second), end, detail);
-                at = end;
-            }
-            Step::Quad(control, to) => {
-                let (q, end) = (fixed(control), fixed(to));
-                // A quadratic as the cubic of control points a third and two thirds along.
-                let toward = |a: i64, b: i64| a.saturating_add(space::mul(b.saturating_sub(a), space::ratio(2, 3)));
-                let first = (toward(at.0, q.0), toward(at.1, q.1));
-                let second = (toward(end.0, q.0), toward(end.1, q.1));
-                stroke::cubic(&mut current, at, first, second, end, detail);
-                at = end;
-            }
-            Step::Arc(arc) => {
-                let (radii, end) = (fixed(arc.radii()), fixed(arc.to()));
-                stroke::arc_to(&mut current, at, radii.0, radii.1, space::geometry_of_real(arc.rotation()), arc.is_large(), arc.is_sweep(), end, detail);
-                at = end;
-            }
-            Step::Close => {
-                // The subpath closes; the next starts where it started.
-                if current.len() > 0 {
-                    out.push(Poly { points: current.clone(), closed: true });
-                }
-                current = Vec::new();
-                stroke::push_point(&mut current, start);
-                at = start;
-            }
-        }
-    }
-    close_all(out, current)
-}
-
-/// The subpaths so far, with the open one at the end.
-fn close_all(done: Vec<Poly>, current: Vec<(i64, i64)>) -> Vec<Poly> {
-    let mut out = done;
-    if current.len() > 1 {
-        out.push(Poly { points: current, closed: false });
-    } else if current.len() == 1 {
-        // A lone moveto: a zero-length subpath, which only caps draw.
-        out.push(Poly { points: current, closed: false });
+        out.push(&step);
     }
     out
 }

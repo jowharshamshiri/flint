@@ -1,0 +1,344 @@
+//! Shapes in layout units as paths of the can scrawl ([cans.md](../../../docs/cans.md)), whose unit is the pixel; and what else goes between
+//! paint's whole numbers and the can's doubles: places, matrices, boxes and the sizes of pictures. A layout unit is exact in a double.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use css::space::{self, ONE};
+use css::svg::Affine;
+use layout::geom::{self, Pixels, Point, Rect};
+use layout::matrix;
+use scrawl::{MAX_SIDE, Mask, Part, Path, Picture, Rule};
+use squiggle::{Matrix, Point as At, Step};
+use std::vec::Vec;
+
+/// The most pixels a picture of paint's may have: 4096 × 4096, 64 MiB.
+pub const MAX_PIXELS: usize = 16777216;
+
+/// Layout units in fixed point: how many there are in 2^32 of a pixel's parts.
+const UNIT: i64 = 67108864;
+
+/// Fine units in a pixel, and those of `ONE` in a fine unit.
+const FINE: i64 = 16384;
+const PER_FINE: i64 = 262144;
+
+/// Why a picture could not be made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SizeError {
+    /// A side is zero or above `scrawl::MAX_SIDE`.
+    Side { width: usize, height: usize },
+    /// The area is above `MAX_PIXELS`.
+    Area { width: usize, height: usize },
+}
+
+/// A transparent picture of `width × height` pixels, if both sides are between 1 and `scrawl::MAX_SIDE` and the area is at most
+/// `MAX_PIXELS`.
+pub fn picture(width: usize, height: usize) -> Result<Picture, SizeError> {
+    if width.saturating_mul(height) > MAX_PIXELS && width <= MAX_SIDE && height <= MAX_SIDE {
+        return Err(SizeError::Area { width, height });
+    }
+    match Picture::new(width, height) {
+        Ok(p) => Ok(p),
+        Err(_) => Err(SizeError::Side { width, height }),
+    }
+}
+
+/// A length in pixels as a pixel coordinate, at most `scrawl::MAX_SIDE`.
+pub fn side(n: usize) -> i32 {
+    if n > MAX_SIDE { MAX_SIDE as i32 } else { n as i32 }
+}
+
+/// A place on a picture as one of its pixels; None left of it or above.
+pub fn place(x: i32, y: i32) -> Option<(usize, usize)> {
+    if x < 0 || y < 0 { None } else { Some((x as usize, y as usize)) }
+}
+
+/// The whole of a picture as pixels.
+pub fn whole(p: &Picture) -> Pixels {
+    Pixels { x0: 0, y0: 0, x1: side(p.width()), y1: side(p.height()) }
+}
+
+/// The sides of `p` as counts.
+pub fn sides(p: &Pixels) -> (usize, usize) {
+    (geom::max(geom::sub(p.x1, p.x0), 0) as usize, geom::max(geom::sub(p.y1, p.y0), 0) as usize)
+}
+
+/// The part of a picture that `p` shows.
+pub fn part<'a>(picture: &'a mut Picture, p: &Pixels) -> Part<'a> {
+    let (width, height) = sides(p);
+    picture.part(p.x0, p.y0, width, height)
+}
+
+/// Pixels as the can counts places.
+pub fn pixels(v: i32) -> f64 {
+    px_wide(geom::wide(v).saturating_mul(64))
+}
+
+/// How opaque each pixel is, row by row.
+pub fn alphas(picture: &Picture) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(picture.width().saturating_mul(picture.height()));
+    for cell in picture.data().chunks_exact(4) {
+        out.push(cell.get(3).copied().unwrap_or(0));
+    }
+    out
+}
+
+/// Layout units as pixels.
+pub fn px(v: i32) -> f64 {
+    px_wide(geom::wide(v))
+}
+
+pub fn px_wide(v: i64) -> f64 {
+    space::to_real(v.saturating_mul(UNIT))
+}
+
+/// `a / b`, 0 without a `b`.
+pub fn quotient(a: i64, b: i64) -> f64 {
+    if b == 0 {
+        return 0.0;
+    }
+    let (a, b): (MaybeNan<f64>, MaybeNan<f64>) = (a.cast(), b.cast());
+    f64::from_bits((a / b).to_bits())
+}
+
+/// `a · b`.
+pub fn product(a: f64, b: f64) -> f64 {
+    f64::from_bits((MaybeNan::new(a) * MaybeNan::new(b)).to_bits())
+}
+
+/// A point in layout units.
+pub fn at(p: Point) -> At {
+    At::new(px(p.x), px(p.y))
+}
+
+/// Adds a rectangle, clockwise; nothing for an empty one.
+pub fn rect(path: &mut Path, r: &Rect) {
+    if !r.is_empty() {
+        path.rect(px(r.x0), px(r.y0), px(geom::sub(r.x1, r.x0)), px(geom::sub(r.y1, r.y0)));
+    }
+}
+
+/// Adds a closed polygon.
+pub fn polygon(path: &mut Path, points: &[Point]) {
+    let mut first = true;
+    for &p in points.iter() {
+        if first {
+            path.move_to(at(p));
+        } else {
+            path.line_to(at(p));
+        }
+        first = false;
+    }
+    path.close();
+}
+
+/// Adds a rectangle with elliptical corners, clockwise. `radii` are the horizontal and vertical radii of the top-left, top-right,
+/// bottom-right and bottom-left corners. Radii larger than the box (an inner edge's, CSS Backgrounds 3 §5.2) bound a shape that is the box cut
+/// by each corner's curve.
+pub fn rounded_rect(path: &mut Path, r: &Rect, radii: &[(i32, i32); 4]) {
+    if r.is_empty() {
+        return;
+    }
+    let (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
+    let (w, h) = (geom::wide(r.x1).saturating_sub(geom::wide(r.x0)), geom::wide(r.y1).saturating_sub(geom::wide(r.y0)));
+    if geom::wide(tl.0).saturating_add(geom::wide(tr.0)) > w
+        || geom::wide(bl.0).saturating_add(geom::wide(br.0)) > w
+        || geom::wide(tl.1).saturating_add(geom::wide(bl.1)) > h
+        || geom::wide(tr.1).saturating_add(geom::wide(br.1)) > h
+    {
+        cut_rect(path, r, radii);
+        return;
+    }
+    let radius = |of: (i32, i32)| At::new(px(of.0), px(of.1));
+    path.rounded_rect(px(r.x0), px(r.y0), px_wide(w), px_wide(h), [radius(tl), radius(tr), radius(br), radius(bl)]);
+}
+
+/// A point in fine units, 1/16384 px.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fine {
+    x: i64,
+    y: i64,
+}
+
+fn fine(p: Point) -> Fine {
+    Fine { x: geom::wide(p.x).saturating_mul(FINE / 64), y: geom::wide(p.y).saturating_mul(FINE / 64) }
+}
+
+/// The rectangle `r` cut by the curves of its corners' `radii`, which need not fit it: the rectangle clipped to the inner side of each chord of
+/// each curve, taken as lines within 1/1024 px of it. Every corner's piece of the shape is convex, so the chords' lines cut nothing else of it.
+fn cut_rect(path: &mut Path, r: &Rect, radii: &[(i32, i32); 4]) {
+    let mut poly: Vec<Fine> = Vec::new();
+    poly.push(fine(Point { x: r.x0, y: r.y0 }));
+    poly.push(fine(Point { x: r.x1, y: r.y0 }));
+    poly.push(fine(Point { x: r.x1, y: r.y1 }));
+    poly.push(fine(Point { x: r.x0, y: r.y1 }));
+    let (tl, tr, br, bl) = (radii[0], radii[1], radii[2], radii[3]);
+    // Each corner's center, radii and the angle its curve begins at, going clockwise as the rectangle does.
+    let corners: [(i32, i32, (i32, i32), i64); 4] = [
+        (geom::sub(r.x1, tr.0), geom::add(r.y0, tr.1), tr, 270),
+        (geom::sub(r.x1, br.0), geom::sub(r.y1, br.1), br, 0),
+        (geom::add(r.x0, bl.0), geom::sub(r.y1, bl.1), bl, 90),
+        (geom::add(r.x0, tl.0), geom::add(r.y0, tl.1), tl, 180),
+    ];
+    for &(cx, cy, radius, start) in corners.iter() {
+        if radius.0 <= 0 || radius.1 <= 0 {
+            continue;
+        }
+        let (center, reach) = (fine(Point { x: cx, y: cy }), fine(Point { x: radius.0, y: radius.1 }));
+        let on = |degrees: i64| -> Fine {
+            let (s, c) = space::sin_cos(degrees);
+            Fine { x: center.x.saturating_add(space::mul(reach.x, c)), y: center.y.saturating_add(space::mul(reach.y, s)) }
+        };
+        let count = chords(geom::max(radius.0, radius.1));
+        let mut from = on(start.saturating_mul(ONE));
+        for k in 1..count.saturating_add(1) {
+            let to = on(start.saturating_mul(ONE).saturating_add(space::mul(90 * ONE, space::ratio(k, count))));
+            poly = clip_to(&poly, from, to);
+            from = to;
+        }
+    }
+    let real = |v: i64| space::to_real(v.saturating_mul(PER_FINE));
+    let mut first = true;
+    for p in poly.iter() {
+        let to = At::new(real(p.x), real(p.y));
+        if first {
+            path.move_to(to);
+        } else {
+            path.line_to(to);
+        }
+        first = false;
+    }
+    path.close();
+}
+
+/// How many chords a quarter circle of `radius` layout units takes to keep within 1/1024 px of it, at most 1024: one over δ radians strays by
+/// r δ² / 8.
+fn chords(radius: i32) -> i64 {
+    // π / 2 · √(128 r), r in px.
+    let root = space::sqrt(geom::wide(radius).saturating_mul(2).saturating_mul(ONE)) / ONE;
+    root.saturating_mul(2).saturating_add(1).max(4).min(1024)
+}
+
+/// The convex polygon `poly` clipped to the side of the line through `p` and `q` that the clockwise rectangle's
+/// inside is on (Sutherland and Hodgman).
+fn clip_to(poly: &[Fine], p: Fine, q: Fine) -> Vec<Fine> {
+    let mut out: Vec<Fine> = Vec::new();
+    let Some(&last) = poly.last() else { return out };
+    let mut s = last;
+    for &e in poly.iter() {
+        let (ds, de) = (turn(p, q, s), turn(p, q, e));
+        if (ds < 0) != (de < 0) {
+            out.push(crossing(s, e, ds, de));
+        }
+        if de >= 0 {
+            out.push(e);
+        }
+        s = e;
+    }
+    out
+}
+
+/// Which side of the line from `p` to `q` the point `x` is on: positive on the inside of a clockwise turn (y down),
+/// zero on the line.
+fn turn(p: Fine, q: Fine, x: Fine) -> i128 {
+    let (dx, dy) = ((q.x as i128).saturating_sub(p.x as i128), (q.y as i128).saturating_sub(p.y as i128));
+    let (vx, vy) = ((x.x as i128).saturating_sub(p.x as i128), (x.y as i128).saturating_sub(p.y as i128));
+    dx.saturating_mul(vy).saturating_sub(dy.saturating_mul(vx))
+}
+
+/// Where the edge from `s` to `e`, on the sides `ds` and `de` of a line, crosses it, to the nearest fine unit.
+fn crossing(s: Fine, e: Fine, ds: i128, de: i128) -> Fine {
+    let den = ds.saturating_sub(de);
+    Fine { x: toward(s.x, e.x, ds, den), y: toward(s.y, e.y, ds, den) }
+}
+
+/// a + (b − a) · num / den, to the nearest, halves up; a when den is zero.
+fn toward(a: i64, b: i64, num: i128, den: i128) -> i64 {
+    let (num, den) = if den < 0 { (num.saturating_neg(), den.saturating_neg()) } else { (num, den) };
+    let n = (b as i128).saturating_sub(a as i128).saturating_mul(num);
+    if den <= 0 {
+        return a;
+    }
+    narrow((a as i128).saturating_add(n.saturating_add(den / 2).div_euclid(den)))
+}
+
+fn narrow(v: i128) -> i64 {
+    if v > i64::MAX as i128 { i64::MAX } else if v < i64::MIN as i128 { i64::MIN } else { v as i64 }
+}
+
+
+/// A transform of the page, in the can's unit.
+pub fn matrix_of(m: &matrix::Matrix) -> Matrix {
+    let part = |v: i64| space::to_real(v.saturating_mul(ONE / matrix::ONE));
+    let shift = |v: i64| space::to_real(v.saturating_mul(UNIT / matrix::SUB));
+    Matrix::new(part(m.a), part(m.b), part(m.c), part(m.d), shift(m.e), shift(m.f))
+}
+
+/// A transform in fixed point.
+pub fn matrix_from(m: &Affine) -> Matrix {
+    let real = |v: i64| space::to_real(v);
+    Matrix::new(real(m[0]), real(m[1]), real(m[2]), real(m[3]), real(m[4]), real(m[5]))
+}
+
+/// A transform in fixed point to layout units, as one to pixels.
+pub fn to_pixels(m: &Affine) -> Matrix {
+    matrix_from(m).then(&Matrix::scale(0.015625, 0.015625))
+}
+
+/// A path whose closed subpaths are open ones that go back to where they began.
+pub fn opened(path: &Path) -> Path {
+    let mut out = Path::new();
+    let mut start = At::new(0.0, 0.0);
+    for step in path.steps().iter() {
+        match *step {
+            Step::Close => {
+                out.line_to(start);
+                out.move_to(start);
+            }
+            Step::Move(to) => {
+                start = to;
+                out.move_to(to);
+            }
+            _ => out.push(step),
+        }
+    }
+    out
+}
+
+/// The layout units that a path's bounding box lies within; None for a path that draws nothing.
+pub fn bounds(path: &Path) -> Option<Rect> {
+    let (low, high) = path.bounds()?;
+    let down = |v: f64| geom::clamp(space::of_real(v).div_euclid(UNIT));
+    let up = |v: f64| geom::clamp(space::of_real(v).saturating_add(UNIT - 1).div_euclid(UNIT));
+    Some(Rect { x0: down(low.x()), y0: down(low.y()), x1: up(high.x()), y1: up(high.y()) })
+}
+
+/// How much of each pixel of `area` a path covers, row by row; None for an area without pixels. The area may have sides beyond
+/// `scrawl::MAX_SIDE`, so it is worked out in pieces that have not. A path of too many lines covers nothing.
+pub fn coverage(path: &Path, area: &Pixels, rule: Rule) -> Option<Vec<u8>> {
+    let (width, height) = sides(area);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.resize(width.saturating_mul(height), 0);
+    for down in 0..height.div_ceil(MAX_SIDE) {
+        for across in 0..width.div_ceil(MAX_SIDE) {
+            let (left, top) = (across.saturating_mul(MAX_SIDE), down.saturating_mul(MAX_SIDE));
+            let (w, h) = (width.saturating_sub(left).min(MAX_SIDE), height.saturating_sub(top).min(MAX_SIDE));
+            let (x, y) = (geom::wide(area.x0).saturating_add(geom::count(left)), geom::wide(area.y0).saturating_add(geom::count(top)));
+            let Ok(piece) = Mask::new(geom::clamp(x), geom::clamp(y), w, h, path, rule, &Matrix::identity()) else { continue };
+            for (row, shares) in piece.data().chunks_exact(w.max(1)).enumerate() {
+                let start = top.saturating_add(row).saturating_mul(width).saturating_add(left);
+                if let Some(cells) = out.get_mut(start..start.saturating_add(shares.len())) {
+                    cells.copy_from_slice(shares);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The pixels that `r` reaches into.
+pub fn reached(r: &Rect) -> Pixels {
+    Pixels { x0: geom::floor_px(r.x0), y0: geom::floor_px(r.y0), x1: geom::ceil_px(r.x1), y1: geom::ceil_px(r.y1) }
+}
