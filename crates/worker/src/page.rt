@@ -1,5 +1,7 @@
 //! The worker's page: its document's agent, made when the supervisor gives the document, and one step of it at a time.
 
+use automation::console::MAX_ENTRIES;
+use automation::reply::MAX_MESSAGE_BYTES;
 use automation::result;
 use crate::{CODEC_JOBS, CODEC_REPLIES, NETWORK_REPLIES, NETWORK_REQUESTS};
 use copperhead::Headers;
@@ -21,7 +23,8 @@ use webapi::net::Net;
 use policy::origin::{self, Origin};
 use webapi::scripting;
 use webapi::storage::Write;
-use webapi::window::{self, Step, VIEWPORT, Window, step};
+use webapi::view::Unshown;
+use webapi::window::{self, Severity, Step, VIEWPORT, Window, step};
 use wire::errors::Code;
 use wire::pipe::now_ms;
 use wire::text::Text;
@@ -69,6 +72,8 @@ pub struct Page {
     pub until: Option<u64>,
     /// Why the page ended, once it has: a limit that stopped it, or a defect.
     pub ended: Option<Code>,
+    /// What the page that ended had for its session's console, until the supervisor is told.
+    words: Option<Vec<u8>>,
     /// How far the page was scrolled when the supervisor was last told, in layout units.
     told: (i32, i32),
     /// How far the document's entry was scrolled, until the page has loaded and is scrolled there.
@@ -88,6 +93,31 @@ fn code_of(abrupt: Abrupt) -> Code {
         Abrupt::Fuel | Abrupt::Heap => Code::ResourceLimit,
         Abrupt::Throw(_) | Abrupt::Defect => Code::Internal,
     }
+}
+
+fn push_entry(out: &mut Text, severity: Severity, message: &[u8]) {
+    out.raw(if out.bytes.last() == Some(&b'[') { b"{\"severity\":" } else { b",{\"severity\":" });
+    out.string(severity.name());
+    out.raw(b",\"message\":");
+    out.string(message);
+    out.raw(b"}");
+}
+
+/// `{"entries":[...]}`: the last of what the page wrote to its console since this was asked last, as many as the session keeps, and after
+/// them the limit that ended it, if one did.
+pub fn entries(host: &mut Window, limit: Option<&[u8]>) -> Vec<u8> {
+    let (messages, _) = host.take_messages();
+    let most = if limit.is_some() { MAX_ENTRIES - 1 } else { MAX_ENTRIES };
+    let mut out = Text::new();
+    out.raw(b"{\"entries\":[");
+    for message in messages.iter().skip(messages.len().saturating_sub(most)) {
+        push_entry(&mut out, message.severity, result::cut(&webapi::text::utf8(&message.text), MAX_MESSAGE_BYTES));
+    }
+    if let Some(limit) = limit {
+        push_entry(&mut out, Severity::Error, limit);
+    }
+    out.raw(b"]}");
+    out.bytes
 }
 
 /// The agent of a document, before any of its bytes.
@@ -122,7 +152,7 @@ fn agent_of(head: &Head, headers: Headers, given: csp::List, generation: u64, vi
 
 impl Page {
     pub fn new() -> Page {
-        Page { generation: 0, viewport: VIEWPORT, agent: None, items: Vec::new(), evaluating: false, until: None, ended: None, told: (0, 0), place: None }
+        Page { generation: 0, viewport: VIEWPORT, agent: None, items: Vec::new(), evaluating: false, until: None, ended: None, words: None, told: (0, 0), place: None }
     }
 
     /// The request that waits for the page is given up.
@@ -157,12 +187,36 @@ impl Page {
         }
     }
 
+    /// The page goes, in this code: what it had for the console is kept for the supervisor, and `limit` with it unless the page's host
+    /// says which limit it passed.
+    fn leave(&mut self, code: Code, limit: Option<&'static [u8]>) {
+        if let Some(mut agent) = self.agent.take() {
+            let passed = if limit.is_some() { agent.host.passed.or(limit) } else { None };
+            self.words = Some(entries(&mut agent.host, passed));
+        }
+        self.ended = Some(code);
+    }
+
     /// Ends the page.
     pub fn end(&mut self, abrupt: Abrupt) -> Code {
+        let limit: Option<&'static [u8]> = match &abrupt {
+            Abrupt::Fuel => Some(b"Script that a command waits for ran past the page's limit of steps"),
+            Abrupt::Heap => Some(b"The page's JavaScript heap is more than 128 MiB"),
+            Abrupt::Throw(_) | Abrupt::Defect => None,
+        };
         let code = code_of(abrupt);
-        self.agent = None;
-        self.ended = Some(code);
+        self.leave(code, limit);
         code
+    }
+
+    /// Ends the page, which has loaded and cannot be laid out.
+    pub fn end_unshown(&mut self, unshown: Unshown) {
+        match unshown {
+            Unshown::TooLarge => self.leave(Code::ResourceLimit, Some(b"The page has boxes more than 512 levels within one another, an SVG picture's elements more than 256, or too many boxes")),
+            Unshown::LongLine => self.leave(Code::ResourceLimit, Some(b"A line of text from right to left has more than 262144 characters")),
+            Unshown::Fonts => self.leave(Code::ProcessCrash, None),
+            Unshown::Defect => self.leave(Code::Internal, None),
+        }
     }
 
     /// Makes the page of a document by the head of its response: `feed` gives its bytes. The code says why a document is none that the
@@ -204,10 +258,18 @@ impl Page {
         }
     }
 
-    /// What the session is to hear of the page's history since this was asked last, each a request's payload: its entries, how far it
-    /// is scrolled, and the navigation that it asks for (schemas/ipc-v1.json, "Page requests").
+    /// What the session is to hear of the page since this was asked last, each a request's payload: the entries of its history, how far it
+    /// is scrolled, the navigation that it asks for, and, once it has ended, what it had for the console (schemas/ipc-v1.json, "Page
+    /// requests").
     pub fn take_news(&mut self) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
+        if let Some(words) = self.words.take() {
+            let mut news: Vec<u8> = Vec::new();
+            news.extend_from_slice(b"{\"ended\":");
+            news.extend_from_slice(&words);
+            news.push(b'}');
+            out.push(news);
+        }
         let Some(agent) = &mut self.agent else { return out };
         let at = agent.host.page.view.position();
         // How far an entry was scrolled is told before the page leaves it.
@@ -305,8 +367,7 @@ impl Page {
         if !self.is_refused() {
             return false;
         }
-        self.agent = None;
-        self.ended = Some(Code::Unsupported);
+        self.leave(Code::Unsupported, None);
         true
     }
 

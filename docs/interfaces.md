@@ -259,7 +259,7 @@ The page works on a copy of its origin's storage and its host's cookies, and the
 `storageWrite` frame before it answers the request that made them write. The supervisor applies it to the document's own origin,
 so a later document, a request and `exportState` have it. An HttpOnly cookie is in the copy without its value.
 
-What the page tells of its history, or asks of the session, are `request` frames of the worker's, which have no reply and also come
+What the page tells of its history and of its end, or asks of the session, are `request` frames of the worker's, which have no reply and also come
 before the answer to what caused them. One of another origin than the document's, or none of these, ends the worker.
 
 | Payload | Means |
@@ -268,6 +268,7 @@ before the answer to what caused them. One of another origin than the document's
 | `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
 | `{"moved":{"delta":N}}` | the page went to another entry of its document |
 | `{"navigate":{"url","replace","form","post","policy","upgrade"}}`, `form` null or the number of a form's submission, `post` null or its `{"type","body"}`, `policy` the referrer policy, or empty, `upgrade` whether the document upgrades its insecure requests; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
+| `{"ended":{"entries":[{"severity","message"}]}}` | the page has ended, by a limit, a defect, or a document or policy that is not supported: what it wrote to its console since that was asked last, and the limit after it; once, and at most 128 entries |
 
 ### A page's requests and jobs
 
@@ -652,7 +653,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `traversal` | `Traversers`, `create`, `member`: NodeIterator and TreeWalker, whose filters are script (DOM §6) |
 | `urlencoded` | `parse(bytes)`, `serialize(pairs)`, `SearchParams {list, from_string, append, delete, get, get_all, has, set, sort, serialize}`: application/x-www-form-urlencoded and URLSearchParams' list (URL §5, §6.2) |
 | `violations` | `Noted`, `Resource`, `report_first(agent, budget)`: what the page's policies refused, as `securitypolicyviolation` events (CSP §5) |
-| `window` | `Window {page(url, policies, secure) -> Agent<Window>, elapsed, log, take_messages}`, `step(agent) -> Step` (`Again`, `Task(id)`, `Wait(microseconds)`, `Idle`), `report(agent, error, budget)`, which fires an error event at the Window before it writes to the console, `Message {error, text}`, `MAX_MESSAGES` (1000), `MAX_MESSAGE`: the page's Window as the engine's host, a step of its event loop with its microtask checkpoint, and the console that a script's errors reach |
+| `window` | `Window {page(url, policies, secure) -> Agent<Window>, elapsed, log, take_messages, pass}`, `step(agent) -> Step` (`Again`, `Task(id)`, `Wait(microseconds)`, `Idle`), `report(agent, error, budget)`, which fires an error event at the Window before it writes to the console, `Message {error, text}`, `MAX_MESSAGES` (1000), `MAX_MESSAGE`: the page's Window as the engine's host, a step of its event loop with its microtask checkpoint, and the console that a script's errors reach |
 | `xhr` | `Xhr {new, open, set_request_header, set_timeout, set_with_credentials, set_response_type, override_mime_type, final_mime_type, send -> (fetch::Request, events), still_sending, request_body_sent, headers_received, after_headers, body_chunk, end_of_body, request_error, abort, after_abort, get_response_header, get_all_response_headers}`, `State`, `Event`, `Target`, `Progress`, `Failure`, `Thrown`: XMLHttpRequest's state and the events each step fires, in order, with the bindings asking again where a handler may have reopened or aborted it (XHR §3) |
 | `xhr_api` | `Requests`, `member`, `finish`, `time_out`: XMLHttpRequest and its upload object as scripts see them, over the page's fetches; a synchronous one waits on the page's `line`, and without a line is a network error |
 

@@ -77,11 +77,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", "long=" + "s" * 4093)
         if url.path in ("/picture", "/noise"):
             return self.whole(PICTURE if url.path == "/picture" else NOISE)
+        if url.path == "/swollen":
+            return self.swollen()
         if url.path in ("/bytes", "/script", "/module"):
             size = int(url.query.split("&")[0])
             text = b"globalThis.ran = (globalThis.ran || 0) + 1;/*" + b"x" * (size - 47) + b"*/"
             return self.whole(text, zipped=url.path == "/bytes")
-        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300,
+        body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300, "/styled": "<!doctype html>" + STYLED,
+                "/right-to-left": "<!doctype html><p style='display: inline; white-space: pre'>" + "\u05d0" * 1100000,
                 "/boxes": "<!doctype html>" + "<div style='display: table-cell'><span style='display: inline-block'>" * 122 + "x"}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -92,6 +95,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.1)
         self.ended()
         self.wfile.write(body[-1:] if url.path == "/slow" else body)
+
+    def swollen(self):
+        """A document that is over its limit only once its script has run."""
+        self.send_header("Content-Length", str(len(SWOLLEN) + 17 * MIB))
+        self.end_headers()
+        self.ended()
+        try:
+            self.wfile.write(SWOLLEN.encode())
+            self.wfile.flush()
+            time.sleep(0.3)
+            self.wfile.write(b"x" * (17 * MIB))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def whole(self, body, zipped=False):
         self.send_header("Content-Length", str(len(gzip.compress(body)) if zipped else len(body)))
@@ -111,6 +127,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.01)
         with cls.lock:
             cls.most = cls.seen = 0
+
+
+STYLED = "<script>console.log('one'); console.warn('two'); for (let i = 0; i < 101; i++) document.head.append(Object.assign(document.createElement('style'), {textContent: 'p { top: 1px }'}));</script>"
+# Its script runs before the rest comes, which is more than a document may have.
+SWOLLEN = "<!doctype html><script>console.log('one');</script><p>"
 
 
 def errors(flint):
@@ -353,6 +374,109 @@ def canvases(launcher, origin):
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page goes on")
 
 
+SHEETS = "More than 100 style sheets apply to the page"
+
+
+def told(flint):
+    """The console's entries: each its sequence, its generation, its severity and its message."""
+    return [(int(e["sequence"]), int(e["generation"]), e["severity"], e["message"]) for e in flint.ask("console")["entries"]]
+
+
+def last_words(launcher, origin):
+    """What a page logged before a limit ended it, and the limit, stay in the session's console: once, in order, with their numbers. A session
+    that is Failed has no page to ask: the next one's caller finds them."""
+    def next_page(flint):
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict), "the next navigation works")
+
+    with tempfile.TemporaryDirectory() as folder:
+        # As the page loads.
+        flint = Flint(launcher, [origin], folder, 20000)
+        answer = flint.ask("navigate", url=origin + "/styled")
+        check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that a limit ends as it loads is RESOURCE_LIMIT", answer)
+        next_page(flint)
+        first = [(1, 1, "log", "one"), (2, 1, "warn", "two"), (3, 1, "error", SHEETS)]
+        seen = told(flint)
+        check(seen == first and told(flint) == first, "the console has what it logged, and the limit, once", seen)
+        flint.ask("evaluate", source="() => { console.info('three'); }")
+        seen = told(flint)
+        check(seen == first + [(4, 2, "info", "three")], "the next page's follow, in its generation", seen)
+
+        # By a later command: what was given before does not come again.
+        answer = flint.ask("evaluate", source="""() => { console.log('four'); for (let i = 0; i < 101; i++) document.head.append(document.createElement('style'));
+            document.body.offsetWidth; }""")
+        check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a command that a limit ends the page in is RESOURCE_LIMIT", answer)
+        next_page(flint)
+        second = first + [(4, 2, "info", "three"), (5, 2, "log", "four"), (6, 2, "error", SHEETS)]
+        seen = told(flint)
+        check(seen == second and told(flint) == second, "the console has what the page logged up to it, and the limit, once", seen)
+
+        # Between two commands: the `console` that finds the page gone has it all.
+        flint.ask("evaluate", source="() => { console.log('five'); setTimeout(() => { console.log('six'); globalThis.held = []; for (;;) held.push(new Uint8Array(1048576)); }, 0); }")
+        third = second + [(7, 3, "log", "five"), (8, 3, "log", "six"), (9, 3, "error", HEAP)]
+        until = time.monotonic() + 20
+        seen = told(flint)
+        while flint.ask("info")["state"] == "Ready" and time.monotonic() < until:
+            seen = told(flint)
+        check(seen == third, "and so it has for a page that ended between two commands", seen)
+        next_page(flint)
+        check(told(flint) == third, "  which the next page's caller finds too")
+
+        # More than the console keeps: the last of them, the limit among them.
+        flint.ask("evaluate", source="() => { for (let i = 0; i < 1500; i++) console.log(i); for (;;) {} }")
+        next_page(flint)
+        seen = told(flint)
+        check([m for _, _, _, m in seen] == [str(i) for i in range(1373, 1500)] + [STEPS] and {g for _, g, _, _ in seen} == {4}
+              and [n for n, _, _, _ in seen] == list(range(10, 138)), "of 1,500 messages it has the last 127, and the limit", (len(seen), seen[:1], seen[-2:]))
+        check(flint.close() == 0, "close ends flint with 0")
+
+
+HEAP = "The page's JavaScript heap is more than 128 MiB"
+STEPS = "Script that a command waits for ran past the page's limit of steps"
+NODES = "The document has more than 100000 nodes, or nodes that are more than 256 deep"
+RULES = "The page's style sheets hold more than 100000 rules, or too many declarations"
+BOXES = "The page has boxes more than 512 levels within one another, an SVG picture's elements more than 256, or too many boxes"
+
+
+def named(launcher, origin):
+    """Each limit that ends a page says so in one line of the console, which names it."""
+    script = "size => new Promise(done => { const s = document.createElement('script'); s.onload = done; s.src = '/script?' + size; document.head.append(s); })"
+    grow = "n => { let at = document.body; for (let i = 0; i < n; i++) at = at.appendChild(document.createElement('b')); }"
+    fill = "([count, rule]) => { const s = document.createElement('style'); s.textContent = rule.repeat(count); document.head.append(s); getComputedStyle(document.body).top; }"
+    draw = "body => { const x = document.createElement('canvas').getContext('2d'); new Function('x', body)(x); }"
+    commands = [
+        ("nodes by script", [("() => { globalThis.held = []; for (;;) held.push(document.createTextNode('x')); }", [])], NODES),
+        ("depth by script", [(grow, [300])], NODES),
+        ("CSS rules", [(fill, [[100001, "p{}"]])], RULES),
+        ("a rule that a script fills", [(fill, [[40, "p{}"]]), ("() => { for (const r of document.styleSheets[0].cssRules) r.style.fontFamily = 'a,'.repeat(60000) + 'a'; }", [])], RULES),
+        ("the JavaScript heap", [("() => { globalThis.held = []; for (;;) held.push(new Uint8Array(1048576)); }", [])], HEAP),
+        ("scripts and modules", [(script, [15 * MIB]), (script, [2 * MIB])], "The page's scripts and modules are more than 16 MiB"),
+        ("steps", [("() => { for (;;) {} }", [])], STEPS),
+        ("a canvas's saved states", [(draw, ["for (;;) x.save();"])], "A canvas has more than 65536 saved states"),
+    ]
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launcher, [origin], folder, 30000)
+        for what, calls, line in commands:
+            flint.ask("navigate", url=origin + "/")
+            before = len(told(flint))
+            answers = [flint.ask("evaluate", source=source, args=args) for source, args in calls]
+            flint.ask("navigate", url=origin + "/")
+            seen = [message for _, _, _, message in told(flint)[before:]]
+            check(answers[-1] == "RESOURCE_LIMIT" and seen == [line], f"the console names the limit of {what}, once", (answers, seen))
+        for path, line in [("/too-many-nodes", NODES), ("/deep", NODES), ("/boxes", BOXES), ("/right-to-left", "A line of text from right to left has more than 262144 characters")]:
+            before = len(told(flint))
+            answer = flint.ask("navigate", url=origin + path)
+            flint.ask("navigate", url=origin + "/")
+            seen = [message for _, _, _, message in told(flint)[before:]]
+            check(answer == "RESOURCE_LIMIT" and seen == [line], f"and that which {path} passes as it loads", (answer, seen))
+        # The document's own size is the network's to see: its page has not ended, and tells what it logged.
+        before = len(told(flint))
+        answer = flint.ask("navigate", url=origin + "/swollen")
+        flint.ask("navigate", url=origin + "/")
+        seen = [message for _, _, _, message in told(flint)[before:]]
+        check(answer == "RESOURCE_LIMIT" and seen == ["one"], "a document of more than 16 MiB leaves what its script logged", (answer, seen))
+        check(isinstance(flint.ask("navigate", url=origin + "/"), dict) and flint.close() == 0, "and the next is shown")
+
+
 def many(launcher, origin):
     """512 requests of a document."""
     told = "A request was not made: the page has made 512, the most it may"
@@ -407,7 +531,7 @@ def lines(launcher, origin):
 
 
 def console(launcher, origin):
-    """4 KiB for a message of the console, in UTF-8: a longer one is cut, and never within a character."""
+    """4 KiB for a message of the console, in UTF-8: a longer one is cut, and never within a character. The last 128 messages are kept."""
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher, [origin], folder)
         flint.ask("navigate", url=origin + "/")
@@ -416,10 +540,13 @@ def console(launcher, origin):
             flint.ask("evaluate", source="text => { console.log(text); }", args=[text])
             message = flint.ask("console")["entries"][-1]["message"]
             check(message == text[:kept] and len(message.encode()) <= 4096, f"a console message of {what} has at most 4 KiB", (len(message), len(message.encode())))
+        flint.ask("evaluate", source="() => { for (let i = 0; i < 1001; i++) console.log(i); }")
+        seen = [entry["message"] for entry in flint.ask("console")["entries"]]
+        check(seen == [str(i) for i in range(873, 1001)], "of 1,001 messages since it was asked last the console has the last 128", (len(seen), seen[:1], seen[-1:]))
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many]
+PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 

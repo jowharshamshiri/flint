@@ -116,7 +116,10 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 
 **`wait`** looks again as the document changes. Its `TIMEOUT` leaves the page as it is.
 
-**`console`** has the last 128 messages of the session, errors of scripts and of flint's own limits among them.
+**`console`** has the last 128 messages of the session, errors of scripts and of flint's own limits among them. After a limit has ended a page,
+it has what the page logged until then, and after that a line that names the limit: ask for it once the next `navigate` has left Failed. What a page logged since `console` was asked last is lost if
+its process ends before it can tell: when a command or a navigation runs out of time and the page does not answer, when the session's memory is
+used up, of which the console says only that, and when a process crashes.
 
 ## Errors
 
@@ -150,7 +153,7 @@ command that failed may have had effects at a server. Send it again only if that
 
 ## Limits
 
-flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the state Failed.
+flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state Failed, and a line in the console that names the limit.
 
 | Limit | Value | Past it |
 |---|---|---|
@@ -166,7 +169,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT` and the sta
 | Pending timers | 256 | The script gets a QuotaExceededError |
 | Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512 | The request fails, and the console says so |
 | Requests at once | 8, or `maxParallelRequests` | The request waits |
-| A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT`. A resource fails |
+| A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT` alone, without a line in the console. A resource fails |
 | All resources of a document, decoded, with the pixels of pictures | 64 MiB | The resource fails, and the console says so |
 | Headers of a response | 64 KiB | As for a resource |
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
