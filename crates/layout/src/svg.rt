@@ -15,11 +15,12 @@ use css::document::Computer;
 use css::matching::Attributes;
 use css::props;
 use css::space::{self, ONE};
-use css::svg::{is_space, number, separator, transform_list, Affine, IDENTITY};
+use css::svg::{affine, Affine, IDENTITY};
 use css::text::{self, Text};
 use css::values::{Cv, Unit, Value};
 use nest::name::Namespace;
 use nest::node::{Dom, NodeId};
+use squiggle::{Fit, Matrix, Points, SvgErrorKind, Unit as SvgUnit, ViewBox};
 use std::vec::Vec;
 
 /// The most items a scene keeps.
@@ -68,8 +69,8 @@ pub struct Pattern {
     pub user_space: bool,
     /// `patternContentUnits="objectBoundingBox"`, which a view box overrides.
     pub content_in_box: bool,
-    pub view_box: Option<[i64; 4]>,
-    pub align: Align,
+    pub view_box: Option<ViewBox>,
+    pub fit: Fit,
     /// `patternTransform`.
     pub transform: Affine,
     /// What a tile shows. The patterns its shapes name have smaller numbers than its own.
@@ -140,17 +141,7 @@ pub enum Geometry {
     /// `polyline` (open) or `polygon` (closed): fixed-point coordinates.
     Points { points: Vec<(i64, i64)>, closed: bool },
     /// A `path`'s data, as written.
-    Path { d: Vec<u8> },
-}
-
-/// `preserveAspectRatio`: the alignment along each axis (0 min, 1 mid, 2 max), or none; and whether the view box
-/// is sliced (covers the viewport) rather than met.
-#[derive(Clone, Copy)]
-pub struct Align {
-    pub none: bool,
-    pub x: u8,
-    pub y: u8,
-    pub slice: bool,
+    Path { d: String },
 }
 
 /// One item of a scene, in document order.
@@ -158,7 +149,7 @@ pub struct Align {
 pub enum Item {
     /// A nested viewport (an inner `svg`): its position and size in the current user space, its view box, and
     /// whether it clips to itself. Ends at the matching `PopViewport`.
-    PushViewport { x: Length, y: Length, width: Length, height: Length, view_box: Option<[i64; 4]>, align: Align, clip: bool },
+    PushViewport { x: Length, y: Length, width: Length, height: Length, view_box: Option<ViewBox>, fit: Fit, clip: bool },
     PopViewport,
     /// Transform properties that apply up to the matching `PopTransform`; what is between is what their reference box is
     /// the bounding box of, unless it is the nearest viewport (CSS Transforms 1 §6).
@@ -226,8 +217,8 @@ pub struct Element {
 /// The content of an outer `svg` element.
 #[derive(Clone, Drop)]
 pub struct Scene {
-    pub view_box: Option<[i64; 4]>,
-    pub align: Align,
+    pub view_box: Option<ViewBox>,
+    pub fit: Fit,
     pub items: Vec<Item>,
     pub elements: Vec<Element>,
     pub patterns: Vec<Pattern>,
@@ -264,11 +255,14 @@ pub fn natural(dom: &Dom, e: NodeId) -> (Option<i64>, Option<i64>, Option<(i64, 
     // An absent width or height is `auto`, which for an outer svg element is 100%: like a percentage, it gives no
     // natural size, and layout sizes a box with neither natural size nor ratio by the default object size,
     // 300 × 150, which implies no ratio (CSS Images 3 §4.3, CSS Sizing 3 §5.1).
-    let natural = |given: &[u8], axis: u8| match length(given, axis) {
-        Some(l) if l.units >= 0 && !given.contains(&b'%') => Some(l.units),
-        _ => None,
+    let natural = |given: &str| match squiggle::Length::parse(given) {
+        Ok(l) => match l.px() {
+            Some(px) if px >= 0.0 => Some(space::geometry_of_real(px)),
+            _ => None,
+        },
+        Err(_) => None,
     };
-    let (width, height) = (natural(&w, 0), natural(&h, 1));
+    let (width, height) = (natural(w.as_str()), natural(h.as_str()));
     // The ratio: the natural width's to the natural height's, else the viewBox's (SVG 2 §8.2).
     let ratio = match (width, height) {
         (Some(a), Some(b)) => if a > 0 && b > 0 { Some((a, b)) } else { None },
@@ -279,8 +273,9 @@ pub fn natural(dom: &Dom, e: NodeId) -> (Option<i64>, Option<i64>, Option<(i64, 
 
 /// The ratio (width, height) of an `svg` element's view box, if it has one that is not empty.
 fn view_ratio(dom: &Dom, e: NodeId) -> Option<(i64, i64)> {
-    let vb = view_box(&attribute(dom, e, b"viewBox"))?;
-    if vb[2] > 0 && vb[3] > 0 { Some((vb[2], vb[3])) } else { None }
+    let vb = view_box(dom, e)?;
+    let (width, height) = (space::geometry_of_real(vb.width()), space::geometry_of_real(vb.height()));
+    if width > 0 && height > 0 { Some((width, height)) } else { None }
 }
 
 /// `natural` of the root element of a file that is shown as a picture. A width or height of zero is a natural size and makes no ratio: the
@@ -321,15 +316,17 @@ fn name_is(name: &[u16], local: &[u8]) -> bool {
     true
 }
 
-/// An attribute's value as bytes (UTF-16 code units below 256 as they are, others as `?`); empty if absent.
-fn attribute(dom: &Dom, e: NodeId, name: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if let Ok(Some(v)) = dom.attribute_value(e, name) {
-        for &c in v.iter() {
-            out.push(if c < 256 { c as u8 } else { b'?' });
-        }
+/// An attribute's value; empty if absent.
+fn attribute(dom: &Dom, e: NodeId, name: &[u8]) -> String {
+    match dom.attribute_value(e, name) {
+        Ok(Some(v)) => text::string_of(&v),
+        _ => String::new(),
     }
-    out
+}
+
+/// Whether the attribute `name` is `word`, with white space around it or none.
+fn attribute_is(dom: &Dom, e: NodeId, name: &[u8], word: &str) -> bool {
+    attribute(dom, e, name).as_str().trim_ascii() == word
 }
 
 /// The first gradient along `chain` that has attribute `name` (of the kind `kind` only, for its geometry), else
@@ -347,6 +344,26 @@ fn from_chain(dom: &Dom, chain: &[NodeId], first: NodeId, name: &[u8], kind: Opt
     first
 }
 
+/// The radius of the first radial gradient along `chain` whose `r` is a length that is not below 0, else 50%: any other `r` is an error, which
+/// counts as none (SVG 2 §14.2).
+fn gradient_radius(dom: &Dom, chain: &[NodeId]) -> Length {
+    for &g in chain.iter() {
+        if is_svg(dom, g, b"radialGradient") {
+            let written = attribute(dom, g, b"r");
+            let valid = match squiggle::Length::parse(written.as_str()) {
+                Ok(l) => l.number() >= 0.0,
+                Err(_) => false,
+            };
+            if valid {
+                if let Some(r) = length(written.as_str(), 2) {
+                    return r;
+                }
+            }
+        }
+    }
+    percent_length(50, 2)
+}
+
 /// `p` percent along `axis`.
 fn percent_length(p: i64, axis: u8) -> Length {
     Length { units: 0, percent: p.saturating_mul(1000000), axis }
@@ -362,32 +379,21 @@ fn holds(chain: &[NodeId], g: NodeId) -> bool {
 }
 
 /// An element's `href`, or its XLink `href` without one (SVG 2 §5.3.1).
-fn href(dom: &Dom, e: NodeId) -> Vec<u8> {
-    if has_attribute(dom, e, b"href") {
-        return attribute(dom, e, b"href");
-    }
-    let mut out: Vec<u8> = Vec::new();
+fn href(dom: &Dom, e: NodeId) -> Vec<u16> {
     let ns = nest::name::ascii(nest::name::XLINK_NS);
-    if let Ok(Some(v)) = dom.get_attribute_ns(e, Some(&ns), &nest::name::ascii(b"href")) {
-        for &c in v.iter() {
-            out.push(if c < 256 { c as u8 } else { b'?' });
-        }
+    match dom.attribute_value(e, b"href") {
+        Ok(Some(v)) => v,
+        _ => match dom.get_attribute_ns(e, Some(&ns), &nest::name::ascii(b"href")) {
+            Ok(Some(v)) => v.clone(),
+            _ => Vec::new(),
+        },
     }
-    out
 }
 
 fn utf16(t: &[u32]) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
     for &c in t.iter() {
         out.push(if c < 0x10000 { c as u16 } else { 0xFFFD });
-    }
-    out
-}
-
-fn utf16_bytes(t: &[u8]) -> Vec<u16> {
-    let mut out: Vec<u16> = Vec::new();
-    for &c in t.iter() {
-        out.push(c as u16);
     }
     out
 }
@@ -401,91 +407,31 @@ fn has_attribute(dom: &Dom, e: NodeId, name: &[u8]) -> bool {
 
 /// A length attribute's value (a number with an optional absolute unit, or a percentage) along `axis`; None if it
 /// is absent or invalid.
-fn length(b: &[u8], axis: u8) -> Option<Length> {
-    let start = separator(b, 0);
-    let (n, mut i) = number(b, start)?;
-    let mut l = Length { units: n, percent: 0, axis };
-    let rest = &b[i.min(b.len())..];
-    // Absolute units in px per unit, as css's.
-    let units: [(&[u8], i64, i64); 7] = [(b"px", 1, 1), (b"in", 96, 1), (b"cm", 9600, 254), (b"mm", 960, 254), (b"pt", 4, 3), (b"pc", 16, 1), (b"q", 240, 254)];
-    if rest.len() > 0 && rest[0] == b'%' {
+fn length(written: &str, axis: u8) -> Option<Length> {
+    let l = squiggle::Length::parse(written).ok()?;
+    if l.unit() == SvgUnit::Percent {
         // Fixed point to millionths of a percent.
-        l = Length { units: 0, percent: space::to_num(n).micros, axis };
-        i += 1;
-    } else {
-        for u in units.iter() {
-            if rest.len() >= u.0.len() && rest[..u.0.len()].eq_ignore_ascii_case(u.0) {
-                l.units = i64::try_from((n as i128).saturating_mul(u.1 as i128).checked_div(u.2 as i128)?).ok()?;
-                i += u.0.len();
-                break;
-            }
-        }
+        return Some(Length { units: 0, percent: space::to_num(space::geometry_of_real(l.number())).micros, axis });
     }
-    while i < b.len() && is_space(b[i]) {
-        i += 1;
-    }
-    if i != b.len() {
-        return None;
-    }
-    Some(l)
+    Some(Length { units: space::geometry_of_real(l.px()?), percent: 0, axis })
 }
 
-/// `viewBox`: four numbers, the width and height not negative.
-fn view_box(b: &[u8]) -> Option<[i64; 4]> {
-    let mut out: [i64; 4] = [0; 4];
-    let mut i = separator(b, 0);
-    let mut k: usize = 0;
-    while k < 4 {
-        let (n, next) = number(b, i)?;
-        out[k] = n;
-        i = separator(b, next);
-        k += 1;
-    }
-    if i != b.len() || out[2] < 0 || out[3] < 0 {
-        return None;
-    }
-    Some(out)
+/// An element's `viewBox`; None if it is absent or invalid.
+fn view_box(dom: &Dom, e: NodeId) -> Option<ViewBox> {
+    ViewBox::parse(attribute(dom, e, b"viewBox").as_str()).ok()
 }
 
-/// `preserveAspectRatio`: `none`, or `x(Min|Mid|Max)Y(Min|Mid|Max)` and `meet` or `slice`; xMidYMid meet by default.
-fn align(b: &[u8]) -> Align {
-    let mut out = Align { none: false, x: 1, y: 1, slice: false };
-    let s = trim(b);
-    if s == b"none" {
-        out.none = true;
-        return out;
-    }
-    if s.len() >= 8 && s[0] == b'x' && s[4] == b'Y' {
-        out.x = position_word(&s[1..4]).unwrap_or(1);
-        out.y = position_word(&s[5..8]).unwrap_or(1);
-        let tail = trim(&s[8..]);
-        out.slice = tail == b"slice";
-    }
-    out
+/// An element's `preserveAspectRatio`; `xMidYMid meet` if it is absent or invalid.
+fn fit(dom: &Dom, e: NodeId) -> Fit {
+    Fit::parse(attribute(dom, e, b"preserveAspectRatio").as_str()).unwrap_or(Fit::default())
 }
 
-fn position_word(w: &[u8]) -> Option<u8> {
-    if w == b"Min" {
-        Some(0)
-    } else if w == b"Mid" {
-        Some(1)
-    } else if w == b"Max" {
-        Some(2)
-    } else {
-        None
+/// The matrix of an element's transform list `name`: `patternTransform` or `gradientTransform`; none if it is absent or invalid.
+fn transform_of(dom: &Dom, e: NodeId, name: &[u8]) -> Affine {
+    match Matrix::parse(attribute(dom, e, name).as_str()) {
+        Ok(m) => affine(&m),
+        Err(_) => IDENTITY,
     }
-}
-
-fn trim(b: &[u8]) -> &[u8] {
-    let mut a: usize = 0;
-    let mut z = b.len();
-    while a < z && is_space(b[a]) {
-        a += 1;
-    }
-    while z > a && is_space(b[z - 1]) {
-        z -= 1;
-    }
-    &b[a..z]
 }
 
 fn value<'a>(s: &'a Style, name: &[u8]) -> Option<&'a Value> {
@@ -590,7 +536,7 @@ fn painting(s: &Style) -> Painting {
 
 /// A geometry attribute: a length, `default` if absent or invalid.
 fn geometry_length(dom: &Dom, e: NodeId, name: &[u8], axis: u8, default: Length) -> Length {
-    length(&attribute(dom, e, name), axis).unwrap_or(default)
+    length(attribute(dom, e, name).as_str(), axis).unwrap_or(default)
 }
 
 /// The length CSS gives geometry property `name` of an element of style `style`; None for `auto`, which leaves it to
@@ -599,29 +545,24 @@ fn styled_length(style: &Style, name: &[u8], axis: u8) -> Option<Length> {
     length_of(crate::align::value(style, name)?, axis)
 }
 
-/// A geometry attribute that may be `auto` (rx, ry): None for auto, absent or invalid.
-fn optional_length(dom: &Dom, e: NodeId, name: &[u8], axis: u8) -> Option<Length> {
-    let a = attribute(dom, e, name);
-    if !has_attribute(dom, e, name) || trim(&a) == b"auto" {
-        return None;
-    }
-    length(&a, axis)
+/// A geometry attribute that is `auto` where it gives no size (the width and height of a viewport, rx, ry): None for auto, absent or
+/// invalid, as a negative one is (SVG 2 §7, "Negative values").
+fn size_length(dom: &Dom, e: NodeId, name: &[u8], axis: u8) -> Option<Length> {
+    // `auto` is no length.
+    let l = length(attribute(dom, e, name).as_str(), axis)?;
+    if l.units < 0 || l.percent < 0 { None } else { Some(l) }
 }
 
-/// A `points` attribute: pairs of numbers; an odd one out is dropped.
-fn points(b: &[u8]) -> Vec<(i64, i64)> {
+/// A `points` attribute: of an odd count the last number is dropped, and after another mistake there are none, as browsers have it.
+fn points(written: &str) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = Vec::new();
-    let mut i = separator(b, 0);
-    let mut fuel: usize = b.len().saturating_add(1);
-    while i < b.len() && fuel > 0 {
-        fuel -= 1;
-        let Some((x, next)) = number(b, i) else { break };
-        let j = separator(b, next);
-        let Some((y, after)) = number(b, j) else { break };
-        if out.len() < MAX_ITEMS {
-            out.push((x, y));
+    for point in Points::new(written) {
+        match point {
+            Ok(p) => if out.len() < MAX_ITEMS {
+                out.push((space::geometry_of_real(p.x()), space::geometry_of_real(p.y())));
+            },
+            Err(error) => return if error.kind() == SvgErrorKind::OddNumber { out } else { Vec::new() },
         }
-        i = separator(b, after);
     }
     out
 }
@@ -649,15 +590,14 @@ pub struct Builder<'a, M: FontMetrics + Drop> {
 impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
     /// The scene of the outer `svg` element `e`.
     pub fn scene(&mut self, e: NodeId) -> Scene {
-        let vb = view_box(&attribute(self.dom, e, b"viewBox"));
-        let al = align(&attribute(self.dom, e, b"preserveAspectRatio"));
+        let (vb, how) = (view_box(self.dom, e), fit(self.dom, e));
         self.children(e, 0);
         let background = if self.instances { self.background(e) } else { None };
         let items = self.items.clone();
         self.items = Vec::new();
         let elements = self.elements.clone();
         self.elements = Vec::new();
-        Scene { view_box: vb, align: al, items, elements, patterns: self.patterns.clone(), picture: self.instances, background, depth_limited: self.depth_limited }
+        Scene { view_box: vb, fit: how, items, elements, patterns: self.patterns.clone(), picture: self.instances, background, depth_limited: self.depth_limited }
     }
 
     /// The background color of element `e`, if it is rendered and seen.
@@ -749,10 +689,10 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             self.push(Item::PushViewport {
                 x: geometry_length(self.dom, e, b"x", 0, Length::zero()),
                 y: geometry_length(self.dom, e, b"y", 1, Length::zero()),
-                width: geometry_length(self.dom, e, b"width", 0, w),
-                height: geometry_length(self.dom, e, b"height", 1, h),
-                view_box: view_box(&attribute(self.dom, e, b"viewBox")),
-                align: align(&attribute(self.dom, e, b"preserveAspectRatio")),
+                width: size_length(self.dom, e, b"width", 0).unwrap_or(w),
+                height: size_length(self.dom, e, b"height", 1).unwrap_or(h),
+                view_box: view_box(self.dom, e),
+                fit: fit(self.dom, e),
                 clip: !text::is(&keyword_of(&style, b"overflow-x"), b"visible"),
             });
             self.children(e, depth);
@@ -765,7 +705,7 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
                 width: Length { units: 0, percent: 100000000, axis: 0 },
                 height: Length { units: 0, percent: 100000000, axis: 1 },
                 view_box: None,
-                align: align(&[]),
+                fit: Fit::default(),
                 clip: false,
             });
             self.children(e, depth);
@@ -846,13 +786,16 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             chain.push(g);
             let href = href(d, g);
             let fragment = match href.first() {
-                Some(&c) => c == b'#',
+                Some(&c) => c == 0x23,
                 None => false,
             };
             if !fragment {
                 break;
             }
-            want = utf16_bytes(&href[1..]);
+            want = Vec::new();
+            for &c in href[1..].iter() {
+                want.push(c);
+            }
         }
         chain
     }
@@ -877,11 +820,11 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
         let d = self.dom;
         let own = |name: &[u8]| -> NodeId { from_chain(d, &chain, first, name, None) };
         let z = Length::zero();
-        let vb = view_box(&attribute(d, own(b"viewBox"), b"viewBox"));
-        let al = align(&attribute(d, own(b"preserveAspectRatio"), b"preserveAspectRatio"));
-        let units = attribute(d, own(b"patternUnits"), b"patternUnits");
-        let content = attribute(d, own(b"patternContentUnits"), b"patternContentUnits");
-        let transform = transform_list(&attribute(d, own(b"patternTransform"), b"patternTransform")).unwrap_or(IDENTITY);
+        let vb = view_box(d, own(b"viewBox"));
+        let how = fit(d, own(b"preserveAspectRatio"));
+        let user_space = attribute_is(d, own(b"patternUnits"), b"patternUnits", "userSpaceOnUse");
+        let content_in_box = attribute_is(d, own(b"patternContentUnits"), b"patternContentUnits", "objectBoundingBox");
+        let transform = transform_of(d, own(b"patternTransform"), b"patternTransform");
         let (x, y) = (geometry_length(d, own(b"x"), b"x", 0, z), geometry_length(d, own(b"y"), b"y", 1, z));
         let (width, height) = (geometry_length(d, own(b"width"), b"width", 0, z), geometry_length(d, own(b"height"), b"height", 1, z));
         // The content of the first along the chain that has any element.
@@ -917,10 +860,10 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             y,
             width,
             height,
-            user_space: trim(&units) == b"userSpaceOnUse",
-            content_in_box: trim(&content) == b"objectBoundingBox",
+            user_space,
+            content_in_box,
             view_box: vb,
-            align: al,
+            fit: how,
             transform,
             items,
         });
@@ -939,19 +882,14 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
         let first = *chain.first()?;
         let radial = is_svg(d, first, b"radialGradient");
         let kind: &[u8] = if radial { b"radialGradient" } else { b"linearGradient" };
-        let units = attribute(d, from_chain(d, &chain, first, b"gradientUnits", None), b"gradientUnits");
-        let spread_written = attribute(d, from_chain(d, &chain, first, b"spreadMethod", None), b"spreadMethod");
-        let spread = if trim(&spread_written) == b"reflect" { 1 } else if trim(&spread_written) == b"repeat" { 2 } else { 0 };
-        let transform_at = from_chain(d, &chain, first, b"gradientTransform", None);
-        let transform = if has_attribute(d, transform_at, b"gradientTransform") {
-            transform_list(&attribute(d, transform_at, b"gradientTransform")).unwrap_or(IDENTITY)
-        } else {
-            IDENTITY
-        };
+        let user_space = attribute_is(d, from_chain(d, &chain, first, b"gradientUnits", None), b"gradientUnits", "userSpaceOnUse");
+        let spread_at = from_chain(d, &chain, first, b"spreadMethod", None);
+        let spread = if attribute_is(d, spread_at, b"spreadMethod", "reflect") { 1 } else if attribute_is(d, spread_at, b"spreadMethod", "repeat") { 2 } else { 0 };
+        let transform = transform_of(d, from_chain(d, &chain, first, b"gradientTransform", None), b"gradientTransform");
         let coords = if radial {
             let cx = geometry_length(d, from_chain(d, &chain, first, b"cx", Some(kind)), b"cx", 0, percent_length(50, 0));
             let cy = geometry_length(d, from_chain(d, &chain, first, b"cy", Some(kind)), b"cy", 1, percent_length(50, 1));
-            let r = geometry_length(d, from_chain(d, &chain, first, b"r", Some(kind)), b"r", 2, percent_length(50, 2));
+            let r = gradient_radius(d, &chain);
             let fx = geometry_length(d, from_chain(d, &chain, first, b"fx", Some(kind)), b"fx", 0, cx);
             let fy = geometry_length(d, from_chain(d, &chain, first, b"fy", Some(kind)), b"fy", 1, cy);
             [cx, cy, r, fx, fy]
@@ -972,7 +910,7 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
                 break;
             }
         }
-        Some(Server { radial, user_space: trim(&units) == b"userSpaceOnUse", coords, stops, spread, transform })
+        Some(Server { radial, user_space, coords, stops, spread, transform })
     }
 
     /// The `stop` children of gradient `g` (SVG 2 §14.2.3), each offset at least the one before.
@@ -987,7 +925,7 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             if !is_svg(self.dom, k, b"stop") {
                 continue;
             }
-            let written = match length(&attribute(self.dom, k, b"offset"), 0) {
+            let written = match length(attribute(self.dom, k, b"offset").as_str(), 0) {
                 Some(l) => if l.percent != 0 { space::ratio(l.percent, 100000000) } else { l.units },
                 None => 0,
             };
@@ -1028,8 +966,8 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
                 y: geometry_length(d, e, b"y", 1, z),
                 width: styled_length(style, b"width", 0).unwrap_or(geometry_length(d, e, b"width", 0, z)),
                 height: styled_length(style, b"height", 1).unwrap_or(geometry_length(d, e, b"height", 1, z)),
-                rx: optional_length(d, e, b"rx", 0),
-                ry: optional_length(d, e, b"ry", 1),
+                rx: size_length(d, e, b"rx", 0),
+                ry: size_length(d, e, b"ry", 1),
             });
         }
         if is_svg(d, e, b"circle") {
@@ -1043,8 +981,8 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             return Some(Geometry::Ellipse {
                 cx: geometry_length(d, e, b"cx", 0, z),
                 cy: geometry_length(d, e, b"cy", 1, z),
-                rx: optional_length(d, e, b"rx", 0),
-                ry: optional_length(d, e, b"ry", 1),
+                rx: size_length(d, e, b"rx", 0),
+                ry: size_length(d, e, b"ry", 1),
             });
         }
         if is_svg(d, e, b"line") {
@@ -1056,7 +994,7 @@ impl<'a, M: FontMetrics + Drop> Builder<'a, M> {
             });
         }
         if is_svg(d, e, b"polyline") || is_svg(d, e, b"polygon") {
-            return Some(Geometry::Points { points: points(&attribute(d, e, b"points")), closed: is_svg(d, e, b"polygon") });
+            return Some(Geometry::Points { points: points(attribute(d, e, b"points").as_str()), closed: is_svg(d, e, b"polygon") });
         }
         if is_svg(d, e, b"path") {
             return Some(Geometry::Path { d: attribute(d, e, b"d") });

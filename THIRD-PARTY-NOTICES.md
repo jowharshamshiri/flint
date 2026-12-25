@@ -196,6 +196,7 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `nest` | can | Apache-2.0 |
 | `basilisk` | can | Apache-2.0 |
 | `tinseal` | can | Apache-2.0 |
+| `squiggle` | can | Apache-2.0 |
 | `unicoil` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
