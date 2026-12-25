@@ -109,7 +109,7 @@ def shipped_part(code):
     while match := re.search(r"#\[\s*(cfg\s*\(\s*test\s*\)|test)\s*\]", code):
         end = item_end(code, match.end())
         item = code[match.start():end]
-        tests |= set(re.findall(r"\bmod\s+(\w+)\s*;", item))
+        tests |= set(re.findall(r"^(?:\s|#\[[^\]]*\]|pub\b(?:\s*\([^)]*\))?)*mod\s+(\w+)", item))
         code = code[:match.start()] + re.sub(r"[^\n]", " ", item) + code[end:]
     other = re.search(r"#!?\[\s*cfg(_attr)?\b[^\]]*\]", code)
     if other:
@@ -117,30 +117,39 @@ def shipped_part(code):
     return code, tests
 
 
+def in_place(code):
+    """The code with each module that has its code in place as spaces, and the code of each of those, at its lines."""
+    found = {}
+    while match := re.search(r"\bmod\s+(\w+)\s*(\{)", code):
+        end = closed(code, match.start(2))
+        found[match[1]] = re.sub(r"[^\n]", " ", code[:match.end()]) + code[match.end():end - 1]
+        code = code[:match.start()] + re.sub(r"[^\n]", " ", code[match.start():end]) + code[end:]
+    return code, found
+
+
 def modules(root, sources):
     """Each module of a crate that ships, by its path, with its code; and the paths of those that only tests have."""
     shipped, tests = {}, set()
     folder = os.path.dirname(root)
-    ahead = [("", root)]
+    ahead = [("", root, None)]
     while ahead:
-        path, file = ahead.pop()
+        path, file, code = ahead.pop()
         try:
-            code, only_tests = shipped_part(blanked(sources[file]))
+            code, only_tests = shipped_part(blanked(sources[file]) if code is None else code)
+            code, inner = in_place(code)
         except Unreadable as problem:
             raise Unreadable(f"{file}: {problem}") from None
-        inline = re.search(r"\bmod\s+(\w+)\s*\{", code)
-        if inline:
-            raise Unreadable(f"{file}: `mod {inline[1]}` has its code in place, which this program does not read")
         shipped[path] = code
         below = path + "::" if path else ""
         tests |= {below + name for name in only_tests}
+        ahead += [(below + name, file, its) for name, its in inner.items()]
         for name in re.findall(r"\bmod\s+(\w+)\s*;", code):
             inside = below + name
             at = os.path.join(folder, *inside.split("::"))
             found = [it for it in (at + ".rt", at + "/mod.rt", at + ".rs") if it in sources]
             if len(found) != 1:
                 raise Unreadable(f"{file}: `mod {name};` has {len(found)} files")
-            ahead.append((inside, found[0]))
+            ahead.append((inside, found[0], None))
     return shipped, tests
 
 

@@ -125,7 +125,14 @@ def main():
     case("a row with no reason", "its row gives no reason", rows=["| `crates/a`: `inside` | `poll` |  |"])
     case("two reasons", "two rows give its reason", rows=ROWS * 2)
     case("a module that is not there", "`mod gone;` has 0 files", {"crates/a/src/lib.rt": ROOT + "mod gone;\n"})
-    case("a module in place", "`mod here` has its code in place", add("\nmod here { fn f() {} }\n"))
+    case("a module in place", None, add("\npub mod here { pub const A: u8 = 1; mod deeper { fn f() {} } }\n"))
+    case("a mark in a module in place", no_reason("#[unconfined]", "::inside::here::deeper") + "waits)",
+         add("\nmod here {\n    mod deeper {\n        #[unconfined]\n        fn waits() {}\n    }\n}\n"))
+    case("a mark after a module in place", no_reason("#[unconfined]") + "waits)", add("\nmod here { fn f() {} }\n#[unconfined]\nfn waits() {}\n"))
+    case("a call of a module in place", no_reason("read", "::inside::here"),
+         add("\nmod here { fn f() {} }\n") | {"crates/a/specs/Allows.antt": ALLOWS.replace('  ("tests"', '  ("inside::here", calls_named [ "read" ]),\n  ("tests"')})
+    case("a module of tests in place", None,
+         add("\n#[cfg(test)]\nmod checks {\n    #[unconfined]\n    fn waits() {}\n}\n") | {"crates/a/specs/Allows.antt": ALLOWS.replace('  ("tests"', '  ("inside::checks", unrestricted),\n  ("tests"')})
     case("another configuration", "only `#[cfg(test)]` is read", add("\n#[cfg(debug)]\nfn f() {}\n"))
     case("an allowance that this program does not know", "does not know the allowance `most`", {"crates/a/specs/Allows.antt": ALLOWS.replace("allocations", "most")})
     case("a call of one function", no_reason("read", "::inside::plain"), {"crates/a/specs/Allows.antt": ALLOWS.replace('  ("tests"', '  ("inside::plain", calls_named [ "read" ]),\n  ("tests"')})
