@@ -12,10 +12,9 @@ hold.
 
 - Licence: Unicode-3.0, [licenses/unicode.txt](licenses/unicode.txt)
 - Copyright: © 1991-2026 Unicode, Inc.
-- Source: Unicode 17.0.0 and 18.0.0, <https://www.unicode.org/Public/>
+- Source: Unicode 18.0.0, <https://www.unicode.org/Public/>
 - Changes: the properties that Flint uses, as tables of its own form.
 - Files:
-  - `crates/js/regexp/src/tables.rt`: case folding and the properties of regular expressions
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
   - `crates/layout/src/casing.rt`: no-break characters, widths and Greek letters
   - `crates/policy/src/unicode.rt`: domain names (UTS #46)
@@ -57,7 +56,6 @@ The source form of what a program built from this file has of the list is this f
 - Files:
   - `crates/js/date/src/tests.rt`: cases of built-ins/Date
   - `crates/js/math/src/tests.rt`: cases of built-ins/Math
-  - `crates/js/regexp/src/tests.rt`: cases of built-ins/RegExp
   - `crates/js/string/src/tests.rt`: cases of built-ins/String
   - `tests/profiles/test262/manifest.tsv`: the suite's cases
 
@@ -141,6 +139,9 @@ The JavaScript engine has the can `diamondback` built in, whose table of charact
 The HTML parser is the can `hatch`, which follows the algorithms of the HTML Standard and has its tables of elements, attributes and doctypes
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
+The JavaScript engine has the can `strike` built in, whose tables are made from the Unicode Character Database 17.0.0
+(© 1991-2026 Unicode, Inc.), under the Unicode License V3: [licenses/unicode.txt](licenses/unicode.txt).
+
 The HTML parser has the can `ampersnake` built in, whose table of named character references is made from the HTML Standard
 (© WHATWG (Apple, Google, Mozilla, Microsoft)), under the BSD 3-Clause licence: [licenses/whatwg.txt](licenses/whatwg.txt).
 
@@ -206,6 +207,7 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `coral` | can | Apache-2.0, with matrices and names of colors from CSS Color 4 (W3C-Software-2023) |
 | `snip` | can | Apache-2.0 |
 | `hatch` | can | Apache-2.0 |
+| `strike` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) and tests made from Test262 (BSD-3-Clause) |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
@@ -214,19 +216,6 @@ its color spaces and its named colors, under the W3C Software and Document Licen
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-idna-mapping` | data | Unicode-3.0 |
 | `unicode-data` | data | Unicode-3.0 |
-| `unicode17-data` | data | Unicode-3.0 |
-| `unicode17-derived-core-properties` | data | Unicode-3.0 |
-| `unicode17-prop-list` | data | Unicode-3.0 |
-| `unicode17-scripts` | data | Unicode-3.0 |
-| `unicode17-script-extensions` | data | Unicode-3.0 |
-| `unicode17-property-value-aliases` | data | Unicode-3.0 |
-| `unicode17-case-folding` | data | Unicode-3.0 |
-| `unicode17-special-casing` | data | Unicode-3.0 |
-| `unicode17-normalization-properties` | data | Unicode-3.0 |
-| `unicode17-binary-properties` | data | Unicode-3.0 |
-| `unicode17-emoji-data` | data | Unicode-3.0 |
-| `unicode17-emoji-sequences` | data | Unicode-3.0 |
-| `unicode17-emoji-zwj-sequences` | data | Unicode-3.0 |
 | `unicode-east-asian-width` | data | Unicode-3.0 |
 | `unicode-emoji-data` | data | Unicode-3.0 |
 | `ecma262-2026` | standard | Ecma text copyright policy (alternative copyright notice); source under Ecma's MIT-style software policy |

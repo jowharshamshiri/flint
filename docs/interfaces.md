@@ -518,15 +518,14 @@ The engine of F05 is a set of crates under `crates/js`, each `#![total]` and [pr
 in this order: the can `diamondback` makes a syntax tree with the grammar's early errors; `js_compiler` analyses
 its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
 The leaf crates never call user code: `js_number` (digits to doubles),
-`js_regexp`, `js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (UTF-16 text over
+`js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (UTF-16 text over
 the can unicoil's case mapping and normalization) and `js_date`. Identifiers and regular expressions have Unicode 17.0.0's data, strings 18.0.0's
 (docs/trust-register.md says why).
 
 | Crate | Public interface |
 |---|---|
-| `js_compiler` | `compile(source, tree, Goal, strict) -> Unit` or a `CompileError` (`Pattern`, for a regular expression that is not valid, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function |
+| `js_compiler` | `compile(source, tree, Goal, strict) -> Unit` or a `CompileError` (`Pattern`, for a regular expression that is not valid, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function; `regexp::compile(pattern, flags) -> (Flags, Regex)`, for literals and RegExp objects, over the can `strike`, which matches |
 | `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
-| `js_regexp` | `parse_flags`, `compile(pattern, Flags) -> Program`, `execute(program, input, start, &mut steps) -> Outcome` |
 | `js_math` | the Math functions that are JavaScript's own, on double bits: `round`, `sign`, `clz32`, `imul`, `pow`; and `Random` |
 | `js` | `Agent<H: Host>`, made by `Agent::new(host)`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; `use_global_proxy(given) -> proxy`, the object that stands for the current realm's global object in script, `given` being one that stood for another realm's until now; `retire_realm(realm)`, whose intrinsics then live while script can reach an object of the realm, and `take_dead_realms()`, those that it cannot reach any more; the trait `Host`, which is a `Clock` with `call(agent, id, function, this, arguments, new_target, budget)`, run for each function made with `Builtin::Host(id)` or `Builtin::HostConstructor(id)`, `trace(out: &mut Roots)`, the values it keeps for the collector (`values` always, each of `links` while the object beside it lives, and those of `realms` while an object of the realm beside them does; `heap.take_freed()` then gives the platform objects that collections freed), and `may_compile(realm, source, place) -> bool`, asked before eval or Function compiles a string in a realm, an EvalError if not (§19.2.1.2); `Kind::Platform {class, handle}`, a host's object, read by `platform_object(value)`; the trait `Clock` (`now() -> Option<i64>`, milliseconds since the epoch), which Date.now, `new Date()` and `Date()` read at each call (§21.4.3.1, F06), a clock that cannot be read stopping the task with `Defect`: the host gives a real clock (the Test262 runner's, from `SystemTime::checked_now`), a unit test a fixed one, so the crate itself stays confined; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
 
@@ -562,6 +561,7 @@ loading it continues) or `run_module`; each starts with the whole fuel.
 | Fuel | 10,000,000 steps per task | the task stops; no `catch` sees it |
 | Stack | 1,024 function activations at once | a RangeError, which code can catch |
 | Heap | 128 MiB of JavaScript heap, live or not yet collected | the task stops; no `catch` sees it. The 128 MiB is the cap whatever the collector does: it reserves 16 MiB of it, collecting at the latest once the heap passes 112 MiB, and a task that starts above 112 MiB collects first |
+| A match | 128 MiB for the ways that a regular expression may still go back to, beside the heap; up to three times that for a moment, as their list grows | the task stops as for the heap |
 
 A fuel step is charged for each call or construct, each backward jump of the bytecode (one per loop iteration), and
 each unit of a builtin's or the regexp matcher's work (an element visited, 64 code units of text scanned or written,
