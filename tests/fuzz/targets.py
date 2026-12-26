@@ -51,6 +51,8 @@ class Target:
     first = 0
     # One in so many inputs also runs in the program as it is built for the product, besides each that reaches new code.
     plain_every = 16
+    # The program that has a hundredth of the fuel, if a computation's end is made sure of by fuel.
+    less = None
     # What an input has whose answers may differ from run to run, as those that read a clock do.
     timely = None
 
@@ -63,6 +65,9 @@ class Target:
     fixed = (0,)
     # Whether the parts after the first are steps, any of which may go.
     steps = False
+
+    def is_out_of_fuel(self, answers):
+        return False
 
     def plain(self, answer):
         """What of an answer has to be the same from another program that was built of the same sources."""
@@ -148,6 +153,7 @@ class Js(Target):
     cpu_seconds = 20.0
     memory = 3 << 30
     timely = re.compile(rb"\bDate\b|\bnow\b|random")
+    less = "test262"
     # What Test262's harness has, in short: its own checks are Test262's to make.
     PRELUDE = b"""
 function Test262Error(m) { this.message = m || ''; }
@@ -191,6 +197,9 @@ function isConstructor(f) { try { Reflect.construct(function () {}, [], f); } ca
             out.append(body[at + 4:at + 4 + length])
             at += 4 + length
         return out
+
+    def is_out_of_fuel(self, answers):
+        return self._fields(answers[-1])[:2] == [b"done", b"fuel"]
 
     def session(self, parts, program):
         answer = yield self._body([b"case", parts[0], b"a.js", parts[1], self.PRELUDE])

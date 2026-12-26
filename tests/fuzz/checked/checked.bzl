@@ -16,6 +16,9 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 # not in forty. An input that takes longer has got away from the fuel.
 JS_LINES = {"agent.rt": "pub const FUEL: u64 = 10_000_000; => pub const FUEL: u64 = 400_000;"}
 
+# A hundredth of that fuel, for a program that tells a task that is long from one that has got away from the fuel (fuzz.py, `is_long`).
+JS_LESS_LINES = {"agent.rt": "pub const FUEL: u64 = 10_000_000; => pub const FUEL: u64 = 4_000;"}
+
 _NO_DROP = "/^ *impl</{s/ [+] Drop\\b//g;s/: Drop [+] /: /g;s/: Drop([,>])/\\1/g}"
 
 def _sources_impl(ctx):
@@ -91,3 +94,26 @@ def checked_binary(name, crate, deps = [], **kwargs):
 def plain_binary(name, crate, deps, **kwargs):
     """The program NAME, a copy of `crate` as it is but for its proof, over the crates `deps`."""
     rattle_binary(name = name, deps = deps + ["@rattle//library/std"], **(_copy(name, crate, "main.rt", checked = False) | kwargs))
+
+def plain_js(name, lines):
+    """The library NAME, the js crate with `lines` in place of its own and without its proof, over the crates that it is over."""
+    checked_library(
+        name = name,
+        checked = False,
+        crate = "//crates/js:js",
+        lines = lines,
+        deps = ["//crates/js/%s:js_%s" % (part, part) for part in [
+            "bigint",
+            "bytecode",
+            "compiler",
+            "date",
+            "math",
+            "number",
+            "string",
+        ]] + [
+            "@diamondback//:diamondback",
+            "@mathcan//:mathcan",
+            "@strike//:strike",
+        ],
+        test_deps = ["//tests/support/random"],
+    )

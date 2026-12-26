@@ -38,7 +38,7 @@ inputs before it (`"alone": false`) runs those first.
 
 `FOLDER/TARGET-SEED.report.json` has the count of inputs, their rate, the processor's and the wall clock's seconds, the
 places of the code that were reached, in all and of each crate, the peak of each program's memory in MiB, and the findings. `slow` lists inputs of
-which a repeated part took far more time when it was repeated four times as often. Those are to be looked at: they are no
+which a repeated part took far more time when it was repeated four times as often, and scripts whose fuel ends them late. Those are to be looked at: they are no
 findings by themselves.
 
 ## The targets
@@ -88,7 +88,11 @@ Inputs come from the WPT and Test262 snapshots, the schemas, and grammars for HT
   is run again alone.
 
 The `js` programs have 400,000 steps of fuel for a task in place of 10,000,000, so that a script without an end costs a
-second and not forty. A script that runs over the target's 20 seconds has got away from the fuel.
+second and not forty. The ops between two charges are free, so that a task may take as long as its fuel times the longest run of them
+([interfaces.md](interfaces.md#limits)): in the product the command's deadline bounds its time. So a script that runs over the target's
+20 seconds is run again with 4,000 steps. If the fuel ends it then, and in no less than half of a hundredth of those 20 seconds, its time
+goes with its fuel: it is no finding, and `slow` lists it. Any other is a hang. Each input that hangs is a finding of its own, since a
+hang does not say where it comes from, and the first of them is cut down to its smallest.
 
 Each program runs in user, process, network, mount, IPC and host name namespaces of its own, with an empty environment, and
 can write no file.
