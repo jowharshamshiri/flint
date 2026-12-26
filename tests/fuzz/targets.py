@@ -49,6 +49,8 @@ class Target:
     memory = 2 << 30
     # How many of the corpus's inputs each run begins with, before it takes the others in the seed's order.
     first = 0
+    # One in so many inputs also runs in the program as it is built for the product, besides each that reaches new code.
+    plain_every = 16
     # What an input has whose answers may differ from run to run, as those that read a clock do.
     timely = None
 
@@ -243,11 +245,13 @@ def checked_answer(answer):
 
 
 class Css(Target):
-    """Parts: quirks mode or not and styles or not, the CSS."""
+    """Parts: quirks mode or not, styles or not and an SVG attribute or not, the CSS or the attribute's value."""
 
     program = "fuzz_cases"
     WORDS = [b"!important", b"var(--v)", b"calc(", b"inherit", b"/*", b"*/", b"url(", b"@media", b"@supports", b"@layer", b"@import", b"@keyframes", b"@font-face", b"@namespace", b":is(", b":not(", b":nth-child(", b"::before", b"\\", b"\\0", b"\"", b"'", b"{", b"}", b";", b"&", b"none", b"auto", b"color-mix(in lab, ",
              b"rgb(from red ", b"attr(", b"min(", b"infinity", b"e", b"px", b"%", b"--v:", b"revert-layer", b"url(\"", b"U+", b"span 2", b"[a]", b"repeat(auto-fill, "]
+    SVG_WORDS = [b"M", b"m", b"L", b"l", b"H", b"v", b"C", b"c", b"S", b"s", b"Q", b"T", b"t", b"A", b"a", b"Z", b"z", b"0 1", b"01", b"-", b".5.5", b"1e39", b"1e308", b"1e-320", b"-0", b",", b"translate(", b"matrix(", b"rotate(", b"skewX(", b")",
+                 b"xMidYMid", b"none", b"slice", b"meet", b"%", b"em", b"mm", b"deg", b"grad", b"NaN", b"\n"]
 
     def corpus(self):
         out = []
@@ -259,6 +263,10 @@ class Css(Target):
             # The values that WPT's cases test, each as a declaration.
             for name, value in re.findall(rb"test_(?:valid|invalid|computed)_value\(\s*[\"']([\w-]+)[\"'],\s*[\"']([^\"'\n]+)[\"']", data):
                 out.append([b"\0", name + b": " + value])
+        values = set()
+        for data in files_of(self.paths["wpt"], ["svg/path", "svg/shapes", "svg/painting"], (".svg", ".html")):
+            values.update(re.findall(rb"\b(?:d|points|transform|viewBox|preserveAspectRatio|gradientTransform)=[\"']([^\"'<]+)[\"']", data))
+        out.extend([b"\4", value] for value in sorted(values))
         return out
 
     def make(self, rng):
@@ -269,6 +277,8 @@ class Css(Target):
         return bytes([rng.randrange(2) + rng.choice((0, 2, 2))])
 
     def change(self, rng, parts, other):
+        if parts[0] == b"\4":
+            return [parts[0], mutate.mixed(rng, parts[1], other[1], self.SVG_WORDS)]
         return [self._how(rng), mutate.mixed(rng, parts[1], other[1], self.WORDS)]
 
     def session(self, parts, program):
@@ -278,14 +288,21 @@ class Css(Target):
 # --- 4. Sequences of DOM operations. ------------------------------------------------------------------------------------------------
 
 class Dom(Target):
-    """Parts: HTML, and operations of eight bytes each (src/dom_cases.rt)."""
+    """Parts: HTML or XML, and operations of eight bytes each (src/dom_cases.rt)."""
 
     program = "fuzz_cases"
     fixed = ()
+    # What has the program read a page as XML.
+    XML = b"<?xml"
+    XML_WORDS = [b"<!DOCTYPE a [", b"]>", b"<!ENTITY b '", b"<!ENTITY b '&#60;c>&b;'>", b"<!ENTITY % d ''>", b"<!ATTLIST a x CDATA 'y'>", b"<!ELEMENT a ANY>", b"&b;", b"&amp;", b"&#x10FFFF;", b"&#0;",
+                 b"<![CDATA[", b"]]>", b"<!--", b"-->", b"<?p ", b"?>", b"<a>", b"</a>", b"<a/>", b" xmlns='u'", b" xmlns=''", b" xmlns:x='u'", b" x:y='z'", b"<x:a>", b" xml:space='preserve'",
+                 b" encoding='UTF-16'", b" standalone='yes'", b"\xef\xbb\xbf", b"\r\n", b"\xc3\xa9"]
 
     def corpus(self):
         parser = Parser(self.paths)
         pages = [parts[3] for parts in parser.corpus() if len(parts[3]) < 2000]
+        for data in files_of(self.paths["wpt"], ["dom", "domparsing", "html/syntax", "html/dom", "svg/path", "svg/shapes", "svg/painting", "css/selectors"], (".xml", ".xhtml", ".xht", ".svg"), 2000):
+            pages.append(data if data.startswith(self.XML) else self.XML + b" version='1.0'?>" + data)
         return [[page, bytes((i * 7 + j * 31 + j * j) % 256 for j in range(160))] for i, page in enumerate(pages)]
 
     def _operations(self, rng):
@@ -301,7 +318,7 @@ class Dom(Target):
         page, operations = parts
         way = rng.randrange(6)
         if way == 0:
-            page = mutate.mixed(rng, page, other[0], Parser.WORDS)
+            page = mutate.mixed(rng, page, other[0], self.XML_WORDS if page.startswith(self.XML) else Parser.WORDS)
         elif way == 1:
             operations += self._operations(rng)
         elif way == 2:
@@ -414,6 +431,8 @@ class Url(Target):
         yield from self._again(fields)
         if setter:
             href = fields[8]
+            # A page's string becomes text of scalar values before a setter gets it (Web IDL's USVString).
+            value = value.decode("utf-8", "replace").encode()
             answer = yield b"\2" + struct.pack(">I", len(href)) + href + struct.pack(">I", len(setter)) + setter + value
             fields = self._fields(answer)
             if fields is not None:
@@ -828,8 +847,9 @@ class Codec(Target):
     memory = None
     statuses = (2,)
     first = 1
-    # The helper keeps the parts of a file and the rows of a picture for the jobs after them.
-    timely = re.compile(rb'"part"|"encodePng"')
+    # The helper keeps the parts of a file, the rows of a picture and a font that is not unloaded for the jobs after them, so that both
+    # programs have to run the same jobs.
+    plain_every = 1
     fixed = (0, 1, 3)
     FRAMES = [{"selfTest": {}}, {"part": {"bytes": "AAAA"}}, {"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}}, {"unloadFont": {"fontId": "10"}}, {"fontFeatures": {"fontId": "0"}}, {"fontAxes": {"fontId": "3"}},
               {"fontMetrics": {"fontId": "0", "size": 1024, "variations": []}}, {"covers": {"fontId": "0", "codePoints": [97, 65039, 1114111]}}, {"bidiLevels": {"codePoints": [1488, 40, 97, 41], "direction": "auto"}},

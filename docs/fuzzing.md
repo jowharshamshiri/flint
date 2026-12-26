@@ -37,7 +37,7 @@ inputs before it (`"alone": false`) runs those first.
 ### The report
 
 `FOLDER/TARGET-SEED.report.json` has the count of inputs, their rate, the processor's and the wall clock's seconds, the
-places of the code that were reached, the peak of each program's memory in MiB, and the findings. `slow` lists inputs of
+places of the code that were reached, in all and of each crate, the peak of each program's memory in MiB, and the findings. `slow` lists inputs of
 which a repeated part took far more time when it was repeated four times as often. Those are to be looked at: they are no
 findings by themselves.
 
@@ -47,12 +47,26 @@ findings by themselves.
 |---|---|---|
 | `parser` | The HTML parser, through `tests/html5lib`'s program | A document in pieces gives the tree that it gives whole, and no tree is found corrupt |
 | `js` | The lexer, compiler and virtual machine, through `tests/test262`'s program | The engine never finds itself broken (`defect`) |
-| `css` | Style sheets, declarations, selectors and media queries, and the styles of a small page | The text of what is parsed parses to what gives the same text, but for the order of a block's declarations, which CSSOM's shorthands may change |
-| `dom` | HTML, then up to 256 operations on its nodes | After each operation links agree, no node is its own ancestor, and each has its tree's document |
+| `css` | Style sheets, declarations, selectors and media queries, the styles of a small page, and the values of SVG's attributes | The text of what is parsed parses to what gives the same text, but for the order of a block's declarations, which CSSOM's shorthands may change; a path's too |
+| `dom` | HTML or XML, then up to 256 operations on its nodes | After each operation links agree, no node is its own ancestor, and each has its tree's document |
 | `url` | The URL parser and the setters, through `tests/url`'s program | A URL's text parses to the same URL, after a setter too |
 | `wire` | JSON, request lines, frames and the configuration | JSON is accepted and read as Python's strict reader does, and a stream gives the same however it is cut |
 | `ipc` | A channel's frames of both sides, and the launcher's replies | Each verdict is that of a model of §8.3 in the driver |
 | `codec` | The codec helper, with its images, fonts, shaping and bidi | Replies are the protocol's, and sizes agree with what is sent |
+
+The rattle cans whose code a target runs, beside Flint's crates:
+
+| Target | Cans |
+|---|---|
+| `parser` | hatch, ampersnake, nest |
+| `js` | diamondback, strike, mathcan, almanac, unicoil |
+| `css` | snip, forage, coral, squiggle, unicoil, nest |
+| `dom` | nest, hatch, ampersnake, vertebra |
+| `url` | slither, forktongue, unicoil |
+| `wire`, `ipc` | jaws |
+
+`codec` runs none. The cans of other parts, such as those of HTTP's headers, cookies, Content Security Policy and drawing, are reached by no
+target.
 
 Inputs come from the WPT and Test262 snapshots, the schemas, and grammars for HTML, CSS, JavaScript and URLs
 (`grammars.py`), and are changed by bytes and by words (`mutate.py`).
@@ -60,10 +74,10 @@ Inputs come from the WPT and Test262 snapshots, the schemas, and grammars for HT
 ## What makes a fault show
 
 - **Checked programs.** An unproved build of Rattle checks nothing when it runs. `tests/fuzz/checked` therefore builds
-  copies of the crates in Rattle's Rust dialect, where a bad index, an overflow, a division by zero and a shift out of
+  copies of the crates, and of the cans above, in Rattle's Rust dialect, where a bad index, an overflow, a division by zero and a shift out of
   range end the program with the file and line. The copies differ from the crates in the dialect's line and in bounds that
   the dialect refuses to have written (`checked.bzl`).
-- **The product's programs.** One input in 16, and each that reaches new code, also runs in a plain build, whose answers have
+- **The product's programs.** One input in 16, all of `codec`, and each that reaches new code, also runs in a plain build, whose answers have
   to be the same bytes.
 - **Sanitizers.** `tests/fuzz/codec` builds the codec helper and its libraries with the address and undefined-behaviour
   sanitizers. The product's own libraries are built apart from these.
