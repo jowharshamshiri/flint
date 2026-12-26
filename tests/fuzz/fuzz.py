@@ -80,7 +80,8 @@ class Campaign:
         } if codec else {}
         self.checked = Program(checked + arguments, self.coverage, memory=self.target.memory, environment=environment, **common)
         self.plain = Program([paths["plain." + program]] + arguments, memory=2 << 30, **common)
-        self.less = Program([paths["less." + self.target.less]], memory=2 << 30, **common) if self.target.less else None
+        # A loop of 64 KiB, which is as long as an input gets, takes half a minute with that fuel.
+        self.less = Program([paths["less." + self.target.less]], memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.less else None
         self.found = {}
         self.slow = []
         self.count = 0
