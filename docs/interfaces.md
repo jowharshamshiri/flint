@@ -381,7 +381,7 @@ their messages with it, so each text has one definition.
 | `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_header(value)`, `value(policy, from, to) -> Option<Vec<u8>>`, `hides_origin(policy, from, to)`, `without_credentials(url)`, `Source {url, policy}`: the referrer policies, and the `Referer` and `Origin` that each gives (Referrer Policy §3, §8; Fetch §3.2) |
 | `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
 
-Tests: `//crates/policy:policy_test` and `//tests/url:url_test` (WPT's
+Tests: `//crates/policy:policy_test`, with properties of URLs, origins and addresses made from a seed (T08), and `//tests/url:url_test` (WPT's
 urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
 ## The `transport` crate
@@ -427,6 +427,9 @@ attribute.
 Beside the node kinds of §7 the tree has two that the pinned DOM and HTML standards define: ProcessingInstruction, which the HTML parser
 makes from `<?...>`, and Attr, made when script asks for an attribute as a node. `move_before` is the pinned standard's moveBefore, which
 §7 does not list.
+
+Tests: `//tests/cans:nest_test`, nest's own on the commit and the toolchain that flint pins. Among them are changes made at random from a
+seed, after each of which the tree's links agree, it has no cycle, and no node is deeper than the limit (T08).
 
 ## The `html` crate
 
