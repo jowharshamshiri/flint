@@ -35,6 +35,8 @@ LIVES = (1, 10, 100, 1000, 5000)
 # One in so many is given many times to one program, whose memory is not to grow, and has a part of it repeated, whose time is not to.
 GROWTH_EVERY = 2000
 GROWTH_KIB = 64 * 1024
+# The most of the processor's time, about, that the repeats of one input take.
+GROWTH_SECONDS = 20
 
 
 def encoded(parts):
@@ -169,6 +171,12 @@ class Campaign:
         """Memory that one program keeps from an input that it is given again and again, and time that grows faster than an input does."""
         parts = rng.choice(self.kept)
         many = max(20, min(400, 200000 // (1 + sum(map(len, parts)))))
+        try:
+            self.plain.converse(self.target.session(parts, self.plain))
+        except Fault as fault:
+            self.note(fault, parts, [(parts, True)])
+            return
+        many = max(20, min(many, int(GROWTH_SECONDS / max(self.plain.took, 0.001))))
         peaks = []
         for count in (many // 10, many):
             self.plain.stop()
