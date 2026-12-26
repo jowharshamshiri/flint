@@ -262,7 +262,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `at-rules-outside-profile`, by subtest | F09's at-rules; F07: APIs outside profile absent | Four cases of `attr()`, of which a part rests on a registered custom property: `/css/css-values/attr-all-types.html` and `attr-css-wide-keywords.html` set aside five subtests that expect the initial value of an `@property` rule, and `attr-security.html` and `attr-cycle.html` end where they call `CSS.registerProperty()` (`ends_in`), after the subtests that they require. What the first asks after that, `style_test`'s part `routes` asks of Flint |
 | `values-outside-profile`, by subtest | F10, F11 | Keywords of later levels, or that the frozen level itself leaves out, set aside in 15 cases: `x-start` to `y-end` in `background-position-x` and `-y`; `border-area` in `background`; `spelling-error` and `grammar-error` in `text-decoration-line`; `keep-hangul`, `manual` and `auto-phrase` in `word-break` (CSS Text 4); two keywords at once in `object-fit`; `run-in`, `ruby`, `math` and `grid-lanes` in `display`; and the values of CSS Inline 3 in `vertical-align`: `first` and `last`, more baselines, and a baseline beside a shift |
 | `properties-outside-profile`, by subtest | F10: 2D transforms; F11: no 3D filters/compositing requirement | In ten cases of `css-transforms/` the subtests of 3D are set aside: a `rotate` about an axis, a third value of `scale` or `translate` that leaves the plane, `rotateX()`, `rotateY()`, `scale3d()`, `matrix3d()`, `translateZ()` and `perspective()`, and the properties of 3D |
-| interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Seven cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `cssom-view` (`matchMedia`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
+| interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Six cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
 | `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
 | `svg-outside-profile`, markers | F11: SVG basic shapes, path, fill and stroke; F07 | `/svg/painting/scripted/SVGMarkerElement-orientType-synchronization.html`, whose every subtest asks a marker element through `SVGMarkerElement` |
 | `svg-outside-profile`, by script | F11: SVG basic shapes, path, fill and stroke; F07 | `/svg/painting/scripted/marker-element-added.html`, whose script makes a `marker` element, and `/css/css-transforms/css-transforms-transformlist.html`, whose script reads `SVGGraphicsElement.transform.baseVal` |
@@ -294,7 +294,7 @@ The cases and subtests that `contradicts-frozen-standard` takes out:
 ## WPT: CSS parsing, selectors and cascade
 
 Scope: `css/css-cascade/`, `css/css-conditional/`, `css/css-syntax/`, `css/css-variables/`, `css/cssom/`,
-`css/mediaqueries/` and `css/selectors/` (F09: the syntax, selectors, the cascade and its layers, custom
+the cases of `matchMedia` and MediaQueryList of `css/cssom-view/`, `css/mediaqueries/` and `css/selectors/` (F09: the syntax, selectors, the cascade and its layers, custom
 properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 
 ### Where a case runs
@@ -329,14 +329,14 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
 | `custom-elements` | the same | Custom elements, `:defined`, `:state()` |
 | `selectors-outside-profile` | F09's list of selectors | Pseudo-classes and pseudo-elements that F09 does not name |
-| `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features |
+| `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features, in `@media` and `matchMedia` |
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
 | `css-nesting` | F09's list of features | CSS Nesting: nested style rules, `&`, nested declarations, and conditional or layer rules inside a style rule |
 | `properties-outside-profile` | F09, F10, F11: unsupported declarations follow fallback | Properties no F10 or F11 feature uses (filters, multi-column, ruby, 3D, text emphasis and the like), and `css-conditional/at-supports-font-tech-001`, which takes `font-tech(color-COLRv0)` as supported: color fonts are outside the profile, so the helper renders no COLR glyphs and the condition is rightly false |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | Values the css crate does not parse: `calc-size()` and units it does not hold (cap, ic, rcap, ric, rex, rch, the small, large, dynamic and logical viewport units, container query units, frequencies) |
 | `typed-om` | F07, F09: APIs outside profile absent | The CSS Typed OM |
 | `web-animations` | F07: APIs outside profile absent | The Web Animations API |
-| `cssom-view` | the same | CSSOM View: caretPositionFromPoint, matchMedia, element geometry |
+| `cssom-view` | the same | CSSOM View: caretPositionFromPoint, element geometry |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `workers` | §2 Excluded: service/shared/dedicated workers | Workers |
@@ -363,6 +363,7 @@ The cases and subtests that `contradicts-frozen-standard` takes out:
 | `/css/cssom/css-style-attr-decl-block.html`, 1 subtest | CSS Values 4, "style resource base URL": the "relevant settings object's API base URL" | a style attribute's `url()` to keep the base URL it was set under | the new base URL |
 | `/css/cssom/cssstyledeclaration-csstext.html`, 1 subtest | CSSOM, "serialize a CSS declaration block": a declaration between counts if it has "a different mapping logic"; CSS Logical 1 has two, flow-relative and physical | `margin-block` between two of `margin-inline` to keep them apart | both are flow-relative |
 | `/css/cssom/getComputedStyle-insets-sticky.html`, 72 subtests | CSS Positioned Layout 3: "For sticky positioned boxes, the inset is instead relative to the relevant scrollport's size" | percentages of the containing block | percentages of the scrollport |
+| `/css/cssom-view/MediaQueryList-addListener-handleEvent.html`, 2 subtests | Web IDL, "call a user object's operation": the realm is the callback object's, and what is thrown for one without the operation is of it | a TypeError of the frame whose list fires the event | one of the page that made the listener |
 | `/css/selectors/parsing/parse-is-where.html`, `:is(,,,)` and `:where(,,,)` | Selectors 4, forgiving selector lists: "Remove all failure items from selector list" | the commas serialized | nothing is left between the brackets |
 | `/css/css-variables/variable-reference-name-substitution-attr-taint.html`, 1 subtest | CSS Images 4, "Serialization": "omitting components when possible without changing the meaning"; 1x is the default | `1dppx` in an `image-set()` | none |
 | `/css/css-variables/variable-presentation-attribute.html`, `fill`, `stroke`, `stop-color` and `pointer-events` | CSS Color 4 serializes a color that is computed as `rgb()`; SVG 2: `stroke` is `none` and `stop-color` black at first, `pointer-events` is `auto` | `black`, nothing, nothing and `visiblePainted` | `rgb(0, 0, 0)`, `none`, `rgb(0, 0, 0)` and `auto` |
@@ -648,7 +649,7 @@ The cases that expect a behaviour Flint chose otherwise, where a frozen standard
 | `/css/css-images/color-stop-light-dark-currentcolor-invalidation.html` | The same | The same | `light-dark(pink, currentColor)` in a gradient under `color-scheme: dark` to be its second color | its first, pink |
 | `/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.lightdark.colorscheme.html` | The same | The same | `light-dark()` on a canvas under `color-scheme: dark` to be its second color | its first |
 | `/css/css-color/light-dark-currentcolor-in-color.html` | The same | The same | `light-dark(red, currentColor)` under `color-scheme: dark` to be its second color | its first, red |
-| `/css/css-color/light-dark-image.html`, 21 subtests; `color-mix-variadic-computed-integration.html` and `color-mix-variadic-invalidation.html` beside it, one each; `system-color-support.html`, 12 | The same | The same | the second image or color of `light-dark()`, and other system colors, under `color-scheme: dark` | those of the light scheme |
+| `/css/css-color/light-dark-image.html`, 21 subtests; `light-dark-basic.html` beside it, whole; `color-mix-variadic-computed-integration.html` and `color-mix-variadic-invalidation.html` beside it, one each; `system-color-support.html`, 12 | The same | The same | the second image or color of `light-dark()`, and other system colors, under `color-scheme: dark` | those of the light scheme |
 
 The case that expects metadata no standard places:
 
@@ -771,7 +772,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,144 cases: 1,853 included (1,462 at `webapi`, 391 at `page`), 4,291 excluded; 174 included cases are partial.
+6,144 cases: 1,855 included (1,462 at `webapi`, 393 at `page`), 4,289 excluded; 174 included cases are partial.
 
 ### Properties that only a script names
 
@@ -904,7 +905,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 170 interfaces:
+page's scripts. It keeps 172 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -927,6 +928,8 @@ page's scripts. It keeps 170 interfaces:
   `scrollIntoView`, `scrollTo` and its like on elements and the window, `elementFromPoint`, `scrollingElement`, and `DOMRect`,
   `DOMRectReadOnly` and `DOMRectList`. F10's scrolling and §8.2's `scroll` show them, and cases of the `page` gate use them. A
   scroll is instant whatever its `behavior`.
+- `matchMedia`, with `MediaQueryList` and `MediaQueryListEvent` (CSSOM View): the media features are F09's, `width`, `height`, `orientation` and
+  `prefers-color-scheme`, which is light. A query of any other is unknown, so false, and its `media` is as it was written.
 - Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData`,
   `TextMetrics`, and `DOMMatrix` with `DOMMatrixReadOnly`, which `getTransform` gives: its numbers (`a` to `f`, `m11` to `m44`), `is2D`,
   `isIdentity`, `toFloat32Array` and `toFloat64Array`, without a constructor, transform methods or a text form. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
@@ -969,7 +972,7 @@ them.
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
 option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
-`matchMedia`, `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
+`structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
 
@@ -1026,7 +1029,6 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `reporting` | F08's directives; F07: APIs outside profile absent | Cases that learn of a violation by a report, over the network or by ReportingObserver |
 | `navigation-api` | F07: APIs outside profile absent | `window.navigation` |
 | `font-loading` | the same | `document.fonts` |
-| `cssom-view` | the same | `matchMedia` |
 | `embedded-objects` | F14's frames | A document in an `object` element |
 | `forms-outside-profile` | F12's list of input types | An input of the type `image` |
 | `dialogs-and-print` | §2 Excluded: printing | `print`, `alert` and their kin |
@@ -1140,6 +1142,8 @@ It leaves out, each by a `contradicts_frozen` rule:
   "This happens without any unload events firing (the element's content document is destroyed, not unloaded)".
 - `/xhr/open-url-multi-window-4.htm`: it expects an `error` event of a request whose window went with its iframe. HTML, aborting a document,
   has the fetch canceled, "discarding any tasks queued for them".
+- `/html/semantics/embedded-content/the-img-element/source-media-outside-doc.html`: it expects `currentSrc` to be the address that a changed media
+  query chooses, `data:,b`, though that is no image. HTML, "Reacting to environment changes", has the new request pending until its image is there.
 
 Flint goes beyond the pinned HTML Standard in one check. A script element whose module is in the module map already gets it from there,
 with no fetch and so, by the standard's text, no check of the page's policy: a `modulepreload` link, whose request counts as "not

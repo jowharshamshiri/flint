@@ -1,0 +1,153 @@
+//! Media queries as scripts ask them (CSSOM View §4.2, #the-mediaquerylist-interface): `matchMedia` makes a MediaQueryList, which says
+//! whether the page's viewport matches now, and is told in a frame when that has changed.
+
+use crate::events::{self, Events};
+use crate::interfaces::*;
+use crate::nodes::forget_freed;
+use crate::realm::Interfaces;
+use crate::resources::environment;
+use crate::text as units;
+use crate::view;
+use crate::window::{Window, text};
+use css::media::MediaList;
+use css::text as csstext;
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::heap::Roots;
+use js::value::{Ref, Value};
+use nest::events::Target;
+use nest::node::Dom;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+#[derive(Drop)]
+struct Entry {
+    list: MediaList,
+    object: Ref,
+    /// Its place among those that the document made.
+    made: u64,
+    /// Whether it matched when changes were last reported, or when it was made.
+    matched: bool,
+}
+
+/// The MediaQueryLists of a document, by their numbers among the page's event targets.
+#[derive(Drop)]
+pub struct Queries {
+    entries: HashMap<u64, Entry>,
+    made: u64,
+}
+
+impl Queries {
+    pub fn new() -> Queries {
+        Queries { entries: HashMap::new(), made: 0 }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Forgets the list whose object a collection freed.
+    pub fn forget(&mut self, number: u64) {
+        self.entries.remove(&number);
+    }
+
+    /// The collector's roots: a list that something listens to lives while its document does, whoever has it.
+    pub fn trace(&self, dom: &Dom, targets: &Events, out: &mut Roots) {
+        if self.entries.len() == 0 {
+            return;
+        }
+        for number in targets.heard(dom) {
+            if let Some(entry) = self.entries.get(&number) {
+                out.values.push(Value::Object(entry.object));
+            }
+        }
+    }
+}
+
+/// `matchMedia(query)`.
+#[unconfined]
+fn match_media(agent: &mut Agent<Window>, query: Value, budget: u32) -> Completion<Value> {
+    let list = MediaList::parse_text(&csstext::from_dom(&text(agent, query, budget)?));
+    view::fit(&mut agent.host);
+    let matched = list.matches(&environment(&agent.host));
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let prototype = agent.host.page.interfaces.prototype(I_MEDIA_QUERY_LIST);
+    let own = Interfaces::create(agent, I_MEDIA_QUERY_LIST, number, prototype, &[])?;
+    let Value::Object(object) = own else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    let queries = &mut agent.host.page.queries;
+    queries.made = queries.made.saturating_add(1);
+    queries.entries.insert(number, Entry { list, object, made: queries.made, matched });
+    Ok(own)
+}
+
+/// The members of MediaQueryList, and `matchMedia`; None for any other.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    if id == WINDOW_MATCH_MEDIA {
+        return Ok(Some(match_media(agent, argument(arguments, 0), budget)?));
+    }
+    if !matches!(id, MEDIA_QUERY_LIST_MEDIA | MEDIA_QUERY_LIST_MATCHES | MEDIA_QUERY_LIST_ADD_LISTENER | MEDIA_QUERY_LIST_REMOVE_LISTENER) {
+        return Ok(None);
+    }
+    let Some((_, number)) = crate::collections::platform(agent, this) else { return Err(Abrupt::Defect) };
+    if id == MEDIA_QUERY_LIST_ADD_LISTENER || id == MEDIA_QUERY_LIST_REMOVE_LISTENER {
+        // A listener of `change`, as `addEventListener` and `removeEventListener` have it.
+        let kind = agent.ascii(b"change")?;
+        agent.roots.push(kind);
+        let as_id = if id == MEDIA_QUERY_LIST_ADD_LISTENER { EVENT_TARGET_ADD_EVENT_LISTENER } else { EVENT_TARGET_REMOVE_EVENT_LISTENER };
+        let changed = events::change_listener(agent, as_id, Target::Host(number), &[kind, argument(arguments, 0)], budget);
+        agent.roots.pop();
+        return Ok(Some(changed?));
+    }
+    if id == MEDIA_QUERY_LIST_MATCHES {
+        view::fit(&mut agent.host);
+    }
+    let environment = environment(&agent.host);
+    let Some(entry) = agent.host.page.queries.entries.get(&number) else { return Err(Abrupt::Defect) };
+    if id == MEDIA_QUERY_LIST_MATCHES {
+        return Ok(Some(Value::Boolean(entry.list.matches(&environment))));
+    }
+    let media = csstext::to_dom(&entry.list.serialize());
+    Ok(Some(agent.string(&media)?))
+}
+
+/// "Evaluate media queries and report changes" (CSSOM View §4.2): tells each list that matches now and did not, or the other way round,
+/// the oldest first.
+#[unconfined]
+pub fn report_changes(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let environment = environment(&agent.host);
+    let mut changed: Vec<(u64, u64)> = Vec::new();
+    for (&number, entry) in &agent.host.page.queries.entries {
+        if entry.list.matches(&environment) != entry.matched {
+            changed.push((entry.made, number));
+        }
+    }
+    changed.sort();
+    for (made, number) in changed {
+        // What an earlier one's listeners ran may have had a list collected, and another take its number.
+        let Some(entry) = agent.host.page.queries.entries.get_mut(&number) else { continue };
+        if entry.made != made {
+            continue;
+        }
+        let matches = entry.list.matches(&environment);
+        entry.matched = matches;
+        let object = entry.object;
+        let media = csstext::to_dom(&entry.list.serialize());
+        agent.roots.push(Value::Object(object));
+        let told = tell(agent, number, &media, matches, budget);
+        agent.roots.pop();
+        told?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, number: u64, media: &[u16], matches: bool, budget: u32) -> Completion<()> {
+    let media = agent.string(media)?;
+    let values = [(MEDIA_QUERY_LIST_EVENT_MEDIA, media), (MEDIA_QUERY_LIST_EVENT_MATCHES, Value::Boolean(matches))];
+    events::fire(agent, Target::Host(number), None, b"change", I_MEDIA_QUERY_LIST_EVENT, (false, false), &values, budget)?;
+    Ok(())
+}
