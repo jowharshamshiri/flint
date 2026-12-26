@@ -112,7 +112,7 @@ class Parser(Target):
 
     def _frame(self, rng, data):
         fragment = rng.random() < 0.3
-        cuts = b"".join(struct.pack(">H", rng.choice((0, 1, 1, 2, 3, rng.randrange(1 + len(data))))) for _ in range(rng.choice((1, 3, 30, 255))))
+        cuts = b"".join(struct.pack(">H", rng.choice((0, 1, 1, 2, 3, rng.randrange(1 + min(len(data), 0xFFFF))))) for _ in range(rng.choice((1, 3, 30, 255))))
         return [bytes([rng.randrange(2), 1 + rng.randrange(3) if fragment else 0]), rng.choice(self.NAMES) if fragment else b"", cuts, data]
 
     def change(self, rng, parts, other):
