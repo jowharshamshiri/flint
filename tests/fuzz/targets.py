@@ -164,7 +164,8 @@ def callbacks():
                 out.append(prelude + " " + text + "; Promise.resolve().then(function f(n) { n = n | 0; if (n < 80) return Promise.resolve(n + 1).then(f); print(J(out)); });")
             elif line and not line.startswith("#"):
                 raise ValueError("callbacks.txt: " + line)
-    return [[b"script", script.encode()] for script in out]
+    # What is told later is so of a module as well, whose promise its host holds meanwhile.
+    return [[b"script", script.encode()] for script in out] + [[b"module", script.encode()] for script in out if "print(J(out))" in script]
 
 
 class Js(Target):
