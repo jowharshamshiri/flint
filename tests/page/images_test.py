@@ -86,6 +86,13 @@ DENSE = [("", [300, 150]), ("width='60'", [30, 150]), ("height='40'", [300, 20])
 for number, (root, _) in enumerate(DENSE):
     FILES[f"/dense{number}.svg"] = (SVG, f"<svg {NS} {root}/>")
 FILES["/dense"] = ("text/html", "<!doctype html>" + "".join(f"<img srcset='dense{number}.svg 2x'>" for number in range(len(DENSE))))
+# What a script has styles use once the page is laid out: pictures that are only painted, and later one that a box has its size from.
+FILES["/repaints"] = ("text/html", """<!doctype html><style>body { margin: 0 } div { position: absolute; top: 0; width: 20px; height: 20px } span { position: absolute; top: 40px }
+.go #a { background: url(late.png?a) } .go #b { left: 20px; background: red; mask: url(late.svg?b) } .go #c { left: 40px; border: 5px solid red; border-image: url(late.png?c) 1; width: 10px; height: 10px }
+.more span::before { content: url(late.png?d) }</style><div id=a></div><div id=b></div><div id=c></div><span id=d></span><script>
+const wait = time => new Promise(r => setTimeout(r, time)), places = () => [a.offsetWidth, b.offsetLeft, c.offsetWidth, d.offsetWidth];
+const go = async () => { document.body.className = 'go'; const first = places(); await wait(1000); return [first, places()]; };
+const more = async () => { document.body.className += ' more'; const first = d.offsetWidth; for (let i = 0; i < 200 && !d.offsetWidth; i++) await wait(20); return [first, d.offsetWidth > 0]; };</script>""")
 # A sheet that blocks rendering comes late: until then the page has no style that a transition goes from.
 FILES["/blocked"] = ("text/html", "<!doctype html><link rel=stylesheet href=late.css><p>x</p>")
 FILES["/late.css"] = ("text/css", "p { color: green; transition: 100s step-end }")
@@ -215,6 +222,24 @@ def late(flint, origin):
     check(isinstance(answer, dict), "a font and a picture that are not there do not hold it", answer)
 
 
+def repaints(flint, origin):
+    """Pictures that come after the page was laid out are painted, whether or not they move a box."""
+    def row(y):
+        shown = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+        return shown if y is None else [tuple(shown[y][x * 4:x * 4 + 3]) for x in range(len(shown[y]) // 4)]
+    flint.ask("navigate", url=origin + "/repaints")
+    check(set(row(10)) == {WHITE}, "nothing is there at first")
+    answer = flint.ask("evaluate", source="() => go()")
+    check(answer == {"value": [[20, 20, 20, 0]] * 2}, "pictures that are only painted move nothing as they come", answer)
+    # Nothing else has changed since: these are drawn for the pictures alone.
+    found = row(10)
+    check((found[10], found[25], found[35], found[42]) == (GREEN, RED, WHITE, WHITE), "a background is painted once it comes, and a mask lets through what its picture covers", found[:60])
+    check(row(2)[42] == GREEN, "and a border image of one pixel has the corners, in place of the border")
+    answer = flint.ask("evaluate", source="() => more()")
+    check(answer == {"value": [0, True]}, "a picture in a content gives its box a size as it comes", answer)
+    check([tuple(line[:3]) for line in row(None)[40:80]].count(GREEN) == 1, "and is there")
+
+
 def early(flint, origin):
     """The fonts of a document's styles are asked for once it is parsed, before its first frame."""
     flint.ask("navigate", url=origin + "/early")
@@ -328,7 +353,7 @@ def held(folder, origin):
     flint.close()
 
 
-PARTS = [files, late, early, instead, zero, dense, blocked, shown, chooses, lazy, masks]
+PARTS = [files, late, repaints, early, instead, zero, dense, blocked, shown, chooses, lazy, masks]
 
 
 def main():
