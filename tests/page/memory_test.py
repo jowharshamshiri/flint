@@ -6,8 +6,8 @@
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
 RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
 of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
-of a style sheet apply to few elements and to many. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a
-worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
+of a style sheet apply to few elements and to many. `article` has a page of the shape of a long article shown within half of the memory.
+`without_a_page` has a supervisor take the memory, which ends the session. `crash` has a worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
 
@@ -32,6 +32,11 @@ PAGES = {
     # element, and stands for the many longhands of `border`.
     **{f"/values/{count}": "<!doctype html><style>:root { --long: " + "a" * 131072 + " } body, div { border: " + "b" * 131072 + " var(--none) }</style>"
        + "".join(f"<div style='margin-left: {i}px'>x</div>" for i in range(count)) for count in (4, 200)},
+    # The shape of a long article: the root has 200 custom properties that every element inherits, elements beside one another take their
+    # colors from them, and many have a `::before`.
+    "/article": "<!doctype html><style>:root { " + "; ".join(f"--color-of-some-part-{i:03}: rgb({i}, {i}, {i})" for i in range(200)) + " }"
+       + " p, li, a, b { color: var(--color-of-some-part-001); border-color: var(--color-of-some-part-002) } li::before { content: '-'; color: var(--color-of-some-part-003) }</style>"
+       + "".join(f"<p>{i} <a href=x>one</a> <b>two</b></p><ul><li>three<li>four <a href=y>five</a></ul>" for i in range(600)),
     "/tokens": "<!doctype html><style>" + "a " * (8 * MIB - 100) + "</style><p>p</p>",
 }
 
@@ -161,6 +166,21 @@ def values(launchers, origin):
     check(most[200] - most[4] < 48 * MIB, f"and take as much memory for many as for few: {most[4] / MIB:.0f} and {most[200] / MIB:.0f} MiB", most)
 
 
+def article(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 60000)
+        answer = flint.ask("navigate", url=origin + "/article")
+        # A class that no rule names has every style looked up again.
+        source = "() => { document.body.className = 'x'; const all = [...document.querySelectorAll('p, li, a, b')]; return all.filter(e => getComputedStyle(e).color === 'rgb(1, 1, 1)').length; }"
+        found = flint.ask("evaluate", source=source)
+        shown = flint.ask("screenshot")
+        check(isinstance(answer, dict) and found == {"value": 3600} and isinstance(shown, dict), "a page of an article's shape is shown, and again after a change",
+              (answer, found, shown if isinstance(shown, str) else "a picture"))
+        most = sum(peak(pid) for pid in processes(flint).values())
+        check(most <= 256 * MIB, f"within 256 MiB: {most / MIB:.0f}", most)
+        check(flint.close() == 0, "close ends flint with 0")
+
+
 def without_a_page(launchers, origin):
     done = subprocess.run([launchers[2], "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env={})
     check(done.returncode == 4 and done.stdout == "" and '"code":"FATAL"' in done.stderr and "more memory" in done.stderr,
@@ -180,7 +200,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, values, without_a_page, crash]:
+    for part in [ceiling, natively, evaluated, elements, values, article, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()
