@@ -472,8 +472,9 @@ element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree
 exact fixed-point values in millionths (`text::Num`), since CSSOM serializes at most six decimals; only the components of
 colors are doubles, those of the can coral ([cans.md](cans.md)).
 A session's style sheets hold at most `sheet::MAX_RULES` (100,000) rules, and declarations and parts of values that come to
-`sheet::MAX_WEIGHT` (2,000,000) together, which bounds their memory: a sheet is parsed no further than just past either, and `webapi`
-then ends the page with RESOURCE_LIMIT.
+`sheet::MAX_WEIGHT` (2,000,000) together, which bounds their memory. `Block::weight` counts them, and as one part each 25 characters of a
+custom property's name and of a text that waits for its element (a custom property's value, or one with `var()` or `attr()`), once for
+the longhands of one shorthand. A sheet is parsed no further than just past either, and `webapi` then ends the page with RESOURCE_LIMIT.
 
 | Module | Public interface |
 |---|---|

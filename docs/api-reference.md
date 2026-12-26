@@ -165,7 +165,8 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Copies of formatting elements that markup does not nest right, such as `b` in `<b><p></b>` | 16,777,216 characters of their attributes' names and values, and 32 for each attribute, for one document or one piece of markup that script sets | Ends the page |
 | Nodes looked at for the places that `<template for>` fills | 16,777,216 for one document or one piece of markup that script sets | Ends the page |
 | Style sheets that apply | 100 | Ends the page |
-| CSS rules | 100,000, with 2,000,000 declarations and parts of their values | Ends the page |
+| CSS rules | 100,000, with 2,000,000 declarations and parts of their values together. Each 25 characters of a custom property's name, and of the value of a custom property or a declaration with `var()` or `attr()`, count as one part: 50,000,000 characters are too many | Ends the page |
+| Custom properties of `style` attributes, and values that `var()` puts together | The memory of the session. A value that `var()` makes longer than 1,048,576 characters is invalid | As for memory |
 | JavaScript heap | 128 MiB | Ends the page |
 | Scripts and modules together | 16 MiB | Ends the page |
 | Steps of one task | 10,000,000 | Stops the task, and says so in the console; ends the page if a command waits for it |

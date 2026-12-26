@@ -433,7 +433,7 @@ def last_words(launcher, origin):
 HEAP = "The page's JavaScript heap is more than 128 MiB"
 STEPS = "Script that a command waits for ran past the page's limit of steps"
 NODES = "The document has more than 100000 nodes, or nodes that are more than 256 deep"
-RULES = "The page's style sheets hold more than 100000 rules, or too many declarations"
+RULES = "The page's style sheets hold more than 100000 rules, or too many or too long declarations"
 DEEP = "The document's markup nests nodes more than 256 deep, or has more than 512 elements open at once"
 BOXES = "The page has boxes more than 512 levels within one another, an SVG picture's elements more than 256, or too many boxes"
 

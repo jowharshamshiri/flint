@@ -6,7 +6,8 @@
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
 RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
 of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
-of a style sheet apply to few elements and to many. `article` has a page of the shape of a long article shown within half of the memory.
+of a style sheet apply to few elements and to many. `long_values` has custom properties of 100 KB each, more than the memory holds: from script,
+from style sheets, from `style` attributes and from var(). `article` has a page of the shape of a long article shown within half of the memory.
 `spaces` reads the address space
 that each process may have. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
@@ -25,6 +26,8 @@ from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 MIB = 1024 * 1024
 MOST = 512 * MIB
 MESSAGE = "the page was ended: the session has used up its 512 MiB of memory"
+RULES = "The page's style sheets hold more than 100000 rules, or too many or too long declarations"
+LONG = "a" * 100_000
 # A sheet of 16 MiB whose tokens are one letter each and make no rule: it is within every limit that counts.
 PAGES = {
     "/": "<!doctype html><p id=p>home</p>",
@@ -38,6 +41,10 @@ PAGES = {
     "/article": "<!doctype html><style>:root { " + "; ".join(f"--color-of-some-part-{i:03}: rgb({i}, {i}, {i})" for i in range(200)) + " }"
        + " p, li, a, b { color: var(--color-of-some-part-001); border-color: var(--color-of-some-part-002) } li::before { content: '-'; color: var(--color-of-some-part-003) }</style>"
        + "".join(f"<p>{i} <a href=x>one</a> <b>two</b></p><ul><li>three<li>four <a href=y>five</a></ul>" for i in range(600)),
+    # 600 values in four sheets, each within a resource's 16 MiB, and 1,500 values that var() makes of one.
+    "/linked": "<!doctype html>" + "".join(f"<link rel=stylesheet href=/linked/{i}.css>" for i in range(4)) + "<p>x</p>",
+    **{f"/linked/{i}.css": "p { " + "".join(f"--p{i}-{j}: {LONG}; " for j in range(150)) + "}" for i in range(4)},
+    "/put-together": f"<!doctype html><style>p {{ --v: {LONG}; " + "".join(f"--w{i}: var(--v) {i}; " for i in range(1500)) + "}</style><p>x</p>",
     "/tokens": "<!doctype html><style>" + "a " * (8 * MIB - 100) + "</style><p>p</p>",
 }
 
@@ -47,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = PAGES[self.path].encode()
         try:
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", "text/css" if self.path.endswith(".css") else "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -167,6 +174,35 @@ def values(launchers, origin):
     check(most[200] - most[4] < 48 * MIB, f"and take as much memory for many as for few: {most[4] / MIB:.0f} and {most[200] / MIB:.0f} MiB", most)
 
 
+def long_values(launchers, origin):
+    # The first three are the sheets', whose weight counts the length of a value; what elements hold is bounded by the session's memory.
+    each = "const long = 'a'.repeat(100000); for (let i = 0; i < 1500; i++)"
+    cases = [
+        ("that script gives a rule", "/", f"() => {{ const style = document.head.appendChild(document.createElement('style')); style.textContent = 'p {{}}'; const rule = style.sheet.cssRules[0]; {each} rule.style.setProperty('--p' + i, long); }}", RULES),
+        ("in rules that script inserts", "/", f"() => {{ const {{ sheet }} = document.head.appendChild(document.createElement('style')); {each} sheet.insertRule(`p {{ --p${{i}}: ${{long}} }}`); }}", RULES),
+        ("of style sheets", "/linked", None, RULES),
+        ("of style attributes", "/", f"() => {{ {each} document.body.appendChild(document.createElement('div')).style.setProperty('--p' + i, long); }}", MESSAGE),
+        ("that var() puts together", "/put-together", None, MESSAGE),
+    ]
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 60000)
+        supervisor, told = processes(flint)["flint-superviso"], []
+        for what, path, source, line in cases:
+            answer = flint.ask("navigate", url=origin + path)
+            if source is not None and isinstance(answer, dict):
+                answer = flint.ask("evaluate", source=source)
+                # An element's style is worked out once it is asked for.
+                if isinstance(answer, dict):
+                    answer = flint.ask("screenshot")
+            told.append(line)
+            after = flint.ask("navigate", url=origin + "/")
+            seen = [entry["message"] for entry in flint.ask("console")["entries"]]
+            check(answer == "RESOURCE_LIMIT" and seen == told, f"long custom properties {what} are RESOURCE_LIMIT, and the console names the limit",
+                  (answer if isinstance(answer, str) else "shown", seen))
+            check(isinstance(after, dict), "and the next page is shown", after)
+        check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
+
+
 def article(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 60000)
@@ -218,7 +254,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, values, article, spaces, without_a_page, crash]:
+    for part in [ceiling, natively, evaluated, elements, values, long_values, article, spaces, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()
