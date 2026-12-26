@@ -514,8 +514,11 @@ A host builds a `Computer` for a document, adds the sheets of `<link>` elements 
 (`styles.add_sheet`), and calls `invalidate` when the DOM, a sheet, the element state or the viewport changes. The
 resolved values of `width`, `height`, the margins, paddings and insets are their used values for a rendered element,
 which layout gives through `Used`; without layout they are the computed values. Every walk is bounded: selector
-and calc nesting at 32, @import at 16, selector matching by a budget of 4,096 steps, and var() substitution at 32
-levels and a million code points.
+and calc nesting at 32, @import at 16, and var() substitution at 32 levels and a million code points. A selector may take
+268,435,456 steps (`forage::MAX_STEPS`), asked of one element or, by `matched`, of the whole tree. Past that no style is worked out
+any more (`Computer::has_refused_selector`), and `webapi` ends the page with RESOURCE_LIMIT and a line in the console that names the limit: as
+it loads, where script asks for a style or a layout, and once the styles of a page that has loaded are worked out again
+(tests/page/limits_test.py, `named`).
 
 Tests: `//crates/css:css_test` (T04's selector and cascade tests: matching of every F09 selector and its case rules,
 specificity, the cascade's order through importance, the style attribute, layers, specificity and order, the revert

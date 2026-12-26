@@ -38,6 +38,7 @@ def picture(side, noise=False):
 PLAIN = "<!doctype html><p id=p>home</p>"
 # Its last half comes only once the requests of its script have been seen: the document's own request is one of those at once.
 # Elements that are not displayed and the text in each. With the document, its type, html, head and body they are 100,000 nodes.
+LONG_SELECTOR = "p:is(" + ",".join(f".c{i}" for i in range(10000)) + ")"
 MOST_NODES = "<!doctype html><body>" + "<i hidden>x</i>" * 49997 + "<i hidden></i>"
 SLOW = "<!doctype html><script>for (let i = 0; i < 12; i++) fetch('/wait?' + i);</script>"
 
@@ -85,6 +86,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.whole(text, zipped=url.path == "/bytes")
         body = {"/slow": SLOW, "/most-nodes": MOST_NODES, "/too-many-nodes": MOST_NODES + "<i hidden></i>", "/deep": "<!doctype html>" + "<div>" * 300, "/styled": "<!doctype html>" + STYLED,
                 "/right-to-left": "<!doctype html><p style='display: inline; white-space: pre'>" + "\u05d0" * 1100000,
+                # Each element is asked for 10,000 classes, and there are 30,000.
+                "/long-selector": f"<!doctype html><style>{LONG_SELECTOR} {{ top: 0 }}</style>" + "<p hidden></p>" * 30000,
                 "/boxes": "<!doctype html>" + "<div style='display: table-cell'><span style='display: inline-block'>" * 122 + "x"}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -435,6 +438,7 @@ STEPS = "Script that a command waits for ran past the page's limit of steps"
 NODES = "The document has more than 100000 nodes, or nodes that are more than 256 deep"
 RULES = "The page's style sheets hold more than 100000 rules, or too many or too long declarations"
 DEEP = "The document's markup nests nodes more than 256 deep, or has more than 512 elements open at once"
+SELECTOR = "A selector of the page's style sheets takes more than 268435456 steps to match"
 BOXES = "The page has boxes more than 512 levels within one another, an SVG picture's elements more than 256, or too many boxes"
 
 
@@ -449,6 +453,7 @@ def named(launcher, origin):
         ("depth by script", [(grow, [300])], NODES),
         ("CSS rules", [(fill, [[100001, "p{}"]])], RULES),
         ("a rule that a script fills", [(fill, [[40, "p{}"]]), ("() => { for (const r of document.styleSheets[0].cssRules) r.style.fontFamily = 'a,'.repeat(60000) + 'a'; }", [])], RULES),
+        ("a selector's steps by script", [("selector => { document.body.innerHTML = '<p></p>'.repeat(30000); const s = document.createElement('style'); s.textContent = selector + '{ top: 0 }'; document.head.append(s); for (const p of document.querySelectorAll('p')) getComputedStyle(p).top; }", [LONG_SELECTOR])], SELECTOR),
         ("the JavaScript heap", [("() => { globalThis.held = []; for (;;) held.push(new Uint8Array(1048576)); }", [])], HEAP),
         ("scripts and modules", [(script, [15 * MIB]), (script, [2 * MIB])], "The page's scripts and modules are more than 16 MiB"),
         ("steps", [("() => { for (;;) {} }", [])], STEPS),
@@ -463,12 +468,20 @@ def named(launcher, origin):
             flint.ask("navigate", url=origin + "/")
             seen = [message for _, _, _, message in told(flint)[before:]]
             check(answers[-1] == "RESOURCE_LIMIT" and seen == [line], f"the console names the limit of {what}, once", (answers, seen))
-        for path, line in [("/too-many-nodes", NODES), ("/deep", DEEP), ("/boxes", BOXES), ("/right-to-left", "A line of text from right to left has more than 262144 characters")]:
+        for path, line in [("/too-many-nodes", NODES), ("/deep", DEEP), ("/boxes", BOXES), ("/long-selector", SELECTOR), ("/right-to-left", "A line of text from right to left has more than 262144 characters")]:
             before = len(told(flint))
             answer = flint.ask("navigate", url=origin + path)
             flint.ask("navigate", url=origin + "/")
             seen = [message for _, _, _, message in told(flint)[before:]]
             check(answer == "RESOURCE_LIMIT" and seen == [line], f"and that which {path} passes as it loads", (answer, seen))
+        # A sheet that script adds to a page that has loaded is asked for by the next picture.
+        flint.ask("navigate", url=origin + "/")
+        before = len(told(flint))
+        flint.ask("evaluate", source="selector => { document.body.innerHTML = '<p hidden></p>'.repeat(30000); const s = document.createElement('style'); s.textContent = selector + '{ top: 0 }'; document.head.append(s); }", args=[LONG_SELECTOR])
+        answer = flint.ask("screenshot")
+        flint.ask("navigate", url=origin + "/")
+        seen = [message for _, _, _, message in told(flint)[before:]]
+        check(answer == "RESOURCE_LIMIT" and seen == [SELECTOR], "and that of a selector that a picture asks for", (answer, seen))
         # The document's own size is the network's to see: its page has not ended, and tells what it logged.
         before = len(told(flint))
         answer = flint.ask("navigate", url=origin + "/swollen")
