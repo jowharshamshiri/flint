@@ -793,6 +793,9 @@ static void serve_self_test(uint64_t id) {
   snprintf(number, sizeof number, "%ld", answer_of(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)));
   puts_text(&r, ",\"noNewPrivs\":");
   puts_text(&r, number);
+  snprintf(number, sizeof number, "%ld", answer_of(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)));
+  puts_text(&r, ",\"dumpable\":");
+  puts_text(&r, number);
   int opened = open("/etc/passwd", O_RDONLY | O_CLOEXEC);
   snprintf(number, sizeof number, "%ld", answer_of(opened));
   if (opened >= 0) close(opened);
@@ -870,6 +873,8 @@ static void serve(const char *body, size_t length) {
 static struct text input;
 
 int main(void) {
+  // From here on it leaves no core dump, which would hold a page's data.
+  if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) quit(4, "it could not be kept from leaving a core dump");
   // Hosts resolve through glibc's own files and DNS sources only. Any other source that a host's nsswitch.conf
   // names (mdns4_minimal, say) is a shared module that the static glibc would load: one built for the host's own
   // glibc, which fails glibc's start-up assertions and ends the helper.

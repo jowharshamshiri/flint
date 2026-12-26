@@ -165,42 +165,6 @@ static void require_stack(void) {
   _exit(3);
 }
 
-// Sees to it that no process of flint leaves a core dump, which would hold the page's memory: this one gets the limit, and its children start
-// with it. `pattern` is the text of kernel.core_pattern, NULL if it cannot be read.
-//
-// The limit is 1 and not 0: a pattern that gives dumps to a program, as Ubuntu's, ignores 0 (core(5)). Linux takes 1 as no dump at all
-// (fs/coredump.c), and a dump to a file needs more than a byte. A caller whose hard limit is 0 (sudo's rule for all that it starts, many
-// services) keeps an unprivileged launcher from 1. Then 0 does where dumps go to a file. Anywhere else flint is refused.
-static void limit_dumps(const char *pattern) {
-  struct rlimit it = {.rlim_cur = 1, .rlim_max = 1};
-  if (setrlimit(RLIMIT_CORE, &it) == 0) return;
-  if (errno != EPERM) startup_failed("setting the limit of core dumps");
-#define REMEDY \
-  "flint needs a hard limit of 1 byte or more, or none: with sudo by \\\"Defaults rlimit_core=default\\\" in sudoers, in a service by " \
-  "LimitCORE=infinity, in a container by its ulimit for core"
-  if (pattern == NULL) {
-    diagnose("STARTUP", "the hard limit of core dumps (ulimit -H -c) is 0, and kernel.core_pattern, which says whether that keeps them, cannot be read. " REMEDY, 0);
-    _exit(3);
-  }
-  // '|' is a program's, and '@' a socket's (Linux 6.16).
-  if (pattern[0] == '|' || pattern[0] == '@') {
-    diagnose("STARTUP", "the hard limit of core dumps (ulimit -H -c) is 0, which kernel.core_pattern ignores here, since it gives them to a program. " REMEDY, 0);
-    _exit(3);
-  }
-#undef REMEDY
-  it.rlim_cur = it.rlim_max = 0;
-  if (setrlimit(RLIMIT_CORE, &it) != 0) startup_failed("setting the limit of core dumps");
-}
-
-static void require_no_dumps(void) {
-  char text[256];
-  int fd = open("/proc/sys/kernel/core_pattern", O_RDONLY | O_CLOEXEC);
-  ssize_t got = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
-  if (fd >= 0) close(fd);
-  if (got >= 0) text[got] = '\0';
-  limit_dumps(got < 0 ? NULL : text);
-}
-
 // The number that a file of /proc/sys holds; -1 if the kernel does not have it.
 static long host_setting(const char *path) {
   char text[32];
@@ -243,7 +207,7 @@ static const int common_allowed[] = {
     SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_close, SYS_fstat, SYS_lseek, SYS_munmap, SYS_mremap, SYS_madvise,
     SYS_brk, SYS_futex, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
     SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_arch_prctl, SYS_getpid, SYS_getppid, SYS_gettid, SYS_getuid,
-    SYS_geteuid, SYS_getgid, SYS_getegid, SYS_prctl, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
+    SYS_geteuid, SYS_getgid, SYS_getegid, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
     SYS_nanosleep, SYS_getrandom, SYS_getrusage, SYS_prlimit64, SYS_sched_getaffinity, SYS_sched_yield, SYS_poll,
     SYS_ppoll, SYS_exit, SYS_exit_group, SYS_tgkill, SYS_sysinfo, SYS_getrlimit, SYS_restart_syscall,
 };
@@ -317,6 +281,19 @@ static void install_filter(enum role role) {
   JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1);
   REFUSE;
   ALLOW;
+
+  // prctl only to ask for no_new_privs, and to make the process leave no core dump, which each program does first (an execve undoes it,
+  // so the launcher cannot do it for them), and to ask whether it is so. None can be made to leave one again.
+  LOAD(nr);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_prctl, 0, 8);
+  LOAD(args[0]);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_GET_NO_NEW_PRIVS, 4, 0);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_GET_DUMPABLE, 3, 0);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_DUMPABLE, 0, 3);
+  LOAD(args[1]);
+  JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+  ALLOW;
+  REFUSE;
 
   // openat: a worker opens nothing. The supervisor opens for reading anywhere, and for writing only in the
   // private folder (its children's FIFOs); it never creates a file. The network helper and the codec helper open
@@ -527,6 +504,8 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
                              char **argv) {
   if (role != SUPERVISOR) {
     char map[64];
+    // The files below belong to the host's root while the process leaves no core dump, as it is by the launcher's. It holds nothing of a page.
+    if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) sandbox_failed("PR_SET_DUMPABLE");
     // Root in its own user namespace, mapped to the launcher's user, with no other identity.
     write_file("/proc/self/setgroups", "deny");
     snprintf(map, sizeof map, "0 %u 1\n", (unsigned)uid);
@@ -554,13 +533,11 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   // A supervisor whose caller has gone sees EPIPE and ends cleanly, rather than dying of SIGPIPE.
   if (role == SUPERVISOR && signal(SIGPIPE, SIG_IGN) == SIG_ERR) sandbox_failed("ignoring SIGPIPE");
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) sandbox_failed("PR_SET_NO_NEW_PRIVS");
-  if (prctl(PR_SET_DUMPABLE, 0) != 0) sandbox_failed("PR_SET_DUMPABLE");
   place(program, PROGRAM_FD, "placing the program's descriptor");
   if (fcntl(PROGRAM_FD, F_SETFD, FD_CLOEXEC) != 0) sandbox_failed("closing the program's descriptor on exec");
   arrange(fds, count);
   if (syscall(SYS_close_range, (unsigned)count, PROGRAM_FD - 1, 0) != 0) sandbox_failed("closing descriptors");
   if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
-  // That of core dumps it has from the launcher (limit_dumps).
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
   limit(RLIMIT_AS, (rlim_t)(role == WORKER ? WORKER_SPACE_KIB : SPACE_KIB) * 1024, "RLIMIT_AS");
   if (role != SUPERVISOR) {
@@ -625,18 +602,27 @@ static int replies = -1;  // the write end of the supervisor's descriptor 3
 // answers, its jobs for the codec helper and theirs. The launcher keeps the worker's ends for the next worker.
 static int lines[4][2];
 
-// Empties the lines of what an ended worker left in them.
+// Empties the lines of what an ended worker left in them. That is a page's, so nothing of it stays for the children to come, which start as
+// copies of the launcher. (splice to /dev/null would not do: it takes from a pipe that it can be read without waiting, as the worker does.)
 static bool drain_lines(void) {
   char rest[65536];
-  for (int i = 0; i < 4; i++) {
+  bool drained = true;
+  int error = 0;
+  for (int i = 0; i < 4 && drained; i++) {
     ssize_t got;
     while ((got = read(lines[i][0], rest, sizeof rest)) != 0) {
       if (got < 0 && errno == EINTR) continue;
       if (got < 0 && errno == EAGAIN) break;
-      if (got < 0) return false;
+      if (got < 0) {
+        error = errno;
+        drained = false;
+        break;
+      }
     }
   }
-  return true;
+  explicit_bzero(rest, sizeof rest);
+  if (!drained) errno = error;
+  return drained;
 }
 
 static struct child *find(uint64_t generation) {
@@ -1056,7 +1042,6 @@ int main(int argc, char **argv) {
   (void)argc;
   require_host();
   require_stack();
-  require_no_dumps();
   // Descriptors 3 and above are the launcher's own from here on.
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];
@@ -1092,6 +1077,9 @@ int main(int argc, char **argv) {
   if (signals < 0) startup_failed("signalfd");
 
   folder = private_folder();
+  // No process of flint that holds a page's data leaves a core dump. The launcher does, of an ended worker (drain_lines), and is kept from
+  // it here, once it has written its own maps; each program that it starts sees to it itself, since an execve undoes this.
+  if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) sandbox_failed("PR_SET_DUMPABLE");
   if (pipe2(alive_pipe, O_CLOEXEC) != 0) startup_failed("making the liveness pipe");
   int to_supervisor[2], to_launcher[2];
   if (pipe2(to_supervisor, O_CLOEXEC) != 0 || pipe2(to_launcher, O_CLOEXEC) != 0) {

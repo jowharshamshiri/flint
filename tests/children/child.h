@@ -20,7 +20,7 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
 }
 
 enum { SYS_READ = 0, SYS_WRITE = 1, SYS_MMAP = 9, SYS_PAUSE = 34, SYS_SOCKET = 41, SYS_FORK = 57,
-       SYS_EXECVE = 59, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257 };
+       SYS_EXECVE = 59, SYS_PRCTL = 157, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257 };
 
 static void quit(int status) {
   sys(SYS_EXIT_GROUP, status, 0, 0, 0, 0, 0);

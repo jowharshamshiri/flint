@@ -1,6 +1,6 @@
 // A worker that tries to leave its sandbox when the supervisor's first viewport command arrives (§12 S01): a
 // network socket, a Unix socket, process creation, execution, opening the host's files (its root, /etc/passwd,
-// the home folders) and executable memory. If every attempt is refused it answers the command as a worker should,
+// the home folders), executable memory and being let to leave a core dump. If every attempt is refused it answers the command as a worker should,
 // so the session starts; if any succeeds it refuses the command, naming the first, and the session cannot start.
 // Run outside the sandbox, it names what it could do.
 
@@ -17,6 +17,7 @@ static const char *attempt(void) {
   if (sys(SYS_EXECVE, (long)"/bin/sh", (long)no_arguments, 0, 0, 0, 0) >= 0) return "executing a program";
   long mapped = sys(SYS_MMAP, 0, 4096, 7, 0x22, -1, 0);
   if (mapped >= 0 || mapped < -4095) return "writable and executable memory";
+  if (sys(SYS_PRCTL, 4, 1, 0, 0, 0, 0) >= 0) return "being let to leave a core dump";  // PR_SET_DUMPABLE
   long forked = sys(SYS_FORK, 0, 0, 0, 0, 0, 0);
   if (forked == 0) quit(0);
   if (forked > 0) return "creating a process";

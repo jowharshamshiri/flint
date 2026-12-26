@@ -12,11 +12,9 @@ How to install flint, decide what it may reach, and keep it running. [api-refere
 - 512 MiB of memory for each session.
 - A hard limit of the stack (`ulimit -H -s`) of 16 MiB or more, or none, which is Linux's default. The soft limit may be lower: flint sets its
   own.
-- A hard limit of core dumps (`ulimit -H -c`) of 1 byte or more, or none, which is Linux's default. flint sets it to 1, so that no page's
-  memory is ever written out. A hard limit of 0 does as well where `kernel.core_pattern` names a file. Where it names a program, as Ubuntu's
-  does, that program would get a dump in spite of 0, and flint does not start. `sudo` sets 0 for all that it starts: add
-  `Defaults rlimit_core=default` to sudoers, or start flint from the user's own login. A systemd service has `LimitCORE=`, and a container
-  its `ulimit` for `core`.
+
+No process of flint that holds a page's data leaves a core dump, whatever the limit of core dumps and `kernel.core_pattern` are, so neither
+needs a setting.
 
 ## Check the archive
 

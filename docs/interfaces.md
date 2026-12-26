@@ -49,7 +49,7 @@ What each process may do is in docs/trust-register.md, "The launcher boundary".
 |---|---|
 | 0 | `close`, the end of standard input, or the close that follows a request line over 16 MiB |
 | 2 | invalid arguments or configuration (`INVALID_ARGUMENTS`, `INVALID_CONFIG`) |
-| 3 | starting failed, the host has no AVX2 or a kernel before 6.8, the caller's hard limit of the stack is under 16 MiB, or that of core dumps is 0 where `kernel.core_pattern` ignores it (`STARTUP`), a mechanism of isolation is missing (`STARTUP`, `SANDBOX`), or a self-test check failed (`SELF_TEST`) |
+| 3 | starting failed, the host has no AVX2 or a kernel before 6.8, the caller's hard limit of the stack is under 16 MiB (`STARTUP`), a mechanism of isolation is missing (`STARTUP`, `SANDBOX`), or a self-test check failed (`SELF_TEST`) |
 | 4 | the supervisor cannot go on, or was killed (`FATAL`) |
 | 128 + n | `flint` received signal n (SIGTERM, SIGINT or SIGHUP), after ending every child |
 
@@ -257,7 +257,7 @@ the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 | `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far; for `load` the page is laid out then, and one that cannot be is refused as a picture of it would be |
 | `{"command":{"method","params"}}` for a method of §8.2's that the page answers | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
 | `{"command":{"method":"traverse","params":{"back":BOOL}}}` | `{}`: the page goes to the entry of its own document before or after the current one |
-| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","socket","openRoot"}`, each a system call's answer |
+| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","dumpable","socket","openRoot"}`, each a system call's answer |
 
 A `cancel` frame gives up the request that waits, which is then answered with a failure; one that crossed the answer is ignored.
 
@@ -306,7 +306,7 @@ and the supervisor keeps which document asked for each request.
 | `{"trust":{"bundle":BASE64}}` | `{}`: the trust roots for every HTTPS connection (sent once, at start) |
 | `{"resolve":{"host":NAME}}` | `{"addresses":[...]}`: 1 to 32 IPv4 and IPv6 addresses |
 | `{"fetch":{sourceOrigin, url, method, headers, body, destination, redirectCount, deadlineMs, addresses, maxBodyBytes}}` | `{"status","statusText","url","headers"}`, streamed: the decoded body follows as chunks; `statusText` is the status line's reason phrase, empty for HTTP/2. In `headers`, both ways, and `statusText`, each byte is one code point, U+0000 to U+00FF. The method is any token that is not a forbidden method, sent as given; a request whose method is not safe (GET, HEAD or OPTIONS) never goes over a reused connection, so it is never sent twice; a safe one that the reused connection fails before any response goes once more, on a fresh connection, and so at most twice. The reply goes as soon as the head has come, and each chunk as its bytes do |
-| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","openPasswd","exec","bind"}`, each a system call's answer |
+| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","dumpable","openPasswd","exec","bind","readlink","readlinkat"}`, each a system call's answer |
 
 A failure before the response is a reply with `ok` false; after it, the last chunk's `error`. `cancel` ends a fetch
 with its last frame. The helper decides nothing (docs/trust-register.md, "The network helper").
@@ -322,7 +322,7 @@ and bold), and loaded fonts take the next ids.
 
 | Job | Result |
 |---|---|
-| `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","openPasswd","openWrite","socket","exec","fonts"}` |
+| `{"selfTest":{}}` | `selfTest`: `{"pid","parentPid","uid","noNewPrivs","dumpable","openPasswd","openWrite","socket","exec","fonts"}` |
 | `{"part":{"bytes"}}` | `part`: `{}`. The first bytes of the file of the next `decodeImage` or `loadFont`, which does not fit a frame whole |
 | `{"decodeImage":{"mime","bytes"}}` (PNG or JPEG) | `image`: `{"width","height","stride"}`, streamed: premultiplied RGBA8 |
 | `{"encodePng":{"width","height","bytes"}}` (premultiplied RGBA8) | `rows`: `{}`, while rows of the picture are to come: `bytes` is its next whole rows, and one that does not fit a frame comes in several jobs. With the last, `png`: `{}`, streamed: the PNG, lossless, written at zlib's fastest level with the Sub filter; `RESOURCE_LIMIT` past 32 MiB |

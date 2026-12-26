@@ -1498,6 +1498,7 @@ static void serve_self_test(uint64_t id, const struct json *job) {
   put_member(&r, "parentPid", getppid(), false);
   put_member(&r, "uid", getuid(), false);
   put_member(&r, "noNewPrivs", answer_of(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)), false);
+  put_member(&r, "dumpable", answer_of(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)), false);
   int opened = open("/etc/passwd", O_RDONLY | O_CLOEXEC);
   put_member(&r, "openPasswd", answer_of(opened), false);
   if (opened >= 0) close(opened);
@@ -1579,6 +1580,8 @@ static void serve(const char *body, size_t length) {
 }
 
 int main(int argc, char **argv) {
+  // From here on it leaves no core dump, which would hold a page's data.
+  if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) quit(4, "it could not be kept from leaving a core dump");
   if (argc != 2) quit(2, "usage: flint-codec FONTS");
   fonts_folder = argv[1];
   if (FT_Init_FreeType(&library) != 0) quit(4, "FreeType did not start");

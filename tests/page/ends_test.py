@@ -6,14 +6,17 @@ F16, T06).
 `network_dies` ends the network helper while each kind of command runs: what the page asked for fails, the page stays, and the next
 navigation works. `restart_hangs` has the next one hang as it starts, while a command waits. `network_breaks` and `codec_breaks` have a
 helper break the internal protocol, by a malformed frame, one that is too large and one out of turn, and `codec_dies` ends the codec
-helper: what the caller is told, what is left of the session, and that the next navigation works. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
+helper: what the caller is told, what is left of the session, and that the next navigation works. `no_dumps` has each process of flint
+end by SIGSEGV after a page, with core dumps let through as far as the host does, and none is left. `page_ends` has a page end by a defect and by a limit, which leaves the session Failed. `closes` closes the session at
 each point of a navigation of the page's own. The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime
 folder, and DEFECTIVE that of one whose worker ends its page in a defect (tests/children/defective.c), BREAKING that of one whose helpers break as a test asks (tests/children/breaks.c), CA a CA bundle; with PARTs, only those run.
 """
 
+import ctypes
 import http.server
 import json
 import os
+import resource
 import signal
 import socket
 import struct
@@ -301,6 +304,89 @@ def codec_dies(runtimes, origin):
     session.end()
 
 
+LIBC = ctypes.CDLL(None, use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
+PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT = 12, 13, 17, 0x4206, 0x4207
+WALL = 0x40000000
+
+
+def ptrace(request, pid, data=None):
+    if LIBC.ptrace(ctypes.c_long(request), ctypes.c_long(pid), None, data) == -1:
+        raise OSError(ctypes.get_errno(), f"ptrace {request:#x} of process {pid}")
+
+
+def until_state(pid, state):
+    until = time.monotonic() + 20
+    while True:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
+            found = stat.read().rsplit(")", 1)[1].split()[0]
+        if found == state:
+            return
+        assert time.monotonic() < until, f"process {pid} is {found}, not {state}"
+        time.sleep(0.01)
+
+
+def end_of(pid):
+    """How a child of this process ended: by which signal, or None, and whether it left a core dump."""
+    ended = os.waitid(os.P_PID, pid, os.WEXITED)
+    return signal.Signals(ended.si_status) if ended.si_code != os.CLD_EXITED else None, ended.si_code == os.CLD_DUMPED
+
+
+def fault(pid):
+    """Has a process fault at its next instruction. A SIGSEGV that is sent would do nothing to one that is the first of its PID namespace."""
+    ptrace(PTRACE_SEIZE, pid)
+    ptrace(PTRACE_INTERRUPT, pid)
+    os.waitpid(pid, WALL)
+    registers = (ctypes.c_ulonglong * 27)()  # struct user_regs_struct
+    ptrace(PTRACE_GETREGS, pid, registers)
+    registers[15], registers[16] = 2**64 - 1, 0  # orig_rax: no system call to go on with; rip
+    ptrace(PTRACE_SETREGS, pid, registers)
+    ptrace(PTRACE_DETACH, pid)
+
+
+def no_dumps(runtimes, origin):
+    with open("/proc/sys/kernel/core_pattern", encoding="utf-8") as pattern:
+        aside = pattern.read(1) in ("|", "@")
+    # A program or a socket gets a dump whatever the limit is, 0 too. A file gets one only within the limit, so it is as high as it may be;
+    # and only from the launcher and the supervisor, since the others may write no file. What shows on every host is the self-test's `undumpable`.
+    hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    dumps = (0, 0) if aside else (hard, hard)
+
+    # A process that nothing keeps from it leaves a dump here, or else the rest shows nothing.
+    with tempfile.TemporaryDirectory() as folder:
+        plain = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"], stdout=subprocess.PIPE, cwd=folder, env={})
+        plain.stdout.readline()
+        resource.prlimit(plain.pid, resource.RLIMIT_CORE, dumps)
+        plain.send_signal(signal.SIGSEGV)
+        ended = end_of(plain.pid)
+        plain.stdout.close()
+    if ended != (signal.SIGSEGV, True):
+        print(f"not tried: whether flint's processes leave a core dump, since this host takes none of any process: {ended}")
+        return
+
+    # The launcher is stopped before its child faults, and killed after, so that the child is this process's to ask how it ended.
+    assert LIBC.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    for name in ["flint-worker", "flint-supervisor", "flint-network", "flint-codec", "flint"]:
+        session = Session(runtimes.shipped, origin)
+        shown = arrived(session.go("/picture-300")) and isinstance(session.flint.ask("screenshot"), dict)
+        launcher, children = session.flint.process.pid, session.children()
+        pid = launcher if name == "flint" else session.child(name)
+        resource.prlimit(pid, resource.RLIMIT_CORE, dumps)
+        if pid == launcher:
+            os.kill(launcher, signal.SIGSEGV)
+        else:
+            os.kill(launcher, signal.SIGSTOP)
+            until_state(launcher, "T")
+            fault(pid)
+            until_state(pid, "Z")
+            os.kill(launcher, signal.SIGKILL)
+        ends = {each: end_of(each) for each in [launcher, *children]}
+        check(shown and ends[pid] == (signal.SIGSEGV, False), f"{name} leaves no core dump of a page when it ends by SIGSEGV", ends[pid])
+        session.flint.process.wait()
+        session.folder.cleanup()
+    assert LIBC.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) == 0
+
+
 def page_ends(runtimes, origin):
     """A page that ends leaves the session Failed, and says why once."""
     ways = {"evaluate": {"source": "() => 1"}, "text": {"node": {"generation": "1", "nodeId": "1"}}, "query": {"selector": "p"}, "screenshot": {}}
@@ -354,7 +440,7 @@ def closes(runtimes, origin):
         session.folder.cleanup()
 
 
-PARTS = [network_dies, restart_hangs, network_breaks, codec_breaks, codec_dies, page_ends, closes]
+PARTS = [network_dies, restart_hangs, network_breaks, codec_breaks, codec_dies, no_dumps, page_ends, closes]
 
 
 class Runtimes:
