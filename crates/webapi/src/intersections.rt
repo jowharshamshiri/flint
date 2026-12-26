@@ -8,8 +8,8 @@ use crate::crossing;
 use crate::events::member_value;
 use crate::exception;
 use crate::frames;
-use crate::geometry::{self, box_around, box_of};
-use crate::inspect;
+use crate::geometry;
+use crate::inspect::{self, Boxes};
 use crate::interfaces::*;
 use crate::node_api::node_argument;
 use crate::nodes::{done, forget_freed, object};
@@ -33,6 +33,7 @@ use layout::geom::{self, Rect};
 use layout::matrix::Matrix;
 use layout::style::{Overflow, Position};
 use nest::node::NodeId;
+use std::collections::HashMap;
 use std::vec::Vec;
 
 /// The task that tells observers of what their document's frame found.
@@ -356,6 +357,13 @@ fn shared(a: &Rect, b: &Rect) -> Option<Rect> {
     if both.x0 <= both.x1 && both.y0 <= both.y1 { Some(both) } else { None }
 }
 
+/// The part of `rect` that is in `around`, or the nearest edge or corner of that where none is.
+fn held_in(rect: &Rect, around: &Rect) -> Rect {
+    let across = |x: i32| -> i32 { geom::max(around.x0, geom::min(x, around.x1)) };
+    let down = |y: i32| -> i32 { geom::max(around.y0, geom::min(y, around.y1)) };
+    Rect { x0: across(rect.x0), y0: down(rect.y0), x1: across(rect.x1), y1: down(rect.y1) }
+}
+
 /// `rect` with the margins around it. A percentage is of the rectangle's height at its top and bottom and of its width at its sides.
 fn with_margins(rect: &Rect, margins: &[Margin; 4]) -> Rect {
     let of = |margin: &Margin, side: i32| -> i32 {
@@ -458,31 +466,32 @@ fn rendered_in(host: &Window, realm: u32) -> Option<&Rendered> {
 }
 
 /// "Compute the intersection" of an element with an observer's root (§3.2.7), and the root's own rectangle; None for an element that has no
-/// box, or is not in what the root contains.
-fn found(host: &Window, observer: &Observer, target: NodeId) -> Option<Found> {
+/// box, or is not in what the root contains. `boxes` has those of each shown document, by its realm.
+fn found(host: &Window, boxes: &HashMap<u32, Boxes>, observer: &Observer, target: NodeId) -> Option<Found> {
     let own = realm_of(host, host.nodes.dom.node_document(target).ok()?)?;
     let rendered = rendered_in(host, own)?;
     let port = rendered.layout.viewport;
-    let whole = geometry::bounds_of(rendered, target)?;
+    let known = boxes.get(&own)?;
+    let whole = geometry::bounds_of(rendered, known, target)?;
     let from_port = |rect: &Rect, port: &Rect| rect.translate(geom::sub(0, port.x0), geom::sub(0, port.y0));
     let shown = from_port(&whole, &port);
     // An element in an `svg` element is in the box of that.
-    let from = box_around(rendered, target)?;
-    let inside = box_of(&rendered.tree, target).is_none();
+    let from = known.around(&rendered.tree, &rendered.layout, target)?;
+    let inside = known.first(target).is_none();
     let root_document = match observer.root {
         Some(root) if !host.nodes.dom.node(root).ok()?.is_document() => {
             // An element contains what is in its own document alone.
             if realm_of(host, host.nodes.dom.node_document(root).ok()?)? != own {
                 return None;
             }
-            let id = box_of(&rendered.tree, root)?;
+            let id = known.first(root)?;
             let (contains, seen) = within(rendered, from, inside, whole, Some(id));
             if !contains {
                 return None;
             }
             let area = match clip_of(rendered, id) {
                 Some(clip) => clip,
-                None => geometry::bounds_of(rendered, root)?,
+                None => geometry::bounds_of(rendered, known, root)?,
             };
             let area = with_margins(&area, &observer.margins);
             let seen = seen.and_then(|rect| shared(&rect, &area)).map(|rect| from_port(&rect, &port));
@@ -510,7 +519,12 @@ fn found(host: &Window, observer: &Observer, target: NodeId) -> Option<Found> {
         let (around, frame) = local.around?;
         let outer = host.local(around)?;
         let page = outer.view.rendered()?;
-        let (id, content) = (box_of(&page.tree, frame)?, outer.view.content_box(frame)?);
+        let id = boxes.get(&around)?.first(frame)?;
+        let geometry = page.layout.get(id)?;
+        if !geometry.placed {
+            return None;
+        }
+        let content = geometry.content_box();
         let (dx, dy) = (geom::sub(content.x0, port.x0), geom::sub(content.y0, port.y0));
         let map = inspect::map_of(&page.tree, &page.layout, id);
         back.push((dx, dy, map));
@@ -533,7 +547,9 @@ fn found(host: &Window, observer: &Observer, target: NodeId) -> Option<Found> {
             _ => None,
         };
     }
-    Some(Found { target: shown, seen: seen.map(|rect| from_port(&rect, &port)), root: if is_told { Some(from_port(&area, &outer)) } else { None } })
+    // The way through a frame that is turned or skewed gives the rectangle around what is seen, there and back, which may reach out of the element.
+    let seen = seen.map(|rect| from_port(&held_in(&rect, &whole), &port));
+    Some(Found { target: shown, seen, root: if is_told { Some(from_port(&area, &outer)) } else { None } })
 }
 
 fn area(rect: &Rect) -> i64 {
@@ -549,6 +565,33 @@ fn changes(host: &Window) -> Vec<(u32, u64, u64)> {
     for realm in host.shown_realms() {
         if let Some(local) = host.local(realm) {
             out.push((realm, local.styles.changes, local.view.count()));
+        }
+    }
+    out
+}
+
+/// The boxes of the elements that a look asks of, in each document that is shown, by its realm: what is observed, the roots, and the frames.
+fn boxes_asked(host: &Window) -> HashMap<u32, Boxes> {
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for slot in &host.intersections.observers {
+        let Some(observer) = slot else { continue };
+        for one in &observer.targets {
+            nodes.push(one.target);
+        }
+        if let Some(root) = observer.root {
+            nodes.push(root);
+        }
+    }
+    let shown = host.shown_realms();
+    for &realm in &shown {
+        if let Some((_, frame)) = host.local(realm).and_then(|local| local.around) {
+            nodes.push(frame);
+        }
+    }
+    let mut out: HashMap<u32, Boxes> = HashMap::new();
+    for &realm in &shown {
+        if let Some(rendered) = rendered_in(host, realm) {
+            out.insert(realm, Boxes::of(&rendered.tree, &nodes));
         }
     }
     out
@@ -589,6 +632,8 @@ pub fn look(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
         }
     }
     order.sort();
+    // Nothing that a look does changes a box.
+    let boxes = boxes_asked(&agent.host);
     for (_, handle) in order {
         let mut told: Vec<(NodeId, Option<Found>, bool, u64)> = Vec::new();
         let host = &agent.host;
@@ -599,7 +644,7 @@ pub fn look(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
             if observer.root.is_none() && host.nodes.dom.node_document(one.target).ok().and_then(|document| realm_of(host, document)).is_none() {
                 continue;
             }
-            let found = found(host, observer, one.target);
+            let found = found(host, &boxes, observer, one.target);
             let (is_shared, whole, part) = match &found {
                 Some(found) => (found.seen.is_some(), area(&found.target), found.seen.as_ref().map_or(0, area)),
                 None => (false, 0, 0),

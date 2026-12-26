@@ -362,6 +362,24 @@ def seen(flint, origin):
         check(answer == {"value": [True, 1, bounds and bounds + 20]}, f"a frame that {'may see the page is told' if bounds else 'may not see the page is not told'} of its size", answer)
 
 
+    # What is seen goes out of a turned frame and back as the rectangles around it, which are larger than it is.
+    for how, wanted in [("rotate(45deg)", [True, 1, 0, 0, 50, 80]), ("skewX(30deg)", [True, 1, 0, 0, 50, 80]), ("scale(0.5)", [True, 1, 0, 0, 50, 80]), ("rotate(45deg) translateX(-2000px)", [False, 0, 0, 0, 0, 0])]:
+        answer = flint.ask("evaluate", source="""async how => { const f = document.createElement('iframe'); f.src = '/seen-within'; f.style.cssText = `top: 200px; transform: ${how}`; document.body.append(f); await new Promise(r => f.onload = r);
+            const e = await new Promise(r => { const o = new IntersectionObserver(l => { o.disconnect(); r(l[0]); }); o.observe(f.contentDocument.getElementById('inner')); }); f.remove();
+            const s = e.intersectionRect; return [e.isIntersecting, e.intersectionRatio, s.x, s.y, s.width, s.height]; }""", args=[how])
+        check(answer == {"value": wanted}, f"what is seen of an element in a frame under {how} is within the element", answer)
+
+    # Each kind of box, all looked at in one frame, and each where getBoundingClientRect has it.
+    answer = flint.ask("evaluate", source="""async () => { const all = document.createElement('div'); all.style.cssText = 'position: absolute; top: 0; left: 600px; width: 200px';
+        all.innerHTML = `<p>block</p><span>a line that goes on over more than one line of the box</span><span>before<b style="display: block; height: 30px; margin-left: -20px">within</b>after<i style="display: block; height: 9px">more</i></span>
+            <table><caption>the caption</caption><tr><td>cell</td></tr></table><svg width=40 height=40><g><rect x=5 y=6 width=7 height=8 /></g></svg><p style="display: none">none</p><p style="display: contents">contents</p><img width=5 height=6>`;
+        document.body.append(all); const parts = [...all.querySelectorAll('*')], side = r => [r.x, r.y, r.width, r.height].join(), told = await new Promise(r => { const o = new IntersectionObserver(l => { o.disconnect(); r(l); });
+            parts.toReversed().forEach(part => o.observe(part)); }); const wrong = told.filter(e => side(e.boundingClientRect) !== side(e.target.getBoundingClientRect())).map(e => e.target.localName);
+        const seen = told.filter(e => e.isIntersecting).length, split = side(all.children[2].getBoundingClientRect()), shape = told.find(e => e.target.localName === 'rect').boundingClientRect; all.remove();
+        return [told.length === parts.length, wrong, parts.length - seen, split.startsWith('580,'), shape.width, shape.height]; }""")
+    check(answer == {"value": [True, [], 2, True, 7, 8]}, "each of many observed elements is where getBoundingClientRect has it", answer)
+
+
 PARTS = [scrolling, tables, grids, locals_, leftward, bodies, into_view, goes_back, seen]
 
 
