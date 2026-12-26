@@ -37,6 +37,16 @@ GROWTH_EVERY = 2000
 GROWTH_KIB = 64 * 1024
 # The most of the processor's time, about, that the repeats of one input take.
 GROWTH_SECONDS = 20
+# How much less fuel the program of `Target.less` has.
+LESS = 100
+
+
+class Long(Fault):
+    """An input that takes more than its time, but as much less as it is given less fuel: the fuel ends it, only late."""
+
+    def __init__(self, seconds):
+        super().__init__("slow", "a task is long, and its fuel ends it", "%.3f s with %d times less fuel" % (seconds, LESS))
+        self.seconds = seconds
 
 
 def encoded(parts):
@@ -70,6 +80,7 @@ class Campaign:
         } if codec else {}
         self.checked = Program(checked + arguments, self.coverage, memory=self.target.memory, environment=environment, **common)
         self.plain = Program([paths["plain." + program]] + arguments, memory=2 << 30, **common)
+        self.less = Program([paths["less." + self.target.less]], memory=2 << 30, **common) if self.target.less else None
         self.found = {}
         self.slow = []
         self.count = 0
@@ -79,11 +90,33 @@ class Campaign:
 
     # --- One input ---------------------------------------------------------------------------------------------------------------
 
+    def give(self, program, parts):
+        """Runs an input in a program. The answers."""
+        try:
+            return program.converse(self.target.session(parts, program))
+        except Fault as fault:
+            if fault.kind == "hang" and self.less is not None:
+                self.is_long(parts, fault)
+            raise
+
+    def is_long(self, parts, fault):
+        """Raises Long in place of a hang if the fuel ends the input. A straight run of code is not charged, so that a task takes as long as its
+        fuel times what it does for a step. With a hundredth of the fuel it then takes about a hundredth of the time. One that ends far sooner
+        than that spent its time where nothing is charged, which only the fuller fuel reached, and one that does not end has no need of fuel."""
+        try:
+            answers, took = self.less.converse(self.target.session(parts, self.less)), self.less.took
+        except Fault:
+            return
+        finally:
+            self.less.stop()
+        if self.target.is_out_of_fuel(answers) and 2 * LESS * took >= self.target.cpu_seconds:
+            raise Long(took) from fault
+
     def both(self, parts, plain):
         """Runs an input in the checked program, and in the product's if `plain`. The answers."""
-        answers = self.checked.converse(self.target.session(parts, self.checked))
+        answers = self.give(self.checked, parts)
         if plain:
-            others = self.plain.converse(self.target.session(parts, self.plain))
+            others = self.give(self.plain, parts)
             timely = self.target.timely
             if not (timely and any(timely.search(part) for part in parts)):
                 if [self.target.plain(answer) for answer in answers] != [self.target.plain(answer) for answer in others]:
@@ -141,17 +174,25 @@ class Campaign:
     def note(self, fault, parts, history):
         """Keeps a fault, by its key: its smallest input, or, if it needs what ran before it, those inputs too. `history` has each input since
         both programs began, this one the last, and whether the product's program ran it."""
-        known = self.found.get(fault.key)
+        if isinstance(fault, Long):
+            self.slow.append({"seconds": [fault.seconds], "less_fuel": LESS, "parts": encoded(parts), "shown": repr(parts[-1][:200])})
+            return
+        # A hang says nothing of its cause, so each input that hangs is kept. Only the first is cut down, which takes long.
+        key, is_first = fault.key, not any(entry["kind"] == "hang" for entry in self.found.values())
+        if fault.kind == "hang":
+            key += ", input " + hashlib.sha256(repr(parts).encode()).hexdigest()[:10]
+        known = self.found.get(key)
         if known is not None:
             known["times"] += 1
             return
-        self.found[fault.key] = entry = {"target": self.name, "kind": fault.kind, "key": fault.key, "times": 1, "input": self.count, "detail": fault.detail[:20000]}
+        self.found[key] = entry = {"target": self.name, "kind": fault.kind, "key": key, "times": 1, "input": self.count, "detail": fault.detail[:20000]}
         again = self.alone(parts)
         if again is not None:
             entry["alone"] = True
             if again.key != fault.key:
                 entry["alone_key"] = again.key
-            parts = self.smallest(parts, again.key)
+            if again.kind != "hang" or is_first:
+                parts = self.smallest(parts, again.key)
             # The words of the smallest input's own run.
             last = self.alone(parts)
             entry["detail"] = last.detail[:20000] if last else entry["detail"]
@@ -160,7 +201,7 @@ class Campaign:
             entry["before"] = [{"parts": encoded(before), "plain": plain} for before, plain in history]
         entry["parts"] = encoded(parts)
         entry["shown"] = [repr(part[:2000]) for part in parts]
-        name = "%s-%s.json" % (self.name, hashlib.sha256(fault.key.encode()).hexdigest()[:10])
+        name = "%s-%s.json" % (self.name, hashlib.sha256(key.encode()).hexdigest()[:10])
         with open(os.path.join(self.folder, name), "w") as file:
             json.dump(entry, file, indent=1)
         print("FOUND %s\n  %s\n  %s" % (fault, " | ".join(entry["shown"])[:600], os.path.join(self.folder, name)), flush=True)
@@ -172,7 +213,7 @@ class Campaign:
         parts = rng.choice(self.kept)
         many = max(20, min(400, 200000 // (1 + sum(map(len, parts)))))
         try:
-            self.plain.converse(self.target.session(parts, self.plain))
+            self.give(self.plain, parts)
         except Fault as fault:
             self.note(fault, parts, [(parts, True)])
             return
@@ -182,7 +223,7 @@ class Campaign:
             self.plain.stop()
             for _ in range(count):
                 try:
-                    self.plain.converse(self.target.session(parts, self.plain))
+                    self.give(self.plain, parts)
                 except Fault as fault:
                     self.note(fault, parts, [(parts, True)])
                     return
@@ -199,7 +240,7 @@ class Campaign:
         for count in (500, 2000):
             longer = parts[:at] + [parts[at][:start] + unit * count + parts[at][start:]] + parts[at + 1:]
             try:
-                self.plain.converse(self.target.session(longer, self.plain))
+                self.give(self.plain, longer)
             except Fault as fault:
                 self.note(fault, longer, [(longer, True)])
                 return
@@ -320,7 +361,7 @@ def replay(path, paths, folder):
     campaign.checked.stop()
     campaign.plain.stop()
     print("%s\n%s" % (fault, fault.detail) if fault else "nothing is found")
-    return 1 if fault else 0
+    return 1 if fault and not isinstance(fault, Long) else 0
 
 
 def main(arguments):

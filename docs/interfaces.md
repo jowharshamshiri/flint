@@ -576,7 +576,9 @@ reason: work on text is still paid in proportion to its length, but a call on a 
 and Test262's URI tests, which decode every four-byte UTF-8 sequence one call at a time, fit. The matcher is charged
 by the 64 instructions for the same reason: a match pays in proportion to the instructions it runs, backtracking
 included, and Test262's property-escape and character-class-escape tests, which match patterns against every code
-point, fit. §11's wall-clock deadline stays authoritative over the fuel.
+point, fit. §11's wall-clock deadline stays authoritative over the fuel: a task may take as long as its fuel times the longest run of ops
+between two charges, which for a long loop body is many minutes, and it is the deadline of the command, kept from outside the worker, that
+bounds its time.
 
 ## The `webapi` crate
 
