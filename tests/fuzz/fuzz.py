@@ -82,6 +82,7 @@ class Campaign:
         self.plain = Program([paths["plain." + program]] + arguments, memory=2 << 30, **common)
         # A loop of 64 KiB, which is as long as an input gets, takes half a minute with that fuel.
         self.less = Program([paths["less." + self.target.less]], memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.less else None
+        self.collects = Program([paths["collects." + self.target.collects]], memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.collects else None
         self.found = {}
         self.slow = []
         self.count = 0
@@ -122,12 +123,28 @@ class Campaign:
             if not (timely and any(timely.search(part) for part in parts)):
                 if [self.target.plain(answer) for answer in answers] != [self.target.plain(answer) for answer in others]:
                     raise Fault("broken", "the checked program and the product's answer otherwise", repr((answers, others))[:4000])
+            if self.collects is not None and not any(pattern and pattern.search(part) for pattern in (timely, self.target.weak) for part in parts):
+                self.collecting(parts)
         return answers
+
+    def collecting(self, parts):
+        """Raises a fault if an engine that collects before each op does not answer as the one that has the same fuel does."""
+        usual = self.less.converse(self.target.session(parts, self.less))
+        try:
+            answers = self.collects.converse(self.target.session(parts, self.collects))
+        except Fault as fault:
+            raise Fault("broken", "an engine that collects before each op answers otherwise", "%s\n%s\n%s" % (fault, fault.detail, repr(usual)[:2000])) from fault
+        if [self.target.plain(answer) for answer in answers] != [self.target.plain(answer) for answer in usual]:
+            raise Fault("broken", "an engine that collects before each op answers otherwise", repr((answers, usual))[:4000])
+
+    def stop(self):
+        for program in (self.checked, self.plain, self.less, self.collects):
+            if program is not None:
+                program.stop()
 
     def alone(self, parts):
         """The fault that an input has in programs that ran nothing before it, or None."""
-        self.checked.stop()
-        self.plain.stop()
+        self.stop()
         try:
             self.both(parts, True)
             # What a sanitizer finds as the program ends, a leak among it.
@@ -257,8 +274,8 @@ class Campaign:
         """The processor's time so far."""
         own, others = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
         now = own.ru_utime + own.ru_stime + others.ru_utime + others.ru_stime
-        for program in (self.checked, self.plain):
-            if program.pid is not None:
+        for program in (self.checked, self.plain, self.less, self.collects):
+            if program is not None and program.pid is not None:
                 now += program.used()
         return now
 
@@ -294,11 +311,10 @@ class Campaign:
             parts = self.next(rng)
             # A program may end by itself and begin anew while the other goes on, which has seen what came before.
             if len(history) >= life:
-                self.checked.stop()
-                self.plain.stop()
+                self.stop()
                 history = []
                 life = rng.choice(LIVES)
-            plain = self.count % self.target.plain_every == 0
+            plain = self.count % self.target.plain_every == 0 or self.count <= first
             history.append((parts, plain))
             before = self.coverage.count()
             self.digest.update(repr(parts).encode())
@@ -314,21 +330,18 @@ class Campaign:
             except Fault as fault:
                 self.digest.update(fault.key.encode())
                 self.note(fault, parts, history)
-                self.checked.stop()
-                self.plain.stop()
+                self.stop()
                 history = []
                 if not self.kept:
                     self.kept.append(parts)
             if self.count % GROWTH_EVERY == 0:
                 self.growth(random.Random("%s %d" % (seed, self.count)))
-                self.checked.stop()
-                self.plain.stop()
+                self.stop()
                 history = []
             if time.monotonic() - said > 60:
                 said = time.monotonic()
                 print(json.dumps(self.report(seed, begun, wall)), flush=True)
-        self.checked.stop()
-        self.plain.stop()
+        self.stop()
         return self.report(seed, begun, wall)
 
     def report(self, seed, begun, wall):
@@ -359,8 +372,7 @@ def replay(path, paths, folder):
             fault = None
         except Fault as why:
             fault = why
-    campaign.checked.stop()
-    campaign.plain.stop()
+    campaign.stop()
     print("%s\n%s" % (fault, fault.detail) if fault else "nothing is found")
     return 1 if fault and not isinstance(fault, Long) else 0
 

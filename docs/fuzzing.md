@@ -46,8 +46,8 @@ findings by themselves.
 | Target | What it runs | What has to hold, beside that it answers |
 |---|---|---|
 | `parser` | The HTML parser, through `tests/html5lib`'s program | A document in pieces gives the tree that it gives whole, and no tree is found corrupt |
-| `js` | The lexer, compiler and virtual machine, through `tests/test262`'s program | The engine never finds itself broken (`defect`) |
-| `css` | Style sheets, declarations, selectors and media queries, the styles of a small page, and the values of SVG's attributes | The text of what is parsed parses to what gives the same text, but for the order of a block's declarations, which CSSOM's shorthands may change; a path's too |
+| `js` | The lexer, compiler and virtual machine, through `tests/test262`'s program | The engine never finds itself broken (`defect`), and one that collects before each op answers as the usual one does |
+| `css` | Style sheets, declarations, selectors and media queries, the styles of a small page, and the values of SVG's attributes | The text of what is parsed parses to what gives the same text, but for the order of a block's declarations, which CSSOM's shorthands may change, and a space before `!important`; a path's too |
 | `dom` | HTML or XML, then up to 256 operations on its nodes | After each operation links agree, no node is its own ancestor, and each has its tree's document |
 | `url` | The URL parser and the setters, through `tests/url`'s program | A URL's text parses to the same URL, after a setter too |
 | `wire` | JSON, request lines, frames and the configuration | JSON is accepted and read as Python's strict reader does, and a stream gives the same however it is cut |
@@ -79,6 +79,12 @@ Inputs come from the WPT and Test262 snapshots, the schemas, and grammars for HT
   the dialect refuses to have written (`checked.bzl`).
 - **The product's programs.** One input in 16, all of `codec`, and each that reaches new code, also runs in a plain build, whose answers have
   to be the same bytes.
+- **An engine that collects before each op.** A cell that native code still holds, and that no root of the collector reaches, is lost only
+  if a collection falls in the script that this code calls, which hardly any input brings about. `tests/fuzz/collects` builds the `js` crate
+  so that it collects at every safepoint. Each input of `js` that the product's program gets also runs there and in an engine with the same
+  4,000 steps that collects as the product does, and the two have to answer alike. A run of `js` begins with the scripts of
+  `callbacks.txt`, in each of which an op or a builtin holds something while script runs; whoever adds a builtin that calls script adds
+  one for it. Scripts with a `WeakRef` or a `FinalizationRegistry`, which tell what was collected, are left out.
 - **Sanitizers.** `tests/fuzz/codec` builds the codec helper and its libraries with the address and undefined-behaviour
   sanitizers. The product's own libraries are built apart from these.
 - **Limits.** An input that takes more than its target's processor time, 10 seconds for most, is a hang; so is one that

@@ -19,6 +19,10 @@ JS_LINES = {"agent.rt": "pub const FUEL: u64 = 10_000_000; => pub const FUEL: u6
 # A hundredth of that fuel, for a program that tells a task that is long from one that has got away from the fuel (fuzz.py, `is_long`).
 JS_LESS_LINES = {"agent.rt": "pub const FUEL: u64 = 10_000_000; => pub const FUEL: u64 = 4_000;"}
 
+# The same fuel, for an engine that collects before each op. A cell that native code holds and no root reaches is gone then at the first op of
+# any script that this code calls, where the product loses it only if a collection happens to fall there.
+JS_COLLECTS_LINES = JS_LESS_LINES | {"heap.rt": "        self.bytes >= self.threshold =>        true || self.bytes >= self.threshold"}
+
 _NO_DROP = "/^ *impl</{s/ [+] Drop\\b//g;s/: Drop [+] /: /g;s/: Drop([,>])/\\1/g}"
 
 def _sources_impl(ctx):

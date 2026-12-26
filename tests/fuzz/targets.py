@@ -53,6 +53,10 @@ class Target:
     plain_every = 16
     # The program that has a hundredth of the fuel, if a computation's end is made sure of by fuel.
     less = None
+    # The program that has as little fuel and collects before each op, if the code has a collector.
+    collects = None
+    # What an input has whose answers say what was collected.
+    weak = None
     # What an input has whose answers may differ from run to run, as those that read a clock do.
     timely = None
 
@@ -146,6 +150,23 @@ class Parser(Target):
 
 # --- 2. The JavaScript lexer, compiler and virtual machine. -------------------------------------------------------------------------
 
+def callbacks():
+    """The scripts of callbacks.txt: each has a builtin or an op read what script gives it, makes garbage meanwhile, and says what came of it."""
+    out, prelude = [], None
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "callbacks.txt"), encoding="utf-8") as file:
+        for line in file.read().split("\n"):
+            kind, _, text = line.partition(" ")
+            if kind == "prelude":
+                prelude = text + " var out;"
+            elif kind == "value":
+                out.append(prelude + " try { out = (" + text + "); } catch (e) { out = 'C' + J(e) + (e && e.message); } throw Error(J(out));")
+            elif kind == "later":
+                out.append(prelude + " " + text + "; Promise.resolve().then(function f(n) { n = n | 0; if (n < 80) return Promise.resolve(n + 1).then(f); print(J(out)); });")
+            elif line and not line.startswith("#"):
+                raise ValueError("callbacks.txt: " + line)
+    return [[b"script", script.encode()] for script in out]
+
+
 class Js(Target):
     """Parts: script or module, the source."""
 
@@ -154,6 +175,8 @@ class Js(Target):
     memory = 3 << 30
     timely = re.compile(rb"\bDate\b|\bnow\b|random")
     less = "test262"
+    collects = "test262"
+    weak = re.compile(rb"WeakRef|FinalizationRegistry")
     # What Test262's harness has, in short: its own checks are Test262's to make.
     PRELUDE = b"""
 function Test262Error(m) { this.message = m || ''; }
@@ -170,8 +193,13 @@ function isConstructor(f) { try { Reflect.construct(function () {}, [], f); } ca
              b"Symbol.species", b"__proto__", b"Proxy", b"Reflect", b".length", b"valueOf", b"toString", b"undefined", b"null", b"NaN", b"-0", b"1n", b"'use strict'", b"$262.gc()", b"$262.detachArrayBuffer(", b".resize("]
     FRONT = re.compile(rb"/\*---\n(.*?)\n---\*/", re.DOTALL)
 
+    def __init__(self, paths):
+        super().__init__(paths)
+        self.callbacks = callbacks()
+        self.first = len(self.callbacks)
+
     def corpus(self):
-        out = []
+        out = list(self.callbacks)
         for data in files_of(self.paths["test262"], ["test/language", "test/built-ins", "test/annexB"], ".js", 1 << 13):
             front = self.FRONT.search(data)
             module = front is not None and b"module" in front.group(1).partition(b"flags:")[2].partition(b"\n")[0]
