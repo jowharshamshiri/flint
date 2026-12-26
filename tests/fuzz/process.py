@@ -100,6 +100,10 @@ class Elf:
         i = bisect.bisect_right(self.starts, address) - 1
         return self.functions[self.starts[i]][0] if i >= 0 else "?"
 
+    def crate_at(self, address):
+        """The crate that the function's name begins with."""
+        return re.match(r"\W*(\w*)", self.function_at(address)).group(1) or "?"
+
 
 LINE = re.compile(r"^ *([0-9a-f]+):\t(?:(?:notrack|bnd|rep|repz|lock|data16|cs) )*([a-z0-9.]+|\(bad\)) *([^ <]*)")
 ENDS = {"ret", "int3", "ud2", "hlt", "(bad)"}
@@ -157,6 +161,7 @@ class Blocks:
         self.offset = self.elf.text_at - self.elf.text
         self.left = {address: self.elf.bytes[address + self.offset] for address in blocks_of(self.elf, path, objdump)}
         self.total = len(self.left)
+        self.crates = {address: self.elf.crate_at(address) for address in self.left}
         self.path = os.path.join(folder, "traced")
         patched = bytearray(self.elf.bytes)
         for address in self.left:
@@ -204,6 +209,15 @@ class Blocks:
     def count(self):
         return self.total - len(self.left)
 
+    def by_crate(self):
+        """Of each crate, how many of its blocks have run and how many it has."""
+        out = {}
+        for address, crate in self.crates.items():
+            counts = out.setdefault(crate, [0, 0])
+            counts[0] += address not in self.left
+            counts[1] += 1
+        return dict(sorted(out.items()))
+
 
 class Shared:
     """The coverage of a program that native/coverage.c is linked into: a byte for each place that ran, in a map that it shares."""
@@ -219,6 +233,10 @@ class Shared:
 
     def count(self):
         return self.SIZE - self.map[:].count(0)
+
+    def by_crate(self):
+        """Not known: a place in the map does not say where it is."""
+        return None
 
 
 class Ended(Exception):

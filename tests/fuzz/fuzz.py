@@ -32,8 +32,6 @@ from process import Blocks, Fault, Program, Shared  # noqa: E402
 
 # How many inputs a program is given before it is started again. Few show what only a fresh program does, and many what is left behind.
 LIVES = (1, 10, 100, 1000, 5000)
-# One in so many inputs also runs in the program as it is built for the product, besides each that reaches new code.
-PLAIN_EVERY = 16
 # One in so many is given many times to one program, whose memory is not to grow, and has a part of it repeated, whose time is not to.
 GROWTH_EVERY = 2000
 GROWTH_KIB = 64 * 1024
@@ -139,7 +137,8 @@ class Campaign:
         return parts
 
     def note(self, fault, parts, history):
-        """Keeps a fault, by its key: its smallest input, or, if it needs what ran before it, those inputs too."""
+        """Keeps a fault, by its key: its smallest input, or, if it needs what ran before it, those inputs too. `history` has each input since
+        both programs began, this one the last, and whether the product's program ran it."""
         known = self.found.get(fault.key)
         if known is not None:
             known["times"] += 1
@@ -156,7 +155,7 @@ class Campaign:
             entry["detail"] = last.detail[:20000] if last else entry["detail"]
         else:
             entry["alone"] = False
-            entry["before"] = [encoded(before) for before in history]
+            entry["before"] = [{"parts": encoded(before), "plain": plain} for before, plain in history]
         entry["parts"] = encoded(parts)
         entry["shown"] = [repr(part[:2000]) for part in parts]
         name = "%s-%s.json" % (self.name, hashlib.sha256(fault.key.encode()).hexdigest()[:10])
@@ -177,14 +176,14 @@ class Campaign:
                 try:
                     self.plain.converse(self.target.session(parts, self.plain))
                 except Fault as fault:
-                    self.note(fault, parts, [parts])
+                    self.note(fault, parts, [(parts, True)])
                     return
                 if self.plain.pid is None:
                     return
             self.plain.stop()
             peaks.append(self.plain.last_peak)
         if peaks[1] > peaks[0] + GROWTH_KIB:
-            self.note(Fault("growth", "memory grows with each run of one input", "%d KiB after %d runs, %d KiB after %d" % (peaks[0], many // 10, peaks[1], many)), parts, [parts] * many)
+            self.note(Fault("growth", "memory grows with each run of one input", "%d KiB after %d runs, %d KiB after %d" % (peaks[0], many // 10, peaks[1], many)), parts, [(parts, True)] * many)
         at = max((i for i in range(len(parts)) if i not in self.target.fixed), key=lambda i: len(parts[i]))
         start = rng.randrange(1 + len(parts[at]))
         unit = parts[at][start:start + rng.choice((1, 2, 4, 9, 30))] or b"a"
@@ -194,7 +193,7 @@ class Campaign:
             try:
                 self.plain.converse(self.target.session(longer, self.plain))
             except Fault as fault:
-                self.note(fault, longer, [longer])
+                self.note(fault, longer, [(longer, True)])
                 return
             if self.plain.pid is None:
                 return
@@ -243,20 +242,22 @@ class Campaign:
         while (self.count < inputs) if inputs is not None else (self.spent() - begun < seconds):
             self.count += 1
             parts = self.next(rng)
-            if self.checked.sessions >= life:
+            # A program may end by itself and begin anew while the other goes on, which has seen what came before.
+            if len(history) >= life:
                 self.checked.stop()
                 self.plain.stop()
-                life = rng.choice(LIVES)
-            if self.checked.pid is None:
                 history = []
-            history.append(parts)
+                life = rng.choice(LIVES)
+            plain = self.count % self.target.plain_every == 0
+            history.append((parts, plain))
             before = self.coverage.count()
             self.digest.update(repr(parts).encode())
             try:
-                answers = self.both(parts, self.count % PLAIN_EVERY == 0)
+                answers = self.both(parts, plain)
                 if self.coverage.count() > before:
                     self.kept.append(parts)
-                    if self.count % PLAIN_EVERY:
+                    if not plain:
+                        history.append((parts, True))
                         answers = self.both(parts, True)
                 if not self.target.timely:
                     self.digest.update(repr([self.target.plain(answer) for answer in answers]).encode())
@@ -265,10 +266,14 @@ class Campaign:
                 self.note(fault, parts, history)
                 self.checked.stop()
                 self.plain.stop()
+                history = []
                 if not self.kept:
                     self.kept.append(parts)
             if self.count % GROWTH_EVERY == 0:
                 self.growth(random.Random("%s %d" % (seed, self.count)))
+                self.checked.stop()
+                self.plain.stop()
+                history = []
             if time.monotonic() - said > 60:
                 said = time.monotonic()
                 print(json.dumps(self.report(seed, begun, wall)), flush=True)
@@ -281,7 +286,7 @@ class Campaign:
         return {
             "target": self.name, "seed": seed, "inputs": self.count, "processor_seconds": round(spent, 1), "wall_seconds": round(time.monotonic() - wall, 1),
             "inputs_per_processor_second": round(self.count / max(spent, 0.001), 1), "seeds": len(self.seeds), "seeds_not_run": len(self.unseen), "kept": len(self.kept),
-            "places_reached": self.coverage.count(), "places": getattr(self.coverage, "total", None),
+            "places_reached": self.coverage.count(), "places": getattr(self.coverage, "total", None), "places_by_crate": self.coverage.by_crate(),
             "peak_mib": {"checked": self.checked.peak // 1024, "product": self.plain.peak // 1024}, "starts": self.checked.starts,
             "found": [{"kind": entry["kind"], "key": entry["key"], "times": entry["times"]} for entry in self.found.values()], "slow": len(self.slow),
             "digest": self.digest.hexdigest()[:16],
@@ -293,7 +298,7 @@ def replay(path, paths, folder):
         entry = json.load(file)
     campaign = Campaign(entry["target"], paths, folder)
     for before in entry.get("before", [])[:-1]:
-        campaign.both([base64.b64decode(part) for part in before], True)
+        campaign.both([base64.b64decode(part) for part in before["parts"]], before["plain"])
     parts = [base64.b64decode(part) for part in entry["parts"]]
     print("input: " + " | ".join(repr(part) for part in parts))
     if entry.get("alone", True):
