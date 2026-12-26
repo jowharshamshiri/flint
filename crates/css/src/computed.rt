@@ -11,13 +11,13 @@
 
 use crate::attr::Attributes;
 use crate::calc::{self, Calc, CalcType, Resolve};
-use crate::alike::may_count_siblings;
 use crate::cascade::{self, Cascaded, Custom, Scope};
 use crate::color::Color;
 use crate::decl::Name;
 use crate::grammar;
+use crate::memo::{Memo, Reads};
 use crate::parse::Stream;
-use crate::props::{self, Specified, Wide, G};
+use crate::props::{self, Specified, Waiting, Wide, G};
 use crate::selector::Namespaces;
 use crate::shorthand;
 use crate::text::{self, Num, Text};
@@ -298,7 +298,7 @@ fn match_parent(i: usize, parent: &Style, is_root: bool) -> Value {
 
 /// The computed style of an element from its cascaded values and its parent's computed style (the initial style
 /// for the root). `root_font_size` is the root element's computed font size (None when computing the root).
-pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewport: &Viewport, is_root: bool, parent_display: Option<&Value>, attrs: &Attributes, siblings: (u32, u32), initials: &[Value], metrics: &mut M) -> Style {
+pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewport: &Viewport, is_root: bool, parent_display: Option<&Value>, attrs: &Attributes, siblings: (u32, u32), initials: &[Value], memo: &mut Memo, metrics: &mut M) -> Style {
     // The root's font and line-height resolve ex, ch, lh and rlh against the initial font.
     let mut measured: Option<Style> = None;
     if is_root {
@@ -314,8 +314,8 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
         Some(initial_parent) => initial_parent,
         None => parent,
     };
-    let own = cascade::compute_customs(cascaded, &parent.customs, attrs, Vec::new());
-    let customs_count = if Rc::ptr_eq(&own.customs, &parent.customs) { parent.customs_count } else { own.customs.iter().any(|custom| may_count_siblings(&custom.value)) };
+    let own = cascade::compute_customs(cascaded, &parent.customs, attrs, Vec::new(), memo);
+    let customs_count = if Rc::ptr_eq(&own.customs, &parent.customs) { parent.customs_count } else { own.customs.iter().any(|custom| custom.counts) };
     let mut s = Style {
         values: Rc::new(Vec::new()),
         customs: own.customs,
@@ -339,7 +339,7 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
     let nothing = Rc::new(Value::new());
     let mut k: usize = 0;
     while k < props::COUNT {
-        let (v, inherit) = specified_value(k, cascaded, &s, attrs, initials);
+        let (v, inherit) = specified_value(k, cascaded, &s, attrs, initials, memo);
         specified.push(v);
         inherit_flags.push(inherit);
         Rc::make_mut(&mut s.values).push(nothing.clone());
@@ -415,7 +415,7 @@ pub fn compute<M: FontMetrics + Drop>(cascaded: &Cascaded, parent: &Style, viewp
 /// The specified value of longhand `i` after defaulting and var() substitution, and whether it is inherited
 /// (true: take the parent's computed value).
 /// `initials` are every property's initial value, by id.
-fn specified_value(i: usize, cascaded: &Cascaded, style: &Style, attrs: &Attributes, initials: &[Value]) -> (Value, bool) {
+fn specified_value(i: usize, cascaded: &Cascaded, style: &Style, attrs: &Attributes, initials: &[Value], memo: &mut Memo) -> (Value, bool) {
     let inherited = match props::prop(i) {
         Some(p) => p.inherited,
         None => false,
@@ -440,7 +440,7 @@ fn specified_value(i: usize, cascaded: &Cascaded, style: &Style, attrs: &Attribu
     for _ in 0..cascade::MAX_ROLLBACKS + 1 {
         let Specified::Pending(waiting) = &resolved else { break };
         // Invalid at computed-value time: as `unset`.
-        resolved = substitute_and_parse(i, &waiting.text, waiting.shorthand, &waiting.ns, &waiting.base, style, attrs).unwrap_or(Specified::Wide(Wide::Unset));
+        resolved = substitute_and_parse(i, waiting, style, attrs, memo).unwrap_or(Specified::Wide(Wide::Unset));
         let Specified::Wide(word) = &resolved else { break };
         let Some((under, further)) = back.as_ref().and_then(|back| back.by(*word)) else { break };
         resolved = under;
@@ -463,27 +463,50 @@ fn initial_of(initials: &[Value], i: usize) -> Value {
     }
 }
 
-/// A var()-holding value of longhand `i` (declared through `shorthand` if any), substituted from the custom properties of `style` and
-/// parsed. Its URLs, wherever they came from, are relative to `base`, the style sheet that the declaration is in.
-fn substitute_and_parse(i: usize, value: &[u32], shorthand: Option<usize>, ns: &Namespaces, base: &Option<Rc<Url>>, style: &Style, attrs: &Attributes) -> Option<Specified> {
+/// What a var()-holding value sets longhand `i` to, substituted from the custom properties of `style` and parsed, None if it is invalid then.
+fn substitute_and_parse(i: usize, waiting: &Rc<Waiting>, style: &Style, attrs: &Attributes, memo: &mut Memo) -> Option<Specified> {
+    // The longhands of a shorthand wait with one declaration, which sets them all.
+    let id = if waiting.shorthand.is_some() { None } else { Some(i) };
+    let longhands = match memo.longhands(waiting, id, &style.customs) {
+        Some(kept) => kept,
+        None => {
+            let mut reads = Reads::new();
+            let (longhands, length) = substituted_longhands(i, waiting, style, attrs, &mut reads);
+            let longhands = longhands.map(Rc::new);
+            memo.keep_longhands(waiting, id, &reads, &style.customs, length, &longhands);
+            longhands
+        }
+    };
+    match longhands?.iter().find(|(id, _)| *id == i)?.1.clone() {
+        Specified::Pending(_) => None,
+        found => Some(found),
+    }
+}
+
+/// The longhands that a var()-holding value sets, that of longhand `i` if it is of no shorthand, and the length of its substituted text. Its
+/// URLs, wherever they came from, are relative to its base, the style sheet that the declaration is in.
+fn substituted_longhands(i: usize, waiting: &Waiting, style: &Style, attrs: &Attributes, reads: &mut Reads) -> (Option<Vec<(usize, Specified)>>, usize) {
+    let ns = &waiting.ns;
     let scope = Scope { customs: &style.customs, ns, attrs, cycles: &style.attribute_cycles };
-    let substituted = cascade::substitute(value, &scope)?;
+    let Some(substituted) = cascade::substitute(&waiting.text, &scope, reads) else { return (None, 0) };
     let s = Stream::with_tainted(&substituted.text, &substituted.tainted);
     let n = s.len();
-    let found = match shorthand {
-        Some(sid) => shorthand::expand(sid, &s, 0, n, false, ns)?.into_iter().find(|(lid, _)| *lid == i)?.1,
-        None => props::parse_longhand(i, &s, 0, n, false, ns)?,
+    let found = match waiting.shorthand {
+        Some(sid) => shorthand::expand(sid, &s, 0, n, false, ns),
+        None => props::parse_longhand(i, &s, 0, n, false, ns).map(|value| vec![(i, value)]),
     };
-    match found {
-        Specified::Pending(_) => None,
-        Specified::Value(mut value) => {
-            if let Some(base) = base {
-                Rc::make_mut(&mut value).absolutize_urls(base);
+    let length = substituted.text.len();
+    let Some(mut longhands) = found else { return (None, length) };
+    if let Some(base) = &waiting.base {
+        for (_, value) in longhands.iter_mut() {
+            if let Specified::Value(value) = value {
+                if value.parts.iter().any(|part| matches!(part, Cv::Url(_))) {
+                    Rc::make_mut(value).absolutize_urls(base);
+                }
             }
-            Some(Specified::Value(value))
         }
-        wide => Some(wide),
     }
+    (Some(longhands), length)
 }
 
 /// The font of computed values `values` at `size` px, which ex, ch and lh are measured in.
@@ -739,7 +762,7 @@ pub fn compute_declared(i: usize, v: Value, style: &Style, parent: &Style, viewp
 /// to.
 pub fn compute_keyframe(i: usize, d: &Specified, style: &Style, parent: &Style, viewport: &Viewport, attrs: &Attributes) -> Option<Value> {
     let resolved = match d {
-        Specified::Pending(waiting) => substitute_and_parse(i, &waiting.text, waiting.shorthand, &waiting.ns, &waiting.base, style, attrs).unwrap_or(Specified::Wide(Wide::Unset)),
+        Specified::Pending(waiting) => substitute_and_parse(i, waiting, style, attrs, &mut Memo::new()).unwrap_or(Specified::Wide(Wide::Unset)),
         other => other.clone(),
     };
     let inherited = match props::prop(i) {

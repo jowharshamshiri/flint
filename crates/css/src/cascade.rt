@@ -10,12 +10,14 @@
 //! previous layer, `revert-rule` to the previous rule.
 
 use crate::around::{Around, Names, asked_above};
+use crate::alike::may_count_siblings;
 use crate::attr::{self, Asked, Attributes};
 use crate::decl::{Block, Declaration, Name};
 use crate::matching::{self, refusal};
 use crate::media::{Env, MediaList};
+use crate::memo::{Memo, Reads, Stands, Word};
 use crate::parse::Stream;
-use crate::props::{self, Specified, Wide};
+use crate::props::{self, Specified, Waiting, Wide};
 use crate::selector::Namespaces;
 use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
@@ -677,14 +679,26 @@ pub const MAX_ROLLBACKS: usize = 4;
 
 /// Whether a value with variables has a word that may roll it back, or takes in an attribute, which may have one.
 fn may_roll_back(value: &Specified) -> bool {
-    let Specified::Pending(waiting) = value else { return false };
-    let s = Stream::new(&waiting.text);
-    (0..s.len()).filter_map(|i| s.tok(i)).any(|t| t.is_function(b"attr") || t.kind() == Kind::Ident && (t.has(b"revert") || t.has(b"revert-layer")
-        || t.has(b"revert-rule")))
+    matches!(value, Specified::Pending(waiting) if waiting.holds.rolls_back)
+}
+
+/// The CSS-wide keyword that a substituted value of a custom property is, if it is one alone.
+fn word_of(value: &[u32]) -> Word {
+    if let Some(word) = rollback_word(value) {
+        return Word::Rolls(word);
+    }
+    let value = text::trim(value);
+    if text::is_ignoring_case(&value, b"initial") {
+        Word::Initial
+    } else if text::is_ignoring_case(&value, b"inherit") || text::is_ignoring_case(&value, b"unset") {
+        Word::Parent
+    } else {
+        Word::None
+    }
 }
 
 /// The keyword that a substituted value rolls back by, if it is one alone.
-pub fn rollback_word(value: &[u32]) -> Option<Wide> {
+fn rollback_word(value: &[u32]) -> Option<Wide> {
     let s = Stream::new(value);
     match props::wide_keyword(&s, 0, s.len()) {
         Some(word) => match word {
@@ -1117,6 +1131,14 @@ pub struct Custom {
     pub value: Rc<Text>,
     /// An attribute's text had a part in it: it makes no URL (CSS Values 5, "attr()-tainted").
     pub tainted: bool,
+    /// Whether it may count the siblings of the element that a value names it for (`alike::may_count_siblings`).
+    pub counts: bool,
+}
+
+impl Custom {
+    pub fn substituted(&self) -> Substituted {
+        Substituted { text: self.value.clone(), tainted: self.tainted, counts: self.counts }
+    }
 }
 
 /// What substitution makes of a custom property's value.
@@ -1124,6 +1146,15 @@ pub struct Custom {
 pub struct Substituted {
     pub text: Rc<Text>,
     pub tainted: bool,
+    /// As a custom property's.
+    pub counts: bool,
+}
+
+impl Substituted {
+    pub fn new(text: Rc<Text>, tainted: bool) -> Substituted {
+        let counts = may_count_siblings(&text);
+        Substituted { text, tainted, counts }
+    }
 }
 
 /// What substitution makes of a value.
@@ -1173,7 +1204,7 @@ impl Built {
             self.text.shrink_to_fit();
             Rc::new(self.text)
         };
-        Substituted { tainted: self.tainted.len() > 0, text }
+        Substituted::new(text, self.tainted.len() > 0)
     }
 }
 
@@ -1194,14 +1225,16 @@ const MAX_ATTRIBUTES: usize = 4096;
 
 /// The attributes whose values are being substituted, each with whether it was asked for again meanwhile (CSS Values 5, "guarded").
 #[derive(Drop)]
-struct Guard {
+struct Guard<'a> {
     open: Vec<(usize, bool)>,
     left: usize,
+    /// The custom properties that are looked up.
+    reads: &'a mut Reads,
 }
 
-impl Guard {
-    fn new() -> Guard {
-        Guard { open: Vec::new(), left: MAX_ATTRIBUTES }
+impl<'a> Guard<'a> {
+    fn new(reads: &'a mut Reads) -> Guard<'a> {
+        Guard { open: Vec::new(), left: MAX_ATTRIBUTES, reads }
     }
 
     /// Opens attribute `at`; false if it is open, and then all those of the cycle are marked, or if too many were.
@@ -1241,31 +1274,24 @@ pub struct Computed {
 /// Own values are resolved in dependency order, pass by pass: a value is substituted once none of the values it
 /// refers to is still waiting. When a pass resolves nothing, the waiting values that lie on a cycle become
 /// invalid, and so do the attributes on it, which lets the others go on. `cycles` are attributes known to be on one.
-pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &Attributes, mut cycles: Vec<usize>) -> Computed {
+pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &Attributes, mut cycles: Vec<usize>, memo: &mut Memo) -> Computed {
     let (own, rollbacks) = (&cascaded.customs, &cascaded.rollbacks);
     // Most elements declare none, and a page may have hundreds that each of them inherits.
     if own.len() == 0 && cascaded.animated.len() == 0 {
         return Computed { customs: parent.clone(), cycles };
     }
-    // Each name: its state. Waiting values hold their text; done ones their value, None for guaranteed-invalid.
+    // Each name: its state. Waiting values are as declared; done ones have their value, None for guaranteed-invalid.
     let mut names: Vec<Rc<Text>> = Vec::new();
-    let mut waiting: Vec<Option<Rc<Text>>> = Vec::new();
+    let mut waiting: Vec<Option<Rc<Waiting>>> = Vec::new();
     let mut done: Vec<Option<Substituted>> = Vec::new();
-    // Each name: the namespace prefixes of the style sheet its waiting value was declared in, for attr().
-    let mut spaces: Vec<Namespaces> = Vec::new();
     for above in parent.iter() {
         names.push(above.name.clone());
         waiting.push(None);
-        done.push(Some(Substituted { text: above.value.clone(), tainted: above.tainted }));
-        spaces.push(Namespaces::none());
+        done.push(Some(above.substituted()));
     }
     for (n, v) in own.iter() {
-        let space = match v {
-            Specified::Pending(waiting) => waiting.ns.clone(),
-            _ => Namespaces::none(),
-        };
-        let (wait, value): (Option<Rc<Text>>, Option<Substituted>) = match v {
-            Specified::Pending(waiting) => (Some(waiting.text.clone()), None),
+        let (wait, value): (Option<Rc<Waiting>>, Option<Substituted>) = match v {
+            Specified::Pending(waiting) => (Some(waiting.clone()), None),
             Specified::Wide(Wide::Initial) => (None, None),
             Specified::Wide(_) => (None, lookup_inherited(parent, n)),
             Specified::Value(_) => (None, None),
@@ -1276,9 +1302,6 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
             if text::same(&names[k], n) {
                 waiting[k] = wait.clone();
                 done[k] = value.clone();
-                if let Some(sp) = spaces.get_mut(k) {
-                    *sp = space.clone();
-                }
                 found = true;
             }
             k += 1;
@@ -1287,7 +1310,6 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
             names.push(n.clone());
             waiting.push(wait);
             done.push(value);
-            spaces.push(space);
         }
     }
     for (n, v) in &cascaded.animated {
@@ -1302,7 +1324,6 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
                 names.push(Rc::new(text::copy(n)));
                 waiting.push(None);
                 done.push(v.clone());
-                spaces.push(Namespaces::none());
             }
         }
     }
@@ -1319,7 +1340,7 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
         let mut progress = false;
         let mut k: usize = 0;
         while k < count && k < waiting.len() && k < done.len() {
-            let text_k = match &waiting[k] {
+            let waits_k = match &waiting[k] {
                 Some(t) => t.clone(),
                 None => {
                     k += 1;
@@ -1327,26 +1348,26 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
                 }
             };
             any_waiting = true;
+            if !waits_k.holds.substitutes {
+                // It stands for itself, and is no keyword: one that is a keyword alone waits for nothing.
+                done[k] = if waits_k.text.len() > MAX_SUBSTITUTED { None } else { Some(Substituted { text: waits_k.text.clone(), tainted: false, counts: waits_k.holds.counts }) };
+                waiting[k] = None;
+                progress = true;
+                k += 1;
+                continue;
+            }
             let known = known_values(&names, &waiting, &done);
-            let none = Namespaces::none();
-            let space = match spaces.get(k) {
-                Some(sp) => sp,
-                None => &none,
-            };
-            let scope = Scope { customs: &known, ns: space, attrs, cycles: &cycles };
+            let scope = Scope { customs: &known, ns: &waits_k.ns, attrs, cycles: &cycles };
             let waits = Waits { names: &names, waiting: &waiting, scope };
-            if waits.of(&text_k).len() == 0 {
-                let substituted = substitute(&text_k, &scope).map(|built| built.whole(&text_k));
-                if let Some((value, further)) = substituted.as_ref().and_then(|v| rollback_word(&v.text)).and_then(|word| backs.get(k)?.as_ref()?.by(word)) {
+            if let Some(Stands { value: substituted, word }) = waits.stands(&waits_k, memo) {
+                let rolls = if let Word::Rolls(word) = word { Some(word) } else { None };
+                if let Some((value, further)) = rolls.and_then(|word| backs.get(k)?.as_ref()?.by(word)) {
                     // It rolled back: the value under it takes its place.
                     progress = true;
                     waiting[k] = None;
                     done[k] = match &value {
                         Specified::Pending(under) => {
-                            waiting[k] = Some(under.text.clone());
-                            if let Some(sp) = spaces.get_mut(k) {
-                                *sp = under.ns.clone();
-                            }
+                            waiting[k] = Some(under.clone());
                             None
                         }
                         Specified::Wide(Wide::Initial) | Specified::Value(_) => None,
@@ -1358,21 +1379,10 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
                 }
                 // A value that substitutes to a CSS-wide keyword acts as that keyword (CSS Variables 2 §3.2):
                 // initial makes it guaranteed-invalid, the others take the parent's value.
-                done[k] = match &substituted {
-                    Some(v) => {
-                        let t = text::trim(&v.text);
-                        if text::is_ignoring_case(&t, b"initial") {
-                            None
-                        } else if text::is_ignoring_case(&t, b"inherit") || text::is_ignoring_case(&t, b"unset")
-                            || text::is_ignoring_case(&t, b"revert") || text::is_ignoring_case(&t, b"revert-layer")
-                            || text::is_ignoring_case(&t, b"revert-rule")
-                        {
-                            lookup_inherited(parent, &names[k])
-                        } else {
-                            substituted
-                        }
-                    }
-                    None => None,
+                done[k] = match word {
+                    Word::Initial => None,
+                    Word::Parent | Word::Rolls(_) => lookup_inherited(parent, &names[k]),
+                    Word::None => substituted,
                 };
                 waiting[k] = None;
                 progress = true;
@@ -1418,15 +1428,15 @@ pub fn compute_customs(cascaded: &Cascaded, parent: &Rc<Vec<Custom>>, attrs: &At
 }
 
 fn lookup_inherited(parent: &[Custom], name: &[u32]) -> Option<Substituted> {
-    custom_value(parent, name).map(|found| Substituted { text: found.value.clone(), tainted: found.tainted })
+    custom_value(parent, name).map(|found| found.substituted())
 }
 
 /// The values resolved so far, by name.
-fn known_values(names: &[Rc<Text>], waiting: &[Option<Rc<Text>>], done: &[Option<Substituted>]) -> Vec<Custom> {
+fn known_values(names: &[Rc<Text>], waiting: &[Option<Rc<Waiting>>], done: &[Option<Substituted>]) -> Vec<Custom> {
     let mut out: Vec<Custom> = Vec::new();
     for ((name, waits), value) in names.iter().zip(waiting.iter()).zip(done.iter()) {
         if let (None, Some(value)) = (waits, value) {
-            out.push(Custom { name: name.clone(), value: value.text.clone(), tainted: value.tainted });
+            out.push(Custom { name: name.clone(), value: value.text.clone(), tainted: value.tainted, counts: value.counts });
         }
     }
     out
@@ -1436,9 +1446,14 @@ fn known_values(names: &[Rc<Text>], waiting: &[Option<Rc<Text>>], done: &[Option
 #[derive(Clone, Copy)]
 struct Waits<'a> {
     names: &'a [Rc<Text>],
-    waiting: &'a [Option<Rc<Text>>],
+    waiting: &'a [Option<Rc<Waiting>>],
     /// What is known so far, the values resolved among it.
     scope: Scope<'a>,
+}
+
+/// Whether the custom property `name` is among those that wait, each of `names` with what it waits with.
+pub fn still_waits(name: &[u32], names: &[Rc<Text>], waiting: &[Option<Rc<Waiting>>]) -> bool {
+    names.iter().zip(waiting.iter()).any(|(known, value)| value.is_some() && text::same(known, name))
 }
 
 /// A custom property that a value waits for, and the attributes, by place, in whose values it is named.
@@ -1450,17 +1465,34 @@ struct Need {
 
 impl<'a> Waits<'a> {
     fn is_waiting(&self, name: &[u32]) -> bool {
-        self.names.iter().zip(self.waiting.iter()).any(|(known, value)| value.is_some() && text::same(known, name))
+        still_waits(name, self.names, self.waiting)
     }
 
     /// The custom properties that wait which a value's substitution looks up: each that a var() names, there or in an attribute's value
     /// that an attr() substitutes, what its name comes from before it, and a fallback's only where it is used and nothing before it
     /// waits (CSS Values 5, "arbitrary substitution").
-    fn of(&self, value: &[u32]) -> Vec<Need> {
+    fn of(&self, value: &[u32], reads: &mut Reads) -> Vec<Need> {
         let s = Stream::new(value);
         let mut out: Vec<Need> = Vec::new();
-        self.within(&s, 0, s.len(), self.scope.ns, &mut Guard::new(), &mut out, MAX_VAR_DEPTH);
+        self.within(&s, 0, s.len(), self.scope.ns, &mut Guard::new(reads), &mut out, MAX_VAR_DEPTH);
         out
+    }
+
+    /// What a value that waits stands for once it is substituted; None while it waits for another.
+    fn stands(&self, value: &Rc<Waiting>, memo: &mut Memo) -> Option<Stands> {
+        if let Some(kept) = memo.custom(value, self.scope.customs, self.names, self.waiting) {
+            return Some(kept);
+        }
+        // What it waits for is looked up by the same names: both are what `stands` depends on.
+        let mut reads = Reads::new();
+        if self.of(&value.text, &mut reads).len() > 0 {
+            return None;
+        }
+        let substituted = substitute(&value.text, &self.scope, &mut reads).map(|built| built.whole(&value.text));
+        let word = substituted.as_ref().map_or(Word::None, |substituted| word_of(&substituted.text));
+        let stands = Stands { value: substituted, word };
+        memo.keep_custom(value, &reads, self.scope.customs, &stands);
+        Some(stands)
     }
 
     fn within(&self, s: &Stream, start: usize, end: usize, ns: &Namespaces, guard: &mut Guard, out: &mut Vec<Need>, depth: usize) {
@@ -1487,6 +1519,7 @@ impl<'a> Waits<'a> {
                 }
                 let (name, _) = var_name(s, &parts, &scope, guard, depth);
                 if let Some(name) = name {
+                    guard.reads.add(&name);
                     if self.is_waiting(&name) {
                         out.push(Need { name, through: guard.open.iter().map(|&(at, _)| at).collect() });
                         continue;
@@ -1539,7 +1572,7 @@ impl<'a> Waits<'a> {
         for _ in 0..self.names.len().saturating_add(1) {
             let Some(node) = stack.pop() else { break };
             let Some(Some(value)) = self.waiting.get(node) else { continue };
-            for need in &self.of(value) {
+            for need in &self.of(&value.text, &mut Reads::new()) {
                 let Some(next) = self.names.iter().position(|known| text::same(known, &need.name)) else { continue };
                 if next == to {
                     return true;
@@ -1559,7 +1592,7 @@ impl<'a> Waits<'a> {
     fn attributes_between(&self, at: usize) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
         let Some(Some(value)) = self.waiting.get(at) else { return out };
-        for mut need in self.of(value) {
+        for mut need in self.of(&value.text, &mut Reads::new()) {
             let Some(next) = self.names.iter().position(|known| text::same(known, &need.name)) else { continue };
             if next == at || self.reaches(next, at) {
                 out.append(&mut need.through);
@@ -1626,12 +1659,12 @@ fn attribute_text(asked: &Asked, scope: &Scope, guard: &mut Guard, depth: usize)
 
 /// Substitutes var() in a value: the value's text with every var() replaced by its custom property's value in
 /// `scope` or its fallback, and every attr() by its attribute's or its fallback; None if a var() names a guaranteed-invalid custom property and has no fallback
-/// (a property's declaration is then invalid at computed-value time).
-pub fn substitute(value: &[u32], scope: &Scope) -> Option<Built> {
+/// (a property's declaration is then invalid at computed-value time). `reads` gets the custom properties that it looks up.
+pub fn substitute(value: &[u32], scope: &Scope, reads: &mut Reads) -> Option<Built> {
     let s = Stream::new(value);
     let n = s.len();
     let mut out = Built::new();
-    if !substitute_range(&s, 0, n, &mut out, scope, &mut Guard::new(), MAX_VAR_DEPTH) || out.text.len() > MAX_SUBSTITUTED {
+    if !substitute_range(&s, 0, n, &mut out, scope, &mut Guard::new(reads), MAX_VAR_DEPTH) || out.text.len() > MAX_SUBSTITUTED {
         return None;
     }
     Some(out)
@@ -1641,7 +1674,7 @@ pub fn substitute(value: &[u32], scope: &Scope) -> Option<Built> {
 /// attributes that depend on themselves.
 pub fn customs_over(own: Vec<(Rc<Text>, Specified)>, parent: &Rc<Vec<Custom>>, attrs: &Attributes, cycles: &[usize]) -> Rc<Vec<Custom>> {
     let declared = Cascaded { longhands: Vec::new(), customs: own, important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new() };
-    compute_customs(&declared, parent, attrs, cycles.to_vec()).customs
+    compute_customs(&declared, parent, attrs, cycles.to_vec(), &mut Memo::new()).customs
 }
 
 /// The value of custom property `name` in `customs`.
@@ -1675,6 +1708,9 @@ fn substitute_range(s: &Stream, start: usize, end: usize, out: &mut Built, scope
                 None => return false,
             };
             let (name, tainted) = var_name(s, &parts, scope, guard, depth);
+            if let Some(name) = &name {
+                guard.reads.add(name);
+            }
             match name.as_ref().and_then(|name| custom_value(scope.customs, name)) {
                 Some(found) => out.push(&found.value, tainted || found.tainted),
                 None => {

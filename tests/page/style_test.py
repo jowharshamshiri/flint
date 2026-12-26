@@ -18,6 +18,8 @@ from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 from images_test import pixels  # noqa: E402
 from input_test import Page  # noqa: E402
 
+# A long value, whose substitution is no longer than CSS lets it be here.
+LONG = "a" * (1024 * 1024 - 100)
 # Ways in which a style sheet might send an attribute's value (CSS Values 5, "attr() security"): of each, the style of an element whose
 # data-x holds an address and data-u a url() of it, and further rules, where & is the element. Those named "ok" load an address of the sheet's own.
 ROUTES = {
@@ -110,6 +112,9 @@ const ends = type => new Promise(r => document.addEventListener(type, () => r(),
     "/rules": """<!doctype html><style id=s media="screen, print">@namespace svg url(http://www.w3.org/2000/svg); @layer one, two.three;
 @media (min-width: 100px) { a { color: red } } @supports (color: red) { b { color: red } } @layer four { i { color: red } }</style>
 <script>const rules = document.getElementById('s').sheet.cssRules;</script>""",
+    # Values of a mebibyte with var(), of a shorthand, a longhand and custom properties, on elements that each have a style of their own.
+    "/long-values": "<!doctype html><style>:root { --x: 1px; --long: " + LONG + " } i { border: " + LONG + " var(--none); top: " + LONG + " var(--x); --plain: " + LONG + "; --own: " + LONG
+       + " var(--x); --twice: var(--own) }</style>" + "".join(f"<i style='margin-left: {i}px'>x</i>" for i in range(200)),
     # Section 11 lets a session hold 100,000 rules. A border is 17 declarations: css's sheet::MAX_WEIGHT bounds what they take.
     "/most-rules": "<!doctype html><style>" + "p { border-top: 1px solid; margin: 0 }" * 100000 + "</style><p>p</p>",
     "/too-many-rules": "<!doctype html><style>" + "p { top: 0 }" * 100001 + "</style><p>p</p>",
@@ -192,6 +197,11 @@ def long(page):
     # Each glyph of a run was once looked for from its first: this took longer than a command may.
     page.same("() => { $('p').textContent = 'a{b}'.repeat(15000); return $('p').offsetHeight > 0 && $('p').innerText.length; }".replace("$", "document.getElementById"), 60000,
               "a line of 60000 characters is laid out within a command's time")
+    # Each element once read every value again, and each longhand of a shorthand too: this took minutes.
+    answer = page.flint.ask("navigate", url=page.origin + "/long-values")
+    check(isinstance(answer, dict), "a page with values of 1 MiB that apply to 200 elements is shown within a command's time", answer)
+    page.same("() => [...document.querySelectorAll('i')].slice(-2).map(e => { const s = getComputedStyle(e); return [s.marginLeft, s.borderTopStyle, s.top, ...['--plain', '--own', '--twice'].map(p => s.getPropertyValue(p).length)]; })",
+              [[f"{i}px", "none", "auto", len(LONG), len(LONG) + 4, len(LONG) + 4] for i in (198, 199)], "  and each has them")
 
 
 def motion(page):
