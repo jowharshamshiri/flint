@@ -178,6 +178,7 @@ same (under "The codec helper").
 | The launcher fails closed: if a mechanism is missing it starts nothing and exits 3 | `tests/lifecycle/sandbox_test.sh` runs `flint --self-test` with namespaces, and then seccomp, denied (`tests/children/deny.c`) |
 | The launcher starts nothing and exits 3 on a host without AVX2 or with a kernel before 6.8, and says which | `tests/lifecycle/sandbox_test.sh` runs `flint --self-test` as on such hosts (`tests/children/lacking.c`: CPUID answered without AVX2's bit, uname with another release) |
 | The launcher gives each program 16 MiB of stack whatever the caller's limit is, and starts nothing and exits 3, saying so, where the caller's hard limit is lower | `tests/lifecycle/sandbox_test.sh` runs `flint --self-test` with a soft and with a hard limit of 4 MiB; `tests/page/limits_test.py` lays out the deepest page with a soft one |
+| The launcher gives a worker 3 GiB of address space, so that what it fills by growing is over the session's budget before it is refused more, and each other program 1 GiB | `launcher.c` compares the budget with the space as it is compiled; `tests/page/memory_test.py` (`spaces`) reads the limit of each process |
 | The launcher ends every child: on SIGTERM, on the supervisor's end or its broken control frame, and (through `PR_SET_PDEATHSIG`) when it is killed itself | `tests/lifecycle/lifecycle_test.sh` and `frames_test.sh` |
 | The kernel enforces namespaces, seccomp and `no_new_privs` as documented | The kernel of §2 D02, and the independent review of §12 S06 |
 

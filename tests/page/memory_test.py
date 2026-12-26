@@ -7,7 +7,8 @@ page use up memory that is neither the JavaScript heap nor anything that a limit
 RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
 of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
 of a style sheet apply to few elements and to many. `article` has a page of the shape of a long article shown within half of the memory.
-`without_a_page` has a supervisor take the memory, which ends the session. `crash` has a worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
+`spaces` reads the address space
+that each process may have. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
 
@@ -181,6 +182,23 @@ def article(launchers, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
+def spaces(launchers, origin):
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[0], [origin], folder, 20000)
+        # The network helper starts for the page, and the codec helper for its text.
+        shown = isinstance(flint.ask("navigate", url=origin + "/"), dict) and isinstance(flint.ask("screenshot"), dict)
+        found = {}
+        for name, pid in processes(flint).items():
+            with open(f"/proc/{pid}/limits", encoding="ascii") as limits:
+                soft, hard = next(line.split()[3:5] for line in limits if line.startswith("Max address space"))
+            found[name] = (soft, hard)
+        del found["flint"]
+        less, more = (str(1024 * MIB),) * 2, (str(3 * 1024 * MIB),) * 2
+        check(shown and found == {"flint-superviso": less, "flint-network": less, "flint-codec": less, "flint-worker": more},
+              "a worker has 3 GiB of address space, and every other process 1 GiB", found)
+        check(flint.close() == 0, "close ends flint with 0")
+
+
 def without_a_page(launchers, origin):
     done = subprocess.run([launchers[2], "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env={})
     check(done.returncode == 4 and done.stdout == "" and '"code":"FATAL"' in done.stderr and "more memory" in done.stderr,
@@ -200,7 +218,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, values, article, without_a_page, crash]:
+    for part in [ceiling, natively, evaluated, elements, values, article, spaces, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()

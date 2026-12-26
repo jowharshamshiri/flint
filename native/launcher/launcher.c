@@ -92,6 +92,14 @@ enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 // The next look comes before a process could fill the room that is left: faster than any was measured to, in KiB a millisecond.
 #define FILL_KIB_PER_MS (8L * 1024)
 
+// The address space of a process, of which every Rattle program reserves RESERVE_KIB that it does not use. A program that is refused memory
+// there ends as one in a defect does, so a page's worker has room for all that it may have in use before that: a list that grows by
+// doubling maps up to four times what it holds, since half of its room may be empty and a block is mapped in whole units.
+#define SPACE_KIB (1L * 1024 * 1024)
+#define RESERVE_KIB (256L * 1024)
+#define WORKER_SPACE_KIB (3L * 1024 * 1024)
+_Static_assert(4 * BUDGET_KIB + RESERVE_KIB < WORKER_SPACE_KIB, "a worker runs out of address space before the session is over its memory");
+
 // ---------------------------------------------------------------------------------------------------------------
 // Diagnostics: one JSON line on standard error (wire-v1.json, "diagnostic"), with no host path.
 
@@ -554,7 +562,7 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
   // That of core dumps it has from the launcher (limit_dumps).
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
-  limit(RLIMIT_AS, (rlim_t)1 << 30, "RLIMIT_AS");
+  limit(RLIMIT_AS, (rlim_t)(role == WORKER ? WORKER_SPACE_KIB : SPACE_KIB) * 1024, "RLIMIT_AS");
   if (role != SUPERVISOR) {
     // A worker or a helper writes no file and starts no process; its outputs are a FIFO and
     // /dev/null. The supervisor's standard output and error are the operator's, which may be files.

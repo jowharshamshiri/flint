@@ -209,9 +209,16 @@ or `{"ok":false,"error":{...}}`, with the request's id and generation.
 Section 11 gives a session 512 MiB for all its processes. The launcher adds up what they have resident (`/proc/PID/statm`, its own
 included) and ends the page, its worker and its codec helper, once that is over 480 MiB. The supervisor hears of it when it has the
 generation ended, and answers `RESOURCE_LIMIT`; the console has the same words. A process that ends in any other way is
-`PROCESS_CRASH`, one that Rattle's runtime stops with SIGTRAP too, since a used-up stack ends so as well as refused memory. A session
-that is over the 480 MiB without a page ends with status 4 and a `FATAL` diagnostic. Each process may also have at most 1 GiB of
-address space (`RLIMIT_AS`), of which every Rattle program reserves 256 MiB that it does not use, and 16 MiB of stack
+`PROCESS_CRASH`, one that is refused memory too: Rattle's runtime ends it with SIGTRAP and without a word, as it does one whose stack
+is used up, so that nothing tells the two apart. A session
+that is over the 480 MiB without a page ends with status 4 and a `FATAL` diagnostic.
+
+So a worker has more address space (`RLIMIT_AS`) than it can fill within the 480 MiB: 3 GiB. Every Rattle program reserves 256 MiB of it that it does not
+use, and a vector that grows by doubling maps up to four times what it holds, since half of its room may be empty and a block over 252 KiB is
+mapped in whole units: 2.1 GiB in all. The launcher's code holds that sum (`WORKER_SPACE_KIB`). Only one
+request for more than is left of the 3 GiB is still refused, and ends the worker. The supervisor and the helpers have 1 GiB each.
+
+Each process may also have at most 16 MiB of stack
 (`RLIMIT_STACK`), whatever the caller's limit is. A caller whose hard limit is lower gets a `STARTUP` diagnostic and status 3, since
 the launcher cannot raise it. The deepest page that the limits allow, laid out from the deepest calls of a script, took a worker up to
 6.9 MiB (measured on 2026-12-24 with an unproved build).
@@ -220,7 +227,9 @@ The launcher looks again after as long as it would take to fill the room that is
 least. The 32 MiB up to 512 are for what is taken between two looks, and for what no look sees, such as pipes and page tables. They were
 measured on 2026-12-24 (12 processors, Linux 7.0.14) with `tests/children/greedy.c`, a worker that does nothing but touch new pages,
 which that host gives at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
-was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. An idle session is looked at 17 times a second, for 0.15%
+was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. On 2026-12-26, with the 3 GiB of address space, it was 476 MiB in one
+run. The same worker built with `THIN` touches one page of every 2 MiB that it can map, each with a page table of its own, which no look sees: it was
+refused more at 3 GiB, and the kernel's peak was 15 MiB, 6 of them page tables. An idle session is looked at 17 times a second, for 0.15%
 of a processor. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more
 than that.
 
