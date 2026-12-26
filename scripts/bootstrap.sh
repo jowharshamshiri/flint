@@ -6,8 +6,8 @@
 #   scripts/bootstrap.sh
 #
 # Only acquisition uses the network: Git fetches the submodule, and the files of deps.lock are downloaded and
-# checked by their SHA-256 into FLINT_CACHE's repository cache, from which every Bazel build then takes them with
-# downloads blocked. Cargo runs offline after it has fetched antt's locked crates.
+# checked by their SHA-256 into FLINT_CACHE, which other checkouts may share. Every Bazel build then takes them from
+# the checkout's own repository cache, which has those of its deps.lock alone, with downloads blocked. Cargo runs offline after it has fetched antt's locked crates.
 #
 # The log, under FLINT_CACHE/logs, records the commits, the compiler's SHA-256, the checks' output, and the run's
 # wall time, peak memory and disk. FLINT_CPUS caps the processors that Bazel uses, and CARGO_BUILD_JOBS Cargo's;
@@ -90,22 +90,16 @@ git -C "$FLINT_ROOT" submodule update --init toolchain/rattle
 echo "toolchain/rattle at $commit, tree $tree, unchanged"
 
 phase "acquiring deps.lock's files"
-# A file that deps.lock does not record leaves the cache, so that no build can take it from there.
-mkdir -p "$REPOSITORY_CACHE/content_addressable/sha256"
-recorded=$(lock '.entries[].sha256')
-for entry in "$REPOSITORY_CACHE"/content_addressable/sha256/*; do
-  [ -e "$entry" ] || continue
-  grep -qx "$(basename "$entry")" <<< "$recorded" || { echo "removing $(basename "$entry"), which deps.lock does not record"; rm -rf "$entry"; }
-done
 acquire_all
 mkdir -p "$TOOLS"
 install -m 755 "$(stored "$(lock '.entries[] | select(.name == "bazelisk") | .sha256')")" "$TOOLS/bazel"
 write_machine_bazelrc
 bazel_in "$FLINT_ROOT" version | sed -n 1p
-echo "$(lock '[.entries[] | select(.kind != "toolchain")] | length') files, in $REPOSITORY_CACHE"
+echo "$(lock '[.entries[] | select(.kind != "toolchain")] | length') files, in $FILE_STORE; this checkout's builds read them through $REPOSITORY_CACHE"
 
 phase "the Rust toolchain of antt's kernel for the recheck, through QuickRust"
 export PATH=$FLINT_ROOT/toolchain/cargo:$PATH
+recorded=$(lock '.entries[].sha256')
 # Each tool names the commit and date it was built from, as the channel's manifest does (whose version numbers
 # for Cargo differ from what Cargo prints).
 built_from() {
@@ -149,6 +143,9 @@ bazel_in "$RATTLE/rattle" test //tests/runner/stack:stack_test
 phase "flint's build refuses an unrecorded dependency"
 "$FLINT_ROOT/tests/deps/unrecorded_test.sh"
 
+phase "checkouts that share a cache keep each other's files"
+"$FLINT_ROOT/tests/deps/shared_files_test.sh"
+
 phase "flint's build refuses a rattle can that is not what deps.lock says"
 "$FLINT_ROOT/tests/deps/cans_test.sh"
 
@@ -175,6 +172,6 @@ if [ -n "$sampler" ]; then
 else
   echo "peak memory: $cgroup has no memory.stat; run the bootstrap under systemd-run --user --scope to measure it"
 fi
-du -sh "$RATTLE/rattle/build" "$FLINT_CACHE/bazel" "$REPOSITORY_CACHE" 2> /dev/null || true
+du -sh "$RATTLE/rattle/build" "$FLINT_CACHE/bazel" "$FILE_STORE" 2> /dev/null || true
 du -sh "$(env -C "$RATTLE/antt" qrust path)" 2> /dev/null || true
 echo "bootstrap complete"

@@ -15,7 +15,7 @@ test children) are built with `deps.lock`'s C toolchain, `c-toolchain`, which th
 files. CMake builds libjpeg-turbo's static library, so the host needs `cmake` as it needs `make`.
 
 It needs the network only while it acquires the files of `deps.lock`. Everything it acquires and builds outside the
-checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`; point it at a disk with room.
+checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`; point it at a disk with room. Several checkouts may share it.
 
 ## Run it
 
@@ -39,26 +39,40 @@ systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=2G -- scripts/boots
 The log, under `FLINT_CACHE/logs`, records each phase: the host, the validated `deps.lock`, the toolchain's commit
 and tree, the acquired files, the Rust toolchain's versions, the compiler's SHA-256 and commit, the toolchain's
 checks (`echo hello | bazel run //tests/programs/cat` and `//tests/runner/stack:stack_test`), the refusal of an
-unrecorded dependency, the check of the third-party notices, the build of flint's crates, the compatibility probes (docs/probes.md), and the run's wall
+unrecorded dependency, the files that checkouts share, the check of the third-party notices, the build of flint's crates, the compatibility probes (docs/probes.md), and the run's wall
 time, the peak anon memory of each phase (its processes' own memory, sampled every 5 s in the run's cgroup), the
 cgroup's peak with page cache, and disk.
 
-A second run installs the compiler again from the repository cache, and repeats every other phase.
+A second run installs the compiler again from `FLINT_CACHE`, and repeats every other phase.
 
 ## What it does
 
 1. Validates `deps.lock`, and that the submodule, `MODULE.bazel` and `deps.lock` name the same commit of
    `toolchain/rattle`, whose tracked files are unchanged.
-2. Acquires every file of `deps.lock` into the repository cache, checked by SHA-256, and removes any other file from
-   it. A Git snapshot is fetched by its commit, checked by its tree, and written with `git archive`.
+2. Acquires every file of `deps.lock` into `FLINT_CACHE/repository`, checked by SHA-256. A Git snapshot is fetched by its
+   commit, checked by its tree, and written with `git archive`. Then it makes the checkout's own repository cache, which is what
+   its builds read ("What it removes").
 3. Installs the pinned Bazelisk, which fetches the Bazel of `.bazelversion` and checks it by its SHA-256.
 4. Has QuickRust install the Rust toolchain of AnTT's `rust-toolchain.toml`, checks its versions against `deps.lock`,
    and fetches AnTT's locked crates; Cargo then works offline.
 5. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
    `toolchain/rattle/rattle/build/rattle`, and fails unless its SHA-256 is the recorded one and it was built from
    the `rattle` entry's commit.
-6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/cans_test.sh`, `tests/notices/notices_test.sh`, flint's crates and its probes,
+6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/shared_files_test.sh`, `tests/deps/cans_test.sh`, `tests/notices/notices_test.sh`, flint's crates and its probes,
    with every download blocked.
+
+## What it removes
+
+From `FLINT_CACHE/repository`, nothing: each checkout that shares it has a `deps.lock` of its own, and one may record a file that another
+does not. Files that no `deps.lock` records any more stay there too. To have their room back, delete the folder, and run the script again in each checkout that
+uses it; until then those checkouts have no files to build with.
+
+The checkout's repository cache, `.flint/repository`, is made anew by each run, with links to the files that its `deps.lock` records and to no others. Bazel
+takes whatever its repository cache has by its SHA-256, so this is what keeps a build from a file that only another checkout records. After a
+change to `deps.lock`, run the script again.
+
+`tests/deps/shared_files_test.sh` shows both, and `tests/deps/unrecorded_test.sh` that a build is refused a file which the machine has for another
+checkout.
 
 ## What a run takes
 
@@ -69,7 +83,7 @@ Linux 7.0.14) ran every phase from an empty `FLINT_CACHE`.
 |---|---|---|
 | Wall time, from an empty `FLINT_CACHE` | | 29 min (1,724 s): acquiring `deps.lock`'s files 258 s, the toolchain's checks 702 s, the refusal of an unrecorded dependency 27 s, flint's crates 697 s, the probes 39 s |
 | Peak memory | 32 GiB | 9.5 GiB of the processes' own (anon), while flint's crates prove the library: its `core` theorem is one process of 8.5 GB; the toolchain's checks peak at 8.6 GiB |
-| Disk | 100 GB | `FLINT_CACHE` after a run, 19 GB (Bazel's output bases for Rattle and flint 17 GB, the repository cache 1.9 GB) |
+| Disk | 100 GB | `FLINT_CACHE` after a run, 19 GB (Bazel's output bases for Rattle and flint 17 GB, the files of `deps.lock` 1.9 GB) |
 
 So 15.3 GiB is enough at Bazel's default memory budget, since no phase needs more than 9.5 GiB of its own.
 It is not enough for upstream's recheck of the compiler itself (33 GB, `toolchain/rattle/rattle/bootstrap/recheck`).

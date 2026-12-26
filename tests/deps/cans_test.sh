@@ -10,7 +10,7 @@
 #   - on acquiring: a commit whose tree is another, a snapshot whose SHA-256 is another;
 #   - in the build: a rack.toml with another name or version, a can without its licence, a can that another needs and
 #     that is not pinned, a snapshot that was not acquired.
-# The files go into a repository cache below the scratch folder, not into the machine's. Run scripts/bootstrap.sh first.
+# The files go into a cache below the scratch folder, not into the machine's. Run scripts/bootstrap.sh first.
 
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/lib.sh"
@@ -35,12 +35,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The machine's cache by hard links, so that what is added here is added here alone.
-cp -al "$REPOSITORY_CACHE" "$scratch/cache"
-REPOSITORY_CACHE=$scratch/cache
+# The checkout's links to its files, so that what is added here is added here alone. Bazel reads this folder itself.
+cp -a "$REPOSITORY_CACHE" "$scratch/cache"
+FILE_STORE=$scratch/cache
 cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$workspace"
 ln -s "$FLINT_ROOT/toolchain" "$workspace/toolchain"
-echo "common --repository_cache=$REPOSITORY_CACHE" >> "$workspace/.flint/bazelrc"
+echo "common --repository_cache=$FILE_STORE" >> "$workspace/.flint/bazelrc"
 echo 'use_repo(locked, "first", "second")' >> "$workspace/MODULE.bazel"
 DEPS_LOCK=$workspace/deps.lock
 

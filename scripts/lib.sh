@@ -5,9 +5,12 @@
 
 FLINT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 FLINT_CACHE=${FLINT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/flint}
-# Bazel's repository cache, in its own layout: content_addressable/sha256/HASH/file. It holds exactly the files of
-# deps.lock, each checked against its SHA-256 before it is put there.
-REPOSITORY_CACHE=$FLINT_CACHE/repository
+# The files that the scripts acquired, each checked against its SHA-256 before it is put there, in the layout of Bazel's
+# repository cache: content_addressable/sha256/HASH/file. Every checkout with this FLINT_CACHE shares them, and nothing is
+# removed, since another's deps.lock may record what this one's does not. So no build reads them here.
+FILE_STORE=$FLINT_CACHE/repository
+# The repository cache that this checkout's builds read: links to the files of its own deps.lock in FILE_STORE, and nothing else.
+REPOSITORY_CACHE=$FLINT_ROOT/.flint/repository
 TOOLS=$FLINT_CACHE/tools
 DEPS_LOCK=$FLINT_ROOT/deps.lock
 RATTLE=$FLINT_ROOT/toolchain/rattle
@@ -83,12 +86,12 @@ $problems"
   [ "$submodule" = "$commit" ] || fail "the checkout pins toolchain/rattle at $submodule, but deps.lock records $commit"
 }
 
-# The path of a file in the repository cache.
+# The path of a file in FILE_STORE.
 stored() {
-  echo "$REPOSITORY_CACHE/content_addressable/sha256/$1/file"
+  echo "$FILE_STORE/content_addressable/sha256/$1/file"
 }
 
-# acquire URL SHA256: puts the file into the repository cache, unless it is there. It downloads into a scratch file,
+# acquire URL SHA256: puts the file into FILE_STORE, unless it is there. It downloads into a scratch file,
 # checks it, and fails if its SHA-256 is another.
 acquire() {
   local url=$1 sha256=$2 target part
@@ -132,7 +135,7 @@ snapshot() {
   rm -rf "$mirror"
 }
 
-# acquire_snapshot NAME REPOSITORY COMMIT TREE SHA256: puts the snapshot into the repository cache, unless it is there,
+# acquire_snapshot NAME REPOSITORY COMMIT TREE SHA256: puts the snapshot into FILE_STORE, unless it is there,
 # and fails if its SHA-256 is another.
 acquire_snapshot() {
   local name=$1 sha256=$5 target part got
@@ -183,7 +186,8 @@ use_built_git() {
   git_is_recent || fail "$TOOLS/git/bin/git is $(git --version), not 2.42 or later"
 }
 
-# Acquires every entry of deps.lock that has a file to fetch: a Git snapshot by its tree, any other by its URL.
+# Acquires every entry of deps.lock that has a file to fetch, a Git snapshot by its tree, any other by its URL, and makes
+# this checkout's repository cache of them.
 acquire_all() {
   local name url sha256 repository commit tree
   # Fields are split at the unit separator, not at tabs: Bash folds a run of tabs, which would shift a field past
@@ -196,6 +200,17 @@ acquire_all() {
     fi
   done < <(lock '.entries[] | select(.kind != "toolchain")
     | [.name, .url, .sha256, .repository // "", .commit // "", .tree // ""] | join("\u001f")')
+  link_recorded
+}
+
+# Makes REPOSITORY_CACHE anew: a link for each file that deps.lock records, so that a build can take no other, whatever
+# FILE_STORE holds.
+link_recorded() {
+  local files=$REPOSITORY_CACHE/content_addressable/sha256 recorded
+  mapfile -t recorded < <(lock '.entries[] | select(.kind != "toolchain") | .sha256')
+  rm -rf "$REPOSITORY_CACHE"
+  mkdir -p "$files"
+  ln -s -t "$files" "${recorded[@]/#/$FILE_STORE/content_addressable/sha256/}"
 }
 
 # Writes the machine's Bazel settings: the repository cache, the download policy, Bazel's output root and the
