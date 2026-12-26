@@ -1,14 +1,18 @@
 """Navigations that a page starts between commands, or during a wait, through `flint run` (docs/specification.md §7, §8.2).
 
-    settle_test.py FLINT
+    settle_test.py FLINT [PART...]
 
-They settle by themselves: commands go on with the page that is there until the next has come, and a wait goes on in that one.
+They settle by themselves: commands go on with the page that is there until the next has come, and a wait goes on in that one. And none
+waits for what has come already (`prompt`).
 The pages are served by this driver on loopback, which also tells what was asked of it. FLINT is the launcher of a flint_runtime
-folder.
+folder; with PARTs, only those run.
 """
 
+import ctypes
+import errno
 import http.server
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -16,7 +20,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from ends_test import PTRACE_DETACH, PTRACE_GETREGS, PTRACE_INTERRUPT, PTRACE_SEIZE, WALL, children_of, ptrace  # noqa: E402
 from input_test import Page  # noqa: E402
+
+PTRACE_SYSCALL = 24
+# The worker's call by which it reads its lines, and the descriptor of the network's (crates/worker/src/main.rt).
+PREADV2 = 327
+NETWORK_REPLIES = 4
 
 START = "<!doctype html><title>Start</title><p id=start>start</p><script>%s</script>"
 PAGES = {
@@ -38,6 +48,7 @@ setTimeout(() => { document.body.append(Object.assign(document.createElement('p'
     "/tall": "<!doctype html><body style='height: 5000px'><p id=tall>tall</p>",
     "/returning": START % "setTimeout(() => { history.back(); }, 100);",
 }
+PAGES["/count"] = "got++;"
 SENT = []
 AWAY = []
 RELEASED = threading.Event()
@@ -200,6 +211,55 @@ def redirected(page):
     check(flint.ask("click", node=page.node("a")) == {} and flint.ask("info")["url"] == page.other + "/next", "a link is no form", flint.ask("info"))
 
 
+def held(pid, asked):
+    """Has a thread run while this one holds the process for a moment each time that it has read all that the network's line had, so that
+    more comes just then: how often that was."""
+    ptrace(PTRACE_SEIZE, pid, ctypes.c_void_p(1))  # PTRACE_O_TRACESYSGOOD
+    ptrace(PTRACE_INTERRUPT, pid)
+    asked.start()
+    registers, entered, holds = (ctypes.c_ulonglong * 27)(), False, 0  # struct user_regs_struct
+    while asked.is_alive():
+        stopped, status = os.waitpid(pid, WALL | os.WNOHANG)
+        if stopped == 0:
+            time.sleep(0.0001)
+            continue
+        if not os.WIFSTOPPED(status):
+            return holds
+        if os.WSTOPSIG(status) == signal.SIGTRAP | 0x80:
+            entered = not entered
+            if not entered:
+                ptrace(PTRACE_GETREGS, pid, registers)
+                call, file, answer = registers[15], registers[14], ctypes.c_longlong(registers[10]).value
+                if (call, file, answer) == (PREADV2, NETWORK_REPLIES, -errno.EAGAIN) and holds < 20:
+                    time.sleep(0.01)
+                    holds += 1
+        ptrace(PTRACE_SYSCALL, pid)
+    ptrace(PTRACE_INTERRUPT, pid)
+    os.waitpid(pid, WALL)
+    ptrace(PTRACE_DETACH, pid)
+    return holds
+
+
+def prompt(page):
+    """What the page has read of the network's is handled before it waits for more: it would find nothing, and wait a second. A script is
+    run once all of it is there, so that its head alone gives the page nothing to do."""
+    page.flint.ask("navigate", url=page.origin + "/plain")
+    worker = next(pid for pid, command in children_of(page.flint.process.pid).items() if command == "flint-worker")
+    told = []
+
+    def ask():
+        began = time.monotonic()
+        told.append(page.flint.ask("evaluate", source="""async () => { window.got = 0;
+for (let i = 0; i < 5; i++) await new Promise(r => document.head.append(Object.assign(document.createElement('script'), {src: '/count?' + i, onload: r})));
+return got; }"""))
+        told.append(time.monotonic() - began)
+
+    asked = threading.Thread(target=ask)
+    holds = held(worker, asked)
+    asked.join()
+    check(told[0] == {"value": 5} and told[1] < 0.9 and holds >= 5, "what comes while the page reads is handled at once", (told, holds))
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     for server in servers:
@@ -207,7 +267,9 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
     AWAY.append(other + "/next")
-    for part in [waits, meanwhile, submitted, returning, redirected]:
+    for part in [waits, meanwhile, submitted, returning, redirected, prompt]:
+        if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
+            continue
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
             page = Page(flint, origin)
