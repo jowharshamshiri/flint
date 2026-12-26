@@ -96,6 +96,13 @@ def main():
         if got != want:
             failures += 1
             print(f"FAIL a break inside a cluster of {[f'{c:04X}' for c in text]}: got {got}, want {want}")
+    # After a space a mark or a joiner stands alone (UAX #14 LB10), and a line may end there (LB18), though the two are one cluster. After a
+    # letter it stays.
+    for c in (0x200D, 0x0301):
+        got = ask(process, [0x61, 0x20, c, 0x62]), ask(process, [0x61, c, 0x62])
+        if got[0][2] != 1 or got[1][1] != 0:
+            failures += 1
+            print(f"FAIL a line does not end between a space and U+{c:04X}, or ends between a letter and it: got {got}")
     # Many regional indicators, of which each two are a flag: counting all before each took 8 s.
     start = time.monotonic()
     got = ask(process, [0x1F1E6] * 100000)

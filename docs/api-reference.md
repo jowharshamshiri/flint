@@ -209,9 +209,9 @@ guide and not a promise:
 | 49,990 shown, as many as a document may have with their texts | 296 MiB, and 328 with a picture |
 | 99,800 nodes that are not displayed | 100 MiB |
 | 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 236 MiB, and 286 with a picture |
-| 58,000 CSS rules that are alike, 17 declarations each | 340 MiB |
-| 100,000 that are alike, 7 declarations each | 403 MiB |
-| 100,000 that all differ, 5 declarations each | 477 MiB, near the limit |
+| 58,000 CSS rules that are alike, 17 declarations each | 283 MiB |
+| 100,000 that are alike, 7 declarations each | 305 MiB |
+| 100,000 that all differ, 5 declarations each | 340 MiB |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
 `wait` `domcontentloaded` leaves the layout to the first command that needs it.
