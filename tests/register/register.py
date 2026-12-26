@@ -18,7 +18,7 @@ import sys
 
 HEADING = "## Marks and allowances of the crates that ship"
 # Attributes that take nothing from what a proof claims. Any other needs a reason, so that a new one is seen.
-PLAIN = {"derive", "inline", "targets", "total", "never_panics"}
+PLAIN = {"derive", "inline", "non_exhaustive", "targets", "total", "never_panics"}
 # The repository of Rattle's own library, which is the toolchain's and has its own rows in the document.
 RATTLE = "rattle+"
 CHECKED_LOGIC = "//bazel:checked_logic"
