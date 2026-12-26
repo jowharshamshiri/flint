@@ -244,6 +244,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `w3c-webappsec-secure-contexts` | standard | W3C Software and Document License |
 | `w3c-fileapi` | standard | W3C Software and Document License |
 | `w3c-hr-time` | standard | W3C Software and Document License |
+| `w3c-intersection-observer` | standard | W3C Software and Document License |
 | `w3c-webcrypto` | standard | W3C Document License |
 | `csswg-drafts` | standard | W3C Software and Document License |
 | `mathml-core` | standard | W3C Software and Document License |

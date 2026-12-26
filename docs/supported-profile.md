@@ -20,7 +20,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Supported | Not supported |
 |---|---|
 | ECMAScript 2026: classes, modules with import maps, async functions, generators, regular expressions, BigInt, typed arrays, Proxy | SharedArrayBuffer and Atomics, WeakRef and FinalizationRegistry, Intl beyond neutral defaults, WebAssembly |
-| DOM, events, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme | Workers of every kind, custom rendering APIs |
+| DOM, events, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme, `IntersectionObserver` with a root, a root margin and thresholds | Workers of every kind, custom rendering APIs |
 | `fetch`, XMLHttpRequest, FormData, Blob, URL, TextEncoder and TextDecoder | WebRTC, push, notifications |
 | `localStorage`, `sessionStorage`, `document.cookie`, history | IndexedDB |
 | `crypto.getRandomValues`, `crypto.randomUUID` | Web Crypto's other operations, passkeys |

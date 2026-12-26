@@ -1,0 +1,871 @@
+//! Intersection observers as scripts see them (Intersection Observer): the elements that each observes, how much of each is seen in a
+//! frame, and the task that tells an observer of what has changed.
+//!
+//! A frame asks for the layout once, and only while something is observed and a document has changed since. What is seen of an element is
+//! what the scroll containers around it leave, up to the observer's root, in this document and those around it.
+
+use crate::crossing;
+use crate::events::member_value;
+use crate::exception;
+use crate::frames;
+use crate::geometry::{self, box_around, box_of};
+use crate::inspect;
+use crate::interfaces::*;
+use crate::node_api::node_argument;
+use crate::nodes::{done, forget_freed, object};
+use crate::realm::Interfaces;
+use crate::view::{self, Rendered};
+use crate::window::{Window, call_back, report_from, text};
+use css::parse::Stream;
+use css::text::{self as csstext, Num};
+use css::token::Kind as TokenKind;
+use css::values::{self, Cv, Dimension, P, Range};
+use js::agent::{Abrupt, Agent, Completion};
+use js::builtins::argument;
+use js::convert::{is_callable, to_boolean};
+use js::heap::Roots;
+use js::number::{divide, less_than};
+use js::atom::Key;
+use js::realm::{ErrorKind, Intrinsic};
+use js::value::{Ref, Value, from_i64, is_finite};
+use layout::block::positioned_cb;
+use layout::geom::{self, Rect};
+use layout::matrix::Matrix;
+use layout::style::{Overflow, Position};
+use nest::node::NodeId;
+use std::vec::Vec;
+
+/// The task that tells observers of what their document's frame found.
+pub const NOTIFY_TASK: u64 = (1 << 63) + 9;
+
+/// The getters of an entry's values, in the order they are kept.
+const VALUES: [u32; 7] = [
+    INTERSECTION_OBSERVER_ENTRY_TIME,
+    INTERSECTION_OBSERVER_ENTRY_ROOT_BOUNDS,
+    INTERSECTION_OBSERVER_ENTRY_BOUNDING_CLIENT_RECT,
+    INTERSECTION_OBSERVER_ENTRY_INTERSECTION_RECT,
+    INTERSECTION_OBSERVER_ENTRY_IS_INTERSECTING,
+    INTERSECTION_OBSERVER_ENTRY_INTERSECTION_RATIO,
+    INTERSECTION_OBSERVER_ENTRY_TARGET,
+];
+
+/// A side of a root margin.
+#[derive(Clone, Copy)]
+struct Margin {
+    amount: Num,
+    percent: bool,
+}
+
+/// An element that an observer observes, and what it was told of it last: how many of its thresholds were reached, none before the first
+/// time.
+#[derive(Clone, Copy)]
+struct Registration {
+    target: NodeId,
+    reached: Option<usize>,
+    seen: bool,
+}
+
+#[derive(Drop)]
+struct Observer {
+    object: Ref,
+    callback: Value,
+    /// The realm that it was made in, which its entries are of.
+    realm: u32,
+    /// Its place among those that were made.
+    made: u64,
+    /// The element or document that is its root; None for the viewport of the page around all.
+    root: Option<NodeId>,
+    root_object: Value,
+    /// Top, right, bottom and left.
+    margins: [Margin; 4],
+    /// The bits of doubles, ascending.
+    thresholds: Vec<u64>,
+    thresholds_object: Value,
+    targets: Vec<Registration>,
+    queued: Vec<Value>,
+    /// The realm whose task tells of what is queued.
+    told_by: Option<u32>,
+}
+
+#[derive(Drop)]
+struct Held {
+    object: Ref,
+    values: Vec<Value>,
+}
+
+/// The observers of the page and its frames, and the entries that script has.
+#[derive(Drop)]
+pub struct Intersections {
+    observers: Vec<Option<Observer>>,
+    entries: Vec<Option<Held>>,
+    free: Vec<usize>,
+    made: u64,
+    /// The changes of each document when the observed elements were last looked at: None once there is another to look at.
+    looked: Option<Vec<(u32, u64, u64)>>,
+}
+
+impl Intersections {
+    pub fn new() -> Intersections {
+        Intersections { observers: Vec::new(), entries: Vec::new(), free: Vec::new(), made: 0, looked: None }
+    }
+
+    fn observer(&self, handle: u64) -> Option<&Observer> {
+        match self.observers.get(handle as usize) {
+            Some(Some(observer)) => Some(observer),
+            _ => None,
+        }
+    }
+
+    fn observer_mut(&mut self, handle: u64) -> Option<&mut Observer> {
+        match self.observers.get_mut(handle as usize) {
+            Some(Some(observer)) => Some(observer),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.observers.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Whether anything is observed.
+    fn is_busy(&self) -> bool {
+        self.observers.iter().any(|slot| matches!(slot, Some(observer) if observer.targets.len() > 0))
+    }
+
+    /// Forgets the observer whose object a collection freed.
+    pub fn forget_observer(&mut self, handle: u64) {
+        if let Some(slot) = self.observers.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Forgets the entry whose object a collection freed.
+    pub fn forget_entry(&mut self, handle: u64) {
+        let index = handle as usize;
+        if let Some(slot) = self.entries.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// Forgets an element that is gone.
+    pub fn forget_node(&mut self, node: NodeId) {
+        for slot in &mut self.observers {
+            if let Some(observer) = slot {
+                observer.targets.retain(|one| one.target != node);
+            }
+        }
+    }
+
+    /// The collector's roots: an element holds the observers that observe it, an observer its callback, its root and its thresholds, and one
+    /// with anything queued lives until that is told.
+    pub fn trace(&self, objects: &[Option<Ref>], out: &mut Roots) {
+        for slot in &self.observers {
+            let Some(observer) = slot else { continue };
+            for value in [observer.callback, observer.root_object, observer.thresholds_object] {
+                out.links.push((observer.object, value));
+            }
+            for &entry in &observer.queued {
+                out.links.push((observer.object, entry));
+            }
+            if observer.queued.len() > 0 {
+                out.values.push(Value::Object(observer.object));
+            }
+            for one in &observer.targets {
+                if let Some(&Some(target)) = objects.get(one.target) {
+                    out.links.push((target, Value::Object(observer.object)));
+                }
+            }
+        }
+        for slot in &self.entries {
+            if let Some(held) = slot {
+                for &value in &held.values {
+                    out.links.push((held.object, value));
+                }
+            }
+        }
+    }
+}
+
+// ---- Making an observer
+
+/// A root margin (§2.2, "parse a margin"): one to four absolute lengths and percentages, none being 0; None for anything else.
+fn margins(given: &[u16]) -> Option<[Margin; 4]> {
+    let source = csstext::from_dom(given);
+    let s = Stream::new(&source);
+    let mut p = P::new(&s, 0, s.len());
+    let mut found: Vec<Margin> = Vec::new();
+    for _ in 0..5 {
+        let Some(token) = p.peek() else { break };
+        // A length is a dimension here: neither a number, 0 among them, nor a function is one.
+        if !matches!(token.kind(), TokenKind::Dimension | TokenKind::Percentage) {
+            return None;
+        }
+        let mut v = values::Value::new();
+        if !p.length_percentage(&mut v, Range::All) {
+            return None;
+        }
+        found.push(match v.parts.first() {
+            Some(Cv::Percentage(n)) => Margin { amount: *n, percent: true },
+            Some(Cv::Dimension(n, unit)) if matches!(values::dimension_of(*unit), Dimension::Length) => Margin { amount: values::canonical_amount(*n, *unit)?, percent: false },
+            _ => return None,
+        });
+    }
+    if !p.done() || found.len() > 4 {
+        return None;
+    }
+    let none = Margin { amount: Num::ZERO, percent: false };
+    Some(match found.as_slice() {
+        [] => [none; 4],
+        [all] => [*all; 4],
+        [down, across] => [*down, *across, *down, *across],
+        [top, across, bottom] => [*top, *across, *bottom, *across],
+        [top, right, bottom, left, ..] => [*top, *right, *bottom, *left],
+    })
+}
+
+/// A `double`.
+#[unconfined]
+fn double(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<u64> {
+    let number = agent.to_number(value, budget)?;
+    if is_finite(number) { Ok(number) } else { Err(agent.type_error(b"The number is not finite")) }
+}
+
+/// `threshold`, a number or a list of them, each from 0 to 1: in order, and 0 for an empty list.
+#[unconfined]
+fn thresholds(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Vec<u64>> {
+    let mut out: Vec<u64> = Vec::new();
+    if given == Value::Undefined {
+        out.push(from_i64(0));
+        return Ok(out);
+    }
+    let Value::Symbol(iterator) = agent.intrinsic(Intrinsic::SymbolIterator) else { return Err(Abrupt::Defect) };
+    let iterator = Key::Symbol(iterator);
+    let is_list = match given {
+        Value::Object(o) => !agent.get(o, iterator, given, budget)?.is_nullish(),
+        _ => false,
+    };
+    if is_list {
+        let values = agent.iterable_to_list(given, budget)?;
+        let base = agent.roots.len();
+        agent.roots.extend_from_slice(&values);
+        for &value in &values {
+            out.push(double(agent, value, budget)?);
+        }
+        agent.roots.truncate(base);
+    } else {
+        out.push(double(agent, given, budget)?);
+    }
+    for &one in &out {
+        if less_than(one, from_i64(0)) == Some(true) || less_than(from_i64(1), one) == Some(true) {
+            return Err(agent.error(ErrorKind::Range, b"A threshold is less than 0 or greater than 1"));
+        }
+    }
+    // -0 is 0 here, and both sort as the numbers that they are.
+    out.sort_by(|a, b| if less_than(*a, *b) == Some(true) { std::cmp::Ordering::Less } else if less_than(*b, *a) == Some(true) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+    if out.len() == 0 {
+        out.push(from_i64(0));
+    }
+    Ok(out)
+}
+
+/// `new IntersectionObserver(callback, options)`: its options are read in the order of their names (Web IDL §3.2.17).
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, callback: Value, options: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    if !is_callable(&agent.heap, callback) {
+        return Err(agent.type_error(b"The callback is not a function"));
+    }
+    match options {
+        Value::Undefined | Value::Null | Value::Object(_) => {}
+        _ => return Err(agent.type_error(b"The options are no object")),
+    }
+    let base = agent.roots.len();
+    let made = construct_steps(agent, callback, options, new_target, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn construct_steps(agent: &mut Agent<Window>, callback: Value, options: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    let root_object = match member_value(agent, options, b"root", budget)? {
+        Value::Undefined | Value::Null => Value::Null,
+        given => given,
+    };
+    agent.roots.push(root_object);
+    let root = if root_object == Value::Null {
+        None
+    } else {
+        let node = node_argument(agent, root_object)?;
+        let kind = done!(agent, agent.host.nodes.dom.node(node));
+        if !kind.is_element() && !kind.is_document() {
+            return Err(agent.type_error(b"The root is neither an element nor a document"));
+        }
+        Some(node)
+    };
+    let given = member_value(agent, options, b"rootMargin", budget)?;
+    let written = if given == Value::Undefined { Vec::new() } else { text(agent, given, budget)? };
+    let given = member_value(agent, options, b"threshold", budget)?;
+    let thresholds = thresholds(agent, given, budget)?;
+    let Some(margins) = margins(&written) else {
+        return Err(exception::throw(agent, b"SyntaxError", b"The root margin is not one to four lengths in pixels or percentages"));
+    };
+    let numbers: Vec<Value> = thresholds.iter().map(|&bits| Value::Number(bits)).collect();
+    let thresholds_object = crate::cssom::frozen(agent, &numbers, budget)?;
+    agent.roots.push(thresholds_object);
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_INTERSECTION_OBSERVER) };
+    forget_freed(agent)?;
+    let realm = agent.host.page.realm;
+    let store = &mut agent.host.intersections;
+    let vacant = store.observers.iter().position(|slot| slot.is_none());
+    let handle = match vacant {
+        Some(handle) => handle,
+        None => {
+            store.observers.push(None);
+            store.observers.len().saturating_sub(1)
+        }
+    };
+    store.made = store.made.saturating_add(1);
+    let number = store.made;
+    let made = Interfaces::create(agent, I_INTERSECTION_OBSERVER, handle as u64, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.intersections.observers.get_mut(handle) {
+        *slot = Some(Observer { object, callback, realm, made: number, root, root_object, margins, thresholds, thresholds_object, targets: Vec::new(), queued: Vec::new(), told_by: None });
+    }
+    Ok(made)
+}
+
+// ---- What is seen
+
+/// What a frame found of an element: its rectangle, what is seen of it, and the root's, in layout units, the first two in the viewport of
+/// its own document and the last in that of the root's. The root's is None where the page around all is of another origin than the element's.
+#[derive(Clone, Copy)]
+struct Found {
+    target: Rect,
+    seen: Option<Rect>,
+    root: Option<Rect>,
+}
+
+const NOTHING: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
+
+/// What two rectangles share, an edge or a point among it.
+fn shared(a: &Rect, b: &Rect) -> Option<Rect> {
+    let both = Rect { x0: geom::max(a.x0, b.x0), y0: geom::max(a.y0, b.y0), x1: geom::min(a.x1, b.x1), y1: geom::min(a.y1, b.y1) };
+    if both.x0 <= both.x1 && both.y0 <= both.y1 { Some(both) } else { None }
+}
+
+/// `rect` with the margins around it. A percentage is of the rectangle's height at its top and bottom and of its width at its sides.
+fn with_margins(rect: &Rect, margins: &[Margin; 4]) -> Rect {
+    let of = |margin: &Margin, side: i32| -> i32 {
+        let micros = margin.amount.micros as i128;
+        geom::clamp(i64::try_from(if margin.percent { micros.saturating_mul(side as i128) / 100_000_000 } else { micros.saturating_mul(64) / 1_000_000 }).unwrap_or(0))
+    };
+    let (width, height) = (geom::sub(rect.x1, rect.x0), geom::sub(rect.y1, rect.y0));
+    Rect {
+        x0: geom::sub(rect.x0, of(&margins[3], width)),
+        y0: geom::sub(rect.y0, of(&margins[0], height)),
+        x1: geom::add(rect.x1, of(&margins[1], width)),
+        y1: geom::add(rect.y1, of(&margins[2], height)),
+    }
+}
+
+/// What box `id` clips its content to, on the page and through the transforms that it is in; None for one that clips nothing. The root
+/// element's overflow is the viewport's.
+fn clip_of(rendered: &Rendered, id: usize) -> Option<Rect> {
+    let (found, geometry) = (rendered.tree.get(id)?, rendered.layout.get(id)?);
+    if !geometry.placed || rendered.tree.parent_of(id).is_none() {
+        return None;
+    }
+    // An `svg` element draws within its content box, whatever its `display` is, unless its `overflow` lets it draw beyond.
+    if found.replaced.as_ref().map_or(false, |replaced| replaced.svg.is_some()) {
+        return match (found.style.overflow_x, found.style.overflow_y) {
+            (Overflow::Visible, _) | (_, Overflow::Visible) => None,
+            _ => Some(inspect::transformed(&rendered.tree, &rendered.layout, id, geometry.content_box())),
+        };
+    }
+    if !found.style.clips_overflow() {
+        return None;
+    }
+    let mut port = geometry.padding_box();
+    // `clip` beside `visible` is of one axis (CSS Overflow 3 §3.1).
+    if let Overflow::Visible = found.style.overflow_x {
+        port.x0 = 0 - geom::LIMIT;
+        port.x1 = geom::LIMIT;
+    }
+    if let Overflow::Visible = found.style.overflow_y {
+        port.y0 = 0 - geom::LIMIT;
+        port.y1 = geom::LIMIT;
+    }
+    Some(inspect::transformed(&rendered.tree, &rendered.layout, id, port))
+}
+
+/// The box that contains box `id`: its containing block's for one that is positioned out of the flow.
+fn container_of(rendered: &Rendered, id: usize) -> Option<usize> {
+    match rendered.tree.get(id)?.style.position {
+        Position::Fixed | Position::Absolute => positioned_cb(&rendered.tree, id),
+        _ => rendered.tree.parent_of(id),
+    }
+}
+
+/// What is seen of `rect`, on the page of `rendered` and of box `from`, within the boxes that contain it, up to the box `root` and without
+/// that. The first is whether `root` is among them, or the page's end where it is None.
+fn within(rendered: &Rendered, from: usize, inside: bool, rect: Rect, root: Option<usize>) -> (bool, Option<Rect>) {
+    let mut seen = Some(rect);
+    let mut at = from;
+    let mut first = inside;
+    for _ in 0..rendered.tree.boxes.len().saturating_add(1) {
+        if !first {
+            match container_of(rendered, at) {
+                Some(next) => at = next,
+                None => return (root.is_none(), seen),
+            }
+        }
+        first = false;
+        if root == Some(at) {
+            return (true, seen);
+        }
+        if let (Some(rect), Some(clip)) = (seen, clip_of(rendered, at)) {
+            seen = shared(&rect, &clip);
+        }
+    }
+    (false, None)
+}
+
+/// The realm of the window that shows `document`; None for a document that none shows.
+fn realm_of(host: &Window, document: NodeId) -> Option<u32> {
+    if host.page.document == document && host.page.active {
+        return Some(host.page.realm);
+    }
+    host.frames.others().values().find(|local| local.document == document && local.active).map(|local| local.realm)
+}
+
+/// The realm of the page around all.
+fn outermost(host: &Window) -> Option<u32> {
+    let mut at = host.page.realm;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        match host.local(at)?.around {
+            Some((realm, _)) => at = realm,
+            None => return Some(at),
+        }
+    }
+    None
+}
+
+fn rendered_in(host: &Window, realm: u32) -> Option<&Rendered> {
+    host.local(realm)?.view.rendered()
+}
+
+/// "Compute the intersection" of an element with an observer's root (§3.2.7), and the root's own rectangle; None for an element that has no
+/// box, or is not in what the root contains.
+fn found(host: &Window, observer: &Observer, target: NodeId) -> Option<Found> {
+    let own = realm_of(host, host.nodes.dom.node_document(target).ok()?)?;
+    let rendered = rendered_in(host, own)?;
+    let port = rendered.layout.viewport;
+    let whole = geometry::bounds_of(rendered, target)?;
+    let from_port = |rect: &Rect, port: &Rect| rect.translate(geom::sub(0, port.x0), geom::sub(0, port.y0));
+    let shown = from_port(&whole, &port);
+    // An element in an `svg` element is in the box of that.
+    let from = box_around(rendered, target)?;
+    let inside = box_of(&rendered.tree, target).is_none();
+    let root_document = match observer.root {
+        Some(root) if !host.nodes.dom.node(root).ok()?.is_document() => {
+            // An element contains what is in its own document alone.
+            if realm_of(host, host.nodes.dom.node_document(root).ok()?)? != own {
+                return None;
+            }
+            let id = box_of(&rendered.tree, root)?;
+            let (contains, seen) = within(rendered, from, inside, whole, Some(id));
+            if !contains {
+                return None;
+            }
+            let area = match clip_of(rendered, id) {
+                Some(clip) => clip,
+                None => geometry::bounds_of(rendered, root)?,
+            };
+            let area = with_margins(&area, &observer.margins);
+            let seen = seen.and_then(|rect| shared(&rect, &area)).map(|rect| from_port(&rect, &port));
+            return Some(Found { target: shown, seen, root: Some(from_port(&area, &port)) });
+        }
+        Some(document) => {
+            // Nor does a document contain what is in its frames.
+            if realm_of(host, document)? != own {
+                return None;
+            }
+            own
+        }
+        None => outermost(host)?,
+    };
+    // Up through the frames, each a box of the document around it, with the way back: the offset and the map of each.
+    let mut seen = within(rendered, from, inside, whole, None).1;
+    let mut back: Vec<(i32, i32, Matrix)> = Vec::new();
+    let mut at = own;
+    for _ in 0..frames::MAX_DEPTH + 1 {
+        if at == root_document {
+            break;
+        }
+        let local = host.local(at)?;
+        let port = local.view.rendered()?.layout.viewport;
+        let (around, frame) = local.around?;
+        let outer = host.local(around)?;
+        let page = outer.view.rendered()?;
+        let (id, content) = (box_of(&page.tree, frame)?, outer.view.content_box(frame)?);
+        let (dx, dy) = (geom::sub(content.x0, port.x0), geom::sub(content.y0, port.y0));
+        let map = inspect::map_of(&page.tree, &page.layout, id);
+        back.push((dx, dy, map));
+        seen = seen.and_then(|rect| shared(&rect, &port)).map(|rect| map.bounds(&rect.translate(dx, dy)));
+        seen = seen.and_then(|rect| within(page, id, true, rect, None).1);
+        at = around;
+    }
+    if at != root_document {
+        return None;
+    }
+    let outer = rendered_in(host, root_document)?.layout.viewport;
+    // Script learns nothing of a page that it may not see: neither its size, nor by a margin what is beyond its edges.
+    let is_told = own == root_document || crossing::may_see(host, host.local(own)?, host.local(root_document)?);
+    let area = if is_told { with_margins(&outer, &observer.margins) } else { outer };
+    seen = seen.and_then(|rect| shared(&rect, &area));
+    for (dx, dy, map) in back.iter().rev() {
+        seen = match (seen, map.inverse()) {
+            (Some(rect), Some(inverse)) => Some(inverse.bounds(&rect).translate(geom::sub(0, *dx), geom::sub(0, *dy))),
+            // A frame that is flattened shows nothing.
+            _ => None,
+        };
+    }
+    Some(Found { target: shown, seen: seen.map(|rect| from_port(&rect, &port)), root: if is_told { Some(from_port(&area, &outer)) } else { None } })
+}
+
+fn area(rect: &Rect) -> i64 {
+    let side = |from: i32, to: i32| -> i64 { geom::max_i64(geom::wide(to).saturating_sub(geom::wide(from)), 0) };
+    side(rect.x0, rect.x1).saturating_mul(side(rect.y0, rect.y1))
+}
+
+// ---- A frame
+
+/// The changes of every document that is shown.
+fn changes(host: &Window) -> Vec<(u32, u64, u64)> {
+    let mut out: Vec<(u32, u64, u64)> = Vec::new();
+    for realm in host.shown_realms() {
+        if let Some(local) = host.local(realm) {
+            out.push((realm, local.styles.changes, local.view.count()));
+        }
+    }
+    out
+}
+
+/// Whether a frame has observed elements to look at: something changed since it did, or there is another.
+pub fn wants_look(host: &Window) -> bool {
+    if !host.intersections.is_busy() || !view::can_be_shown(host) {
+        return false;
+    }
+    host.intersections.looked.is_none() || host.page.styles.has_changed() || host.intersections.looked.as_ref() != Some(&changes(host))
+}
+
+/// "Run the update intersection observations steps" (§3.2.9) for every document, which a frame does once.
+#[unconfined]
+pub fn look(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if !wants_look(&agent.host) {
+        return Ok(());
+    }
+    // Each document is laid out before any is asked: those around one lay it out in its size.
+    for realm in agent.host.shown_realms() {
+        if agent.host.local(realm).map_or(true, |local| !local.active) {
+            continue;
+        }
+        let before = frames::enter(agent, realm)?;
+        if view::update(&mut agent.host).is_err() {
+            view::note_unshown(&mut agent.host);
+        }
+        frames::leave(agent, before)?;
+    }
+    agent.host.intersections.looked = Some(changes(&agent.host));
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for (handle, slot) in agent.host.intersections.observers.iter().enumerate() {
+        if let Some(observer) = slot {
+            if observer.targets.len() > 0 {
+                order.push((observer.made, handle));
+            }
+        }
+    }
+    order.sort();
+    for (_, handle) in order {
+        let mut told: Vec<(NodeId, Option<Found>, bool, u64)> = Vec::new();
+        let host = &agent.host;
+        let Some(observer) = host.intersections.observer(handle as u64) else { continue };
+        let mut targets = observer.targets.clone();
+        for one in targets.iter_mut() {
+            // The viewport is the root of what its page shows: an element in a document that no window shows is looked at once it is in one.
+            if observer.root.is_none() && host.nodes.dom.node_document(one.target).ok().and_then(|document| realm_of(host, document)).is_none() {
+                continue;
+            }
+            let found = found(host, observer, one.target);
+            let (is_shared, whole, part) = match &found {
+                Some(found) => (found.seen.is_some(), area(&found.target), found.seen.as_ref().map_or(0, area)),
+                None => (false, 0, 0),
+            };
+            let ratio = if whole > 0 { divide(from_i64(part), from_i64(whole)) } else { from_i64(if is_shared { 1 } else { 0 }) };
+            // How many thresholds are reached: an element that shares nothing with the root reaches none.
+            let reached = if is_shared { observer.thresholds.iter().filter(|&&one| less_than(ratio, one) != Some(true)).count() } else { 0 };
+            let seen = reached > 0;
+            if one.reached != Some(reached) || one.seen != seen {
+                told.push((one.target, found, seen, ratio));
+            }
+            one.reached = Some(reached);
+            one.seen = seen;
+        }
+        let teller = match observer.root {
+            Some(root) => host.nodes.dom.node_document(root).ok().and_then(|document| realm_of(host, document)),
+            None => outermost(host),
+        };
+        let realm = observer.realm;
+        if let Some(observer) = agent.host.intersections.observer_mut(handle as u64) {
+            observer.targets = targets;
+        }
+        for (target, found, seen, ratio) in told {
+            let before = frames::enter(agent, realm)?;
+            let entry = entry(agent, target, found, seen, ratio, budget);
+            frames::leave(agent, before)?;
+            let entry = entry?;
+            if let Some(observer) = agent.host.intersections.observer_mut(handle as u64) {
+                observer.queued.push(entry);
+                observer.told_by = teller;
+            }
+            if let Some(teller) = teller {
+                queue(agent, teller)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Queues the task of the document of `realm`, unless it waits already.
+#[unconfined]
+fn queue(agent: &mut Agent<Window>, realm: u32) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    if !agent.host.events.has_task(NOTIFY_TASK, realm) {
+        agent.host.events.queue(NOTIFY_TASK, realm, now);
+    }
+    Ok(())
+}
+
+/// An IntersectionObserverEntry of what a frame found, in the entered realm.
+#[unconfined]
+fn entry(agent: &mut Agent<Window>, target: NodeId, found: Option<Found>, seen: bool, ratio: u64, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let now = agent.host.elapsed()?;
+    let found = found.unwrap_or(Found { target: NOTHING, seen: None, root: Some(NOTHING) });
+    let mut values: Vec<Value> = Vec::new();
+    values.push(agent.host.script_time(now));
+    for rect in [found.root, Some(found.target), Some(found.seen.unwrap_or(NOTHING))] {
+        let Some(rect) = rect else {
+            values.push(Value::Null);
+            continue;
+        };
+        let made = geometry::rect_object(agent, I_DOM_RECT_READ_ONLY, &rect, budget)?;
+        agent.roots.push(made);
+        values.push(made);
+    }
+    values.push(Value::Boolean(seen));
+    values.push(Value::Number(ratio));
+    values.push(object(agent, target)?);
+    let made = hold(agent, values, Value::Undefined, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// The object of an entry with these values, which are held elsewhere until it holds them.
+#[unconfined]
+fn hold(agent: &mut Agent<Window>, values: Vec<Value>, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_INTERSECTION_OBSERVER_ENTRY) };
+    forget_freed(agent)?;
+    let store = &mut agent.host.intersections;
+    let handle = match store.free.pop() {
+        Some(handle) => handle,
+        None => {
+            store.entries.push(None);
+            store.entries.len().saturating_sub(1)
+        }
+    };
+    let made = Interfaces::create(agent, I_INTERSECTION_OBSERVER_ENTRY, handle as u64, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.intersections.entries.get_mut(handle) {
+        *slot = Some(Held { object, values });
+    }
+    Ok(made)
+}
+
+/// `new IntersectionObserverEntry(init)`, whose members must all be there, and are read in the order of their names.
+#[unconfined]
+fn construct_entry(agent: &mut Agent<Window>, init: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = construct_entry_steps(agent, init, new_target, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn required(agent: &mut Agent<Window>, init: Value, name: &[u8], budget: u32) -> Completion<Value> {
+    let value = member_value(agent, init, name, budget)?;
+    if value == Value::Undefined {
+        return Err(agent.type_error(b"The entry lacks a member that it must have"));
+    }
+    agent.roots.push(value);
+    Ok(value)
+}
+
+#[unconfined]
+fn required_rect(agent: &mut Agent<Window>, init: Value, name: &[u8], budget: u32) -> Completion<Value> {
+    let given = required(agent, init, name, budget)?;
+    if given == Value::Null && name == b"rootBounds" {
+        return Ok(Value::Null);
+    }
+    let made = geometry::rect_from(agent, I_DOM_RECT_READ_ONLY, given, budget)?;
+    agent.roots.push(made);
+    Ok(made)
+}
+
+#[unconfined]
+fn construct_entry_steps(agent: &mut Agent<Window>, init: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    if !init.is_object() {
+        return Err(agent.type_error(b"The entry's members are no object"));
+    }
+    let target_rect = required_rect(agent, init, b"boundingClientRect", budget)?;
+    let given = required(agent, init, b"intersectionRatio", budget)?;
+    let ratio = double(agent, given, budget)?;
+    let seen_rect = required_rect(agent, init, b"intersectionRect", budget)?;
+    let given = required(agent, init, b"isIntersecting", budget)?;
+    let seen = to_boolean(&agent.heap, given);
+    let root = required_rect(agent, init, b"rootBounds", budget)?;
+    let target = required(agent, init, b"target", budget)?;
+    element(agent, target)?;
+    let given = required(agent, init, b"time", budget)?;
+    let time = double(agent, given, budget)?;
+    hold(agent, vec![Value::Number(time), root, target_rect, seen_rect, Value::Boolean(seen), Value::Number(ratio), target], new_target, budget)
+}
+
+/// "Notify intersection observers" (§3.2.5) of the entered document.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let realm = agent.host.page.realm;
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for (handle, slot) in agent.host.intersections.observers.iter().enumerate() {
+        if let Some(observer) = slot {
+            if observer.queued.len() > 0 && observer.told_by == Some(realm) {
+                order.push((observer.made, handle));
+            }
+        }
+    }
+    order.sort();
+    for (made, handle) in order {
+        // An earlier one's callback may have taken its entries, or let go of it.
+        let Some(observer) = agent.host.intersections.observer(handle as u64) else { continue };
+        if observer.made != made || observer.queued.len() == 0 {
+            continue;
+        }
+        let (callback, this, own) = (observer.callback, Value::Object(observer.object), observer.realm);
+        let base = agent.roots.len();
+        agent.roots.push(this);
+        agent.roots.push(callback);
+        let outcome = match take_in(agent, handle as u64, own, budget) {
+            Ok(entries) => {
+                agent.roots.push(entries);
+                call_back(agent, callback, callback, this, &[entries, this], budget)
+            }
+            Err(abrupt) => Err(abrupt),
+        };
+        agent.roots.truncate(base);
+        match outcome {
+            Ok(_) => {}
+            Err(Abrupt::Throw(error)) => report_from(agent, callback, error, budget)?,
+            Err(limit) => return Err(limit),
+        }
+    }
+    Ok(())
+}
+
+/// An Array, of the realm that the observer was made in, of what is queued for it, which then is no longer.
+#[unconfined]
+fn take_in(agent: &mut Agent<Window>, handle: u64, realm: u32, budget: u32) -> Completion<Value> {
+    let Some(observer) = agent.host.intersections.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    let entries = std::mem::replace(&mut observer.queued, Vec::new());
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(&entries);
+    let before = agent.enter_realm(realm)?;
+    let list = agent.create_array_from_list(&entries, budget);
+    agent.enter_realm(before)?;
+    agent.roots.truncate(base);
+    list
+}
+
+// ---- Members
+
+/// An `Element` argument.
+#[unconfined]
+fn element(agent: &mut Agent<Window>, value: Value) -> Completion<NodeId> {
+    let node = node_argument(agent, value)?;
+    if done!(agent, agent.host.nodes.dom.node(node)).is_element() { Ok(node) } else { Err(agent.type_error(b"The argument is not an Element")) }
+}
+
+/// The members of IntersectionObserver and IntersectionObserverEntry; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_INTERSECTION_OBSERVER {
+        return Ok(Some(construct(agent, argument(arguments, 0), argument(arguments, 1), new_target, budget)?));
+    }
+    if id == NEW_INTERSECTION_OBSERVER_ENTRY {
+        return Ok(Some(construct_entry(agent, argument(arguments, 0), new_target, budget)?));
+    }
+    let Some((class, handle)) = crate::collections::platform(agent, this) else { return Ok(None) };
+    if class == I_INTERSECTION_OBSERVER_ENTRY as u32 {
+        let Some(at) = VALUES.iter().position(|&getter| getter == id) else { return Err(Abrupt::Defect) };
+        return match agent.host.intersections.entries.get(handle as usize) {
+            Some(Some(held)) => Ok(Some(argument(&held.values, at))),
+            _ => Err(Abrupt::Defect),
+        };
+    }
+    if class != I_INTERSECTION_OBSERVER as u32 {
+        return Ok(None);
+    }
+    let target = match id {
+        INTERSECTION_OBSERVER_OBSERVE | INTERSECTION_OBSERVER_UNOBSERVE => Some(element(agent, argument(arguments, 0))?),
+        _ => None,
+    };
+    let Some(observer) = agent.host.intersections.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    let realm = observer.realm;
+    let value = match id {
+        INTERSECTION_OBSERVER_ROOT => observer.root_object,
+        INTERSECTION_OBSERVER_THRESHOLDS => observer.thresholds_object,
+        INTERSECTION_OBSERVER_ROOT_MARGIN => {
+            let mut written: csstext::Text = Vec::new();
+            for margin in &observer.margins {
+                if written.len() > 0 {
+                    written.push(0x20);
+                }
+                margin.amount.write(&mut written);
+                csstext::push_ascii(&mut written, if margin.percent { b"%" } else { b"px" });
+            }
+            agent.string(&csstext::to_dom(&written))?
+        }
+        INTERSECTION_OBSERVER_DISCONNECT => {
+            observer.targets = Vec::new();
+            Value::Undefined
+        }
+        INTERSECTION_OBSERVER_TAKE_RECORDS => take_in(agent, handle, realm, budget)?,
+        INTERSECTION_OBSERVER_OBSERVE | INTERSECTION_OBSERVER_UNOBSERVE => {
+            let Some(target) = target else { return Err(Abrupt::Defect) };
+            let known = observer.targets.iter().any(|one| one.target == target);
+            if id == INTERSECTION_OBSERVER_UNOBSERVE {
+                observer.targets.retain(|one| one.target != target);
+            } else if !known {
+                observer.targets.push(Registration { target, reached: None, seen: false });
+                agent.host.intersections.looked = None;
+                agent.host.events.want_frame();
+            }
+            Value::Undefined
+        }
+        _ => return Err(Abrupt::Defect),
+    };
+    Ok(Some(value))
+}

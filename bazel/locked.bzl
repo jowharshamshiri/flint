@@ -239,6 +239,7 @@ def _locked_impl(mctx):
             "wpt/html/webappapis/the-windoworworkerglobalscope-mixin",
             "wpt/html/webappapis/timers",
             "wpt/import-maps",
+            "wpt/intersection-observer",
             "wpt/mimesniff",
             "wpt/mixed-content",
             "wpt/subresource-integrity",

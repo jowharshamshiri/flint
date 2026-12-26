@@ -21,6 +21,16 @@ LEFTWARD = """<!doctype html><html %s><title>Leftward</title><style>body { margi
 #end { position: absolute; left: 0; top: 100px; width: 100px; height: 100px; background: #0f0 } #fixed { position: fixed; left: 0; top: 0; width: 20px; height: 20px; background: #f00 }</style>
 <body %s><div id=wide><div id=end></div></div><div id=fixed></div>"""
 PAGES = {"/rtl": LEFTWARD % ("dir=rtl", ""), "/rtl-body": LEFTWARD % ("", "dir=rtl"), "/ltr-body": LEFTWARD % ("dir=rtl", "dir=ltr"), "/other": "<!doctype html><p>other"}
+SEEN = """<!doctype html><title>Seen</title><style>body { margin: 0 } #port { width: 200px; height: 100px; overflow: auto; border: 5px solid }
+#long { height: 1000px; position: relative } #box { position: absolute; top: 150px; left: 10px; width: 50px; height: 40px }
+#free { position: absolute; top: 700px; left: 300px; width: 100px; height: 40px } iframe { position: absolute; left: 400px; top: 650px; width: 100px; height: 100px; border: 10px solid }
+#gap { height: 2000px }</style><div id=port><div id=long><div id=box></div></div></div><div id=free></div><iframe src=/seen-within></iframe><div id=gap></div>
+<script>const $ = id => document.getElementById(id); window.log = [];
+const told = (r, o) => { for (const e of r) log.push([e.target.id, e.isIntersecting, +e.intersectionRatio.toFixed(3), e.intersectionRect.top, e.intersectionRect.height, e.rootBounds && e.rootBounds.height]); };
+const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r))));
+const after = async f => { log.length = 0; f(); await frame(); await frame(); return log; };</script>"""
+WITHIN = """<!doctype html><style>body { margin: 0 } #inner { width: 50px; height: 80px }</style><div id=inner></div>"""
+PAGES |= {"/seen": SEEN, "/seen-within": WITHIN}
 PAGE = """<!doctype html><title>Scroll</title><style>
 body { margin: 0 } div { box-sizing: border-box }
 #fixed { position: fixed; left: 0; top: 0; width: 50px; height: 50px; background: #f00 }
@@ -303,7 +313,47 @@ def goes_back(flint, origin):
     check(answer == {"value": ["/rtl", -250.25, 40]}, "back scrolls a page to the left as it was", answer)
 
 
-PARTS = [scrolling, tables, grids, locals_, leftward, bodies, into_view, goes_back]
+def seen(flint, origin):
+    """Intersection observers are told what the containers around an element, up to their root, leave of it."""
+    flint.ask("navigate", url=origin + "/seen")
+    height = flint.ask("evaluate", source="() => innerHeight")["value"]
+
+    def told(steps, wanted, what):
+        answer = flint.ask("evaluate", source="() => after(() => { %s })" % steps)
+        check(answer == {"value": wanted}, what, answer)
+
+    told("window.o = new IntersectionObserver(told); o.observe($('box')); o.observe($('free')); o.observe($('box'))",
+         [["box", False, 0, 0, 0, height], ["free", height > 700, 0.5 if height == 720 else 0, 700, height - 700, height]],
+         "each element is told of once at first, in the order observed")
+    told("", [], "nothing is told while nothing changes")
+    told("$('port').scrollTop = 75", [["box", True, 0.5 + 0.125, 80, 25, height]], "a scroll container's content is seen through its padding box")
+    told("$('port').scrollTop = 100", [], "no threshold is passed between")
+    told("scrollTo(0, 200)", [["box", False, 0, 0, 0, height]], "what is scrolled out of the viewport is not seen")
+    told("scrollTo(0, 0); o.disconnect(); $('port').scrollTop = 0", [], "an observer that is disconnected is told nothing")
+    told("window.p = new IntersectionObserver(told, { root: $('port'), rootMargin: '0px 0px 50% 0px', threshold: [0.25, 1] }); p.observe($('box')); p.observe($('free'))",
+         [["box", False, 0, 155, 0, 150], ["free", False, 0, 0, 0, 0]], "below the lowest threshold an element is not intersecting, nor is one outside of the root")
+    told("$('port').scrollTop = 10", [["box", True, 0.25, 145, 10, 150]], "a margin makes the root larger")
+    told("$('port').scrollTop = 60; ", [["box", True, 1, 95, 40, 150]], "each threshold that is passed is told")
+    told("p.unobserve($('box')); $('port').scrollTop = 500", [], "an element that is unobserved is told of no more")
+    told("window.q = new IntersectionObserver(told); q.observe(frames[0].document.getElementById('inner'))",
+         [["inner", True, 0.75, 0, 60, height]] if height == 720 else [["inner", False, 0, 0, 0, height]], "an element in a frame is seen through the frame, in the frame's own coordinates")
+    told("document.querySelector('iframe').style.display = 'none'", [["inner", False, 0, 0, 0, 0]] if height == 720 else [], "a frame that is not rendered shows nothing")
+    answer = flint.ask("evaluate", source="""async () => { q.disconnect(); const order = [], o = new IntersectionObserver((r, me) => order.push('told', r.length, me === o));
+        requestAnimationFrame(() => { order.push('frame'); o.observe($('port')); Promise.resolve().then(() => order.push('job')); }); await frame(); await frame(); return order; }""")
+    check(answer == {"value": ["frame", "job", "told", 1, True]}, "what a frame's callbacks observe is looked at in that frame, and told in a task after it", answer)
+    answer = flint.ask("evaluate", source="""async () => { const o = new IntersectionObserver(() => { throw 1; }); o.observe($('port'));
+        await new Promise(r => requestAnimationFrame(() => queueMicrotask(r))); await 0; const early = o.takeRecords().length; await frame(); o.disconnect(); return early; }""")
+    check(answer == {"value": 0}, "nothing is queued before the frame has looked", answer)
+
+    # A frame that sets its domain is of another origin-domain than the page around it.
+    for sets, bounds in [("", height), ("document.domain = document.domain", None)]:
+        answer = flint.ask("evaluate", source="""async sets => { const f = document.createElement('iframe'); f.src = '/seen-within'; f.style.top = '0px'; document.body.append(f); await new Promise(r => f.onload = r);
+            const run = f.contentWindow.eval; run(sets); const entry = run(`new Promise(r => { const o = new IntersectionObserver(l => { o.disconnect(); r(l[0]); }, { rootMargin: '10px' }); o.observe(document.getElementById('inner')); })
+                .then(e => JSON.stringify([e.isIntersecting, e.intersectionRatio, e.rootBounds && e.rootBounds.height]))`); const found = JSON.parse(await entry); f.remove(); return found; }""", args=[sets])
+        check(answer == {"value": [True, 1, bounds and bounds + 20]}, f"a frame that {'may see the page is told' if bounds else 'may not see the page is not told'} of its size", answer)
+
+
+PARTS = [scrolling, tables, grids, locals_, leftward, bodies, into_view, goes_back, seen]
 
 
 def main():

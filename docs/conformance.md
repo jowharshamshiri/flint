@@ -764,7 +764,7 @@ Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-sec
 `encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/` and `origin/`, `html/semantics/scripting-1/`,
 `document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base),
 the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
-`timers/` folders of `html/webappapis/`, `import-maps/`, `mimesniff/`, `mixed-content/`, `subresource-integrity/`,
+`timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `subresource-integrity/`,
 `url/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
@@ -772,7 +772,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,144 cases: 1,855 included (1,462 at `webapi`, 393 at `page`), 4,289 excluded; 174 included cases are partial.
+6,313 cases: 1,919 included (1,462 at `webapi`, 457 at `page`), 4,394 excluded; 176 included cases are partial.
 
 ### Properties that only a script names
 
@@ -905,7 +905,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 172 interfaces:
+page's scripts. It keeps 174 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -930,6 +930,9 @@ page's scripts. It keeps 172 interfaces:
   scroll is instant whatever its `behavior`.
 - `matchMedia`, with `MediaQueryList` and `MediaQueryListEvent` (CSSOM View): the media features are F09's, `width`, `height`, `orientation` and
   `prefers-color-scheme`, which is light. A query of any other is unknown, so false, and its `media` is as it was written.
+- `IntersectionObserver` and `IntersectionObserverEntry` (Intersection Observer): `root`, `rootMargin`, `thresholds`, `observe`, `unobserve`,
+  `disconnect` and `takeRecords`, and an entry's `time`, `rootBounds`, `boundingClientRect`, `intersectionRect`, `isIntersecting`,
+  `intersectionRatio` and `target`. Not covered, and absent: `scrollMargin`, `trackVisibility` and `delay` of an observer, and `isVisible` of an entry.
 - Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData`,
   `TextMetrics`, and `DOMMatrix` with `DOMMatrixReadOnly`, which `getTransform` gives: its numbers (`a` to `f`, `m11` to `m44`), `is2D`,
   `isIdentity`, `toFloat32Array` and `toFloat64Array`, without a constructor, transform methods or a text form. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
@@ -1036,9 +1039,28 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `selectors-outside-profile` | F09's list of selectors | Cases that ask `:lang()` alone what a `meta` element's Content-Language is |
 | `printing` | §2 Excluded | Print reftests |
 | `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: two cases, and three subtests of a third |
-| `layout-observers` | F07: APIs outside profile absent | ResizeObserver and IntersectionObserver |
+| `layout-observers` | F07: APIs outside profile absent; IntersectionObserver with its root, root margin and thresholds | ResizeObserver, and of IntersectionObserver `scrollMargin`, `trackVisibility`, `delay` and `isVisible`: the cases of `v2/`, those of scroll margins, and seven subtests of `idlharness.window.html` |
+| `recorded-choice` | §3 D09 | Five cases of `/intersection-observer/` that expect what the standards leave to the user agent, where Flint chose another: below |
+| `svg-outside-profile` | F11: SVG basic shapes | Three cases of `/intersection-observer/`: an `image` element within an `svg` element, and a shape's place in `vh` |
 | `image-decode` | F04, F07: APIs outside profile absent | `HTMLImageElement.decode()` |
 | `canvas-outside-profile` | F11's Canvas 2D | `toBlob` and `toDataURL` of a canvas |
+
+Of Intersection Observer, Flint has two behaviours that the text does not give, as the frozen cases and the browsers have them:
+
+- `isIntersecting` is false until the lowest threshold is reached. The text, "update intersection observations", step 11, has it true as soon as
+  the rectangles meet or touch. `initial-observation-with-threshold.html` and `isIntersecting-threshold.html` expect the first: a page that asks
+  for half of an element is not told that it is there at a tenth.
+- A percentage of `rootMargin` at the top and bottom is of the root's height. The text has every percentage "relative to the width of the undilated
+  rectangle"; `root-margin.html` expects the height.
+
+`recorded-choice` leaves out these cases of `/intersection-observer/`:
+
+| Case | What it expects | Flint |
+|---|---|---|
+| `svg-intersection-with-fractional-bounds.html` and `-2.html` | Rectangles of SVG shapes to a ten-thousandth of a pixel | Lengths of layout are 64ths of a CSS pixel (CSS Cascade 5 #actual: a user agent may approximate the used width), so 408.1 is 408.09375 |
+| `inline-client-rect.html` | A space that is a whole number of pixels wide, as `offsetLeft` rounds it | The width that the font gives, 4.15625px |
+| `text-target.html` | A `br` element with a rectangle | A line break makes no box, so it has none, and `getBoundingClientRect` of it is all zeros |
+| `img-lazy-loading-not-blocked-by-img-outside-viewport.html` | An image to load whose PNG has wrong checksums, that of its data and that of its chunk | The file is refused, and `error` fires. `image-loading-lazy-in-viewport-dynamic.html` and its like hold what the case is about |
 
 `either-outcome` leaves out the eleven cases of `/html/semantics/document-metadata/the-meta-element/` that ask for a dark color scheme by a
 `meta` element: a user agent supports the schemes it chooses (CSS Color Adjustment 1 §2.1), and Flint's is light alone.
