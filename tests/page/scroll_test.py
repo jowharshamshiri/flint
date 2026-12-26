@@ -345,6 +345,15 @@ def seen(flint, origin):
         await new Promise(r => requestAnimationFrame(() => queueMicrotask(r))); await 0; const early = o.takeRecords().length; await frame(); o.disconnect(); return early; }""")
     check(answer == {"value": 0}, "nothing is queued before the frame has looked", answer)
 
+    # The first look tells of each box; after it a style moves two of them in, by an animation and by a transition, and nothing else changes.
+    answer = flint.ask("evaluate", source="""async () => { const style = document.createElement('style'), seen = { played: [], turned: [], still: [] }, names = Object.keys(seen);
+        style.textContent = `@keyframes in { from { left: -500px } to { left: 50px } } .moves { position: fixed; top: 0; left: -500px; width: 9px; height: 9px; transition: left 0.1s linear }
+            .played.go { animation: in 0.1s linear forwards; transition: none } .turned.go { left: 50px }`;
+        document.head.append(style); const boxes = names.map(name => { const box = document.createElement('div'); box.className = 'moves ' + name; document.body.append(box); return box; });
+        const o = new IntersectionObserver(list => list.forEach(e => seen[e.target.classList[1]].push(e.isIntersecting))); boxes.forEach(box => o.observe(box)); await frame(); await frame();
+        boxes.slice(0, 2).forEach(box => box.classList.add('go')); await new Promise(r => setTimeout(r, 500)); o.disconnect(); boxes.forEach(box => box.remove()); style.remove(); return seen; }""")
+    check(answer == {"value": {"played": [False, True], "turned": [False, True], "still": [False]}}, "a box that an animation or a transition alone moves is told of", answer)
+
     # A frame that sets its domain is of another origin-domain than the page around it.
     for sets, bounds in [("", height), ("document.domain = document.domain", None)]:
         answer = flint.ask("evaluate", source="""async sets => { const f = document.createElement('iframe'); f.src = '/seen-within'; f.style.top = '0px'; document.body.append(f); await new Promise(r => f.onload = r);
