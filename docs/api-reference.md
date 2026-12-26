@@ -196,21 +196,22 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
 
-**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code on 2026-12-24, as a
-guide and not a promise:
+**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code, the pages of elements on
+2026-12-26 and those of rules on 2026-12-24, as a guide and not a promise:
 
 | Page | Memory of the session |
 |---|---|
-| 5,000 short `div` elements, shown | 118 MiB, and 172 with a picture |
-| 10,000 shown | 219 MiB, and 274 with a picture |
-| 20,000 shown | 422 MiB, and over the limit with a picture |
-| 23,000 shown | over the limit: `navigate` is `RESOURCE_LIMIT` |
-| 99,800 nodes that are not displayed | 369 MiB |
+| 5,000 short `div` elements, shown | 53 MiB, and 103 with a picture |
+| 10,000 shown | 79 MiB, and 128 with a picture |
+| 20,000 shown | 126 MiB, and 172 with a picture |
+| 49,990 shown, as many as a document may have with their texts | 296 MiB, and 328 with a picture |
+| 99,800 nodes that are not displayed | 100 MiB |
+| 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 236 MiB, and 286 with a picture |
 | 100,000 CSS rules that are alike, 18 declarations each | 370 MiB |
 | 100,000 CSS rules that all differ, 5 declarations each | over the limit |
 
-**A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text, so more than about
-22,000 short elements that are shown end it. `navigate` with `wait` `domcontentloaded` leaves the layout to the first command that needs it.
+**A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
+`wait` `domcontentloaded` leaves the layout to the first command that needs it.
 
 **Flex and grid containers deep in one another are laid out in a time that grows with them, but for two shapes.** 240 take a third of a
 second at most. Rows in a page in quirks mode around a box with a percentage in `height`, `min-height` or `max-height` take twice as long for
