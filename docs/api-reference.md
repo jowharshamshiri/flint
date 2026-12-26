@@ -196,8 +196,8 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
 
-**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code, the pages of elements on
-2026-12-26 and those of rules on 2026-12-24, as a guide and not a promise:
+**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code on 2026-12-26, as a
+guide and not a promise:
 
 | Page | Memory of the session |
 |---|---|
@@ -207,8 +207,9 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | 49,990 shown, as many as a document may have with their texts | 296 MiB, and 328 with a picture |
 | 99,800 nodes that are not displayed | 100 MiB |
 | 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 236 MiB, and 286 with a picture |
-| 100,000 CSS rules that are alike, 18 declarations each | 370 MiB |
-| 100,000 CSS rules that all differ, 5 declarations each | over the limit |
+| 58,000 CSS rules that are alike, 17 declarations each | 340 MiB |
+| 100,000 that are alike, 7 declarations each | 403 MiB |
+| 100,000 that all differ, 5 declarations each | 477 MiB, near the limit |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
 `wait` `domcontentloaded` leaves the layout to the first command that needs it.
