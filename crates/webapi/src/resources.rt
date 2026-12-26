@@ -74,7 +74,7 @@ pub struct Decode {
     pub fragment: Option<Vec<u8>>,
 }
 
-/// The type of an SVG file, which an `img` element shows.
+/// The type of an SVG file, which an `img` element and a mask show.
 pub const SVG: &[u8] = b"image/svg+xml";
 
 /// What a load is for.
@@ -284,23 +284,25 @@ pub struct Resources {
     due: VecDeque<Due>,
     /// The images that the page's host has not taken yet.
     decodes: Vec<Decode>,
-    /// The fetches of images and fonts that the page's styles use, by their loads' numbers, and every URL that one was made for.
+    /// The fetches of images and fonts that the page's styles use, by their loads' numbers, and each that was ever made.
     styled: HashMap<u64, Styled>,
-    asked: HashSet<Vec<u8>>,
+    asked: HashSet<Styled>,
     /// The number after those of the loads that the page's styles made as it loaded: none before.
     awaited: Option<u64>,
     /// Whether what the document's styles use was asked for before its first frame.
     foreseen: bool,
-    /// The images of styles that came, each by the number of its `Decode`, with its URL.
-    style_images: HashMap<u64, Vec<u8>>,
+    /// The images of styles that came, each by the number of its `Decode`.
+    style_images: HashMap<u64, Styled>,
     /// The fonts that came, each by the number of its load with its URL, which the page's host has not taken yet.
     fonts: Vec<(u64, Vec<u8>, Vec<u8>)>,
 }
 
 /// What a style's fetch is of, with its URL.
-#[derive(Clone, Drop)]
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
 enum Styled {
     Image(Vec<u8>),
+    /// The image of a mask.
+    Mask(Vec<u8>),
     Font(Vec<u8>),
 }
 
@@ -1315,6 +1317,11 @@ fn image_type(bytes: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
+/// The fragment of the URL that a response came from.
+fn fragment_of(response: &Response) -> Option<Vec<u8>> {
+    response.url_list.last().and_then(|url| url.fragment().map(|it| it.as_bytes().to_vec()))
+}
+
 /// Whether a response says that it is an SVG file, whose bytes are then not sniffed (MIME Sniffing §7).
 fn is_svg_file(response: &Response) -> bool {
     match extract_mime_type(&response.headers) {
@@ -1326,11 +1333,20 @@ fn is_svg_file(response: &Response) -> bool {
 /// The answer to a `Decode`: the picture, or None if it does not decode.
 #[unconfined]
 pub fn decoded(agent: &mut Agent<Window>, number: u64, picture: Option<Picture>) -> Completion<()> {
-    if let Some(url) = agent.host.page.resources.style_images.remove(&number) {
+    if let Some(of) = agent.host.page.resources.style_images.remove(&number) {
+        let (is_mask, url) = match of {
+            Styled::Image(url) | Styled::Font(url) => (false, url),
+            Styled::Mask(url) => (true, url),
+        };
         if let (Some(picture), Ok(target)) = (picture, url::parse(&url, None)) {
             // A style's picture is only painted.
-            agent.host.page.view.pictures.add(number, picture, false);
-            agent.host.page.view.pictures.style(target.without_fragment().into_bytes(), number);
+            let pictures = &mut agent.host.page.view.pictures;
+            pictures.add(number, picture, false);
+            if is_mask {
+                pictures.mask(url, number);
+            } else {
+                pictures.style(target.without_fragment().into_bytes(), number);
+            }
             agent.host.page.view.changed();
         }
         return Ok(());
@@ -1688,6 +1704,9 @@ pub fn load_styles(agent: &mut Agent<Window>) -> Completion<bool> {
     for url in used.images {
         load_styled(agent, Styled::Image(url))?;
     }
+    for url in used.masks {
+        load_styled(agent, Styled::Mask(url))?;
+    }
     for url in used.fonts {
         load_styled(agent, Styled::Font(url))?;
     }
@@ -1726,19 +1745,19 @@ pub fn await_styles(agent: &mut Agent<Window>) -> Completion<()> {
 
 #[unconfined]
 fn load_styled(agent: &mut Agent<Window>, wanted: Styled) -> Completion<()> {
-    let (written, destination) = match &wanted {
-        Styled::Image(url) => (url.clone(), Destination::Image),
-        Styled::Font(url) => (url.clone(), Destination::Font),
+    // A font is shared by CORS alone (CSS Fonts 4 §4.8.2), and so is the image of a mask (CSS Masking 1, "Security Considerations").
+    let (written, destination, shared) = match &wanted {
+        Styled::Image(url) => (url.clone(), Destination::Image, false),
+        Styled::Mask(url) => (url.clone(), Destination::Image, true),
+        Styled::Font(url) => (url.clone(), Destination::Font, true),
     };
-    if !agent.host.page.resources.asked.insert(written.clone()) {
+    if !agent.host.page.resources.asked.insert(wanted.clone()) {
         return Ok(());
     }
     let Ok(target) = url::parse(&written, None) else { return Ok(()) };
     let mut request = Request::new(target, agent.host.page.origin.clone());
-    // A font is shared by CORS alone (CSS Fonts 4 §4.8.2).
-    let is_font = destination == Destination::Font;
-    request.mode = if is_font { Mode::Cors } else { Mode::NoCors };
-    request.credentials = if is_font { Credentials::SameOrigin } else { Credentials::Include };
+    request.mode = if shared { Mode::Cors } else { Mode::NoCors };
+    request.credentials = if shared { Credentials::SameOrigin } else { Credentials::Include };
     request.destination = destination;
     let (referrer, policy) = agent.host.page.styles.loader_of(&written).unwrap_or((agent.host.page.url.clone(), Policy::Empty));
     request.referrer = Referrer::Url(referrer);
@@ -1758,8 +1777,17 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
         Some(Styled::Image(url)) => {
             if let (false, Some(bytes)) = (response.is_error(), &response.body) {
                 if let Some(mime) = image_type(bytes) {
-                    agent.host.page.resources.style_images.insert(number, url);
+                    agent.host.page.resources.style_images.insert(number, Styled::Image(url));
                     agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment: None });
+                }
+            }
+            return load_if_done(agent);
+        }
+        Some(Styled::Mask(url)) => {
+            if let (false, Some(bytes)) = (response.is_error(), &response.body) {
+                if let Some(mime) = if is_svg_file(response) { Some(SVG) } else { image_type(bytes) } {
+                    agent.host.page.resources.style_images.insert(number, Styled::Mask(url));
+                    agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment: fragment_of(response) });
                 }
             }
             return load_if_done(agent);
@@ -1793,7 +1821,7 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
                     if let Some(Load { asked: Some(asked), .. }) = agent.host.page.resources.loads.get_mut(&number) {
                         asked.readable = response.kind != Kind::Opaque;
                     }
-                    let fragment = response.url_list.last().and_then(|url| url.fragment().map(|it| it.as_bytes().to_vec()));
+                    let fragment = fragment_of(response);
                     agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment });
                     Ok(())
                 }

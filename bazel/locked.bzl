@@ -193,7 +193,7 @@ def _locked_impl(mctx):
             "wpt/css/css-grid",
             "wpt/css/css-images",
             "wpt/css/css-inline",
-            "wpt/css/css-masking/clip",
+            "wpt/css/css-masking",
             "wpt/css/css-overflow",
             "wpt/css/css-position",
             "wpt/css/css-sizing",

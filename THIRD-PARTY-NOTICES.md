@@ -236,6 +236,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `whatwg-mimesniff` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
 | `whatwg-xhr` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
 | `whatwg-console` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
+| `whatwg-compat` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
 | `whatwg-webidl` | standard | CC-BY-4.0, and BSD-3-Clause for portions incorporated into source code |
 | `w3c-webappsec-csp` | standard | W3C Software and Document License |
 | `w3c-webappsec-subresource-integrity` | standard | W3C Document License |

@@ -3,17 +3,17 @@
 //! and inset shadows, blurred.
 
 use crate::color;
-use crate::display::DisplayList;
+use crate::display::{self, DisplayList};
 use crate::gradient;
 use crate::shade::{FadeItem, FadePart, Shader, Source, Tile};
 use crate::shapes::{self, coverage};
 use crate::svg;
 use css::color::Color;
 use css::space;
-use layout::decor::{Area, Decor, Fit, Layer, Repeat, Shadow, Size};
+use layout::decor::{Area, Decor, Fit, Layer, MaskLayer, Repeat, Shadow, Size};
 use layout::geom::{self, Pixels, Rect};
 use layout::style::Len;
-use layout::svg::Scene;
+use layout::svg::{Drawing, Scene};
 use layout::text::GlyphMask;
 use scrawl::{Path, Pixel, Rule};
 use std::vec::Vec;
@@ -511,6 +511,18 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radi
         Some(p) => (shape(p, &SQUARE), Rule::NonZero),
         None => clip_shape(layer.clip, areas, border_radii),
     };
+    let Some(shader) = shader_of(layer, &origin, current) else { return };
+    if masked(layer.clip) && painting.is_none() {
+        if let Some(m) = masks.of(layer.clip) {
+            list.masked_fill(m.clone(), shader);
+        }
+        return;
+    }
+    list.fill(clip_path, clip_rule, shader);
+}
+
+/// The image of a layer in its tiles, laid out in its positioning area `origin`, which is on device pixels; None for one that draws nothing.
+fn shader_of(layer: &Layer, origin: &Rect, current: &Color) -> Option<Shader> {
     let (w, h) = (geom::max(geom::sub(origin.x1, origin.x0), 0), geom::max(geom::sub(origin.y1, origin.y0), 0));
     // An image's natural size; a gradient has none. A `url()` that did not load draws nothing.
     let is_url = match layer.image.parts.first() {
@@ -527,13 +539,33 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radi
     if fading {
         match fade_size(&layer.fade, css::grammar::NESTED_IMAGES) {
             Some(size) => natural = size,
-            None => return,
+            None => return None,
         }
     }
     if is_url && natural.is_none() {
-        return;
+        return None;
     }
-    let (mut tw, mut th) = tile_size(&layer.size, natural, w, h);
+    let tile = tile_of(layer, origin, tile_size(&layer.size, natural, w, h))?;
+    let (tw, th) = (geom::clamp(tile.width), geom::clamp(tile.height));
+    let source = if fading {
+        let mut items: Vec<FadeItem> = Vec::new();
+        if !fade_items(&layer.fade, FADE_WHOLE, tw, th, current, &mut items, css::grammar::NESTED_IMAGES) {
+            return None;
+        }
+        Source::Fade(items)
+    } else {
+        match layer.loaded {
+            Some(l) => Source::Image { image: l.image, flip: layer.flip },
+            None => Source::Gradient(gradient::gradient(&layer.image, tw, th, current)?),
+        }
+    };
+    Some(Shader { source, tile, crop: None })
+}
+
+/// Where a layer's image of `size`, before `round` changes it, is laid in the positioning area `origin`; None for one without area.
+fn tile_of(layer: &Layer, origin: &Rect, size: (i32, i32)) -> Option<Tile> {
+    let (w, h) = (geom::max(geom::sub(origin.x1, origin.x0), 0), geom::max(geom::sub(origin.y1, origin.y0), 0));
+    let (mut tw, mut th) = size;
     if layer.repeat[0] == Repeat::Round {
         let nw = rounded(tw, w);
         if layer.repeat[1] != Repeat::Round && tw > 0 {
@@ -553,11 +585,11 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radi
         tw = whole_px(tw);
     }
     if tw <= 0 || th <= 0 {
-        return;
+        return None;
     }
     let x = on_pixel(place(origin.x0, w, tw, layer.repeat[0], layer.position[0].from_end, &layer.position[0].offset));
     let y = on_pixel(place(origin.y0, h, th, layer.repeat[1], layer.position[1].from_end, &layer.position[1].offset));
-    let tile = Tile {
+    Some(Tile {
         x: x.at,
         y: y.at,
         width: x.size,
@@ -566,29 +598,105 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, areas: &Areas, border_radi
         step_y: y.step,
         repeat_x: x.repeat,
         repeat_y: y.repeat,
-    };
-    let source = if fading {
-        let mut items: Vec<FadeItem> = Vec::new();
-        if !fade_items(&layer.fade, FADE_WHOLE, tw, th, current, &mut items, css::grammar::NESTED_IMAGES) {
-            return;
+    })
+}
+
+/// A box, or a fragment of one, as a mask is laid on it: its areas, and how far its border box runs on, in the other fragments of a box
+/// that lines break, before its left edge and after its right one (`box-decoration-break: slice`, CSS Fragmentation 3 §5.4).
+#[derive(Clone, Copy)]
+pub struct Masked {
+    pub areas: Areas,
+    pub before: i32,
+    pub after: i32,
+}
+
+/// Draws one mask layer (CSS Masking 1 §7) for the parts of a box, whose contents reach as far as `bounds`: its image as a background
+/// layer's is laid, and clipped to its clip area unless that is `no-clip`.
+pub fn mask(list: &mut DisplayList, mask: &MaskLayer, parts: &[Masked], border_radii: &Radii, current: &Color, bounds: &Rect) {
+    let layer = &mask.layer;
+    if layer.image.parts.len() == 0 {
+        return;
+    }
+    for part in parts {
+        let (area, _) = area_of(layer.origin, &part.areas, border_radii);
+        let origin = snapped(&Rect { x0: geom::sub(area.x0, part.before), x1: geom::add(area.x1, part.after), ..area });
+        let (clip, radii) = if mask.unclipped { (*bounds, SQUARE) } else { area_of(layer.clip, &part.areas, border_radii) };
+        let clip = snapped(&clip);
+        if let Some(drawing) = &mask.drawing {
+            mask_drawing(list, layer, drawing, &origin, &clip, &radii);
+        } else if let Some(shader) = shader_of(layer, &origin, current) {
+            list.fill(shape(&clip, &radii), Rule::NonZero, shader);
         }
-        Source::Fade(items)
-    } else {
-        match layer.loaded {
-            Some(l) => Source::Image { image: l.image, flip: layer.flip },
-            None => match gradient::gradient(&layer.image, tw, th, current) {
-                Some(g) => Source::Gradient(g),
-                None => return,
-            },
+    }
+}
+
+/// Draws the SVG file of a mask layer: as it is where one tile of it shows, which a transform then keeps sharp, and else as an image of
+/// the tile's size that repeats.
+fn mask_drawing(list: &mut DisplayList, layer: &Layer, drawing: &Drawing, origin: &Rect, clip: &Rect, radii: &Radii) {
+    let (w, h) = (geom::max(geom::sub(origin.x1, origin.x0), 0), geom::max(geom::sub(origin.y1, origin.y0), 0));
+    let Some(tile) = tile_of(layer, origin, drawing_size(&layer.size, drawing, w, h)) else { return };
+    let far = |at: i64, by: i64| -> i32 { geom::clamp(at.saturating_add(by)) };
+    if !layer.flip && (tile.holds(clip) || !tile.repeat_x && !tile.repeat_y) {
+        let object = Rect { x0: far(tile.x, 0), y0: far(tile.y, 0), x1: far(tile.x, tile.width), y1: far(tile.y, tile.height) };
+        let square = is_square(radii);
+        if square {
+            list.push_clip(*clip);
+        } else {
+            list.push_path_clip(shape(clip, radii), *clip);
         }
-    };
-    if masked(layer.clip) && painting.is_none() {
-        if let Some(m) = masks.of(layer.clip) {
-            list.masked_fill(m.clone(), Shader { source, tile, crop: None });
+        list.push_clip(object);
+        svg::paint(list, &drawing.scene, &object);
+        list.pop_clip();
+        if square {
+            list.pop_clip();
+        } else {
+            list.pop_layer();
         }
         return;
     }
-    list.fill(clip_path, clip_rule, Shader { source, tile, crop: None });
+    // Its pixels, of which a longer side than `MAX_SIDE` has no more.
+    let (width, height) = (far(tile.width, 63).min(MAX_SIDE) / 64, far(tile.height, 63).min(MAX_SIDE) / 64);
+    let Ok(mut picture) = shapes::picture(geom::max(width, 1) as usize, geom::max(height, 1) as usize) else { return };
+    let mut own = DisplayList::new();
+    svg::paint(&mut own, &drawing.scene, &Rect::px(0, 0, geom::max(width, 1), geom::max(height, 1)));
+    if display::render(&own, &mut picture, 0, 0).is_err() {
+        return;
+    }
+    let image = list.image(picture);
+    list.fill(shape(clip, radii), Rule::NonZero, Shader { source: Source::Image { image, flip: layer.flip }, tile, crop: None });
+}
+
+/// The longest side of the image of an SVG file that repeats, in layout units.
+const MAX_SIDE: i32 = 4096 * 64;
+
+/// The tile size of a layer that shows an SVG file, which may have a width, a height or a ratio alone, in a positioning area of `w × h`
+/// (CSS Images 3 §4.3, the default sizing algorithm).
+fn drawing_size(size: &Size, drawing: &Drawing, w: i32, h: i32) -> (i32, i32) {
+    let terms = ratio_terms(drawing.ratio);
+    let natural = match (drawing.width, drawing.height, terms) {
+        (Some(a), Some(b), _) => (a, b),
+        (Some(a), None, Some((rw, rh))) => (a, if rw > 0 { geom::scale(rh, geom::wide(a), geom::wide(rw)) } else { h }),
+        (None, Some(b), Some((rw, rh))) => (if rh > 0 { geom::scale(rw, geom::wide(b), geom::wide(rh)) } else { w }, b),
+        // A ratio alone fits the area, whatever side is given.
+        (None, None, Some(terms)) => match size {
+            Size::Lengths(Len::Auto, Len::Auto) => tile_size(&Size::Contain, Some(terms), w, h),
+            _ => terms,
+        },
+        // Without a ratio neither side follows from the other: a side that is not known is the area's.
+        (a, b, None) => return match size {
+            Size::Cover | Size::Contain => (w, h),
+            Size::Lengths(x, y) => (x.resolve(Some(w)).or(a).unwrap_or(w), y.resolve(Some(h)).or(b).unwrap_or(h)),
+        },
+    };
+    tile_size(size, Some(natural), w, h)
+}
+
+/// The two terms of a natural ratio as lengths, which scale alike.
+fn ratio_terms(ratio: Option<(i64, i64)>) -> Option<(i32, i32)> {
+    let (a, b) = ratio?;
+    let most = if a > b { a } else { b };
+    let term = |v: i64| -> i32 { geom::clamp(space::mul(space::div(v, most), 1 << 24)) };
+    Some((term(a), term(b)))
 }
 
 /// The whole of a cross-fade()'s weights.
@@ -754,14 +862,7 @@ pub fn drawing(list: &mut DisplayList, decor: &Decor, scene: &Scene, width: Opti
         return;
     }
     // The ratio's terms as lengths, which scale alike: without a ratio the box is filled (CSS Images 3 §5.3).
-    let (rw, rh) = match ratio {
-        Some((a, b)) => {
-            let most = if a > b { a } else { b };
-            let term = |v: i64| -> i32 { geom::clamp(space::mul(space::div(v, most), 1 << 24)) };
-            (term(a), term(b))
-        }
-        None => (w, h),
-    };
+    let (rw, rh) = ratio_terms(ratio).unwrap_or((w, h));
     let contained = tile_size(&Size::Contain, Some((rw, rh)), w, h);
     let natural = match (width, height) {
         (Some(a), Some(b)) => (a, b),

@@ -392,8 +392,13 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if self.is_plain_inline(id) {
             overflow = self.inline_overflow(id, overflow);
         }
-        if opacity < 1000000 {
+        // Masks hide nothing from a pointer (CSS Masking 1 §1.2).
+        let masked = !self.hits && self.tree.get(id).map_or(false, |b| b.style.decor.masks.len() > 0);
+        if opacity < 1000000 || masked {
             overflow = self.with_stacked(id, overflow, depth);
+        }
+        if masked {
+            overflow = self.within_masks(id, &overflow);
         }
         // A transformed stacking context paints everything it holds through its transform.
         let matrix = match (self.tree.get(id), self.geometry(id)) {
@@ -407,9 +412,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if transformed {
             self.transformed = self.transformed.saturating_add(1);
         }
-        let layered = opacity < 1000000;
+        let layered = opacity < 1000000 || masked;
         if layered {
-            let o = if opacity < 0 { 0 } else { opacity };
+            let o = if opacity < 0 { 0 } else if opacity > 1000000 { 1000000 } else { opacity };
             let alpha = ((o * 255 + 500000) / 1000000) as u8;
             self.list.push_layer(alpha, overflow);
         }
@@ -445,6 +450,9 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         }
         // 10. Outlines, over everything else in the stacking context (CSS 2 Appendix E).
         self.outlines(id, id, depth + 1);
+        if masked {
+            self.veils(id, &overflow);
+        }
         if layered {
             self.list.pop_layer();
         }
@@ -454,6 +462,84 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if transformed {
             self.transformed = self.transformed.saturating_sub(1);
         }
+    }
+
+    /// Draws the mask layers of box `id`, whose group is drawn and reaches as far as `bounds`, from the bottom one up.
+    fn veils(&mut self, id: BoxId, bounds: &Rect) {
+        let Some(b) = self.tree.get(id) else { return };
+        let parts = self.masked_parts(id);
+        // As its fragments' own decorations, a box in lines has no rounded corners.
+        let radii = match (parts.first(), self.is_plain_inline(id)) {
+            (Some(whole), false) => background::radii(&b.style.decor, &whole.areas.border),
+            _ => background::SQUARE,
+        };
+        for mask in b.style.decor.masks.iter().rev() {
+            self.list.push_veil(mask.composite, mask.luminance);
+            background::mask(&mut self.list, mask, &parts, &radii, &b.style.color, bounds);
+            self.list.pop_veil();
+        }
+    }
+
+    /// The part of `bounds`, what box `id` paints over, that its mask layers may leave: the box alone, and a pixel around it that its edges
+    /// snap to, unless one of them is not clipped.
+    fn within_masks(&self, id: BoxId, bounds: &Rect) -> Rect {
+        if self.tree.get(id).map_or(false, |b| b.style.decor.masks.iter().any(|mask| mask.unclipped)) {
+            return *bounds;
+        }
+        let mut all = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        for part in self.masked_parts(id).iter() {
+            let own = &part.areas.border;
+            let own = Rect { x0: geom::sub(own.x0, 64), y0: geom::sub(own.y0, 64), x1: geom::add(own.x1, 64), y1: geom::add(own.y1, 64) };
+            all = layout::block::union(&all, &own);
+        }
+        overlap(&all, bounds)
+    }
+
+    /// What box `id` is masked as: its one box, or for an inline box its fragments, end to end, and the blocks that break it, each whole.
+    fn masked_parts(&self, id: BoxId) -> Vec<background::Masked> {
+        let mut out: Vec<background::Masked> = Vec::new();
+        let whole = |g: &Geometry| background::Masked {
+            areas: Areas { border: g.border_box, padding: g.padding_box(), content: g.content_box(), hidden: [0; 4] },
+            before: 0,
+            after: 0,
+        };
+        let Some(g) = self.geometry(id) else { return out };
+        if !self.is_plain_inline(id) {
+            out.push(whole(g));
+            return out;
+        }
+        let width = |f: &layout::frag::InlineFragment| geom::max(geom::sub(f.rect.x1, f.rect.x0), 0);
+        let all = g.fragments.iter().fold(0, |sum, f| geom::add(sum, width(f)));
+        let mut done: i32 = 0;
+        for f in g.fragments.iter() {
+            let (left, right) = self.edges(id, f);
+            let of = |is_there: bool, of: i32| if is_there { of } else { 0 };
+            let padding = Rect {
+                x0: geom::add(f.rect.x0, of(left, g.border[LEFT])),
+                y0: geom::add(f.rect.y0, g.border[TOP]),
+                x1: geom::sub(f.rect.x1, of(right, g.border[RIGHT])),
+                y1: geom::sub(f.rect.y1, g.border[BOTTOM]),
+            };
+            let content = Rect {
+                x0: geom::add(padding.x0, of(left, g.padding[LEFT])),
+                y0: geom::add(padding.y0, g.padding[TOP]),
+                x1: geom::sub(padding.x1, of(right, g.padding[RIGHT])),
+                y1: geom::sub(padding.y1, g.padding[BOTTOM]),
+            };
+            let rest = geom::sub(geom::sub(all, done), width(f));
+            // The first fragment of a box from right to left is the rightmost.
+            let (before, after) = if self.tree.get(id).map_or(false, |b| b.style.rtl) { (rest, done) } else { (done, rest) };
+            out.push(background::Masked { areas: Areas { border: f.rect, padding, content, hidden: [0; 4] }, before, after });
+            done = geom::add(done, width(f));
+        }
+        if let Some(blocks) = self.hosted.get(id) {
+            for &k in blocks {
+                if let Some(g) = self.geometry(k) {
+                    out.push(whole(g));
+                }
+            }
+        }
+        out
     }
 
     /// The positioning area of a `background-attachment: fixed` layer: the viewport; None in a transformed box, where

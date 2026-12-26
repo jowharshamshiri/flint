@@ -101,6 +101,19 @@ FILES["/lazy"] = ("text/html", """<!doctype html><style>img { width: 40px; heigh
 <div id=box style="overflow: auto; width: 100px; height: 100px"><div style="height: 9000px"></div><img loading=lazy src="green.png?scrolled"></div>
 <div style="height: 9000px"></div><img id=far loading=lazy src="green.png?far"><div style="height: 9000px"></div>
 <iframe id=f srcdoc='<img loading=lazy src="green.png?framed">'></iframe>""")
+# Masks: each box is red with an icon's left half, but for what it says. OTHER is the origin of a second server.
+ICON = f"<svg {NS} viewBox='0 0 2 2'><rect width='1' height='2'/></svg>"
+FILES["/icon.svg"] = FILES["/shared.svg"] = FILES["/late.svg"] = (SVG, ICON)
+FILES["/view.svg"] = (SVG, f"<svg {NS} viewBox='0 0 2 2'><style>rect:not(:target) {{ display: none }}</style><rect id='a' width='1' height='2'/><rect id='b' x='1' width='1' height='2'/></svg>")
+FILES["/masks"] = ("text/html", f"""<!doctype html><style>body {{ margin: 0 }} div {{ position: absolute; top: 0; width: 20px; height: 20px; background: red }}</style>
+<div style="left: 0; mask-image: url(icon.svg)"></div><div style="left: 20px; -webkit-mask-image: url(late.svg)"></div>
+<div style="left: 40px; mask: url(broken.svg)"></div><div style="left: 60px; mask: url(gone.svg), url(icon.svg)"></div>
+<div style="left: 80px; mask: url(OTHER/icon.svg)"></div><div style="left: 100px; mask: url(OTHER/shared.svg)"></div>
+<div style="left: 120px; mask: url(green.png) 0 0 / 5px 20px no-repeat"></div><div style="left: 140px; mask: url(&quot;data:image/svg+xml,{ICON.replace('<', '%3C').replace('>', '%3E')}&quot;)"></div>
+<div style="left: 160px; mask: url(view.svg#b)"></div><div style="left: 180px; mask: url(view.svg#a)"></div>
+<div style="left: 200px; background: url(OTHER/green.png)"></div><div style="left: 220px; mask: image-set(url(late-red.png) type('image/gif'), url(icon.svg) type('image/svg+xml'))"></div>
+<div style="left: 240px; mask: url(OTHER/green.png)"></div><div style="left: 260px; mask: url(#none)"></div>
+<div style="left: 280px; mask: cross-fade(url(green.png) 100%, url(green.png)) 0 0 / 5px 20px no-repeat"></div>""")
 ASKED = []
 EARLY = threading.Event()
 HELD = threading.Event()
@@ -123,6 +136,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        if self.path == "/shared.svg":
+            self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "none was given"))
         try:
             self.end_headers()
             self.wfile.write(body)
@@ -282,6 +297,25 @@ def lazy(flint, origin):
     check(seen == ["small", "large", 300, 150], "sizes=auto chooses by the width of the element, which its image does not size", seen)
 
 
+def masks(flint, origin):
+    """The images of masks, which are fetched with CORS: one that does not come hides its box."""
+    flint.ask("navigate", url=origin + "/masks")
+    rows = pixels(base64.b64decode(flint.ask("screenshot")["base64"]))
+    left, right, thin, none = (RED, WHITE), (WHITE, RED), (RED, WHITE, WHITE), (WHITE, WHITE)
+    for x, expected, what in [
+        (0, left, "an SVG file"), (20, left, "one that the load event waits for"), (40, none, "a broken one"), (60, left, "one over a layer that does not come"),
+        (80, none, "one of another origin that does not share it"), (100, left, "one of another origin that does"), (120, thin, "a PNG file"),
+        (140, left, "a data URL"), (160, right, "a fragment of a file"), (180, left, "another fragment of it"), (200, (GREEN, GREEN), "a background of another origin"),
+        (220, left, "the choice of an image-set"), (240, none, "a picture that a background shows, and that is not shared"), (260, none, "an element that is not there"),
+        (280, thin, "a cross-fade"),
+    ]:
+        places = [3, 8, 15] if len(expected) == 3 else [5, 15]
+        found = tuple(tuple(rows[10][(x + place) * 4:(x + place) * 4 + 3]) for place in places)
+        check(found == expected, "masks: " + what, found)
+    for path, times in [("/icon.svg", 2), ("/green.png", 3)]:
+        check(ASKED.count(path) == times, f"{path} is asked for {times} times: once of each origin and in each mode", ASKED)
+
+
 def held(folder, origin):
     """A font that never comes ends the navigation by its deadline, as anything else that a document waits for."""
     flint = Flint(launcher_of(sys.argv[1]), [origin], folder, timeout=1000)
@@ -294,7 +328,7 @@ def held(folder, origin):
     flint.close()
 
 
-PARTS = [files, late, early, instead, zero, dense, blocked, shown, chooses, lazy]
+PARTS = [files, late, early, instead, zero, dense, blocked, shown, chooses, lazy, masks]
 
 
 def main():
@@ -305,8 +339,12 @@ def main():
     with open(os.path.join(fonts, "NotoSansMono-Regular.ttf"), "rb") as font:
         FILES["/late.ttf"] = ("font/ttf", font.read())
     origin = f"http://127.0.0.1:{server.server_port}"
+    other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    elsewhere = f"http://127.0.0.1:{other.server_port}"
+    FILES["/masks"] = (FILES["/masks"][0], FILES["/masks"][1].replace("OTHER", elsewhere))
     with tempfile.TemporaryDirectory() as folder:
-        flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
+        flint = Flint(launcher_of(sys.argv[1]), [origin, elsewhere], folder)
         for part in PARTS:
             if not wanted or part.__name__ in wanted:
                 ASKED.clear()
@@ -315,6 +353,7 @@ def main():
         if not wanted or "held" in wanted:
             held(folder, origin)
     server.shutdown()
+    other.shutdown()
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
 

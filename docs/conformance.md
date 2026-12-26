@@ -323,7 +323,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents, cases compared with one, and the old `css3-modsel` XML tests |
 | `encodings` | F03: encoding UTF-8 only | Pages and style sheets in other encodings (`css-syntax/charset/`) |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
-| `image-formats` | §2: "PNG and JPEG resources, SVG files shown by `img` within F11's shapes [...] are rendered" | SVG files shown as an image of CSS: 4 cases, each with a background beside its `img`, which Flint does not draw |
+| `image-formats` | §2: "PNG and JPEG resources, SVG files shown by `img` or as a mask within F11's shapes [...] are rendered" | SVG files shown as an image of CSS: 4 cases, each with a background beside its `img`, which Flint does not draw |
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
@@ -379,8 +379,8 @@ for §2's WOFF2 fonts and `@keyframes` for §9's CSS animations. CSS Cascade 5 (
 Scope: the folders of WPT's CSS tests for F10's layout and F11's rendering, and SVG and Canvas 2D in HTML:
 `css/CSS2/`, `css/css-align/`, `css/css-animations/` and `css/css-transitions/` (§9's animations and transitions),
 `css/css-backgrounds/`, `css/css-box/`, `css/css-color/`, `css/css-display/`,
-`css/css-flexbox/`, `css/css-fonts/`, `css/css-grid/`, `css/css-images/`, `css/css-inline/`, `css/css-masking/clip/`
-(the `clip` property), `css/css-overflow/`, `css/css-position/`, `css/css-sizing/`, `css/css-tables/`,
+`css/css-flexbox/`, `css/css-fonts/`, `css/css-grid/`, `css/css-images/`, `css/css-inline/`, `css/css-masking/`
+(masks), `css/css-overflow/`, `css/css-position/`, `css/css-sizing/`, `css/css-tables/`,
 `css/css-text/`, `css/css-text-decor/`, `css/css-transforms/`, the `box-sizing` cases of `css/css-ui/`,
 `css/css-values/`, `css/css-writing-modes/` (its horizontal cases: direction and bidi), `html/canvas/element/`,
 `svg/painting/`, `svg/path/` and `svg/shapes/`.
@@ -433,8 +433,8 @@ container runs at `layout`, which lands on a tree that has its layout and the te
 |---|---|---|
 | `text` | `css-fonts`, `css-text`, `css-text-decor`, `css-writing-modes` | The codec and font helper, fonts, shaping, bidi, line breaking and text decoration |
 | `flow` | `CSS2`, `css-box`, `css-display`, `css-inline`, `css-sizing`, `css-tables`, `css-values`, `css-ui` | The display list and raster core; block and inline flow, floats, tables, sizing, values and the box model |
-| `layout` | `css-flexbox`, `css-grid`, `css-position`, `css-overflow`, `css-transforms`, `css-align`, `css-masking` | Flex, grid, positioning, overflow and scrolling, 2D transforms, alignment and clipping |
-| `paint` | `css-backgrounds`, `css-images`, `css-color`, `svg` | Backgrounds, borders, shadows, gradients, images, color and opacity, and SVG in HTML |
+| `layout` | `css-flexbox`, `css-grid`, `css-position`, `css-overflow`, `css-transforms`, `css-align`, `css-masking/clip` | Flex, grid, positioning, overflow and scrolling, 2D transforms, alignment and clipping |
+| `paint` | `css-backgrounds`, `css-images`, `css-color`, `css-masking`, `svg` | Backgrounds, borders, shadows, gradients, images, masks, color and opacity, and SVG in HTML |
 | `page` | any | Every other included case: a page with a script, testharness.js, an iframe, a plugin or a form control, which needs the JavaScript VM, the bindings, the controls and the page worker. Every Canvas 2D case is one: a canvas is drawn by script. |
 
 css.json's reftests and crashtests with no script run at `flow`, routed the same way: they check the cascade
@@ -450,8 +450,10 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents, and cases compared with one: most of `CSS2/`, which is XHTML, and the cases whose reference is `css/reference/ref-filled-green-100px-square.xht` or another XHTML page |
 | `printing` | §2 Excluded: printing | Print reftests, @page and its descriptors |
-| `image-formats` | §2: "PNG and JPEG resources, SVG files shown by `img` within F11's shapes [...] are rendered" | GIF, WebP, AVIF, BMP and ICO images, and SVG files shown another way than by an `img`: as an image of CSS, such as a background or a border image, on the case's page or its reference's, or by `object`, `embed` or `iframe`. `css-sizing/svg-intrinsic-size-zero-img-and-object.html` is out whole: its subtests run in turn, and each `img` waits for the load event of an `object` that shows an SVG file; `tests/page/images_test.py` has the seven sizes that it wants of an `img`. A case that shows an SVG file by an `img` alone is in the profile, and so is one that draws such an `img` on a canvas |
+| `image-formats` | §2: "PNG and JPEG resources, SVG files shown by `img` or as a mask within F11's shapes [...] are rendered" | GIF, WebP, AVIF, BMP and ICO images, and SVG files shown another way than by an `img` or a mask: as another image of CSS, such as a background or a border image, on the case's page or its reference's, or by `object`, `embed` or `iframe`. `css-sizing/svg-intrinsic-size-zero-img-and-object.html` is out whole: its subtests run in turn, and each `img` waits for the load event of an `object` that shows an SVG file; `tests/page/images_test.py` has the seven sizes that it wants of an `img`. The cases of `mask-composite` and `mask-mode` in `css-masking/` are among them: their references draw what they want with such backgrounds, and Flint's own goldens have both properties. A case that shows an SVG file by an `img` or a mask alone is in the profile (the rule passes over the declarations of `mask` and `mask-image`, its `apart`), and so is one that draws such an `img` on a canvas |
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, image, use, symbol, filter or filter primitive (`fe…`) elements inside an svg element |
+| `svg-outside-profile`, masks | F11: masks of an element's box by images and gradients; no `<mask>` element | Cases that refer to a `<mask>` element, of the page or of a file (a `source` rule); four that mask an SVG element's own shape, `css-masking/mask-image/mask-clip-2.html`, `mask-clip-4.html`, `mask-origin-3.html` and `mask-position-8.html`; and `css-masking/idlharness.html`, whose interfaces are `SVGMaskElement` and `SVGClipPathElement` |
+| `properties-outside-profile`, in `css-masking/` | F11 | Seven cases of the `clip` and `clip-rule` properties by script, and by subtest the other properties in `inheritance.sub.html`, and `mask-border`'s longhands in `parsing/mask-shorthand.html` and `mask-valid.sub.html` |
 | `recorded-choice` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect a behaviour a frozen standard leaves to the user agent, where Flint chose another (below) |
 | `non-standard-metadata` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that expect an image's layout metadata read from where no standard puts it (below) |
 | `platform-fonts` | §2, §5: bundled sans/serif/monospace fonts | Cases that name a platform's installed fonts by family in quotes (`'ui-serif'`, `'ui-monospace'`, Apple's `AppleSystemUI` names), and one that needs the faces of WPT's CSSTest families installed (`font-weight-matching-installed-fonts`): with only the bundled Noto fonts and a page's own, such a name falls back to the default font, as CSS Fonts 4 says, so their results depend on a platform Flint is not (css-fonts' standard-font-family cases) |
@@ -460,7 +462,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, masks and clip-path (the `clip-path` attribute of an SVG element too, a `source` rule), multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, `mask-border`, `mask-type`, `clip` and clip-path (the `clip-path` attribute of an SVG element too, a `source` rule), multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
@@ -518,6 +520,7 @@ The cases a frozen standard's normative text contradicts:
 
 | Case | Frozen text | The case expects | The standard gives |
 |---|---|---|---|
+| `/css/css-masking/mask-image/mask-clip-8.html` | CSS Masking 1 #the-mask-origin: "For elements with associated CSS layout box, the values fill-box, stroke-box and view-box compute to the initial value of mask-origin" | the mask of a box with `mask-origin: fill-box` laid out in its content box | in its border box: the initial value is `border-box` |
 | `/css/css-tables/table-cell-width-0-excess-width-distribution.html` | CSS Tables 3 #gridmax: GRIDMAX "is the sum of the max-content width of all the columns plus cell spacing or borders"; #used-width-of-table: an auto table's used width "is the greater of min(GRIDMAX, the table's containing block width), the used min-width of the table" | the table filling its 656px container, enlarged by a `width: 1%` column holding 82px | 612.79px, GRIDMAX, which percentages do not enter |
 | `/css/css-values/calc-width-table-fixed-1.html` | CSS Tables 3 #width-distribution-in-fixed-mode: "Columns whose size is computed as a sum of a percentage and a pixel length must be sized as if they counted as two columns, one with the pixel value, the other with the percentage value" | the fixed-mode cells of width `calc(50% + 1px)` and `calc(2 * 10% + 0.5 * 500px)` sized as `width: auto`, 394px beside the 104px cell | 251.35px and 246.64px, and 380.93px and 117.06px: a percentage column and a length column each, the excess width going in proportion to the length columns' widths |
 | `/css/css-tables/fixed-layout-calc-width-001.html` | The same text; the `<wpt>` block of #distributing-width-to-columns lists this case, while #width-distribution-in-fixed-mode's text gives the two-column rule | the `<col>` of width `calc(20% + 80px)` in the 200px fixed-mode table sized as `width: auto`, its cells 100px and 100px | 120px and 80px: a 20% column and an 80px column, the auto column taking the 80px left |
@@ -804,7 +807,7 @@ aside. That a property is not supported is no reason by itself; the reason is th
 | `reading-flow`, `reading-order` | F10 flexbox, grid | The order of the focus and of speech, not of layout. |
 | `backface-visibility`, `perspective`, `perspective-origin`, `transform-style` | F10 2D transforms | 3D, which F11 leaves out. |
 | `d` | F11 SVG path | The path attribute as a CSS property (SVG 2). Flint draws the attribute. |
-| `orphans`, `filter`, `mask-image`, `offset-path`, `offset-rotate`, `shape-outside`, `initial-letters`, `initial-letters-wrap`, `initial-letters-align`, `initial-sizing` | none | Printing, filters, masks, motion paths, float shapes and drop caps, which the rules by name leave out. |
+| `orphans`, `filter`, `offset-path`, `offset-rotate`, `shape-outside`, `initial-letters`, `initial-letters-wrap`, `initial-letters-align`, `initial-sizing` | none | Printing, filters, motion paths, float shapes and drop caps, which the rules by name leave out. |
 
 ### Where a case runs
 
@@ -1378,6 +1381,31 @@ CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the 
   the outer to the inner corner.
 
 `tests/goldens/flow/borders.html` works them out by hand.
+
+## Masks
+
+An element's box is painted through its mask layers as CSS Masking 1 §7 has them: `mask-image` as a `url()` of a PNG, JPEG or SVG file, a gradient or
+another image that a background takes, with `mask-mode`, `mask-repeat`, `mask-position`, `mask-clip`, `mask-origin`, `mask-size`, `mask-composite`
+and the shorthand `mask`. The Compatibility Standard's `-webkit-mask` and `-webkit-mask-` names are aliases of them, by which `-webkit-mask-composite`
+takes the standard's keywords alone.
+
+- The background, borders, shadows, outline, text and children of a box are one group, which its mask is applied to. It hides nothing from a pointer.
+- An image is fetched with CORS and without credentials for another origin, apart from a background of the same URL. A layer whose image is loading,
+  fails, is not shared by CORS or is no picture is transparent black, so that a box with that layer alone is not seen. `none` alone is no mask; in a
+  list with others, or of several `none`, it is such a layer too.
+- An SVG file is drawn at the size that it has, and stays sharp in a transformed box, where one tile of it shows. Where it repeats, a tile is a
+  picture of at most 4,096 pixels a side. Within a `cross-fade()` an SVG file is no picture.
+- An inline box on several lines has its fragments laid end to end, by the initial `box-decoration-break`, `slice`; its corners are square, as those
+  of its background are. A block that breaks an inline box has the whole mask in its own box.
+- The luminance of a layer is found from its sRGB colors as they are (§7.10.1).
+
+Left out:
+
+| What | Why | What a page sees |
+|---|---|---|
+| The `<mask>` element as a mask's source: `url(#id)`, and a file's `url(file.svg#id)` where `id` is such an element | F11 names images and gradients | `url(#id)` is an image that cannot be displayed, transparent black (§7.1). A file is shown as an `img` shows it, whatever its fragment is |
+| Masks on the elements within an `svg` element, by the property or by the `mask` attribute | F11: masks of an element's box; SVG basic shapes, path, fill and stroke | The property computes, and the shapes are drawn whole |
+| `mask-border` and its longhands, `mask-type` | F11 names neither | They are no properties, and `mask` resets nothing of them |
 
 ## Golden images
 

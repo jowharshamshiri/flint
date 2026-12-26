@@ -35,7 +35,7 @@ A reftest or crashtest, which has no subtests, is excluded by its first `content
 is one of the rules file's `script_apis`: an absent script API that a page merely touches does not decide it.
 
 A rule excludes a case when each pattern it gives matches: `id` the case's id, `type` its type, `reference` the
-URL of one of its references, `source` the text of one of its pages, `linked` a rule (its selector and block) of a
+URL of one of its references, `source` the text of one of its pages, without what `apart` matches there if the rule gives it, `linked` a rule (its selector and block) of a
 style sheet of the snapshot that one of its pages links and that can apply there: the page has every class, id and
 element that one of the rule's selectors names. A rule with `declares` instead excludes a
 case one of whose pages declares a CSS property that the list it names (css-properties.json, the css crate's
@@ -904,7 +904,7 @@ def is_about(property_name, case_id, pages):
 
 def generate(wpt, rules, rules_name, rules_dir):
     sourcefile = load_wpt_manifest_code(wpt)
-    rule_fields = ("id", "type", "reference", "source", "linked")
+    rule_fields = ("id", "type", "reference", "source", "apart", "linked")
     # Every rule in order: ("patterns", patterns, name), ("declares", (known, about_only), name),
     # ("values", (functions, units and keywords by property outside the css crate), name), ("case", case id, name)
     # for a superseded, contradicts_frozen, open_issue or default-font-metrics rule, or ("unmatchable", (case id,
@@ -1043,6 +1043,8 @@ def generate(wpt, rules, rules_name, rules_dir):
             continue
         if not any(k in r for k in rule_fields) or set(r) - set(rule_fields) - {"exclusion"}:
             fail("a rule for %r must give some of %s and nothing else" % (r["exclusion"], ", ".join(rule_fields)))
+        if "apart" in r and "source" not in r:
+            fail("a rule for %r gives apart, which is of its source, without one" % r["exclusion"])
         id_rules.append(("patterns", {k: re.compile(r[k]) for k in rule_fields if k in r}, r["exclusion"]))
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
     script_apis = set(rules.get("script_apis", []))
@@ -1158,8 +1160,10 @@ def generate(wpt, rules, rules_name, rules_dir):
                 continue
             if "reference" in patterns and not any(patterns["reference"].search(path) for path, _ in pages[1:]):
                 continue
-            if "source" in patterns and not any(patterns["source"].search(text) for _, text in pages):
-                continue
+            if "source" in patterns:
+                texts = [patterns["apart"].sub("", text) if "apart" in patterns else text for _, text in pages]
+                if not any(patterns["source"].search(text) for text in texts):
+                    continue
             if "linked" in patterns:
                 if page_linked is None:
                     page_linked = [rule for path, text in pages for rule in linked_rules(wpt, path, text)]

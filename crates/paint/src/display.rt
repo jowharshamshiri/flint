@@ -6,9 +6,11 @@
 //! edges snap to device pixels as browsers snap them; paths and masks are antialiased; a shader gives a fill its color
 //! pixel by pixel.
 
+use layout::decor::Composite;
 use layout::geom::{self, Pixels, Rect};
 use layout::text::GlyphMask;
 use layout::matrix::{Matrix, SUB};
+use crate::color::mul255;
 use crate::shade::{Shader, Stand};
 use crate::shapes::{self, side, SizeError};
 use nest::node::NodeId;
@@ -41,6 +43,11 @@ pub enum Item {
     /// with `opacity` / 255.
     PushLayer { opacity: u8, bounds: Rect, mask: Option<usize> },
     PopLayer,
+    /// What follows, up to the matching `PopVeil`, draws one mask layer of the group just drawn (CSS Masking 1 §7.10), whose own
+    /// clips are popped: its alpha, or its luminance, is combined by `composite` with the mask layers of the group before it, and what
+    /// comes of them all is what the group shows through once it is popped.
+    PushVeil { composite: Composite, luminance: bool },
+    PopVeil,
     /// Maps what follows, up to the matching `PopTransform`, through `matrix` (page coordinates to page
     /// coordinates), after the transforms already pushed.
     PushTransform { matrix: Matrix },
@@ -143,7 +150,7 @@ pub enum RenderError {
     Depth,
     /// A pop has no matching push, or an item names a path or mask the list does not hold.
     Malformed { item: usize },
-    /// The layers alive at once would hold more pixels than a surface may.
+    /// The layers alive at once, but for the one that a mask layer is drawn on, would hold more pixels than a surface may.
     Layers { item: usize },
     /// A surface could not be made.
     Size(SizeError),
@@ -263,6 +270,15 @@ impl DisplayList {
         self.items.push(Item::PopLayer);
     }
 
+    /// Starts a mask layer of the group whose contents are drawn, the bottom one first; `pop_veil` ends it.
+    pub fn push_veil(&mut self, composite: Composite, luminance: bool) {
+        self.items.push(Item::PushVeil { composite, luminance });
+    }
+
+    pub fn pop_veil(&mut self) {
+        self.items.push(Item::PopVeil);
+    }
+
     pub fn push_transform(&mut self, matrix: Matrix) {
         self.items.push(Item::PushTransform { matrix });
     }
@@ -371,6 +387,36 @@ struct Layer {
     clips: usize,
     /// What it shows within, on itself.
     mask: Option<Mask>,
+    /// The coverage of each of its pixels by the mask layers that were drawn for it.
+    covered: Option<Vec<u8>>,
+    /// Of one that is a mask layer itself, how it is combined with those before it, and whether by its luminance.
+    veil: Option<(Composite, bool)>,
+}
+
+/// The mask values of a mask layer that was drawn on `picture` (CSS Masking 1 §7.10.1): its alpha, or its luminance, whose coefficients
+/// apply to its sRGB colors as they are; the colors have been multiplied by the alpha.
+fn values_of(picture: &Picture, luminance: bool) -> Vec<u8> {
+    if !luminance {
+        return shapes::alphas(picture);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(picture.width().saturating_mul(picture.height()));
+    for cell in picture.data().chunks_exact(4) {
+        let of = |at: usize| cell.get(at).map_or(0, |&byte| byte as u32);
+        let sum = (of(0) * 2126 + of(1) * 7152 + of(2) * 722 + 5000) / 10000;
+        out.push(if sum > 255 { 255 } else { sum as u8 });
+    }
+    out
+}
+
+/// The mask value of a mask layer's `source` over `under`, that of the layers below it (CSS Masking 1 §7.8): Porter and Duff's source
+/// over, source out, source in and exclusive or.
+fn composited(composite: Composite, source: u8, under: u8) -> u8 {
+    match composite {
+        Composite::Add => source.saturating_add(mul255(under, 255 - source)),
+        Composite::Subtract => mul255(source, 255 - under),
+        Composite::Intersect => mul255(source, under),
+        Composite::Exclude => mul255(source, 255 - under).saturating_add(mul255(under, 255 - source)),
+    }
 }
 
 /// Renders `list` onto `target`, whose top left shows the page's device pixel `(scroll_x, scroll_y)`.
@@ -394,8 +440,8 @@ pub fn render(list: &DisplayList, target: &mut Picture, scroll_x: i32, scroll_y:
         let item = list.items[index];
         if skip > 0 {
             match item {
-                Item::PushClip { .. } | Item::PushLayer { .. } | Item::PushTransform { .. } => skip = skip.saturating_add(1),
-                Item::PopClip | Item::PopLayer | Item::PopTransform => skip -= 1,
+                Item::PushClip { .. } | Item::PushLayer { .. } | Item::PushVeil { .. } | Item::PushTransform { .. } => skip = skip.saturating_add(1),
+                Item::PopClip | Item::PopLayer | Item::PopVeil | Item::PopTransform => skip -= 1,
                 _ => {}
             }
             index += 1;
@@ -553,7 +599,7 @@ pub fn render(list: &DisplayList, target: &mut Picture, scroll_x: i32, scroll_y:
                         },
                         None => None,
                     };
-                    layers.push(Layer { picture, x: area.x0, y: area.y0, opacity, clips: clips.len(), mask });
+                    layers.push(Layer { picture, x: area.x0, y: area.y0, opacity, clips: clips.len(), mask, covered: None, veil: None });
                 }
             }
             Item::PopLayer => {
@@ -561,14 +607,21 @@ pub fn render(list: &DisplayList, target: &mut Picture, scroll_x: i32, scroll_y:
                     Some(l) => l,
                     None => return Err(RenderError::Malformed { item: index }),
                 };
-                if clips.len() != layer.clips {
+                if clips.len() != layer.clips || layer.veil.is_some() {
                     return Err(RenderError::Malformed { item: index });
                 }
                 clips.pop();
                 layer_pixels = layer_pixels.saturating_sub(layer.picture.width().saturating_mul(layer.picture.height()));
                 let onto = top(target, &mut layers, scroll_x, scroll_y);
                 let (dx, dy) = (layer.x.saturating_sub(onto.x), layer.y.saturating_sub(onto.y));
-                match &layer.mask {
+                let mask = match layer.covered {
+                    Some(values) => match Mask::from_data(0, 0, layer.picture.width(), layer.picture.height(), values) {
+                        Ok(cover) => Some(cover),
+                        Err(_) => return Err(RenderError::Malformed { item: index }),
+                    },
+                    None => layer.mask,
+                };
+                match &mask {
                     // It covers the layer, whose place it takes.
                     Some(cover) => {
                         let all = Paint::picture(&layer.picture, &Map::translate(shapes::pixels(dx), shapes::pixels(dy)), Spread::Pad);
@@ -576,6 +629,41 @@ pub fn render(list: &DisplayList, target: &mut Picture, scroll_x: i32, scroll_y:
                     }
                     None => onto.picture.draw(&layer.picture, dx, dy, layer.opacity, None),
                 }
+            }
+            Item::PushVeil { composite, luminance } => {
+                if clips.len().saturating_add(layers.len()) >= MAX_DEPTH {
+                    return Err(RenderError::Depth);
+                }
+                // It is as large as the group, whose clips are popped, and none is drawn within another: there is one at a time, so that
+                // its pixels need no count.
+                let (x, y, width, height) = match layers.last() {
+                    Some(group) if group.clips == clips.len() && group.mask.is_none() && !layers.iter().any(|layer| layer.veil.is_some()) => {
+                        (group.x, group.y, group.picture.width(), group.picture.height())
+                    }
+                    _ => return Err(RenderError::Malformed { item: index }),
+                };
+                let picture = match shapes::picture(width, height) {
+                    Ok(s) => s,
+                    Err(e) => return Err(RenderError::Size(e)),
+                };
+                clips.push(clip);
+                layers.push(Layer { picture, x, y, opacity: 255, clips: clips.len(), mask: None, covered: None, veil: Some((composite, luminance)) });
+            }
+            Item::PopVeil => {
+                let Some(layer) = layers.pop() else { return Err(RenderError::Malformed { item: index }) };
+                let (Some((composite, luminance)), Some(group)) = (layer.veil, layers.last_mut()) else { return Err(RenderError::Malformed { item: index }) };
+                if clips.len() != layer.clips {
+                    return Err(RenderError::Malformed { item: index });
+                }
+                clips.pop();
+                let mut values = values_of(&layer.picture, luminance);
+                // The bottom one has nothing below it to be combined with.
+                if let Some(below) = &group.covered {
+                    for (value, &under) in values.iter_mut().zip(below.iter()) {
+                        *value = composited(composite, *value, under);
+                    }
+                }
+                group.covered = Some(values);
             }
         }
         index += 1;
