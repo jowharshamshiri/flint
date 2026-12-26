@@ -154,13 +154,13 @@ def matrices(page):
 
 
 def costs(page):
-    # Were each paid as a fill of the whole bitmap, of 4 million pixels, 2,560 of them would be a task's 10 million steps.
+    # Were each paid as a fill of the whole bitmap, of 4 million pixels, 1,360 of them would be a task's 10 million steps.
     page.same("""() => { const e = document.createElement('canvas'); e.width = e.height = 2000; const d = e.getContext('2d'); d.fillStyle = '#f00'; for (let i = 0; i < 20000; i++) { d.beginPath(); d.rect(i % 1900, 5, 10, 10); d.fill(); }
         return at(1000, 10, d); }""", "255,0,0,255", "many small fills of a large canvas are within a task's steps")
-    # Each costs what it could touch, 3,906 steps, though its color shows nothing and so takes no time.
+    # Each costs what it could touch, 7,353 steps, though its color shows nothing. A task of them takes some ten seconds.
     page.run("""() => { window.filled = 0; setTimeout(() => { const e = document.createElement('canvas'); e.width = e.height = 2000; const d = e.getContext('2d'); d.fillStyle = 'transparent';
         for (; window.filled < 100000; window.filled++) d.fillRect(0, 0, 2000, 2000); }); }""")
-    page.same("() => new Promise(done => setTimeout(() => done(window.filled > 2000 && window.filled < 3000), 20))", True, "and fills of all of it without end are stopped")
+    page.same("() => new Promise(done => setTimeout(() => done(window.filled > 1300 && window.filled < 1400), 20))", True, "and fills of all of it without end are stopped")
 
 
 def pictures(page):
@@ -237,7 +237,7 @@ def main():
         server.other, server.font = other, font
         threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as folder:
-        flint = Flint(launcher_of(sys.argv[1]), origins, folder)
+        flint = Flint(launcher_of(sys.argv[1]), origins, folder, 30000)
         flint.ask("navigate", url=origins[0] + "/")
         for part in [state, paths, dashes, text, matrices, costs, pictures, faces]:
             if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
