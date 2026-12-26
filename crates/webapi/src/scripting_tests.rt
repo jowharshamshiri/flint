@@ -1,8 +1,10 @@
 //! The tests of a document's scripts as its page loads, over a network that the tests answer for.
 
-use crate::csp::{self, Delivery, Disposition};
+use crate::tests::policies;
+use muzzle::Disposition;
 use crate::events::{WINDOW_TARGET, fire};
-use crate::fetch::Outcome;
+use crate::fetch::{Failure, Outcome, Response};
+use crate::frames::is_framed_out;
 use crate::interfaces::I_EVENT;
 use crate::net;
 use crate::scripting;
@@ -11,9 +13,9 @@ use copperhead::Headers;
 use js::agent::{Abrupt, Agent, MAX_ACTIVATIONS};
 use js::value::Value;
 use nest::events::Target;
-use policy::origin::Origin;
 use policy::url;
 use std::os::linux;
+use std::rc::Rc;
 use std::string::ToString;
 use std::vec::Vec;
 
@@ -29,16 +31,7 @@ pub fn page(policy: &[u8], markup: &[u8]) -> Agent<Window> {
 #[partial]
 fn page_under(given: &[(&[u8], Disposition)], markup: &[u8]) -> Agent<Window> {
     let Ok(at) = url::parse(b"https://page.test/dir/index.html", None) else { panic!("a URL") };
-    let origin = Origin::of(&at);
-    let mut policies: Vec<csp::Policy> = Vec::new();
-    for &(policy, disposition) in given {
-        let mut units: Vec<u16> = Vec::new();
-        for &byte in policy {
-            units.push(byte as u16);
-        }
-        policies.push(csp::parse(&units, Delivery::Header, disposition));
-    }
-    let Ok(mut agent) = Window::page(at, csp::List { policies, self_origin: origin, integrity: crate::sri::Policy::none() }, true) else { panic!("a page") };
+    let Ok(mut agent) = Window::page(at.clone(), policies(at.origin(), given), true) else { panic!("a page") };
     assert!(holds(&mut agent, b"var log = []; addEventListener('error', e => { log.push('uncaught ' + e.error.name); e.preventDefault(); }); true"));
     let mut headers = Headers::new();
     assert!(headers.append(b"Content-Type", b"text/html").is_ok());
@@ -359,6 +352,112 @@ fn a_meta_element_adds_a_policy_for_what_follows_it() {
         <meta http-equiv=Content-Security-Policy content=\"script-src 'none'\"><script nonce=n>log.push('body')</script>");
     load(&mut a, false);
     assert!(holds(&mut a, b"log.join() === 'before,after,https://page.test/dir/index.html,body'"));
+}
+
+// Content Security Policy §6.3.1.1, HTML §4.2.3: the policies are asked when an element becomes the first `base` with an `href`, or its `href`
+// changes, and not again.
+#[test]
+#[unconfined]
+#[partial]
+fn a_base_that_a_policy_refuses_fires_an_event() {
+    let listen: &[u8] = b"<head><script nonce=n>var told = []; addEventListener('securitypolicyviolation', e => told.push([e.effectiveDirective, e.violatedDirective, e.blockedURI, e.disposition, e.target.nodeName].join()))</script>";
+    let mut markup = listen.to_vec();
+    markup.extend_from_slice(b"<base target=_top><base id=one href=https://else.test/><base id=two href=https://third.test/><script nonce=n>log.push(document.baseURI)</script><img src=a.png><p>p</p>");
+    let mut a = page(b"base-uri 'self'; script-src 'nonce-n'", &markup);
+    load(&mut a, false);
+    assert!(holds(&mut a, b"log.join() === 'https://page.test/dir/index.html' && told.join(' ') === 'base-uri,base-uri,inline,enforce,#document'"));
+    assert!(holds(&mut a, b"told.length = 0; two.href = 'https://fourth.test/'; document.baseURI; one.id = 'one'; true"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 0 && (one.href = 'https://fifth.test/', true)"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 1 && (one.remove(), true)"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 2 && (two.removeAttribute('href'), true)"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 2 && (two.href = '/dir/', document.baseURI === 'https://page.test/dir/')"));
+    run(&mut a);
+    // A `data:` address is refused before any policy is asked.
+    assert!(holds(&mut a, b"told.length === 2 && (two.href = 'data:,x', document.baseURI === 'https://page.test/dir/index.html')"));
+    run(&mut a);
+    // One that script puts first, and one that moves there.
+    assert!(holds(&mut a, b"told.length === 2 && (() => { var made = document.createElement('base'); made.href = 'https://sixth.test/'; document.head.prepend(made); return true; })()"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 3 && (two.href = 'https://seventh.test/', true)"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 3 && (document.head.moveBefore(two, document.head.firstChild), true)"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.length === 4"));
+    let mut markup = listen.to_vec();
+    markup.extend_from_slice(b"<base href=https://else.test/>");
+    let mut a = page_under(&[(b"base-uri 'none'", Disposition::Report)], &markup);
+    load(&mut a, false);
+    assert!(holds(&mut a, b"told.join() === 'base-uri,base-uri,inline,report,#document' && document.baseURI === 'https://else.test/'"));
+}
+
+// Content Security Policy §2.2.2: the policies of enforced headers come before those that are only monitored.
+#[test]
+#[unconfined]
+#[partial]
+fn enforced_headers_are_told_of_before_monitored_ones() {
+    let mut headers = Headers::new();
+    assert!(headers.append(b"Content-Security-Policy-Report-Only", b"script-src-attr 'none'").is_ok());
+    assert!(headers.append(b"Content-Security-Policy", b"img-src *, script-src-attr 'none'").is_ok());
+    let Ok(at) = url::parse(b"https://page.test/", None) else { panic!("a URL") };
+    let mut a = page(b"", b"<p id=p>p</p>");
+    load(&mut a, false);
+    a.host.page.policies = crate::frames::policies_of(&headers, &at);
+    assert!(holds(&mut a, b"var told = []; addEventListener('securitypolicyviolation', e => told.push(e.disposition + ' ' + e.originalPolicy)); p.setAttribute('onclick', 'x'); true"));
+    run(&mut a);
+    assert!(holds(&mut a, b"told.join() === \"enforce script-src-attr 'none',report script-src-attr 'none'\""));
+}
+
+// Content Security Policy §6.4.2.1: the document around a frame is asked by its origin, so a source with a path does not match it.
+#[test]
+#[unconfined]
+#[partial]
+fn a_frames_ancestors_are_asked_by_their_origins() {
+    let a = page(b"", b"");
+    let Ok(at) = url::parse(b"https://page.test/frame", None) else { panic!("a URL") };
+    let is_out = |name: &[u8], value: &[u8]| -> bool {
+        let mut response = Response::error(Failure::Network);
+        assert!(response.headers.append(name, value).is_ok());
+        assert!(response.headers.append(b"X-Frame-Options", b"DENY").is_ok());
+        is_framed_out(&a.host, &response, &at)
+    };
+    assert!(is_out(b"Content-Security-Policy", b"frame-ancestors https://page.test/dir/"));
+    assert!(is_out(b"Content-Security-Policy", b"frame-ancestors 'none'"));
+    // An enforced policy that has the directive has the older header count for nothing.
+    assert!(!is_out(b"Content-Security-Policy", b"frame-ancestors https://page.test"));
+    assert!(!is_out(b"Content-Security-Policy", b"frame-ancestors 'self'"));
+    assert!(is_out(b"Content-Security-Policy", b"img-src *"));
+    assert!(is_out(b"Content-Security-Policy-Report-Only", b"frame-ancestors 'self'"));
+}
+
+// F08: a longer policy than `MAX_META` is not cut short, which would allow more than it says: the document ends there.
+#[test]
+#[unconfined]
+#[partial]
+fn a_meta_elements_policy_that_is_too_long_refuses_the_document() {
+    for (extra, is_refused) in [(0usize, false), (1, true)] {
+        let mut markup = b"<head><meta http-equiv=Content-Security-Policy content=\"img-src *".to_vec();
+        markup.extend_from_slice(&vec![b' '; crate::csp::MAX_META - 9 + extra]);
+        markup.extend_from_slice(b"\"><script>log.push('after')</script>");
+        let mut a = page(b"", &markup);
+        load(&mut a, false);
+        assert!(a.host.page.scripting.refused().is_some() == is_refused);
+        assert!(holds(&mut a, if is_refused { b"log.length === 0" } else { b"log.join() === 'after'" }));
+    }
+}
+
+// Each fetch that is open keeps the page's policies, and all keep the same.
+#[test]
+#[unconfined]
+#[partial]
+fn open_fetches_share_the_pages_policies() {
+    let mut a = page(b"img-src 'self'", b"<body><img src=/1.png><img src=/2.png><img src=/3.png>");
+    run(&mut a);
+    assert!(a.host.page.net.take_exchanges().len() == 3);
+    assert!(Rc::strong_count(&a.host.page.policies.csp) == 4);
 }
 
 // F08: a policy of a `meta` element's that is not enforced ends the document there, by the parser, by document.write and by script.

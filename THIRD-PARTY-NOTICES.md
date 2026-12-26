@@ -208,6 +208,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `kink` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) |
 | `slither` | can | Apache-2.0 |
 | `forktongue` | can | Apache-2.0, with a table made from Unicode's data file (Unicode-3.0) |
+| `muzzle` | can | Apache-2.0 |
 | `diamondback` | can | Apache-2.0, with a table made from the Unicode Character Database (Unicode-3.0) |
 | `vertebra` | can | Apache-2.0 |
 | `canister` | can | Apache-2.0 |

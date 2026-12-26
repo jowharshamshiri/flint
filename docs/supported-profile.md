@@ -11,7 +11,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | UTF-8 | Any other encoding: `UNSUPPORTED` |
 | HTTP/1.1 and HTTP/2, TLS 1.2 and later, gzip | WebSocket, HTTP/3, proxies |
 | Redirects, cookies with SameSite and the Public Suffix List, CORS, mixed-content blocking, `upgrade-insecure-requests`, a page's refresh by a `meta` element or the `Refresh` header | Third-party cookies |
-| Content Security Policy for scripts, connections, images, styles, fonts, `base` and forms; Subresource Integrity | Any other policy that would affect execution, from a header or a `meta` element: `UNSUPPORTED`, and in a frame a blank document |
+| Content Security Policy for scripts, connections, images, styles, fonts, `base` and forms; Subresource Integrity | Any other policy that would affect execution, from a header or a `meta` element, and one of a `meta` element that is longer than 64 KiB: `UNSUPPORTED`, and in a frame a blank document |
 | Frames of the page's own origin | Frames of another origin, which stay blank |
 | A response with 204 or 205, which leaves the page or the frame as it is | Downloads (`Content-Disposition: attachment`): `UNSUPPORTED`, and the page stays |
 

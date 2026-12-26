@@ -8,7 +8,8 @@
 
 use crate::body::utf8_decode;
 use crate::cors::Credentials;
-use crate::csp::{self, Delivery, Disposition, Inline};
+use crate::csp;
+use muzzle::Inline;
 use crate::dynamic;
 use crate::encoding::{self, Declared};
 use crate::events::fire;
@@ -750,27 +751,30 @@ fn trimmed(text: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The CSP checks' view of a `script` or `style` element. The white space around a nonce is not of it.
-pub fn csp_element(agent: &Agent<Window>, element: NodeId, parser_inserted: bool) -> Result<csp::Element, Exception> {
-    let nonce = match agent.host.nodes.dom.nonce(element)? {
-        Some(given) => Some(trimmed(&given)),
-        None => None,
-    };
+/// The nonce of a `script` or `style` element that its policies and its requests are asked with: none for one whose nonce may not count
+/// (Content Security Policy §6.7.3.1). The white space around it is not of it.
+pub fn usable_nonce(agent: &Agent<Window>, element: NodeId) -> Result<Option<String>, Exception> {
+    let Some(given) = agent.host.nodes.dom.nonce(element)? else { return Ok(None) };
+    let nonce = units::string(&trimmed(&given));
     let data = agent.host.nodes.dom.element(element)?;
-    let mut attributes: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
-    for given in &data.attributes {
-        attributes.push((given.local.clone(), given.value.clone()));
+    let mut texts: Vec<(String, String)> = Vec::new();
+    if data.is_script() {
+        for given in &data.attributes {
+            texts.push((units::string(&given.local), units::string(&given.value)));
+        }
     }
-    let nonceable = csp::is_nonceable(nonce.is_some(), data.is_script(), data.duplicate_attribute, &attributes);
-    Ok(csp::Element { nonce, nonceable, parser_inserted })
+    let mut attributes: Vec<(&str, &str)> = Vec::new();
+    for (name, value) in &texts {
+        attributes.push((name, value));
+    }
+    Ok(muzzle::usable_nonce(Some(&nonce), &attributes, data.duplicate_attribute).map(|it| it.to_owned()))
 }
 
-/// The nonce that a script element's requests carry: none for one that is not nonceable, whose nonce allows nothing (Content Security
-/// Policy §6.7.3.1).
-fn usable_nonce(view: &csp::Element) -> Vec<u16> {
-    match &view.nonce {
-        Some(nonce) if view.nonceable => nonce.clone(),
-        _ => Vec::new(),
+/// The same as a request of flint's carries it: empty for none.
+fn nonce_units(nonce: &Option<String>) -> Vec<u16> {
+    match nonce {
+        Some(nonce) => units::units(nonce.as_bytes()),
+        None => Vec::new(),
     }
 }
 
@@ -826,15 +830,16 @@ pub fn prepare(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Compl
     if classic && done!(agent, attribute(agent, element, b"nomodule")).is_some() {
         return Ok(());
     }
-    let view = done!(agent, csp_element(agent, element, read.state.parser_inserted));
+    let nonce = done!(agent, usable_nonce(agent, element));
     // The text of an element of the parser's is where the parser read it, and that of one that script made at its beginning.
     let (line, column) = agent.host.page.scripting.place.take().unwrap_or((1, 1));
     let inline = Written { url: agent.host.page.url.clone(), line, column, muted: false };
     let mut blocked = false;
     if read.src.is_none() {
-        let verdict = csp::should_block_inline(&agent.host.page.policies, &view, Inline::Script, &read.source);
-        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Script), Resource::Inline, &read.source, Some(element), Some(inline.first()));
-        blocked = verdict.blocked;
+        let what = Inline::Script { nonce: nonce.as_deref(), parser_inserted: read.state.parser_inserted };
+        let verdict = csp::check_inline(&agent.host.page.policies, what, &read.source);
+        agent.host.note(verdict.violations(), Resource::Inline, Some(element), Some(inline.first()));
+        blocked = verdict.is_blocked();
     }
     if blocked {
         agent.host.log_error(b"The page's Content Security Policy blocks an inline script");
@@ -869,7 +874,7 @@ pub fn prepare(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Compl
         base: base.clone(),
         // What it imports is fetched as a module's imports are, whatever kind it is itself (HTML §8.1.4.1).
         credentials: script::module_credentials(setting),
-        nonce: usable_nonce(&view),
+        nonce: nonce_units(&nonce),
         parser_inserted: read.state.parser_inserted,
         referrer_policy: done!(agent, referrer_policy(&agent.host.nodes.dom, element)),
         written: inline.clone(),
@@ -912,7 +917,7 @@ pub fn prepare(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Compl
     }
     wait(agent, number, pending);
     crate::resources::block_rendering(agent, element, false)?;
-    let request = done!(agent, request_of(agent, element, target, &view));
+    let request = done!(agent, request_of(agent, element, target, &nonce, read.state.parser_inserted));
     net::begin(agent, request, Goal::Script { number })
 }
 
@@ -941,7 +946,7 @@ fn forget_parser(agent: &mut Agent<Window>, element: NodeId, state: ScriptState)
 }
 
 /// The request of a classic script (§8.1.4.2).
-fn request_of(agent: &Agent<Window>, element: NodeId, target: Url, view: &csp::Element) -> Result<Request, Exception> {
+fn request_of(agent: &Agent<Window>, element: NodeId, target: Url, nonce: &Option<String>, parser_inserted: bool) -> Result<Request, Exception> {
     let setting = script::cors_setting(attribute(agent, element, b"crossorigin")?.as_deref());
     let mut request = Request::new(target, agent.host.page.origin.clone());
     let (mode, credentials) = script::classic_request(setting);
@@ -950,9 +955,9 @@ fn request_of(agent: &Agent<Window>, element: NodeId, target: Url, view: &csp::E
     request.destination = Destination::Script;
     request.referrer = Referrer::Url(agent.host.page.source().clone());
     request.integrity = attribute(agent, element, b"integrity")?.unwrap_or(Vec::new());
-    request.nonce = usable_nonce(view);
+    request.nonce = nonce_units(nonce);
     request.referrer_policy = referrer_policy(&agent.host.nodes.dom, element)?;
-    request.parser_inserted = view.parser_inserted;
+    request.parser_inserted = parser_inserted;
     Ok(request)
 }
 
@@ -965,11 +970,11 @@ pub fn loaded(agent: &mut Agent<Window>, number: u64, response: &Response, budge
         None => return Ok(()),
     };
     let setting = script::cors_setting(done!(agent, attribute(agent, element, b"crossorigin")).as_deref());
-    let view = done!(agent, csp_element(agent, element, false));
+    let nonce = done!(agent, usable_nonce(agent, element));
     let options = Origins {
         base: agent.host.page.url.clone(),
         credentials: script::module_credentials(setting),
-        nonce: usable_nonce(&view),
+        nonce: nonce_units(&nonce),
         parser_inserted: false,
         referrer_policy: done!(agent, referrer_policy(&agent.host.nodes.dom, element)),
         written: Written::file(agent.host.page.url.clone(), false),
@@ -1253,11 +1258,10 @@ pub fn meta_pragma(agent: &mut Agent<Window>, element: NodeId) -> Completion<()>
     }
     let Some(content) = done!(agent, attribute(agent, element, b"content")) else { return Ok(()) };
     if in_head && content.len() > 0 {
-        let policy = csp::parse(&content, Delivery::Meta, Disposition::Enforce);
-        if csp::unimplemented(&policy).is_some() {
+        let is_taken = agent.host.page.policies.add_meta(&units::string(&content));
+        if !is_taken || csp::unimplemented(&agent.host.page.policies).is_some() {
             return forbid(agent);
         }
-        agent.host.page.policies.policies.push(policy);
     }
     Ok(())
 }
@@ -1266,12 +1270,7 @@ pub fn meta_pragma(agent: &mut Agent<Window>, element: NodeId) -> Completion<()>
 /// markup shows none, and script reads it of the element alone.
 #[unconfined]
 pub fn hide_nonce(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
-    let mut by_header = false;
-    for policy in &agent.host.page.policies.policies {
-        if policy.delivery == Delivery::Header {
-            by_header = true;
-        }
-    }
+    let by_header = agent.host.page.policies.csp.has_header_policy();
     let known = match agent.host.nodes.dom.node(element) {
         Ok(node) => node.is_element() && node.document == agent.host.page.document,
         Err(_) => false,

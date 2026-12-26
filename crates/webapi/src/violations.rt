@@ -2,7 +2,6 @@
 //! and a task of its own fires each `securitypolicyviolation` event. Reports to a URL (`report-uri`, `report-to`) are not
 //! sent: the page's host sees the same events' data in no other way (F08).
 
-use crate::csp::{Disposition, Policy, Violation};
 use crate::events::fire;
 use crate::interfaces::*;
 use crate::sources::{self, Shown};
@@ -11,17 +10,15 @@ use crate::window::Window;
 use js::agent::{Agent, Completion};
 use js::place::Place;
 use js::value::{Value, from_u32};
+use muzzle::{Csp, Disposition, Violation};
 use nest::events::Target;
 use nest::node::NodeId;
-use policy::referrer;
 use slither::Url;
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// The most violations that wait to be reported; a page that makes more loses the later ones.
 const MAX_WAITING: usize = 1000;
-
-/// The code units of a sample (§2.4.1).
-const SAMPLE: usize = 40;
 
 /// What was blocked, as `blockedURI` says it.
 #[derive(Clone, Drop)]
@@ -34,11 +31,10 @@ pub enum Resource {
 /// A violation to report.
 #[derive(Clone, Drop)]
 pub struct Noted {
-    directive: Vec<u8>,
-    policy: Vec<u8>,
-    enforced: bool,
+    /// Its policy is one of `policies`, by its number.
+    found: Violation,
+    policies: Rc<Csp>,
     resource: Resource,
-    sample: Vec<u16>,
     element: Option<NodeId>,
     /// Where the script was that did it.
     place: Option<Shown>,
@@ -46,69 +42,35 @@ pub struct Noted {
     unread: Option<Place>,
 }
 
-/// A URL as a report shows it (§5.4).
-fn stripped(url: &Url) -> Vec<u8> {
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return url.scheme().as_bytes().to_vec();
-    }
-    referrer::without_credentials(url).without_fragment().into_bytes()
-}
-
-/// Whether the directive that decided `effective` asks for a sample.
-fn wants_sample(policy: &Policy, effective: &[u8]) -> bool {
-    let general: &[u8] = if effective.starts_with(b"style") { b"style-src" } else { b"script-src" };
-    for name in [effective, general, b"default-src"] {
-        if let Some(directive) = policy.directive(name) {
-            for value in &directive.value {
-                if value.eq_ignore_ascii_case(b"'report-sample'") {
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-    false
+fn report_bytes(url: &Url) -> Vec<u8> {
+    muzzle::report_url(url).into_bytes()
 }
 
 impl Window {
-    /// Notes what a check of the page's policies found. `effective` is the effective directive, `source` what an inline
-    /// or eval check read, `element` where the event fires, or the document, and `place` where the script was that did it.
-    pub fn note(&mut self, found: &[Violation], effective: &[u8], resource: Resource, source: &[u16], element: Option<NodeId>, place: Option<Shown>) {
+    /// Notes what a check of the page's policies found: `element` is where the event fires, or the document, and `place` where the script was
+    /// that did it.
+    pub fn note(&mut self, found: &[Violation], resource: Resource, element: Option<NodeId>, place: Option<Shown>) {
+        let policies = self.page.policies.csp.clone();
+        self.note_of(&policies, found, resource, element, place);
+    }
+}
+
+impl Window {
+    /// The same for a check of `policies`, those that the document had when it was asked for: a fetch's, or a form's submission's.
+    pub fn note_of(&mut self, policies: &Rc<Csp>, found: &[Violation], resource: Resource, element: Option<NodeId>, place: Option<Shown>) {
         let page = &mut *self.page;
         for violation in found {
-            let Some(policy) = page.policies.policies.get(violation.policy) else { continue };
             if page.violations.len() >= MAX_WAITING {
                 return;
             }
-            // What a navigation's own directive says is found beside what its fetch's says.
-            let effective = if violation.directive == b"form-action" { b"form-action".as_slice() } else { effective };
-            let mut sample: Vec<u16> = Vec::new();
-            if wants_sample(policy, effective) {
-                for &unit in source.iter().take(SAMPLE) {
-                    sample.push(unit);
-                }
-            }
-            let mut directive: Vec<u8> = Vec::new();
-            directive.extend_from_slice(effective);
-            page.violations.push(Noted {
-                directive,
-                policy: policy.serialize(),
-                enforced: policy.disposition == Disposition::Enforce,
-                resource: resource.clone(),
-                sample,
-                element,
-                place: place.clone(),
-                unread: None,
-            });
+            page.violations.push(Noted { found: violation.clone(), policies: policies.clone(), resource: resource.clone(), element, place: place.clone(), unread: None });
         }
     }
-}
 
-impl Window {
     /// Notes what the check of a string that script at `place` would compile found.
-    pub fn note_eval(&mut self, found: &[Violation], source: &[u8], place: Option<Place>) {
+    pub fn note_eval(&mut self, found: &[Violation], place: Option<Place>) {
         let before = self.page.violations.len();
-        self.note(found, b"script-src", Resource::Eval, &units::units(source), None, None);
+        self.note(found, Resource::Eval, None, None);
         for noted in self.page.violations.iter_mut().skip(before) {
             noted.unread = place;
         }
@@ -138,11 +100,11 @@ fn kept(agent: &mut Agent<Window>, bytes: &[u8]) -> Completion<Value> {
 
 #[unconfined]
 fn report(agent: &mut Agent<Window>, noted: &Noted, budget: u32) -> Completion<()> {
-    let page = stripped(&agent.host.page.url);
+    let page = report_bytes(&agent.host.page.url);
     let blocked = match &noted.resource {
         Resource::Inline => b"inline".to_vec(),
         Resource::Eval => b"eval".to_vec(),
-        Resource::Url(url) => stripped(url),
+        Resource::Url(url) => report_bytes(url),
     };
     let referrer = agent.host.page.referrer.clone();
     let place = match noted.unread {
@@ -150,11 +112,15 @@ fn report(agent: &mut Agent<Window>, noted: &Noted, budget: u32) -> Completion<(
         None => noted.place.clone(),
     };
     let (file, line, column) = match &place {
-        Some(place) => (stripped(&place.file), place.line, place.column),
+        Some(place) => (report_bytes(&place.file), place.line, place.column),
         None => (Vec::new(), 0, 0),
     };
-    let directive = kept(agent, &noted.directive)?;
-    let sample = agent.string(&noted.sample)?;
+    let policy = match noted.policies.policies().get(noted.found.policy()) {
+        Some(policy) => policy.to_string(),
+        None => return Err(js::agent::Abrupt::Defect),
+    };
+    let directive = kept(agent, noted.found.effective_directive().as_bytes())?;
+    let sample = agent.string(&units::units(noted.found.sample().as_bytes()))?;
     agent.roots.push(sample);
     let values = [
         (SECURITY_POLICY_VIOLATION_EVENT_DOCUMENT_URI, kept(agent, &page)?),
@@ -162,12 +128,12 @@ fn report(agent: &mut Agent<Window>, noted: &Noted, budget: u32) -> Completion<(
         (SECURITY_POLICY_VIOLATION_EVENT_BLOCKED_URI, kept(agent, &blocked)?),
         (SECURITY_POLICY_VIOLATION_EVENT_EFFECTIVE_DIRECTIVE, directive),
         (SECURITY_POLICY_VIOLATION_EVENT_VIOLATED_DIRECTIVE, directive),
-        (SECURITY_POLICY_VIOLATION_EVENT_ORIGINAL_POLICY, kept(agent, &noted.policy)?),
+        (SECURITY_POLICY_VIOLATION_EVENT_ORIGINAL_POLICY, kept(agent, policy.as_bytes())?),
         (SECURITY_POLICY_VIOLATION_EVENT_SOURCE_FILE, kept(agent, &file)?),
         (SECURITY_POLICY_VIOLATION_EVENT_LINE_NUMBER, Value::Number(from_u32(line))),
         (SECURITY_POLICY_VIOLATION_EVENT_COLUMN_NUMBER, Value::Number(from_u32(column))),
         (SECURITY_POLICY_VIOLATION_EVENT_SAMPLE, sample),
-        (SECURITY_POLICY_VIOLATION_EVENT_DISPOSITION, kept(agent, if noted.enforced { b"enforce" } else { b"report" })?),
+        (SECURITY_POLICY_VIOLATION_EVENT_DISPOSITION, kept(agent, if noted.found.disposition() == Disposition::Enforce { b"enforce" } else { b"report" })?),
         (SECURITY_POLICY_VIOLATION_EVENT_STATUS_CODE, Value::Number(from_u32(agent.host.page.status as u32))),
     ];
     let document = agent.host.page.document;

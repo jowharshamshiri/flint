@@ -11,7 +11,8 @@
 
 use crate::cors::Credentials;
 use crate::crossing;
-use crate::csp::{self, Delivery, Disposition, Inline};
+use crate::csp;
+use muzzle::{Csp, Disposition, Inline};
 use crate::events::{self, fire};
 use crate::fetch::{Mode, Referrer, Request, Response};
 use crate::headers::{self, extract_mime_type};
@@ -43,6 +44,7 @@ use policy::referrer::Policy;
 use policy::url;
 use slither::{Url, percent};
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::vec::Vec;
 use transport::exchange::{Header, header_list};
 use transport::route;
@@ -812,12 +814,10 @@ fn go(agent: &mut Agent<Window>, number: u64, place: Place, budget: u32) -> Comp
     if wanted.url.scheme() == "javascript" {
         // The script runs as the frame's own document, later, if the policies of the one that asks let it.
         let source = wanted.url.to_string().into_bytes().get(11..).unwrap_or(b"").to_vec();
-        let written = units::units(&wanted.url.to_string().into_bytes());
-        let view = csp::Element { nonce: None, nonceable: false, parser_inserted: false };
-        let verdict = csp::should_block_inline(&agent.host.page.policies, &view, Inline::Navigation, &written);
+        let verdict = agent.host.page.policies.csp.check_inline(Inline::JavascriptUrl, &wanted.url.to_string());
         let asking = if wanted.by_element { Some(element) } else { None };
-        agent.host.note(&verdict.violations, csp::effective_inline_directive(Inline::Navigation), Resource::Inline, &written, asking, None);
-        if verdict.blocked {
+        agent.host.note(verdict.violations(), Resource::Inline, asking, None);
+        if verdict.is_blocked() {
             return Ok(());
         }
         frame_busy(&mut agent.host, number, wanted.by_element);
@@ -1041,7 +1041,7 @@ fn refused(agent: &Agent<Window>, url: &Url) -> Completion<Made> {
         url: url.clone(),
         source: url.clone(),
         about_base: None,
-        policies: csp::List { policies: Vec::new(), self_origin: origin.clone(), integrity: crate::sri::Policy::none() },
+        policies: csp::List::none(None),
         origin,
         owner: None,
         referrer: Vec::new(),
@@ -1077,23 +1077,19 @@ pub fn block(agent: &mut Agent<Window>) -> Completion<()> {
 
 /// The policies that a response's headers give its document (Content Security Policy §2.2.2): each header's value is a list.
 pub fn policies_of(headers: &Headers, url: &Url) -> csp::List {
-    let mut out: Vec<csp::Policy> = Vec::new();
-    for (name, value) in headers.iter() {
-        let disposition = if name.eq_ignore_ascii_case(b"content-security-policy") {
-            Disposition::Enforce
-        } else if name.eq_ignore_ascii_case(b"content-security-policy-report-only") {
-            Disposition::Report
-        } else {
-            continue;
-        };
-        for one in value.split(|&byte| byte == b',') {
-            let units: Vec<u16> = one.iter().map(|&byte| byte as u16).collect();
-            out.push(csp::parse(&units, Delivery::Header, disposition));
+    let mut csp = Csp::new(url.origin());
+    // The enforced ones come first (§2.2.2).
+    for (wanted, disposition) in
+        [(b"content-security-policy".as_slice(), Disposition::Enforce), (b"content-security-policy-report-only".as_slice(), Disposition::Report)]
+    {
+        for (name, value) in headers.iter() {
+            if name.eq_ignore_ascii_case(wanted) {
+                csp.add_header(value, disposition);
+            }
         }
     }
-    out.retain(|policy| policy.directives.len() > 0);
     let integrity = headers::get(headers, b"Integrity-Policy").unwrap_or(Vec::new());
-    csp::List { policies: out, self_origin: Origin::of(url), integrity: crate::sri::Policy::of_header(&integrity) }
+    csp::List { csp: Rc::new(csp), integrity: crate::sri::Policy::of_header(&integrity) }
 }
 
 /// Whether the response with these headers is shown from its head on, its body coming in pieces.
@@ -1161,10 +1157,10 @@ fn arrive_at(agent: &mut Agent<Window>, number: u64, navigation: u64, response: 
             let origin = Origin::of(url);
             let local = url.scheme() == "blob";
             let policies = if local { agent.host.page.policies.clone() } else { policies_of(&response.headers, url) };
-            if !origin.same(&agent.host.page.origin) || is_framed_out(&agent.host, parent, response, url) {
+            if !origin.same(&agent.host.page.origin) || is_framed_out(&agent.host, response, url) {
                 agent.host.log_error(b"A frame's document is blocked");
                 refused(agent, url)?
-            } else if csp::is_unsupported(&policies) {
+            } else if csp::unimplemented(&policies).is_some() {
                 agent.host.log_error(UNENFORCED);
                 refused(agent, url)?
             } else {
@@ -1199,21 +1195,12 @@ fn arrive_at(agent: &mut Agent<Window>, number: u64, navigation: u64, response: 
 
 /// Whether a response says that it is not to be shown in the documents around it (Content Security Policy §6.4.2, HTML §7.4.5
 /// "X-Frame-Options"): those are of its own origin all.
-fn is_framed_out(host: &Window, _parent: u32, response: &Response, url: &Url) -> bool {
+pub fn is_framed_out(host: &Window, response: &Response, url: &Url) -> bool {
     let policies = policies_of(&response.headers, url);
-    let mut asked = false;
-    for policy in &policies.policies {
-        if policy.disposition != Disposition::Enforce {
-            continue;
-        }
-        if let Some(directive) = policy.directive(b"frame-ancestors") {
-            asked = true;
-            if !csp::url_matches(host.page.source(), &directive.value, &policies.self_origin, 0) {
-                return true;
-            }
-        }
+    if policies.csp.check_ancestors(&[host.page.origin.tuple().cloned()]).is_blocked() {
+        return true;
     }
-    if asked {
+    if policies.csp.enforces("frame-ancestors") {
         return false;
     }
     match headers::get(&response.headers, b"X-Frame-Options") {
@@ -1496,6 +1483,7 @@ fn describe(local: &mut Local, made: &Made) {
     local.owner = made.owner.unwrap_or(local.realm);
     local.belong(made.origin.clone(), made.source.clone(), made.about_base.clone());
     local.policies = made.policies.clone();
+    local.base = None;
     local.referrer = made.referrer.clone();
     local.referrer_policy = made.referrer_policy;
     local.status = made.status;
