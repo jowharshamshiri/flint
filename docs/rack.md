@@ -21,8 +21,7 @@ After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, an
 
 ## Give rack another crate
 
-A crate can move once all that it uses, for its tests too, is Rattle's library, a published can or another member. It may use
-nothing that only [flint's own Rattle](toolchain.md#the-forks-changes) has. For the crate NAME in `crates/FOLDER`:
+A crate can move once all that it uses, for its tests too, is Rattle's library, a published can or another member. For the crate NAME in `crates/FOLDER`:
 
 1. Write `crates/FOLDER/rack.toml`, as `crates/js/bytecode` has it. NAME stays the crate's name in code.
 2. Take what its `BUILD.bazel` says to the crate's README, and delete the file.

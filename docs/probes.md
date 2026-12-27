@@ -37,8 +37,8 @@ KERNEL=both scripts/recheck.sh crates/supervisor crates/worker    # the programs
 ```
 
 It needs the installed toolchain, takes antt from the toolchain's own Bazel build, builds `antt-core` with Cargo the
-first time, and writes under `FLINT_CACHE/recheck`: each program's executable, its log, its claims folder and the recheck's
-work. With `--from BIN` it reads the proofs of another build of the same sources, and proves nothing itself.
+first time, and writes under `FLINT_CACHE/recheck`: each program's executable, its log, the recheck's
+work, and a copy of Rattle's sources with flint's claims in it, since a recheck reads them there. With `--from BIN` it reads the proofs of another build of the same sources, and proves nothing itself.
 
 A program's claim for the recheck is `tests/recheck/NAME.antt`, the same as its `Guarantee.antt`; `NAME.same` names the proof of
 it, and `NAME.crates` the crates whose specs the claim cites. The claims of the supervisor and the worker are small: no undefined behaviour, no

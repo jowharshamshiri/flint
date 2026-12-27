@@ -9,8 +9,9 @@
 #
 # KERNEL=both has AnTT's proved kernel check them too, as a release needs. JOBS caps the threads.
 #
-# It writes under $FLINT_CACHE/recheck: NAME, the executable; NAME.log, what the recheck said; and NAME.work, its own files. Once the
-# supervisor or the worker is there, `runtime` is flint's runtime with the rechecked ones in place of the proved ones.
+# It writes under $FLINT_CACHE/recheck: NAME, the executable; NAME.log, what the recheck said; NAME.work, its own files; and rattle, the
+# copy of Rattle's sources that it runs in. Once the supervisor or the worker is there, `runtime` is flint's runtime with the rechecked ones in
+# place of the proved ones.
 set -euo pipefail
 shopt -s inherit_errexit
 source "$(dirname "$0")/lib.sh"
@@ -32,10 +33,25 @@ built=$(bazel_in "$RATTLE/rattle" cquery --output=files @antt_src//:antt 2> /dev
 [ "$(wc -l <<< "$built")" = 1 ] && [ -x "$root/$built" ] || fail "Bazel's @antt_src//:antt is not one executable: $built"
 export ANTT=$root/$built
 
+# AnTT's proved kernel, by Cargo. QuickRust chooses the build folder, so Cargo's messages say where the executable is.
+ANTT_CORE=$(env -C "$RATTLE/antt" cargo build --release --locked --package antt-core --message-format=json-render-diagnostics |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "antt-core" and .executable != null) | .executable')
+[ -x "$ANTT_CORE" ] || fail "Cargo built no executable named antt-core: $ANTT_CORE"
+export ANTT_CORE
+
 own=$(bazel_in "$FLINT_ROOT" info bazel-bin)
 bin=${from:-$own}
 out=$FLINT_CACHE/recheck claims=$FLINT_ROOT/tests/recheck
 mkdir -p "$out"
+
+# Rattle's recheck reads a claim and the crates' specs below its own tree, and writes there. So it runs in a copy of the pinned commit,
+# where `flint` is this checkout, and the submodule stays as it is.
+tree=$out/rattle
+rm -rf "$tree"
+mkdir "$tree"
+git -C "$RATTLE" archive HEAD | tar -x -C "$tree"
+ln -s "$FLINT_ROOT" "$tree/rattle/flint"
+recheck=$tree/rattle/bootstrap/recheck
 
 for program; do
   program=${program%/} name=$(basename "$program")
@@ -47,11 +63,9 @@ for program; do
     bazel_in "$FLINT_ROOT" build "//$program"
   fi
 
-  # The claim, with its crates' folders as this checkout has them.
-  rm -rf "$out/$name.claims"
-  mkdir -p "$out/$name.claims"
-  cp "$claims/$name".{antt,same} "$out/$name.claims"
-  sed "s|\$RATTLE|$RATTLE/rattle|; t; s| | $FLINT_ROOT/|" "$claims/$name.crates" > "$out/$name.claims/$name.crates"
+  # The claim, with its crates' folders as the copy has them.
+  cp "$claims/$name".{antt,same} "$recheck/claims"
+  sed 's|\$RATTLE/||; t; s| | flint/|' "$claims/$name.crates" > "$recheck/claims/$name.crates"
 
   # Each crate's checked files, after those of the crates below it; the program's verdict is the last.
   bazel_in "$FLINT_ROOT" build "//tests/recheck:$name"
@@ -73,8 +87,8 @@ for program; do
 
   echo "== $name: checking it again with antt, and compiling its proved MIR"
   rm -rf "$out/$name.work"
-  CLAIMS=$out/$name.claims WORK=$out/$name.work JOBS=${JOBS:-4} \
-    "$RATTLE/rattle/bootstrap/recheck/recheck.sh" "$name" "$out/$name" "${caches[@]}" 2>&1 | tee "$out/$name.log"
+  WORK=$out/$name.work JOBS=${JOBS:-4} \
+    "$recheck/recheck.sh" "$name" "$out/$name" "${caches[@]}" 2>&1 | tee "$out/$name.log"
 
   echo "== $name: running the rechecked executable"
   case $program in
