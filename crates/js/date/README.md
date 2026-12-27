@@ -38,3 +38,6 @@ range's ends, the ends of the `i64`s, leap years and centuries, negative years a
 as 12, 13, 144, -1 and ±2^64, fractional and infinite arguments, Test262's evaluation-order cases), each format
 against the examples of the clauses and of Test262, and parsing of every accepted form, of each produced form, and
 of rejected ones; each was shown to fail on a bug planted in the code it covers.
+
+Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
+([docs/rack.md](../../../docs/rack.md)).
