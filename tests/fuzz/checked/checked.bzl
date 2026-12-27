@@ -108,7 +108,6 @@ def plain_js(name, lines):
         lines = lines,
         deps = ["//crates/js/%s:js_%s" % (part, part) for part in [
             "bigint",
-            "bytecode",
             "compiler",
             "date",
             "math",
@@ -116,6 +115,7 @@ def plain_js(name, lines):
             "string",
         ]] + [
             "@diamondback//:diamondback",
+            "@js_bytecode//:js_bytecode",
             "@mathcan//:mathcan",
             "@strike//:strike",
         ],

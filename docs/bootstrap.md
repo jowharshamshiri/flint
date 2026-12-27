@@ -8,14 +8,15 @@ once per checkout; every later build uses that compiler.
 ## Before you start
 
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
+[rack](https://rattlerack.com/install) 0.172 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
 and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
 test children) are built with `deps.lock`'s C toolchain, `c-toolchain`, which the run acquires with the other locked
 files. CMake builds libjpeg-turbo's static library, so the host needs `cmake` as it needs `make`.
 
-It needs the network only while it acquires the files of `deps.lock`. Everything it acquires and builds outside the
-checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`; point it at a disk with room. Several checkouts may share it.
+It needs the network only while it acquires the files of `deps.lock`, and the Rattle toolchain and cans of `rack.lock`. Everything it acquires and builds outside the
+checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`, but for rack's, which it keeps in folders of its own; point it at a disk with room. Several checkouts may share it.
 
 ## Run it
 
@@ -39,7 +40,7 @@ systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=2G -- scripts/boots
 The log, under `FLINT_CACHE/logs`, records each phase: the host, the validated `deps.lock`, the toolchain's commit
 and tree, the acquired files, the Rust toolchain's versions, the compiler's SHA-256 and commit, the toolchain's
 checks (`echo hello | bazel run //tests/programs/cat` and `//tests/runner/stack:stack_test`), the refusal of an
-unrecorded dependency, the files that checkouts share, the check of the third-party notices, the build of flint's crates, the compatibility probes (docs/probes.md), and the run's wall
+unrecorded dependency, the files that checkouts share, the crates that rack builds, the check of the third-party notices, the build of flint's crates, the compatibility probes (docs/probes.md), and the run's wall
 time, the peak anon memory of each phase (its processes' own memory, sampled every 5 s in the run's cgroup), the
 cgroup's peak with page cache, and disk.
 
@@ -58,8 +59,11 @@ A second run installs the compiler again from `FLINT_CACHE`, and repeats every o
 5. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
    `toolchain/rattle/rattle/build/rattle`, and fails unless its SHA-256 is the recorded one and it was built from
    the `rattle` entry's commit.
-6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/shared_files_test.sh`, `tests/deps/cans_test.sh`, `tests/notices/notices_test.sh`, flint's crates and its probes,
+6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/shared_files_test.sh` and `tests/deps/cans_test.sh`,
    with every download blocked.
+7. Has `rack fetch` install and check the Rattle toolchain and the cans that `rack.lock` names, and runs
+   `tests/deps/members_test.sh`.
+8. Runs `tests/notices/notices_test.sh`, flint's crates and its probes, with every download blocked.
 
 ## What it removes
 

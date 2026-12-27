@@ -12,13 +12,11 @@ input and output, one JSON object a line.
 - A session loads only the origins that its configuration allows, and keeps cookies and storage in memory unless the
   application exports them.
 
-Flint is a rattle can: a package for Rattle, described by its [`rack.toml`](rack.toml). Rack, the build tool for rattle
-cans, does not build Flint yet: the build is the one under [Build](#build).
-
 ## Build
 
 `scripts/bootstrap.sh` sets up the pinned toolchain and acquires every input by its SHA-256. It needs the tools that
-[docs/bootstrap.md](docs/bootstrap.md) lists. Then:
+[docs/bootstrap.md](docs/bootstrap.md) lists, [rack](https://rattlerack.com/install) among them, which builds the crates that
+[`rack-workspace.toml`](rack-workspace.toml) lists ([docs/rack.md](docs/rack.md)). Then:
 
 ```sh
 git clone --recurse-submodules <this repository>
@@ -58,6 +56,7 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |
 | [docs/bootstrap.md](docs/bootstrap.md), [docs/toolchain.md](docs/toolchain.md) | Setting up the toolchain, and changing it |
 | [docs/cans.md](docs/cans.md) | Using a rattle can, a published Rattle library, in one of Flint's crates |
+| [docs/rack.md](docs/rack.md) | Working on the crates that rack builds, and giving it another |
 | [docs/fuzzing.md](docs/fuzzing.md) | Running the fuzz targets, and what they check and cannot see |
 | [docs/release.md](docs/release.md) | Making, signing and verifying a release |
 | [docs/workloads.md](docs/workloads.md) | How time and memory are measured, and what is measured |

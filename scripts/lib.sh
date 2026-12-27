@@ -28,6 +28,18 @@ need() {
   done
 }
 
+# The oldest rack that builds the members of rack-workspace.toml (docs/rack.md).
+RACK=0.172
+
+# need_rack: fails if rack is not installed, or is older than RACK.
+need_rack() {
+  local version
+  command -v rack > /dev/null || fail "rack is not installed, and builds flint's crates: https://rattlerack.com/install"
+  version=$(rack --version | sed -En 's/^rack ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+  [ -n "$version" ] || fail "rack --version does not say a version"
+  [ "$(printf '%s\n' "$RACK" "$version" | sort -V | sed -n 1p)" = "$RACK" ] || fail "rack is $version, and flint needs $RACK or newer: rack self update"
+}
+
 # lock QUERY...: runs jq on deps.lock.
 lock() {
   jq -er "$@" "$DEPS_LOCK"

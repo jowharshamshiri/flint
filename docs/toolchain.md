@@ -4,6 +4,9 @@ flint's Rattle toolchain is the fork github.com/rattlerack/rattle, pinned as the
 `toolchain/rattle` (docs/specification.md §3 D10, §16). Its branch `flint` is upstream's commit 3237c149 with flint's
 changes on top. A capability that Rattle lacks is added there, never worked around in flint or by switching language.
 
+The crates that rack builds are also proved with the toolchain that their `rack.toml` names, which rack installs
+([rack.md](rack.md)). It has none of the fork's changes, so these crates use none.
+
 ## Rules
 
 - Every change to Rattle is a commit on the fork's branch `flint`, pushed there. The fork's `main` stays upstream's.
