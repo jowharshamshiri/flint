@@ -168,29 +168,30 @@ acquire_snapshot() {
 # same archives, unpacked: MODULE.bazel overrides each can's module with its folder in CANS, and so names no version.
 
 RACK_LOCK=$FLINT_ROOT/rack.lock
-# Where `rack fetch` puts the archives, each named by its SHA-256.
-RACK_ARCHIVES=${XDG_CACHE_HOME:-$HOME/.cache}/rattlerack/cas/sha256
+# The Bazel registry that `rack fetch` writes, whose source.json of each can says where rack has its archive.
+RACK_REGISTRY=$FLINT_ROOT/.rack/registry
 # The unpacked cans, each in a folder named by its archive's SHA-256. As in FILE_STORE, checkouts share them and nothing is removed.
 CAN_STORE=$FLINT_CACHE/cans
 # This checkout's links to them, by name.
 CANS=$FLINT_ROOT/.flint/cans
 
-# rack.lock's cans, a line each: NAME<TAB>SHA256.
+# rack.lock's cans, a line each: NAME<TAB>SHA256<TAB>VERSION.
 locked_cans() {
-  jq -r '.cans[] | "\(.name)\t\(.archiveSha256)"' "$RACK_LOCK" || fail "rack.lock does not list its cans"
+  jq -r '.cans[] | "\(.name)\t\(.archiveSha256)\t\(.version)"' "$RACK_LOCK" || fail "rack.lock does not list its cans"
 }
 
 # link_cans: unpacks the archive of each can of rack.lock into CAN_STORE, unless it is there, and makes CANS anew.
 link_cans() {
-  local cans name sha256 archive part
+  local cans name sha256 version source archive part
   cans=$(locked_cans) || exit 1
   rm -rf "$CANS"
   mkdir -p "$CANS" "$CAN_STORE"
-  while IFS=$'\t' read -r name sha256; do
+  while IFS=$'\t' read -r name sha256 version; do
     [ -n "$name" ] || continue
     if [ ! -d "$CAN_STORE/$sha256" ]; then
-      archive=$RACK_ARCHIVES/$sha256
-      [ -f "$archive" ] || fail "rack has no archive of the can $name, $archive: run rack fetch"
+      source=$RACK_REGISTRY/modules/can.$name/$version/source.json
+      archive=$(jq -er '.url | select(startswith("file:///")) | ltrimstr("file://")' "$source") && [ -f "$archive" ] ||
+        fail "$source names no archive of the can $name $version: run rack fetch"
       echo "$sha256  $archive" | sha256sum --check --status || fail "the archive of the can $name does not have rack.lock's SHA-256: $archive"
       part=$(mktemp -d "$CAN_STORE/part.XXXXXX")
       tar -xzf "$archive" -C "$part" --strip-components=1 --no-same-owner || { rm -rf "$part"; fail "could not unpack the can $name from $archive"; }
@@ -205,9 +206,9 @@ link_cans() {
 
 # check_cans: fails unless rack.lock alone says each of its cans' versions, and CANS has those.
 check_cans() {
-  local cans name sha256
+  local cans name sha256 _
   cans=$(locked_cans) || exit 1
-  while IFS=$'\t' read -r name sha256; do
+  while IFS=$'\t' read -r name sha256 _; do
     [ -n "$name" ] || continue
     ! lock --arg name "$name" '.entries[] | select(.name == $name)' > /dev/null ||
       fail "deps.lock lists the can $name, whose version rack.lock says: take it out of deps.lock"

@@ -3,7 +3,7 @@
 #
 #   tests/deps/rack_cans_test.sh
 #
-# Two scratch checkouts, `one` and `two`, share a FLINT_CACHE and the folder of rack's archives. Each locks a can `shared` in a version of
+# Two scratch checkouts, `one` and `two`, share a FLINT_CACHE and rack's archives, which the registry that `rack fetch` writes in each names. Each locks a can `shared` in a version of
 # its own, and `one` a can `own`. It builds nothing and downloads nothing.
 
 set -euo pipefail
@@ -12,8 +12,8 @@ need jq sha256sum tar
 
 scratch=$(mktemp -d)
 trap 'chmod -R u+w "$scratch"; rm -rf "$scratch"' EXIT
-export FLINT_CACHE=$scratch/cache XDG_CACHE_HOME=$scratch/xdg
-archives=$XDG_CACHE_HOME/rattlerack/cas/sha256
+export FLINT_CACHE=$scratch/cache
+archives=$scratch/archives
 mkdir -p "$archives"
 
 # archive NAME VERSION: puts the archive of a can into rack's folder, and prints its SHA-256.
@@ -27,12 +27,19 @@ archive() {
   echo "$sha256"
 }
 
-# locks CHECKOUT NAME=SHA256...: gives the checkout a rack.lock of these cans, and a deps.lock of none.
+# locks CHECKOUT NAME=VERSION=SHA256...: gives the checkout a rack.lock and rack's registry of these cans, and a deps.lock of none.
 locks() {
+  local can name version sha256
   mkdir -p "$scratch/$1/scripts"
   cp "$FLINT_ROOT/scripts/lib.sh" "$scratch/$1/scripts/"
-  jq -n '{cans: [$ARGS.positional[] | split("=") | {name: .[0], archiveSha256: .[1]}]}' --args "${@:2}" > "$scratch/$1/rack.lock"
+  jq -n '{cans: [$ARGS.positional[] | split("=") | {name: .[0], version: .[1], archiveSha256: .[2]}]}' --args "${@:2}" > "$scratch/$1/rack.lock"
   echo '{"entries": [{"name": "zlib", "kind": "library"}]}' > "$scratch/$1/deps.lock"
+  rm -rf "$scratch/$1/.rack"
+  for can in "${@:2}"; do
+    IFS='=' read -r name version sha256 <<< "$can"
+    mkdir -p "$scratch/$1/.rack/registry/modules/can.$name/$version"
+    jq -n --arg url "file://$archives/$sha256" '{type: "archive", url: $url}' > "$scratch/$1/.rack/registry/modules/can.$name/$version/source.json"
+  done
 }
 
 # in_checkout CHECKOUT FUNCTION: runs a function of the checkout's lib.sh.
@@ -58,8 +65,8 @@ refused() {
 old=$(archive shared 0.1.0) new=$(archive shared 0.2.0) own=$(archive own 0.1.0)
 
 echo "two checkouts that share a cache, each with its own version of a can"
-locks one "shared=$old" "own=$own"
-locks two "shared=$new"
+locks one "shared=0.1.0=$old" "own=0.1.0=$own"
+locks two "shared=0.2.0=$new"
 in_checkout one link_cans
 in_checkout two link_cans
 gives one shared "shared 0.1.0"
@@ -68,7 +75,7 @@ gives two shared "shared 0.2.0"
 [ ! -e "$scratch/two/.flint/cans/own" ] || fail "two has a can that its rack.lock does not name"
 
 echo "links that are not rack.lock's"
-locks one "shared=$new" "own=$own"
+locks one "shared=0.2.0=$new" "own=0.1.0=$own"
 refused "cans/shared is not the can shared of rack\.lock \($new\)" one check_cans
 in_checkout one link_cans
 gives one shared "shared 0.2.0"
@@ -85,11 +92,13 @@ refused "deps\.lock lists the can own, whose version rack\.lock says" one check_
 echo "archives that are not what rack.lock says"
 none=$(printf '0%.0s' {1..64})
 cp "$archives/$own" "$archives/$none"
-locks two "own=$none"
+locks two "own=0.1.0=$none"
 refused "the archive of the can own does not have rack\.lock's SHA-256" two link_cans
 [ ! -e "$FLINT_CACHE/cans/$none" ] && [ -z "$(find "$FLINT_CACHE/cans" -name 'part.*')" ] || fail "a can with another SHA-256 was unpacked"
 rm "$archives/$none"
-refused "rack has no archive of the can own" two link_cans
+refused "own/0\.1\.0/source\.json names no archive of the can own 0\.1\.0: run rack fetch" two link_cans
+rm -r "$scratch/two/.rack"
+refused "own/0\.1\.0/source\.json names no archive of the can own 0\.1\.0: run rack fetch" two link_cans
 
 echo "a checkout without a rack.lock"
 rm "$scratch/two/rack.lock"
