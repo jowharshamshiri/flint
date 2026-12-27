@@ -26,7 +26,8 @@ nothing that only [flint's own Rattle](toolchain.md#the-forks-changes) has. For 
 
 1. Write `crates/FOLDER/rack.toml`, as `crates/js/bytecode` has it. NAME stays the crate's name in code.
 2. Take what its `BUILD.bazel` says to the crate's README, and delete the file.
-3. Add the folder to `rack-workspace.toml` and to the ignored folders of `REPO.bazel`, and run `rack lock`.
+3. Add the folder to `rack-workspace.toml` and to the ignored folders of `REPO.bazel`, and run `rack lock`. A can that is new in
+   `rack.lock` moves there from `deps.lock` ([cans.md](cans.md)).
 4. In `MODULE.bazel`, name the crate beside the others:
 
    ```python

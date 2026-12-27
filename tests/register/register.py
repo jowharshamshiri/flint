@@ -212,7 +212,7 @@ def allowances(text, file):
 
 
 def name_of(facts):
-    """What the register calls a crate: its package, or `@NAME` for one that deps.lock pins, as a BUILD file does."""
+    """What the register calls a crate: its package, or `@NAME` for one of another repository, a pinned can or a crate that rack builds, as a BUILD file does."""
     return f"@{facts['name']}" if facts["repository"] else facts["package"]
 
 

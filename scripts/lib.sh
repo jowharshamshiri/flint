@@ -164,6 +164,58 @@ acquire_snapshot() {
   mv "$part" "$target"
 }
 
+# ---- The cans of rack.lock, for flint's Bazel (docs/cans.md). rack resolves, fetches and checks them for its own builds. Bazel takes the
+# same archives, unpacked: MODULE.bazel overrides each can's module with its folder in CANS, and so names no version.
+
+RACK_LOCK=$FLINT_ROOT/rack.lock
+# Where `rack fetch` puts the archives, each named by its SHA-256.
+RACK_ARCHIVES=${XDG_CACHE_HOME:-$HOME/.cache}/rattlerack/cas/sha256
+# The unpacked cans, each in a folder named by its archive's SHA-256. As in FILE_STORE, checkouts share them and nothing is removed.
+CAN_STORE=$FLINT_CACHE/cans
+# This checkout's links to them, by name.
+CANS=$FLINT_ROOT/.flint/cans
+
+# rack.lock's cans, a line each: NAME<TAB>SHA256.
+locked_cans() {
+  jq -r '.cans[] | "\(.name)\t\(.archiveSha256)"' "$RACK_LOCK" || fail "rack.lock does not list its cans"
+}
+
+# link_cans: unpacks the archive of each can of rack.lock into CAN_STORE, unless it is there, and makes CANS anew.
+link_cans() {
+  local cans name sha256 archive part
+  cans=$(locked_cans) || exit 1
+  rm -rf "$CANS"
+  mkdir -p "$CANS" "$CAN_STORE"
+  while IFS=$'\t' read -r name sha256; do
+    [ -n "$name" ] || continue
+    if [ ! -d "$CAN_STORE/$sha256" ]; then
+      archive=$RACK_ARCHIVES/$sha256
+      [ -f "$archive" ] || fail "rack has no archive of the can $name, $archive: run rack fetch"
+      echo "$sha256  $archive" | sha256sum --check --status || fail "the archive of the can $name does not have rack.lock's SHA-256: $archive"
+      part=$(mktemp -d "$CAN_STORE/part.XXXXXX")
+      tar -xzf "$archive" -C "$part" --strip-components=1 --no-same-owner || { rm -rf "$part"; fail "could not unpack the can $name from $archive"; }
+      find "$part" -type f -exec chmod a-w {} +
+      # Another checkout may have put it there meanwhile.
+      mv -T "$part" "$CAN_STORE/$sha256" 2> /dev/null || { rm -rf "$part"; [ -d "$CAN_STORE/$sha256" ] || fail "could not write $CAN_STORE/$sha256"; }
+    fi
+    ln -s "$CAN_STORE/$sha256" "$CANS/$name"
+  done <<< "$cans"
+  check_cans
+}
+
+# check_cans: fails unless rack.lock alone says each of its cans' versions, and CANS has those.
+check_cans() {
+  local cans name sha256
+  cans=$(locked_cans) || exit 1
+  while IFS=$'\t' read -r name sha256; do
+    [ -n "$name" ] || continue
+    ! lock --arg name "$name" '.entries[] | select(.name == $name)' > /dev/null ||
+      fail "deps.lock lists the can $name, whose version rack.lock says: take it out of deps.lock"
+    [ -d "$CANS/$name" ] && [ "$(readlink "$CANS/$name")" = "$CAN_STORE/$sha256" ] ||
+      fail "$CANS/$name is not the can $name of rack.lock ($sha256): run scripts/bootstrap.sh"
+  done <<< "$cans"
+}
+
 # Whether the git on PATH is 2.42 or later, which git archive --mtime needs.
 git_is_recent() {
   local major minor
@@ -255,9 +307,10 @@ write_machine_bazelrc() {
 }
 
 # The pinned Bazelisk, in folder FOLDER: it runs the Bazel of that folder's .bazelversion, which it fetches from
-# Bazel's releases and refuses unless it has deps.lock's SHA-256 for it.
+# Bazel's releases and refuses unless it has deps.lock's SHA-256 for it. In FLINT_ROOT, it checks rack.lock's cans first.
 bazel_in() {
   local folder=$1 sum
+  [ "$folder" != "$FLINT_ROOT" ] || check_cans
   sum=$(lock '.entries[] | select(.name == "bazel") | .sha256')
   env -C "$folder" BAZELISK_BASE_URL=https://github.com/bazelbuild/bazel/releases/download BAZELISK_VERIFY_SHA256="$sum" \
     "$TOOLS/bazel" "${@:2}"

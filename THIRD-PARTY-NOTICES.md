@@ -118,8 +118,8 @@ The source form of what a program built from this file has of the list is this f
 
 ## Downloaded inputs
 
-A build of Flint downloads the inputs below, each from the address and at the version that `deps.lock` records. This
-repository holds none of them. A package that carries one, or a program that has one built in, has to carry its
+A build of Flint downloads the inputs below, each from the address and at the version that `deps.lock` records, or
+from the registry of cans at the version that `rack.lock` does. This repository holds none of them. A package that carries one, or a program that has one built in, has to carry its
 licence too: the libraries are linked into Flint's native programs, `c-toolchain`'s glibc and GCC runtime with them, and
 the fonts and `ca-bundle` are files of the runtime. The rest build or test Flint, or are what the tables above are made from.
 

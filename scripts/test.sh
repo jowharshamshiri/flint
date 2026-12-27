@@ -27,6 +27,7 @@ run "the third-party notices" "$FLINT_ROOT/tests/notices/notices_test.sh"
 run "an unrecorded dependency is refused" "$FLINT_ROOT/tests/deps/unrecorded_test.sh"
 run "checkouts that share a cache keep each other's files" "$FLINT_ROOT/tests/deps/shared_files_test.sh"
 run "a rattle can that is not what deps.lock says is refused" "$FLINT_ROOT/tests/deps/cans_test.sh"
+run "a can of rack.lock that is not what flint's Bazel has is refused" "$FLINT_ROOT/tests/deps/rack_cans_test.sh"
 run "the members of rack's workspace" "$FLINT_ROOT/tests/deps/members_test.sh"
 run "the tests of the crates that rack builds" env -C "$FLINT_ROOT" rack test --all
 asked=$(bazel_in "$FLINT_ROOT" query --output=label 'attr(tags, "\bmanual\b", tests(//...))')

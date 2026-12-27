@@ -50,20 +50,18 @@ A second run installs the compiler again from `FLINT_CACHE`, and repeats every o
 
 1. Validates `deps.lock`, and that the submodule, `MODULE.bazel` and `deps.lock` name the same commit of
    `toolchain/rattle`, whose tracked files are unchanged.
-2. Acquires every file of `deps.lock` into `FLINT_CACHE/repository`, checked by SHA-256. A Git snapshot is fetched by its
+2. Has `rack fetch` install and check the Rattle toolchain and the cans that `rack.lock` names, unpacks the cans in `FLINT_CACHE/cans`
+   and links them in `.flint/cans` for flint's Bazel ([cans.md](cans.md)).
+3. Acquires every file of `deps.lock` into `FLINT_CACHE/repository`, checked by SHA-256. A Git snapshot is fetched by its
    commit, checked by its tree, and written with `git archive`. Then it makes the checkout's own repository cache, which is what
    its builds read ("What it removes").
-3. Installs the pinned Bazelisk, which fetches the Bazel of `.bazelversion` and checks it by its SHA-256.
-4. Has QuickRust install the Rust toolchain of AnTT's `rust-toolchain.toml`, checks its versions against `deps.lock`,
+4. Installs the pinned Bazelisk, which fetches the Bazel of `.bazelversion` and checks it by its SHA-256.
+5. Has QuickRust install the Rust toolchain of AnTT's `rust-toolchain.toml`, checks its versions against `deps.lock`,
    and fetches AnTT's locked crates; Cargo then works offline.
-5. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
+6. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
    `toolchain/rattle/rattle/build/rattle`, and fails unless its SHA-256 is the recorded one and it was built from
    the `rattle` entry's commit.
-6. Runs the toolchain's checks, `tests/deps/unrecorded_test.sh`, `tests/deps/shared_files_test.sh` and `tests/deps/cans_test.sh`,
-   with every download blocked.
-7. Has `rack fetch` install and check the Rattle toolchain and the cans that `rack.lock` names, and runs
-   `tests/deps/members_test.sh`.
-8. Runs `tests/notices/notices_test.sh`, flint's crates and its probes, with every download blocked.
+7. Runs the toolchain's checks, the tests in `tests/deps`, `tests/notices/notices_test.sh`, flint's crates and its probes, with every download blocked.
 
 ## What it removes
 

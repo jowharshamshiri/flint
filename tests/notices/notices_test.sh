@@ -9,7 +9,8 @@
 #   - every listed file exists, and its head says "Derived from SOURCE (LICENCE): TEXT." for each source that lists it,
 #     but for unchanged copies; and every file that says so is listed under that source;
 #   - every licence text that the document names is in licenses/, and every text there is named;
-#   - the downloaded inputs are deps.lock's entries but those of origin toolchain, with their kinds and licences.
+#   - the downloaded inputs are deps.lock's entries but those of origin toolchain, with their kinds and licences, and the cans of
+#     rack.lock, each with the licence of its rack.toml, after which a row may say more.
 
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/lib.sh"
@@ -74,8 +75,21 @@ comm -13 "$scratch/texts" "$scratch/texts.here" | sed 's/$/: a licence text that
 
 lock -r '.entries[] | select(.origin != "toolchain") | "| `\(.name)` | \(.kind) | \(.license) |"' | sort > "$scratch/locked"
 awk '/^## / { on = $0 == "## Downloaded inputs" } on && /^\| `/' "$notices" | sort > "$scratch/inputs"
-comm -23 "$scratch/locked" "$scratch/inputs" | sed 's/^/deps.lock has an input that the notices do not: /' >> "$problems"
-comm -13 "$scratch/locked" "$scratch/inputs" | sed 's/^/the notices have an input that deps.lock does not: /' >> "$problems"
+cans=$(locked_cans)
+check_cans
+while IFS=$'\t' read -r name _; do
+  [ -n "$name" ] || continue
+  licence=$(sed -En 's/^license = "([^"]+)"$/\1/p' "$CANS/$name/rack.toml")
+  row="| \`$name\` | can | $licence"
+  echo "$row |" >> "$scratch/locked"
+  # What a row says after the licence, as that a part is another's, is left out of the comparison.
+  awk -v row="$row" 'index($0, row ", ") == 1 { $0 = row " |" } { print }' "$scratch/inputs" > "$scratch/inputs.short"
+  mv "$scratch/inputs.short" "$scratch/inputs"
+done <<< "$cans"
+sort -o "$scratch/locked" "$scratch/locked"
+sort -o "$scratch/inputs" "$scratch/inputs"
+comm -23 "$scratch/locked" "$scratch/inputs" | sed 's/^/deps.lock or rack.lock has an input that the notices do not: /' >> "$problems"
+comm -13 "$scratch/locked" "$scratch/inputs" | sed 's/^/the notices have an input that neither deps.lock nor rack.lock has: /' >> "$problems"
 
 if [ -s "$problems" ]; then
   cat "$problems" >&2

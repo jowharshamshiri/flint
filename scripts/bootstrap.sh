@@ -46,7 +46,7 @@ phase() {
 stop_run() {
   [ -z "$sampler" ] || kill "$sampler" 2> /dev/null || true
   [ ! -x "$TOOLS/bazel" ] || for folder in "$FLINT_ROOT" "$RATTLE/rattle"; do
-    [ ! -f "$folder/MODULE.bazel" ] || bazel_in "$folder" shutdown 2> /dev/null || true
+    [ ! -f "$folder/MODULE.bazel" ] || (bazel_in "$folder" shutdown) 2> /dev/null || true
   done
 }
 trap stop_run EXIT
@@ -89,6 +89,10 @@ git -C "$FLINT_ROOT" submodule update --init toolchain/rattle
 [ -z "$(git -C "$RATTLE" status --porcelain --untracked-files=no)" ] ||
   fail "toolchain/rattle has changes to its tracked files; a change to Rattle is a commit on the fork, pinned here"
 echo "toolchain/rattle at $commit, tree $tree, unchanged"
+
+phase "rack.lock's toolchain and cans"
+env -C "$FLINT_ROOT" rack fetch
+link_cans
 
 phase "acquiring deps.lock's files"
 acquire_all
@@ -150,8 +154,10 @@ phase "checkouts that share a cache keep each other's files"
 phase "flint's build refuses a rattle can that is not what deps.lock says"
 "$FLINT_ROOT/tests/deps/cans_test.sh"
 
+phase "a can of rack.lock that is not what flint's Bazel has is refused"
+"$FLINT_ROOT/tests/deps/rack_cans_test.sh"
+
 phase "the crates that rack builds"
-env -C "$FLINT_ROOT" rack fetch
 "$FLINT_ROOT/tests/deps/members_test.sh"
 
 phase "the third-party notices list every derived file"

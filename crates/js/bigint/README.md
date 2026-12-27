@@ -34,3 +34,6 @@ The crate is `#![total]` and builds
 [proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the conversions at their edges (2^53, the largest
 and smallest doubles, halfway cases, the size limit), and the formatting of values whose shortest form and exact form
 differ, in radix 10 and others.
+
+Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
+([docs/rack.md](../../../docs/rack.md)).

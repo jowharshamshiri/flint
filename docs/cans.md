@@ -1,11 +1,33 @@
 # Using a rattle can
 
 A rattle can is a Rattle library in a repository of its own, listed in the index github.com/rattlerack/cans. flint pins each
-one it uses by its commit in `deps.lock`, and builds it from source with flint's own Rattle, proofs included.
+one it uses, and builds it from source with flint's own Rattle, proofs included. One file says a can's version:
 
-## Add a can
+- `rack.lock`, if a [crate that rack builds](rack.md) uses it, or another can does that such a crate uses;
+- `deps.lock`, by its commit, if not.
 
-This adds the can NAME to one of flint's crates.
+## Add a can to a crate that rack builds
+
+1. In the crate's folder, run `rack add NAME@VERSION`, then `rack lock`.
+2. For each can that is new in `rack.lock`: if `deps.lock` has it, take its entry out there, and its name out of
+   `use_repo(locked, ...)` in `MODULE.bazel`. Then add to `MODULE.bazel`, beside the others:
+
+   ```python
+   bazel_dep(name = "can.NAME", repo_name = "NAME")
+   local_path_override(
+       module_name = "can.NAME",
+       path = ".flint/cans/NAME",
+   )
+   ```
+
+3. Give it a row in `THIRD-PARTY-NOTICES.md`, as below.
+4. Run `scripts/bootstrap.sh`, which links the can's folder. flint's other crates take the can as `@NAME//:NAME` too.
+
+For another version, run `rack update NAME@VERSION` in the crate's folder, and `scripts/bootstrap.sh`.
+
+## Add a can to another crate
+
+This adds the can NAME, which `rack.lock` does not have, to one of flint's crates that Bazel alone builds.
 
 1. Read the version and the commit from `cans/NAME.toml` in the index. Each can that NAME needs, under `[dependencies]` in
    its `rack.toml`, gets steps 2 to 4 as well.
@@ -51,13 +73,18 @@ This adds the can NAME to one of flint's crates.
 If the crate proves limits of itself, as flint's do in `specs/Allows.antt`, the can has to state its own in a file of that name.
 Without it, each call to the can leaves a goal `...-effects : DoesNoOther (...)` that nothing proves. The can's author adds the file.
 
-## Move to another version
+## Move a can of deps.lock to another version
 
 Change `version`, `released`, `sha256`, `commit` and `tree` in the entry, and run `scripts/bootstrap.sh`. The build refuses a can
 whose `rack.toml` has another name or version than its entry; `tests/deps/cans_test.sh` shows what is refused.
 
 ## What a build takes from a can
 
-`bazel/locked.bzl` makes the Bazel repository `@NAME` from the snapshot. It holds what rack puts in a can: `src/`, `specs/`,
+Of a can of `deps.lock`, `bazel/locked.bzl` makes the Bazel repository `@NAME` from the snapshot. It holds what rack puts in a can: `src/`, `specs/`,
 `proofs/`, `lemmas/`, `rack.toml`, `BUILD.bazel`, `README.md`, `LICENSE` and `NOTICE`. The `BUILD.bazel` is the can's own, unchanged: its
-`@rattle` is the toolchain that flint pins, and its `@OTHER` the can that `deps.lock` pins under that name.
+`@rattle` is the toolchain that flint pins, and its `@OTHER` the can that `deps.lock` or
+`rack.lock` pins under that name.
+
+A can of `rack.lock` is the archive that rack fetched for its own builds. `scripts/bootstrap.sh` checks it against `rack.lock`'s
+SHA-256, unpacks it in `FLINT_CACHE/cans`, and links it at `.flint/cans/NAME`. Each of flint's scripts that starts Bazel, `scripts/bazel` among them, refuses to if
+a link is not that of `rack.lock`, or if `deps.lock` has the can too; `tests/deps/rack_cans_test.sh` shows what is refused.
