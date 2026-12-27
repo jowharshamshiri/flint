@@ -21,3 +21,6 @@ through exactly as ECMA-262 requires; a NaN result may be any NaN pattern, and t
 The crate is `#![total]` and builds
 [proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the special values of each clause,
 exact powers, and known powers within one ulp.
+
+Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
+([docs/rack.md](../../../docs/rack.md)).

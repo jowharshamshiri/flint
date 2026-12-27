@@ -110,12 +110,12 @@ def plain_js(name, lines):
             "bigint",
             "compiler",
             "date",
-            "math",
             "number",
             "string",
         ]] + [
             "@diamondback//:diamondback",
             "@js_bytecode//:js_bytecode",
+            "@js_math//:js_math",
             "@mathcan//:mathcan",
             "@strike//:strike",
         ],
