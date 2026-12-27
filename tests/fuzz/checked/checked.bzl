@@ -118,5 +118,5 @@ def plain_js(name, lines):
             "@mathcan//:mathcan",
             "@strike//:strike",
         ],
-        test_deps = ["//tests/support/random"],
+        test_deps = ["@random//:random"],
     )
