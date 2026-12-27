@@ -31,3 +31,6 @@ The crate is `#![total]` and builds
 expansions such as ß and İ, Final_Sigma in and out of context), each normalization form on composed, decomposed,
 reordered and Hangul text and on Unicode's NormalizationTest cases that Test262 uses, lone surrogates, and
 canonical equivalence in `locale_compare`, and the letters whose uppercase is new in Unicode 18.0.0; each was shown to fail on a bug planted in the code it covers.
+
+Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
+([docs/rack.md](../../../docs/rack.md)).
