@@ -461,7 +461,7 @@ text is the same parser's, given its text as markup that stands for it.
 **A limit stops the parse** with one of hatch's errors: `TooManyNodes`, `TooDeep`, `TooManyAttributes`, `TooMuchCopying` or `TooMuchPatching`
 ([api-reference.md](api-reference.md#limits) has their values). `webapi`'s `nodes::unread` ends the page then, with a line in the console for each.
 
-Tests: `//crates/html:html_test` (T01's ordering, document.write, fragments, markup that script sets, inputs made to be slow, and XML files), hatch's own,
+Tests: `rack test` in `crates/html` (T01's ordering, document.write, fragments, markup that script sets, inputs made to be slow, and XML files), hatch's own,
 which its repository runs, not flint's build, and `//tests/html5lib:html5lib_test`, which runs the frozen manifest's data-only html5lib tree-construction
 cases as WPT's `resources/test.js` compares them (docs/conformance.md).
 
