@@ -405,7 +405,7 @@ mean, and where requests may connect.
 | `base64` | `decode` (canonical, padded), `push`: the internal protocol's base64, by the can basilisk ([cans.md](cans.md)) |
 | `cache` | `Cache {new(limit, generation), begin, lookup -> Lookup, store, freshen, invalidate, bytes}`, `Lookup {Miss, Fresh, Stale}` (a stale entry with its validators, if any, and its response, which force-cache and only-if-cached may serve), `http_date`: the bounded memory cache of one page (D13), keyed by generation, origin and URL. RFC 9111's rules and the store within a byte limit are the can larder's; the cache adds a Date to a response without one, and keeps out a response whose Pragma says no-cache. When `freshen` gives `Miss`, the request has to be sent again without conditions |
 
-Tests: `//crates/transport:transport_test`; the helper itself, `//tests/network:helper_test`.
+Tests: the crate's own (`rack test`); the helper itself, `//tests/network:helper_test`.
 
 ## The `session` crate
 
