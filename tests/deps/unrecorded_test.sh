@@ -65,7 +65,7 @@ copy
 used=$(scratch_bazel info output_base)
 [ "$(realpath -m "$used")" = "$(realpath -m "$output_base")" ] ||
   fail "Bazel's output base is $used, not $output_base below the scratch folder: this test goes on with no other"
-scratch_bazel build --nobuild //crates/wire
+scratch_bazel build --nobuild @wire//:wire
 
 echo "an http_archive that deps.lock does not record"
 copy
@@ -109,5 +109,5 @@ scratch_bazel build --nobuild --repository_cache="$FILE_STORE" @other//file
 echo "a bazel_dep that the locked module graph lacks"
 copy
 echo 'bazel_dep(name = "rules_go", version = "0.59.0")' >> "$workspace/MODULE.bazel"
-refused "$locked" build --nobuild //crates/wire
+refused "$locked" build --nobuild @wire//:wire
 refused "$unrecorded" mod deps --lockfile_mode=update

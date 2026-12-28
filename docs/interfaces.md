@@ -360,7 +360,7 @@ over a limit, and a glyph that a font's tables name and the font lacks is .notde
 | `frame` | `header`, `body_length`, `frame`, `Frames`, `MAX_BODY` |
 | `ipc` | `parse(&[u8]) -> Result<Frame, Violation>`; `Frame {kind, id, generation, payload(), member(name)}`; `Channel {request, cancel, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
 
-Its `#[test]` functions run with `scripts/bazel test //crates/wire:wire_test`; the process tests are in
+Its `#[test]` functions run with `rack test` in its folder ([rack.md](rack.md)); the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
 cases, the lifecycle's signals, and isolation).
 

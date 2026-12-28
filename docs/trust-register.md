@@ -26,7 +26,7 @@ crates state what some of their functions compute:
 
 | Crate | What its contracts state |
 |---|---|
-| `crates/wire` | `src/frame.rt`: a frame's 4-byte header is its length in big-endian order, and reading one gives that length, or nothing for 0 or over 16 MiB |
+| `@wire` (`crates/wire`) | `src/frame.rt`: a frame's 4-byte header is its length in big-endian order, and reading one gives that length, or nothing for 0 or over 16 MiB |
 | `@js_string` (`crates/js/string`) | `src/utf16.rt`: `is_well_formed` and `to_well_formed` give what `specs/Lib.antt` defines from ECMA-262 §6.1.4.2 and §22.1.3.32 |
 | `crates/font` | `src/linebreak.rt`: there is one line-break opportunity for each character, and none before the first |
 
@@ -88,7 +88,7 @@ gets no verdict, so what ships rests on none.
 
 | Where | Kind | Reason |
 |---|---|---|
-| `crates/wire`: `pipe` | `#[unconfined]`, `clock_gettime`, `poll`, `preadv2`, `pwritev2` | It is where a process waits for another: it reads and writes a pipe without waiting, and polls it by a deadline, so each call returns (the entry on what Linux answers at once) |
+| `@wire`: `pipe` | `#[unconfined]`, `clock_gettime`, `poll`, `preadv2`, `pwritev2` | It is where a process waits for another: it reads and writes a pipe without waiting, and polls it by a deadline, so each call returns (the entry on what Linux answers at once) |
 | `crates/font`: `helper` | `#[unconfined]`, `clock_gettime`, `poll`, `preadv2`, `pwritev2` | It asks the codec helper over `wire`'s `pipe`, with a deadline for each job ("The codec helper") |
 | `crates/webapi`: `line` | `#[unconfined]`, `clock_gettime`, `poll`, `preadv2`, `pwritev2` | It is the page's side of the lines to the helpers, over `wire`'s `pipe` ("`webapi`'s clock reads") |
 | `crates/webapi`: `canvas`, `clone`, `collections`, `console`, `controls`, `crossing`, `cssom`, `details`, `events`, `exception`, `files`, `forms`, `frames`, `geometry`, `history`, `html_api`, `hyperlink`, `input`, `inspect`, `intersections`, `loading`, `markup`, `matrix`, `modules`, `net`, `node_api`, `nodes`, `observers`, `page`, `queries`, `realm`, `reflect`, `refresh`, `rendered`, `resources`, `scripting`, `sources`, `storage`, `tables`, `things`, `traversal`, `view`, `violations`, `window`, `xhr_api` | `#[unconfined]` | Its functions take the page's `Window`, the engine's host, whose methods read the clocks, ask for random bytes and wait for the network by a deadline; `refresh` has the clock say when it is due, and starts a navigation as `history` does ("`webapi`'s clock reads") |
