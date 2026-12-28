@@ -3,7 +3,7 @@
 
     generate.py wpt/interfaces/dom.idl > crates/webapi/src/interfaces.rt
 
-The argument is any IDL file of the snapshot's folder; the profile names the files read. //crates/webapi:interfaces_test
+The argument is any IDL file of the snapshot's folder; the profile names the files read. //tables/webapi:interfaces_test
 runs this on the locked snapshot and compares the output with the file in the tree.
 
 Every operation, constructor and accessor the bindings write by hand has a number and a constant that names it. Those
@@ -242,9 +242,9 @@ HEADER = '''// Derived from web-platform-tests (BSD-3-Clause): licenses/web-plat
 // Input Events Level 2, https://w3c.github.io/input-events/.
 // Copyright © 2026 World Wide Web Consortium. https://www.w3.org/copyright/software-license-2023/
 
-//! The Web IDL interfaces a page's realm has, written by crates/webapi/tables/generate.py from Flint's profile
-//! (crates/webapi/tables/profile.json) and deps.lock's WPT snapshot (interfaces/*.idl): do not edit.
-//! //crates/webapi:interfaces_test checks that it is what they generate.
+//! The Web IDL interfaces a page's realm has, written by tables/webapi/generate.py from Flint's profile
+//! (tables/webapi/profile.json) and deps.lock's WPT snapshot (interfaces/*.idl): do not edit.
+//! //tables/webapi:interfaces_test checks that it is what they generate.
 //!
 //! An interface comes after the one it inherits from. A function's number is one of the constants at the end; 0 is
 //! no function.

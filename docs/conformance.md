@@ -903,8 +903,8 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 ### The interfaces scripts see
 
-F07's "APIs outside profile absent" is `crates/webapi/tables/profile.json`, applied to the snapshot's own Web IDL
-(`interfaces/*.idl`) and checked whole by `//crates/webapi:bindings_test`: what it leaves out does not exist for a
+F07's "APIs outside profile absent" is `tables/webapi/profile.json`, applied to the snapshot's own Web IDL
+(`interfaces/*.idl`) and checked whole by `//tables/webapi:bindings_test`: what it leaves out does not exist for a
 page's scripts. It keeps 174 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,

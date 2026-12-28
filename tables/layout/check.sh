@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks that crates/layout/src/casing.rt is what crates/layout/tables/casing.py makes from deps.lock's files:
+# Checks that crates/layout/src/casing.rt is what tables/layout/casing.py makes from deps.lock's files:
 # check.sh PYTHON CASING TABLES UNICODE_DATA CSS_TEXT_3 ITALIC EAST_ASIAN_WIDTH EMOJI_DATA, each a runfiles path.
 set -euo pipefail
 runfiles=${RUNFILES_DIR:-$0.runfiles}
@@ -15,7 +15,7 @@ done
 generated=$(mktemp "${TEST_TMPDIR:-/tmp}/casing.XXXXXX")
 "$python" -I "$casing" "${inputs[@]}" > "$generated"
 if ! cmp -s "$generated" "$tables"; then
-  echo "crates/layout/src/casing.rt is not what crates/layout/tables/casing.py makes from deps.lock's files:" >&2
+  echo "crates/layout/src/casing.rt is not what tables/layout/casing.py makes from deps.lock's files:" >&2
   diff "$generated" "$tables" | head -n 20 >&2
   exit 1
 fi

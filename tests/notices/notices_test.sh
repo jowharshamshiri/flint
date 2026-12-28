@@ -4,8 +4,8 @@
 #   tests/notices/notices_test.sh [NOTICES]
 #
 # NOTICES is the document to check in place of THIRD-PARTY-NOTICES.md. The check fails, naming the file or the entry, unless:
-#   - every generated table is listed: a file whose head says that a script of crates/ or tests/ generates it, and a
-#     file that a script of a tables/ folder says it writes;
+#   - every generated table is listed: a file whose head says that a script of tables/, crates/ or tests/ generates it, and a
+#     file that a script of tables/ says it writes;
 #   - every listed file exists, and its head says "Derived from SOURCE (LICENCE): TEXT." for each source that lists it,
 #     but for unchanged copies; and every file that says so is listed under that source;
 #   - every licence text that the document names is in licenses/, and every text there is named;
@@ -40,7 +40,7 @@ awk -v OFS='\t' '
 xargs -0 awk -v OFS='\t' -v said="$scratch/said.unsorted" -v made="$scratch/made.unsorted" '
   function finish() {
     if (name ~ /\.(py|sh|bzl|bazel|md)$/) return
-    if (head ~ /([Gg]enerated|[Ww]ritten)[ _]by"?:? "?((crates|tests)\/[^ ]*|manifest)\.py/) print name >> made
+    if (head ~ /([Gg]enerated|[Ww]ritten)[ _]by"?:? "?((crates|tables|tests)\/[^ ]*|manifest)\.py/) print name >> made
   }
   BEGIN { printf "" >> said; printf "" >> made }
   FNR == 1 { if (name != "") finish(); name = FILENAME; head = "" }
@@ -51,8 +51,8 @@ xargs -0 awk -v OFS='\t' -v said="$scratch/said.unsorted" -v made="$scratch/made
 ' < "$scratch/files"
 sort "$scratch/said.unsorted" > "$scratch/said"
 
-# The files that the scripts of tables/ folders say they write.
-tr '\0' '\n' < "$scratch/files" | grep -E '/tables/[^/]*\.py$' | xargs sed -nE 's/^"""Writes (crates\/[^ ,:]*\.rt).*/\1/p' >> "$scratch/made.unsorted"
+# The files that the scripts of tables/ say they write.
+tr '\0' '\n' < "$scratch/files" | grep -E '^tables/[^/]*/[^/]*\.py$' | xargs sed -nE 's/^"""Writes (crates\/[^ ,:]*\.rt).*/\1/p' >> "$scratch/made.unsorted"
 sort -u "$scratch/made.unsorted" > "$scratch/made"
 [ -s "$scratch/made" ] || fail "no generated table was found, so this check reads the heads wrongly"
 

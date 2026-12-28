@@ -2,7 +2,7 @@
 
     generate.py public_suffix_list.dat > crates/session/src/suffixes.rt
 
-//crates/session:suffix_tables_test runs this on the locked list and compares the output with the file in the
+//tables/session:suffix_tables_test runs this on the locked list and compares the output with the file in the
 tree. Both the ICANN and the private sections count, as browsers count them for cookies.
 
 Each rule is written in ASCII, as cookies' domains are: each label that is not ASCII as "xn--" and its Punycode
@@ -69,8 +69,8 @@ def main():
     print("// License, v. 2.0. If a copy of the MPL was not distributed with this")
     print("// file, You can obtain one at https://mozilla.org/MPL/2.0/.")
     print("")
-    print("//! The Public Suffix List's rules (deps.lock: public-suffix-list), written by crates/session/tables/generate.py:")
-    print("//! do not edit. //crates/session:suffix_tables_test checks that it is what the locked list generates.")
+    print("//! The Public Suffix List's rules (deps.lock: public-suffix-list), written by tables/session/generate.py:")
+    print("//! do not edit. //tables/session:suffix_tables_test checks that it is what the locked list generates.")
     print("//!")
     print(f"//! The rules' names, sorted bytewise, are in {CHUNKS} chunks, each a run of them. In chunk k, name i is")
     print("//! NAMES_k[STARTS_k[i]..STARTS_k[i + 1]] and KINDS_k[i] says what it is: a rule (1), the name under a wildcard")

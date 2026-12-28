@@ -330,7 +330,7 @@ def _locked_impl(mctx):
         url = csswg["url"],
         sha256 = csswg["sha256"],
         members = [
-            # CSS Text 3's Appendix G, the small Kana mappings, which crates/layout/tables/casing.py turns into
+            # CSS Text 3's Appendix G, the small Kana mappings, which tables/layout/casing.py turns into
             # crates/layout/src/casing.rt.
             "csswg-drafts/css-text-3/Overview.bs",
         ],
@@ -343,7 +343,7 @@ def _locked_impl(mctx):
         sha256 = mathml["sha256"],
         members = [
             # MathML Core's italic mappings (Appendix C.1), text-transform: math-auto's table, which
-            # crates/layout/tables/casing.py turns into crates/layout/src/casing.rt.
+            # tables/layout/casing.py turns into crates/layout/src/casing.rt.
             "mathml-core/tables/mathvariants-italic.html",
         ],
     )
@@ -354,7 +354,7 @@ def _locked_impl(mctx):
         url = html["url"],
         sha256 = html["sha256"],
         members = [
-            # The source of the HTML Standard, whose Rendering section's CSS crates/css/tables/ua.py turns into
+            # The source of the HTML Standard, whose Rendering section's CSS tables/css/ua.py turns into
             # crates/css/src/ua.rt.
             "whatwg-html/source",
         ],
