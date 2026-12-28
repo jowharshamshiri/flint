@@ -390,7 +390,7 @@ their messages with it, so each text has one definition.
 | `referrer` | `Policy {name, or}`, `named(word)`, `of_meta(content)`, `of_header(value)`, `value(policy, from, to) -> Option<Vec<u8>>`, `hides_origin(policy, from, to)`, `without_credentials(url)`, `Source {url, policy}`: the referrer policies, and the `Referer` and `Origin` that each gives (Referrer Policy §3, §8; Fetch §3.2) |
 | `allow` | `Allowlist {new, add, names, authorize, authorize_subresource}`; `Denial {Scheme, Credentials, Origin, MixedContent}` |
 
-Tests: `//crates/policy:policy_test`, with properties of URLs, origins and addresses made from a seed (T08), and `//tests/url:url_test` (WPT's
+Tests: the crate's own (`rack test`), with properties of URLs, origins and addresses made from a seed (T08), and `//tests/url:url_test` (WPT's
 urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
 ## The `transport` crate
