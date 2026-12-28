@@ -103,7 +103,7 @@ gets no verdict, so what ships rests on none.
 | `@tinseal`: `check`, `hash`, `read` | `#[partial]` | They write a hash, the hashes of an attribute or an error as text to a formatter, as `@jaws` does |
 | `@diamondback`: `error` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `@supervisor` | `not total` | It serves until it is told to stop |
-| `crates/worker` | `not total` | It serves until its input ends |
+| `@worker` | `not total` | It serves until its input ends |
 | `@supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
 | `@supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
 | `@supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
@@ -118,10 +118,10 @@ gets no verdict, so what ships rests on none.
 | `@supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
 | `@supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
 | `@supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `prctl_set_dumpable`, `read`, `socket`, `write` | It sees to it that the process leaves no core dump ("The launcher boundary"), then runs `serve` or `self_test`, as the arguments say |
-| `crates/worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
-| `crates/worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
-| `crates/worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
-| `crates/worker`: `command`, `page` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`webapi`'s clock reads") |
+| `@worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
+| `@worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
+| `@worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
+| `@worker`: `command`, `page` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`webapi`'s clock reads") |
 
 ## What the proof model leaves out
 
