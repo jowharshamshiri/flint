@@ -80,11 +80,13 @@ new.target's realm (`prototype_from_constructor`, GetFunctionRealm).
 
 The crate is `#![total]`. Each loop needs a record in `proofs/Invariants.antt` (an invariant, `⊤` here, and a
 measure), and each recursive function a size `budget * 1000 + level`, where a function's level is above the levels
-of the functions it calls with the same budget. `run //crates/js:js.dev` names the records that are missing.
+of the functions it calls with the same budget. `rack check` names the records that are missing.
 
 ## Tests
 
-`//crates/js:js_test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
+`rack test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
 T08), `builtins_tests`, one test or more per family, `builtins_string_tests` for String and RegExp, and
 `builtins_array_tests` for Array, ArrayBuffer, the typed arrays and DataView, each checking results through scripts
 run by `testing::value`.
+
+rack builds, tests and verifies it ([docs/rack.md](../../docs/rack.md)).

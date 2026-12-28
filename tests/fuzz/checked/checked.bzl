@@ -104,7 +104,7 @@ def plain_js(name, lines):
     checked_library(
         name = name,
         checked = False,
-        crate = "//crates/js:js",
+        crate = "@js//:js",
         lines = lines,
         deps = [
             "@diamondback//:diamondback",
