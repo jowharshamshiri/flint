@@ -39,6 +39,8 @@ trap cleanup EXIT
 cp -a "$REPOSITORY_CACHE" "$scratch/cache"
 FILE_STORE=$scratch/cache
 cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,.flint,crates} "$workspace"
+mkdir "$workspace/tests"
+cp -r "$FLINT_ROOT/tests/support" "$workspace/tests"
 ln -s "$FLINT_ROOT/toolchain" "$workspace/toolchain"
 echo "common --repository_cache=$FILE_STORE" >> "$workspace/.flint/bazelrc"
 echo 'use_repo(locked, "first", "second")' >> "$workspace/MODULE.bazel"
