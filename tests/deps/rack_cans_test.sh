@@ -77,12 +77,6 @@ gives two shared "shared 0.2.0"
 rm "$scratch/one/.flint/cans/own"
 refused "cans/own is not the can own of rack\.lock \($own\)" one check_cans
 
-echo "a can that deps.lock lists too"
-in_checkout one link_cans
-jq '.entries += [{name: "own", kind: "can"}]' "$scratch/one/deps.lock" > "$scratch/edited"
-mv "$scratch/edited" "$scratch/one/deps.lock"
-refused "deps\.lock lists the can own, whose version rack\.lock says" one check_cans
-
 echo "archives that are not what rack.lock says"
 none=$(printf '0%.0s' {1..64})
 cp "$archives/$own" "$archives/$none"

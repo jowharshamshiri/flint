@@ -48,9 +48,9 @@ lock() {
 # The kinds of entry. A kind that is built from source needs build flags; the others record [] there.
 BUILT_KINDS='["library", "crate"]'
 KINDS='["toolchain", "tool", "rust-toolchain", "rust-dist", "crate", "bazel-archive", "bazel-patch",
-  "bazel-registry-file", "library", "can", "data", "standard", "test-suite"]'
+  "bazel-registry-file", "library", "data", "standard", "test-suite"]'
 # The kinds that are snapshots of a Git repository, with its commit and tree.
-SNAPSHOT_KINDS='["can", "standard", "test-suite"]'
+SNAPSHOT_KINDS='["standard", "test-suite"]'
 
 # Checks deps.lock's form, and fails naming the entry and the field that is wrong.
 validate_lock() {
@@ -203,14 +203,12 @@ link_cans() {
   check_cans
 }
 
-# check_cans: fails unless rack.lock alone says each of its cans' versions, and CANS has those.
+# check_cans: fails unless CANS has the cans that rack.lock says.
 check_cans() {
   local cans name sha256 _
   cans=$(locked_cans) || exit 1
   while IFS=$'\t' read -r name sha256 _; do
     [ -n "$name" ] || continue
-    ! lock --arg name "$name" '.entries[] | select(.name == $name)' > /dev/null ||
-      fail "deps.lock lists the can $name, whose version rack.lock says: take it out of deps.lock"
     [ -d "$CANS/$name" ] && [ "$(readlink "$CANS/$name")" = "$CAN_STORE/$sha256" ] ||
       fail "$CANS/$name is not the can $name of rack.lock ($sha256): run scripts/bootstrap.sh"
   done <<< "$cans"

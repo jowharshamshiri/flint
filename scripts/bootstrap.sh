@@ -151,8 +151,8 @@ phase "flint's build refuses an unrecorded dependency"
 phase "checkouts that share a cache keep each other's files"
 "$FLINT_ROOT/tests/deps/shared_files_test.sh"
 
-phase "flint's build refuses a rattle can that is not what deps.lock says"
-"$FLINT_ROOT/tests/deps/cans_test.sh"
+phase "a snapshot that is not what deps.lock says is refused"
+"$FLINT_ROOT/tests/deps/snapshots_test.sh"
 
 phase "a can of rack.lock that is not what flint's Bazel has is refused"
 "$FLINT_ROOT/tests/deps/rack_cans_test.sh"
