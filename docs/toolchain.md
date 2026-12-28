@@ -4,8 +4,8 @@ flint's Rattle toolchain is the fork github.com/rattlerack/rattle, pinned as the
 `toolchain/rattle` (docs/specification.md §3 D10, §16). Its branch `rattlerack` is upstream's commit 3237c149 with the fork's
 changes on top. A capability that Rattle lacks is added there, never worked around in flint or by switching language.
 
-The crates that rack builds are also proved with the toolchain that their `rack.toml` names, which rack installs
-([rack.md](rack.md)). flint pins the commit that this toolchain is made of, so both have the same compiler, logic and library.
+flint's crates are proved with the Rattle toolchain that their `rack.toml` names, which rack installs ([rack.md](rack.md)). flint's
+Bazel builds the programs of `tests/`, and the proofs of a recheck ([probes.md](probes.md)), with the submodule. flint pins the commit that this toolchain is made of, so both have the same compiler, logic and library.
 
 ## Rules
 

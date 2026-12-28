@@ -15,6 +15,7 @@ source "$(dirname "$0")/lib.sh"
 need sha256sum
 ready_to_build
 unchanged
+"$FLINT_ROOT/scripts/programs.sh"
 stem=flint-$(release_version)
 files=("$stem-linux-x86_64.tar.zst" "$stem-linux-x86_64.manifest.json" "$stem-relink-linux-x86_64.tar.zst")
 bazel_in "$FLINT_ROOT" build --workspace_status_command="$FLINT_ROOT/scripts/status.sh" //package

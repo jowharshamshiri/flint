@@ -10,7 +10,7 @@ checked.
 | Executable | Language | Runs as | Started by |
 |---|---|---|---|
 | `flint` | C (`native/launcher`) | the operator's process | the operator |
-| `libexec/flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`) | child of `flint`, sandboxed | `flint`, at once |
+| `libexec/flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`), as rack builds it | child of `flint`, sandboxed | `flint`, at once |
 | `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
 | `libexec/flint-worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
 | `libexec/flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
@@ -520,7 +520,7 @@ any more (`Computer::has_refused_selector`), and `webapi` ends the page with RES
 it loads, where script asks for a style or a layout, and once the styles of a page that has loaded are worked out again
 (tests/page/limits_test.py, `named`).
 
-Tests: `//crates/css:css_test` (T04's selector and cascade tests: matching of every F09 selector and its case rules,
+Tests: the crate's own, by `rack test` (T04's selector and cascade tests: matching of every F09 selector and its case rules,
 specificity, the cascade's order through importance, the style attribute, layers, specificity and order, the revert
 keywords, inheritance, custom properties, media queries, computed values, shorthand serialization, and invalid CSS
 ignored), `//tables/css:ua_sheet_test`, and `//tests/wpt_css:wpt_css_test`, which
@@ -673,7 +673,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `xhr` | `Xhr {new, open, set_request_header, set_timeout, set_with_credentials, set_response_type, override_mime_type, final_mime_type, send -> (fetch::Request, events), still_sending, request_body_sent, headers_received, after_headers, body_chunk, end_of_body, request_error, abort, after_abort, get_response_header, get_all_response_headers}`, `State`, `Event`, `Target`, `Progress`, `Failure`, `Thrown`: XMLHttpRequest's state and the events each step fires, in order, with the bindings asking again where a handler may have reopened or aborted it (XHR §3) |
 | `xhr_api` | `Requests`, `member`, `finish`, `time_out`: XMLHttpRequest and its upload object as scripts see them, over the page's fetches; a synchronous one waits on the page's `line`, and without a line is a network error |
 
-Tests: `//crates/webapi:webapi_test` (`src/fetch_tests.rt` drives the fetch machine as a host would; `src/data_tests.rt` covers blobs, blob URLs, FormData, bodies, crypto, Headers objects, atob and btoa, the Request and Response constructors' checks, dynamic markup insertion's decisions, XMLHttpRequest's state and events, and script elements' preparation; `src/event_loop_tests.rt` covers what runs next, `src/realm_tests.rt` the interfaces as scripts see them, `src/node_tests.rt` nodes as scripts see them, `src/events_tests.rt` events and their targets, and `src/window_tests.rt` scripts with timers, frames, microtasks, errors and policies in a page), whose import map cases (`src/importmap_tests.rt`)
+Tests: the crate's own, by `rack test` (`src/fetch_tests.rt` drives the fetch machine as a host would; `src/data_tests.rt` covers blobs, blob URLs, FormData, bodies, crypto, Headers objects, atob and btoa, the Request and Response constructors' checks, dynamic markup insertion's decisions, XMLHttpRequest's state and events, and script elements' preparation; `src/event_loop_tests.rt` covers what runs next, `src/realm_tests.rt` the interfaces as scripts see them, `src/node_tests.rt` nodes as scripts see them, `src/events_tests.rt` events and their targets, and `src/window_tests.rt` scripts with timers, frames, microtasks, errors and policies in a page), whose import map cases (`src/importmap_tests.rt`)
 `tables/webapi/importmap_cases.py` writes from WPT's `import-maps/data-driven/resources`, and whose urlencoded parser cases
 (`src/urlencoded_tests.rt`) `tables/webapi/urlencoded_cases.py` writes from WPT's `url/urlencoded-parser.any.js`.
 `tables/webapi/idl.py` parses Web IDL, from which the bindings' tables are generated; `//tables/webapi:idl_test` checks it on
@@ -763,7 +763,7 @@ first box where layout stopped, and the host shows nothing of that layout. Layou
 checked lookups, and the proofs (`crates/layout/proofs/Invariants`) give every loop its measure and every
 recursion a size that falls with depth.
 
-Tests: `//crates/layout:layout_test` (block widths and auto margins, margin collapsing, line breaking, floats,
+Tests: the crate's own, by `rack test` (block widths and auto margins, margin collapsing, line breaking, floats,
 inline blocks, positioning, tables, counters, clearance, aspect-ratio, quirks, flex and grid layout, sticky
 positioning and text-overflow, laid out with Ahem's metrics), `//tests/wpt_render:wpt_flow_test` and
 `//tests/wpt_render:wpt_layout_test`, which render the frozen manifests' flow and layout reftests and
@@ -797,7 +797,7 @@ pixel, which its mask is grid-fitted to vertically, and across at its pen's posi
 fraction of a pixel; with its underline, overline and line-through. Every pixel is written by the can, whose proof
 says that it stays in bounds, so nothing is drawn outside of the picture it is given (T08).
 
-Tests: `//crates/paint:paint_test` (pictures and their limits, compositing, snapping, path coverage and fill rules,
+Tests: the crate's own, by `rack test` (pictures and their limits, compositing, snapping, path coverage and fill rules,
 clips, layers, masks, malformed lists, whole pages painted end to end, flex items and transforms),
 `//tests/wpt_render:wpt_flow_test` and `wpt_paint_test`, and the goldens.
 
@@ -833,5 +833,5 @@ and writes may block. A caller of those is `#[unconfined]` and not `#[total]`.
 The host gives the helper's descriptors: the WPT runner (`tests/wpt_render`) starts the codec helper itself and
 passes its pipes as descriptors 3 and 4, with Ahem installed as WPT requires of a browser under test.
 
-Tests: `//crates/font:font_test` (face matching's ranks), `//tests/font:client_test` (selection, metrics, shaping, masks, levels and breaks against Ahem's design),
+Tests: the crate's own, by `rack test` (face matching's ranks), `//tests/font:client_test` (selection, metrics, shaping, masks, levels and breaks against Ahem's design),
 `//tests/linebreak:linebreak_test` (CSS Text 3's rules), and `//tests/wpt_render:wpt_text_test`, the text gate.

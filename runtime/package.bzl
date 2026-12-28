@@ -15,11 +15,11 @@ _FONT_FILES = [
     for style in styles
 ] + [("@%s//:OFL.txt" % repo, "OFL-%s.txt" % family) for repo, family, _ in _FAMILIES]
 
-def flint_runtime(name, supervisor = "@supervisor//:supervisor", worker = "@worker//:worker", network = "//native/network", codec = "//native/codec", **kwargs):
+def flint_runtime(name, supervisor = "@programs//:supervisor", worker = "@programs//:worker", network = "//native/network", codec = "//native/codec", **kwargs):
     """Assembles a runtime folder NAME/ of the launcher, a supervisor, a worker, the network helper, the codec helper,
     the packaged CA bundle and the bundled fonts.
 
-    Tests give another worker, such as a test child, in place of the page worker.
+    The supervisor and the worker are those that rack built, proved and optimised (bazel/programs.bzl). Tests give another worker, such as a test child, in place of the page worker.
     """
     fonts = [
         "install -m 644 $(location %s) $(location %s/resources/fonts/%s)" % (label, name, file)

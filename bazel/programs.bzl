@@ -1,0 +1,35 @@
+"""The programs that rack builds, for flint's runtime: @programs//:supervisor and @programs//:worker (docs/rack.md).
+
+scripts/programs.sh has rack build and prove them, and puts them in .flint/programs with the digest of the sources that they are of. This
+repository refuses them once a source has changed, so that no runtime has a program that is not of its checkout.
+"""
+
+_PROGRAMS = ["supervisor", "worker"]
+
+def _programs_impl(rctx):
+    root = rctx.workspace_root
+    folder = root.get_child(".flint").get_child("programs")
+    rctx.watch(root.get_child("rack.lock"))
+    rctx.watch(root.get_child("rack-workspace.toml"))
+    rctx.watch_tree(root.get_child("crates"))
+    rctx.watch(folder.get_child("sources"))
+    if not folder.get_child("sources").exists:
+        fail("rack has not built flint's programs for this checkout: run scripts/programs.sh")
+    now = rctx.execute([root.get_child("scripts").get_child("programs.sh"), "--sources"])
+    if now.return_code != 0:
+        fail("scripts/programs.sh --sources: " + now.stderr)
+    if rctx.read(folder.get_child("sources")) != now.stdout:
+        fail("the crates have changed since rack built flint's programs: run scripts/programs.sh")
+    for name in _PROGRAMS:
+        # A copy, so that a build that has read it is not changed below it.
+        rctx.watch(folder.get_child(name))
+        done = rctx.execute(["cp", folder.get_child(name), name])
+        if done.return_code != 0:
+            fail("cannot copy .flint/programs/{}: {}".format(name, done.stderr))
+    rctx.file("BUILD.bazel", 'exports_files({}, visibility = ["//visibility:public"])\n'.format(json.encode(_PROGRAMS)))
+
+rack_programs = repository_rule(
+    implementation = _programs_impl,
+    doc = "The programs of .flint/programs.",
+    local = True,
+)

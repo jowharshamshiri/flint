@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds flint for release (docs/specification.md §13): every crate with its proofs, the native programs, and the runtime that they make.
-# rack builds the crates that are its workspace's members (docs/rack.md), and Bazel all of them.
+# rack builds and proves the crates, and the supervisor and the worker that the runtime takes (docs/rack.md); Bazel builds the rest.
 #
 #   scripts/build.sh --release
 #
@@ -12,7 +12,8 @@ source "$(dirname "$0")/lib.sh"
 ready_to_build
 need_rack
 env -C "$FLINT_ROOT" rack build --all
-bazel_in "$FLINT_ROOT" build //crates/... //native/... //runtime/...
+"$FLINT_ROOT/scripts/programs.sh"
+bazel_in "$FLINT_ROOT" build //native/... //runtime/...
 "$FLINT_ROOT/bazel-bin/runtime/flint/flint" --version
 # docs/conformance.md, "The page gate": a release has no open case.
 open=$(jq -r '.cases[] | "  \(.id): \(.reason)"' "$FLINT_ROOT/tests/profiles/wpt/open.json")

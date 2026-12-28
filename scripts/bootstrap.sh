@@ -160,11 +160,15 @@ phase "a can of rack.lock that is not what flint's Bazel has is refused"
 phase "the crates that rack builds"
 "$FLINT_ROOT/tests/deps/members_test.sh"
 
+phase "programs that are not of the checkout's sources are refused"
+"$FLINT_ROOT/tests/deps/programs_test.sh"
+
 phase "the third-party notices list every derived file"
 "$FLINT_ROOT/tests/notices/notices_test.sh"
 
-phase "flint's crates"
-bazel_in "$FLINT_ROOT" build //crates/...
+phase "flint's crates and programs"
+env -C "$FLINT_ROOT" rack build --all
+"$FLINT_ROOT/scripts/programs.sh"
 
 phase "the compatibility probes"
 # Each is a proved Rattle program; its test runs it and checks what it reports (tests/probes/check.sh).

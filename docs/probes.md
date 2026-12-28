@@ -44,3 +44,6 @@ A program's claim for the recheck is `tests/recheck/NAME.antt`, the same as its 
 it, and `NAME.crates` the crates whose specs the claim cites. The claims of the supervisor and the worker are small: no undefined behaviour, no
 panic, and no system call but those that they name. A library has no verdict of its own: what the two programs use of it is in theirs. `toolchain/rattle/rattle/bootstrap/recheck/README.md`
 says what a recheck shows and what it still trusts.
+
+A recheck reads the proofs that AnTT writes at each step, and rack keeps only the results of its own. So `scripts/recheck.sh` has flint's
+Bazel prove the supervisor and the worker for it, from the same sources and with the same Rattle, whatever rack has proved before.
