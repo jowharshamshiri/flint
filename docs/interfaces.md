@@ -419,7 +419,7 @@ Tests: the crate's own (`rack test`); the helper itself, `//tests/network:helper
 | `history` | `History {push, replace, back, forward, at, current, scroll}`, `Entry`, with the generation of the document that it is of; `MAX_ENTRIES` (100) |
 | `snapshot` | `export(jar, storage) -> Vec<u8>`; `push_page_cookies(out, jar, url)` and `read_cookies(list, allowed)`, for the copy that a page has; `import(snapshot, allowed, session_size, now) -> Result<(Jar, Storage), Problem>`, where `snapshot` is a `jaws::Value` |
 
-Tests: `//crates/session:session_test`, `//tables/session:suffix_tables_test`; through `flint run`,
+Tests: the crate's own (`rack test`), `//tables/session:suffix_tables_test`; through `flint run`,
 `//tests/navigation:transport_test`, `state_test` and `safety_test` (T01, T05, T06).
 
 ## The document tree
