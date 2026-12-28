@@ -102,22 +102,22 @@ gets no verdict, so what ships rests on none.
 | `@basilisk` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `@tinseal`: `check`, `hash`, `read` | `#[partial]` | They write a hash, the hashes of an attribute or an error as text to a formatter, as `@jaws` does |
 | `@diamondback`: `error` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
-| `crates/supervisor` | `not total` | It serves until it is told to stop |
+| `@supervisor` | `not total` | It serves until it is told to stop |
 | `crates/worker` | `not total` | It serves until its input ends |
-| `crates/supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
-| `crates/supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
-| `crates/supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
-| `crates/supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
-| `crates/supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
-| `crates/supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
-| `crates/supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
-| `crates/supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
-| `crates/supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
-| `crates/supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
-| `crates/supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
-| `crates/supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
-| `crates/supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
-| `crates/supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `prctl_set_dumpable`, `read`, `socket`, `write` | It sees to it that the process leaves no core dump ("The launcher boundary"), then runs `serve` or `self_test`, as the arguments say |
+| `@supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
+| `@supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
+| `@supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
+| `@supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
+| `@supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
+| `@supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
+| `@supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
+| `@supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
+| `@supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
+| `@supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
+| `@supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
+| `@supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
+| `@supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
+| `@supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `prctl_set_dumpable`, `read`, `socket`, `write` | It sees to it that the process leaves no core dump ("The launcher boundary"), then runs `serve` or `self_test`, as the arguments say |
 | `crates/worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
 | `crates/worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
 | `crates/worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |

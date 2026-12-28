@@ -33,6 +33,8 @@ def _sources_impl(ctx):
         _, found, path = file.short_path.partition("/src/")
         if not found:
             continue
+        line = ctx.attr.lines.get(path)
+        old, _, new = (line or "").partition(" => ")
         if path == ctx.attr.root_name:
             roots += 1
             ctx.actions.run_shell(
@@ -41,17 +43,17 @@ def _sources_impl(ctx):
                 # The dialect goes right after the line of the targets, which each of flint's roots has once.
                 command = """set -eu
 [ "$(grep -c '^#!\\[targets(' "$1")" = 1 ] || { echo "$1 has no one line of #![targets(..)]" >&2; exit 1; }
-if [ "$3" = 1 ]; then sed -E '/^#!\\[targets\\(/a #![dialect(Rust)]' "$1" | sed -E '%s' > "$2"; else cp "$1" "$2"; fi
+[ -z "$4" ] || [ "$(grep -cFx "$4" "$1")" = 1 ] || { echo "$1 has no one line $4" >&2; exit 1; }
+awk -v old="$4" -v new="$5" 'old != "" && $0 == old { print new; next } { print }' "$1" |
+  if [ "$3" = 1 ]; then sed -E '/^#!\\[targets\\(/a #![dialect(Rust)]' | sed -E '%s'; else cat; fi > "$2"
 """ % _NO_DROP,
-                arguments = [file.path, ctx.outputs.root.path, "1" if ctx.attr.checked else "0"],
+                arguments = [file.path, ctx.outputs.root.path, "1" if ctx.attr.checked else "0", old, new],
                 mnemonic = "CheckedRoot",
             )
         else:
             copy = ctx.actions.declare_file(prefix + "src/" + path)
             copies.append(copy)
-            line = ctx.attr.lines.get(path)
             if ctx.attr.checked or line:
-                old, _, new = (line or "").partition(" => ")
                 ctx.actions.run_shell(
                     inputs = [file],
                     outputs = [copy],
@@ -95,9 +97,9 @@ def checked_binary(name, crate, deps = [], **kwargs):
     """The program NAME, a checked copy of `crate`, over `deps`, the checked copies of those below it."""
     rattle_binary(name = name, deps = deps + ["@rattle//library/std"], **(_copy(name, crate, "main.rt") | kwargs))
 
-def plain_binary(name, crate, deps, **kwargs):
-    """The program NAME, a copy of `crate` as it is but for its proof, over the crates `deps`."""
-    rattle_binary(name = name, deps = deps + ["@rattle//library/std"], **(_copy(name, crate, "main.rt", checked = False) | kwargs))
+def plain_binary(name, crate, deps, lines = {}, **kwargs):
+    """The program NAME, a copy of `crate` as it is but for its proof and for `lines`, over the crates `deps`."""
+    rattle_binary(name = name, deps = deps + ["@rattle//library/std"], **(_copy(name, crate, "main.rt", checked = False, lines = lines) | kwargs))
 
 def plain_js(name, lines):
     """The library NAME, the js crate with `lines` in place of its own and without its proof, over the crates that it is over."""

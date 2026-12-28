@@ -2,9 +2,9 @@
 # recheck.sh [--from BIN] PROGRAM...: checks each program's proofs again with AnTT alone, and has Rattle's bootstrap backend compile the MIR
 # that was proved, so the program's claim holds even if the compiler that made the proofs is wrong. Then it runs that executable.
 #
-# PROGRAM is the package of a proved program, such as crates/supervisor or tests/probes/entropy. Its claim is tests/recheck/NAME.antt,
+# PROGRAM is the folder of a proved program, such as crates/supervisor or tests/probes/entropy. Its claim is tests/recheck/NAME.antt,
 # NAME.same names the proof of it, and NAME.crates lists the crates whose specs it cites, each with its folder. The proofs are the caches that
-# `scripts/bazel build //PROGRAM` leaves, and this script builds them first. With --from they are those in BIN, the bazel-bin of another build
+# flint's Bazel leaves, and this script builds them first. With --from they are those in BIN, the bazel-bin of another build
 # of these sources, which is only read. Rattle's bootstrap/recheck/README.md says what a recheck shows and what it trusts.
 #
 # KERNEL=both has AnTT's proved kernel check them too, as a release needs. JOBS caps the threads.
@@ -55,12 +55,15 @@ recheck=$tree/rattle/bootstrap/recheck
 
 for program; do
   program=${program%/} name=$(basename "$program")
+  # Bazel has a crate that rack builds in a repository of its own (docs/rack.md), and its proofs there.
+  label=//$program own_folder=$program
+  [ ! -f "$FLINT_ROOT/$program/rack.toml" ] || label=@$name//:$name own_folder=external/can.$name+
   for file in "$name".{antt,same,crates}; do
     [ -f "$claims/$file" ] || fail "tests/recheck/$file: $program has no claim"
   done
   if [ -z "$from" ]; then
     echo "== $name: proving it with the compiler"
-    bazel_in "$FLINT_ROOT" build "//$program"
+    bazel_in "$FLINT_ROOT" build "$label"
   fi
 
   # The claim, with its crates' folders as the copy has them.
@@ -72,18 +75,18 @@ for program; do
   caches=("$bin/external/rattle+/bazel/checked_linux_logic")
   # Split at the unit separator, since Bash folds an empty first field with tabs.
   while IFS=$'\x1f' read -r repository package crate; do
-    folder=$bin/${repository:+external/$repository/}$package
+    folder=${repository:+external/$repository/}$package folder=${folder%/}
     # A program has no steps for other crates to share, so what lies there of them is an older build's. A verdict checks its own part of
     # each crate of Rattle's library, so it reads no typing step of one. It reads that of every other crate, a pinned one's too.
     steps=(contracts theorem typing)
     [ "$repository" != rattle+ ] || steps=(contracts theorem)
-    [ "$package" != "$program" ] || steps=(theorem verdict)
+    [ "$folder" != "$own_folder" ] || steps=(theorem verdict)
     for step in "${steps[@]}"; do
-      [ -d "$folder/$crate.$step.cache" ] || fail "$folder/$crate.$step.cache: there is no such proof of $package"
-      caches+=("$folder/$crate.$step.cache")
+      [ -d "$bin/$folder/$crate.$step.cache" ] || fail "$bin/$folder/$crate.$step.cache: there is no such proof of $crate"
+      caches+=("$bin/$folder/$crate.$step.cache")
     done
   done < <(jq -r '.[] | [.repository, .package, .name] | join("\u001f")' "$own/tests/recheck/$name.json")
-  [ "${caches[-1]}" = "$bin/$program/$name.verdict.cache" ] || fail "tests/recheck:$name does not end with $program"
+  [ "${caches[-1]}" = "$bin/$own_folder/$name.verdict.cache" ] || fail "tests/recheck:$name does not end with $program"
 
   echo "== $name: checking it again with antt, and compiling its proved MIR"
   rm -rf "$out/$name.work"

@@ -15,7 +15,7 @@ _FONT_FILES = [
     for style in styles
 ] + [("@%s//:OFL.txt" % repo, "OFL-%s.txt" % family) for repo, family, _ in _FAMILIES]
 
-def flint_runtime(name, supervisor = "//crates/supervisor", worker = "//crates/worker", network = "//native/network", codec = "//native/codec", **kwargs):
+def flint_runtime(name, supervisor = "@supervisor//:supervisor", worker = "//crates/worker", network = "//native/network", codec = "//native/codec", **kwargs):
     """Assembles a runtime folder NAME/ of the launcher, a supervisor, a worker, the network helper, the codec helper,
     the packaged CA bundle and the bundled fonts.
 
