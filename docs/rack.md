@@ -19,6 +19,9 @@ At flint's root, `rack test --all` does so for every crate.
 After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, and commit `rack.lock` with the `MODULE.bazel` and
 `BUILD.bazel` that it writes in the crate. These two are never edited by hand.
 
+`large = true` in the `rack.toml` of `crates/css`, `crates/layout`, `crates/js` and `crates/webapi` has rack prove the crate's theorem with
+4 threads in place of 12, and no other theorem beside it: with 12 it runs out of memory. It changes nothing of what is proved.
+
 ## Add a crate
 
 What it uses is Rattle's library, a published can or another member. For the crate NAME in `crates/FOLDER`:
