@@ -29,7 +29,7 @@ need() {
 }
 
 # The oldest rack that builds the members of rack-workspace.toml (docs/rack.md).
-RACK=0.245
+RACK=0.325
 
 # need_rack: fails if rack is not installed, or is older than RACK.
 need_rack() {
