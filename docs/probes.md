@@ -1,8 +1,13 @@
 # The compatibility probes
 
 The compatibility probes show that Rattle can do what flint needs of a host: each is a proved
-Rattle program under `tests/probes`, and its test runs it and checks what it reports. `scripts/bootstrap.sh` runs
-their tests as its last check.
+Rattle program under `tests/probes`, and its test runs it and checks what it reports. rack builds and proves the programs, as it does
+flint's crates ([rack.md](rack.md)). `scripts/bootstrap.sh` runs their tests as its last check.
+
+```sh
+scripts/programs.sh                      # has rack build the programs, where a crate has changed
+scripts/bazel test //tests/probes:all    # or one: //tests/probes:entropy_test
+```
 
 ## What each claims and checks
 
@@ -46,4 +51,4 @@ panic, and no system call but those that they name. A library has no verdict of 
 says what a recheck shows and what it still trusts.
 
 A recheck reads the proofs that AnTT writes at each step, and rack keeps only the results of its own. So `scripts/recheck.sh` has flint's
-Bazel prove the supervisor and the worker for it, from the same sources and with the same Rattle, whatever rack has proved before.
+Bazel prove each program for it, from the same sources and with the same Rattle, whatever rack has proved before.

@@ -6,7 +6,7 @@
 #   scripts/test.sh --all
 #
 # Among them are the runs that Bazel leaves out of `//...` because they are long or measure this host (the tag `manual`). All is built first,
-# with its proofs, and no test runs if that fails: many measure time, which a proof beside them would blur. Then every test runs, whichever
+# the crates with their proofs, and no test runs if that fails: many measure time, which a build beside them would blur. Then every test runs, whichever
 # fails before it, and the script fails if any did. The checkout has to have no uncommitted change, since the package's tests build it.
 # FLINT_CPUS caps the cases of Test262 that run at once; the result of each is in FLINT_CACHE/logs/test262.tsv. Each has 180 seconds:
 # the limit is there to end a case that never would, and the longest, which decode every character of 4 bytes, take over 60 on a busy host. The workloads
@@ -38,7 +38,7 @@ asked=$(bazel_in "$FLINT_ROOT" query --output=label 'attr(tags, "\bmanual\b", te
 mapfile -t asked <<< "$asked"
 [ -n "${asked[0]}" ] || fail "Bazel finds no test with the tag manual: this script reads the tags wrongly"
 all=(--keep_going --workspace_status_command="$FLINT_ROOT/scripts/status.sh" -- //... "${asked[@]}")
-echo "== the build, with every proof"
+echo "== the build"
 bazel_in "$FLINT_ROOT" build "${all[@]}" || fail "the build failed, so its tests did not run$([ ${#failed[@]} = 0 ] || printf '; failed before: %s' "${failed[*]}")"
 run "Bazel's tests" bazel_in "$FLINT_ROOT" test "${all[@]}"
 mkdir -p "$FLINT_CACHE/logs"

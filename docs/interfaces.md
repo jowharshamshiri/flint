@@ -437,8 +437,10 @@ Beside the node kinds of §7 the tree has two that the pinned DOM and HTML stand
 makes from `<?...>`, and Attr, made when script asks for an attribute as a node. `move_before` is the pinned standard's moveBefore, which
 §7 does not list.
 
-Tests: `//tests/cans:nest_test`, nest's own on the commit and the toolchain that flint pins. Among them are changes made at random from a
-seed, after each of which the tree's links agree, it has no cycle, and no node is deeper than the limit (T08).
+Tests: nest's own, which its repository runs, not flint's build. Among them are changes made at random from a seed
+(`random_mutations_keep_the_tree_invariants`), after each of which the tree's links agree, it has no cycle, no node is deeper than the limit,
+and every node has its tree's document (T08). They pass before the registry serves a version: the version's proof report, which `rack info nest`
+names, has their result with the archive that `rack.lock` pins and the Rattle toolchain that flint has.
 
 ## The `html` crate
 

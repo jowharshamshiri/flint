@@ -1,8 +1,8 @@
 # The crates, which rack builds
 
 [rack](https://rattlerack.com/docs) builds, tests and verifies flint's crates, the members of `rack-workspace.toml`, each as a rattle can
-with a `rack.toml` of its own. flint's Bazel builds what is no crate of the runtime's: the native programs, the runtime and its archive, and
-the programs of `tests/`, which take the crates from the same folders.
+with a `rack.toml` of its own. Among them are the compatibility probes ([probes.md](probes.md)) and what the crates' tests share. flint's Bazel
+builds the rest: the native programs, the runtime and its archive, and the other programs of `tests/`, which take the crates from the same folders.
 
 ## Work on a crate
 
@@ -69,17 +69,17 @@ What it uses is Rattle's library, a published can or another member. For the cra
 `tests/deps/members_test.sh` holds the lists to one another. It also refuses a use of the crates below `crates/js` by any but
 `crates/js` and `tests/fuzz`, since the `BUILD.bazel` that rack writes lets every crate use them.
 
-## The programs of the runtime
+## The programs that rack builds
 
-The supervisor and the worker of flint's runtime are the executables that rack builds: each proved as a whole and optimised (`o3`).
-After a change to a crate, before you build or test a runtime:
+The supervisor and the worker of flint's runtime, and the compatibility probes, are the executables that rack builds: each proved as a whole and
+optimised (`o3`). After a change to a crate, before you build or test a runtime or run the probes' tests:
 
 ```sh
 scripts/programs.sh
 ```
 
-It has rack build both, which proves what has changed, and puts them in `.flint/programs`, where flint's Bazel takes them. Bazel refuses
-them once a source of a crate, or `rack.lock`, is another than they were built from; `tests/deps/programs_test.sh` shows that.
+It has rack build each member of kind `bin`, which proves what has changed, and puts them in `.flint/programs`, where flint's Bazel takes them as
+`@programs//:NAME`. Bazel refuses them once a source of a crate, or `rack.lock`, is another than they were built from; `tests/deps/programs_test.sh` shows that.
 
 ## The tables that a crate is made with
 

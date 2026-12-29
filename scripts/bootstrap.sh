@@ -175,11 +175,8 @@ each_member build
 "$FLINT_ROOT/scripts/programs.sh"
 
 phase "the compatibility probes"
-# Each is a proved Rattle program; its test runs it and checks what it reports (tests/probes/check.sh).
-probes=(entropy file_io framed_io isolated_child memory_accounting monotonic_clock)
-tests=()
-for probe in "${probes[@]}"; do tests+=("//tests/probes/$probe:${probe}_test"); done
-bazel_in "$FLINT_ROOT" test --test_output=all "${tests[@]}"
+# rack has built and proved their programs with the others. The test of each runs it and checks what it reports (tests/probes/check.sh).
+bazel_in "$FLINT_ROOT" test --test_output=all //tests/probes:all
 
 phase "what the bootstrap took"
 echo "wall time: $(( $(date +%s) - started )) s"

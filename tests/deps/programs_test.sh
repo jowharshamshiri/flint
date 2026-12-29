@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 mkdir -p "$workspace/tests"
 cp -r "$FLINT_ROOT"/{MODULE.bazel,MODULE.bazel.lock,deps.lock,rack.lock,rack-workspace.toml,REPO.bazel,.bazelrc,.bazelversion,BUILD.bazel,bazel,scripts,.flint,crates} "$workspace"
-cp -r "$FLINT_ROOT/tests/support" "$workspace/tests"
+cp -r "$FLINT_ROOT"/tests/{probes,support} "$workspace/tests"
 ln -s "$FLINT_ROOT/toolchain" "$workspace/toolchain"
 programs=$workspace/.flint/programs
 
@@ -37,6 +37,7 @@ made() {
   mkdir -p "$programs"
   echo a > "$programs/supervisor"
   echo b > "$programs/worker"
+  echo c > "$programs/entropy"
   "$workspace/scripts/programs.sh" --sources > "$programs/sources"
 }
 
@@ -46,14 +47,18 @@ refused 'rack has not built flint.s programs for this checkout: run scripts/prog
 
 echo "programs of these sources"
 made
-scratch_bazel build @programs//:supervisor @programs//:worker
+scratch_bazel build @programs//:supervisor @programs//:worker @programs//:entropy
 
-echo "a source that has changed since, one that is new, and another lock"
+echo "a source that has changed since, one that is new, one of a probe, and another lock"
 echo "// changed" >> "$workspace/crates/wire/src/lib.rt"
 refused 'the crates have changed since rack built flint.s programs: run scripts/programs\.sh'
 made
 scratch_bazel build @programs//:supervisor
 echo "// new" > "$workspace/crates/js/compiler/src/new.rt"
+refused 'the crates have changed since rack built flint.s programs'
+made
+scratch_bazel build @programs//:supervisor
+echo "// changed" >> "$workspace/tests/probes/frame/src/lib.rt"
 refused 'the crates have changed since rack built flint.s programs'
 made
 echo >> "$workspace/rack.lock"
