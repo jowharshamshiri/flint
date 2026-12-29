@@ -1,6 +1,6 @@
 #!/bin/bash
 # Shows that each_member (scripts/lib.sh) has rack do its command for every member of rack-workspace.toml once, after all that the member and its
-# tests use, and that it ends at the first that fails, with its name.
+# tests use, that it ends at the first that fails, with its name, and that it fails if rack does not say the members.
 #
 #   tests/deps/each_member_test.sh
 #
@@ -17,7 +17,7 @@ rack=$(command -v rack)
 mkdir "$scratch/bin"
 cat > "$scratch/bin/rack" <<R
 #!/bin/bash
-[ "\$*" != "--offline --json deps" ] || exec "$rack" "\$@"
+[ "\$*" != "--offline --json deps" ] || { [ -z "\${NO_DEPS:-}" ] || exit 1; exec "$rack" "\$@"; }
 echo "\$*" >> "$scratch/asked"
 [ "\$*" != "build --member \${FAILS:-}" ]
 R
@@ -43,3 +43,10 @@ rm "$scratch/asked"
 grep -q "for the member $FAILS," <<< "$said" || fail "$FAILS failed, and the message does not name it: $said"
 [ "$(tail -n 1 "$scratch/asked")" = "build --member $FAILS" ] || fail "$FAILS failed, and more were built: $(paste -sd ';' "$scratch/asked")"
 echo "ended at the member that failed: $(tail -n 1 <<< "$said")"
+
+# As a person's own shell calls it (docs/rack.md), where a pipe ends as its last command does.
+rm "$scratch/asked"
+! said=$(set +o pipefail; NO_DEPS=1 FAILS='' each_member build 2>&1) || fail "rack did not say the members, and each_member did not fail"
+grep -q "rack.lock does not give an order" <<< "$said" || fail "rack did not say the members, and the message does not say so: $said"
+[ ! -e "$scratch/asked" ] || fail "rack did not say the members, and some were built: $(paste -sd ';' "$scratch/asked")"
+echo "failed without rack's members: $(tail -n 1 <<< "$said")"

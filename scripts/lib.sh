@@ -46,6 +46,8 @@ need_rack() {
 # It is not `rack COMMAND --all`, which has all members in one build, with one scratch of at most 16 GiB: from nothing, flint's need more
 # (docs/rack.md). A member by itself takes the kept proof results of those below it. Only `build` keeps any, so it goes before `test`.
 each_member() (
+  # A person's shell, which may call this, has it off, and tsort succeeds on nothing.
+  set -o pipefail
   cd "$FLINT_ROOT" || exit
   members=$(rack --offline --json deps | jq -er 'select(.type == "result") | .result.members | map(.name) as $all | .[] |
     .name as $name | "\($name) \($name)", (.dependencies + .testDependencies | keys[] | select(IN($all[])) | "\(.) \($name)")' | tsort) ||
