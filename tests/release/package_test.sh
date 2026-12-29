@@ -20,10 +20,10 @@ for file in flint libexec/flint-{supervisor,worker,network,codec} resources/ca-b
   docs/{api-reference,operator-guide,supported-profile}.md README.md LICENSE THIRD-PARTY-NOTICES.md sbom.spdx.json; do
   [ -f "$folder/$file" ] || fail "the package has no $file"
 done
-# Each link of the documents to a file is to one that the package has.
+# Each link of the documents to a file, and not to the web, is to one that the package has.
 while IFS=: read -r document link; do
   [ -e "$(dirname "$document")/$link" ] || fail "${document#"$folder/"} links to $link, which the package does not have"
-done < <(grep -oE '\]\([^)#:]+' "$folder"/*.md "$folder"/docs/*.md | sed 's/\](//')
+done < <(grep -oE '\]\([^)#]+' "$folder"/*.md "$folder"/docs/*.md | sed 's/\](//' | grep -vE ':https?://')
 ! grep -rl '@[A-Z]*@' "$folder"/*.md "$folder"/docs || fail "a document has a name that was not filled in"
 echo "PASS contents"
 
