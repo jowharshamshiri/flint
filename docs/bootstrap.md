@@ -8,7 +8,7 @@ once per checkout; every later build uses that compiler.
 ## Before you start
 
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
-[rack](https://rattlerack.com/install) 0.325 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
+[rack](https://rattlerack.com/install) 0.344 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
 and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
@@ -103,8 +103,10 @@ too, takes the results that rack kept of them. The two differ much, and were mea
 | Disk, rack's own folders | 12 GB: its toolchain 3.7 GB, the kept proof results 6.1 GB, its archives and what it prepares 2.1 GB. `rack check` keeps up to 10 GiB more | |
 
 The memory of rack's builds has their scratch in it, which rack keeps in memory: 13.3 GiB of `crates/webapi`'s 21.9. `rack test` takes more than
-`rack build`: for `crates/webapi` 23.7 GiB, with the results of its build kept. So 16 GiB are not enough to prove flint's crates. 28 GiB held every
-one of these builds and tests, one at a time, as the scripts run them.
+`rack build`: for `crates/webapi` 23.7 GiB in one run and 26.4 GiB in another, with the results of its build kept.
+
+So 16 GiB are not enough to prove flint's crates. Give the run 28 GiB at the least, and more if the machine has it: 28 GiB held every one of these builds
+and tests, one at a time, as the scripts run them, but the largest left 1.6 GiB of it.
 
 They are not enough for upstream's recheck of the compiler itself (33 GB, `toolchain/rattle/rattle/bootstrap/recheck`).
 

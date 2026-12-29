@@ -28,8 +28,9 @@ need() {
   done
 }
 
-# The oldest rack that builds the members of rack-workspace.toml (docs/rack.md).
-RACK=0.325
+# The oldest released rack that builds the members of rack-workspace.toml (docs/rack.md): it knows `large`, and gives a build 32 GiB of memory
+# and 16 GiB of scratch.
+RACK=0.344
 
 # need_rack: fails if rack is not installed, or is older than RACK.
 need_rack() {
