@@ -11,7 +11,7 @@ source "$(dirname "$0")/lib.sh"
 [ $# = 1 ] && [ "$1" = --release ] || fail "usage: scripts/build.sh --release"
 ready_to_build
 need_rack
-env -C "$FLINT_ROOT" rack build --all
+each_member build
 "$FLINT_ROOT/scripts/programs.sh"
 bazel_in "$FLINT_ROOT" build //native/... //runtime/...
 "$FLINT_ROOT/bazel-bin/runtime/flint/flint" --version

@@ -40,6 +40,22 @@ need_rack() {
   [ "$(printf '%s\n' "$RACK" "$version" | sort -V | sed -n 1p)" = "$RACK" ] || fail "rack is $version, and flint needs $RACK or newer: rack self update"
 }
 
+# each_member COMMAND: has rack do COMMAND, `build` or `test`, for each member of rack-workspace.toml, those that others use first. It fails at the
+# first that rack fails, naming it, and goes no further. The order is that of the dependencies that rack gives.
+#
+# It is not `rack COMMAND --all`, which has all members in one build, with one scratch of at most 16 GiB: from nothing, flint's need more
+# (docs/rack.md). A member by itself takes the kept proof results of those below it. Only `build` keeps any, so it goes before `test`.
+each_member() (
+  cd "$FLINT_ROOT" || exit
+  members=$(rack --offline --json deps | jq -er 'select(.type == "result") | .result.members | map(.name) as $all | .[] |
+    .name as $name | "\($name) \($name)", (.dependencies + .testDependencies | keys[] | select(IN($all[])) | "\(.) \($name)")' | tsort) ||
+    fail "rack.lock does not give an order of the workspace's members: rack deps says why"
+  for member in $members; do
+    echo "== rack $1 --member $member"
+    rack "$1" --member "$member" || fail "rack $1 failed for the member $member, and does no more of them"
+  done
+)
+
 # lock QUERY...: runs jq on deps.lock.
 lock() {
   jq -er "$@" "$DEPS_LOCK"

@@ -24,7 +24,8 @@ echo "flint bootstrap, $(date -u +%FT%TZ), log $log"
 
 # The run's memory: every 5 s, the anon memory of this run's cgroup, which is its processes' own; the page cache that
 # the cgroup also counts is left out, since the kernel takes it back under a limit. Each line names the phase.
-# Run the bootstrap in a cgroup of its own (systemd-run --user --scope) for these to be the run's alone.
+# Run the bootstrap in a cgroup of its own (systemd-run --user --scope) for these to be the run's alone. rack starts itself in a scope
+# of its own, beside this one, so what its builds take is not among them (docs/bootstrap.md).
 cgroup=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
 memory_log=${log%.log}.memory
 current_phase=${log%.log}.phase
@@ -160,6 +161,9 @@ phase "a can of rack.lock that is not what flint's Bazel has is refused"
 phase "the crates that rack builds"
 "$FLINT_ROOT/tests/deps/members_test.sh"
 
+phase "rack's members are built in the order of their use"
+"$FLINT_ROOT/tests/deps/each_member_test.sh"
+
 phase "programs that are not of the checkout's sources are refused"
 "$FLINT_ROOT/tests/deps/programs_test.sh"
 
@@ -167,7 +171,7 @@ phase "the third-party notices list every derived file"
 "$FLINT_ROOT/tests/notices/notices_test.sh"
 
 phase "flint's crates and programs"
-env -C "$FLINT_ROOT" rack build --all
+each_member build
 "$FLINT_ROOT/scripts/programs.sh"
 
 phase "the compatibility probes"
@@ -180,7 +184,7 @@ bazel_in "$FLINT_ROOT" test --test_output=all "${tests[@]}"
 phase "what the bootstrap took"
 echo "wall time: $(( $(date +%s) - started )) s"
 if [ -n "$sampler" ]; then
-  echo "peak anon memory of each phase, in cgroup $cgroup:"
+  echo "peak anon memory of each phase, in cgroup $cgroup, without rack's builds, which rack runs in scopes of their own:"
   awk -F '\t' '{ if (!($1 in peak)) order[++n] = $1; if ($2 > peak[$1]) peak[$1] = $2 }
     END { for (i = 1; i <= n; i++) printf "  %s: %d MiB\n", order[i], peak[order[i]] / 1048576 }' "$memory_log"
   echo "peak memory of the cgroup, page cache included: $(( $(cat "$cgroup/memory.peak") / 1048576 )) MiB"

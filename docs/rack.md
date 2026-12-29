@@ -12,15 +12,39 @@ In the crate's folder:
 |---|---|
 | Check an edit | `rack check` |
 | Build it, prove it and run its tests | `rack test` |
-| Check every proof from scratch | `rack verify` |
+| Check every proof from scratch | `rack verify`, but for [two crates](#what-does-not-fit-racks-scratch) |
 
-At flint's root, `rack test --all` does so for every crate.
+For every crate, in Bash at flint's root:
+
+```sh
+(source scripts/lib.sh && each_member build && each_member test)
+```
+
+`each_member` has rack do its command for one member after another, those that others use first, and ends at the first that fails, with
+its name. Build before you test: a member takes the proof results that rack kept of those below it, and only `rack build` and `rack verify` keep
+any. Do not use `rack build --all` or `rack test --all` here: they have all members in one build, which does not fit
+([below](#what-does-not-fit-racks-scratch)).
 
 After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, and commit `rack.lock` with the `MODULE.bazel` and
 `BUILD.bazel` that it writes in the crate. These two are never edited by hand.
 
 `large = true` in the `rack.toml` of `crates/css`, `crates/layout`, `crates/js` and `crates/webapi` has rack prove the crate's theorem with
 4 threads in place of 12, and no other theorem beside it: with 12 it runs out of memory. It changes nothing of what is proved.
+
+## What does not fit rack's scratch
+
+rack gives a build at most 16 GiB of scratch. The proofs of a crate and, where rack has no kept results of them, of all members below it
+have to fit there together:
+
+| From no kept result of a member, with the tests | Scratch |
+|---|---|
+| `crates/css` | 8.6 GiB |
+| `crates/js` | 9.4 GiB |
+| `crates/layout` | 11.3 GiB |
+| `crates/webapi` | does not fit: the 16 GiB were full before its own theorems began |
+
+These are of `rack test`. `rack verify` takes no kept result of a can either, so expect it to need no less, and not to fit for `crates/webapi`,
+nor for `crates/worker`, which uses it. Built after the members below it, `crates/webapi` takes 13.3 GiB, and `crates/worker` 8.8 GiB.
 
 ## Add a crate
 
