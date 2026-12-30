@@ -8,20 +8,35 @@ A release is two archives that anyone can build again from its commit, and the m
 - `zstd` and `openssl` on the host, for the package's tests and for verifying.
 - The maintainer's Ed25519 key, on another machine than the one that builds.
 
-The version is `RELEASE` in `bazel/release.bzl`. To change it:
+## Give it its version
+
+A release's version is `RELEASE` in `bazel/release.bzl`, and its tag is `v` and that version. It is the number that `version.txt` has at a commit that is
+proved and tested, so nobody chooses it:
+
+1. Prove and test the commit that is to be released: `scripts/build.sh --release` and `scripts/test.sh --all`.
+2. Give flint the number of that commit:
+
+   ```sh
+   scripts/release.sh "$(cat version.txt)"
+   ```
+
+   The script writes it to `bazel/release.bzl`, to `src/release.rt` of the supervisor and of the worker, to `schemas/wire-v1.json` and to the documents, which
+   `//tests/release:release_test` holds to one another.
+3. Prove these two programs again, and check that nothing says another version. No other crate has it, so nothing else is proved again:
+
+   ```sh
+   scripts/programs.sh
+   scripts/bazel test //tests/release:release_test
+   ```
+4. Commit, and tag that commit: `git tag -a vVERSION -m "flint VERSION"`.
+
+The commit raises `version.txt` by itself. That number stays the build's, which the manifest has beside the release's.
+
+## Make the archives
+
+At the tagged commit:
 
 ```sh
-scripts/release.sh VERSION
-```
-
-The script writes it there, in `src/release.rt` of the supervisor and of the worker, in `schemas/wire-v1.json` and in the documents, which
-`//tests/release:release_test` holds to one another. No other crate has it, so these two programs alone are proved again.
-
-## Build and test
-
-```sh
-scripts/build.sh --release
-scripts/test.sh --all
 scripts/package.sh
 ```
 
