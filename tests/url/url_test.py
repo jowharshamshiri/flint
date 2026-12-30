@@ -1,4 +1,4 @@
-"""Compares flint's URL parser, the can slither's as the policy crate reads bytes with it, with WPT's url/resources/urltestdata.json, and the URL API's setters with
+"""Compares flint's URL parser, the can slither's as the flint_policy crate reads bytes with it, with WPT's url/resources/urltestdata.json, and the URL API's setters with
 setters_tests.json (docs/specification.md F01, F07, T01).
 
     url_test.py RUNNER URLTESTDATA SETTERSDATA [HOSTDATA...]

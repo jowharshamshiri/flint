@@ -1,7 +1,7 @@
-# js
+# flint_js
 
 The JavaScript engine's main crate: values, the heap and its collector, environments, the bytecode interpreter,
-modules, and the built-in library (docs/specification.md §9 F05, D04). It runs the units that `js_compiler` makes,
+modules, and the built-in library (docs/specification.md §9 F05, D04). It runs the units that `flint_js_compiler` makes,
 within the limits of §11 (docs/interfaces.md, Limits).
 
 ## Layout

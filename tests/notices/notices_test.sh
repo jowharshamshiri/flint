@@ -11,7 +11,7 @@
 #   - every licence text that the document names is in licenses/, and every text there is named;
 #   - the downloaded inputs are deps.lock's entries but those of origin toolchain, with their kinds and licences, and the cans of
 #     rack.lock, each with the licence of its rack.toml, after which a row may say more;
-#   - each library in crates/ has the LICENSE and the NOTICE that scripts/crate-notices.sh makes from the document.
+#   - each library in crates/ and tests/support/ has the LICENSE and the NOTICE that scripts/crate-notices.sh makes from the document.
 
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/lib.sh"

@@ -1,4 +1,4 @@
-# webapi
+# flint_webapi
 
 The bindings of DOM and JavaScript, fetch, timers and storage (docs/specification.md §9 F07).
 

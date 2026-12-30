@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks that a generated source of the webapi crate is what its generator makes from deps.lock's WPT snapshot:
+# Checks that a generated source of the flint_webapi crate is what its generator makes from deps.lock's WPT snapshot:
 # check.sh PYTHON GENERATOR SOURCE INPUT, each a runfiles path.
 set -euo pipefail
 runfiles=${RUNFILES_DIR:-$0.runfiles}

@@ -1,4 +1,4 @@
-# automation
+# flint_automation
 
 Commands as data, for the supervisor and the worker: dispatch, serialization and waits (docs/specification.md §6, §8.2).
 

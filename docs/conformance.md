@@ -58,17 +58,17 @@ A rule names an exclusion and gives one or more patterns; it matches a case when
 
 A rule with `declares` matches a case one of whose pages declares, in a style attribute, a `<style>` element or a
 style sheet of the snapshot it links, a CSS property that `tests/profiles/wpt/css-properties.json` does not list:
-the css crate's longhands, shorthands and aliases, which `//tests/profiles/wpt:css_properties_test` checks against
+the flint_css crate's longhands, shorthands and aliases, which `//tests/profiles/wpt:css_properties_test` checks against
 `crates/css/src/props.rt` and `shorthand.rt`. Declarations in the blocks of `@font-face`, `@page` and the other
 at-rules that hold descriptors do not count. The rule's `in_profile` properties are ones a profile feature names
-that the css crate does not support yet; they do not exclude. Its `about_only` properties, and vendor-prefixed ones,
+that the flint_css crate does not support yet; they do not exclude. Its `about_only` properties, and vendor-prefixed ones,
 exclude a case only when it is about them (its id or a help link of one of its pages names them): such
 declarations often only switch something off, and are ignored harmlessly.
 
-A rule with `values` matches a case one of whose pages' declarations uses a value outside the css crate: a
+A rule with `values` matches a case one of whose pages' declarations uses a value outside the flint_css crate: a
 function its `functions` list names (`calc-size()`), a dimension whose unit is in its `units` list (CSS Values'
 units) but not among the units `css-properties.json` lists, or a keyword that its `keywords` lists for the
-declared property but that `css-properties.json` does not list among the keywords the css crate's grammar parses
+declared property but that `css-properties.json` does not list among the keywords the flint_css crate's grammar parses
 for it. `css_properties_test` checks those lists against
 `crates/css/src/values.rt` (units) and against the grammars of `display` (`props.rt`), the grid track lists and
 `justify-self` and `align-self` (`grammar.rt`) and the `grid-template` and `grid` shorthands (`shorthand.rt`).
@@ -205,7 +205,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 ### Where a case runs
 
 - `html-tree`: the html5lib tree-construction cases of `html/syntax/parsing/html5lib_url.html`, every `.dat` file except
-  `scripted_*.dat`. Their expected trees need no script to run, so the html crate's data runner
+  `scripted_*.dat`. Their expected trees need no script to run, so the flint_html crate's data runner
   (`//tests/html5lib:html5lib_test`) parses each one with the scripting flag on and compares the tree with the one
   the case expects, serialized as `resources/test.js` serializes it.
 - `page`: every other included case, and the `scripted_*.dat` cases. They need WPT's testharness.js in a page
@@ -299,7 +299,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 
 ### Where a case runs
 
-- `css-values`: the pages that are only literal calls of WPT's CSS parsing and computed-value helpers. The css crate's
+- `css-values`: the pages that are only literal calls of WPT's CSS parsing and computed-value helpers. The flint_css crate's
   data runner (`//tests/wpt_css:wpt_css_test`) makes each call's subtest and checks it as the helper checks it:
   a selector through querySelector, insertRule, selectorText, deleteRule and `CSS.supports(selector(...))`; a value
   through a declaration block's setter and `getPropertyValue`; a rule through insertRule and `cssText`; a computed
@@ -333,7 +333,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
 | `css-nesting` | F09's list of features | CSS Nesting: nested style rules, `&`, nested declarations, and conditional or layer rules inside a style rule |
 | `properties-outside-profile` | F09, F10, F11: unsupported declarations follow fallback | Properties no F10 or F11 feature uses (filters, multi-column, ruby, 3D, text emphasis and the like), and `css-conditional/at-supports-font-tech-001`, which takes `font-tech(color-COLRv0)` as supported: color fonts are outside the profile, so the helper renders no COLR glyphs and the condition is rightly false |
-| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | Values the css crate does not parse: `calc-size()` and units it does not hold (cap, ic, rcap, ric, rex, rch, the small, large, dynamic and logical viewport units, container query units, frequencies) |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp | Values the flint_css crate does not parse: `calc-size()` and units it does not hold (cap, ic, rcap, ric, rex, rch, the small, large, dynamic and logical viewport units, container query units, frequencies) |
 | `typed-om` | F07, F09: APIs outside profile absent | The CSS Typed OM |
 | `web-animations` | F07: APIs outside profile absent | The Web Animations API |
 | `cssom-view` | the same | CSSOM View: caretPositionFromPoint, element geometry |
@@ -463,8 +463,8 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
-| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, `mask-border`, `mask-type`, `clip` and clip-path (the `clip-path` attribute of an SVG element too, a `source` rule), multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
-| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
+| `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, `mask-border`, `mask-type`, `clip` and clip-path (the `clip-path` attribute of an SVG element too, a `source` rule), multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the flint_css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
+| `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the flint_css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the flint_css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `cross-origin-documents` | §2 Excluded; F14 | Documents of another origin |
@@ -477,8 +477,8 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `ua-defined` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that rest on behaviour a frozen standard leaves to the user agent and expect a choice Flint does not make, each named by a `ua_defined` rule quoting the section. In ten other cases the subtests that expect the components of a legacy sRGB color rounded to integers are set aside by name: CSS Color 4 (#sRGB-precision) does not define the precision, and Flint keeps the fraction, so `hsl(120, 100%, 25%)` is `rgb(0, 127.5, 0)` |
 | `canvas-outside-profile` | F11: basic Canvas 2D (rect/path/fill/stroke/text/image, save/restore, transform, imageData) | 523 cases of `html/canvas/element/` that need a member which that list does not have, each named by its id with the member (`needs`): gradients, patterns, shadows, compositing modes, filters and layers, `ImageBitmap` and `OffscreenCanvas`, `Path2D`, stroked text, `toDataURL` and `toBlob`, color spaces and types other than sRGB in bytes, image smoothing, `roundRect`, `isPointInPath` and `isPointInStroke`, `reset` and context loss, text's spacing, kerning and language, focus rings, `drawElementImage`, and colors of the CSS Typed OM. In 11 other cases the subtests that need one are set aside |
 | `canvas-outside-profile`, by its reference | F11: basic Canvas 2D | `/css/css-backgrounds/bg-color-with-gradient.html`, whose reference is drawn by `createLinearGradient()` |
-| `animations-outside-profile` | §9: CSS animations and transitions accept time-based 2D transform, opacity and color interpolation | 159 cases, each named by its id, that animate another property (a custom one too), if only to have an event to count, or that add an animated value to the one under it (`animation-composition`), whatever the property. A transition of any other property changes it at once, whatever the time, also under `transition: all`, which pages meet every day: so 39 cases stay for what they ask by `test_no_interpolation` with the methods CSS Transitions and CSS Transitions with transition: all, of properties that the css crate supports. Their other subtests are set aside by what they ask for: Web Animations, CSS Animations of the property, `transition-behavior: allow-discrete`, interpolation, and properties outside the profile |
-| `values-outside-profile`, by script | F10: calc/min/max/clamp | Eleven more cases that give `calc-size()` or `interpolate-size` to script alone, where the `values` rule does not look, each named by its id, and three that give `fit-content()` and `stretch()` as sizes, functions of CSS Sizing 4 that F10's sizes do not name, and three that give `subgrid` tracks (CSS Grid 2), which F10's grid does not name: `css-grid/subgrid/grid-template-valid.html`, `-computed-nogrid.html` and `-computed-invalid-subgrid.html`. In five others the subtests that name `calc-size()` are set aside. In five of `css-values/viewport-units-*.html` those of the units beside vw, vh, vmin and vmax are, and in `css-values/calc-dimension-serialization-order.html` those of every unit that the css crate does not hold |
+| `animations-outside-profile` | §9: CSS animations and transitions accept time-based 2D transform, opacity and color interpolation | 159 cases, each named by its id, that animate another property (a custom one too), if only to have an event to count, or that add an animated value to the one under it (`animation-composition`), whatever the property. A transition of any other property changes it at once, whatever the time, also under `transition: all`, which pages meet every day: so 39 cases stay for what they ask by `test_no_interpolation` with the methods CSS Transitions and CSS Transitions with transition: all, of properties that the flint_css crate supports. Their other subtests are set aside by what they ask for: Web Animations, CSS Animations of the property, `transition-behavior: allow-discrete`, interpolation, and properties outside the profile |
+| `values-outside-profile`, by script | F10: calc/min/max/clamp | Eleven more cases that give `calc-size()` or `interpolate-size` to script alone, where the `values` rule does not look, each named by its id, and three that give `fit-content()` and `stretch()` as sizes, functions of CSS Sizing 4 that F10's sizes do not name, and three that give `subgrid` tracks (CSS Grid 2), which F10's grid does not name: `css-grid/subgrid/grid-template-valid.html`, `-computed-nogrid.html` and `-computed-invalid-subgrid.html`. In five others the subtests that name `calc-size()` are set aside. In five of `css-values/viewport-units-*.html` those of the units beside vw, vh, vmin and vmax are, and in `css-values/calc-dimension-serialization-order.html` those of every unit that the flint_css crate does not hold |
 | `values-outside-profile`, by function | F10: calc/min/max/clamp | 22 cases whose every subtest gives another math function: `sin()` and its kin, `exp()`, `log()`, `pow()`, `sqrt()`, `hypot()`, `round()`, `mod()`, `rem()`, `sign()`, `abs()`, `progress()` and `random()`. In 13 others the subtests that name one are set aside. Flint has `sign()` and `abs()`, with the limits that `interfaces.md` gives; the profile is no wider for it |
 | `functions-outside-profile` | F09: custom properties/var | 25 cases of functions of CSS Values 5 that put a value into a declaration and that F09 does not name: `if()`, `inherit()`, `ident()`, `random-item()`, `sibling-index()` and `sibling-count()`. Flint has the last two, and the cases of them that it passes stay |
 | `values-outside-profile`, modifiers of `url()` | F10; CSS Values 4 has the place for a modifier and none that is one | Three cases of `cross-origin()`, `integrity()` and `referrer-policy()` (CSS Values 5) in `css-values/urls/`; two more set the subtests of them aside |
@@ -769,14 +769,14 @@ the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windo
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
 `referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
-`Request`. The cases of the folders above exercise it, and the webapi crate's own tests what they do not reach. What navigations
+`Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
 6,313 cases: 1,919 included (1,462 at `webapi`, 457 at `page`), 4,394 excluded; 176 included cases are partial.
 
 ### Properties that only a script names
 
-`properties-outside-profile` leaves out a case whose style declares a property that the css crate does not support. 154 cases give one to
+`properties-outside-profile` leaves out a case whose style declares a property that the flint_css crate does not support. 154 cases give one to
 script alone, where that rule does not look: each is named by its id, with the property. In 13 others the subtests that name one are set
 aside. That a property is not supported is no reason by itself; the reason is that no feature of F09 to F11 is it:
 
@@ -785,7 +785,7 @@ aside. That a property is not supported is no reason by itself; the reason is th
 | `overflow-clip-margin` | F10 overflow | A property of its own in CSS Overflow 3, not part of the overflow shorthand: how far past its box overflow: clip lets content paint. F10 asks for clipping and scrolling, which work without it. |
 | `overlay` | F10 positioned boxes | Whether an element is in the top layer (CSS Positioned Layout 4), which the profile leaves out. |
 | `frame-sizing` | F10 sizes; F14 | A frame as large as its document (CSS Sizing 4), with `requestResize()`, by which that asks for it. F10 sizes a frame as any replaced element. |
-| `white-space-collapse`, `text-wrap-mode`, `white-space-trim` | F10 text wrap | Parts of `white-space` in CSS Text 4 alone. The css crate takes `white-space` from CSS Text 3, where it is one property, and which gives all the wrapping and collapsing that F10 needs. |
+| `white-space-collapse`, `text-wrap-mode`, `white-space-trim` | F10 text wrap | Parts of `white-space` in CSS Text 4 alone. The flint_css crate takes `white-space` from CSS Text 3, where it is one property, and which gives all the wrapping and collapsing that F10 needs. |
 | `text-wrap`, `text-wrap-style` | F10 text wrap | How lines are balanced or evened (CSS Text 4), not whether text wraps, which white-space says. |
 | `wrap-inside` | F10 text wrap | Whether a line may break inside a box (CSS Text 4), which `white-space` says for its text. |
 | `text-group-align` | F10 inline formatting | The lines of a block aligned as one group (CSS Text 4). |
@@ -796,9 +796,9 @@ aside. That a property is not supported is no reason by itself; the reason is th
 | `image-rendering`, `image-resolution`, `object-view-box` | F11 images, object-fit and object-position | How an image is scaled, its density, and a part of it as the view: none is fit or position. |
 | `font-size-adjust` | F11 shaped text | A property of its own, which the font shorthand only resets to its initial value. It fits the size of a fallback font to the first one; F11 names no choice of fonts beyond shaping and bidi. |
 | `font-language-override`, `font-optical-sizing`, `font-palette`, `font-variation-settings`, `font-synthesis`, `font-synthesis-weight`, `font-synthesis-style`, `font-synthesis-small-caps`, `font-synthesis-position` | F11 shaped text | Settings of a font's own features or of made-up faces. The font shorthand resets some and sets none. |
-| `font-variant-ligatures`, `font-variant-numeric`, `font-variant-east-asian`, `font-variant-position`, `font-variant-alternates`, `font-variant-emoji` | F11 shaped text | Parts of `font-variant`, which the css crate has with `font-variant-caps` alone. F11 names shaped text and no choice of a font's features; `font-variant: none`, which turns the ligatures off, is one of them. |
+| `font-variant-ligatures`, `font-variant-numeric`, `font-variant-east-asian`, `font-variant-position`, `font-variant-alternates`, `font-variant-emoji` | F11 shaped text | Parts of `font-variant`, which the flint_css crate has with `font-variant-caps` alone. F11 names shaped text and no choice of a font's features; `font-variant: none`, which turns the ligatures off, is one of them. |
 | `font-display` | §2 WOFF2 fonts, @font-face | A descriptor of what shows while a font loads. |
-| `alignment-baseline`, `baseline-shift`, `baseline-source`, `dominant-baseline` | F10 inline formatting | What CSS Inline 3 splits `vertical-align` into, and which baseline a box gives. The css crate has `vertical-align` as CSS 2 does, as one property. |
+| `alignment-baseline`, `baseline-shift`, `baseline-source`, `dominant-baseline` | F10 inline formatting | What CSS Inline 3 splits `vertical-align` into, and which baseline a box gives. The flint_css crate has `vertical-align` as CSS 2 does, as one property. |
 | `text-box`, `text-box-trim`, `text-box-edge`, `margin-trim` | F10 inline formatting, margin collapse | Trimming a box's first and last lines or margins. F10 names collapse, which happens without them. |
 | `hyphens`, `hyphenate-character`, `hyphenate-limit-chars`, `hyphenate-limit-lines` | F10 text wrap | Hyphenation, which F10 does not name; automatic hyphens need a language's dictionary. |
 | `line-break`, `hanging-punctuation`, `text-justify`, `text-autospace`, `text-autospace-size`, `text-spacing`, `text-spacing-trim`, `text-fit`, `text-group-align`, `word-space-transform` | F10 text wrap | Typographic refinements of CSS Text 3, 4 and 5 beyond breaking and aligning lines, which white-space, word-break, overflow-wrap and text-align give. |
@@ -819,7 +819,7 @@ aside. That a property is not supported is no reason by itself; the reason is th
   need a second document, a `select` element, a mouse event, scrolling or Canvas 2D. Frames, controls, forms, input, scrolling and what
   script draws are the page worker's.
 - `webapi`: every other testharness case or crashtest. A reftest compares pictures, which the page worker's gate makes, so
-  it is `page`'s. `tests/webapi` loads each page with the webapi crate's
+  it is `page`'s. `tests/webapi` loads each page with the flint_webapi crate's
   bindings, scheduling and checks, from WPT's server through the real network helper under transport's and
   policy's rules.
 
@@ -1098,7 +1098,7 @@ and of the rest of `/html/semantics/`:
   That "the title attribute must be specified on the link element, with a non-empty value" binds the author; the sheet is made, its
   alternate flag set.
 - `document-metadata/the-style-element/no-browsing-context-import.html`, whose style element imports `/css/support/a-green.css` in a document
-  of `createHTMLDocument`. The base URL of that is `about:blank`, against which no such URL parses. The webapi crate's own test
+  of `createHTMLDocument`. The base URL of that is `about:blank`, against which no such URL parses. The flint_webapi crate's own test
   `a_style_element_of_a_document_without_a_window_loads_what_it_imports` has one import an absolute URL.
 - `document-metadata/the-style-element/style-load-after-mutate.html`, which expects `load` at a style element whose `@import` names a file that
   the snapshot does not have. "If the attempts to obtain any of the style sheet's critical subresources failed for any reason (e.g., DNS error,
@@ -1116,14 +1116,14 @@ and of the rest of `/html/semantics/`:
 - "non-HTML namespace" expects `getAttribute("style")` of an `svg` element to be empty as its attribute is blocked. The HTML
   Standard says of a blocked attribute only that "the style rules defined in the attribute's value must not be applied to
   the element": the attribute keeps its text. What the subtest goes on to check, that a style which script sets on
-  an `svg` element is its clone's too, the webapi crate's own tests hold.
+  an `svg` element is its clone's too, the flint_webapi crate's own tests hold.
 
 It sets aside ten subtests of `/html/semantics/scripting-1/the-script-element/text-module/ignore-content-type.any.html`,
 whose Content-Type has a character past U+00FF. WPT's server cannot write such a header and answers 500, and a module
 whose response is not ok does not load. Chrome, Firefox and Safari fail these subtests too.
 
 It leaves out two cases of `/html/semantics/scripting-1/the-template-element/template-for/`, each of one subtest. The
-webapi crate's own tests hold what the standard says there.
+`flint_webapi`'s own tests hold what the standard says there.
 
 - `template-for-eof.html` expects a patch's markers to be gone when the file ends inside its template. The HTML Standard
   removes them at the template's end tag; its steps for an end-of-file token ("in template") close the template and leave

@@ -1,4 +1,4 @@
-# layout
+# flint_layout
 
 Boxes, text, dimensions and scrolling (docs/specification.md §9 F10).
 

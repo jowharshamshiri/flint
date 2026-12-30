@@ -1,4 +1,4 @@
-"""Runs WPT's html5lib tree-construction cases that the frozen manifest gives to the html-tree gate through the html crate's
+"""Runs WPT's html5lib tree-construction cases that the frozen manifest gives to the html-tree gate through the flint_html crate's
 parser, and checks each tree as WPT's html/syntax/parsing/resources/test.js checks it (docs/specification.md F03,
 §14, T01).
 

@@ -1,4 +1,4 @@
-# random
+# seeded_random
 
 Numbers from a seed, which the crates' property tests make their inputs of (docs/specification.md T08): the same numbers for the same
 seed, on every machine. They are for tests alone, and no secret may come of them. The generator is SplitMix64.

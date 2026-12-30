@@ -1,4 +1,4 @@
-# js_bytecode
+# flint_js_bytecode
 
 The bytecode that the JavaScript compiler emits and the interpreter runs (docs/specification.md §9 F05, D04). `src/lib.rt` says
 what each op does to the stack.

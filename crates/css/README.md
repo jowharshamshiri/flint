@@ -1,4 +1,4 @@
-# css
+# flint_css
 
 The CSS parser's use, selectors, cascade and computed styles (docs/specification.md §9 F09), over the cans `snip`, `forage` and `coral`.
 

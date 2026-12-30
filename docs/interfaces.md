@@ -1,8 +1,8 @@
 # Process model and wire interfaces
 
-Reference for Flint's interfaces: the processes and how they start, the protocols between them, the `wire` crate that
-every other crate uses to read and write them, and the network broker and browser state of `policy`, `transport` and
-`session`. The schemas in `schemas/` are the normative form of each message; this page says where each is produced and
+Reference for Flint's interfaces: the processes and how they start, the protocols between them, the `flint_wire` crate that
+every other crate uses to read and write them, and the network broker and browser state of `flint_policy`, `flint_transport` and
+`flint_session`. The schemas in `schemas/` are the normative form of each message; this page says where each is produced and
 checked.
 
 ## Processes
@@ -59,7 +59,7 @@ argument field at fault.
 ## External protocol (§8.2)
 
 Requests and responses are `wire-v1.json`'s `request` and `response`. The supervisor reads standard input with
-`wire::envelope::Lines`, checks each line with `wire::envelope::parse`, and answers with `success` or `failure`.
+`flint_wire::envelope::Lines`, checks each line with `flint_wire::envelope::parse`, and answers with `success` or `failure`.
 
 | A line that | is answered |
 |---|---|
@@ -172,8 +172,8 @@ localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, namin
 ## Internal protocol (§8.3)
 
 Every private pipe carries `ipc-v1.json` frames: a 4-byte big-endian length (1 to 16 MiB), then one JSON object.
-`wire::frame::Frames` splits a stream and refuses a bad length before allocating for it; `wire::ipc::parse` checks
-the envelope; `wire::ipc::Channel::receive` checks a frame against the channel's state. A child whose frame fails
+`flint_wire::frame::Frames` splits a stream and refuses a bad length before allocating for it; `flint_wire::ipc::parse` checks
+the envelope; `flint_wire::ipc::Channel::receive` checks a frame against the channel's state. A child whose frame fails
 any check is ended through the launcher, and the session becomes Failed (`CHILD_TERMINATED` on standard error).
 
 | Check | `Violation` |
@@ -243,7 +243,7 @@ there, so a page still ends with `RESOURCE_LIMIT`; without `MemorySwapMax=0` the
 
 Source that a page compiles with `eval` or `Function`, and what the caller gives `evaluate`, is not in the 16 MiB of its scripts and modules.
 A task's steps and the JavaScript heap bound it, and in the end the session's memory: a page that goes on compiling new source ends with
-`RESOURCE_LIMIT` (tests/page/memory_test.py, `evaluated`). `wire::ipc::control` writes the requests and `wire::ipc::launcher_reply` checks
+`RESOURCE_LIMIT` (tests/page/memory_test.py, `evaluated`). `flint_wire::ipc::control` writes the requests and `flint_wire::ipc::launcher_reply` checks
 the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
 
 ### Worker requests
@@ -281,8 +281,8 @@ before the answer to what caused them. One of another origin than the document's
 
 ### A page's requests and jobs
 
-The page's client of the network (`webapi::line`) and of the codec helper (`font::helper`) write to the worker's descriptors 3
-and 5 the frames that they would write to the helper itself, and read its answers from 4 and 6. `wire::ipc::Served` checks each:
+The page's client of the network (`flint_webapi::line`) and of the codec helper (`flint_font::helper`) write to the worker's descriptors 3
+and 5 the frames that they would write to the helper itself, and read its answers from 4 and 6. `flint_wire::ipc::Served` checks each:
 its kind, its generation, and an id that is one more than the last. The supervisor (`crates/supervisor/src/hub.rt`) then acts:
 
 | The page asks | The supervisor |
@@ -346,7 +346,7 @@ that names nothing with `INVALID_REQUEST`. No file ends the helper: a font whose
 loaded (`UNSUPPORTED`), a run whose glyphs would pass a frame's 16 MiB and a file that the helper has no memory left for are
 over a limit, and a glyph that a font's tables name and the font lacks is .notdef. The helper decides nothing (docs/trust-register.md, "The codec helper").
 
-## The `wire` crate
+## The `flint_wire` crate
 
 `crates/wire` is `#![total]`: every function ends, never panics and stays in bounds, for any input.
 
@@ -364,9 +364,9 @@ Its `#[test]` functions run with `rack test` in its folder ([rack.md](rack.md));
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
 cases, the lifecycle's signals, and isolation).
 
-## The `automation` crate
+## The `flint_automation` crate
 
-`crates/automation` is `#![total]` and [proved](trust-register.md#what-proved-means): commands as data (§6, §8.2), over `wire` alone. It reads no pipe and no clock. The supervisor and the worker both write and read
+`crates/automation` is `#![total]` and [proved](trust-register.md#what-proved-means): commands as data (§6, §8.2), over `flint_wire` alone. It reads no pipe and no clock. The supervisor and the worker both write and read
 their messages with it, so each text has one definition.
 
 | Module | Gives |
@@ -378,7 +378,7 @@ their messages with it, so each text has one definition.
 | `wait` | `Awaited {named, is_reached(visible)}`: when a wait ends; `time_of(request, session)`, `GRACE_MS` |
 | `console` | `Console {new, push(generation, severity, message), result}`: the last 128 entries |
 
-## The `policy` crate
+## The `flint_policy` crate
 
 `crates/policy` is `#![total]` and [proved](trust-register.md#what-proved-means): URLs and origins, and which requests are allowed (F01, F14, §12 S02).
 
@@ -393,7 +393,7 @@ their messages with it, so each text has one definition.
 Tests: the crate's own (`rack test`), with properties of URLs, origins and addresses made from a seed (T08), and `//tests/url:url_test` (WPT's
 urltestdata.json, setters_tests.json, toascii.json and IdnaTestV2 cases).
 
-## The `transport` crate
+## The `flint_transport` crate
 
 `crates/transport` is `#![total]` and [proved](trust-register.md#what-proved-means): the requests the supervisor sends the network helper, what its replies
 mean, and where requests may connect.
@@ -407,7 +407,7 @@ mean, and where requests may connect.
 
 Tests: the crate's own (`rack test`); the helper itself, `//tests/network:helper_test`.
 
-## The `session` crate
+## The `flint_session` crate
 
 `crates/session` is `#![total]` and [proved](trust-register.md#what-proved-means): the browser state that the supervisor owns (F13).
 
@@ -429,8 +429,8 @@ The DOM Standard's node tree (F04, §6's DOM contract) is the can nest ([cans.md
 node, or a released one, gives `Exception::Stale`, and a tree past `MAX_LIVE_NODES` (100,000) or `MAX_DEPTH` (256) `ResourceLimit`.
 
 What a page adds to it is flint's: script's objects of the nodes, their release once script holds none of a tree, and the steps that HTML
-gives an element as it comes, goes or changes, which `take_effects` tells of, are `webapi`'s; the steps of `select`, `option` and
-`selectedcontent` are `html`'s; and whether the declarations of a `style` attribute count is `css`'s, which keeps it as the note on the
+gives an element as it comes, goes or changes, which `take_effects` tells of, are `flint_webapi`'s; the steps of `select`, `option` and
+`selectedcontent` are `flint_html`'s; and whether the declarations of a `style` attribute count is `flint_css`'s, which keeps it as the note on the
 attribute.
 
 Beside the node kinds of §7 the tree has two that the pinned DOM and HTML standards define: ProcessingInstruction, which the HTML parser
@@ -442,7 +442,7 @@ Tests: nest's own, which its repository runs, not flint's build. Among them are 
 and every node has its tree's document (T08). They pass before the registry serves a version: the version's proof report, which `rack info nest`
 names, has their result with the archive that `rack.lock` pins and the Rattle toolchain that flint has.
 
-## The `html` crate
+## The `flint_html` crate
 
 `crates/html` is `#![total]` and [proved](trust-register.md#what-proved-means): a page's side of its HTML parser (F03, §6's HTML contract). The can
 hatch ([cans.md](cans.md)) reads UTF-8 bytes in pieces into a tree of nest's, a document or a fragment, and writes HTML. The crate adds what the elements
@@ -461,13 +461,13 @@ may call `write` (document.write); `run` then parses what was written and no mor
 text is the same parser's, given its text as markup that stands for it.
 
 **A limit stops the parse** with one of hatch's errors: `TooManyNodes`, `TooDeep`, `TooManyAttributes`, `TooMuchCopying` or `TooMuchPatching`
-([api-reference.md](api-reference.md#limits) has their values). `webapi`'s `nodes::unread` ends the page then, with a line in the console for each.
+([api-reference.md](api-reference.md#limits) has their values). `flint_webapi`'s `nodes::unread` ends the page then, with a line in the console for each.
 
 Tests: `rack test` in `crates/html` (T01's ordering, document.write, fragments, markup that script sets, inputs made to be slow, and XML files), hatch's own,
 which its repository runs, not flint's build, and `//tests/html5lib:html5lib_test`, which runs the frozen manifest's data-only html5lib tree-construction
 cases as WPT's `resources/test.js` compares them (docs/conformance.md).
 
-## The `css` crate
+## The `flint_css` crate
 
 `crates/css` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM, its style sheets and the viewport become the computed style of each
 element, by a deterministic cascade (F09, §6's CSS contract). It reads the tree of a `nest::node::Dom`. Numbers are
@@ -476,7 +476,7 @@ colors are doubles, those of the can coral ([cans.md](cans.md)).
 A session's style sheets hold at most `sheet::MAX_RULES` (100,000) rules, and declarations and parts of values that come to
 `sheet::MAX_WEIGHT` (2,000,000) together, which bounds their memory. `Block::weight` counts them, and as one part each 25 characters of a
 custom property's name and of a text that waits for its element (a custom property's value, or one with `var()` or `attr()`), once for
-the longhands of one shorthand. A sheet is parsed no further than just past either, and `webapi` then ends the page with RESOURCE_LIMIT.
+the longhands of one shorthand. A sheet is parsed no further than just past either, and `flint_webapi` then ends the page with RESOURCE_LIMIT.
 
 | Module | Public interface |
 |---|---|
@@ -489,7 +489,7 @@ the longhands of one shorthand. A sheet is parsed no further than just past eith
 | `values`, `calc`, `color`, `grammar` | specified values (`Value`, `Cv`, `Unit`) and their serialization; math functions (`calc`, `min`, `max`, `clamp`, `sign`, `abs`) with CSS Values 4's simplification, `infinity`, `-infinity`, `NaN` and the negative zero within a calculation (at its top an infinite value is 2^25, an angle 33554160deg, NaN zero), units converted by their exact ratios in millionths; and CSS Values 5's `sibling-index()` and `sibling-count()`. Two things differ from the standards: `sign()` takes a percentage where nothing can resolve it, and `sibling-index()` and `sibling-count()` are taken within a math function alone; CSS Color 4 and 5 colors (`Color {value, of, to_rgb8, resolve}`, `value` being the can coral's color, which has the spaces, their conversion, gamut mapping into sRGB by CSS Color 4's Binary Search Gamut Mapping with Local MINDE, the one of its three algorithms Flint uses wherever a color is gamut mapped, and mixing, which `color-mix()`, animations and gradients share: every form, `color-mix()` and relative colors among them, a color function whose math functions need the element's units kept as written until `with_units` is given them, a color function that depends on `currentcolor` kept as written until `resolve` is given it; a relative `rgb()`, `hsl()` or `hwb()`, and a mix in `srgb`, `hsl` or `hwb`, resolved to `color(srgb …)`); the shared grammars (positions, images: URLs, `image-set()`, `image()`, `cross-fade()`, `light-dark()`'s image form (its light image, `none` as `image(transparent)`), and linear, radial and conic gradients, repeating or not, with a color interpolation method before or after their geometry; shadows, 2D transforms, easing, grid tracks and lines, font families, box alignment) |
 | `colorform` | the declared values of `color-mix()`, `light-dark()`, `contrast-color()` and relative colors as text (CSS Color 5 §9), which `Color` keeps in `written` until it is computed |
 | `space` | fixed-point numbers with 32 fraction bits, in which geometry and animations are worked out: `mul`, `div`, `ratio`, `sqrt`, `log2`, `exp2`, `sin_cos`, `atan2`, `to_real` and `of_real`, to doubles and back, and `geometry_of_real`, `of_real` for the geometry of a page, at most 2³⁰ in size |
-| `change` | `Change`, what `Computer::time_changed` says became another in the document's styles: nothing; transforms and opacities alone, with the elements, for which the boxes stay in the flow that they are in (`layout::place::stir`); what is only painted, for which they are made again on the same layout; or more. A property that is on neither list counts as more |
+| `change` | `Change`, what `Computer::time_changed` says became another in the document's styles: nothing; transforms and opacities alone, with the elements, for which the boxes stay in the flow that they are in (`flint_layout::place::stir`); what is only painted, for which they are made again on the same layout; or more. A property that is on neither list counts as more |
 | `animate` | CSS animations and transitions: `ease` (CSS Easing 1's keywords, `cubic-bezier()`, `steps()`), `interpolate` (computed values component by component, discretely otherwise), `sample` (the timing model's phases, iterations and directed progress), `apply` (a style's animations sampled at `Computer::time`, which `Computer::style` does; a keyframe's `!important` declarations ignored and a property an `!important` declaration won left), `animation_events`, `Transition {value_at, events}` |
 | `ua` | the style sheets of the HTML Standard's Rendering section (`SHEET`, `QUIRKS`, `DROP_DOWN`, `HINTS`, `BORDERED`, `LATER_HINTS`), generated by `tables/css/ua.py` from deps.lock's snapshot |
 | `ua_svg` | `SHEET`: the rendering rules of SVG 2's user agent style sheet (Appendix A), written by hand: inner `svg` and the other viewport elements clip, never-rendered elements do not display; `REPLACED`: CSS Overflow 4 §3.1's rule that HTML's replaced elements clip their overflow |
@@ -519,7 +519,7 @@ resolved values of `width`, `height`, the margins, paddings and insets are their
 which layout gives through `Used`; without layout they are the computed values. Every walk is bounded: selector
 and calc nesting at 32, @import at 16, and var() substitution at 32 levels and a million code points. A selector may take
 268,435,456 steps (`forage::MAX_STEPS`), asked of one element or, by `matched`, of the whole tree. Past that no style is worked out
-any more (`Computer::has_refused_selector`), and `webapi` ends the page with RESOURCE_LIMIT and a line in the console that names the limit: as
+any more (`Computer::has_refused_selector`), and `flint_webapi` ends the page with RESOURCE_LIMIT and a line in the console that names the limit: as
 it loads, where script asks for a style or a layout, and once the styles of a page that has loaded are worked out again
 (tests/page/limits_test.py, `named`).
 
@@ -533,8 +533,8 @@ runs the frozen CSS manifest's css-values pages as WPT's parsing and computed-va
 ## The JavaScript engine's crates
 
 The engine of F05 is a set of crates under `crates/js`, each `#![total]` and [proved](trust-register.md#what-proved-means). Source text flows through them
-in this order: the can `diamondback` makes a syntax tree with the grammar's early errors; `js_compiler` analyses
-its scopes, applies the early errors that need them, and emits a `js_bytecode::Unit`; the `js` crate runs units.
+in this order: the can `diamondback` makes a syntax tree with the grammar's early errors; `flint_js_compiler` analyses
+its scopes, applies the early errors that need them, and emits a `flint_js_bytecode::Unit`; the `flint_js` crate runs units.
 The leaf crates never call user code: `js_number` (digits to doubles),
 `js_math`, `js_bigint` (what BigInt adds to the can mathcan's integers, and Number formatting), `js_string` (UTF-16 text over
 the can unicoil's case mapping and normalization) and `js_date`. Identifiers and regular expressions have Unicode 17.0.0's data, strings 18.0.0's
@@ -542,10 +542,10 @@ the can unicoil's case mapping and normalization) and `js_date`. Identifiers and
 
 | Crate | Public interface |
 |---|---|
-| `js_compiler` | `compile(source, tree, Goal, strict) -> Unit` or a `CompileError` (`Pattern`, for a regular expression that is not valid, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function; `regexp::compile(pattern, flags) -> (Flags, Regex)`, for literals and RegExp objects, over the can `strike`, which matches |
-| `js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
+| `flint_js_compiler` | `compile(source, tree, Goal, strict) -> Unit` or a `CompileError` (`Pattern`, for a regular expression that is not valid, `TooDeep`, `Limit`), for a Script, Module, eval or dynamic function; `regexp::compile(pattern, flags) -> (Flags, Regex)`, for literals and RegExp objects, over the can `strike`, which matches |
+| `flint_js_bytecode` | `Unit` (codes, strings, BigInt and RegExp literals, templates, scopes, a script's `Declarations`, a module's `Module` record) and `Op`, each op's stack effect documented with it |
 | `js_math` | the Math functions that are JavaScript's own, on double bits: `round`, `sign`, `clz32`, `imul`, `pow`; and `Random` |
-| `js` | `Agent<H: Host>`, made by `Agent::new(host)`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; `use_global_proxy(given) -> proxy`, the object that stands for the current realm's global object in script, `given` being one that stood for another realm's until now; `retire_realm(realm)`, whose intrinsics then live while script can reach an object of the realm, and `take_dead_realms()`, those that it cannot reach any more; the trait `Host`, which is a `Clock` with `call(agent, id, function, this, arguments, new_target, budget)`, run for each function made with `Builtin::Host(id)` or `Builtin::HostConstructor(id)`, during which the collector keeps what the function allocates and what `get`, `call` and `construct` give it, and what it hands to `keep`, `trace(out: &mut Roots)`, the values it keeps for the collector (`values` always, each of `links` while the object beside it lives, and those of `realms` while an object of the realm beside them does; `heap.take_freed()` then gives the platform objects that collections freed), and `may_compile(realm, source, place) -> bool`, asked before eval or Function compiles a string in a realm, an EvalError if not (§19.2.1.2); `Kind::Platform {class, handle}`, a host's object, read by `platform_object(value)`; the trait `Clock` (`now() -> Option<i64>`, milliseconds since the epoch), which Date.now, `new Date()` and `Date()` read at each call (§21.4.3.1, F06), a clock that cannot be read stopping the task with `Defect`: the host gives a real clock (the Test262 runner's, from `SystemTime::checked_now`), a unit test a fixed one, so the crate itself stays confined; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
+| `flint_js` | `Agent<H: Host>`, made by `Agent::new(host)`, whose realm is 0; `create_realm() -> realm` and `enter_realm(realm) -> realm before`, for code to run in another realm; `use_global_proxy(given) -> proxy`, the object that stands for the current realm's global object in script, `given` being one that stood for another realm's until now; `retire_realm(realm)`, whose intrinsics then live while script can reach an object of the realm, and `take_dead_realms()`, those that it cannot reach any more; the trait `Host`, which is a `Clock` with `call(agent, id, function, this, arguments, new_target, budget)`, run for each function made with `Builtin::Host(id)` or `Builtin::HostConstructor(id)`, during which the collector keeps what the function allocates and what `get`, `call` and `construct` give it, and what it hands to `keep`, `trace(out: &mut Roots)`, the values it keeps for the collector (`values` always, each of `links` while the object beside it lives, and those of `realms` while an object of the realm beside them does; `heap.take_freed()` then gives the platform objects that collections freed), and `may_compile(realm, source, place) -> bool`, asked before eval or Function compiles a string in a realm, an EvalError if not (§19.2.1.2); `Kind::Platform {class, handle}`, a host's object, read by `platform_object(value)`; the trait `Clock` (`now() -> Option<i64>`, milliseconds since the epoch), which Date.now, `new Date()` and `Date()` read at each call (§21.4.3.1, F06), a clock that cannot be read stopping the task with `Defect`: the host gives a real clock (the Test262 runner's, from `SystemTime::checked_now`), a unit test a fixed one, so the crate itself stays confined; `parse_script(source) -> unit` and `evaluate_script(unit)`; `parse_module(source) -> module`, `default_export_module(value)` (a JSON module's record), `run_module(module) -> promise`; `take_requests() -> Vec<LoadRequest>` and `finish_load(id, module or error)`; `run_jobs()`. Each fails with an `Abrupt`: `Throw(value)`, or the limits `Fuel`, `Heap` and `Defect` |
 
 ### Implementation-defined behaviour
 
@@ -569,7 +569,7 @@ properties.
 
 ### Limits
 
-Each task runs within docs/specification.md §11's limits, which the `js` crate's agent enforces. A task is one call
+Each task runs within docs/specification.md §11's limits, which the `flint_js` crate's agent enforces. A task is one call
 of an entry point of the agent that runs code: `evaluate_script` (a script and the jobs it queues), `run_jobs` (a
 microtask checkpoint, the jobs that loads and timers queued), `finish_load` (a module the host loaded, and the
 loading it continues) or `run_module`; each starts with the whole fuel.
@@ -598,7 +598,7 @@ point, fit. §11's wall-clock deadline stays authoritative over the fuel: a task
 between two charges, which for a long loop body is many minutes, and it is the deadline of the command, kept from outside the worker, that
 bounds its time.
 
-## The `webapi` crate
+## The `flint_webapi` crate
 
 `crates/webapi` is `#![total]` and [proved](trust-register.md#what-proved-means): the bindings of the DOM, fetch, timers and storage to a page's
 JavaScript realm (F06–F08, F14). `Window` is the engine's host in a page: its functions are unconfined, since they read
@@ -610,7 +610,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `base64` | `btoa(units)`, `atob(units)` (none for an InvalidCharacterError): HTML §8.4, by the can basilisk ([cans.md](cans.md)) |
 | `blob` | `Blob {bytes, kind, new(parts, type, native), slice(start, end, content_type), size}`, `File {blob, name, last_modified}`, `Part`, `normalize_type`, `native_line_endings`, `Store {new, add(origin, generation, uuid, blob) -> url, resolve(url), revoke(url, origin), unload(generation), bytes}`, `MAX_BLOB_BYTES` (16 MiB, for one blob and for a page's store): Blob, File and blob URLs (File API §3, §4, §8) |
 | `body` | `FormData {new, append, delete, get, get_all, has, set}`, `Entry`, `Value`, `Given`, `create_entry(name, value, filename, now)`, `multipart(entries, boundary)`, `crlf`, `scalar`; `Init`, `extract(init, boundary) -> Extracted {bytes, kind}`; `parse_multipart(bytes, boundary, now)`, `form_data_of(bytes, mime_type, now)`, `utf8_decode`: FormData's entry list (XHR §5), the multipart/form-data encoding (HTML §4.10.21.8), extracting a body with type (Fetch §5.2), and the Body mixin's formData() and text() (Fetch §5) |
-| `canvas` | `Canvases {shows(element), picture(element), forget}`: the bitmaps of the canvases that have a context; `member`, `of_node`, `attribute_changed`, `cloned`: `getContext`, the 2D context, ImageData and TextMetrics (HTML §4.12.5), over `paint::canvas`. A drawing may take as much work as the task's fuel still pays for, 17 of `paint::canvas`'s to a step, and is then paid by what it took; one that would take more draws nothing and ends the task. What only adds to a path is paid by its call. The 10 million steps of a task reach the most that a path keeps, 56 MiB for each canvas; many canvases' paths are bounded by the session's 480 MiB alone |
+| `canvas` | `Canvases {shows(element), picture(element), forget}`: the bitmaps of the canvases that have a context; `member`, `of_node`, `attribute_changed`, `cloned`: `getContext`, the 2D context, ImageData and TextMetrics (HTML §4.12.5), over `flint_paint::canvas`. A drawing may take as much work as the task's fuel still pays for, 17 of `flint_paint::canvas`'s to a step, and is then paid by what it took; one that would take more draws nothing and ends the task. What only adds to a path is paid by its call. The 10 million steps of a task reach the most that a path keeps, 56 MiB for each canvas; many canvases' paths are bounded by the session's 480 MiB alone |
 | `clone` | `clone(agent, value, budget)`: structured cloning within a page (HTML §2.7) |
 | `collections` | `List`, `Lists`, `install(agent)`, `list(agent, List) -> Value`, `platform(agent, value) -> Option<(class, handle)>`, `trap`, `member`, `of_node`: NodeList, HTMLCollection, NamedNodeMap, DOMTokenList and DOMStringMap, each an engine Proxy whose handler is the host's own, so that their indexed and named properties are live (Web IDL §3.9) |
 | `console` | `Console`, `member`: console's functions, which write text to the page's messages (Console §1) |
@@ -620,7 +620,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `csp` | `List {csp: Rc<muzzle::Csp>, integrity}`, whose policies a document's open fetches share; `List::none(origin)`, `add_meta(content) -> bool`, which takes no policy longer than `MAX_META` (64 KiB); `unimplemented(list)`: a directive that has a document refused; `upgrades(list)`: whether it upgrades its insecure requests; `check_inline`, `check_form`, `kind_of(destination)`: Content Security Policy Level 3, by the can muzzle ([cans.md](cans.md)), whose own `check_request` and the like callers ask for the rest |
 | `cssom` | `Styles {attach(element, sheet, url, origin_clean, title, alternate), import, detach, used, ...}`, `PageSheet`, `Declarations`, `Used`, `sheet_object(agent, number)`, `module_sheet(agent, source, base)`, `property`, `is_styles`, `member`, `of_node`: the page's style sheets and which of them count, their rules and declarations as script sees them, the sheets a document adopts, and getComputedStyle, over `css` (CSSOM §6, §7) |
 | `details` | `Details`, `changed(agent, element)`, `run_task`, `TOGGLE_TASK`: the toggle event of a `details` element (HTML §4.11.1) |
-| `drawing` | `read(bytes, fragment)`: an SVG file as a `layout::svg::Drawing`: its `use` elements hold copies of what they name, `:target` is what the URL's fragment names, no script runs and nothing is loaded; `size(drawing)`: its natural size, or what the default object size of 300 × 150 gives it |
+| `drawing` | `read(bytes, fragment)`: an SVG file as a `flint_layout::svg::Drawing`: its `use` elements hold copies of what they name, `:target` is what the URL's fragment names, no script runs and nothing is loaded; `size(drawing)`: its natural size, or what the default object size of 300 × 150 gives it |
 | `dynamic` | `Document {xml, throw_counter, ignore_destructive_writes, unload_counter, active_parser_aborted}`; `open -> Open`, `write -> Write`, `close -> Close`, each or a `Refusal` (InvalidStateError, SecurityError), and `text`: dynamic markup insertion's decisions (HTML §8.4) |
 | `encoding` | `Decoder {new(fatal, ignore_bom), decode(bytes, stream) -> Option<Vec<u16>>}`, `encode`, `encode_into(source, capacity) -> (bytes, read)`: TextDecoder and TextEncoder for UTF-8 (Encoding §4.2, §7); `declared` and `prescan`: the encoding that a document declares, by its header, its byte order mark and its first bytes (HTML §13.2.3) |
 | `encodings` | `LABELS`: the Encoding Standard's labels, generated |
@@ -641,8 +641,8 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `interfaces` | `INTERFACES`, `MEMBERS`, `FUNCTIONS` and the tables and constants beside them: the page's Web IDL interfaces, which `tables/webapi/generate.py` writes from the profile |
 | `json` | `parse(units) -> Option<Document>`, `Document {nodes, node, member}`, `Node {kind, string, keys, children}`: JSON parsed to an Infra value as JSON.parse reads it |
 | `loading` | `Kind {Html, Text, Image, Xml, Other}`; `kind_of(headers, start) -> (Kind, type)`: what a response is shown as (HTML §7.4.5), by its Content-Type or its first bytes (MIME Sniffing §7.1); `show_image`: the tree of an image's document; `fill` |
-| `line` | `Line {new(requests, replies, generation, hosts), trust(bundle, deadline), start(fetch) -> id, pump(deadline), take(id) -> Option<Ended>, head(id), take_bytes(id), abandon(id), which cancels it, abandon_all, exchange(fetch) -> Ended, has_room, address(name), patience}`, `Ended`, `Failure` (`Timeout`, `Network`, `Refused(code)`), `now_ms`, `PATIENCE` (30 s), `MAX_OPEN` (8): the page's exchanges with the network over a pair of descriptors that its host gives it, in `wire`'s frames with `transport`'s payloads. Several are open at once, and script may wait for one until its deadline (a synchronous XMLHttpRequest). `hosts` are the names the page may reach, each with its subdomains, and their addresses |
-| `markup` | `member(agent, id, node, arguments, budget)`, `parse_unsafe`: querySelector, querySelectorAll, closest and matches by the can forage's `Finder`, which may take as many steps as the task has fuel for, and innerHTML, outerHTML, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe over `html`'s fragment parser (DOM §4.2.6, HTML §8.5) |
+| `line` | `Line {new(requests, replies, generation, hosts), trust(bundle, deadline), start(fetch) -> id, pump(deadline), take(id) -> Option<Ended>, head(id), take_bytes(id), abandon(id), which cancels it, abandon_all, exchange(fetch) -> Ended, has_room, address(name), patience}`, `Ended`, `Failure` (`Timeout`, `Network`, `Refused(code)`), `now_ms`, `PATIENCE` (30 s), `MAX_OPEN` (8): the page's exchanges with the network over a pair of descriptors that its host gives it, in `flint_wire`'s frames with `flint_transport`'s payloads. Several are open at once, and script may wait for one until its deadline (a synchronous XMLHttpRequest). `hosts` are the names the page may reach, each with its subdomains, and their addresses |
+| `markup` | `member(agent, id, node, arguments, budget)`, `parse_unsafe`: querySelector, querySelectorAll, closest and matches by the can forage's `Finder`, which may take as many steps as the task has fuel for, and innerHTML, outerHTML, insertAdjacentHTML, setHTMLUnsafe and Document.parseHTMLUnsafe over `flint_html`'s fragment parser (DOM §4.2.6, HTML §8.5) |
 | `matrix` | `Matrix {elements, is_2d, of_2d, set}`, `object`, `member`: the DOMMatrix that a canvas's `getTransform` gives (Geometry Interfaces 1 §5) |
 | `mime` | `parse(units) -> Option<mimic::MimeType>` and `is_javascript_essence_match(units)`: MIME types in UTF-16 text, such as an attribute's. The MIME Sniffing Standard's MIME types (§4) are the can mimic's ([cans.md](cans.md)), which the other modules call with bytes |
 | `mixed` | `prohibits(client)`, `upgrade(url, Destination, from_image_set, client) -> bool`, `should_block_request`, `should_block_response`: Mixed Content (§4) |
@@ -666,7 +666,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `sources` | `Written {url, line, column, muted}`, `Shown`, `Sources`, `here(agent)`, `of_error`, `refused`: where the page's scripts were written, which reports and violations show |
 | `srcset` | `parse(units) -> Vec<Candidate>`, `source_size`, `select -> Chosen`, `is_supported_type`: which image an `img` element shows (HTML §4.8.4.3) |
 | `sri` | `parse_metadata(units) -> tinseal::Integrity`, `matches(bytes, metadata) -> bool`, `may_consume(consumer, existing) -> bool`: Subresource Integrity's checks (§3.3), by the can tinseal; `Policy`: the `Integrity-Policy` header (§3.10) |
-| `storage` | `area(agent, Area)`, `member`, `set`, `cookie(agent, document, new, budget)`: localStorage, sessionStorage and document.cookie, over the page's `storage` and `jar`, `session`'s own (HTML §12.2, §3.1.4) |
+| `storage` | `area(agent, Area)`, `member`, `set`, `cookie(agent, document, new, budget)`: localStorage, sessionStorage and document.cookie, over the page's `storage` and `jar`, `flint_session`'s own (HTML §12.2, §3.1.4) |
 | `text` | `utf8(units)`, `units(bytes)`: UTF-16 strings and UTF-8; `whole(units)`, `units_of_whole(bytes)`: a string and the bytes that keep it whole, its lone surrogates too |
 | `things` | `Things`, `Thing`, `make`, `new_headers`, `byte_string`, `member`, `next`: URL, URLSearchParams, TextEncoder, TextDecoder and Headers as scripts see them, with their iterators |
 | `traversal` | `Traversers`, `create`, `member`: NodeIterator and TreeWalker, whose filters are script (DOM §6) |
@@ -697,7 +697,7 @@ within one page and not across pages, integrity, mixed content and data: URLs.
 `tests/webapi/gate.py` selects the gate's cases from the frozen manifest and gives each the URL WPT's own manifest code
 says it loads at (`//tests/webapi:gate_test`).
 
-## The `layout` crate
+## The `flint_layout` crate
 
 `crates/layout` is `#![total]` and [proved](trust-register.md#what-proved-means): the DOM, its computed styles and the fonts become a box tree and its
 geometry (F10, §6's layout contract). Coordinates are integers in layout units, 1/64 of a CSS pixel (a device pixel
@@ -706,7 +706,7 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 
 | Module | Public interface |
 |---|---|
-| `tree` | `build` (the DOM and a `css::document::Computer`, with the fonts' metrics through `text::CssMetrics`, become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow, inline_ancestors}` (`inline_ancestors`: the inline boxes a block was split out of, CSS 2 §9.2.1.1); `Images`, the natural sizes of the images the host loaded (an `img`'s and each background layer's `url()`, and by `masked` a mask layer's, which may be an SVG file), the `svg::Drawing` of an `img` that shows an SVG file, and the `Control` that a form control shows in place of its children; `Tree::svgs`, the scenes of the outer `svg` elements and of those files, which `Replaced::svg` names |
+| `tree` | `build` (the DOM and a `flint_css::document::Computer`, with the fonts' metrics through `text::CssMetrics`, become a `Tree` of `LayoutBox`es: elements, text, line breaks, `::before`, `::after` and list markers, with CSS 2 §9.2's anonymous block boxes and CSS 2 §17.2.1's anonymous table objects); `Tree {get, children_of, parent_of, replaced_of, spans_of, display, is_inline_level, is_out_of_flow, inline_ancestors}` (`inline_ancestors`: the inline boxes a block was split out of, CSS 2 §9.2.1.1); `Images`, the natural sizes of the images the host loaded (an `img`'s and each background layer's `url()`, and by `masked` a mask layer's, which may be an SVG file), the `svg::Drawing` of an `img` that shows an SVG file, and the `Control` that a form control shows in place of its children; `Tree::svgs`, the scenes of the outer `svg` elements and of those files, which `Replaced::svg` names |
 | `style` | `BoxStyle::of`: the computed values layout and paint read, typed (lengths, percentages and calc() as `Len`, display, position, floats, borders, fonts, white space, vertical-align, counters, aspect-ratio, outline, opacity, z-index; box alignment, flex, grid, transforms and text-overflow through the modules below; and `decor`) |
 | `decor` | `Decor {of, none, load, square}`: what paint alone reads of a style: the background layers (image, position, size, repeat, origin, clip, attachment, and the image the host loaded for a `url()`, an `image-set()` standing for the option a 1 dppx display shows, an `image()` for its URL or its color, mirrored by its `ltr`/`rtl` tag), the corner radii, the box shadows, `object-fit` and `object-position`, the border image (`BorderImage`: its image, slices, widths, outsets and repeat), and the mask layers (`MaskLayer`: a layer as a background's is, or the `svg::Drawing` that it shows, whether it is clipped, whether its luminance counts, and its `Composite`); `content_image`, the image a `content` of one image replaces an element's content with; `marker_image`, what a list item's `list-style-image` makes its marker (`MarkerImage`: none, an image of natural size, an image without one drawn as a 1em square's layer, or one that failed, which leaves the marker to `list-style-type`) |
 | `svg` | an outer `svg` element's natural size (`natural`: its `width` and `height` attributes where they are absolute lengths, none where absent or a percentage, and its ratio from its `viewBox`, else from both natural sizes) and its `Scene`: its shapes and paths with their computed fill and stroke, the gradients and patterns those name (`Server`, and `Pattern`s numbered so that a pattern's content names only smaller numbers), taken along their `href` chains (SVG text, outside F11, is not drawn), inside the viewports, transform properties and opacity groups of the elements around them, lengths that depend on a viewport left for paint to resolve; `Drawing`, an SVG file as a picture: a scene with `picture` set, which paint sizes and places as `object-fit` and `object-position` say, its natural size and its ratio |
@@ -725,7 +725,7 @@ at the profile's device pixel ratio of 1), and every coordinate layout makes is 
 | `intrinsic` | min-content and max-content widths (CSS Sizing 3 §5), a replaced element's by §5.1: its natural width, or what its min and max heights give through its ratio, or with a ratio and no natural size zero and a length min size's width or the initial containing block's |
 | `lists` | list marker and counter text: `counter_text` for CSS Counter Styles 3's `decimal`, `decimal-leading-zero`, `lower-alpha`, `upper-alpha`, `lower-latin`, `upper-latin`, `lower-roman` and `upper-roman`, and the `disc`, `circle`, `square` and `disclosure-open`/`-closed` bullets |
 | `frag` | `Layout`: by box, its `Geometry` (border box, margins, borders, paddings, inline fragments, baselines, overflow rectangle, whether it clips its content to its border box), its line boxes, and the page's text runs and collapsed borders |
-| `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which `font::helper::Helper` implements over the codec and font helper; sizes and positions in 1/64 px. `CssMetrics` gives css the x-height and "0" advance of an element's font for `ex` and `ch` |
+| `text` | `Fonts`: face selection, metrics, shaping, glyph masks, UAX #14 line breaks and UAX #9 levels, which `flint_font::helper::Helper` implements over the codec and font helper; sizes and positions in 1/64 px. `CssMetrics` gives css the x-height and "0" advance of an element's font for `ex` and `ch` |
 | `geom` | layout units, `Rect`, `Pixels`, snapping, and the saturating `add`, `sub`, `scale`, `muldiv` and `wide` all layout arithmetic goes through |
 
 Where CSS Text 3 §4.1.3 leaves the segment break transformation to the user agent ("The rules for this operation
@@ -759,7 +759,7 @@ above the baseline and descent below it; its background and borders are drawn ar
 normal`, the line's height also encloses the ascent and descent of the faces its fallback glyphs come from (CSS
 Inline 3 §4.1).
 
-A host builds the tree with `tree::build`, then lays it out with `block::layout` and gives `css::computed::Used` the
+A host builds the tree with `tree::build`, then lays it out with `block::layout` and gives `flint_css::computed::Used` the
 geometry it asks for. Every walk is bounded: the box tree at depth 512 (`tree::MAX_DEPTH`) and 1,048,576 boxes, an SVG
 scene at depth 256 (`svg::MAX_DEPTH`), a table at 1,000 columns and 65,535 rows. A tree or a scene past its bound is
 `TreeError::TooLarge`. Layout's own calls go 512 deep too, and may be deeper than the tree: `Layout::depth_limited` is then the
@@ -774,7 +774,7 @@ positioning and text-overflow, laid out with Ahem's metrics), `//tests/wpt_rende
 compare their pixels (docs/conformance.md), and `//tests/goldens:golden_test` (below). `//tests/frames:frames_test` counts the layouts of pages
 (`View::layouts`): a frame of a page that is only scrolled, or on which nothing but transforms, opacities and what is only painted is animated, makes none, but where a transform begins or ends, or the colors of borders that collapse change.
 
-## The `paint` crate
+## The `flint_paint` crate
 
 `crates/paint` is `#![total]` and [proved](trust-register.md#what-proved-means): a laid-out page becomes a display list, and a display list becomes
 premultiplied RGBA8 pixels (F11, §6's paint contract). The can scrawl draws ([cans.md](cans.md)): paths, strokes, gradients and scaled images, in
@@ -823,17 +823,17 @@ channel, and at most 2% of the pixels different. Since every flow box has a colo
 by a pixel fails, which holds §14's ±1 CSS px geometry. `//tests/goldens:goldens_current` fails unless every PNG is
 what `generate.py` draws.
 
-## The `font` crate
+## The `flint_font` crate
 
-`crates/font` gives layout and paint their fonts and text (F10, F11): `layout::text::Fonts` over the codec and font
+`crates/font` gives layout and paint their fonts and text (F10, F11): `flint_layout::text::Fonts` over the codec and font
 helper, and CSS's line-break opportunities. It is a [proved](trust-register.md#what-proved-means) build, so a proved crate can depend on it: no function
 of it panics, whatever the helper answers, and every function ends but those that wait for the helper, whose reads
 and writes may block. A caller of those is `#[unconfined]` and not `#[total]`.
 
 | Module | Public interface |
 |---|---|
-| `helper` | `Helper {new(jobs, replies), install_face, add_face, alias_face, end_page, failure}`, which implements `layout::text::Fonts` over the codec helper's descriptors: CSS Fonts 4's face matching over the bundled faces (fontIds 0 to 9: sans-serif, serif and monospace, regular and bold, italic but for monospace), installed faces and a page's @font-face faces, with fallback through the bundled families for a character the chosen face lacks; metrics, shaping, glyph masks and bidi levels from the helper's jobs, each checked by `wire::ipc`'s codec channel. Layout's `Fonts` has no failure of its own: a helper that breaks the protocol or fails a job leaves every later answer empty and `failure` saying why, which the host checks before it uses a page |
-| `linebreak` | `opportunities(text, word_break)`: a `layout::text::Break` before each code point, one for each and `Break::None` before the first, as its contract says: UAX #14's, by the can kink ([cans.md](cans.md)), with CSS Text 3's rules: `word_break` gives each code point's `word-break`; a small kana may start a line (`line-break: normal`); a line may break between the letter units of Thai and its like, and before and after U+FFFC, which stands for an atomic inline, beside any character but a line's end and those of class GL, WJ and ZWJ other than U+00A0; none breaks inside an extended grapheme cluster, but between a space and a mark or a joiner after it |
+| `helper` | `Helper {new(jobs, replies), install_face, add_face, alias_face, end_page, failure}`, which implements `flint_layout::text::Fonts` over the codec helper's descriptors: CSS Fonts 4's face matching over the bundled faces (fontIds 0 to 9: sans-serif, serif and monospace, regular and bold, italic but for monospace), installed faces and a page's @font-face faces, with fallback through the bundled families for a character the chosen face lacks; metrics, shaping, glyph masks and bidi levels from the helper's jobs, each checked by `flint_wire::ipc`'s codec channel. Layout's `Fonts` has no failure of its own: a helper that breaks the protocol or fails a job leaves every later answer empty and `failure` saying why, which the host checks before it uses a page |
+| `linebreak` | `opportunities(text, word_break)`: a `flint_layout::text::Break` before each code point, one for each and `Break::None` before the first, as its contract says: UAX #14's, by the can kink ([cans.md](cans.md)), with CSS Text 3's rules: `word_break` gives each code point's `word-break`; a small kana may start a line (`line-break: normal`); a line may break between the letter units of Thai and its like, and before and after U+FFFC, which stands for an atomic inline, beside any character but a line's end and those of class GL, WJ and ZWJ other than U+00A0; none breaks inside an extended grapheme cluster, but between a space and a mark or a joiner after it |
 
 The host gives the helper's descriptors: the WPT runner (`tests/wpt_render`) starts the codec helper itself and
 passes its pipes as descriptors 3 and 4, with Ahem installed as WPT requires of a browser under test.

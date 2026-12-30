@@ -57,8 +57,10 @@ not been measured. With `--proof-files` it makes one build of all that it proves
 
 What it uses is Rattle's library, a published can or another member. For the crate NAME in `crates/FOLDER`:
 
-1. Write `crates/FOLDER/rack.toml`, as `crates/wire` has it, with what only its tests use under `[test-dependencies]`, and a README. For a library
-   run `scripts/crate-notices.sh`, which writes its `LICENSE`, and a `NOTICE` if `THIRD-PARTY-NOTICES.md` lists files of it.
+1. Write `crates/FOLDER/rack.toml`, as `crates/wire` has it, with what only its tests use under `[test-dependencies]`, and a README. All of
+   RattleRack has one list of names, so the name of a library that only flint uses begins with `flint_`; a library of general use has a
+   plain name that the registry does not have yet. For a library run `scripts/crate-notices.sh` too, which writes its `LICENSE`, and a
+   `NOTICE` if `THIRD-PARTY-NOTICES.md` lists files of it.
 2. Add the folder to `rack-workspace.toml` and to the ignored folders of `REPO.bazel`, and run `rack lock`. For a can that is new in
    `rack.lock`, see [cans.md](cans.md).
 3. In `MODULE.bazel`, name the crate beside the others:

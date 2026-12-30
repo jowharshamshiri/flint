@@ -1,4 +1,4 @@
-"""font::helper::Helper against the codec helper (docs/specification.md F10, F11): face selection, metrics, shaping,
+"""flint_font::helper::Helper against the codec helper (docs/specification.md F10, F11): face selection, metrics, shaping,
 glyph coverage, bidi levels and line breaks as layout gets them, in layout units (1/64 px, y down).
 
     client_test.py CLIENT CODEC FONT AHEM VARIABLE STYLED PLAIN_MATH VARIED_MATH

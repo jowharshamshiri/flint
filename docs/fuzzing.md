@@ -80,7 +80,7 @@ Inputs come from the WPT and Test262 snapshots, the schemas, and grammars for HT
 - **The product's programs.** One input in 16, all of `codec`, and each that reaches new code, also runs in a plain build, whose answers have
   to be the same bytes.
 - **An engine that collects before each op.** A cell that native code still holds, and that no root of the collector reaches, is lost only
-  if a collection falls in the script that this code calls, which hardly any input brings about. `tests/fuzz/collects` builds the `js` crate
+  if a collection falls in the script that this code calls, which hardly any input brings about. `tests/fuzz/collects` builds the `flint_js` crate
   so that it collects at every safepoint. Each input of `js` that the product's program gets also runs there and in an engine with the same
   4,000 steps that collects as the product does, and the two have to answer alike. A run of `js` begins with the scripts of
   `callbacks.txt`, in each of which an op or a builtin holds something while script runs; whoever adds a builtin that calls script adds

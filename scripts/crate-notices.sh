@@ -1,5 +1,5 @@
 #!/bin/bash
-# Writes LICENSE and NOTICE of each library in crates/, whose can has to hold them (docs/rack.md): flint's licence, and what
+# Writes LICENSE and NOTICE of each library in crates/ and tests/support/, whose can has to hold them (docs/rack.md): flint's licence, and what
 # THIRD-PARTY-NOTICES.md says of the crate's files that come from others' work, with the licence of each.
 #
 #   scripts/crate-notices.sh
@@ -57,6 +57,6 @@ while IFS= read -r manifest; do
     fi
     changed+=("$crate/$file")
   done
-done < <(git ls-files --cached --others --exclude-standard 'crates/*rack.toml')
+done < <(git ls-files --cached --others --exclude-standard 'crates/*rack.toml' 'tests/support/*rack.toml')
 [ ${#changed[@]} = 0 ] || [ "$*" != --check ] || fail "not what THIRD-PARTY-NOTICES.md and LICENSE give: ${changed[*]}. Run scripts/crate-notices.sh"
-echo "the licences and notices of the libraries in crates/: ${#changed[@]} files written"
+echo "the licences and notices of the libraries in crates/ and tests/support/: ${#changed[@]} files written"

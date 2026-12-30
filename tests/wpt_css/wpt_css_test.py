@@ -1,4 +1,4 @@
-"""Runs the subtests that the frozen CSS manifest gives to the css-values gate through the css crate, checking each as WPT's
+"""Runs the subtests that the frozen CSS manifest gives to the css-values gate through the flint_css crate, checking each as WPT's
 css/support/parsing-testcommon.js and computed-testcommon.js check it (docs/specification.md F09, §14, T04).
 
     wpt_css_test.py RUNNER MANIFEST GENERATE PAGE

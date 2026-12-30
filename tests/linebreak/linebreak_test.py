@@ -1,4 +1,4 @@
-"""font::linebreak, which has UAX #14's rules from the can kink, whose own repository runs LineBreakTest.txt, by CSS Text 3's: its resolution
+"""flint_font::linebreak, which has UAX #14's rules from the can kink, whose own repository runs LineBreakTest.txt, by CSS Text 3's: its resolution
 of CJ for `line-break: normal`, its breaks between Southeast Asian letters where no dictionary finds words (§5.1), its breaks beside
 atomic inlines, and its `word-break` values, by the mixed-script example of §5.2.
 

@@ -2,7 +2,7 @@
 
 The frames of internal messages (docs/specification.md §8.3), with which the compatibility probes answer: the header, the JSON body as it is
 built, and `write_all` and `Body::send`, which write to standard output. They are for programs of `tests/` alone; flint's own frames are
-`wire`'s.
+`flint_wire`'s.
 
 ## Proof
 

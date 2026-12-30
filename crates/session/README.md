@@ -1,4 +1,4 @@
-# session
+# flint_session
 
 Cookies, origin storage, history and snapshots (docs/specification.md §6, §7, F13).
 

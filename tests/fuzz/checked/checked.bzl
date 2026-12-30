@@ -12,7 +12,7 @@ else is changed.
 
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 
-# A task's fuel in the copies of the js crate: a loop without an end, which much of what a fuzz target makes is, then ends in two seconds and
+# A task's fuel in the copies of the flint_js crate: a loop without an end, which much of what a fuzz target makes is, then ends in two seconds and
 # not in forty. An input that takes longer has got away from the fuel.
 JS_LINES = {"agent.rt": "pub const FUEL: u64 = 10_000_000; => pub const FUEL: u64 = 400_000;"}
 
@@ -102,17 +102,17 @@ def plain_binary(name, crate, deps, lines = {}, **kwargs):
     rattle_binary(name = name, deps = deps + ["@rattle//library/std"], **(_copy(name, crate, "main.rt", checked = False, lines = lines) | kwargs))
 
 def plain_js(name, lines):
-    """The library NAME, the js crate with `lines` in place of its own and without its proof, over the crates that it is over."""
+    """The library NAME, the flint_js crate with `lines` in place of its own and without its proof, over the crates that it is over."""
     checked_library(
         name = name,
         checked = False,
-        crate = "@js//:js",
+        crate = "@flint_js//:flint_js",
         lines = lines,
         deps = [
             "@diamondback//:diamondback",
             "@js_bigint//:js_bigint",
-            "@js_bytecode//:js_bytecode",
-            "@js_compiler//:js_compiler",
+            "@flint_js_bytecode//:flint_js_bytecode",
+            "@flint_js_compiler//:flint_js_compiler",
             "@js_date//:js_date",
             "@js_math//:js_math",
             "@js_number//:js_number",
@@ -120,5 +120,5 @@ def plain_js(name, lines):
             "@mathcan//:mathcan",
             "@strike//:strike",
         ],
-        test_deps = ["@random//:random"],
+        test_deps = ["@seeded_random//:seeded_random"],
     )

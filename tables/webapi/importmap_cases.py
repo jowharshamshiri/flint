@@ -45,7 +45,7 @@ def main():
         "//! import map registered against its base URL, and each specifier resolved as WPT expects.",
         "",
         "use crate::importmap::{self, Resolution};",
-        "use policy::url;",
+        "use flint_policy::url;",
         "use std::vec::Vec;",
         "",
         "#[partial]",
