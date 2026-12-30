@@ -16,29 +16,33 @@ How to install flint, decide what it may reach, and keep it running. [api-refere
 No process of flint that holds a page's data leaves a core dump, whatever the limit of core dumps and `kernel.core_pattern` are, so neither
 needs a setting.
 
-## Check the archive
-
-Get the maintainer's public key by another way than the archive. Then, with the archive, its `.sha256` and its `.sig` in one folder:
-
-```sh
-sha256sum --check flint-0.1106.90194-linux-x86_64.tar.zst.sha256
-openssl pkeyutl -verify -pubin -inkey flint-release.pem -rawin \
-  -in flint-0.1106.90194-linux-x86_64.tar.zst.sha256 -sigfile flint-0.1106.90194-linux-x86_64.tar.zst.sig
-```
-
-Both have to succeed. Do not unpack an archive that fails either.
-
 ## Install
 
+flint is installed with [rack](https://rattlerack.com/install), which builds it on your computer from its source. On Ubuntu 24.04, get the tools that the
+build needs:
+
 ```sh
-tar --zstd -xf flint-0.1106.90194-linux-x86_64.tar.zst
-cd flint-0.1106.90194-linux-x86_64
-./flint --self-test
+sudo apt-get install --no-install-recommends git curl make cmake pkg-config patch perl xz-utils
 ```
 
-The self-test uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
-runs on, it says which, and so does every other start of flint. Nothing is installed outside the folder; delete the folder to remove
-flint. Unpacking needs the `zstd` tool.
+Then, for you alone:
+
+```sh
+git clone --branch v0.1106.90194 https://github.com/jowharshamshiri/flint.git
+cd flint
+rack install --path crates/flint
+flint --self-test
+```
+
+On Ubuntu 23.10 and later, install it for the whole computer instead, [with leave to isolate its pages](#ubuntu).
+
+- **What a build takes.** It proves flint and its libraries, which takes about two hours and 22 GiB of free memory
+  ([each part](https://github.com/jowharshamshiri/flint/blob/main/docs/rack.md#the-large-crates)), and downloads 200 MB beside rack's own toolchain and cans. If a tool, the processor or the kernel is not enough, it stops
+  and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
+- **The self-test** uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
+  runs on, it says which, and so does every other start of flint.
+- **Where it is.** rack keeps all of flint in one folder, and puts the command `flint` on your `PATH`. `rack install --list` says whether a file of it
+  was changed.
 
 ## Let flint isolate its pages
 
@@ -48,36 +52,25 @@ refused with the same message, `flint --version` too:
 
 | The message names | Host | What an administrator does |
 |---|---|---|
-| `kernel.apparmor_restrict_unprivileged_userns` | Ubuntu 23.10 and later | Adds an AppArmor profile for flint, below |
+| `kernel.apparmor_restrict_unprivileged_userns` | Ubuntu 23.10 and later | Installs flint for the whole computer, with leave for it, below |
 | `kernel.unprivileged_userns_clone` | Debian and others, if it was turned off | Sets it to 1 |
 | `user.max_user_namespaces` | Hardened hosts | Sets it above 0 |
 | No setting | Often a container | Lets the container make user namespaces, or runs flint outside it |
 
 ### Ubuntu
 
-Ubuntu lets a program use user namespaces only if an AppArmor profile says so. An administrator does this once:
+Ubuntu lets a program use user namespaces only if an AppArmor profile names it, which is safe only for a program that root alone can change. So install flint for the
+whole computer, in the checkout's folder:
 
-1. Unpack flint into a folder that only root can write to, such as `/opt/flint`. Whoever can replace the program at that path gets what the
-   profile grants.
-2. Write `/etc/apparmor.d/flint`:
+```sh
+sudo rack install --system --allow-user-namespaces --path crates/flint
+flint --self-test
+```
 
-   ```
-   abi <abi/4.0>,
-   include <tunables/global>
+You build it, with your own rights, and root puts it in place: its files in `/opt/rattlerack/programs/flint/`, the command in `/usr/local/bin/`, and the
+profile in `/etc/apparmor.d/rack-flint`. root runs only a rack that nobody else can change. The one from apt is; for another, rack says how to give root a copy.
 
-   profile flint /opt/flint/flint flags=(unconfined) {
-     userns,
-   }
-   ```
-
-3. Load it, and check:
-
-   ```sh
-   sudo apparmor_parser -r /etc/apparmor.d/flint
-   /opt/flint/flint --self-test
-   ```
-
-flint itself never writes or loads this profile. Setting `kernel.apparmor_restrict_unprivileged_userns` to 0 works too, but takes the protection
+flint itself never writes or loads the profile. Setting `kernel.apparmor_restrict_unprivileged_userns` to 0 works too, but takes the protection
 from every program on the host.
 
 ## Decide what a session may reach
@@ -93,7 +86,7 @@ flint reads no proxy settings and no other environment variable.
 
 ## Certificates
 
-flint trusts the public certificate authorities in `resources/ca-bundle.pem`. For a server with a private authority, name its certificate as
+flint trusts the public certificate authorities in `resources/ca-bundle.pem` of its folder. For a server with a private authority, name its certificate as
 `caBundle` in the configuration; it takes the place of the public ones. There is no way to turn certificate checks off.
 
 ## Limit the resources
@@ -102,7 +95,7 @@ A session keeps its processes within 512 MiB together: past that the page ends w
 free for what a page can take between two counts. To have the kernel hold the bound as well, start flint in a systemd scope:
 
 ```sh
-systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 ./flint run --config flint.json
+systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 flint run --config flint.json
 ```
 
 flint's own count still comes first there, so a page still ends with `RESOURCE_LIMIT`. Without `MemorySwapMax=0` the kernel moves what is over the bound to
@@ -126,13 +119,28 @@ new session.
 **A snapshot is as secret as the passwords behind it.** It holds every cookie of the session, unencrypted. Give it only to flint, store it
 encrypted, and delete it when the sign-in is over.
 
-## Update and roll back
+## Update, roll back and remove
 
-flint keeps nothing on disk, so an update is another folder:
+An update is another version of the source, installed as the first was:
 
-1. Check and unpack the new archive beside the old folder.
-2. Run its self-test. On Ubuntu, the AppArmor profile has to name its path.
-3. Start new sessions from the new folder, and let the old ones end.
+```sh
+git fetch --tags
+git checkout vVERSION
+rack install --path crates/flint
+flint --self-test
+```
 
-To roll back, start sessions from the old folder again. Import only snapshots whose `version` the release knows: another is refused, and
+rack puts the new version in place of the whole old one. If the build fails, the old one stays. Sessions that run go on with the version that they were
+started with. For flint installed with `--system`, give the same options again: without `--allow-user-namespaces` rack takes the profile away.
+
+To roll back, check out the older version and install that. Import only snapshots whose `version` the release knows: another is refused, and
 changes nothing.
+
+To remove flint, with its command and all its files:
+
+```sh
+rack uninstall flint                  # or: sudo rack uninstall --system flint
+```
+
+flint itself keeps nothing on disk. What its build downloaded stays in `~/.cache/rattle-fetch`, 200 MB of archives and 490 MB unpacked, so that the next build
+need not download it again. Delete that folder whenever you like.

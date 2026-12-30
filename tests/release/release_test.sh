@@ -22,7 +22,7 @@ for text in "flint $release protocol=1" "dist/flint-$release-linux-x86_64.tar.zs
   grep -qF "$text" "$specification" || fail "the specification does not have \"$text\""
 done
 echo "PASS specification"
-others=$(grep -noE 'flint(-relink)?[ /-](relink-)?[0-9]+\.[0-9]+\.[0-9]+' "${documents[@]}" | grep -vE "[ /-]${release//./\\.}\$" || true)
+others=$(grep -noE '(flint(-relink)?[ /-](relink-)?|--branch v)[0-9]+\.[0-9]+\.[0-9]+' "${documents[@]}" | grep -vE "[ /v-]${release//./\\.}\$" || true)
 [ -z "$others" ] || fail "documents name another version than $release:
 $others"
 echo "PASS documents"

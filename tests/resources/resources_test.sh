@@ -1,5 +1,5 @@
 #!/bin/bash
-# Each file of resources/ is byte for byte the one of deps.lock's release that it is a copy of (resources/files.bzl).
+# Each file of crates/flint/resources, and each archive of crates/flint/native/sources, is byte for byte what deps.lock names (tests/resources/BUILD.bazel).
 #
 #   resources_test.sh [FILE RELEASED]...
 set -euo pipefail
@@ -13,7 +13,7 @@ differing() {
   done
 }
 
-[ $# = 28 ] || fail "the test has $(($# / 2)) files, and resources/ has 14"
+[ $# = 32 ] || fail "the test has $(($# / 2)) files, and there are 14 of the runtime's data and 2 archives"
 different=$(differing "$@")
 [ -z "$different" ] || fail "not what deps.lock's release has:
 $different"

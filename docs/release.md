@@ -1,12 +1,13 @@
 # Making a release
 
-A release is two archives that anyone can build again from its commit, and the maintainer's signature on their digests.
+A release is a commit of flint with a tag: its version. `rack install` builds flint from it on each user's computer ([operator-guide.md](operator-guide.md#install)).
+
+For a computer that has no compiler and no package manager, a release can be made into an archive to unpack as well: [the archive](#the-archive).
 
 ## Before you start
 
 - A checkout that `scripts/bootstrap.sh` has set up ([bootstrap.md](bootstrap.md)), without uncommitted changes.
-- `zstd` and `openssl` on the host, for the package's tests and for verifying.
-- The maintainer's Ed25519 key, on another machine than the one that builds.
+- `zstd` on the host, for the package's tests.
 
 ## Give it its version
 
@@ -21,7 +22,7 @@ proved and tested, so nobody chooses it:
    ```
 
    The script writes it to `bazel/release.bzl`, to `crates/flint/rack.toml`, to `release.rt` of the supervisor and of the worker, to `schemas/wire-v1.json` and
-   to the documents, which `//tests/release:release_test` holds to one another. Then it writes `crates/flint/native/sources.txt` and `rack.lock` anew.
+   to the documents, which `//tests/release:release_test` holds to one another. Then it has rack write `rack.lock` anew.
 3. Prove these two programs again, and check that nothing says another version. No other crate has it, so nothing else is proved again:
 
    ```sh
@@ -29,10 +30,16 @@ proved and tested, so nobody chooses it:
    scripts/bazel test //tests/release:release_test
    ```
 4. Commit, and tag that commit: `git tag -a vVERSION -m "flint VERSION"`.
+5. Push the commit and the tag. That is the release: a checkout of the tag is what `rack install --path crates/flint` takes.
 
-The commit raises `version.txt` by itself. That number stays the build's, which the manifest has beside the release's.
+The commit raises `version.txt` by itself. That number stays the build's, which the archive's manifest has beside the release's.
 
-## Make the archives
+## The archive
+
+The archive holds flint as it is built, to unpack and run, and the maintainer signs its digest. For it you also need `openssl`, and the maintainer's Ed25519 key, on
+another machine than the one that builds.
+
+### Make it
 
 At the tagged commit:
 
@@ -51,7 +58,7 @@ scripts/package.sh
 
 Publish the two archives together: the first alone does not meet the LGPL.
 
-## Check that it builds the same again
+### Check that it builds the same again
 
 The archives hold no time, user, path or order of the host that built them. In a second checkout of the same commit, with a `FLINT_CACHE` of its
 own, run `scripts/bootstrap.sh` and `scripts/package.sh`, and compare:
@@ -62,20 +69,7 @@ diff dist/flint-0.1106.90194-linux-x86_64.manifest.json ../again/dist/flint-0.11
 
 The `.sha256` files have to be equal as well.
 
-## The sources of brotli and woff2
-
-brotli and woff2 publish no source archives, so `deps.lock` names their Git trees. `rack install` takes a tar of each from the release instead:
-`crates/flint/native/sources.txt` names them at the address of this release, and nobody can install its flint until they are there. Make them, and publish
-both with the release under the names that they have:
-
-```sh
-scripts/source-tars.sh
-```
-
-It writes `dist/brotli-VERSION.tar` and `dist/woff2-VERSION.tar`, made anew from the two repositories, and fails unless each has the SHA-256 that
-`deps.lock` records.
-
-## Sign
+### Sign
 
 Sign on the machine that has the key. Copy the `.sha256` files there, and bring the `.sig` files back:
 
@@ -87,7 +81,7 @@ done
 
 No script of flint reads the key. Publish the public key by another way than the archives.
 
-## Verify
+### Verify
 
 ```sh
 FLINT_PUBLIC_KEY=flint-release.pem scripts/verify.sh dist/flint-0.1106.90194-linux-x86_64.tar.zst
@@ -95,3 +89,11 @@ FLINT_PUBLIC_KEY=flint-release.pem scripts/verify.sh dist/flint-0.1106.90194-lin
 
 `verify.sh` runs nothing of the archive. It checks the signature, the digest, every file against the manifest, and the sizes that the
 specification allows. For an archive that you built and did not sign, give `--unsigned` in place of the key.
+
+Whoever is given the archive checks it so, with the public key that they got by another way:
+
+```sh
+sha256sum --check flint-0.1106.90194-linux-x86_64.tar.zst.sha256
+openssl pkeyutl -verify -pubin -inkey flint-release.pem -rawin \
+  -in flint-0.1106.90194-linux-x86_64.tar.zst.sha256 -sigfile flint-0.1106.90194-linux-x86_64.tar.zst.sig
+```

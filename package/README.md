@@ -19,7 +19,7 @@ The self-test checks that flint can isolate its pages on this host; if it cannot
 | Document | What it is for |
 |---|---|
 | [docs/api-reference.md](docs/api-reference.md) | Every command, method, error and limit |
-| [docs/operator-guide.md](docs/operator-guide.md) | Checking the archive, isolation, origins, certificates, recovery, updates |
+| [docs/operator-guide.md](docs/operator-guide.md) | Isolation, origins, certificates, limits and recovery. What it says of installing is for flint built from its source |
 | [docs/supported-profile.md](docs/supported-profile.md) | What pages may use |
 
 `schemas/` has the protocol as JSON Schema. `manifest.json` lists every file with its SHA-256, and `sbom.spdx.json` what flint is made of.

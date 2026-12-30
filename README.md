@@ -12,7 +12,18 @@ input and output, one JSON object a line.
 - A session loads only the origins that its configuration allows, and keeps cookies and storage in memory unless the
   application exports them.
 
-## Build
+## Install
+
+With [rack](https://rattlerack.com/install), in a checkout of flint:
+
+```sh
+rack install --path crates/flint
+flint --self-test
+```
+
+[The operator guide](docs/operator-guide.md#install) says what the computer needs. Ubuntu needs one more option.
+
+## Build it for development
 
 `scripts/bootstrap.sh` sets up the pinned toolchain and acquires every input by its SHA-256. It needs the tools that
 [docs/bootstrap.md](docs/bootstrap.md) lists, [rack](https://rattlerack.com/install) among them, which builds the crates
@@ -39,7 +50,7 @@ which requests the build answers.
 needs Python's standard library only, and starts the page's server, [examples/fixture.py](examples/fixture.py), itself:
 
 ```sh
-python3 examples/greeting.py bazel-bin/runtime/flint/flint
+python3 examples/greeting.py "$(command -v flint)"
 ```
 
 It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the picture in the current folder.

@@ -15,27 +15,25 @@ sudo apt-get install --no-install-recommends make cmake pkg-config patch perl xz
 ```
 
 Without `--no-install-recommends`, `cmake` brings gcc along, which is not needed. `perl` has to be the whole package, since `perl-base` lacks
-modules that OpenSSL's build loads. To fetch the sources as below, you need `curl`, `jq` and `git` too.
+modules that OpenSSL's build loads. To fetch the sources as below, you need `curl` too.
 
 `crates/flint/native/build.sh tools` says which tools are missing. The build asks the same before it begins.
 
 ## Fetch the toolchain and the sources
 
-In a checkout of flint, fetch what `deps.lock` names, each file by its name there, and check it:
+In a checkout of flint, fetch what `crates/flint/native/sources.txt` lists, each file by its name there, and check it:
 
 ```sh
 mkdir -p build/sources build/toolchain
-jq -r '.entries[] | select(.name == "c-toolchain" or (.kind == "library" and .repository == null and .name != "glibc"))
-  | "\(.name) \(.sha256) \(.url)"' deps.lock |
+grep -v '^#' crates/flint/native/sources.txt |
 while read -r name sha256 url; do
   curl --fail --silent --show-error --location --output "build/sources/$name" "$url"
   echo "$sha256  build/sources/$name" | sha256sum --check
 done
-scripts/source-tars.sh build/sources
 tar -xf build/sources/c-toolchain -C build/toolchain --strip-components=1
 ```
 
-brotli and woff2 publish no archives. `scripts/source-tars.sh` makes a tar of each from its Git repository, and checks it.
+brotli and woff2 publish no archives. The checkout has a tar of each in `crates/flint/native/sources/`, which `scripts/source-tars.sh` makes from its Git repository.
 
 ## Build
 
@@ -44,7 +42,7 @@ s=build/sources
 crates/flint/native/build.sh all build/programs build/toolchain \
   zlib=$s/zlib openssl=$s/openssl nghttp2=$s/nghttp2 curl=$s/curl \
   libpng=$s/libpng libjpeg-turbo=$s/libjpeg-turbo lcms2=$s/lcms2 freetype=$s/freetype harfbuzz=$s/harfbuzz fribidi=$s/fribidi \
-  brotli=$(echo $s/brotli-*.tar) woff2=$(echo $s/woff2-*.tar)
+  brotli=crates/flint/native/sources/brotli.tar woff2=crates/flint/native/sources/woff2.tar
 ```
 
 It takes about four minutes on 4 processors, and leaves `flint`, `flint_network` and `flint_codec` in `build/programs/`. They run beside
@@ -56,8 +54,8 @@ library than the toolchain's.
 
 ## What rack does with them
 
-`rack install --path crates/flint` runs the package's `build.rt`, which has the same script build the programs from the files that
-`crates/flint/native/sources.txt` names. `scripts/native-sources.sh` writes that list from `deps.lock`, and `tests/deps/members_test.sh` fails where the two differ.
+`rack install --path crates/flint` runs the package's `build.rt`, which fetches the same files and has the same script build the
+programs. `scripts/native-sources.sh` writes the list from `deps.lock`, and `tests/deps/members_test.sh` fails where the two differ.
 
 ## Change how they are built
 
@@ -65,7 +63,7 @@ library than the toolchain's.
 |---|---|
 | A program's sources, flags and libraries | `describe` in `crates/flint/native/build.sh` |
 | A library's configuration and flags | `crates/flint/native/network/build_libraries.sh`, `crates/flint/native/codec/build_libraries.sh`, and its entry in `deps.lock`, which records them |
-| A library's version | Its entry in `deps.lock`, then `scripts/native-sources.sh` |
+| A library's version | Its entry in `deps.lock`, then `scripts/native-sources.sh`; for brotli and woff2 `scripts/source-tars.sh` |
 | A tool that the build needs | `tools` in `crates/flint/native/build.sh` |
 
 `//tests/build:all` checks the refusals.

@@ -146,10 +146,26 @@ The source form of what a program built from this file has of the list is this f
 
 The bundle stays under the Mozilla Public License 2.0, and is its own source form.
 
+## brotli
+
+- Licence: MIT, [licenses/brotli.txt](licenses/brotli.txt)
+- Copyright: Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+- Source: brotli 1.2.1, <https://github.com/google/brotli/tree/db24a98aed38a16de78cc05ca15cdd8dc2a0d92d>
+- Unchanged copies:
+  - `crates/flint/native/sources/brotli.tar`: the files of that commit, as a tar
+
+## woff2
+
+- Licence: MIT, [licenses/woff2.txt](licenses/woff2.txt)
+- Copyright: Copyright (c) 2013-2017 by the WOFF2 Authors.
+- Source: woff2 1.0.3, <https://github.com/google/woff2/tree/4edca8e204ce91eb79a0d4064a3801c075bb971e>
+- Unchanged copies:
+  - `crates/flint/native/sources/woff2.tar`: the files of that commit, as a tar
+
 ## Downloaded inputs
 
 A build of Flint downloads the inputs below, each from the address and at the version that `deps.lock` records, or
-from the registry of cans at the version that `rack.lock` does. This repository holds none of them but the files of the fonts and of
+from the registry of cans at the version that `rack.lock` does. This repository holds none of them but `brotli`, `woff2`, and the files of the fonts and of
 `ca-bundle` that are listed above, which a test compares with the downloads. A package that carries one, or a program that has one built in,
 has to carry its licence too: the libraries are linked into Flint's native programs, `c-toolchain`'s glibc and GCC runtime with them, and
 the fonts and `ca-bundle` are files of the runtime. The rest build or test Flint, or are what the tables above are made from.
