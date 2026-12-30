@@ -1,5 +1,5 @@
 // The names of WPT's test server, for a network helper of the page gate's own (tests/page/wpt_test.py): linked into it with
-// --wrap=getaddrinfo and --wrap=connect, so that native/network/network.c, the supervisor and its policy are what Flint ships.
+// --wrap=getaddrinfo and --wrap=connect, so that crates/flint/native/network/network.c, the supervisor and its policy are what Flint ships.
 //
 // web-platform.test, not-web-platform.test and the names under them have the address STANDIN, which is public, as the supervisor
 // requires of a name; those that WPT keeps for tests of failure, and every other, have none. A connection to STANDIN goes to

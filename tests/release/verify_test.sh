@@ -28,16 +28,16 @@ fresh() {
   mkdir -p "$work/new/$name/resources"
   cd "$work/new"
   echo launcher > "$name/flint"
-  echo worker > "$name/flint-worker"
+  echo worker > "$name/flint_worker"
   echo roots > "$name/resources/ca-bundle.pem"
   echo read me > "$name/README.md"
-  chmod 755 "$name" "$name/resources" "$name/flint" "$name/flint-worker"
+  chmod 755 "$name" "$name/resources" "$name/flint" "$name/flint_worker"
   chmod 644 "$name/README.md" "$name/resources/ca-bundle.pem"
   {
     echo '{"name":"flint","release":"2.1.0","build":"1","commit":"0123456789012345678901234567890123456789","platform":"linux-x86_64","files":['
     entry README.md 0644 ,
     entry flint 0755 ,
-    entry flint-worker 0755 ,
+    entry flint_worker 0755 ,
     entry resources/ca-bundle.pem 0644 ''
     echo ']}'
   } > "$name/manifest.json"
@@ -91,7 +91,7 @@ sha256sum "$name.tar.zst" > "$name.tar.zst.sha256"
 refused changed_digest "is not a signature" "${signed[@]}"
 
 # Archives that are signed and yet not what their manifest says.
-fresh; echo Worker > "$name/flint-worker"; pack
+fresh; echo Worker > "$name/flint_worker"; pack
 refused changed_file "the files are not those of the manifest" "${signed[@]}"
 fresh; echo Roots > "$name/resources/ca-bundle.pem"; pack
 refused changed_file_in_a_folder "the files are not those of the manifest" "${signed[@]}"

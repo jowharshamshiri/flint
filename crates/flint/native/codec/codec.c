@@ -66,7 +66,7 @@
 #include "json.h"
 #include "woff2_decode.h"
 
-const char program_name[] = "flint-codec";
+const char program_name[] = "flint_codec";
 
 // Limits (§11: a decoded resource is at most 16 MiB; §8.3: a chunk at most 1 MiB, a stream at most 32 MiB).
 #define DECODED_BYTES (16u * 1024 * 1024)
@@ -1582,7 +1582,7 @@ static void serve(const char *body, size_t length) {
 int main(int argc, char **argv) {
   // From here on it leaves no core dump, which would hold a page's data.
   if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) quit(4, "it could not be kept from leaving a core dump");
-  if (argc != 2) quit(2, "usage: flint-codec FONTS");
+  if (argc != 2) quit(2, "usage: flint_codec FONTS");
   fonts_folder = argv[1];
   if (FT_Init_FreeType(&library) != 0) quit(4, "FreeType did not start");
   struct text input = {0};

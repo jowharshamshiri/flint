@@ -13,7 +13,7 @@ tar --zstd -xf "$relink" -C "$work"
 release=$work/$(basename "$archive" .tar.zst) kit=$work/$(basename "$relink" .tar.zst)
 
 "$kit/relink.sh" "$work/linked" "$gcc" > "$work/log" 2>&1 || fail "linking: $(cat "$work/log")"
-for program in flint flint-network flint-codec; do
+for program in flint flint_network flint_codec; do
   cmp "$work/linked/$program" "$release/$program" || fail "$program is another when it is linked again"
 done
 echo "PASS programs"
@@ -26,9 +26,9 @@ done
 echo "PASS libraries"
 
 # FriBidi comes from the archive in lib/: with that of an empty one the codec helper does not link.
-cp "$kit/lib/flint-codec/libfribidi.a" "$work/kept.a"
-rm "$kit/lib/flint-codec/libfribidi.a"
-"${gcc%gcc}ar" rc "$kit/lib/flint-codec/libfribidi.a"
+cp "$kit/lib/flint_codec/libfribidi.a" "$work/kept.a"
+rm "$kit/lib/flint_codec/libfribidi.a"
+"${gcc%gcc}ar" rc "$kit/lib/flint_codec/libfribidi.a"
 ! "$kit/relink.sh" "$work/without" "$gcc" > "$work/log" 2>&1 || fail "the codec helper links without FriBidi: this check sees nothing"
 grep -q "undefined reference to .fribidi_" "$work/log" || fail "linking without FriBidi failed otherwise: $(cat "$work/log")"
 echo "PASS fribidi"

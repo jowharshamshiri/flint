@@ -66,7 +66,7 @@ class Campaign:
         if codec:
             # The sanitized helper finds the toolchain's own loader and libraries from its folder (codec/build.sh).
             common["folder"] = checked[0]
-            checked = [os.path.join(checked[0], "bin/flint-codec")]
+            checked = [os.path.join(checked[0], "bin/flint_codec")]
         for path in (checked[0], paths["plain." + program]):
             if not os.access(path, os.X_OK):
                 raise FileNotFoundError(path)

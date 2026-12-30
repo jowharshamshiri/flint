@@ -188,7 +188,7 @@ page that `flint run` navigates to in a session of its own, on WPT's own test se
 `type`, and a gesture that no command makes is refused; pictures are those of `screenshot`. A first move of the pointer alone is taken only for a
 click elsewhere to come from there, and a page judged before that click fails. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
 addresses alone and no name that resolves to one, and WPT's server is `http://web-platform.test` on loopback: the gate's supervisor
-(`crates/supervisor/src/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
+(`crates/flint/src/bin/flint_supervisor/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
 and nothing else, on loopback.
 
 An included case that Flint does not pass yet for its time limit alone is open: `tests/profiles/wpt/open.json` names it with the reason, and it

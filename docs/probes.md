@@ -19,7 +19,7 @@ probe answers with one frame (§8.3: a 4-byte big-endian length, then that much 
 
 | Probe | The calls it names | What its test checks |
 |---|---|---|
-| `isolated_child` | `getpid`, `getuid`, `prctl_get_no_new_privs`, `socket` | Run by `native/probe_launcher`, it reports process id 1, user id 0, `no_new_privs` set, and `socket` refused with -1 |
+| `isolated_child` | `getpid`, `getuid`, `prctl_get_no_new_privs`, `socket` | Run by `crates/flint/native/probe_launcher`, it reports process id 1, user id 0, `no_new_privs` set, and `socket` refused with -1 |
 | `framed_io` | `read` | Frames of 0 bytes, 1 byte and 1 MiB come back unchanged; a length over 16 MiB ends it with status 2 before anything is allocated, and input that ends inside a frame with status 3 |
 | `monotonic_clock` | `clock_gettime`, `nanosleep` | Two readings of the monotonic clock, 50 ms of sleep apart, differ by at least 50 ms |
 | `entropy` | `getrandom` | Two 32-byte blocks from the kernel's entropy are both whole, and differ |
@@ -38,7 +38,7 @@ compile the MIR that was proved. The script then runs that executable: a probe b
 
 ```sh
 scripts/recheck.sh tests/probes/{entropy,file_io,framed_io,isolated_child,memory_accounting,monotonic_clock}
-KERNEL=both scripts/recheck.sh crates/supervisor crates/worker    # the programs that ship, for a release
+KERNEL=both scripts/recheck.sh crates/flint/src/bin/flint_supervisor crates/flint/src/bin/flint_worker    # the programs that ship, for a release
 ```
 
 It needs the installed toolchain, takes antt from the toolchain's own Bazel build, builds `antt-core` with Cargo the

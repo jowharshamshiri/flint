@@ -1,5 +1,5 @@
 #!/bin/bash
-# native/build.sh says what is missing before it builds anything: a tool of the host, a module of Perl, the toolchain, or a library's archive.
+# crates/flint/native/build.sh says what is missing before it builds anything: a tool of the host, a module of Perl, the toolchain, or a library's archive.
 #
 #   refusals_test.sh BUILD_SH GCC
 set -euo pipefail

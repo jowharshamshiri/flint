@@ -12,14 +12,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 for name in web-platform.test 25.0.0.1; do
   ! grep -rqaF "$name" "$shipped" || fail "the shipped runtime holds $name: $(grep -rlaF "$name" "$shipped")"
-  grep -qaF "$name" "$gate/flint-network" || fail "the gate's network helper does not hold $name: this check sees nothing"
+  grep -qaF "$name" "$gate/flint_network" || fail "the gate's network helper does not hold $name: this check sees nothing"
 done
 echo "PASS names"
 
 for part in supervisor network; do
-  ! cmp -s "$shipped/flint-$part" "$gate/flint-$part" || fail "both runtimes have one $part"
+  ! cmp -s "$shipped/flint_$part" "$gate/flint_$part" || fail "both runtimes have one $part"
 done
-cmp "$shipped/flint-worker" "$gate/flint-worker" || fail "the gate runs another page worker than the one that ships"
+cmp "$shipped/flint_worker" "$gate/flint_worker" || fail "the gate runs another page worker than the one that ships"
 echo "PASS programs"
 
 printf '%s' '{"version":1,"allowOrigins":["http://web-platform.test:8000"]}' > "$work/named.json"

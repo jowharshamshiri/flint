@@ -28,15 +28,15 @@ programs=$workspace/.flint/programs
 # refused PATTERN: Bazel has to refuse the programs, with a message that matches PATTERN.
 refused() {
   local output
-  ! output=$(scratch_bazel build @programs//:supervisor @programs//:worker 2>&1) || fail "not refused, but it has to be: $1"
+  ! output=$(scratch_bazel build @programs//:flint_supervisor @programs//:flint_worker 2>&1) || fail "not refused, but it has to be: $1"
   grep -qE "$1" <<< "$output" || { echo "$output" >&2; fail "refused, but not for this: $1"; }
   echo "refused, as it has to be: $(grep -m1 -oE "$1.*" <<< "$output")"
 }
 # made: programs of the sources as they are now.
 made() {
   mkdir -p "$programs"
-  echo a > "$programs/supervisor"
-  echo b > "$programs/worker"
+  echo a > "$programs/flint_supervisor"
+  echo b > "$programs/flint_worker"
   echo c > "$programs/entropy"
   "$workspace/scripts/programs.sh" --sources > "$programs/sources"
 }
@@ -47,17 +47,17 @@ refused 'rack has not built flint.s programs for this checkout: run scripts/prog
 
 echo "programs of these sources"
 made
-scratch_bazel build @programs//:supervisor @programs//:worker @programs//:entropy
+scratch_bazel build @programs//:flint_supervisor @programs//:flint_worker @programs//:entropy
 
 echo "a source that has changed since, one that is new, one of a probe, and another lock"
 echo "// changed" >> "$workspace/crates/wire/src/lib.rt"
 refused 'the crates have changed since rack built flint.s programs: run scripts/programs\.sh'
 made
-scratch_bazel build @programs//:supervisor
+scratch_bazel build @programs//:flint_supervisor
 echo "// new" > "$workspace/crates/js/compiler/src/new.rt"
 refused 'the crates have changed since rack built flint.s programs'
 made
-scratch_bazel build @programs//:supervisor
+scratch_bazel build @programs//:flint_supervisor
 echo "// changed" >> "$workspace/tests/probes/frame/src/lib.rt"
 refused 'the crates have changed since rack built flint.s programs'
 made

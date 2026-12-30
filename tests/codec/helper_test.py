@@ -2,7 +2,7 @@
 
     helper_test.py HELPER FONT WPT_FILE
 
-Runs native/codec's helper directly, outside the launcher's sandbox (the sandbox's own checks are flint's
+Runs crates/flint/native/codec's helper directly, outside the launcher's sandbox (the sandbox's own checks are flint's
 --self-test), with the folder of FONT, one of the bundled fonts, as its fonts folder, and speaks its frames. WPT_FILE is any file of the WPT
 snapshot, which locates its root: its images and fonts are the inputs, and each expectation comes from somewhere
 other than the libraries under test: PNG pixels from this file's own PNG decoder, JPEG sizes from the file's frame

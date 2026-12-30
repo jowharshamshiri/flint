@@ -2,7 +2,7 @@
 # recheck.sh [--from BIN] PROGRAM...: checks each program's proofs again with AnTT alone, and has Rattle's bootstrap backend compile the MIR
 # that was proved, so the program's claim holds even if the compiler that made the proofs is wrong. Then it runs that executable.
 #
-# PROGRAM is the folder of a proved program, such as crates/supervisor or tests/probes/entropy. Its claim is tests/recheck/NAME.antt,
+# PROGRAM is the folder of a proved program, such as crates/flint/src/bin/flint_supervisor or tests/probes/entropy. Its claim is tests/recheck/NAME.antt,
 # NAME.same names the proof of it, and NAME.crates lists the crates whose specs it cites, each with its folder. The proofs are the caches that
 # flint's Bazel leaves, and this script builds them first. With --from they are those in BIN, the bazel-bin of another build
 # of these sources, which is only read. Rattle's bootstrap/recheck/README.md says what a recheck shows and what it trusts.
@@ -57,7 +57,11 @@ for program; do
   program=${program%/} name=$(basename "$program")
   # Bazel has a crate that rack builds in a repository of its own (docs/rack.md), and its proofs there.
   label=//$program own_folder=$program
-  [ ! -f "$FLINT_ROOT/$program/rack.toml" ] || label=@$name//:$name own_folder=external/can.$name+
+  # A program of a package's src/bin has one too, that bazel/programs.bzl makes.
+  case $program in
+    */src/bin/*) label=@$name//:$name own_folder=external/+program_crate+$name ;;
+    *) [ ! -f "$FLINT_ROOT/$program/rack.toml" ] || label=@$name//:$name own_folder=external/can.$name+ ;;
+  esac
   for file in "$name".{antt,same,crates}; do
     [ -f "$claims/$file" ] || fail "tests/recheck/$file: $program has no claim"
   done
@@ -97,18 +101,18 @@ for program; do
   case $program in
     tests/probes/*)
       launcher=
-      [ "$name" != isolated_child ] || launcher=$bin/native/probe_launcher/probe_launcher
+      [ "$name" != isolated_child ] || launcher=$bin/crates/flint/native/probe_launcher/probe_launcher
       scratch=$(mktemp -d -p "$out")
       TEST_TMPDIR=$scratch "$FLINT_ROOT/tests/probes/check.sh" "$name" "$out/$name" $launcher
       rm -rf "$scratch"
       ;;
-    crates/supervisor | crates/worker)
+    crates/flint/src/bin/*)
       if [ ! -d "$out/runtime" ]; then
         [ -n "$from" ] || bazel_in "$FLINT_ROOT" build //runtime:flint
         cp -r "$bin/runtime/flint" "$out/runtime"
         chmod -R u+w "$out/runtime"
       fi
-      install -m 755 "$out/$name" "$out/runtime/flint-$name"
+      install -m 755 "$out/$name" "$out/runtime/$name"
       "$out/runtime/flint" --self-test
       ;;
     *) fail "$program: this script knows no run of it" ;;

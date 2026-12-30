@@ -3,7 +3,7 @@
     frames_test.py CASES CODEC FONT [NAME...]
 
 CASES is the runner (tests/frames/src), which writes how often the page was laid out each time that its script says something new; CODEC the
-codec helper (native/codec), and FONT a font of the folder that it has its fonts from. With NAMEs only those cases run.
+codec helper (crates/flint/native/codec), and FONT a font of the folder that it has its fonts from. With NAMEs only those cases run.
 """
 
 import os

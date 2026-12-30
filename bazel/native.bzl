@@ -1,6 +1,6 @@
 """Building flint's native programs with the pinned C toolchain (deps.lock: c-toolchain) and nothing of the host's.
 
-native/build.sh builds them, for these rules as for a shell (docs/native.md), and has every flag of flint's own programs. Every native
+crates/flint/native/build.sh builds them, for these rules as for a shell (docs/native.md), and has every flag of flint's own programs. Every native
 program is compiled and linked statically by the toolchain's GCC against its own glibc and Linux headers, and then checked: a program that
 holds code of any other compiler or C library, or that is dynamically linked, is refused. No action runs a compiler of the host: its PATH
 names only the host's tools that configure scripts need (make, sed, perl) and patch, and every compiler, assembler, linker and archiver
@@ -10,7 +10,7 @@ comes from the toolchain by its target-prefixed name.
 _TOOLCHAIN_ATTRS = {
     "_toolchain": attr.label(default = "@c-toolchain//:toolchain"),
     "_gcc": attr.label(default = "@c-toolchain//:bin/x86_64-buildroot-linux-gnu-gcc", allow_single_file = True),
-    "_build": attr.label(default = "//native:build.sh", executable = True, cfg = "exec", allow_single_file = True),
+    "_build": attr.label(default = "//crates/flint/native:build.sh", executable = True, cfg = "exec", allow_single_file = True),
 }
 
 def _run(ctx, action, arguments, inputs, outputs, mnemonic, message):
@@ -86,11 +86,11 @@ def _program_impl(ctx):
 
 native_program = rule(
     implementation = _program_impl,
-    doc = "A program that native/build.sh describes, or a test's variant of it.",
+    doc = "A program that crates/flint/native/build.sh describes, or a test's variant of it.",
     executable = True,
     attrs = dict(_TOOLCHAIN_ATTRS, **{
-        "program": attr.string(mandatory = True, doc = "Its name in native/build.sh, which says how it is built."),
-        "srcs": attr.label_list(allow_files = [".c", ".h"], mandatory = True, doc = "The files that native/build.sh compiles for it, and their headers."),
+        "program": attr.string(mandatory = True, doc = "Its name in crates/flint/native/build.sh, which says how it is built."),
+        "srcs": attr.label_list(allow_files = [".c", ".h"], mandatory = True, doc = "The files that crates/flint/native/build.sh compiles for it, and their headers."),
         "libraries": attr.label(allow_single_file = True, doc = "Its native_libraries."),
         "added_srcs": attr.label_list(allow_files = [".c"], doc = "Sources that a test's variant has besides."),
         "added_linkopts": attr.string_list(doc = "Flags that a test's variant is linked with besides."),

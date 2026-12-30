@@ -228,7 +228,7 @@ def goes_on(flint, origin):
 def crashes(flint, origin):
     """Each process but the supervisor dies during a command, and a request fails."""
     account = origin + AREA + "/account?key=" + S["a URL's query"]
-    for name, answer in [("flint-network", {"value": "TypeError"}), ("flint-codec", "PROCESS_CRASH"), ("flint-worker", "PROCESS_CRASH")]:
+    for name, answer in [("flint_network", {"value": "TypeError"}), ("flint_codec", "PROCESS_CRASH"), ("flint_worker", "PROCESS_CRASH")]:
         HANGS.clear()
         pid = flint.child(name)
         killer = threading.Thread(target=lambda: HANGS.wait(5) and os.kill(pid, signal.SIGKILL))
@@ -248,7 +248,7 @@ def files(launcher, ca, origin):
     papers = f"{HOME}/{PAPERS}"
     configuration(room.root + papers, origin, ca)
     before = room.files()
-    check(len(before) > 20 and "/dev/shm" in before and "/package/flint-worker" in before, "the room's files are seen", len(before))
+    check(len(before) > 20 and "/dev/shm" in before and "/package/flint_worker" in before, "the room's files are seen", len(before))
     passing = room.root + "/tmp/passing"
     with open(passing, "w", encoding="ascii"):
         pass
@@ -276,7 +276,7 @@ def files(launcher, ca, origin):
         else:
             # The signal of a crash that leaves a dump of the memory, in the working folder on many hosts. The other processes are the
             # first of their own namespaces, where it does nothing.
-            os.kill(flint.child("flint-supervisor"), signal.SIGSEGV)
+            os.kill(flint.child("flint_supervisor"), signal.SIGSEGV)
         flint.process.wait(timeout=10)
         unchanged(f"after a session that ended {how}")
     room.end()

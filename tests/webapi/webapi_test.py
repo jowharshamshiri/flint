@@ -3,9 +3,9 @@ and security").
 
     WEBAPI_GROUP=GROUP webapi_test.py RUNNER HELPER CODEC FONT SERVE LOCALPATHS
 
-RUNNER is the runner (tests/webapi/src); HELPER is flint's network helper (native/network), which this starts and
+RUNNER is the runner (tests/webapi/src); HELPER is flint's network helper (crates/flint/native/network), which this starts and
 gives the runner as its descriptors 3 (the helper's requests) and 4 (its frames); CODEC is the codec helper
-(native/codec), which decodes what images and fonts the pages load; FONT is a font of the runner's folder of them; SERVE is wptserve.py, which
+(crates/flint/native/codec), which decodes what images and fonts the pages load; FONT is a font of the runner's folder of them; SERVE is wptserve.py, which
 starts WPT's server; LOCALPATHS is the snapshot's tools/localpaths.py, which locates the snapshot's root.
 
 The server is test configuration only: it serves the snapshot on loopback, at ports this picks, under WPT's own

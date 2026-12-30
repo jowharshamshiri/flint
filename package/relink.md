@@ -13,7 +13,7 @@ three, and FriBidi into the codec helper. This archive has what you need to use 
 
 ## Link them
 
-1. For another FriBidi, build it as a static library and put it in place of `lib/flint-codec/libfribidi.a`.
+1. For another FriBidi, build it as a static library and put it in place of `lib/flint_codec/libfribidi.a`.
 2. For another glibc, have a compiler that links statically with it.
 3. Have GNU ld 2.45 or later behind the compiler; `relink.sh` refuses an older one. The objects mark instructions that push an address
    (`R_X86_64_GOTPCRELX` on `push`), which the linker may shorten. An older linker does not know the mark on a push: it writes a call in its

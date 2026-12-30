@@ -34,3 +34,30 @@ rack_programs = repository_rule(
     doc = "The programs of .flint/programs.",
     local = True,
 )
+
+def _program_crate_impl(rctx):
+    folder = rctx.path(str(rctx.workspace_root) + "/" + rctx.attr.folder)
+    rctx.watch_tree(folder)
+    for entry in folder.readdir():
+        inside = entry.basename if entry.basename in ["specs", "proofs", "lemmas"] else "src/" + entry.basename
+        rctx.symlink(entry, inside)
+    rctx.file("BUILD.bazel", """load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "{}",
+    deps = [
+        "@rattle//library/std",
+{}    ],
+    o3 = True,
+)
+""".format(rctx.name.rpartition("+")[2], "".join(['        "@{0}//:{0}",\n'.format(name) for name in rctx.attr.deps])))
+
+program_crate = repository_rule(
+    implementation = _program_crate_impl,
+    doc = "A program of a package's src/bin/ as a crate of its own, @NAME//:NAME, laid out as rack does to build it.",
+    local = True,
+    attrs = {
+        "deps": attr.string_list(mandatory = True, doc = "The crates that its sources name, each a repository @CRATE of flint's module."),
+        "folder": attr.string(mandatory = True, doc = "Its folder, from flint's root."),
+    },
+)

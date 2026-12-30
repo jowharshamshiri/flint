@@ -24,7 +24,7 @@ from ends_test import PTRACE_DETACH, PTRACE_GETREGS, PTRACE_INTERRUPT, PTRACE_SE
 from input_test import Page  # noqa: E402
 
 PTRACE_SYSCALL = 24
-# The worker's call by which it reads its lines, and the descriptor of the network's (crates/worker/src/main.rt).
+# The worker's call by which it reads its lines, and the descriptor of the network's (crates/flint/src/bin/flint_worker/main.rt).
 PREADV2 = 327
 NETWORK_REPLIES = 4
 
@@ -244,7 +244,7 @@ def prompt(page):
     """What the page has read of the network's is handled before it waits for more: it would find nothing, and wait a second. A script is
     run once all of it is there, so that its head alone gives the page nothing to do."""
     page.flint.ask("navigate", url=page.origin + "/plain")
-    worker = next(pid for pid, command in children_of(page.flint.process.pid).items() if command == "flint-worker")
+    worker = next(pid for pid, command in children_of(page.flint.process.pid).items() if command == "flint_worker")
     told = []
 
     def ask():

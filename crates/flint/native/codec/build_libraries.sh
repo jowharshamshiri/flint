@@ -18,7 +18,7 @@ freetype=$(realpath "$7") harfbuzz=$(realpath "$8") fribidi=$(realpath "$9") bro
 woff2=$(realpath "${11}") shim=$(realpath "${12}") shim_header=$(realpath "${13}")
 jobs=4
 configured=/flint-native
-work=$(mktemp -d "${TMPDIR:-/tmp}/flint-codec.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/flint_codec.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 hardening="-O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-plt -ffile-prefix-map=$work=/flint-build"
 stage=$work/stage

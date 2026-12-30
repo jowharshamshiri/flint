@@ -28,7 +28,7 @@ After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, an
 
 ## The large crates
 
-`crates/css`, `crates/layout`, `crates/js` and `crates/webapi` have `large = true` in their `rack.toml`. It changes nothing of what is proved, but
+`crates/css`, `crates/layout`, `crates/js`, `crates/webapi` and `crates/flint` have `large = true` in their `rack.toml`. It changes nothing of what is proved, but
 rack then proves the crate
 
 - in a build of its own, after the crates that it uses, whose results it takes. rack gives a build at most 16 GiB of scratch, and all crates
@@ -45,7 +45,7 @@ So `rack build --all` makes seven builds, one after another. From no kept result
 | `crates/layout` | 17 min | 13.5 GiB | 7.3 GiB |
 | `crates/paint` and `crates/font` | 13 min | 16.7 GiB | 7.0 GiB |
 | `crates/webapi` | 35 min | 21.9 GiB | 12.6 GiB |
-| `crates/worker` | 11 min | 16.1 GiB | 8.0 GiB |
+| `crates/flint/src/bin/flint_worker` | 11 min | 16.1 GiB | 8.0 GiB |
 
 `rack test --all` takes the most for `crates/webapi` too, whose tests are proved with it: 26.0 GiB of memory, 13.7 GiB of it scratch. When a build fills its
 scratch, rack says so, and names the crate that takes the most. A crate that alone takes too much has to be split, or its tests.
@@ -82,13 +82,17 @@ What it uses is Rattle's library, a published can or another member. For the cra
 ## The programs that rack builds
 
 The supervisor and the worker of flint's runtime, and the compatibility probes, are the executables that rack builds: each proved as a whole and
-optimised (`o3`). After a change to a crate, before you build or test a runtime or run the probes' tests:
+optimised (`o3`). The supervisor and the worker are the programs of one package, `crates/flint`, in its `src/bin/`; each has specifications and proofs of its
+own, and takes in only the crates that its own files name.
+
+The package's `build.rt` builds the native programs too, for `rack install --path crates/flint`, and rack runs it before it builds or checks a program of the package.
+The first time that downloads 200 MB and takes minutes; after that it runs only when `native/`, `resources/` or itself has changed. After a change to a crate, before you build or test a runtime or run the probes' tests:
 
 ```sh
 scripts/programs.sh
 ```
 
-It has rack build each member of kind `bin`, which proves what has changed, and puts them in `.flint/programs`, where flint's Bazel takes them as
+It has rack build each program of the members of kind `bin`, which proves what has changed, and puts them in `.flint/programs`, where flint's Bazel takes them as
 `@programs//:NAME`. Bazel refuses them once a source of a crate, or `rack.lock`, is another than they were built from; `tests/deps/programs_test.sh` shows that.
 
 ## The tables that a crate is made with

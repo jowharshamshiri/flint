@@ -30,8 +30,12 @@ case "$*" in
 esac
 
 need_rack
+# Each program with its package, whose own name it has or which has it in src/bin.
 mapfile -t names < <(for member in "${members[@]}"; do
-  ! grep -qx 'kind = "bin"' "$member/rack.toml" || sed -En 's/^name = "([^"]+)"$/\1/p' "$member/rack.toml"
+  grep -qx 'kind = "bin"' "$member/rack.toml" || continue
+  package=$(sed -En 's/^name = "([^"]+)"$/\1/p' "$member/rack.toml")
+  [ ! -f "$member/src/main.rt" ] || echo "$package $package"
+  for root in "$member"/src/bin/*/main.rt; do [ ! -f "$root" ] || echo "$package $(basename "$(dirname "$root")")"; done
 done)
 [ ${#names[@]} -gt 0 ] || fail "no member of rack-workspace.toml is a program"
 programs=$FLINT_ROOT/.flint/programs
@@ -39,8 +43,9 @@ before=$(sources)
 rm -rf "$programs"
 mkdir -p "$programs"
 for name in "${names[@]}"; do
-  rack build --member "$name"
-  install -m 755 "$(rack path --member "$name")" "$programs/$name"
+  read -r package program <<< "$name"
+  rack build --member "$package" --bin "$program"
+  install -m 755 "$(rack path --member "$package" --bin "$program")" "$programs/$program"
 done
 [ "$(sources)" = "$before" ] || fail "the crates changed while rack built the programs: run it again"
 echo "$before" > "$programs/sources"

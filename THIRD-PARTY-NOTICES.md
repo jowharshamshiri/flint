@@ -102,7 +102,7 @@ The source form of what a program built from this file has of the list is this f
 - Source: curl 8.24.0, <https://curl.se/>
 - Changes: a patch to curl, which quotes the code that it changes.
 - Files:
-  - `native/network/patches/curl-content-length.patch`: lib/request.h, lib/request.c, lib/http.c
+  - `crates/flint/native/network/patches/curl-content-length.patch`: lib/request.h, lib/request.c, lib/http.c
 
 ## Rattle
 
@@ -118,23 +118,23 @@ The source form of what a program built from this file has of the list is this f
 
 ## Noto
 
-- Licence: OFL-1.1, [resources/fonts/OFL-NotoSans.txt](resources/fonts/OFL-NotoSans.txt), and the same text beside it for each family
+- Licence: OFL-1.1, [crates/flint/resources/fonts/OFL-NotoSans.txt](crates/flint/resources/fonts/OFL-NotoSans.txt), and the same text beside it for each family
 - Copyright: © 2022 The Noto Project Authors
 - Source: Noto Sans 2.015, Noto Serif 2.015 and Noto Sans Mono 2.015, <https://github.com/notofonts/latin-greek-cyrillic>
 - Unchanged copies:
-  - `resources/fonts/NotoSans-Regular.ttf`
-  - `resources/fonts/NotoSans-Bold.ttf`
-  - `resources/fonts/NotoSans-Italic.ttf`
-  - `resources/fonts/NotoSans-BoldItalic.ttf`
-  - `resources/fonts/NotoSerif-Regular.ttf`
-  - `resources/fonts/NotoSerif-Bold.ttf`
-  - `resources/fonts/NotoSerif-Italic.ttf`
-  - `resources/fonts/NotoSerif-BoldItalic.ttf`
-  - `resources/fonts/NotoSansMono-Regular.ttf`
-  - `resources/fonts/NotoSansMono-Bold.ttf`
-  - `resources/fonts/OFL-NotoSans.txt`: the licence
-  - `resources/fonts/OFL-NotoSerif.txt`: the licence
-  - `resources/fonts/OFL-NotoSansMono.txt`: the licence
+  - `crates/flint/resources/fonts/NotoSans-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSans-Bold.ttf`
+  - `crates/flint/resources/fonts/NotoSans-Italic.ttf`
+  - `crates/flint/resources/fonts/NotoSans-BoldItalic.ttf`
+  - `crates/flint/resources/fonts/NotoSerif-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSerif-Bold.ttf`
+  - `crates/flint/resources/fonts/NotoSerif-Italic.ttf`
+  - `crates/flint/resources/fonts/NotoSerif-BoldItalic.ttf`
+  - `crates/flint/resources/fonts/NotoSansMono-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSansMono-Bold.ttf`
+  - `crates/flint/resources/fonts/OFL-NotoSans.txt`: the licence
+  - `crates/flint/resources/fonts/OFL-NotoSerif.txt`: the licence
+  - `crates/flint/resources/fonts/OFL-NotoSansMono.txt`: the licence
 
 ## Mozilla's CA certificates
 
@@ -142,7 +142,7 @@ The source form of what a program built from this file has of the list is this f
 - Copyright: the contributors to Mozilla's Network Security Services
 - Source: cacert-2026-12-03.pem, Mozilla's root certificates as curl extracts them, <https://curl.se/docs/caextract.html>
 - Unchanged copies:
-  - `resources/ca-bundle.pem`
+  - `crates/flint/resources/ca-bundle.pem`
 
 The bundle stays under the Mozilla Public License 2.0, and is its own source form.
 

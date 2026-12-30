@@ -172,7 +172,7 @@ def network_dies(runtimes, origin):
     ]:
         session = Session(runtimes.shipped, origin)
         session.go("/")
-        killer = session.kill_once("flint-network", event, after)
+        killer = session.kill_once("flint_network", event, after)
         answer = act(session)
         killer.join()
         after_it = session.state()
@@ -229,7 +229,7 @@ def restart_hangs(runtimes, origin):
             session = Session(runtimes.breaking, origin, limit, {"caBundle": driver.bundle})
             session.go("/")
             session.run("() => { document.cookie = 'kept=yes'; }")
-            killer = session.kill_once("flint-network", HANGS)
+            killer = session.kill_once("flint_network", HANGS)
             answer, took = timed(act, session)
             killer.join()
             check(answer == "PROCESS_CRASH" and took <= limit + 250, f"{what} whose network helper dies, and the next one {starts[1]} as it starts, ends in time",
@@ -240,7 +240,7 @@ def restart_hangs(runtimes, origin):
                 session.folder.cleanup()
                 driver.end()
                 continue
-            check(session.state() == "Failed" and "flint-network" not in session.children().values(), "the session is Failed, and that helper is ended")
+            check(session.state() == "Failed" and "flint_network" not in session.children().values(), "the session is Failed, and that helper is ended")
             for _ in starts[2:-1]:
                 answer, took = timed(lambda s: s.go("/other"), session)
                 check(answer == "PROCESS_CRASH" and took <= limit + 250 and session.state() == "Failed", "so ends a navigation whose own helper hangs", (answer, took))
@@ -260,13 +260,13 @@ def network_breaks(runtimes, origin):
     for what, name, _ in WAYS:
         session = Session(runtimes.breaking, origin)
         session.go("/")
-        first = session.child("flint-network")
+        first = session.child("flint_network")
         answer = session.run(f"() => fetch('/break-{name}').then(r => r.text()).then(() => 'came', e => e.name)")
         check(answer == {"value": "TypeError"} and session.state() == "Ready", f"{what} of the network helper fails the page's fetch, and the page stays", answer)
-        second = session.child("flint-network")
+        second = session.child("flint_network")
         answer = session.told("navigate", url=origin + "/break-" + name)
         check(answer == broke and session.state() == "Failed", "a navigation is told of it, and the session is Failed", answer)
-        check(len({first, second, session.child("flint-network")}) == 3, "each time another helper is started")
+        check(len({first, second, session.child("flint_network")}) == 3, "each time another helper is started")
         check(arrived(session.go("/other")) and session.state() == "Ready", "and the next navigation works")
         session.end()
 
@@ -276,12 +276,12 @@ def codec_breaks(runtimes, origin):
     for what, _, width in WAYS:
         session = Session(runtimes.breaking, origin)
         session.go("/")
-        network = session.child("flint-network")
+        network = session.child("flint_network")
         answer = session.told("navigate", url=f"{origin}/picture-{width}")
         check(answer == broke and session.state() == "Failed", f"{what} of the codec helper ends its page, and the navigation is told of it", answer)
-        check("flint-codec" not in session.children().values(), "and the helper ends with it")
+        check("flint_codec" not in session.children().values(), "and the helper ends with it")
         shown = session.go("/picture-300"), session.run("() => document.querySelector('#i').naturalWidth")
-        check(arrived(shown[0]) and shown[1] == {"value": 300} and session.child("flint-network") == network, "and the next navigation works, pictures too", shown)
+        check(arrived(shown[0]) and shown[1] == {"value": 300} and session.child("flint_network") == network, "and the next navigation works, pictures too", shown)
         session.end()
 
 
@@ -289,12 +289,12 @@ def codec_dies(runtimes, origin):
     broke = ("PROCESS_CRASH", "the page's codec helper broke and the page was ended")
     session = Session(runtimes.shipped, origin)
     session.go("/picture-300")
-    network, killer = session.child("flint-network"), session.kill_once("flint-codec", HANGS)
+    network, killer = session.child("flint_network"), session.kill_once("flint_codec", HANGS)
     answer = session.told("evaluate", source="() => fetch('/hang').then(r => r.status, e => e.name)")
     killer.join()
     check(answer == broke and session.state() == "Failed", "a codec helper that dies during a command ends its page, and the command is told of it", answer)
-    check(arrived(session.go("/picture-300")) and session.child("flint-network") == network, "and the next navigation works")
-    os.kill(session.child("flint-codec"), signal.SIGKILL)
+    check(arrived(session.go("/picture-300")) and session.child("flint_network") == network, "and the next navigation works")
+    os.kill(session.child("flint_codec"), signal.SIGKILL)
     until = time.monotonic() + 3
     while session.state() != "Failed" and time.monotonic() < until:
         time.sleep(0.02)
@@ -366,7 +366,7 @@ def no_dumps(runtimes, origin):
 
     # The launcher is stopped before its child faults, and killed after, so that the child is this process's to ask how it ended.
     assert LIBC.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
-    for name in ["flint-worker", "flint-supervisor", "flint-network", "flint-codec", "flint"]:
+    for name in ["flint_worker", "flint_supervisor", "flint_network", "flint_codec", "flint"]:
         session = Session(runtimes.shipped, origin)
         shown = arrived(session.go("/picture-300")) and isinstance(session.flint.ask("screenshot"), dict)
         launcher, children = session.flint.process.pid, session.children()

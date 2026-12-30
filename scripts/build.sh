@@ -13,7 +13,7 @@ ready_to_build
 need_rack
 env -C "$FLINT_ROOT" rack build --all
 "$FLINT_ROOT/scripts/programs.sh"
-bazel_in "$FLINT_ROOT" build //native/... //runtime/...
+bazel_in "$FLINT_ROOT" build //crates/flint/native/... //runtime/...
 "$FLINT_ROOT/bazel-bin/runtime/flint/flint" --version
 # docs/conformance.md, "The page gate": a release has no open case.
 open=$(jq -r '.cases[] | "  \(.id): \(.reason)"' "$FLINT_ROOT/tests/profiles/wpt/open.json")

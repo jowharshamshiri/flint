@@ -204,11 +204,11 @@ def transitions(launcher, origin):
         session.end()
 
     session = Session(launcher, origin, "Ready")
-    threading.Timer(0.3, os.kill, [session.child("flint-worker"), signal.SIGKILL]).start()
+    threading.Timer(0.3, os.kill, [session.child("flint_worker"), signal.SIGKILL]).start()
     answer = session.flint.ask("evaluate", source="() => new Promise(() => {})")
     check(answer == "PROCESS_CRASH" and session.state() == "Failed", "Ready: a page worker that crashes leaves Failed", answer)
     check(session.go("/")["status"] == 200 and session.state() == "Ready", "and a navigation has a new one")
-    os.kill(session.child("flint-worker"), signal.SIGKILL)
+    os.kill(session.child("flint_worker"), signal.SIGKILL)
     until = time.monotonic() + 3
     while session.state() != "Failed" and time.monotonic() < until:
         time.sleep(0.02)
@@ -223,7 +223,7 @@ def laid_out(launcher, origin):
     """A page that has loaded is laid out, once, and nothing lays it out again until it changes. Text is laid out with the codec helper's
     fonts: while the helper is stopped, `rect` is answered only from a layout that is there."""
     def answered(session, why, there):
-        os.kill(session.child("flint-codec"), signal.SIGSTOP)
+        os.kill(session.child("flint_codec"), signal.SIGSTOP)
         answer = session.flint.ask("rect", node=node)
         check(isinstance(answer, dict) if there else answer == "TIMEOUT", f"{why}: the layout is {'there' if there else 'not there'}", answer)
 
@@ -268,18 +268,18 @@ def watchdog(launcher, origin):
     for method in methods:
         session = ready()
         params = requests(session)[method]
-        os.kill(session.child("flint-worker"), signal.SIGSTOP)
+        os.kill(session.child("flint_worker"), signal.SIGSTOP)
         in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, **params)
         check(session.go("/")["status"] == 200, "and a navigation goes on")
         session.end()
     session = ready()
-    os.kill(session.child("flint-worker"), signal.SIGSTOP)
+    os.kill(session.child("flint_worker"), signal.SIGSTOP)
     in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, selector="p", state="attached", timeoutMs=300)
     session.end()
     for method, then in [("info", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
         session = ready()
         params = requests(session)[method]
-        os.kill(session.child("flint-worker"), signal.SIGSTOP)
+        os.kill(session.child("flint_worker"), signal.SIGSTOP)
         began = time.monotonic()
         answer = session.flint.ask(method, **params)
         took = (time.monotonic() - began) * 1000
@@ -287,19 +287,19 @@ def watchdog(launcher, origin):
         check(good and took <= TIMEOUT + 250 and session.state() == then, f"{method} needs no answer of the page that is there", (str(answer)[:100], took))
         session.end()
     session = ready()
-    os.kill(session.child("flint-worker"), signal.SIGSTOP)
+    os.kill(session.child("flint_worker"), signal.SIGSTOP)
     began = time.monotonic()
     check(session.flint.close() == 0 and time.monotonic() - began < 2, "close ends a page worker that is stopped")
     session.folder.cleanup()
 
     session = ready()
     session.flint.ask("screenshot")
-    os.kill(session.child("flint-codec"), signal.SIGSTOP)
+    os.kill(session.child("flint_codec"), signal.SIGSTOP)
     in_time(session, "screenshot of a codec helper that is stopped", ["TIMEOUT"], "screenshot")
     session.end()
     for state in ["Idle", "Ready", "Failed"]:
         session = Session(launcher, origin, state, TIMEOUT)
-        os.kill(session.child("flint-network"), signal.SIGSTOP)
+        os.kill(session.child("flint_network"), signal.SIGSTOP)
         in_time(session, f"{state}: navigate of a network helper that is stopped", ["TIMEOUT"], "navigate", url=origin + "/")
         check(session.go("/")["status"] == 200, "and the next has a new one")
         session.end()

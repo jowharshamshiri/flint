@@ -99,7 +99,7 @@ too, takes the results that rack kept of them. The two differ much, and were mea
 |---|---|---|
 | Wall time | 76 min (4,584 s): the toolchain's checks 401 s, the crates and the two programs 3,517 s, the probes 624 s, all else 42 s | the crates, the two programs and the probes 128 min (7,658 s); the probes' tests 17 s |
 | Peak memory of flint's Bazel, its processes' own (anon) | 9.4 GiB, in the probes, which proved the library; 9.2 GiB in the toolchain's checks | not measured |
-| Peak memory of rack's builds | 18.6 GiB (`crates/worker`); 13.2 GiB (`crates/webapi`) | 21.9 GiB (`crates/webapi`); [each build](rack.md#the-large-crates) |
+| Peak memory of rack's builds | 18.6 GiB (`crates/flint/src/bin/flint_worker`); 13.2 GiB (`crates/webapi`) | 21.9 GiB (`crates/webapi`); [each build](rack.md#the-large-crates) |
 | Disk, `FLINT_CACHE` | 22 GB: Bazel's output bases for Rattle and flint 20 GB, the files of `deps.lock` 2.6 GB | |
 | Disk, rack's own folders | 12 GB: its toolchain 3.7 GB, the kept proof results 6.1 GB, its archives and what it prepares 2.1 GB. `rack check` keeps up to 10 GiB more | |
 

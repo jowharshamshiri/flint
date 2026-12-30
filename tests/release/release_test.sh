@@ -12,8 +12,8 @@ said=$("$flint" --version)
 echo "PASS version"
 # What the page's worker says it is, which script and servers read.
 for program in supervisor worker; do
-  said=$(grep -aoE 'flint/[0-9]+(\.[0-9]+)+' "$(dirname "$flint")/flint-$program" | sort -u) || fail "flint-$program has no User-Agent"
-  [ "$said" = "flint/$release" ] || fail "flint-$program has the User-Agent $said, not flint/$release"
+  said=$(grep -aoE 'flint/[0-9]+(\.[0-9]+)+' "$(dirname "$flint")/flint_$program" | sort -u) || fail "flint_$program has no User-Agent"
+  [ "$said" = "flint/$release" ] || fail "flint_$program has the User-Agent $said, not flint/$release"
 done
 echo "PASS User-Agent"
 grep -qF "\"version\": { \"const\": \"$release\" }" "$schema" || fail "the schema's info has another version than $release"

@@ -14,10 +14,10 @@ claims about its code, as the compiler has it before it writes machine code:
 - No panic: no function marked `#![total]` or `#![never_panics]`, by itself or by its crate, panics. An arithmetic
   overflow, a failed `unwrap` or an index out of bounds would be a panic.
 - An end: a function of a `#![total]` crate also returns, but for those marked `#[partial]`, or `#[unconfined]` for the
-  calls they wait on. `crates/supervisor` and `crates/worker` serve until they are told to stop, and are `#![never_panics]` alone.
+  calls they wait on. `crates/flint/src/bin/flint_supervisor` and `crates/flint/src/bin/flint_worker` serve until they are told to stop, and are `#![never_panics]` alone.
 - Limited system calls: a crate makes no system call but those that its `specs/Allows.antt` allows. That is the
   allocator's alone for each library, `crates/automation` among them, but for `crates/webapi`, the `pipe` module of `crates/wire` and
-  the `helper` module of `crates/font`. The two programs, `crates/supervisor` and `crates/worker`, name theirs, and the `main` of each is
+  the `helper` module of `crates/font`. The two programs, `crates/flint/src/bin/flint_supervisor` and `crates/flint/src/bin/flint_worker`, name theirs, and the `main` of each is
   limited to them, for the whole program with every crate below it (each below). A limit names calls, and not what they are given.
 - Its contracts: whatever a function's `ensures` states holds when it returns.
 
@@ -44,7 +44,7 @@ conformance cases of docs/conformance.md. The proofs rest in turn on what the re
 | `flint_webapi`'s clock reads, random bytes and waits for the network | `crates/webapi/src/window.rt`: the page's `Window` is the engine's host, and its `now`, `elapsed` and `page` read the real and the monotonic clock (`SystemTime::checked_now`, `Instant::checked_now`), for Date, timers, animation frames and performance.now (F06, F07). A function that is given that host may call its methods, so those of the modules below that take it are `#[unconfined]` ("Marks and allowances of the crates that ship"), and `local`, which takes no host, makes and drops the state that those modules keep for a document; their claim is a limit, that their only system calls beyond the allocator's are `clock_gettime`, `getrandom` (for crypto and the UUIDs of blob URLs, `std::random::fill_ready`, which never waits), and `poll`, `preadv2` and `pwritev2`, which `crates/wire/src/pipe.rt` makes for `line`, for the page's exchanges with the network and a script that waits for one (a synchronous XMLHttpRequest): each `poll` has a finite timeout, by the exchange's deadline (`std::os::linux::wait_ready`), and each read and write has `RWF_NOWAIT` (`std::io::read_ready`, `std::io::write_ready`). `line` and `flint_wire`'s `pipe` may make those three and `clock_gettime`, and no other. `pipe` uses the two descriptors that the page's host gives it, which the limit does not say: a limit names calls, not descriptors, and every other module of the crate is limited to allocations (`crates/webapi/specs/Allows.antt`), as the crates it calls are (`css`, `dom`, `html`, `layout`, `paint`, `policy`, `session`, `transport` and the rest of `wire`, each in its `specs/Allows.antt`, and the engine's), but for `flint_font`'s `helper`, by which the page is laid out and drawn and whose calls are under "The codec helper". That the reads return is the entry above on what Linux answers at once. Script reads the monotonic clock only as `relative_time` coarsens it, to 100 microseconds, and the real clock as Date's milliseconds and `performance.timeOrigin` | The crate's build proves the limits and that each function ends |
 | The compiler executable | `toolchain/rattle/rattle/build/rattle`, which statically links AnTT and musl and has no theorem of its own. It is the fork's release of the pinned commit (`deps.lock`'s `rattle-compiler`, whose `commit` is the `rattle` entry's): the fork's GitHub workflow runs that commit's own `rattle/bootstrap.sh`, unmodified, from source and with a given compiler, that of the fork's release `rattle-20cce0d9f729-linux-x86_64`, which was made so with that of `rattle-4c4fc398e1ef`, which the same script made from source with none | `bootstrap.sh` itself fails unless the release's stages 4 and 5 match byte for byte, and they did for all three: `rattle-fe75f810cd32-linux-x86_64` (run 52744672399 of the fork's `bootstrap.yml`, job `from`: its `logs-from` artifact, `from/output.log.gz`, ends with "Stages 4 and 5 are equal" and the compiler's SHA-256 8579e547…; the job `same-programs` found that it and the given compiler write the same bytes for all 283 test programs at each of five levels), `rattle-20cce0d9f729-linux-x86_64` (run 52109780358 of the fork's `bootstrap.yml`, job `from`: its `logs-from` artifact, `from/output.log.gz`, ends with "Stages 4 and 5 are equal" and the compiler's SHA-256 735093c7…; the job `same-programs` found that it and the given compiler write the same bytes for all 283 test programs at each of five levels) and `rattle-4c4fc398e1ef` (run 50853784830: `./bootstrap.sh`, exit 0; its `logs` artifact, `bootstrap/output.log.gz` l.1614 "Stages 4 and 5 are equal", l.1615 the compiler's SHA-256 f501b519…); `scripts/bootstrap.sh` takes the compiler only with `deps.lock`'s SHA-256 and the pinned commit, and fails on either mismatch; each probe's verdict is rechecked with AnTT alone and its proved MIR compiled by the bootstrap backend, whose executable then passes the probe's test (`scripts/recheck.sh`, docs/probes.md) |
 | AnTT's Rust implementation and the Rust toolchain that builds it | antt's `rust-toolchain.toml` (nightly-2026-08-15), installed by QuickRust in compat mode for Cargo, and by rules_rust from SHA-256-pinned archives for Bazel | `deps.lock` records each archive's SHA-256; `scripts/bootstrap.sh` checks the installed `rustc` and `cargo` versions |
-| The C toolchain of the native programs: GCC 15.3.0, binutils 2.45.1, glibc 2.44 and Linux 5.10.269's headers | `deps.lock`'s `c-toolchain` (Bootlin's stable Buildroot toolchain x86-64--glibc--stable-2026.08-1), Bazel's `@c-toolchain`; `native/build.sh`, which flint's Bazel runs too (`bazel/native.bzl`), builds the launcher, the probe launcher, the network and codec helpers and their libraries, and the test children with it alone, statically linked against its glibc | Its archive's SHA-256. Every native program's build ends with `native/build.sh check`, which refuses a program whose `.comment` holds the record of any compiler but the pinned GCC (an object of the host's compiler or C library) or that is dynamically linked; `tests/build:native_test` shows each refusal. Nothing a native program holds depends on the host that builds it: one commit builds the same bytes on every host |
+| The C toolchain of the native programs: GCC 15.3.0, binutils 2.45.1, glibc 2.44 and Linux 5.10.269's headers | `deps.lock`'s `c-toolchain` (Bootlin's stable Buildroot toolchain x86-64--glibc--stable-2026.08-1), Bazel's `@c-toolchain`; `crates/flint/native/build.sh`, which flint's Bazel runs too (`bazel/native.bzl`), builds the launcher, the probe launcher, the network and codec helpers and their libraries, and the test children with it alone, statically linked against its glibc | Its archive's SHA-256. Every native program's build ends with `crates/flint/native/build.sh check`, which refuses a program whose `.comment` holds the record of any compiler but the pinned GCC (an object of the host's compiler or C library) or that is dynamically linked; `tests/build:native_test` shows each refusal. Nothing a native program holds depends on the host that builds it: one commit builds the same bytes on every host |
 | rack, which builds and proves flint's crates, the supervisor and the worker that ship, and the compatibility probes | The rack that is installed, 0.409 or newer (`scripts/lib.sh`), and its Rattle toolchain, which `rack.lock` names by its SHA-256 and which is made of the pinned commit. rack proves the crates, takes the result of a proof that it or its registry checked before if all that the proof reads is the same, and compiles the programs with every optimisation (`o3`) | `rack verify` checks every proof from scratch and takes no result but those of the toolchain's own library. `scripts/programs.sh` gives flint's Bazel the programs, and `bazel/programs.bzl` refuses them if a crate's source or `rack.lock` has changed since (`tests/deps/programs_test.sh`). `scripts/recheck.sh` proves a program again with flint's Bazel and checks those proofs with AnTT alone; what it runs is the bootstrap backend's executable, not the optimised one that ships |
 | The rattle cans, Rattle libraries of repositories of their own | The cans of `rack.lock` | rack proves them as it does flint's crates, or takes the results of their proofs that its registry checked and publishes; `rack verify` proves them all here. Each is an archive that rack checked against the signed catalog of its registry, and `scripts/lib.sh`, for flint's Bazel, against `rack.lock`'s SHA-256 before it unpacks it (`tests/deps/rack_cans_test.sh`) |
 | Every other input of the build | `deps.lock` | Each file is checked by its SHA-256 as it is acquired, and every Bazel build runs with downloads blocked (`bazel/downloads.cfg`) and reads the checkout's own repository cache, which has the files of its `deps.lock` alone; `tests/deps/unrecorded_test.sh` shows the refusal, and `tests/deps/snapshots_test.sh` that of a Git snapshot that is not what its entry says |
@@ -103,26 +103,26 @@ gets no verdict, so what ships rests on none.
 | `@basilisk` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
 | `@tinseal`: `check`, `hash`, `read` | `#[partial]` | They write a hash, the hashes of an attribute or an error as text to a formatter, as `@jaws` does |
 | `@diamondback`: `error` | `#[partial]` | It writes an error as text to a formatter, as `@jaws` does |
-| `@supervisor` | `not total` | It serves until it is told to stop |
-| `@worker` | `not total` | It serves until its input ends |
-| `@supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
-| `@supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
-| `@supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
-| `@supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
-| `@supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
-| `@supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
-| `@supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
-| `@supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
-| `@supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
-| `@supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
-| `@supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
-| `@supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
-| `@supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
-| `@supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `prctl_set_dumpable`, `read`, `socket`, `write` | It sees to it that the process leaves no core dump ("The launcher boundary"), then runs `serve` or `self_test`, as the arguments say |
-| `@worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `flint_wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
-| `@worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
-| `@worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
-| `@worker`: `command`, `page` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`flint_webapi`'s clock reads") |
+| `@flint_supervisor` | `not total` | It serves until it is told to stop |
+| `@flint_worker` | `not total` | It serves until its input ends |
+| `@flint_supervisor` | `#[unconfined]` | It is a program that does IO: it reads the operator's lines, answers them, and waits for its children. Its calls are the rows below, and `main` is limited to them all |
+| `@flint_supervisor`: `os::now_ms`, `os::now_s`, `os::remaining` | `clock_gettime` | The clocks: deadlines, and the dates of cookies and stored responses |
+| `@flint_supervisor`: `os::poll_one`, `os::poll_two`, `os::poll_all` | `poll` | They wait for a channel, or for the operator, by a deadline |
+| `@flint_supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
+| `@flint_supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
+| `@flint_supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
+| `@flint_supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
+| `@flint_supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
+| `@flint_supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
+| `@flint_supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
+| `@flint_supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
+| `@flint_supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
+| `@flint_supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
+| `@flint_supervisor`: `cli::run` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `prctl_set_dumpable`, `read`, `socket`, `write` | It sees to it that the process leaves no core dump ("The launcher boundary"), then runs `serve` or `self_test`, as the arguments say |
+| `@flint_worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `flint_wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
+| `@flint_worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
+| `@flint_worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
+| `@flint_worker`: `command`, `page` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`flint_webapi`'s clock reads") |
 
 ## What the proof model leaves out
 
@@ -144,10 +144,10 @@ no proved Rattle program makes them, and `std` has no wrapper for them
 
 ## The launcher boundary
 
-Starting and isolating processes is therefore the native launcher's (`native/launcher`, §4, §5 "narrow launcher
+Starting and isolating processes is therefore the native launcher's (`crates/flint/native/launcher`, §4, §5 "narrow launcher
 adapter", §6 "bounded OS adapter", §3 D08). It is minimal C, outside the proofs, and it is the `flint` executable
-itself: it starts the proved supervisor (`flint-supervisor`) with the operator's arguments and streams, and
-starts and ends each isolated page worker (`flint-worker`) when the supervisor asks over a framed control
+itself: it starts the proved supervisor (`flint_supervisor`) with the operator's arguments and streams, and
+starts and ends each isolated page worker (`flint_worker`) when the supervisor asks over a framed control
 pipe (`schemas/ipc-v1.json`, "Launcher control"). It parses no argument and no configuration, and it reads only
 exact canonical control frames. No Rattle program calls into it, so no proved build takes a foreign contract as an
 axiom.
@@ -191,18 +191,18 @@ outputs are untrusted input to the supervisor and worker (§4, §12).
 
 ### The network helper
 
-`native/network` (`flint-network`) is C over libcurl, OpenSSL, nghttp2 and zlib, built static from
-`deps.lock`'s archives with its flags (`native/network/build_libraries.sh`; curl without proxy, cookie, netrc, HSTS,
+`crates/flint/native/network` (`flint_network`) is C over libcurl, OpenSSL, nghttp2 and zlib, built static from
+`deps.lock`'s archives with its flags (`crates/flint/native/network/build_libraries.sh`; curl without proxy, cookie, netrc, HSTS,
 alt-svc, DNS-over-HTTPS or trust-store support). It holds no policy decision: it does what the supervisor's frames
 ask (`schemas/ipc-v1.json`: `trust`, `resolve`, `fetch`, `cancel`) and nothing else. Every decision is the proved
 supervisor side's: which URLs (the allowlist, `crates/policy/src/allow.rt`), which addresses (S02,
 `crates/policy/src/address.rt` and `crates/transport/src/route.rt`), which headers and cookies
-(`crates/session/src/cookie.rt`, and the can crumbs), which redirects (`crates/supervisor/src/broker.rt`), and the limits. Review of the
+(`crates/session/src/cookie.rt`, and the can crumbs), which redirects (`crates/flint/src/bin/flint_supervisor/broker.rt`), and the limits. Review of the
 adapter: it parses only the supervisor's frames, follows no redirect, resolves for curl nothing
 (each fetch names its addresses through `CURLOPT_RESOLVE`), reads no environment, and enforces only the limits and
 deadline the fetch gives it.
 
-flint changes one thing in curl (`native/network/patches/curl-content-length.patch`, recorded beside curl in `deps.lock`): how it
+flint changes one thing in curl (`crates/flint/native/network/patches/curl-content-length.patch`, recorded beside curl in `deps.lock`): how it
 reads `Content-Length`. It follows the Fetch Standard's "extract a length", which compares values as text and takes one that
 is not all digits as no length. The body then runs to the connection's close, and the connection is not used again. curl
 itself fails such a response inside its header parser, which no option changes. `build_libraries.sh` stops if the patch does
@@ -242,7 +242,7 @@ terminal chunk has arrived, and a body delimited by the close only from a clean 
 end is NETWORK_ERROR. Tested: `tests/network:helper_test`'s `closing/` cases, against fixture routes that close
 cleanly and uncleanly.
 
-The helper links the pinned toolchain's static glibc 2.44 (`deps.lock`'s `c-toolchain`, `native/build.sh`), so
+The helper links the pinned toolchain's static glibc 2.44 (`deps.lock`'s `c-toolchain`, `crates/flint/native/build.sh`), so
 the system calls its start-up makes are that glibc's, the same on every host that builds it. Before `main` it makes
 `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`, `getrandom` (twice), `prlimit64`, `readlinkat`
 and `mprotect` (`PROT_READ`, for RELRO). Then `main`'s `curl_global_init` makes `futex`, `brk`, `getpid` and
@@ -251,7 +251,7 @@ that it closes at once, curl's test for IPv6 (measured outside the sandbox with 
 allows each of them but `readlinkat`, `mprotect` only without `PROT_EXEC` and `socket` only of the Internet
 families. The `readlinkat` is `_dl_non_dynamic_init` asking `_dl_get_origin` for the program's
 folder (`$ORIGIN`) by reading the link `/proc/self/exe`. The filter refuses it with EPERM (`refused` in
-`native/launcher/launcher.c`), and `readlink`, its older form, too, as it refuses both to every child, rather than
+`crates/flint/native/launcher/launcher.c`), and `readlink`, its older form, too, as it refuses both to every child, rather than
 allowing them: glibc takes the refusal as "origin unknown" and goes on, the helper never needs the answer (it loads
 nothing by `$ORIGIN`), and a refusal tells the helper nothing about the host's files. Killing the process instead,
 as the filter does for a call it does not name, would end the helper before `main`. `flint --self-test` asks for
@@ -267,9 +267,9 @@ both calls itself and checks EPERM (`network.readlinkRefused`, `network.readlink
 
 ### The codec helper
 
-`native/codec` (`flint-codec`) is C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi, woff2's decoder,
-brotli's decoder and zlib, built static from `deps.lock`'s archives with its flags (`native/codec/build_libraries.sh`;
-woff2's decoder through `native/codec/woff2_decode.cc`, its C interface). It decodes and encodes images, loads fonts,
+`crates/flint/native/codec` (`flint_codec`) is C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi, woff2's decoder,
+brotli's decoder and zlib, built static from `deps.lock`'s archives with its flags (`crates/flint/native/codec/build_libraries.sh`;
+woff2's decoder through `crates/flint/native/codec/woff2_decode.cc`, its C interface). It decodes and encodes images, loads fonts,
 reports their metrics and coverage, shapes runs, rasterizes glyphs and resolves bidi embedding levels, each when a
 `renderJob` frame asks (`schemas/ipc-v1.json`), and decides nothing: which font a text uses, where lines break and how
 a line's runs are ordered are layout's, in Rattle. Its client, `crates/font`, is a proved build that assumes nothing
@@ -301,7 +301,7 @@ whose sum can overflow, and takes the value that wraps: its sources mark those f
 (`CMS_NO_SANITIZE` in `lcms2_internal.h`). C leaves such a sum undefined, so that GCC may compile it to anything; the
 flag defines it as the sources expect. The value is a colour, never an index.
 
-The helper has 1 GiB of address space (`native/launcher`). A picture, a glyph's coverage or a WOFF2 file that finds no room in it is
+The helper has 1 GiB of address space (`crates/flint/native/launcher`). A picture, a glyph's coverage or a WOFF2 file that finds no room in it is
 answered with `RESOURCE_LIMIT`. Lack of memory still ends the helper, with status 4, in these: the small records that
 FreeType, libpng's encoder and the helper itself start from, a job's list of code points, a paragraph's bidi levels, the
 bytes of a bundled font, a PNG being encoded (at most 32 MiB) and the text of a job or a reply (a frame's 16 MiB). Each is
@@ -320,7 +320,7 @@ below it. A helper that ends takes its page with it, and no other.
 
 ## The probe launcher
 
-The isolated-child probe (`tests/probes/isolated_child`) is started by `native/probe_launcher`, minimal C
+The isolated-child probe (`tests/probes/isolated_child`) is started by `crates/flint/native/probe_launcher`, minimal C
 outside the proofs that runs one proved Rattle program as an isolated child: it creates new user, PID, network,
 mount, IPC, UTS and cgroup namespaces, sets `no_new_privs`, the resource limits and a seccomp filter, closes every
 descriptor but 0, 1 and 2, and executes the program. Its filter allows the calls that Rattle's runtime and `std` make

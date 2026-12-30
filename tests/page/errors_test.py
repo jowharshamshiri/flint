@@ -88,7 +88,7 @@ class Session:
                         command, rest = stat.read().split("(", 1)[1].rsplit(")", 1)
                 except (FileNotFoundError, ProcessLookupError):
                     continue
-                if command == "flint-worker" and self.is_ours(int(rest.split()[1])):
+                if command == "flint_worker" and self.is_ours(int(rest.split()[1])):
                     return int(name)
         raise AssertionError("there is no page worker")
 

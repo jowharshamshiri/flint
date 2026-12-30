@@ -48,7 +48,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // Output.
 
-const char program_name[] = "flint-network";
+const char program_name[] = "flint_network";
 
 // Sends one frame of `kind` for request `id` with `payload` (a JSON object's text).
 static void send_frame(const char *kind, uint64_t id, const struct text *payload) {
@@ -880,7 +880,7 @@ int main(void) {
   // glibc, which fails glibc's start-up assertions and ends the helper.
   if (__nss_configure_lookup("hosts", "files dns") != 0) quit(4, "the resolver's sources could not be set");
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK || (multi = curl_multi_init()) == NULL) {
-    fputs("flint-network: curl did not start\n", stderr);
+    fputs("flint_network: curl did not start\n", stderr);
     return 4;
   }
   curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, (long)MAX_TRANSFERS);
@@ -908,7 +908,7 @@ int main(void) {
     struct curl_waitfd standard_input = {.fd = 0, .events = CURL_WAIT_POLLIN};
     int ready = 0;
     if (curl_multi_poll(multi, &standard_input, 1, 1000, &ready) != CURLM_OK) {
-      fputs("flint-network: waiting failed\n", stderr);
+      fputs("flint_network: waiting failed\n", stderr);
       return 4;
     }
     // curl reports only POLLIN of an extra descriptor, so the end of input (POLLHUP alone) is looked for here.

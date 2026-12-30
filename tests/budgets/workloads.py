@@ -381,7 +381,7 @@ def n09(launcher, files):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher, server.origin, folder, DEADLINE)
         session = flint.ask("info")["session"]
-        supervisor = flint.processes()["flint-superviso"]
+        supervisor = flint.processes()["flint_superviso"]
 
         def fail(name, act, path):
             flint.ask("navigate", url=server.origin + "/")
@@ -397,14 +397,14 @@ def n09(launcher, files):
             fail("navigate " + path, lambda path=path: flint.answer("navigate", url=server.origin + path), path)
         for path in ("/dropped", "/garbled"):
             fail("POST " + path, lambda path=path: flint.answer("evaluate", source="(path) => send(path)", args=[path]), path)
-        for helper in ("flint-worker", "flint-network", "flint-codec"):
+        for helper in ("flint_worker", "flint_network", "flint_codec"):
             def kill(helper=helper):
                 flint.ask("screenshot")
                 os.kill(flint.processes()[helper], signal.SIGKILL)
                 time.sleep(0.1)
                 return flint.answer("screenshot")
             fail("killed " + helper, kill, "/")
-        same = flint.ask("info")["session"] == session and flint.processes()["flint-superviso"] == supervisor
+        same = flint.ask("info")["session"] == session and flint.processes()["flint_superviso"] == supervisor
         flint.close()
     server.end()
     return {"failures": failures, "sameSupervisor": same}

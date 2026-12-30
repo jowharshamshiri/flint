@@ -5,7 +5,7 @@
 //
 //   flint [ARGUMENT...]
 //
-// It starts the proved supervisor, flint-supervisor beside it, with the same arguments, the caller's
+// It starts the proved supervisor, flint_supervisor beside it, with the same arguments, the caller's
 // standard input, output and error, and eight more descriptors:
 //
 //   3  the launcher's replies, which the supervisor reads
@@ -19,7 +19,7 @@
 //
 // The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
 // launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
-// program, flint-worker, flint-network or flint-codec beside it, as an isolated child with the .in FIFO as its standard
+// program, flint_worker, flint_network or flint_codec beside it, as an isolated child with the .in FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of 7 to 10,
 // as its descriptors 3 to 6: there is one worker at a time, and each finds them empty. They are pipes and not FIFOs since
@@ -701,7 +701,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     failure = "making the worker's input blocking";
   } else {
     int fds[7] = {child_in, child_out, devnull, lines[0][1], lines[1][0], lines[2][1], lines[3][0]};
-    static char worker_name[] = "flint-worker", network_name[] = "flint-network", codec_name[] = "flint-codec",
+    static char worker_name[] = "flint_worker", network_name[] = "flint_network", codec_name[] = "flint_codec",
                 fonts_inside[] = "/fonts";
     char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
          *codec_argv[] = {codec_name, fonts_inside, NULL};
@@ -1035,10 +1035,10 @@ int main(int argc, char **argv) {
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];
   own_folder(own, sizeof own);
-  int supervisor_program = open_own(own, "flint-supervisor");
-  worker_program = open_own(own, "flint-worker");
-  network_program = open_own(own, "flint-network");
-  codec_program = open_own(own, "flint-codec");
+  int supervisor_program = open_own(own, "flint_supervisor");
+  worker_program = open_own(own, "flint_worker");
+  network_program = open_own(own, "flint_network");
+  codec_program = open_own(own, "flint_codec");
   struct stat fonts;
   if ((size_t)snprintf(fonts_folder, sizeof fonts_folder, "%sresources/fonts", own) >= sizeof fonts_folder) {
     errno = ENAMETOOLONG;

@@ -123,19 +123,19 @@ def ceiling(launchers, origin):
             most = meter.end()
             check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that takes memory without an end is RESOURCE_LIMIT", answer)
             check(300 * MIB < most <= MOST, f"at most 512 MiB were in use: {most / MIB:.0f}, by {meter.looks} looks", most)
-            check(processes(flint).get("flint-superviso") == named["flint-superviso"] and flint.close() == 0, "and the supervisor went on until its close")
+            check(processes(flint).get("flint_superviso") == named["flint_superviso"] and flint.close() == 0, "and the supervisor went on until its close")
 
 
 def natively(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 60000)
-        supervisor = processes(flint)["flint-superviso"]
+        supervisor = processes(flint)["flint_superviso"]
         answer = flint.ask("navigate", url=origin + "/tokens")
         check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that uses up the memory is RESOURCE_LIMIT", answer)
         answer = flint.ask("navigate", url=origin + "/")
         check(isinstance(answer, dict) and flint.ask("text", node=flint.ask("query", selector="#p")["node"]) == {"text": "home"}, "and the next is shown", answer)
         check([entry["message"] for entry in flint.ask("console")["entries"]] == [MESSAGE], "and the console says what became of the first")
-        check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
+        check(processes(flint)["flint_superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
 
 
 def evaluated(launchers, origin):
@@ -186,7 +186,7 @@ def long_values(launchers, origin):
     ]
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 60000)
-        supervisor, told = processes(flint)["flint-superviso"], []
+        supervisor, told = processes(flint)["flint_superviso"], []
         for what, path, source, line in cases:
             answer = flint.ask("navigate", url=origin + path)
             if source is not None and isinstance(answer, dict):
@@ -200,7 +200,7 @@ def long_values(launchers, origin):
             check(answer == "RESOURCE_LIMIT" and seen == told, f"long custom properties {what} are RESOURCE_LIMIT, and the console names the limit",
                   (answer if isinstance(answer, str) else "shown", seen))
             check(isinstance(after, dict), "and the next page is shown", after)
-        check(processes(flint)["flint-superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
+        check(processes(flint)["flint_superviso"] == supervisor and flint.close() == 0, "by the same supervisor")
 
 
 def article(launchers, origin):
@@ -230,7 +230,7 @@ def spaces(launchers, origin):
             found[name] = (soft, hard)
         del found["flint"]
         less, more = (str(1024 * MIB),) * 2, (str(3 * 1024 * MIB),) * 2
-        check(shown and found == {"flint-superviso": less, "flint-network": less, "flint-codec": less, "flint-worker": more},
+        check(shown and found == {"flint_superviso": less, "flint_network": less, "flint_codec": less, "flint_worker": more},
               "a worker has 3 GiB of address space, and every other process 1 GiB", found)
         check(flint.close() == 0, "close ends flint with 0")
 

@@ -20,8 +20,8 @@ proved and tested, so nobody chooses it:
    scripts/release.sh "$(cat version.txt)"
    ```
 
-   The script writes it to `bazel/release.bzl`, to `src/release.rt` of the supervisor and of the worker, to `schemas/wire-v1.json` and to the documents, which
-   `//tests/release:release_test` holds to one another.
+   The script writes it to `bazel/release.bzl`, to `crates/flint/rack.toml`, to `release.rt` of the supervisor and of the worker, to `schemas/wire-v1.json` and
+   to the documents, which `//tests/release:release_test` holds to one another. Then it writes `crates/flint/native/sources.txt` and `rack.lock` anew.
 3. Prove these two programs again, and check that nothing says another version. No other crate has it, so nothing else is proved again:
 
    ```sh
@@ -64,8 +64,9 @@ The `.sha256` files have to be equal as well.
 
 ## The sources of brotli and woff2
 
-brotli and woff2 publish no source archives, so `deps.lock` names their Git trees. To give a build that has no Git a file to download, publish a
-tar of each with the release:
+brotli and woff2 publish no source archives, so `deps.lock` names their Git trees. `rack install` takes a tar of each from the release instead:
+`crates/flint/native/sources.txt` names them at the address of this release, and nobody can install its flint until they are there. Make them, and publish
+both with the release under the names that they have:
 
 ```sh
 scripts/source-tars.sh

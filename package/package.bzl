@@ -129,9 +129,9 @@ def flint_package(name, runtime, **kwargs):
             "//schemas:wire-v1.json": "schemas",
         },
         programs = {
-            "//native/codec": "flint-codec",
-            "//native/launcher": "flint",
-            "//native/network": "flint-network",
+            "//crates/flint/native/codec": "flint_codec",
+            "//crates/flint/native/launcher": "flint",
+            "//crates/flint/native/network": "flint_network",
         },
         locked = {"@%s//file:downloaded" % library: library for library in _LIBRARIES},
         lock = "//:deps.lock",

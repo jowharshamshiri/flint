@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds flint's native programs with the pinned C toolchain (deps.lock: c-toolchain) and no compiler of the host: the launcher `flint`, and
-# its helpers `flint-network` and `flint-codec`. docs/native.md says how to use it. Every flag that they are compiled and linked with is here,
+# its helpers `flint_network` and `flint_codec`. docs/native.md says how to use it. Every flag that they are compiled and linked with is here,
 # and those of their libraries in native/*/build_libraries.sh, for flint's Bazel (bazel/native.bzl) as for a shell.
 #
 #   native/build.sh all OUT TOOLCHAIN NAME=FILE...   builds the three programs into the folder OUT. NAME is each library of `libraries_of`
@@ -36,6 +36,10 @@ export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0
 
 # The prefix of the toolchain's programs: the target that autoconf, zlib and OpenSSL are told to build for.
 target=x86_64-buildroot-linux-gnu
+
+# The package's folder, which the sources are named from: relative where this script is, as in Bazel's sandbox, so that no program records
+# where the checkout is.
+package=$(dirname "$(dirname "${BASH_SOURCE[0]}")")
 
 # The tools of the host that the builds run beside the pinned toolchain, and the modules of Perl that OpenSSL's build loads.
 tools=(awk basename cat chmod cmake cmp cp cut date dd diff dirname env expr find grep gzip head id install ln ls make mkdir mktemp mv paste
@@ -84,22 +88,22 @@ describe() {
   flags=(-std=c11 -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2)
   includes=() archives=() after=()
   case $1 in
-    launcher) sources=(native/launcher/launcher.c) ;;
+    launcher) sources=("$package/native/launcher/launcher.c") ;;
     network)
-      sources=(native/network/network.c native/common/frames.c native/common/json.c)
-      flags+=(-DCURL_STATICLIB -Inative/common)
+      sources=("$package"/native/{network/network,common/frames,common/json}.c)
+      flags+=(-DCURL_STATICLIB "-I$package/native/common")
       archives=(libcurl.a libnghttp2.a libssl.a libcrypto.a libz.a)
       after=(-lpthread -ldl)
       ;;
     codec)
-      sources=(native/codec/codec.c native/common/frames.c native/common/json.c)
-      flags+=(-Inative/common)
+      sources=("$package"/native/{codec/codec,common/frames,common/json}.c)
+      flags+=("-I$package/native/common")
       includes=(freetype2 fribidi)
       archives=(libharfbuzz.a libfreetype.a libfribidi.a libpng16.a libjpeg.a liblcms2.a libwoff2dec.a libbrotlidec.a libz.a)
       after=(-lstdc++ -lm)
       ;;
     # The compatibility probes' launcher, which is no part of the runtime.
-    probe_launcher) sources=(native/probe_launcher/probe_launcher.c) ;;
+    probe_launcher) sources=("$package/native/probe_launcher/probe_launcher.c") ;;
     *) fail "unknown program $1" ;;
   esac
 }
@@ -232,7 +236,7 @@ build_all() {
       # shellcheck disable=SC2046
       build_libraries "$prefix" "native/$program/build_libraries.sh" "${inputs[@]}" $(own_inputs_of "$program")
     fi
-    name=flint-$program
+    name=flint_$program
     [ "$program" != launcher ] || name=flint
     echo "$name"
     build_program "$scratch/built/$name" "$program" "$prefix" "$scratch/$program.objects" "$scratch/$program.link"
@@ -260,12 +264,13 @@ case $action in
     make_scratch
     out=$(realpath -m "$1")
     arguments=()
-    # A file is named from the caller's folder, and the sources from flint's root, so that no program records where the checkout is.
+    # A file is named from the caller's folder, and the sources from the package's folder.
     for argument in "${@:3}"; do
       [[ $argument != *=* ]] || argument=${argument%%=*}=$(realpath -m "${argument#*=}")
       arguments+=("$argument")
     done
-    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    cd "$package"
+    package=.
     build_all "$out" "${arguments[@]}"
     ;;
   libraries | program | other | check)

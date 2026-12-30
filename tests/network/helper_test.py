@@ -2,7 +2,7 @@
 
     helper_test.py HELPER FIXTURE_SERVER FIXTURE_CA
 
-Runs native/network's helper directly, outside the launcher's sandbox (the sandbox's own tests are flint's), and
+Runs crates/flint/native/network's helper directly, outside the launcher's sandbox (the sandbox's own tests are flint's), and
 speaks its frames: trust roots, resolving, and fetches of 200, 404 and redirect responses, gzip and chunked bodies,
 responses ended by a clean or an unclean TLS close (RFC 9112 §9.8), POST bodies, TLS that must fail, a body over
 its limit, connections only to the given addresses, and cancelling.

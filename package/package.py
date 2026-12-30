@@ -26,11 +26,11 @@ LICENCES = {
 # What of deps.lock the runtime has in it beside those libraries, and how.
 CARRIED = {
     "noto-sans": "resources/fonts", "noto-serif": "resources/fonts", "noto-sans-mono": "resources/fonts", "ca-bundle": "resources/ca-bundle.pem",
-    "public-suffix-list": "flint-supervisor and flint-worker", "rattle": "flint-supervisor and flint-worker",
+    "public-suffix-list": "flint_supervisor and flint_worker", "rattle": "flint_supervisor and flint_worker",
     "c-toolchain": "GCC's runtime libraries (libgcc, libstdc++) in flint and the helpers, by the GCC Runtime Library Exception",
 }
 # Programs, by their paths in the archive; every other file is data.
-EXECUTABLE = {"flint", "flint-supervisor", "flint-worker", "flint-network", "flint-codec"}
+EXECUTABLE = {"flint", "flint_supervisor", "flint_worker", "flint_network", "flint_codec"}
 SOURCES = {"fribidi": ".tar.xz", "glibc": ".tar"}
 
 
@@ -152,7 +152,7 @@ def main():
     relink = {"README.md": guide, "relink.sh": read(plan["relink_script"])}
     commands = []
     for program in plan["programs"]:
-        # What native/build.sh linked it from, one a line: objects/FILE, lib/ARCHIVE of its libraries, or a flag.
+        # What crates/flint/native/build.sh linked it from, one a line: objects/FILE, lib/ARCHIVE of its libraries, or a flag.
         parts = []
         for part in read(program["link"]).decode().splitlines():
             if not part.startswith("-"):

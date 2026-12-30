@@ -1,21 +1,21 @@
 """The layout that flint's launcher runs from: `flint`, its programs beside it, and its data in `resources/`."""
 
-load("//resources:files.bzl", "RELEASED")
+load("//crates/flint/resources:files.bzl", "RELEASED")
 
-def flint_runtime(name, supervisor = "@programs//:supervisor", worker = "@programs//:worker", network = "//native/network", codec = "//native/codec", **kwargs):
+def flint_runtime(name, supervisor = "@programs//:flint_supervisor", worker = "@programs//:flint_worker", network = "//crates/flint/native/network", codec = "//crates/flint/native/codec", **kwargs):
     """Assembles a runtime folder NAME/ of the launcher, a supervisor, a worker, the network helper, the codec helper,
     and the files of resources/: the CA bundle and the bundled fonts.
 
     The supervisor and the worker are those that rack built, proved and optimised (bazel/programs.bzl). Tests give another worker, such as a test child, in place of the page worker.
     """
     programs = {
-        "flint": "//native/launcher",
-        "flint-supervisor": supervisor,
-        "flint-worker": worker,
-        "flint-network": network,
-        "flint-codec": codec,
+        "flint": "//crates/flint/native/launcher",
+        "flint_supervisor": supervisor,
+        "flint_worker": worker,
+        "flint_network": network,
+        "flint_codec": codec,
     }
-    data = {"resources/" + file: "//resources:" + file for file in RELEASED}
+    data = {"resources/" + file: "//crates/flint/resources:" + file for file in RELEASED}
     native.genrule(
         name = name,
         srcs = programs.values() + data.values(),
@@ -32,8 +32,8 @@ def runtime_files(runtime):
     """The files of the runtime folder that the `flint_runtime` labelled RUNTIME assembles: data for a test."""
     return [runtime + "/" + file for file in [
         "flint",
-        "flint-supervisor",
-        "flint-worker",
-        "flint-network",
-        "flint-codec",
+        "flint_supervisor",
+        "flint_worker",
+        "flint_network",
+        "flint_codec",
     ] + ["resources/" + file for file in RELEASED]]

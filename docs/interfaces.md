@@ -9,14 +9,14 @@ checked.
 
 | Executable | Language | Runs as | Started by |
 |---|---|---|---|
-| `flint` | C (`native/launcher`) | the operator's process | the operator |
-| `flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`), as rack builds it | child of `flint`, sandboxed | `flint`, at once |
-| `flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
-| `flint-worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
-| `flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
+| `flint` | C (`crates/flint/native/launcher`) | the operator's process | the operator |
+| `flint_supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/flint/src/bin/flint_supervisor`), as rack builds it | child of `flint`, sandboxed | `flint`, at once |
+| `flint_network` | C over libcurl (`crates/flint/native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
+| `flint_worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/flint/src/bin/flint_worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
+| `flint_codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`crates/flint/native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
 The five lie side by side in one folder. `flint` finds the others beside it, and its data in `resources/` there: the CA bundle and the bundled
-fonts in `resources/fonts`, as the repository's `resources/` has them (`runtime/package.bzl` assembles that layout). It
+fonts in `resources/fonts`, as `crates/flint/resources/` has them (`runtime/package.bzl` assembles that layout). It
 passes the supervisor its own arguments, standard input, output and error, an empty environment, and:
 
 | Descriptor | What it is |
@@ -114,7 +114,7 @@ its time leaves the page and the navigation as they are; one whose page's naviga
 ### Navigation and state
 
 `navigate` takes an absolute URL (`INVALID_REQUEST` otherwise) and fetches it through the network broker
-(`crates/supervisor/src/broker.rt`), following up to 10 redirects. With the head of the document's response the page that is there ends, and
+(`crates/flint/src/bin/flint_supervisor/broker.rt`), following up to 10 redirects. With the head of the document's response the page that is there ends, and
 a fresh worker, a new generation, has the document: its bytes go there in pieces as they come, and are parsed so, its scripts running
 before the rest is here (HTML §7.4.5). The session is Loading meanwhile, and a command waits. The document is committed, with a history
 entry and Ready, once the worker has all of it, and the command is answered once the page has loaded as far as `wait` says. A page that
@@ -244,7 +244,7 @@ there, so a page still ends with `RESOURCE_LIMIT`; without `MemorySwapMax=0` the
 Source that a page compiles with `eval` or `Function`, and what the caller gives `evaluate`, is not in the 16 MiB of its scripts and modules.
 A task's steps and the JavaScript heap bound it, and in the end the session's memory: a page that goes on compiling new source ends with
 `RESOURCE_LIMIT` (tests/page/memory_test.py, `evaluated`). `flint_wire::ipc::control` writes the requests and `flint_wire::ipc::launcher_reply` checks
-the replies; `crates/supervisor/src/child.rt` is the supervisor's side.
+the replies; `crates/flint/src/bin/flint_supervisor/child.rt` is the supervisor's side.
 
 ### Worker requests
 
@@ -283,7 +283,7 @@ before the answer to what caused them. One of another origin than the document's
 
 The page's client of the network (`flint_webapi::line`) and of the codec helper (`flint_font::helper`) write to the worker's descriptors 3
 and 5 the frames that they would write to the helper itself, and read its answers from 4 and 6. `flint_wire::ipc::Served` checks each:
-its kind, its generation, and an id that is one more than the last. The supervisor (`crates/supervisor/src/hub.rt`) then acts:
+its kind, its generation, and an id that is one more than the last. The supervisor (`crates/flint/src/bin/flint_supervisor/hub.rt`) then acts:
 
 | The page asks | The supervisor |
 |---|---|

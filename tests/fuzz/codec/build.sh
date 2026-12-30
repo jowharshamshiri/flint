@@ -2,11 +2,11 @@
 # Builds the codec helper and its libraries with the address and undefined-behaviour sanitizers and coverage, into a
 # folder of its own: build.sh TARGET PREFIX BUILD_LIBRARIES CODEC_C COVERAGE_C COMMON... LIBRARY_INPUT...
 #
-# BUILD_LIBRARIES is the product's own native/codec/build_libraries.sh, which gets the eleven LIBRARY_INPUTs. It takes every compiler
+# BUILD_LIBRARIES is the product's own crates/flint/native/codec/build_libraries.sh, which gets the eleven LIBRARY_INPUTs. It takes every compiler
 # from PATH by its target's name, so that one that adds the flags before it in PATH is all that differs. The product's
 # libraries are another target's, and nothing here reaches them.
 #
-# PREFIX gets bin/flint-codec, and in run/ the toolchain's own loader and shared libraries, which it is run with, from PREFIX as the
+# PREFIX gets bin/flint_codec, and in run/ the toolchain's own loader and shared libraries, which it is run with, from PREFIX as the
 # folder: AddressSanitizer is no part of a static program.
 set -euo pipefail
 target=$1 prefix=$(realpath -m "$2") script=$(realpath "$3") codec=$(realpath "$4") coverage=$(realpath "$5")
@@ -41,7 +41,7 @@ done
 for compiler in gcc g++; do
   real=$gcc
   [ "$compiler" = gcc ] || real=$gxx
-  # A program that a library's build makes and runs is linked static (native/codec/build_libraries.sh), and is no part of what is fuzzed. Of the
+  # A program that a library's build makes and runs is linked static (crates/flint/native/codec/build_libraries.sh), and is no part of what is fuzzed. Of the
   # rest, a link needs what coverage calls. Preprocessing and compiling alone do not.
   cat > "$work/bin/$target-$compiler" <<END
 #!/bin/bash
@@ -69,6 +69,6 @@ for source in "$codec" "${common[@]}"; do
 done
 # Both paths are below PREFIX: Linux finds the loader from the folder that the program is started in.
 "$gxx" $sanitizers "${objects[@]}" "$work/coverage.o" "${archives[@]}" -lm -Wl,--dynamic-linker=run/loader -Wl,-rpath,'$ORIGIN/../run' \
-  -o "$prefix/bin/flint-codec"
-"$prefix/run/loader" --list "$prefix/bin/flint-codec" > "$work/list" || { cat "$work/list" >&2; exit 1; }
+  -o "$prefix/bin/flint_codec"
+"$prefix/run/loader" --list "$prefix/bin/flint_codec" > "$work/list" || { cat "$work/list" >&2; exit 1; }
 ! grep -v 'bin/../run/\|linux-vdso\|loader' "$work/list" | grep -q . || { echo "the program takes what is not the toolchain's:" >&2; cat "$work/list" >&2; exit 1; }
