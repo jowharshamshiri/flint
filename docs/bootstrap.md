@@ -13,7 +13,7 @@ and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which ins
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
 test children) are built with `deps.lock`'s C toolchain, `c-toolchain`, which the run acquires with the other locked
-files. CMake builds libjpeg-turbo's static library, so the host needs `cmake` as it needs `make`.
+files. That build needs further tools of the host, such as `make` and `cmake`: [native.md](native.md#before-you-start) says which to install.
 
 It needs the network only while it acquires the files of `deps.lock`, and the Rattle toolchain and cans of `rack.lock`. Everything it acquires and builds outside the
 checkout goes under `FLINT_CACHE`, by default `~/.cache/flint`, but for rack's, which it keeps in folders of its own; point it at a disk with room. Several checkouts may share it.

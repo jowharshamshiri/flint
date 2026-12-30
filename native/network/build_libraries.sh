@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the network helper's libraries from deps.lock's release archives, with deps.lock's build flags, into one
-# install prefix: build_libraries.sh TARGET PREFIX ZLIB OPENSSL NGHTTP2 CURL CURL_PATCH. bazel/native.sh runs it with the pinned
+# install prefix: build_libraries.sh TARGET PREFIX ZLIB OPENSSL NGHTTP2 CURL CURL_PATCH. native/build.sh runs it with the pinned
 # C toolchain (deps.lock: c-toolchain) first in PATH, and each build is told to cross-compile for TARGET, the
 # toolchain's prefix, so that it takes every compiler, archiver and linker from the toolchain, runs none of the
 # programs it builds, and links against the toolchain's glibc. Each is a static library only; curl has no trust

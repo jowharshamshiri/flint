@@ -25,18 +25,20 @@ key stranger 4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb 3d
 # fresh: a folder of a release, not packed yet, in $work/new.
 fresh() {
   rm -rf "$work/new"
-  mkdir -p "$work/new/$name/libexec"
+  mkdir -p "$work/new/$name/resources"
   cd "$work/new"
   echo launcher > "$name/flint"
-  echo worker > "$name/libexec/flint-worker"
+  echo worker > "$name/flint-worker"
+  echo roots > "$name/resources/ca-bundle.pem"
   echo read me > "$name/README.md"
-  chmod 755 "$name" "$name/libexec" "$name/flint" "$name/libexec/flint-worker"
-  chmod 644 "$name/README.md"
+  chmod 755 "$name" "$name/resources" "$name/flint" "$name/flint-worker"
+  chmod 644 "$name/README.md" "$name/resources/ca-bundle.pem"
   {
     echo '{"name":"flint","release":"1.0.0","build":"1","commit":"0123456789012345678901234567890123456789","platform":"linux-x86_64","files":['
     entry README.md 0644 ,
     entry flint 0755 ,
-    entry libexec/flint-worker 0755 ''
+    entry flint-worker 0755 ,
+    entry resources/ca-bundle.pem 0644 ''
     echo ']}'
   } > "$name/manifest.json"
   chmod 644 "$name/manifest.json"
@@ -89,8 +91,10 @@ sha256sum "$name.tar.zst" > "$name.tar.zst.sha256"
 refused changed_digest "is not a signature" "${signed[@]}"
 
 # Archives that are signed and yet not what their manifest says.
-fresh; echo Worker > "$name/libexec/flint-worker"; pack
+fresh; echo Worker > "$name/flint-worker"; pack
 refused changed_file "the files are not those of the manifest" "${signed[@]}"
+fresh; echo Roots > "$name/resources/ca-bundle.pem"; pack
+refused changed_file_in_a_folder "the files are not those of the manifest" "${signed[@]}"
 fresh; rm "$name/README.md"; pack
 refused missing_file "README.md" "${signed[@]}"
 fresh; echo more > "$name/more"; chmod 644 "$name/more"; pack

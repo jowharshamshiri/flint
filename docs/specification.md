@@ -152,8 +152,9 @@ flint/
     launcher/                  # bounded OS adapter
     network/                   # libcurl adapter, TLS/HTTP I/O, no policy
     codec/                     # image/font adapter, no browser semantics
+    build.sh                   # builds the native programs
   schemas/                     # wire-v1.json, ipc-v1.json, snapshot-v1.json
-  resources/                   # fonts, notices, CA configuration
+  resources/                   # the runtime's data: fonts with their licenses, CA bundle
   tests/
     unit/ integration/ contracts/ e2e/ safety/ perf/
     profiles/                  # immutable WPT + Test262 case manifests

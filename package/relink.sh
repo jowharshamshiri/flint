@@ -17,7 +17,6 @@ linker=${linker%%$'\n'*}
 cd "$(dirname "${BASH_SOURCE[0]}")"
 while IFS=$'\t' read -r -a parts; do
   program=$out/${parts[0]}
-  mkdir -p "$(dirname "$program")"
   "$cc" -static "${parts[@]:1}" -o "$program"
   echo "linked ${parts[0]}"
 done < programs.tsv

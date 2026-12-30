@@ -58,7 +58,8 @@ if [ -r "$cgroup/memory.stat" ]; then
 fi
 
 phase "host"
-need git jq curl sha256sum tar gcc qrust awk sed make perl cmake
+need git jq curl sha256sum tar gcc qrust awk sed
+"$FLINT_ROOT/native/build.sh" tools
 need_rack
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "the toolchain builds only on x86-64 Linux"
 grep -qw avx2 /proc/cpuinfo || fail "the processor lacks AVX2, which Rattle's toolchain needs"

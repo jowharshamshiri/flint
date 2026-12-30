@@ -65,7 +65,7 @@ filegroup(
 """
 
 _C_TOOLCHAIN_BUILD = """
-# The C toolchain that every native program is built with (deps.lock: c-toolchain), read by bazel/native.bzl. Its
+# The C toolchain that every native program is built with (deps.lock: c-toolchain), run by native/build.sh. Its
 # debugger, the Python that the debugger embeds, and its documentation are left out.
 filegroup(
     name = "toolchain",
@@ -87,8 +87,7 @@ exports_files(["bin/x86_64-buildroot-linux-gnu-gcc", "bin/x86_64-buildroot-linux
 """
 
 _FONT_BUILD = """
-# A bundled font family (deps.lock): its unhinted TrueType faces, which runtime/package.bzl puts in resources/fonts,
-# and its license.
+# A bundled font family (deps.lock): its unhinted TrueType faces and its license, which tests/resources compares resources/fonts with.
 exports_files(glob(["*/unhinted/ttf/*.ttf"]) + ["OFL.txt"], visibility = ["//visibility:public"])
 """
 
@@ -322,7 +321,7 @@ def _locked_impl(mctx):
         ],
     )
 
-    # The bundled fonts (§5), each family's release archive.
+    # The bundled fonts (§5), each family's release archive: what resources/fonts has copies of.
     for name in ["noto-sans", "noto-serif", "noto-sans-mono"]:
         entry = _entry(lock, name)
         http_archive(name = name, urls = [entry["url"]], sha256 = entry["sha256"], build_file_content = _FONT_BUILD)

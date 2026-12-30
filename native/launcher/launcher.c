@@ -5,7 +5,7 @@
 //
 //   flint [ARGUMENT...]
 //
-// It starts the proved supervisor, libexec/flint-supervisor beside it, with the same arguments, the caller's
+// It starts the proved supervisor, flint-supervisor beside it, with the same arguments, the caller's
 // standard input, output and error, and eight more descriptors:
 //
 //   3  the launcher's replies, which the supervisor reads
@@ -19,8 +19,7 @@
 //
 // The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
 // launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
-// program, libexec/flint-worker, libexec/flint-network or libexec/flint-codec, as an isolated child with the .in
-// FIFO as its standard
+// program, flint-worker, flint-network or flint-codec beside it, as an isolated child with the .in FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of 7 to 10,
 // as its descriptors 3 to 6: there is one worker at a time, and each finds them empty. They are pipes and not FIFOs since
@@ -952,25 +951,15 @@ static void own_folder(char *path, size_t size) {
   slash[1] = '\0';
 }
 
-static int open_program(const char *own, const char *name) {
-  char path[PATH_MAX];
-  if ((size_t)snprintf(path, sizeof path, "%slibexec/%s", own, name) >= sizeof path) {
-    errno = ENAMETOOLONG;
-    startup_failed("finding a program of the package");
-  }
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) startup_failed("opening a program of the package");
-  return fd;
-}
-
-static int open_resource(const char *own, const char *name) {
+// Opens a file of the package by its path from the launcher's folder.
+static int open_own(const char *own, const char *name) {
   char path[PATH_MAX];
   if ((size_t)snprintf(path, sizeof path, "%s%s", own, name) >= sizeof path) {
     errno = ENAMETOOLONG;
-    startup_failed("finding a resource of the package");
+    startup_failed("finding a file of the package");
   }
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) startup_failed("opening a resource of the package");
+  if (fd < 0) startup_failed("opening a file of the package");
   return fd;
 }
 
@@ -1046,10 +1035,10 @@ int main(int argc, char **argv) {
   if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
   char own[PATH_MAX];
   own_folder(own, sizeof own);
-  int supervisor_program = open_program(own, "flint-supervisor");
-  worker_program = open_program(own, "flint-worker");
-  network_program = open_program(own, "flint-network");
-  codec_program = open_program(own, "flint-codec");
+  int supervisor_program = open_own(own, "flint-supervisor");
+  worker_program = open_own(own, "flint-worker");
+  network_program = open_own(own, "flint-network");
+  codec_program = open_own(own, "flint-codec");
   struct stat fonts;
   if ((size_t)snprintf(fonts_folder, sizeof fonts_folder, "%sresources/fonts", own) >= sizeof fonts_folder) {
     errno = ENAMETOOLONG;
@@ -1086,7 +1075,7 @@ int main(int argc, char **argv) {
     startup_failed("making the control pipes");
   }
   // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
-  int bundle = open_resource(own, "resources/ca-bundle.pem");
+  int bundle = open_own(own, "resources/ca-bundle.pem");
   for (int i = 0; i < 4; i++) {
     if (pipe2(lines[i], O_CLOEXEC | O_NONBLOCK) != 0) startup_failed("making the worker's lines");
   }

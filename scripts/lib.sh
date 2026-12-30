@@ -148,21 +148,26 @@ snapshot() {
   rm -rf "$mirror"
 }
 
-# acquire_snapshot NAME REPOSITORY COMMIT TREE SHA256: puts the snapshot into FILE_STORE, unless it is there,
-# and fails if its SHA-256 is another.
+# make_snapshot NAME REPOSITORY COMMIT TREE SHA256 OUTPUT: writes the snapshot to OUTPUT, and fails if its SHA-256 is another.
+make_snapshot() {
+  local name=$1 sha256=$5 output=$6 part got
+  part=$(mktemp "$FLINT_CACHE/downloads/part.XXXXXX")
+  snapshot "$1" "$2" "$3" "$4" "$part"
+  got=$(sha256sum "$part" | cut -d' ' -f1)
+  [ "$got" = "$sha256" ] || { rm -f "$part"; fail "the snapshot of $name has SHA-256 $got, but deps.lock records $sha256"; }
+  mv "$part" "$output"
+}
+
+# acquire_snapshot NAME REPOSITORY COMMIT TREE SHA256: puts the snapshot into FILE_STORE, unless it is there.
 acquire_snapshot() {
-  local name=$1 sha256=$5 target part got
+  local name=$1 sha256=$5 target
   target=$(stored "$sha256")
   if [ -f "$target" ]; then
     echo "$sha256  $target" | sha256sum --check --status || fail "the cached snapshot of $name is corrupt: $target"
     return
   fi
   mkdir -p "$(dirname "$target")" "$FLINT_CACHE/downloads"
-  part=$(mktemp "$FLINT_CACHE/downloads/part.XXXXXX")
-  snapshot "$1" "$2" "$3" "$4" "$part"
-  got=$(sha256sum "$part" | cut -d' ' -f1)
-  [ "$got" = "$sha256" ] || { rm -f "$part"; fail "the snapshot of $name has SHA-256 $got, but deps.lock records $sha256"; }
-  mv "$part" "$target"
+  make_snapshot "$@" "$target"
 }
 
 # ---- The cans of rack.lock, for flint's Bazel (docs/cans.md). rack resolves, fetches and checks them for its own builds. Bazel takes the

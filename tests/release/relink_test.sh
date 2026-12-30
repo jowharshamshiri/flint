@@ -13,7 +13,7 @@ tar --zstd -xf "$relink" -C "$work"
 release=$work/$(basename "$archive" .tar.zst) kit=$work/$(basename "$relink" .tar.zst)
 
 "$kit/relink.sh" "$work/linked" "$gcc" > "$work/log" 2>&1 || fail "linking: $(cat "$work/log")"
-for program in flint libexec/flint-network libexec/flint-codec; do
+for program in flint flint-network flint-codec; do
   cmp "$work/linked/$program" "$release/$program" || fail "$program is another when it is linked again"
 done
 echo "PASS programs"

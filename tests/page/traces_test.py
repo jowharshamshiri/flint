@@ -248,7 +248,7 @@ def files(launcher, ca, origin):
     papers = f"{HOME}/{PAPERS}"
     configuration(room.root + papers, origin, ca)
     before = room.files()
-    check(len(before) > 20 and "/dev/shm" in before and "/package/libexec/flint-worker" in before, "the room's files are seen", len(before))
+    check(len(before) > 20 and "/dev/shm" in before and "/package/flint-worker" in before, "the room's files are seen", len(before))
     passing = room.root + "/tmp/passing"
     with open(passing, "w", encoding="ascii"):
         pass

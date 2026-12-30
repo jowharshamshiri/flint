@@ -56,6 +56,7 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | [docs/trust-register.md](docs/trust-register.md) | What the proofs cover, and what they trust |
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |
 | [docs/bootstrap.md](docs/bootstrap.md), [docs/toolchain.md](docs/toolchain.md) | Setting up the toolchain, and changing it |
+| [docs/native.md](docs/native.md) | Building the C programs, on a computer without a compiler too |
 | [docs/cans.md](docs/cans.md) | Using a rattle can, a published Rattle library, in one of Flint's crates |
 | [docs/rack.md](docs/rack.md) | Working on the crates, which rack builds, and adding one |
 | [docs/fuzzing.md](docs/fuzzing.md) | Running the fuzz targets, and what they check and cannot see |

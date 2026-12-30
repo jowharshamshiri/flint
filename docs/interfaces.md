@@ -10,13 +10,13 @@ checked.
 | Executable | Language | Runs as | Started by |
 |---|---|---|---|
 | `flint` | C (`native/launcher`) | the operator's process | the operator |
-| `libexec/flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`), as rack builds it | child of `flint`, sandboxed | `flint`, at once |
-| `libexec/flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
-| `libexec/flint-worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
-| `libexec/flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
+| `flint-supervisor` | [proved](trust-register.md#what-proved-means) Rattle (`crates/supervisor`), as rack builds it | child of `flint`, sandboxed | `flint`, at once |
+| `flint-network` | C over libcurl (`native/network`) | child of `flint`, isolated, on the host's network | `flint`, when the supervisor asks (at start) |
+| `flint-worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
+| `flint-codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
-`flint` finds the others beside it, and its data in `resources/`: the CA bundle and the bundled fonts in
-`resources/fonts` (`runtime/package.bzl` assembles that layout). It
+The five lie side by side in one folder. `flint` finds the others beside it, and its data in `resources/` there: the CA bundle and the bundled
+fonts in `resources/fonts`, as the repository's `resources/` has them (`runtime/package.bzl` assembles that layout). It
 passes the supervisor its own arguments, standard input, output and error, an empty environment, and:
 
 | Descriptor | What it is |

@@ -108,7 +108,7 @@ for program; do
         cp -r "$bin/runtime/flint" "$out/runtime"
         chmod -R u+w "$out/runtime"
       fi
-      install -m 755 "$out/$name" "$out/runtime/libexec/flint-$name"
+      install -m 755 "$out/$name" "$out/runtime/flint-$name"
       "$out/runtime/flint" --self-test
       ;;
     *) fail "$program: this script knows no run of it" ;;

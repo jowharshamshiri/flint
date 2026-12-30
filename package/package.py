@@ -26,11 +26,11 @@ LICENCES = {
 # What of deps.lock the runtime has in it beside those libraries, and how.
 CARRIED = {
     "noto-sans": "resources/fonts", "noto-serif": "resources/fonts", "noto-sans-mono": "resources/fonts", "ca-bundle": "resources/ca-bundle.pem",
-    "public-suffix-list": "libexec/flint-supervisor and libexec/flint-worker", "rattle": "libexec/flint-supervisor and libexec/flint-worker",
+    "public-suffix-list": "flint-supervisor and flint-worker", "rattle": "flint-supervisor and flint-worker",
     "c-toolchain": "GCC's runtime libraries (libgcc, libstdc++) in flint and the helpers, by the GCC Runtime Library Exception",
 }
 # Programs, by their paths in the archive; every other file is data.
-EXECUTABLE = ("flint", "libexec/")
+EXECUTABLE = {"flint", "flint-supervisor", "flint-worker", "flint-network", "flint-codec"}
 SOURCES = {"fribidi": ".tar.xz", "glibc": ".tar"}
 
 
@@ -52,7 +52,7 @@ def as_json(value):
 
 
 def mode_of(path):
-    return 0o755 if path == EXECUTABLE[0] or path.startswith(EXECUTABLE[1]) or path.endswith(".sh") else 0o644
+    return 0o755 if path in EXECUTABLE or path.endswith(".sh") else 0o644
 
 
 def archive(folder, files, level):
@@ -152,15 +152,16 @@ def main():
     relink = {"README.md": guide, "relink.sh": read(plan["relink_script"])}
     commands = []
     for program in plan["programs"]:
-        name = os.path.basename(program["path"])
+        # What native/build.sh linked it from, one a line: objects/FILE, lib/ARCHIVE of its libraries, or a flag.
         parts = []
-        for object_name in sorted(os.listdir(program["objects"])):
-            relink[f"objects/{name}/{object_name}"] = read(os.path.join(program["objects"], object_name))
-            parts.append(f"objects/{name}/{object_name}")
-        for library in program["archives"]:
-            relink[f"lib/{name}/{library}"] = read(os.path.join(program["libraries"], "lib", library))
-            parts.append(f"lib/{name}/{library}")
-        commands.append("\t".join([program["path"], *parts, *program["linkopts"]]))
+        for part in read(program["link"]).decode().splitlines():
+            if not part.startswith("-"):
+                folder, file = part.split("/")
+                source = os.path.join(program["objects"], file) if folder == "objects" else os.path.join(program["libraries"], folder, file)
+                part = f"{folder}/{program['path']}/{file}"
+                relink[part] = read(source)
+            parts.append(part)
+        commands.append("\t".join([program["path"], *parts]))
     relink["programs.tsv"] = ("\n".join(commands) + "\n").encode()
     relink.update({f"sources/{name}{suffix}": read(plan["locked"][name]) for name, suffix in SOURCES.items()})
     relink.update({"licenses/" + path: data for path, data in licences.items()})

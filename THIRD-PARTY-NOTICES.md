@@ -116,11 +116,42 @@ The source form of what a program built from this file has of the list is this f
   - `.claude/skills/rattle/references/large.md`
   - `.claude/skills/rattle/references/lemmas.md`
 
+## Noto
+
+- Licence: OFL-1.1, [resources/fonts/OFL-NotoSans.txt](resources/fonts/OFL-NotoSans.txt), and the same text beside it for each family
+- Copyright: © 2022 The Noto Project Authors
+- Source: Noto Sans 2.015, Noto Serif 2.015 and Noto Sans Mono 2.015, <https://github.com/notofonts/latin-greek-cyrillic>
+- Unchanged copies:
+  - `resources/fonts/NotoSans-Regular.ttf`
+  - `resources/fonts/NotoSans-Bold.ttf`
+  - `resources/fonts/NotoSans-Italic.ttf`
+  - `resources/fonts/NotoSans-BoldItalic.ttf`
+  - `resources/fonts/NotoSerif-Regular.ttf`
+  - `resources/fonts/NotoSerif-Bold.ttf`
+  - `resources/fonts/NotoSerif-Italic.ttf`
+  - `resources/fonts/NotoSerif-BoldItalic.ttf`
+  - `resources/fonts/NotoSansMono-Regular.ttf`
+  - `resources/fonts/NotoSansMono-Bold.ttf`
+  - `resources/fonts/OFL-NotoSans.txt`: the licence
+  - `resources/fonts/OFL-NotoSerif.txt`: the licence
+  - `resources/fonts/OFL-NotoSansMono.txt`: the licence
+
+## Mozilla's CA certificates
+
+- Licence: MPL-2.0, [licenses/public-suffix-list.txt](licenses/public-suffix-list.txt)
+- Copyright: the contributors to Mozilla's Network Security Services
+- Source: cacert-2026-12-03.pem, Mozilla's root certificates as curl extracts them, <https://curl.se/docs/caextract.html>
+- Unchanged copies:
+  - `resources/ca-bundle.pem`
+
+The bundle stays under the Mozilla Public License 2.0, and is its own source form.
+
 ## Downloaded inputs
 
 A build of Flint downloads the inputs below, each from the address and at the version that `deps.lock` records, or
-from the registry of cans at the version that `rack.lock` does. This repository holds none of them. A package that carries one, or a program that has one built in, has to carry its
-licence too: the libraries are linked into Flint's native programs, `c-toolchain`'s glibc and GCC runtime with them, and
+from the registry of cans at the version that `rack.lock` does. This repository holds none of them but the files of the fonts and of
+`ca-bundle` that are listed above, which a test compares with the downloads. A package that carries one, or a program that has one built in,
+has to carry its licence too: the libraries are linked into Flint's native programs, `c-toolchain`'s glibc and GCC runtime with them, and
 the fonts and `ca-bundle` are files of the runtime. The rest build or test Flint, or are what the tables above are made from.
 
 `deps.lock`'s entries of origin `toolchain`, which are what Rattle's own build takes, are not repeated here; each

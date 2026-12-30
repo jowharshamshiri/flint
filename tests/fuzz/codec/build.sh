@@ -41,9 +41,13 @@ done
 for compiler in gcc g++; do
   real=$gcc
   [ "$compiler" = gcc ] || real=$gxx
-  # A link needs what coverage calls. Preprocessing and compiling alone do not.
+  # A program that a library's build makes and runs is linked static (native/codec/build_libraries.sh), and is no part of what is fuzzed. Of the
+  # rest, a link needs what coverage calls. Preprocessing and compiling alone do not.
   cat > "$work/bin/$target-$compiler" <<END
 #!/bin/bash
+for argument; do
+  [ "\$argument" != -static ] || exec "$real" "\$@"
+done
 for argument; do
   case \$argument in -c | -E | -S | -M | -MM) exec "$real" "\$@" $flags ;; esac
 done

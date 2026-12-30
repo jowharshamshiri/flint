@@ -41,6 +41,18 @@ diff dist/flint-1.0.0-linux-x86_64.manifest.json ../again/dist/flint-1.0.0-linux
 
 The `.sha256` files have to be equal as well.
 
+## The sources of brotli and woff2
+
+brotli and woff2 publish no source archives, so `deps.lock` names their Git trees. To give a build that has no Git a file to download, publish a
+tar of each with the release:
+
+```sh
+scripts/source-tars.sh
+```
+
+It writes `dist/brotli-VERSION.tar` and `dist/woff2-VERSION.tar`, made anew from the two repositories, and fails unless each has the SHA-256 that
+`deps.lock` records.
+
 ## Sign
 
 Sign on the machine that has the key. Copy the `.sha256` files there, and bring the `.sig` files back:

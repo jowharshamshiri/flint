@@ -38,16 +38,15 @@ def _impl(ctx):
 
     # What each native program is linked from, for the relink archive.
     programs = []
-    folders = []
+    linked = []
     for target, path in ctx.attr.programs.items():
         native = target[NativeInfo]
-        folders += [native.objects] + ([native.libraries] if native.libraries else [])
+        linked += [native.objects, native.link] + ([native.libraries] if native.libraries else [])
         programs.append(struct(
             path = path,
             objects = native.objects.path,
             libraries = native.libraries.path if native.libraries else None,
-            archives = native.archives,
-            linkopts = native.linkopts,
+            link = native.link.path,
         ))
     locked = {}
     for target, name in ctx.attr.locked.items():
@@ -70,7 +69,7 @@ def _impl(ctx):
         outputs = outs,
         inputs = depset(
             [plan, ctx.file._script, ctx.file.lock, ctx.file.build, ctx.info_file, ctx.file.relink_readme, ctx.file.relink_script] +
-            ctx.files.runtime + folders + ctx.files.files + ctx.files.locked,
+            ctx.files.runtime + linked + ctx.files.files + ctx.files.locked,
             transitive = [ctx.attr._python[DefaultInfo].files, ctx.attr._python[DefaultInfo].default_runfiles.files],
         ),
         executable = ctx.files._python[0],
@@ -130,9 +129,9 @@ def flint_package(name, runtime, **kwargs):
             "//schemas:wire-v1.json": "schemas",
         },
         programs = {
-            "//native/codec": "libexec/flint-codec",
+            "//native/codec": "flint-codec",
             "//native/launcher": "flint",
-            "//native/network": "libexec/flint-network",
+            "//native/network": "flint-network",
         },
         locked = {"@%s//file:downloaded" % library: library for library in _LIBRARIES},
         lock = "//:deps.lock",

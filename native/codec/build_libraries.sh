@@ -3,10 +3,9 @@
 # prefix: build_libraries.sh TARGET PREFIX ZLIB LIBPNG LIBJPEG LCMS2 FREETYPE HARFBUZZ FRIBIDI BROTLI WOFF2 SHIM SHIM_H,
 # where SHIM and SHIM_H are native/codec/woff2_decode.cc and .h, the C interface of woff2's decoder, which goes into
 # libwoff2dec.a with it.
-# bazel/native.sh runs it with the pinned C toolchain (deps.lock: c-toolchain) first in PATH, and each build is told
+# native/build.sh runs it with the pinned C toolchain (deps.lock: c-toolchain) first in PATH, and each build is told
 # to cross-compile for TARGET, the toolchain's prefix, so that it takes every compiler, archiver and linker from the
-# toolchain, runs none of the programs it builds, and links against the toolchain's glibc. Each is a static library
-# only.
+# toolchain and links against the toolchain's glibc. Each is a static library only.
 #
 # Nothing the libraries hold depends on the host or the folder they are built in: each is configured for the prefix
 # /flint-native and installed into PREFIX through DESTDIR, the compiler is named by TARGET, not by its path, and
@@ -39,6 +38,9 @@ unpack() {
 }
 command -v "$target-gcc" > /dev/null || { echo "build_libraries.sh: $target-gcc is not in PATH" >&2; exit 1; }
 mkdir -p "$prefix" "$installed/lib" "$installed/include"
+# FriBidi and FreeType build a program that runs during their build, and look for a compiler of the host for it. It is the toolchain's here,
+# and static, since the host may have an older C library than the toolchain's.
+export CC_FOR_BUILD="$target-gcc -static" CC_BUILD="$target-gcc -static"
 
 # A CMake build for TARGET with the toolchain's programs, finding libraries only in the stage.
 cat > "$work/toolchain.cmake" <<EOF
