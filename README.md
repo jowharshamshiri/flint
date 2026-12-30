@@ -14,10 +14,10 @@ input and output, one JSON object a line.
 
 ## Install
 
-With [rack](https://rattlerack.com/install), in a checkout of flint:
+With [rack](https://rattlerack.com/install):
 
 ```sh
-rack install --path crates/flint
+rack install flint
 flint --self-test
 ```
 

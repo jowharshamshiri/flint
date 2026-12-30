@@ -22,27 +22,37 @@ flint is installed with [rack](https://rattlerack.com/install), which builds it 
 build needs:
 
 ```sh
-sudo apt-get install --no-install-recommends git curl make cmake pkg-config patch perl xz-utils
+sudo apt-get install --no-install-recommends curl make cmake pkg-config patch perl xz-utils
 ```
 
 Then, for you alone:
 
 ```sh
-git clone --branch v0.1106.90194 https://github.com/jowharshamshiri/flint.git
-cd flint
-rack install --path crates/flint
+rack install flint
 flint --self-test
 ```
 
 On Ubuntu 23.10 and later, install it for the whole computer instead, [with leave to isolate its pages](#ubuntu).
 
-- **What a build takes.** It proves flint and its libraries, which takes about two hours and 22 GiB of free memory
-  ([each part](https://github.com/jowharshamshiri/flint/blob/main/docs/rack.md#the-large-crates)), and downloads 200 MB beside rack's own toolchain and cans. If a tool, the processor or the kernel is not enough, it stops
-  and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
+- **What a build takes.** By estimate a quarter of an hour on 4 processors and 14 GiB of free memory: rack takes the results of the proofs that its registry checked and
+  published with flint, and checks the rest here. It downloads 200 MB beside rack's own toolchain and cans. If a tool, the processor or the kernel is not enough, it
+  stops and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
 - **The self-test** uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
   runs on, it says which, and so does every other start of flint.
 - **Where it is.** rack keeps all of flint in one folder, and puts the command `flint` on your `PATH`. `rack install --list` says whether a file of it
   was changed.
+
+### From a clone
+
+With `git` as well:
+
+```sh
+git clone --branch v0.1106.90194 https://github.com/jowharshamshiri/flint.git
+rack install --path flint/crates/flint
+```
+
+This takes about two hours and 22 GiB of free memory, by estimate, since nothing of flint is taken on trust: every
+proof of it and of its libraries is checked on your computer.
 
 ## Let flint isolate its pages
 
@@ -60,10 +70,10 @@ refused with the same message, `flint --version` too:
 ### Ubuntu
 
 Ubuntu lets a program use user namespaces only if an AppArmor profile names it, which is safe only for a program that root alone can change. So install flint for the
-whole computer, in the checkout's folder:
+whole computer:
 
 ```sh
-sudo rack install --system --allow-user-namespaces --path crates/flint
+sudo rack install --system --allow-user-namespaces flint
 flint --self-test
 ```
 
@@ -121,20 +131,18 @@ encrypted, and delete it when the sign-in is over.
 
 ## Update, roll back and remove
 
-An update is another version of the source, installed as the first was:
+To update flint, install it again:
 
 ```sh
-git fetch --tags
-git checkout vVERSION
-rack install --path crates/flint
+rack install flint
 flint --self-test
 ```
 
 rack puts the new version in place of the whole old one. If the build fails, the old one stays. Sessions that run go on with the version that they were
 started with. For flint installed with `--system`, give the same options again: without `--allow-user-namespaces` rack takes the profile away.
 
-To roll back, check out the older version and install that. Import only snapshots whose `version` the release knows: another is refused, and
-changes nothing.
+To roll back, install the older version by its number, `rack install flint@VERSION`. From a clone, check out the version's tag and install that.
+Import only snapshots whose `version` the release knows: another is refused, and changes nothing.
 
 To remove flint, with its command and all its files:
 

@@ -14,6 +14,29 @@ The self-test checks that flint can isolate its pages on this host; if it cannot
 [docs/operator-guide.md](docs/operator-guide.md) what to do. The example needs Python 3 and nothing else. It starts its own web page on
 127.0.0.1:8443, fills in the form, and prints `success: Hello, Ada, in result.png of 1280 x 720`.
 
+## On Ubuntu
+
+Ubuntu 23.10 and later lets a program isolate its processes only if an AppArmor profile names it. An administrator does this once:
+
+1. Put this folder where only root can write, such as `/opt/flint`. Whoever can replace the program there gets what the profile grants.
+2. Write `/etc/apparmor.d/flint`:
+
+   ```
+   abi <abi/4.0>,
+   include <tunables/global>
+
+   profile flint /opt/flint/flint flags=(unconfined) {
+     userns,
+   }
+   ```
+
+3. Load it, and check:
+
+   ```sh
+   sudo apparmor_parser -r /etc/apparmor.d/flint
+   /opt/flint/flint --self-test
+   ```
+
 ## Documents
 
 | Document | What it is for |

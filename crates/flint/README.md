@@ -3,7 +3,7 @@
 A headless web browser engine for x86-64 Linux, which an application drives over standard input and output, one JSON object a line.
 
 ```sh
-rack install --path crates/flint
+rack install flint
 flint --self-test
 ```
 

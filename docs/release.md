@@ -30,7 +30,7 @@ proved and tested, so nobody chooses it:
    scripts/bazel test //tests/release:release_test
    ```
 4. Commit, and tag that commit: `git tag -a vVERSION -m "flint VERSION"`.
-5. Push the commit and the tag. That is the release: a checkout of the tag is what `rack install --path crates/flint` takes.
+5. Push the commit and the tag. That is the release: the tagged commit is what rack builds flint from.
 
 The commit raises `version.txt` by itself. That number stays the build's, which the archive's manifest has beside the release's.
 
