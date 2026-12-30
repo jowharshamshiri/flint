@@ -9,7 +9,7 @@ What pages may use is in [supported-profile.md](supported-profile.md), and how t
 
 | Command | What it does |
 |---|---|
-| `flint --version` | Prints `flint 1.0.0 protocol=1` |
+| `flint --version` | Prints `flint 0.1106.90194 protocol=1` |
 | `flint --self-test` | Checks the programs and their isolation on this host, without the network. Prints one line of JSON; exits 0 only if every check holds |
 | `flint run --config PATH` | Starts a session with a configuration file |
 

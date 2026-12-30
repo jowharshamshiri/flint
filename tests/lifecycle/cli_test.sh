@@ -2,12 +2,12 @@
 # `flint --version` prints its one line; every other command line is refused with status 2 and a JSON diagnostic
 # on standard error (docs/specification.md §8.1).
 #
-#   cli_test.sh RUNTIME_FLINT
+#   cli_test.sh RUNTIME_FLINT RELEASE
 source "$(dirname "$0")/harness.sh"
-rt=$(runtime "$1")
+rt=$(runtime "$1") release=$2
 
 out=$("$rt/flint" --version 2> "$STDERR_FILE") || fail "--version exited with $?"
-[ "$out" = "flint 1.0.0 protocol=1" ] || fail "--version printed \"$out\""
+[ "$out" = "flint $release protocol=1" ] || fail "--version printed \"$out\""
 [ ! -s "$STDERR_FILE" ] || fail "--version wrote to standard error"
 echo "PASS version"
 

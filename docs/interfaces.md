@@ -40,7 +40,7 @@ What each process may do is in docs/trust-register.md, "The launcher boundary".
 
 | Command | Result |
 |---|---|
-| `flint --version` | prints `flint 1.0.0 protocol=1`, exits 0 |
+| `flint --version` | prints `flint 0.1106.90194 protocol=1`, exits 0 |
 | `flint --self-test` | prints `{"selfTest":"passed"\|"failed","checks":{NAME:BOOL,...}}`; exits 0 only if every check holds, else 3 |
 | `flint run --config PATH` | validates PATH, starts the worker, prints the ready line, serves JSON Lines |
 | anything else | exits 2 with an `INVALID_ARGUMENTS` diagnostic |
@@ -163,7 +163,7 @@ A page whose policy says `upgrade-insecure-requests` says so with each navigatio
 page's own host and port, and with every form, by its redirects too, and asks the allowlist of the URL that it goes to. Every navigation, of the
 page or of a frame, carries `Upgrade-Insecure-Requests: 1`, by which a server knows that flint upgrades.
 
-Every request carries `User-Agent: flint/1.0.0` and its cookies; every response's `Set-Cookie` is stored, a
+Every request carries `User-Agent: flint/0.1106.90194` and its cookies; every response's `Set-Cookie` is stored, a
 redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.json`): the cookie jar and
 localStorage, in a stable order; a key or value with a lone surrogate is written as its code units (`{"units":[...]}`). One longer than a line may be is `RESOURCE_LIMIT`. `importState` checks the whole snapshot first (version, limits, each origin one
 of `allowOrigins`, each cookie's fields and that an allowed origin could have set it) and replaces the jar and

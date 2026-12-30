@@ -4,9 +4,9 @@
 # INVALID_REQUEST with the request's id; an object with a repeated key is malformed; a line over 16 MiB is answered
 # with a bounded error and closes the connection: an orderly close, status 0.
 #
-#   envelope_test.sh RUNTIME_FLINT
+#   envelope_test.sh RUNTIME_FLINT RELEASE
 source "$(dirname "$0")/harness.sh"
-rt=$(runtime "$1")
+rt=$(runtime "$1") release=$2
 plain_config "$work/flint.json"
 
 # expect NAME LINE RESPONSE: sends LINE and expects exactly RESPONSE, whatever its message says.
@@ -56,7 +56,7 @@ expect wait_bad_state '{"id":"14","method":"wait","params":{"selector":"p","stat
 # Duplicate ids: a reused id among the last 1024 is refused and changes nothing, even if it was refused before.
 send '{"id":"first","method":"info","params":{}}'
 receive
-[[ $REPLY =~ ^\{\"id\":\"first\",\"ok\":true,\"result\":\{\"version\":\"1.0.0\",\"protocol\":1,\"session\":\"[0-9a-f]{32}\",\"state\":\"Idle\",\"url\":null,\"generation\":null,\"viewport\":\{\"width\":1280,\"height\":720\}\}\}$ ]] ||
+[[ $REPLY =~ ^\{\"id\":\"first\",\"ok\":true,\"result\":\{\"version\":\"${release//./\\.}\",\"protocol\":1,\"session\":\"[0-9a-f]{32}\",\"state\":\"Idle\",\"url\":null,\"generation\":null,\"viewport\":\{\"width\":1280,\"height\":720\}\}\}$ ]] ||
   fail "info answered $REPLY"
 echo "PASS info"
 expect duplicate_id '{"id":"first","method":"info","params":{}}' \

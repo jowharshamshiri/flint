@@ -9,7 +9,7 @@ set -euo pipefail
 verify=$(realpath "$1") work=${TEST_TMPDIR:?Bazel sets TEST_TMPDIR}
 unset FLINT_PUBLIC_KEY
 fail() { echo "FAIL: $*" >&2; exit 1; }
-name=flint-1.0.0-linux-x86_64
+name=flint-2.1.0-linux-x86_64
 
 # key FILE SECRET PUBLIC: writes FILE.pem and FILE.pub.pem from RFC 8032's hexadecimal keys, and holds OpenSSL to its public key.
 key() {
@@ -34,7 +34,7 @@ fresh() {
   chmod 755 "$name" "$name/resources" "$name/flint" "$name/flint-worker"
   chmod 644 "$name/README.md" "$name/resources/ca-bundle.pem"
   {
-    echo '{"name":"flint","release":"1.0.0","build":"1","commit":"0123456789012345678901234567890123456789","platform":"linux-x86_64","files":['
+    echo '{"name":"flint","release":"2.1.0","build":"1","commit":"0123456789012345678901234567890123456789","platform":"linux-x86_64","files":['
     entry README.md 0644 ,
     entry flint 0755 ,
     entry flint-worker 0755 ,
@@ -60,7 +60,7 @@ taken() {
   local what=$1 said
   shift
   said=$("$@" 2>&1) || fail "$what: refused: $said"
-  grep -q '^verified: flint 1.0.0' <<< "$said" || fail "$what: it does not say what it verified: $said"
+  grep -q '^verified: flint 2.1.0' <<< "$said" || fail "$what: it does not say what it verified: $said"
   echo "PASS $what"
 }
 # refused WHAT MESSAGE COMMAND...: the command has to fail with MESSAGE.
@@ -109,5 +109,5 @@ fresh; pack --transform "s,README.md,../README.md," "$name"
 refused parent_folder "a name that is not plain" "${signed[@]}"
 fresh; pack --hard-dereference "$name" "$name/README.md"
 refused twice "holds a file twice" "${signed[@]}"
-fresh; sed -i 's/"release":"1.0.0"/"release":"1.0.1"/' "$name/manifest.json"; pack
-refused another_release "is not the manifest of flint 1.0.0" "${signed[@]}"
+fresh; sed -i 's/"release":"2.1.0"/"release":"2.1.1"/' "$name/manifest.json"; pack
+refused another_release "is not the manifest of flint 2.1.0" "${signed[@]}"

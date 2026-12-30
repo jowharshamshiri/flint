@@ -368,7 +368,7 @@ def network(runner, server, root):
         check(isinstance(got, tuple) and got[0] == 200 and got[2] == blank, f"{url} is the snapshot's file", got)
 
     got = runner.fetch(f"https://web-platform.test:{https}/fetch/api/resources/inspect-headers.py?headers=user-agent")
-    check(isinstance(got, tuple) and got[0] == 200 and header(got[1], "x-request-user-agent") == ["flint/1.0.0"],
+    check(isinstance(got, tuple) and got[0] == 200 and header(got[1], "x-request-user-agent") == ["flint/0"],
           "a Python handler runs, and sees the request's headers", got)
 
     got = runner.fetch(f"https://web-platform.test:{https}/common/blank.html?pipe=status(404)|header(X-Test,1)")

@@ -21,9 +21,9 @@ needs a setting.
 Get the maintainer's public key by another way than the archive. Then, with the archive, its `.sha256` and its `.sig` in one folder:
 
 ```sh
-sha256sum --check flint-1.0.0-linux-x86_64.tar.zst.sha256
+sha256sum --check flint-0.1106.90194-linux-x86_64.tar.zst.sha256
 openssl pkeyutl -verify -pubin -inkey flint-release.pem -rawin \
-  -in flint-1.0.0-linux-x86_64.tar.zst.sha256 -sigfile flint-1.0.0-linux-x86_64.tar.zst.sig
+  -in flint-0.1106.90194-linux-x86_64.tar.zst.sha256 -sigfile flint-0.1106.90194-linux-x86_64.tar.zst.sig
 ```
 
 Both have to succeed. Do not unpack an archive that fails either.
@@ -31,8 +31,8 @@ Both have to succeed. Do not unpack an archive that fails either.
 ## Install
 
 ```sh
-tar --zstd -xf flint-1.0.0-linux-x86_64.tar.zst
-cd flint-1.0.0-linux-x86_64
+tar --zstd -xf flint-0.1106.90194-linux-x86_64.tar.zst
+cd flint-0.1106.90194-linux-x86_64
 ./flint --self-test
 ```
 
