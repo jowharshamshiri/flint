@@ -771,7 +771,7 @@ inline blocks, positioning, tables, counters, clearance, aspect-ratio, quirks, f
 positioning and text-overflow, laid out with Ahem's metrics), `//tests/wpt_render:wpt_flow_test` and
 `//tests/wpt_render:wpt_layout_test`, which render the frozen manifests' flow and layout reftests and
 compare their pixels (docs/conformance.md), and `//tests/goldens:golden_test` (below). `//tests/frames:frames_test` counts the layouts of pages
-(`View::layouts`): a frame of a page that is only scrolled makes none.
+(`View::layouts`): a frame of a page that is only scrolled, or on which transforms and opacities alone are animated, makes none, but where a transform begins or ends.
 
 ## The `paint` crate
 

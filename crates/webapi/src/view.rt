@@ -17,8 +17,9 @@ use crate::resources::{self, Decode};
 use crate::text as units;
 use crate::window::Window;
 use crate::scripting::load_if_done;
+use css::animate::Player;
 use css::cascade;
-use css::computed::{FontMetrics, FontQuery, Measured};
+use css::computed::{FontMetrics, FontQuery, Measured, Style};
 use css::sheet::Rule;
 use css::text::{self as csstext, Num};
 use font::face::{self, FaceRule, Source};
@@ -28,7 +29,7 @@ use layout::block;
 use layout::frag::Layout;
 use layout::geom::{Rect, floor_px};
 use layout::kept::Kept;
-use layout::place;
+use layout::place::{self, Stirred};
 use layout::scroll::Scrolled;
 use layout::svg::Drawing;
 use layout::text::CssMetrics;
@@ -71,7 +72,8 @@ pub struct Rendered {
     /// What they were made from: the count of the styles' changes and of the view's own.
     styles: u64,
     own: u64,
-    /// Of the view's own, the count of those that boxes are laid out for.
+    /// Of the styles' and of the view's own, the counts of those that boxes are made for and laid out for.
+    made: u64,
     flowed: u64,
     /// The count of the pictures that were only to be painted, when the boxes were made.
     painted: u64,
@@ -227,7 +229,7 @@ impl View {
         let mut urls: HashSet<Vec<u8>> = HashSet::new();
         urls.insert(sizing.to_vec());
         let tree = Tree { boxes: Vec::new(), root: None, quirks: false, leftward: false, svgs: Vec::new() };
-        self.rendered = Some(Rendered { tree, layout: Layout::new(0, Rect::px(0, 0, 0, 0)), shown: Vec::new(), styles: 0, own: self.changes, flowed: self.flows, painted: self.paints, sizing: urls });
+        self.rendered = Some(Rendered { tree, layout: Layout::new(0, Rect::px(0, 0, 0, 0)), shown: Vec::new(), styles: 0, made: 0, own: self.changes, flowed: self.flows, painted: self.paints, sizing: urls });
     }
 
     /// Whether the boxes that there are lack a picture that is only painted.
@@ -443,6 +445,7 @@ pub fn read_faces(host: &mut Window) -> Result<(), Exception> {
     if let Some(computer) = &mut host.page.styles.computer {
         computer.invalidate();
     }
+    host.page.styles.remake();
     host.page.view.changed();
     Ok(())
 }
@@ -495,7 +498,7 @@ fn update_painted(host: &mut Window) -> Result<(), Unshown> {
         _ => return Ok(()),
     }
     let Some(old) = view.rendered.take() else { return Err(Unshown::Defect) };
-    make_boxes(host, Some(old.layout))
+    make_boxes(host, Some((old.layout, false)))
 }
 
 /// Why styles could not be worked out.
@@ -514,23 +517,36 @@ fn update_within(host: &mut Window, depth: usize) -> Result<(), Unshown> {
         if rendered.styles == styles && rendered.own == own {
             return Ok(());
         }
-        if rendered.styles == styles && rendered.flowed == host.page.view.flows {
+        if rendered.made == host.page.styles.made && rendered.flowed == host.page.view.flows {
             return place_boxes(host);
         }
     }
     make_boxes(host, None)
 }
 
-/// Moves the page's boxes to where they are scrolled to, their styles and their flow being as they were.
+/// Moves the page's boxes to where they are scrolled to and how they are transformed, their flow being as it was.
 #[unconfined]
 fn place_boxes(host: &mut Window) -> Result<(), Unshown> {
-    let own = host.page.view.changes;
+    let now = (host.page.styles.changes, host.page.view.changes);
     let elements = host.frames.elements(host.page.realm);
+    let stirred = match stirred_styles(host) {
+        Ok(found) => found,
+        Err(_) => return Err(unstyled(host)),
+    };
     let local = &mut *host.page;
     let (Some(old), Some(fonts)) = (local.view.rendered.take(), &mut host.fonts) else { return Err(Unshown::Fonts) };
-    let Rendered { tree, layout, shown, styles, own: before, flowed, painted, sizing } = old;
+    let Rendered { mut tree, layout, shown, styles, made, own, flowed, painted, sizing } = old;
+    let before = (styles, own);
+    match if stirred.len() > 0 { place::stir(&mut tree, &stirred) } else { Stirred::Boxes } {
+        Stirred::Boxes => local.styles.stirred = HashSet::new(),
+        Stirred::Tree => return make_boxes(host, Some((layout, true))),
+        Stirred::Flow => {
+            local.view.rendered = Some(Rendered { tree, layout, shown, styles, made, own, flowed, painted, sizing });
+            return make_boxes(host, None);
+        }
+    }
     // Boxes that cannot be shown, or not be moved, stay as they are of then: the page is not up to date with them.
-    let (layout, placed) = match place::place_again(&tree, fonts, layout, &local.view.scrolled, false) {
+    let (layout, placed) = match place::place_again(&tree, fonts, layout, &local.view.scrolled, stirred.len() > 0) {
         Ok(layout) => {
             let checked = check(fonts, &layout);
             (layout, Some(checked))
@@ -538,8 +554,8 @@ fn place_boxes(host: &mut Window) -> Result<(), Unshown> {
         // One that went as far as a coordinate may cannot be moved back.
         Err(layout) => (layout, None),
     };
-    let own = if placed == Some(Ok(())) { own } else { before };
-    let rendered = Rendered { tree, layout, shown, styles, own, flowed, painted, sizing };
+    let (styles, own) = if placed == Some(Ok(())) { now } else { before };
+    let rendered = Rendered { tree, layout, shown, styles, made, own, flowed, painted, sizing };
     if placed == Some(Ok(())) {
         show(host, rendered, &elements);
         return Ok(());
@@ -549,6 +565,24 @@ fn place_boxes(host: &mut Window) -> Result<(), Unshown> {
         Some(checked) => checked,
         None => make_boxes(host, None),
     }
+}
+
+/// The styles of what is transformed otherwise or of another opacity since the boxes were made or moved.
+#[unconfined]
+fn stirred_styles(host: &mut Window) -> Result<Vec<(Player, Style)>, Exception> {
+    let mut out: Vec<(Player, Style)> = Vec::new();
+    let local = &mut *host.page;
+    let Some(computer) = &mut local.styles.computer else { return Ok(out) };
+    let state = computer.state.clone();
+    for &player in &local.styles.stirred {
+        let mut metrics = Measures { fonts: host.fonts.as_mut() };
+        let style = match player.1 {
+            Some(pseudo) => computer.pseudo_style(&host.nodes.dom, player.0, pseudo, &state, &mut metrics)?,
+            None => computer.style(&host.nodes.dom, player.0, &state, &mut metrics)?,
+        };
+        out.push((player, style.clone()));
+    }
+    Ok(out)
 }
 
 /// Whether a layout is whole and its fonts told all that it asked.
@@ -582,10 +616,11 @@ fn show(host: &mut Window, rendered: Rendered, elements: &[NodeId]) {
     size_frames(host, elements);
 }
 
-/// Makes the page's boxes, its styles up to date, and lays them out, unless `laid` is the layout that boxes of the same have.
+/// Makes the page's boxes, its styles up to date, and lays them out, unless `laid` is the layout that boxes of the same have, with whether some
+/// are transformed otherwise since.
 #[unconfined]
-fn make_boxes(host: &mut Window, laid: Option<Layout>) -> Result<(), Unshown> {
-    let (styles, own, flowed, painted) = (host.page.styles.changes, host.page.view.changes, host.page.view.flows, host.page.view.paints);
+fn make_boxes(host: &mut Window, laid: Option<(Layout, bool)>) -> Result<(), Unshown> {
+    let (styles, made, own, flowed, painted) = (host.page.styles.changes, host.page.styles.made, host.page.view.changes, host.page.view.flows, host.page.view.paints);
     let document = host.page.document;
     let elements = host.frames.elements(host.page.realm);
     let Ok(base) = base(&host.nodes.dom, document, host.page.fallback_base(), &host.page.policies) else { return Err(Unshown::Defect) };
@@ -606,16 +641,23 @@ fn make_boxes(host: &mut Window, laid: Option<Layout>) -> Result<(), Unshown> {
     };
     let (width, height) = local.viewport;
     let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else { return Err(Unshown::TooLarge) };
+    let laid = match laid {
+        Some((laid, _)) if laid.geometry.len() != tree.boxes.len() => None,
+        Some((laid, true)) => place::place_again(&tree, fonts, laid, &local.view.scrolled, true).ok(),
+        Some((laid, false)) => Some(laid),
+        None => None,
+    };
     let layout = match laid {
-        Some(laid) if laid.geometry.len() == tree.boxes.len() => laid,
-        _ => {
+        Some(laid) => laid,
+        None => {
             local.view.layouts = local.view.layouts.saturating_add(1);
             block::layout_scrolled(&tree, fonts, width, height, &local.view.scrolled)
         }
     };
     check(fonts, &layout)?;
     let (shown, sizing) = (shown.shown, shown.sizing);
-    show(host, Rendered { tree, layout, shown, styles, own, flowed, painted, sizing }, &elements);
+    host.page.styles.stirred = HashSet::new();
+    show(host, Rendered { tree, layout, shown, styles, made, own, flowed, painted, sizing }, &elements);
     // The boxes from before are gone, and all that these were worked out with: far more than what stays, and the heap would keep it.
     std::alloc::release_kept();
     Ok(())
