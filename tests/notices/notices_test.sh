@@ -10,7 +10,8 @@
 #     but for unchanged copies; and every file that says so is listed under that source;
 #   - every licence text that the document names is in licenses/, and every text there is named;
 #   - the downloaded inputs are deps.lock's entries but those of origin toolchain, with their kinds and licences, and the cans of
-#     rack.lock, each with the licence of its rack.toml, after which a row may say more.
+#     rack.lock, each with the licence of its rack.toml, after which a row may say more;
+#   - each library in crates/ has the LICENSE and the NOTICE that scripts/crate-notices.sh makes from the document.
 
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/lib.sh"
@@ -90,6 +91,8 @@ sort -o "$scratch/locked" "$scratch/locked"
 sort -o "$scratch/inputs" "$scratch/inputs"
 comm -23 "$scratch/locked" "$scratch/inputs" | sed 's/^/deps.lock or rack.lock has an input that the notices do not: /' >> "$problems"
 comm -13 "$scratch/locked" "$scratch/inputs" | sed 's/^/the notices have an input that neither deps.lock nor rack.lock has: /' >> "$problems"
+
+"$FLINT_ROOT/scripts/crate-notices.sh" --check > /dev/null 2> "$scratch/crates" || cat "$scratch/crates" >> "$problems"
 
 if [ -s "$problems" ]; then
   cat "$problems" >&2
