@@ -28,6 +28,7 @@ use layout::block;
 use layout::frag::Layout;
 use layout::geom::{Rect, floor_px};
 use layout::kept::Kept;
+use layout::place;
 use layout::scroll::Scrolled;
 use layout::svg::Drawing;
 use layout::text::CssMetrics;
@@ -70,6 +71,8 @@ pub struct Rendered {
     /// What they were made from: the count of the styles' changes and of the view's own.
     styles: u64,
     own: u64,
+    /// Of the view's own, the count of those that boxes are laid out for.
+    flowed: u64,
     /// The count of the pictures that were only to be painted, when the boxes were made.
     painted: u64,
     /// The URLs of the pictures that boxes have their size from, or would have, as the document's styles have them.
@@ -97,8 +100,12 @@ pub struct View {
     pub pictures: Pictures,
     /// The fonts that came, each by its URL.
     files: HashMap<Vec<u8>, Vec<u8>>,
-    /// Counts what changed here: a picture or a font that came, or the viewport's size.
+    /// Counts what changed here: a picture or a font that came, the viewport's size, or how far something is scrolled.
     changes: u64,
+    /// Counts of those what the boxes are laid out for: all but scrolling, which leaves the flow as it is.
+    flows: u64,
+    /// Counts how often the boxes were laid out.
+    layouts: u64,
     /// Counts the pictures that came and that are only painted: they move no box.
     paints: u64,
     /// The count of the sheets' changes and of the fonts that came when the faces were read.
@@ -122,7 +129,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { pictures: Pictures::new(), files: HashMap::new(), changes: 0, paints: 0, faces: None, has_faces: false, rendered: None, kept: Kept::new(), scrolled: Scrolled::none(), moved: Vec::new(), resized: false, unshown: false, areas: None }
+        View { pictures: Pictures::new(), files: HashMap::new(), changes: 0, flows: 0, layouts: 0, paints: 0, faces: None, has_faces: false, rendered: None, kept: Kept::new(), scrolled: Scrolled::none(), moved: Vec::new(), resized: false, unshown: false, areas: None }
     }
 
     /// How far the page is scrolled, in layout units.
@@ -140,7 +147,7 @@ impl View {
             }
         }
         self.note_moved(element);
-        self.changed();
+        self.changes = self.changes.saturating_add(1);
     }
 
     fn note_moved(&mut self, element: Option<NodeId>) {
@@ -209,13 +216,18 @@ impl View {
         self.changes
     }
 
+    /// How often the page was laid out.
+    pub fn layouts(&self) -> u64 {
+        self.layouts
+    }
+
     /// Has boxes, none of them of any element, of which one has its size from the picture at this URL.
     #[cfg(test)]
     pub(crate) fn put_boxes(&mut self, sizing: &[u8]) {
         let mut urls: HashSet<Vec<u8>> = HashSet::new();
         urls.insert(sizing.to_vec());
         let tree = Tree { boxes: Vec::new(), root: None, quirks: false, leftward: false, svgs: Vec::new() };
-        self.rendered = Some(Rendered { tree, layout: Layout::new(0, Rect::px(0, 0, 0, 0)), shown: Vec::new(), styles: 0, own: self.changes, painted: self.paints, sizing: urls });
+        self.rendered = Some(Rendered { tree, layout: Layout::new(0, Rect::px(0, 0, 0, 0)), shown: Vec::new(), styles: 0, own: self.changes, flowed: self.flows, painted: self.paints, sizing: urls });
     }
 
     /// Whether the boxes that there are lack a picture that is only painted.
@@ -238,9 +250,10 @@ impl View {
         self.paints = self.paints.saturating_add(1);
     }
 
-    /// Notes that something which the boxes come from changed.
+    /// Notes that something which the boxes are laid out for changed.
     pub fn changed(&mut self) {
         self.changes = self.changes.saturating_add(1);
+        self.flows = self.flows.saturating_add(1);
     }
 }
 
@@ -501,14 +514,63 @@ fn update_within(host: &mut Window, depth: usize) -> Result<(), Unshown> {
         if rendered.styles == styles && rendered.own == own {
             return Ok(());
         }
+        if rendered.styles == styles && rendered.flowed == host.page.view.flows {
+            return place_boxes(host);
+        }
     }
     make_boxes(host, None)
+}
+
+/// Moves the page's boxes to where they are scrolled to, their styles and their flow being as they were.
+#[unconfined]
+fn place_boxes(host: &mut Window) -> Result<(), Unshown> {
+    let own = host.page.view.changes;
+    let elements = host.frames.elements(host.page.realm);
+    let local = &mut *host.page;
+    let (Some(old), Some(fonts)) = (local.view.rendered.take(), &mut host.fonts) else { return Err(Unshown::Fonts) };
+    let Rendered { tree, layout, shown, styles, own: _, flowed, painted, sizing } = old;
+    // One that went as far as a coordinate may cannot be moved back.
+    let Some(layout) = place::place_again(&tree, fonts, layout, &local.view.scrolled, false) else { return make_boxes(host, None) };
+    check(fonts, &layout)?;
+    show(host, Rendered { tree, layout, shown, styles, own, flowed, painted, sizing }, &elements);
+    Ok(())
+}
+
+/// Whether a layout is whole and its fonts told all that it asked.
+fn check(fonts: &mut Helper, layout: &Layout) -> Result<(), Unshown> {
+    if fonts.failure().is_some() {
+        return Err(Unshown::Fonts);
+    }
+    if fonts.take_refused() {
+        return Err(Unshown::LongLine);
+    }
+    if layout.depth_limited.is_some() {
+        return Err(Unshown::TooLarge);
+    }
+    Ok(())
+}
+
+/// Takes boxes that were made or moved as the page's.
+fn show(host: &mut Window, rendered: Rendered, elements: &[NodeId]) {
+    // What has less content now is scrolled less far.
+    let at = (rendered.layout.viewport.x0, rendered.layout.viewport.y0);
+    if at != host.page.view.scrolled.page {
+        host.page.view.scrolled.page = at;
+        host.page.view.note_moved(None);
+        host.events.want_frame();
+    }
+    keep_scrolled(host, &rendered.tree, &rendered.layout);
+    host.page.view.areas = None;
+    host.page.view.rendered = Some(rendered);
+    host.page.view.unshown = false;
+    // The frames have the sizes of their boxes.
+    size_frames(host, elements);
 }
 
 /// Makes the page's boxes, its styles up to date, and lays them out, unless `laid` is the layout that boxes of the same have.
 #[unconfined]
 fn make_boxes(host: &mut Window, laid: Option<Layout>) -> Result<(), Unshown> {
-    let (styles, own, painted) = (host.page.styles.changes, host.page.view.changes, host.page.view.paints);
+    let (styles, own, flowed, painted) = (host.page.styles.changes, host.page.view.changes, host.page.view.flows, host.page.view.paints);
     let document = host.page.document;
     let elements = host.frames.elements(host.page.realm);
     let Ok(base) = base(&host.nodes.dom, document, host.page.fallback_base(), &host.page.policies) else { return Err(Unshown::Defect) };
@@ -531,33 +593,16 @@ fn make_boxes(host: &mut Window, laid: Option<Layout>) -> Result<(), Unshown> {
     let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else { return Err(Unshown::TooLarge) };
     let layout = match laid {
         Some(laid) if laid.geometry.len() == tree.boxes.len() => laid,
-        _ => block::layout_scrolled(&tree, fonts, width, height, &local.view.scrolled),
+        _ => {
+            local.view.layouts = local.view.layouts.saturating_add(1);
+            block::layout_scrolled(&tree, fonts, width, height, &local.view.scrolled)
+        }
     };
-    if fonts.failure().is_some() {
-        return Err(Unshown::Fonts);
-    }
-    if fonts.take_refused() {
-        return Err(Unshown::LongLine);
-    }
-    if layout.depth_limited.is_some() {
-        return Err(Unshown::TooLarge);
-    }
+    check(fonts, &layout)?;
     let (shown, sizing) = (shown.shown, shown.sizing);
-    // What has less content now is scrolled less far.
-    let at = (layout.viewport.x0, layout.viewport.y0);
-    if at != host.page.view.scrolled.page {
-        host.page.view.scrolled.page = at;
-        host.page.view.note_moved(None);
-        host.events.want_frame();
-    }
-    keep_scrolled(host, &tree, &layout);
-    host.page.view.areas = None;
-    host.page.view.rendered = Some(Rendered { tree, layout, shown, styles, own, painted, sizing });
+    show(host, Rendered { tree, layout, shown, styles, own, flowed, painted, sizing }, &elements);
     // The boxes from before are gone, and all that these were worked out with: far more than what stays, and the heap would keep it.
     std::alloc::release_kept();
-    host.page.view.unshown = false;
-    // The frames have the sizes of their boxes.
-    size_frames(host, &elements);
     Ok(())
 }
 

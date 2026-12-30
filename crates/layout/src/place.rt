@@ -1,0 +1,182 @@
+//! Where the boxes of a page are once it is laid out: its content where it is scrolled to, what is sticky in its scrollport, and lines cut short
+//! by `text-overflow`. It rests on the flow, which layout found with nothing scrolled, and on nothing that it changes itself. So a page that is
+//! scrolled, or a transform that has another value, needs no new layout: what placing did is noted, taken back, and done again on the same flow.
+
+use crate::block::Ctx;
+use crate::frag::{Geometry, Layout, PlacedGlyph, TextRun};
+use crate::geom::{self, Rect, LIMIT};
+use crate::scroll::{self, Scrolled};
+use crate::text::Fonts;
+use crate::tree::{BoxId, Tree};
+use std::vec::Vec;
+
+/// Something that was moved right and down.
+#[derive(Clone, Copy)]
+pub enum Moved {
+    /// A box, and none of its lines.
+    Box(BoxId, i32, i32),
+    /// The lines of a box, with their text.
+    Lines(BoxId, i32, i32),
+    /// The lines that the fragments of an inline box name.
+    Named(BoxId, i32),
+    /// A run of text.
+    Run(usize, i32, i32),
+}
+
+/// What placing did to a layout, each list in the order in which it was done.
+#[derive(Clone, Drop)]
+pub struct Placing {
+    pub moved: Vec<Moved>,
+    /// How many runs the flow has: those after them are markers.
+    pub runs: usize,
+    /// The runs that lost glyphs to a marker, with those that they had.
+    pub cut: Vec<(usize, Vec<PlacedGlyph>)>,
+    /// The boxes that have a line with a marker as its last item, and which line.
+    pub marked: Vec<(BoxId, usize)>,
+    /// The boxes that a marker stands for.
+    pub elided: Vec<BoxId>,
+    /// A coordinate met `LIMIT`, so that moving it back does not lead to where it was.
+    pub is_final: bool,
+}
+
+impl Placing {
+    pub fn new() -> Placing {
+        Placing { moved: Vec::new(), runs: 0, cut: Vec::new(), marked: Vec::new(), elided: Vec::new(), is_final: false }
+    }
+}
+
+/// Whether a coordinate that was moved is where it was moved to, and was not held at `LIMIT`.
+fn is_free(v: i32) -> bool {
+    v > -LIMIT && v < LIMIT
+}
+
+fn is_free_rect(r: &Rect) -> bool {
+    is_free(r.x0) && is_free(r.y0) && is_free(r.x1) && is_free(r.y1)
+}
+
+/// Moves a box by `(dx, dy)`: whether it can be moved back.
+fn move_box(g: &mut Geometry, dx: i32, dy: i32) -> bool {
+    g.translate(dx, dy);
+    is_free_rect(&g.border_box) && is_free_rect(&g.overflow) && g.baseline.map_or(true, |b| is_free(b)) && g.last_baseline.map_or(true, |b| is_free(b))
+        && g.fragments.iter().all(|f| is_free_rect(&f.rect) && is_free(f.line))
+}
+
+fn move_run(run: &mut TextRun, dx: i32, dy: i32) -> bool {
+    run.translate(dx, dy);
+    is_free_rect(&run.rect) && is_free(run.baseline) && run.glyphs.iter().all(|g| is_free(g.x) && is_free(g.y))
+}
+
+/// Moves something of a layout: whether it can be moved back.
+pub fn apply(layout: &mut Layout, moved: Moved) -> bool {
+    match moved {
+        Moved::Box(id, dx, dy) => match layout.geometry.get_mut(id) {
+            Some(g) => move_box(g, dx, dy),
+            None => true,
+        },
+        Moved::Lines(id, dx, dy) => {
+            let mut free = true;
+            let Some(lines) = layout.lines.get_mut(id) else { return true };
+            for line in lines.iter_mut() {
+                line.rect = line.rect.translate(dx, dy);
+                line.baseline = geom::add(line.baseline, dy);
+                free = free && is_free_rect(&line.rect) && is_free(line.baseline);
+                for it in line.items.iter() {
+                    if let crate::frag::LineItem::Text(r) = *it {
+                        if let Some(run) = layout.runs.get_mut(r) {
+                            free = move_run(run, dx, dy) && free;
+                        }
+                    }
+                }
+            }
+            free
+        }
+        Moved::Named(id, dy) => {
+            let mut free = true;
+            if let Some(g) = layout.geometry.get_mut(id) {
+                for f in g.fragments.iter_mut() {
+                    f.line = geom::add(f.line, dy);
+                    free = free && is_free(f.line);
+                }
+            }
+            free
+        }
+        Moved::Run(r, dx, dy) => match layout.runs.get_mut(r) {
+            Some(run) => move_run(run, dx, dy),
+            None => true,
+        },
+    }
+}
+
+/// Moves something of a layout that is being placed, and notes it.
+pub fn shift(layout: &mut Layout, moved: Moved) {
+    if !apply(layout, moved) {
+        layout.placing.is_final = true;
+    }
+    layout.placing.moved.push(moved);
+}
+
+/// Moves box `id` and its own lines by `(dx, dy)`, and none of the boxes in it.
+pub fn shift_box(layout: &mut Layout, id: BoxId, dx: i32, dy: i32) {
+    shift(layout, Moved::Box(id, dx, dy));
+    if layout.lines.get(id).map_or(false, |lines| lines.len() > 0) {
+        shift(layout, Moved::Lines(id, dx, dy));
+    }
+}
+
+/// Places what the flow of `ctx` has: the page and its scroll containers scrolled as `scrolled` says, each as far as it has content.
+pub fn place<F: Fonts + Drop>(ctx: &mut Ctx<F>, scrolled: &Scrolled) {
+    ctx.out.placing.runs = ctx.out.runs.len();
+    scroll::apply(ctx, scrolled);
+    crate::sticky::apply(ctx);
+    crate::ellipsis::apply(ctx);
+}
+
+/// Takes back what `place` did.
+fn take_back(layout: &mut Layout) {
+    let done = std::mem::replace(&mut layout.placing, Placing::new());
+    for &id in done.elided.iter() {
+        if let Some(g) = layout.geometry.get_mut(id) {
+            g.elided = false;
+        }
+    }
+    for &(id, k) in done.marked.iter().rev() {
+        if let Some(line) = layout.lines.get_mut(id).and_then(|lines| lines.get_mut(k)) {
+            line.items.pop();
+        }
+    }
+    for (r, glyphs) in done.cut.into_iter().rev() {
+        if let Some(run) = layout.runs.get_mut(r) {
+            run.glyphs = glyphs;
+        }
+    }
+    layout.runs.truncate(done.runs);
+    for &moved in done.moved.iter().rev() {
+        let back = match moved {
+            Moved::Box(id, dx, dy) => Moved::Box(id, geom::sub(0, dx), geom::sub(0, dy)),
+            Moved::Lines(id, dx, dy) => Moved::Lines(id, geom::sub(0, dx), geom::sub(0, dy)),
+            Moved::Named(id, dy) => Moved::Named(id, geom::sub(0, dy)),
+            Moved::Run(r, dx, dy) => Moved::Run(r, geom::sub(0, dx), geom::sub(0, dy)),
+        };
+        let _ = apply(layout, back);
+    }
+    layout.scrollers = Vec::new();
+    let port = layout.viewport;
+    layout.viewport = port.translate(geom::sub(0, port.x0), geom::sub(0, port.y0));
+}
+
+/// `layout`, which is one of `tree`, as a whole new layout would be with the page scrolled as `scrolled` says, and where `is_turned` also with
+/// transforms of other values than it was made with: the same boxes are transformed. None where a coordinate went as far as one may,
+/// so that the flow is lost.
+pub fn place_again<F: Fonts + Drop>(tree: &Tree, fonts: &mut F, layout: Layout, scrolled: &Scrolled, is_turned: bool) -> Option<Layout> {
+    let mut out = layout;
+    if out.placing.is_final || out.depth_limited.is_some() || out.geometry.len() != tree.boxes.len() {
+        return None;
+    }
+    take_back(&mut out);
+    let mut ctx = Ctx::over(tree, fonts, out);
+    if is_turned {
+        ctx.find_page();
+    }
+    place(&mut ctx, scrolled);
+    Some(ctx.out)
+}
