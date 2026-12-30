@@ -32,6 +32,10 @@ CASES = {
         "<div id=port><div id=in></div><div id=cut>words that are cut</div><div id=long></div></div>",
         "const at = top_('port'); said = 'from'; for (let i = 1; i <= 60; i++) { $('port').scrollTop = i * 7; await frame(); } said = `${top_('in') - at} ${top_('cut') - at}`; $('port').scrollTop = 0; await frame(); said = `${top_('in') - at} ${top_('cut') - at}`"),
         [("from", None), ("2 -411", 0), ("2 9", 0)]),
+    # What is fixed as far down as a box may be stays there as the page is scrolled, and cannot be moved back: each frame after the first lays the page out.
+    "box at the farthest place": (page("#far { position: fixed; top: 4194300px } #bar { position: fixed; top: 0 }", "<div id=far>far</div><div id=bar>bar</div>",
+        "said = 'from'; for (let i = 1; i <= 5; i++) { scrollTo(0, i * 7); await frame(); } said = `${scrollY} ${top_('bar')} ${top_('seen')}`"),
+        [("from", None), ("35 0 -35", 4)]),
     "content that changes": (page("", "<p id=p>text</p>", "said = 'from'; for (let i = 1; i <= 5; i++) { $('p').style.height = i * 10 + 'px'; await frame(); } said = `${$('p').offsetHeight}`"),
         [("from", None), ("50", 5)]),
 }
