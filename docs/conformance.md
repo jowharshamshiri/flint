@@ -1264,7 +1264,7 @@ whitespace from the value." It converts nothing; punycode is spoken of only for 
 
 | File | What it holds |
 |---|---|
-| `tests/profiles/test262/exclusions.json` | The roots in scope and the named exclusions, each with the contract text it maps to and the features, flags, includes, folders and exact paths it removes |
+| `tests/profiles/test262/exclusions.json` | The roots in scope and the named exclusions, each with the contract text it maps to and the features, flags, includes, folders and exact paths it removes, and for one that rests on what its tests say of themselves, that `line` |
 | `tests/profiles/test262/manifest.py` | Makes the manifest from the Test262 snapshot (2d7b22ad) and the exclusions |
 | `tests/profiles/test262/manifest.tsv` | The manifest: every test file under the roots, included or excluded |
 | `//tests/profiles:test262_manifest_test` | Fails unless `manifest.tsv` is what `manifest.py` makes |
@@ -1293,6 +1293,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `post-es2026-normative-sort-length-1` | the same | 1, below |
 | `post-es2026-normative-promise-try-wrap` | the same | 2, below |
 | `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
+| `generated-from-unicode-17` | §5: ECMA-262 2026 edition; §14: standards frozen at their latest on 2026-12-18 | 1, below |
 | `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
 | `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 1, below |
 | `exceeds-resource-budget` | §11: fuel 10 million steps per task, JS heap 128 MiB | 10, below |
@@ -1317,6 +1318,19 @@ A case that the 2026 text contradicts, with no ecma262 change after the tag behi
 | Exclusion | ES2026 text | What the case expects | The case |
 |---|---|---|---|
 | `contradicts-es2026-text` | §15.7: FieldDefinition[Yield, Await] : ClassElementName[?Yield, ?Await] Initializer[+In, ?Yield, ?Await]opt, so a class field's initializer in an async function is read with [Await], where `await;` is an AwaitExpression without its operand: a SyntaxError | `class { x = await; }` in an async function reads a variable named await | `test/staging/sm/fields/await-identifier-script.js` |
+
+### A case of an earlier Unicode
+
+Flint's strings have Unicode 18.0.0. ECMA-262 2026 maps their case by the Unicode Default Case Conversion algorithm (§22.1.3.28,
+§22.1.3.30), and says in Annex F that ECMAScript 2017 "mandated always using the latest version of the Unicode Standard", which was 18.0.0 at
+the freeze (`deps.lock`'s `unicode-data`).
+
+| Exclusion | Generated from | What the case expects | The case |
+|---|---|---|---|
+| `generated-from-unicode-17` | Unicode 17.0.0 | U+0277, U+027C, U+AB4B and U+AB4C, which have the capitals U+A7DD, U+A7E2, U+AB6C and U+AB6D since Unicode 18.0.0, to be mapped to themselves, and those capitals too. On every other code unit its table and Flint's strings agree | `test/staging/sm/String/string-upper-lower-mapping.js` |
+
+The exclusion holds while the file has the line `/* Unicode version: 17.0.0 */`. `manifest.py` refuses it, and the manifest test fails, once a
+snapshot's file has another: the exclusion is then removed and the case runs again. The tests of `crates/js/string` check the four letters.
 
 ### Implementation extensions
 

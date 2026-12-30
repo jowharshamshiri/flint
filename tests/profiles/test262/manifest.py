@@ -8,6 +8,7 @@ EXCLUSIONS is in the manifest, one line each, sorted by path: its path, then its
 INTERPRETING.md runs it in), then "-"; or for a test out of the profile, "-" and the ids of every exclusion of
 EXCLUSIONS that matches it.
 A test matches an exclusion by one of its features, flags or includes, by a folder it is in, or by its own path.
+An exclusion that rests on what its tests say of themselves has that `line`: it is refused once one of them no longer has it.
 """
 
 import json
@@ -112,6 +113,10 @@ def load_exclusions(path, test262):
         for test in exclusion["tests"]:
             if not os.path.isfile(os.path.join(test262, test)):
                 raise ManifestError(f"exclusion {exclusion['id']}: the snapshot has no test {test}")
+            if "line" in exclusion:
+                with open(os.path.join(test262, test), encoding="utf-8") as source:
+                    if exclusion["line"] not in source.read().split("\n"):
+                        raise ManifestError(f"exclusion {exclusion['id']}: {test} no longer has the line {exclusion['line']!r}, on which it rests")
     excluded = {feature for exclusion in catalogue["exclusions"] for feature in exclusion["features"]}
     unexcluded = sorted(proposed - excluded)
     if unexcluded:
