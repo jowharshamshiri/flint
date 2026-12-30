@@ -9,7 +9,7 @@
 
 use crate::cors::Credentials;
 use crate::csp;
-use muzzle::Inline;
+use muzzle::{Csp, Inline};
 use crate::cssom;
 use crate::drawing;
 use crate::events::fire;
@@ -52,6 +52,7 @@ use policy::referrer::{self, Policy};
 use policy::url;
 use slither::Url;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// The number of the tasks that fire the events of elements whose loads need no response, in the page's event loop.
@@ -66,6 +67,7 @@ const MAX_IMPORT_DEPTH: usize = 16;
 /// An image that the page's host is to decode.
 #[derive(Clone, Drop)]
 pub struct Decode {
+    /// The number of the `Share` that it is of, or of the load of a style's image.
     pub number: u64,
     /// `image/png` or `image/jpeg`, by what the bytes begin with (MIME Sniffing §6.1), or `SVG`, by what the response says.
     pub mime: &'static [u8],
@@ -185,18 +187,37 @@ pub struct Images {
 struct Asked {
     /// Its name in the list of available images.
     key: Key,
-    /// The number of its fetch; none for a picture that the page had.
-    fetch: Option<u64>,
+    /// The number of its `Share`; none for a picture that the page had.
+    share: Option<u64>,
     /// Whether its end fires an event.
     fires: bool,
     /// Whether the document's load event waits for it.
     delays: bool,
-    /// Whether script may read its response ("CORS-same-origin").
-    readable: bool,
-    /// Its response, while the body comes in pieces.
-    response: Option<Response>,
     /// For a change of the environment (§4.8.4.3.13): the source that was selected, and the element's last update when it was.
     environment: Option<(Vec<u16>, u64)>,
+}
+
+/// One fetch of a picture for the image requests of the document that ask for it while it is under way, until its end is told: a script
+/// finds either all of them with the picture's size or none. The standard has each make a fetch of its own (§4.8.4.3.5), which a cache
+/// may answer with one (RFC 9111 §4, "collapse requests"), as browsers do.
+#[derive(Drop)]
+struct Share {
+    key: Key,
+    /// Whether the request is of an image set, which is not upgraded to https.
+    from_image_set: bool,
+    /// The document's policies when the fetch began, by which each redirect of it is judged.
+    csp: Rc<Csp>,
+    /// Whether another may still join: not once a policy had something against the fetch, which each request is to report.
+    is_open: bool,
+    fetch: u64,
+    /// Its response, while the body comes in pieces.
+    response: Option<Response>,
+    /// The picture's size, once the first bytes have said it.
+    size: Option<(u32, u32)>,
+    /// Whether script may read the response ("CORS-same-origin").
+    readable: bool,
+    /// The loads that it is for, in the order in which they asked.
+    loads: Vec<u64>,
 }
 
 /// An update of an element's image data that waits for its microtask.
@@ -214,7 +235,7 @@ struct Update {
 /// What a task does for an element.
 #[derive(Drop)]
 enum Due {
-    /// Ends the load of this number.
+    /// Ends the load of this number, or those of the `Share` of this number.
     End(u64, Outcome),
     /// Gives the current request of an `img` element a URL, and fires an event at it.
     Says { object: Value, url: Vec<u16>, outcome: Outcome, fires: bool },
@@ -263,6 +284,8 @@ enum Outcome {
 #[derive(Drop)]
 pub struct Resources {
     loads: HashMap<u64, Load>,
+    /// The fetches of pictures that are under way or being decoded.
+    shares: HashMap<u64, Share>,
     next: u64,
     /// The load that counts for each element: an earlier one of the element's gives nothing any more.
     latest: HashMap<NodeId, u64>,
@@ -310,6 +333,7 @@ impl Resources {
     pub fn new() -> Resources {
         Resources {
             loads: HashMap::new(),
+            shares: HashMap::new(),
             next: 1,
             latest: HashMap::new(),
             wanted: HashMap::new(),
@@ -438,6 +462,33 @@ impl Resources {
     /// The images of an `img` element, which has a current request from the first.
     fn images_of(&mut self, element: NodeId) -> &mut Images {
         self.images.entry(element).or_insert(Images { current: Image::new(Vec::new(), ONE), pending: None, last_source: None, update: 0, width: None })
+    }
+
+    /// The image request that has this load.
+    fn request_of(&mut self, load: u64) -> Option<&mut Image> {
+        let element = self.loads.get(&load)?.element;
+        let images = self.images.get_mut(&element)?;
+        match &mut images.pending {
+            Some(pending) if pending.load == Some(load) => Some(pending),
+            _ => if images.current.load == Some(load) { Some(&mut images.current) } else { None },
+        }
+    }
+
+    /// The fetch under way that a request for this picture may join: one that began under the same policies.
+    fn share_for(&self, key: &Key, from_image_set: bool, csp: &Rc<Csp>) -> Option<u64> {
+        for (&number, share) in &self.shares {
+            if share.is_open && share.from_image_set == from_image_set && share.key == *key && Rc::ptr_eq(&share.csp, csp) {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    /// Has no other request join the fetch of this number, if it is a picture's.
+    pub fn close(&mut self, number: u64) {
+        if let Some(share) = self.shares.get_mut(&number) {
+            share.is_open = false;
+        }
     }
 
     /// Whether `number` is the load that counts for its element.
@@ -848,15 +899,29 @@ fn key_of(agent: &Agent<Window>, element: NodeId, target: &Url) -> Result<Key, E
 fn abort(agent: &mut Agent<Window>, image: &Image) {
     if let Some(number) = image.load {
         if let Some(load) = agent.host.page.resources.loads.remove(&number) {
-            if let Some(fetch) = load.asked.and_then(|asked| asked.fetch) {
-                net::terminate(agent, fetch);
+            if let Some(share) = load.asked.and_then(|asked| asked.share) {
+                leave(agent, share, number);
             }
         }
-        agent.host.page.resources.decodes.retain(|job| job.number != number);
     }
     if let Some(picture) = image.picture {
         agent.host.page.view.pictures.release(picture);
     }
+}
+
+/// A load no longer waits for the picture that it shares: the last one ends its fetch.
+#[unconfined]
+fn leave(agent: &mut Agent<Window>, number: u64, load: u64) {
+    let resources = &mut agent.host.page.resources;
+    let Some(share) = resources.shares.get_mut(&number) else { return };
+    share.loads.retain(|&other| other != load);
+    if share.loads.len() > 0 {
+        return;
+    }
+    let fetch = share.fetch;
+    resources.shares.remove(&number);
+    resources.decodes.retain(|job| job.number != number);
+    net::terminate(agent, fetch);
 }
 
 /// Aborts both requests of an `img` element, whose current one is `image` from now on.
@@ -975,7 +1040,7 @@ fn update_now(agent: &mut Agent<Window>, element: NodeId, given: Update) -> Comp
     }
     let fires = !given.omits || given.previous != url;
     let image = Image::new(url, chosen.density);
-    let asked = Asked { key, fetch: None, fires, delays: true, readable: false, response: None, environment: None };
+    let asked = Asked { key, share: None, fires, delays: true, environment: None };
     fetch_image(agent, element, image, is_pending, asked, target, given.asked)
 }
 
@@ -992,10 +1057,64 @@ fn fetch_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pend
         agent.host.page.resources.looked = None;
         return Ok(());
     }
-    let mut asked = asked;
-    asked.fetch = Some(agent.host.page.net.next_number());
-    let number = load_image(agent, element, image, is_pending, asked)?;
-    net::begin_at(agent, request, Goal::Element { number }, place)
+    share_image(agent, element, image, is_pending, asked, request, place)
+}
+
+/// Gives an `img` element another request, whose picture comes by the fetch that is under way for it, or else by one that begins.
+#[unconfined]
+fn share_image(agent: &mut Agent<Window>, element: NodeId, image: Image, is_pending: bool, asked: Asked, request: Request, place: Option<Shown>) -> Completion<()> {
+    let (key, from_image_set, csp) = (asked.key.clone(), request.from_image_set, agent.host.page.policies.csp.clone());
+    // What the element asked for before is given up first: a fetch that was for it alone ends.
+    let load = load_image(agent, element, image, is_pending, asked)?;
+    let fetch = agent.host.page.net.next_number();
+    let resources = &mut agent.host.page.resources;
+    let joined = resources.share_for(&key, from_image_set, &csp);
+    let number = match joined {
+        Some(number) => number,
+        None => resources.number(),
+    };
+    if let Some(Load { asked: Some(asked), .. }) = resources.loads.get_mut(&load) {
+        asked.share = Some(number);
+    }
+    if joined.is_none() {
+        resources.shares.insert(number, Share { key, from_image_set, csp, is_open: true, fetch, response: None, size: None, readable: false, loads: vec![load] });
+        return net::begin_at(agent, request, Goal::Element { number }, place);
+    }
+    let Some(share) = resources.shares.get_mut(&number) else { return Err(Abrupt::Defect) };
+    share.loads.push(load);
+    if let Some(size) = share.size {
+        give_size(&mut agent.host, &[load], size);
+    }
+    if agent.host.page.view.pictures.get(number).is_some() {
+        agent.host.page.view.pictures.hold(number);
+        give_picture(&mut agent.host, load, number);
+    }
+    Ok(())
+}
+
+/// The size of the picture that these loads are for is known: the requests that had none are partially available.
+fn give_size(host: &mut Window, loads: &[u64], size: (u32, u32)) {
+    let mut any = false;
+    for &load in loads {
+        if let Some(request) = host.page.resources.request_of(load) {
+            if request.state == State::Unavailable {
+                request.state = State::Partial(size);
+                any = true;
+            }
+        }
+    }
+    if any {
+        host.page.view.changed();
+        host.events.want_frame();
+    }
+}
+
+/// The request of a load has its decoded picture, which it holds.
+fn give_picture(host: &mut Window, load: u64, picture: u64) {
+    match host.page.resources.request_of(load) {
+        Some(request) => request.picture = Some(picture),
+        None => host.page.view.pictures.release(picture),
+    }
 }
 
 /// Gives an `img` element another request with a load, whose number it gives.
@@ -1068,10 +1187,7 @@ fn resume(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     };
     let Some(held) = image.held.take() else { return Ok(()) };
     let image = image.clone();
-    let mut asked = held.asked;
-    asked.fetch = Some(agent.host.page.net.next_number());
-    let number = load_image(agent, element, image, is_pending, asked)?;
-    net::begin_at(agent, held.request, Goal::Element { number }, held.place)
+    share_image(agent, element, image, is_pending, held.asked, held.request, held.place)
 }
 
 /// Whether the places of the page's lazy images are to be looked at in a frame: the page changed, or one around it.
@@ -1160,7 +1276,7 @@ fn choose_again(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     let key = done!(agent, key_of(agent, element, &target));
     let image = Image::new(units::units(&key.url), chosen.density);
     let found = agent.host.page.view.pictures.find(&key);
-    let asked = Asked { key, fetch: None, fires: true, delays: false, readable: false, response: None, environment: Some((chosen.url, update)) };
+    let asked = Asked { key, share: None, fires: true, delays: false, environment: Some((chosen.url, update)) };
     let Some(picture) = found else {
         let place = sources::here(agent);
         return fetch_image(agent, element, image, true, asked, target, place);
@@ -1172,23 +1288,42 @@ fn choose_again(agent: &mut Agent<Window>, element: NodeId) -> Completion<()> {
     end_later(agent, number, Outcome::Loaded)
 }
 
-/// The end of an image's load: a pending request becomes the current one, and the event fires in the same task.
+/// The end of the loads that one picture is for, in one task: all their requests are at their end before the first event fires, whose script
+/// finds them so. One that a script gives up before its event has none.
 #[unconfined]
-fn image_ended(agent: &mut Agent<Window>, number: u64, load: &Load, outcome: Outcome, budget: u32) -> Completion<()> {
-    let (element, Some(asked)) = (load.element, &load.asked) else { return Err(Abrupt::Defect) };
+fn images_ended(agent: &mut Agent<Window>, loads: &[u64], outcome: Outcome, budget: u32) -> Completion<()> {
+    for &number in loads {
+        end_image(agent, number, outcome);
+    }
+    agent.host.page.make_room();
+    agent.host.page.view.changed();
+    for &number in loads {
+        if let Some(request) = agent.host.page.resources.request_of(number) {
+            request.load = None;
+        }
+        let Some(load) = agent.host.page.resources.loads.remove(&number) else { continue };
+        if load.asked.map_or(false, |asked| asked.fires) {
+            fire_outcome(agent, load.object, load.element, outcome, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// The request of an image's load is at its end: a pending one becomes the current one. The load is there until its event.
+#[unconfined]
+fn end_image(agent: &mut Agent<Window>, number: u64, outcome: Outcome) {
+    let Some(Load { element, asked: Some(asked), .. }) = agent.host.page.resources.loads.get(&number).cloned() else { return };
     let images = agent.host.page.resources.images_of(element);
     let is_pending = matches!(&images.pending, Some(pending) if pending.load == Some(number));
     if is_pending {
-        let Some(pending) = images.pending.take() else { return Err(Abrupt::Defect) };
+        let Some(pending) = images.pending.take() else { return };
         if outcome == Outcome::Failed && asked.environment.is_some() {
-            abort(agent, &pending);
-            return Ok(());
+            return abort(agent, &pending);
         }
         let before = std::mem::replace(&mut images.current, pending);
         abort(agent, &before);
     }
     let images = agent.host.page.resources.images_of(element);
-    images.current.load = None;
     match outcome {
         Outcome::Loaded => {
             images.current.state = State::Complete;
@@ -1208,9 +1343,6 @@ fn image_ended(agent: &mut Agent<Window>, number: u64, load: &Load, outcome: Out
             }
         }
     }
-    agent.host.page.make_room();
-    agent.host.page.view.changed();
-    if asked.fires { fire_outcome(agent, load.object, element, outcome, budget) } else { Ok(()) }
 }
 
 /// Fires `load` or `error` at an element, whose object lives until then.
@@ -1358,16 +1490,16 @@ pub fn decoded(agent: &mut Agent<Window>, number: u64, picture: Option<Picture>)
         }
         return Ok(());
     }
-    let (element, readable) = match agent.host.page.resources.loads.get(&number) {
-        Some(Load { element, asked: Some(asked), .. }) => (*element, asked.readable),
-        _ => return Ok(()),
-    };
+    let Some(share) = agent.host.page.resources.shares.get(&number) else { return Ok(()) };
+    let (loads, readable) = (share.loads.clone(), share.readable);
     let Some(picture) = picture else { return end_later(agent, number, Outcome::Failed) };
     agent.host.page.view.pictures.add(number, picture, readable);
-    let images = agent.host.page.resources.images_of(element);
-    match &mut images.pending {
-        Some(pending) if pending.load == Some(number) => pending.picture = Some(number),
-        _ => images.current.picture = Some(number),
+    for (at, &load) in loads.iter().enumerate() {
+        // The first holds it by its coming.
+        if at > 0 {
+            agent.host.page.view.pictures.hold(number);
+        }
+        give_picture(&mut agent.host, load, number);
     }
     end_later(agent, number, Outcome::Loaded)
 }
@@ -1810,31 +1942,21 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
     if let Some(import) = agent.host.page.resources.imports.remove(&number) {
         return imported(agent, import, response, budget);
     }
+    if agent.host.page.resources.shares.contains_key(&number) {
+        return image_arrived(agent, number, response, budget);
+    }
     let (element, purpose) = match agent.host.page.resources.loads.get(&number) {
         Some(load) => (load.element, load.purpose),
         None => return Err(Abrupt::Defect),
     };
-    if purpose != Purpose::Image && !agent.host.page.resources.counts(element, number) {
+    if !agent.host.page.resources.counts(element, number) {
         return finish(agent, number, Outcome::Failed, budget);
     }
     let empty: Vec<u8> = Vec::new();
     let bytes = response.body.as_ref().unwrap_or(&empty);
     match purpose {
-        Purpose::Image => {
-            // An image counts whatever the status it came with.
-            let kind = if response.is_error() { None } else if is_svg_file(response) { Some(SVG) } else { image_type(bytes) };
-            match kind {
-                Some(mime) => {
-                    if let Some(Load { asked: Some(asked), .. }) = agent.host.page.resources.loads.get_mut(&number) {
-                        asked.readable = response.kind != Kind::Opaque;
-                    }
-                    let fragment = fragment_of(response);
-                    agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment });
-                    Ok(())
-                }
-                None => finish(agent, number, Outcome::Failed, budget),
-            }
-        }
+        // Its response is that of its share.
+        Purpose::Image => Err(Abrupt::Defect),
         Purpose::Sheet => {
             let alternate = done!(agent, is_alternate(agent, element));
             if !done!(agent, is_sheet(agent, response)) {
@@ -1861,45 +1983,54 @@ pub fn arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budg
     }
 }
 
+/// The whole response for a picture has come: its file is decoded once for all that wait for it.
+#[unconfined]
+fn image_arrived(agent: &mut Agent<Window>, number: u64, response: &Response, budget: u32) -> Completion<()> {
+    let empty: Vec<u8> = Vec::new();
+    let bytes = response.body.as_ref().unwrap_or(&empty);
+    // An image counts whatever the status it came with.
+    let kind = if response.is_error() { None } else if is_svg_file(response) { Some(SVG) } else { image_type(bytes) };
+    let Some(mime) = kind else { return finish(agent, number, Outcome::Failed, budget) };
+    if let Some(share) = agent.host.page.resources.shares.get_mut(&number) {
+        share.readable = response.kind != Kind::Opaque;
+    }
+    agent.host.page.resources.decodes.push(Decode { number, mime, bytes: bytes.clone(), fragment: fragment_of(response) });
+    Ok(())
+}
+
 /// Whether the response of a load is taken as it comes: an image's, whose first bytes say its size.
 pub fn comes_in_pieces(host: &Window, number: u64) -> bool {
-    matches!(host.page.resources.loads.get(&number), Some(load) if load.purpose == Purpose::Image)
+    host.page.resources.shares.contains_key(&number)
 }
 
 /// The head of an image's response has come, in a task.
 pub fn head_came(host: &mut Window, number: u64, response: Response) {
-    if let Some(Load { asked: Some(asked), .. }) = host.page.resources.loads.get_mut(&number) {
-        asked.response = Some(response);
+    if let Some(share) = host.page.resources.shares.get_mut(&number) {
+        share.response = Some(response);
     }
 }
 
-/// More of an image's file has come, in a task: `file` is all that has. Its request is partially available once that says its size.
+/// More of an image's file has come, in a task: `file` is all that has. The requests that share it are partially available once that says
+/// its size.
 pub fn bytes_came(host: &mut Window, number: u64, file: &[u8]) {
-    let element = match host.page.resources.loads.get(&number) {
-        // An SVG file has no such header, and the bytes of one are not sniffed.
-        Some(Load { element, asked: Some(asked), .. }) if !asked.response.as_ref().map_or(false, |response| is_svg_file(response)) => *element,
-        _ => return,
-    };
-    let images = host.page.resources.images_of(element);
-    let request = match &mut images.pending {
-        Some(pending) if pending.load == Some(number) => pending,
-        _ => &mut images.current,
-    };
-    if request.load == Some(number) && request.state == State::Unavailable {
-        if let Some(size) = size_in(file) {
-            request.state = State::Partial(size);
-            host.page.view.changed();
-            host.events.want_frame();
-        }
+    let Some(share) = host.page.resources.shares.get_mut(&number) else { return };
+    // An SVG file has no such header, and the bytes of one are not sniffed.
+    if share.size.is_some() || share.response.as_ref().map_or(false, |response| is_svg_file(response)) {
+        return;
+    }
+    if let Some(size) = size_in(file) {
+        share.size = Some(size);
+        let loads = share.loads.clone();
+        give_size(host, &loads, size);
     }
 }
 
 /// The end of an image's file, in a task: None where the network failed.
 #[unconfined]
 pub fn body_ended(agent: &mut Agent<Window>, number: u64, file: Option<Vec<u8>>, budget: u32) -> Completion<()> {
-    let response = match agent.host.page.resources.loads.get_mut(&number) {
-        Some(Load { asked: Some(asked), .. }) => asked.response.take(),
-        _ => return Ok(()),
+    let response = match agent.host.page.resources.shares.get_mut(&number) {
+        Some(share) => share.response.take(),
+        None => return Ok(()),
     };
     let (Some(response), Some(file)) = (response, file) else { return arrived(agent, number, &Response::error(Failure::Network), budget) };
     let mut whole = response;
@@ -1928,14 +2059,19 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
     load_if_done(agent)
 }
 
-/// Ends a load, unless it was aborted: its element's event fires if the load still counts, and what waited for it goes on.
+/// Ends a load, or those of a share, unless they were aborted: its element's event fires if the load still counts, and what waited for it
+/// goes on.
 #[unconfined]
 fn finish(agent: &mut Agent<Window>, number: u64, outcome: Outcome, budget: u32) -> Completion<()> {
-    let Some(load) = agent.host.page.resources.loads.remove(&number) else { return Ok(()) };
-    if load.purpose == Purpose::Image {
-        image_ended(agent, number, &load, outcome, budget)?;
+    if let Some(share) = agent.host.page.resources.shares.remove(&number) {
+        images_ended(agent, &share.loads, outcome, budget)?;
         return load_if_done(agent);
     }
+    if matches!(agent.host.page.resources.loads.get(&number), Some(load) if load.purpose == Purpose::Image) {
+        images_ended(agent, &[number], outcome, budget)?;
+        return load_if_done(agent);
+    }
+    let Some(load) = agent.host.page.resources.loads.remove(&number) else { return Ok(()) };
     agent.host.page.resources.unblock_rendering(load.element);
     if agent.host.page.resources.counts(load.element, number) {
         fire_outcome(agent, load.object, load.element, outcome, budget)?;

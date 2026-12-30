@@ -93,10 +93,18 @@ FILES["/repaints"] = ("text/html", """<!doctype html><style>body { margin: 0 } d
 const wait = time => new Promise(r => setTimeout(r, time)), places = () => [a.offsetWidth, b.offsetLeft, c.offsetWidth, d.offsetWidth];
 const go = async () => { document.body.className = 'go'; const first = places(); await wait(1000); return [first, places()]; };
 const more = async () => { document.body.className += ' more'; const first = d.offsetWidth; for (let i = 0; i < 200 && !d.offsetWidth; i++) await wait(20); return [first, d.offsetWidth > 0]; };</script>""")
+# Two images of one picture, of which half comes before the script, and the rest once the page asks for it; a later request for it has nothing until then.
+# A lazy one far down asks for it too.
+FILES["/pair.js"], FILES["/pair-goes-on"] = ("text/javascript", "0"), ("text/plain", "yes")
+FILES["/pair"] = ("text/html", """<!doctype html><img id=one src=pair.png><img id=two src=pair.png><script src=pair.js></script>
+<div style="height: 9000px"></div><img id=far loading=lazy src=pair.png><script>
+const widths = () => [one, two, far].map(i => i.naturalWidth), seen = [widths(), one.offsetWidth === two.offsetWidth], ended = [];
+for (const i of [one, two, far]) i.onload = () => ended.push(i.id);
+(async () => { far.scrollIntoView(); await new Promise(r => requestAnimationFrame(() => setTimeout(r, 200))); seen.push(widths()); await fetch('pair-goes-on'); })();</script>""")
 # A sheet that blocks rendering comes late: until then the page has no style that a transition goes from.
 FILES["/blocked"] = ("text/html", "<!doctype html><link rel=stylesheet href=late.css><p>x</p>")
 FILES["/late.css"] = ("text/css", "p { color: green; transition: 100s step-end }")
-FILES["/green.png"], FILES["/red.png"], FILES["/late-red.png"] = [("image/png", png(color, 40)) for color in (GREEN, RED, RED)]
+FILES["/green.png"], FILES["/red.png"], FILES["/late-red.png"], FILES["/pair.png"] = [("image/png", png(color, 40)) for color in (GREEN, RED, RED, GREEN)]
 FILES["/shown"] = ("text/html", """<!doctype html><style>body { margin: 0 } img { position: absolute; left: 0 }</style>
 <picture><source srcset="green.png 2x"><img id=a style="top: 0"></picture><img id=b src=green.png style="top: 40px">
 <img id=c src=green.png style="top: 100px; width: 200px; height: 100px; border: 5px solid; transform: scale(0.5)">""")
@@ -124,6 +132,7 @@ FILES["/masks"] = ("text/html", f"""<!doctype html><style>body {{ margin: 0 }} d
 ASKED = []
 EARLY = threading.Event()
 HELD = threading.Event()
+HALF, REST = threading.Event(), threading.Event()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -140,6 +149,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.3)
         if self.path == "/held.ttf":
             HELD.wait(20)
+        if self.path == "/pair.js":
+            HALF.wait(5)
+            time.sleep(0.3)
+        if self.path == "/pair-goes-on":
+            REST.set()
+        if self.path == "/pair.png" and ASKED.count("/pair.png") > 1:
+            REST.wait(5)
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -147,6 +163,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "none was given"))
         try:
             self.end_headers()
+            if self.path == "/pair.png":
+                # All but its end chunk, so that its size is there.
+                self.wfile.write(body[:-12])
+                HALF.set()
+                REST.wait(5)
+                body = body[-12:]
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The page had gone before its late file came.
@@ -306,6 +328,15 @@ def chooses(flint, origin):
     check(seen == ["green.png", "red.png"], "another size of the viewport has an image choose again", seen)
 
 
+def pair(flint, origin):
+    """A script finds all the images of one picture with its size or none, however their requests would have been answered: they share one."""
+    flint.ask("navigate", url=origin + "/pair")
+    seen, ended = flint.ask("evaluate", source="() => [seen, ended]", args=[]).get("value")
+    check(seen == [[40, 40, 0], True, [40, 40, 40]], "images of one picture have its size together, and a lazy one once it asks", seen)
+    check(ended == ["one", "two", "far"], "each has its load event, in the order in which they asked", ended)
+    check(ASKED.count("/pair.png") == 1, "the picture is asked for once", ASKED)
+
+
 def lazy(flint, origin):
     """A lazy image is asked for once it comes near the viewport, through its scroll containers and frames, and holds no load event."""
     flint.ask("navigate", url=origin + "/lazy")
@@ -353,7 +384,7 @@ def held(folder, origin):
     flint.close()
 
 
-PARTS = [files, late, repaints, early, instead, zero, dense, blocked, shown, chooses, lazy, masks]
+PARTS = [files, late, repaints, early, instead, zero, dense, blocked, shown, chooses, pair, lazy, masks]
 
 
 def main():
