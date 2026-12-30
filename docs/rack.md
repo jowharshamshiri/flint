@@ -12,39 +12,46 @@ In the crate's folder:
 |---|---|
 | Check an edit | `rack check` |
 | Build it, prove it and run its tests | `rack test` |
-| Check every proof from scratch | `rack verify`, but for [two crates](#what-does-not-fit-racks-scratch) |
+| Check every proof from scratch | `rack verify` |
 
-For every crate, in Bash at flint's root:
+For every crate, at flint's root:
 
 ```sh
-(source scripts/lib.sh && each_member build && each_member test)
+rack test --all
 ```
 
-`each_member` has rack do its command for one member after another, those that others use first, and ends at the first that fails, with
-its name. Build before you test: a member takes the proof results that rack kept of those below it, and only `rack build` and `rack verify` keep
-any. Do not use `rack build --all` or `rack test --all` here: they have all members in one build, which does not fit
-([below](#what-does-not-fit-racks-scratch)).
+`rack build --all` proves and builds the same crates without their tests. rack stops at the first build that fails, with the crate's name and
+those that it did not get to; the crates of the builds before it stay built.
 
 After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, and commit `rack.lock` with the `MODULE.bazel` and
 `BUILD.bazel` that it writes in the crate. These two are never edited by hand.
 
-`large = true` in the `rack.toml` of `crates/css`, `crates/layout`, `crates/js` and `crates/webapi` has rack prove the crate's theorem with
-4 threads in place of 12, and no other theorem beside it: with 12 it runs out of memory. It changes nothing of what is proved.
+## The large crates
 
-## What does not fit rack's scratch
+`crates/css`, `crates/layout`, `crates/js` and `crates/webapi` have `large = true` in their `rack.toml`. It changes nothing of what is proved, but
+rack then proves the crate
 
-rack gives a build at most 16 GiB of scratch. The proofs of a crate and, where rack has no kept results of them, of all members below it
-have to fit there together:
+- in a build of its own, after the crates that it uses, whose results it takes. rack gives a build at most 16 GiB of scratch, and all crates
+  together do not fit there;
+- with 4 threads for its theorem in place of 12, and no other theorem beside it: with 12 it runs out of memory.
 
-| From no kept result of a member, with the tests | Scratch |
-|---|---|
-| `crates/css` | 8.6 GiB |
-| `crates/js` | 9.4 GiB |
-| `crates/layout` | 11.3 GiB |
-| `crates/webapi` | does not fit: the 16 GiB were full before its own theorems began |
+So `rack build --all` makes seven builds, one after another. From no kept result, on 2 processors:
 
-These are of `rack test`. `rack verify` takes no kept result of a can either, so expect it to need no less, and not to fit for `crates/webapi`,
-nor for `crates/worker`, which uses it. Built after the members below it, `crates/webapi` takes 13.3 GiB, and `crates/worker` 8.8 GiB.
+| Build | Time | Memory, with the scratch | Scratch |
+|---|---|---|---|
+| The crates that use no large one, and the probes | 24 min | 9.9 GiB | 7.2 GiB |
+| `crates/js` | 16 min | 13.9 GiB | 6.9 GiB |
+| `crates/css` | 11 min | 12.2 GiB | 6.7 GiB |
+| `crates/layout` | 17 min | 13.5 GiB | 7.3 GiB |
+| `crates/paint` and `crates/font` | 13 min | 16.7 GiB | 7.0 GiB |
+| `crates/webapi` | 35 min | 21.9 GiB | 12.6 GiB |
+| `crates/worker` | 11 min | 16.1 GiB | 8.0 GiB |
+
+`rack test --all` takes the most for `crates/webapi` too, whose tests are proved with it: 26.0 GiB of memory, 13.7 GiB of it scratch. When a build fills its
+scratch, rack says so, and names the crate that takes the most. A crate that alone takes too much has to be split, or its tests.
+
+`rack verify` makes the same builds. It takes no published result, so it proves the cans that they use too, and needs more than the table says; how much has
+not been measured. With `--proof-files` it makes one build of all that it proves, so there a crate has to fit together with those below it.
 
 ## Add a crate
 

@@ -28,9 +28,9 @@ need() {
   done
 }
 
-# The oldest released rack that builds the members of rack-workspace.toml (docs/rack.md): it knows `large`, and gives a build 32 GiB of memory
-# and 16 GiB of scratch.
-RACK=0.344
+# The oldest released rack that builds all members of rack-workspace.toml with one command (docs/rack.md): it proves each member with
+# `large = true` in a build of its own, since one build of them all does not fit rack's scratch.
+RACK=0.366
 
 # need_rack: fails if rack is not installed, or is older than RACK.
 need_rack() {
@@ -40,24 +40,6 @@ need_rack() {
   [ -n "$version" ] || fail "rack --version does not say a version"
   [ "$(printf '%s\n' "$RACK" "$version" | sort -V | sed -n 1p)" = "$RACK" ] || fail "rack is $version, and flint needs $RACK or newer: rack self update"
 }
-
-# each_member COMMAND: has rack do COMMAND, `build` or `test`, for each member of rack-workspace.toml, those that others use first. It fails at the
-# first that rack fails, naming it, and goes no further. The order is that of the dependencies that rack gives.
-#
-# It is not `rack COMMAND --all`, which has all members in one build, with one scratch of at most 16 GiB: from nothing, flint's need more
-# (docs/rack.md). A member by itself takes the kept proof results of those below it. Only `build` keeps any, so it goes before `test`.
-each_member() (
-  # A person's shell, which may call this, has it off, and tsort succeeds on nothing.
-  set -o pipefail
-  cd "$FLINT_ROOT" || exit
-  members=$(rack --offline --json deps | jq -er 'select(.type == "result") | .result.members | map(.name) as $all | .[] |
-    .name as $name | "\($name) \($name)", (.dependencies + .testDependencies | keys[] | select(IN($all[])) | "\(.) \($name)")' | tsort) ||
-    fail "rack.lock does not give an order of the workspace's members: rack deps says why"
-  for member in $members; do
-    echo "== rack $1 --member $member"
-    rack "$1" --member "$member" || fail "rack $1 failed for the member $member, and does no more of them"
-  done
-)
 
 # lock QUERY...: runs jq on deps.lock.
 lock() {

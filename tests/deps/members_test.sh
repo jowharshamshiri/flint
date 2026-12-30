@@ -4,7 +4,7 @@
 #   tests/deps/members_test.sh
 #
 # It fails, naming the crate and the file, unless:
-#   - each folder with a rack.toml is a member: each_member (scripts/lib.sh) would leave another out without a word;
+#   - each folder with a rack.toml is a member: `rack build --all` would leave another out without a word;
 #   - REPO.bazel ignores each member's folder: otherwise //... builds the crate a second time, as a package of flint's own;
 #   - only crates/js and tests/fuzz name a crate below crates/js. The BUILD.bazel that rack writes lets every crate use it.
 

@@ -8,7 +8,7 @@ once per checkout; every later build uses that compiler.
 ## Before you start
 
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
-[rack](https://rattlerack.com/install) 0.344 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
+[rack](https://rattlerack.com/install) 0.366 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
 and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
@@ -46,7 +46,7 @@ your session runs there, such as a desktop's.
 The log, under `FLINT_CACHE/logs`, records each phase: the host, the validated `deps.lock`, the toolchain's commit
 and tree, the acquired files, the Rust toolchain's versions, the compiler's SHA-256 and commit, the toolchain's
 checks (`echo hello | bazel run //tests/programs/cat` and `//tests/runner/stack:stack_test`), the refusal of an
-unrecorded dependency, the files that checkouts share, the crates that rack builds, the check of the third-party notices, the build of flint's crates and programs, one after another, the tests of the compatibility probes (docs/probes.md), and the run's wall
+unrecorded dependency, the files that checkouts share, the crates that rack builds, the check of the third-party notices, the build of flint's crates and programs, the tests of the compatibility probes (docs/probes.md), and the run's wall
 time, the peak anon memory of each phase (its processes' own memory, sampled every 5 s in the run's cgroup, which rack's builds are not in), the
 cgroup's peak with page cache, and disk.
 
@@ -67,8 +67,8 @@ A second run installs the compiler again from `FLINT_CACHE`, and repeats every o
 6. Installs `deps.lock`'s `rattle-compiler`, the release of the pinned commit, as
    `toolchain/rattle/rattle/build/rattle`, and fails unless its SHA-256 is the recorded one and it was built from
    the `rattle` entry's commit.
-7. Runs the toolchain's checks, the tests in `tests/deps`, `tests/notices/notices_test.sh`, flint's crates, which rack builds and proves one after another, those that
-   others use first ([rack.md](rack.md)), and the tests of its probes, whose programs are among those crates. Bazel has every download blocked.
+7. Runs the toolchain's checks, the tests in `tests/deps`, `tests/notices/notices_test.sh`, flint's crates, which rack builds and proves, each large one in a build of its own
+   ([rack.md](rack.md#the-large-crates)), and the tests of its probes, whose programs are among those crates. Bazel has every download blocked.
 
 ## What it removes
 
@@ -89,24 +89,24 @@ checkout.
 too, takes the results that rack kept of them. The two differ much, and were measured differently, on a host of 16 processors and 46.7 GiB:
 
 - **Kept results**: a whole run of the script in a new checkout, on 4 processors, with `FLINT_MEMORY_MB=20000`, the files of `deps.lock` and
-  rack's kept proof results there already. It is of commit 9878ed90 (2026-12-29), where flint's Bazel proved the probes, and not rack.
-- **From nothing**: seven of the crates, each built by itself with `rack build` on 2 processors, with kept results of those of the seven that it
-  uses, and none of its own. A whole run from nothing has not been measured, nor a build on more processors, which may take more memory at
-  once.
-- **The probes from nothing**: `frame` and the six probes, each built with `rack build`, on 4 processors of a busy host (2026-12-29).
+  rack's kept proof results there already. It is of commit 9878ed90 (2026-12-29), where flint's Bazel proved the probes, and not rack, and where
+  rack was run for each crate by itself, and not once for all.
+- **From nothing**: `rack build --all`, which the script runs, of commit 7f8c31f1 (2026-12-29) on 2 processors, with rack's memory limited to 28 GiB. rack had
+  no kept result, and took those of the cans that its registry publishes. The rest of a run from nothing has not been measured, nor a build on more
+  processors, which may take more memory at once.
 
 | Need | Kept results | From nothing |
 |---|---|---|
-| Wall time | 76 min (4,584 s): the toolchain's checks 401 s, the crates and the two programs 3,517 s, the probes 624 s, all else 42 s | the seven crates alone 89 min, which kept results shorten to 35; the probes 11 min (658 s), and their tests 17 s |
+| Wall time | 76 min (4,584 s): the toolchain's checks 401 s, the crates and the two programs 3,517 s, the probes 624 s, all else 42 s | the crates, the two programs and the probes 128 min (7,658 s); the probes' tests 17 s |
 | Peak memory of flint's Bazel, its processes' own (anon) | 9.4 GiB, in the probes, which proved the library; 9.2 GiB in the toolchain's checks | not measured |
-| Peak memory of rack's builds | 18.6 GiB (`crates/worker`); 13.2 GiB (`crates/webapi`) | 21.9 GiB (`crates/webapi`); 18.0 GiB (`crates/worker`); 17.2 GiB (`crates/js`); 8.1 GiB (the probes) |
+| Peak memory of rack's builds | 18.6 GiB (`crates/worker`); 13.2 GiB (`crates/webapi`) | 21.9 GiB (`crates/webapi`); [each build](rack.md#the-large-crates) |
 | Disk, `FLINT_CACHE` | 22 GB: Bazel's output bases for Rattle and flint 20 GB, the files of `deps.lock` 2.6 GB | |
 | Disk, rack's own folders | 12 GB: its toolchain 3.7 GB, the kept proof results 6.1 GB, its archives and what it prepares 2.1 GB. `rack check` keeps up to 10 GiB more | |
 
-The memory of rack's builds has their scratch in it, which rack keeps in memory: 13.3 GiB of `crates/webapi`'s 21.9. `rack test` takes more than
-`rack build`: for `crates/webapi` 23.7 GiB in one run and 26.4 GiB in another, with the results of its build kept.
+The memory of rack's builds has their scratch in it, which rack keeps in memory: 12.6 GiB of `crates/webapi`'s 21.9. `rack test --all`, which
+`scripts/test.sh` runs, takes more: 26.0 GiB for `crates/webapi`, and 143 min (8,551 s) from nothing.
 
 So 16 GiB are not enough to prove flint's crates. Give the run 28 GiB at the least, and more if the machine has it: 28 GiB held every one of these builds
-and tests, one at a time, as the scripts run them, but the largest left 1.6 GiB of it.
+and tests, but the largest left 2 GiB of it.
 
 They are not enough for upstream's recheck of the compiler itself (33 GB, `toolchain/rattle/rattle/bootstrap/recheck`).
