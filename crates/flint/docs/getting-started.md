@@ -1,7 +1,8 @@
 # Getting started
 
 In this tutorial we read a page's text with flint, take a picture of the page, and fill in a form. flint has no window: everything goes in and comes out as
-lines of JSON, in the terminal first and then from Python. You need a Linux computer, `git` and Python 3.
+lines of JSON, in the terminal first and then from Python. You need a Linux computer, [rack](https://rattlerack.com/install), `git`
+and Python 3.
 
 ## Install flint
 
