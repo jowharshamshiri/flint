@@ -69,7 +69,7 @@ A form goes where it is sent by a task of its page: if it is submitted again bef
 
 ## How flint shows itself
 
-`navigator.userAgent` and the `User-Agent` header are `flint/0.1106.90194`. flint does not imitate another browser, and makes no attempt to hide
+`navigator.userAgent` and the `User-Agent` header are `flint/0.1157.77171`. flint does not imitate another browser, and makes no attempt to hide
 that it is automated. The device pixel ratio is 1, and the preferred color scheme is light.
 
 The cases of web-platform-tests and Test262 that this profile stands on are listed in `docs/conformance.md` of flint's source.

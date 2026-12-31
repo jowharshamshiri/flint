@@ -47,7 +47,7 @@ On Ubuntu 23.10 and later, install it for the whole computer instead, [with leav
 With `git` as well:
 
 ```sh
-git clone --branch v0.1106.90194 https://github.com/jowharshamshiri/flint.git
+git clone --branch v0.1157.77171 https://github.com/jowharshamshiri/flint.git
 rack install --path flint/crates/flint
 ```
 
