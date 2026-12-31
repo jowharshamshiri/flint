@@ -18,26 +18,34 @@ needs a setting.
 
 ## Install
 
-flint is installed with [rack](https://rattlerack.com/install), which builds it on your computer from its source. On Ubuntu 24.04, get the tools that the
-build needs:
+flint is installed with [rack](https://rattlerack.com/install) 0.458 or later, which builds it on your computer from its source. The apt package of an older
+rack refuses `--system`. On Ubuntu 24.04, get the tools that the build needs:
 
 ```sh
 sudo apt-get install --no-install-recommends curl make cmake pkg-config patch perl xz-utils
 ```
 
-Then, for you alone:
+Then, on Ubuntu 23.10 and later, install flint for the whole computer, with [leave to isolate its pages](#ubuntu), without which Ubuntu does not let it run:
+
+```sh
+sudo rack install --system --allow-user-namespaces flint
+```
+
+On any other Linux, install it for you alone:
 
 ```sh
 rack install flint
+```
+
+Then see that it runs:
+
+```sh
 flint --self-test
 ```
 
-On Ubuntu 23.10 and later, install it for the whole computer instead, [with leave to isolate its pages](#ubuntu).
-
-- **What a build takes.** About ten minutes on 4 processors, 11 GiB of free memory and 2.5 GB of disk. That was measured with every proof result at hand: rack takes the
-  results of the proofs that its registry checked and published with flint, and would check here what has none. It downloads 700 MB, 200 MB of it for the programs
-  in C, beside rack's own toolchain of 0.9 GB. The results of flint's own proofs come on top, by estimate 600 MB. If a tool, the processor or the kernel is not
-  enough, it stops and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
+- **What a build takes.** About ten minutes on 4 processors, 11 GiB of free memory and 5 GB of disk. rack takes the results of the proofs that its registry checked and
+  published with flint, and checks here what has none. The first install downloads 1.6 GB beside rack's own toolchain of 0.9 GB. If a tool, the processor or the
+  kernel is not enough, it stops and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
 - **The self-test** uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
   runs on, it says which, and so does every other start of flint.
 - **Where it is.** rack keeps all of flint in one folder, and puts the command `flint` on your `PATH`. `rack install --list` says whether a file of it
@@ -151,6 +159,8 @@ To remove flint, with its command and all its files:
 rack uninstall flint                  # or: sudo rack uninstall --system flint
 ```
 
-flint itself keeps nothing on disk. What its build downloaded, 200 MB of archives and 490 MB unpacked, stays with what rack keeps of that build, so that the
-next one need not download it again, and `rack uninstall` leaves it there. `rack cache list` shows it with its project's path, and
+flint itself keeps nothing on disk. rack keeps the results of the proofs, about 5 GB after an install by name, so that a later build need not fetch them again, and
+`rack uninstall` leaves them there. `rack proofs remove --all` removes them, and with them the results of every other project on the computer.
+
+Of a build from a clone, rack also keeps what it downloaded, 200 MB of archives and 490 MB unpacked. `rack cache list` shows it with the clone's path, and
 `rack cache prune --project PATH` removes it.

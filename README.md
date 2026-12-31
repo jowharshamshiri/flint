@@ -14,14 +14,26 @@ input and output, one JSON object a line.
 
 ## Install
 
-With [rack](https://rattlerack.com/install):
+With [rack](https://rattlerack.com/install). On Ubuntu 23.10 and later:
+
+```sh
+sudo rack install --system --allow-user-namespaces flint
+```
+
+On any other Linux:
 
 ```sh
 rack install flint
+```
+
+Then see that it runs:
+
+```sh
 flint --self-test
 ```
 
-[The operator guide](docs/operator-guide.md#install) says what the computer needs. Ubuntu needs one more option.
+Flint isolates each page by user namespaces, and Ubuntu lets only a program use them that is installed for the whole computer with leave for it.
+[The operator guide](docs/operator-guide.md#install) says what the computer needs.
 
 ## Build it for development
 
