@@ -51,9 +51,9 @@ scripts/package.sh
 
 | File | What it is |
 |---|---|
-| `flint-0.1157.77171-linux-x86_64.tar.zst` | The runtime, its documents, schemas, example, licences, SBOM and manifest |
-| `flint-0.1157.77171-linux-x86_64.manifest.json` | The manifest that the archive holds: every file's SHA-256, the commit, the build's number, the toolchain |
-| `flint-0.1157.77171-relink-linux-x86_64.tar.zst` | The objects, libraries and sources to link the native programs again with another glibc or FriBidi, as their licence asks |
+| `flint-0.1162.75832-linux-x86_64.tar.zst` | The runtime, its documents, schemas, example, licences, SBOM and manifest |
+| `flint-0.1162.75832-linux-x86_64.manifest.json` | The manifest that the archive holds: every file's SHA-256, the commit, the build's number, the toolchain |
+| `flint-0.1162.75832-relink-linux-x86_64.tar.zst` | The objects, libraries and sources to link the native programs again with another glibc or FriBidi, as their licence asks |
 | `*.tar.zst.sha256` | Each archive's digest |
 
 Publish the two archives together: the first alone does not meet the LGPL.
@@ -64,7 +64,7 @@ The archives hold no time, user, path or order of the host that built them. In a
 own, run `scripts/bootstrap.sh` and `scripts/package.sh`, and compare:
 
 ```sh
-diff dist/flint-0.1157.77171-linux-x86_64.manifest.json ../again/dist/flint-0.1157.77171-linux-x86_64.manifest.json
+diff dist/flint-0.1162.75832-linux-x86_64.manifest.json ../again/dist/flint-0.1162.75832-linux-x86_64.manifest.json
 ```
 
 The `.sha256` files have to be equal as well.
@@ -74,7 +74,7 @@ The `.sha256` files have to be equal as well.
 Sign on the machine that has the key. Copy the `.sha256` files there, and bring the `.sig` files back:
 
 ```sh
-for archive in flint-0.1157.77171-linux-x86_64 flint-0.1157.77171-relink-linux-x86_64; do
+for archive in flint-0.1162.75832-linux-x86_64 flint-0.1162.75832-relink-linux-x86_64; do
   openssl pkeyutl -sign -inkey flint-release.key -rawin -in $archive.tar.zst.sha256 -out $archive.tar.zst.sig
 done
 ```
@@ -84,7 +84,7 @@ No script of flint reads the key. Publish the public key by another way than the
 ### Verify
 
 ```sh
-FLINT_PUBLIC_KEY=flint-release.pem scripts/verify.sh dist/flint-0.1157.77171-linux-x86_64.tar.zst
+FLINT_PUBLIC_KEY=flint-release.pem scripts/verify.sh dist/flint-0.1162.75832-linux-x86_64.tar.zst
 ```
 
 `verify.sh` runs nothing of the archive. It checks the signature, the digest, every file against the manifest, and the sizes that the
@@ -93,7 +93,7 @@ specification allows. For an archive that you built and did not sign, give `--un
 Whoever is given the archive checks it so, with the public key that they got by another way:
 
 ```sh
-sha256sum --check flint-0.1157.77171-linux-x86_64.tar.zst.sha256
+sha256sum --check flint-0.1162.75832-linux-x86_64.tar.zst.sha256
 openssl pkeyutl -verify -pubin -inkey flint-release.pem -rawin \
-  -in flint-0.1157.77171-linux-x86_64.tar.zst.sha256 -sigfile flint-0.1157.77171-linux-x86_64.tar.zst.sig
+  -in flint-0.1162.75832-linux-x86_64.tar.zst.sha256 -sigfile flint-0.1162.75832-linux-x86_64.tar.zst.sig
 ```

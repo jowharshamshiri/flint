@@ -223,7 +223,7 @@ A page that navigates during click/evaluate follows the same Loading transition.
 ./flint run --config ./flint.json
 ```
 
-`--version` prints one line, `flint 0.1157.77171 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
+`--version` prints one line, `flint 0.1162.75832 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
 
 Config schema, with unknown fields rejected:
 
@@ -396,8 +396,8 @@ The repository must implement these project-owned scripts with exact interfaces 
 ./scripts/bootstrap.sh          # validate deps.lock, acquire pinned inputs, install the released compiler
 ./scripts/build.sh --release    # complete proved Bazel builds, native auxiliaries
 ./scripts/test.sh --all         # unit, contracts, integration, e2e, profiles, security, perf
-./scripts/package.sh           # create dist/flint-0.1157.77171-linux-x86_64.tar.zst and manifest
-./scripts/verify.sh dist/flint-0.1157.77171-linux-x86_64.tar.zst
+./scripts/package.sh           # create dist/flint-0.1162.75832-linux-x86_64.tar.zst and manifest
+./scripts/verify.sh dist/flint-0.1162.75832-linux-x86_64.tar.zst
 ```
 
 Bootstrap records compiler hash, upstream build/test output and compatibility probes. Build fails on unmet proofs or unpinned dependencies. Package includes statically built executables and resources, executable launcher, CA roots data, font licenses, protocol/config schemas, example client, SBOM, notices, release manifest and README. Build artifacts outside package include source/proofs, conformance reports, benchmark report and security evidence. Produce SHA-256 digest and detached maintainer signature; verification requires trusted public key distributed separately. Signing key never enters build job. Build deterministic package ordering, permissions and timestamps; demonstrate clean rebuild identity for package contents excluding external signature. Release archive unpacks to a single directory without root privileges.
@@ -460,7 +460,7 @@ Network and state, HTML and DOM, and JavaScript can proceed in parallel. No part
 | Artifact | Required contents and verification |
 |---|---|
 | Source repository | All implementation, Rattle and AnTT proof sources, minimal native adapters, immutable toolchain/deps, build scripts, sources or legally redistributable acquisition paths, no unfinished stubs; clean checkout builds |
-| `flint-0.1157.77171-linux-x86_64.tar.zst` | Ready-to-run runtime, helper binaries, fonts/CA data, schemas, README, example, notices and SBOM; verify integrity, size, host self-test and §10 end-to-end |
+| `flint-0.1162.75832-linux-x86_64.tar.zst` | Ready-to-run runtime, helper binaries, fonts/CA data, schemas, README, example, notices and SBOM; verify integrity, size, host self-test and §10 end-to-end |
 | Release integrity | SHA-256 manifest and signature, build and dependency hashes, reproducible file-content comparison |
 | Verification bundle | Case-level frozen Test262/WPT manifests, unit/integration/E2E/security/fuzz reports, per-case results, performance raw data and summaries, regression fixtures |
 | Proof and trust report | Proved build evidence, backend check evidence, functional invariant mapping, explicit trusted base and foreign boundaries, audit and remediation evidence |
