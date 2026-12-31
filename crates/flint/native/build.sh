@@ -61,7 +61,7 @@ need_tools() {
   done
   [ ${#missing[@]} = 0 ] || {
     list=$(printf '%s, ' "${missing[@]}")
-    fail "a build of the native programs needs what is not installed: ${list%, } (docs/native.md)"
+    fail "a build of the native programs needs what is not installed: ${list%, }. https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md#install names the packages"
   }
 }
 

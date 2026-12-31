@@ -29,13 +29,14 @@ refused() {
 }
 
 lacks="a build of the native programs needs what is not installed:"
+names="https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md#install names the packages"
 for tool in make cmake pkg-config patch perl xz awk find; do
   mv "$work/tools/$tool" "$work/kept"
-  refused "no_$tool" "$lacks $tool (docs/native.md)" "$toolchain" "${libraries[@]}"
+  refused "no_$tool" "$lacks $tool. $names" "$toolchain" "${libraries[@]}"
   mv "$work/kept" "$work/tools/$tool"
 done
 mv "$work/tools/make" "$work/make" && mv "$work/tools/cmake" "$work/cmake"
-refused no_two_tools "$lacks cmake, make (docs/native.md)" "$toolchain" "${libraries[@]}"
+refused no_two_tools "$lacks cmake, make. $names" "$toolchain" "${libraries[@]}"
 mv "$work/make" "$work/cmake" "$work/tools"
 
 # Debian's and Ubuntu's perl-base is a perl without most of its modules.
@@ -43,7 +44,7 @@ perl=$(realpath "$work/tools/perl")
 rm "$work/tools/perl"
 printf '#!%s\n[ "$1" != -MIPC::Cmd ] || exit 2\nexec %s "$@"\n' "$bash" "$perl" > "$work/tools/perl"
 chmod +x "$work/tools/perl"
-refused no_perl_module "$lacks perl's module IPC::Cmd (docs/native.md)" "$toolchain" "${libraries[@]}"
+refused no_perl_module "$lacks perl's module IPC::Cmd. $names" "$toolchain" "${libraries[@]}"
 ln -sf "$perl" "$work/tools/perl"
 
 refused no_toolchain "$work is not the pinned C toolchain's folder: it has no bin/x86_64-buildroot-linux-gnu-gcc" "$work" "${libraries[@]}"

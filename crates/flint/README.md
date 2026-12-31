@@ -1,14 +1,61 @@
 # flint
 
-A headless web browser engine for x86-64 Linux, which an application drives over standard input and output, one JSON object a line.
+A headless web browser engine for x86-64 Linux, written from scratch in Rattle: its own HTML parser, DOM, JavaScript engine, CSS, layout and paint. An
+application drives it over standard input and output, one JSON object a line. It loads only the origins that you allow.
+
+**flint is for evaluation.** It is built with Rattle, which its authors describe as a research release that has not been audited. Use it with sites that you
+control or are authorized to use, not for browsing the open web.
+
+## Install it
+
+On Ubuntu 23.10 and later, for the whole computer, since Ubuntu lets only a program installed so isolate its pages:
+
+```sh
+sudo rack install --system --allow-user-namespaces flint
+```
+
+On any other Linux, for you alone:
 
 ```sh
 rack install flint
+```
+
+Then see that it runs:
+
+```sh
 flint --self-test
 ```
 
-[The operator guide](https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md) says what the computer needs, and how to let flint
-isolate its pages.
+## What it needs
+
+- An x86-64 processor with AVX2, and Linux 6.8 or later.
+- [rack](https://rattlerack.com/install) 0.458 or later.
+- For the build, about ten minutes on 4 processors, 11 GiB of free memory, 5 GB of disk and 1.6 GB of downloads, beside rack's own toolchain.
+- 512 MiB of memory for each session.
+
+Its build uses some tools, and names those that are missing. On Ubuntu 24.04 this installs them:
+
+```sh
+sudo apt-get install --no-install-recommends curl make cmake pkg-config patch perl xz-utils
+```
+
+[The operator guide](https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md) has the rest: isolation on other hosts, certificates, limits, updates and removal.
+
+## A first use
+
+```sh
+echo '{"version": 1, "allowOrigins": ["https://example.com"]}' > flint.json
+flint run --config flint.json << 'END'
+{"id": "1", "method": "navigate", "params": {"url": "https://example.com/"}}
+{"id": "2", "method": "evaluate", "params": {"source": "() => document.title"}}
+{"id": "3", "method": "close", "params": {}}
+END
+```
+
+flint says that it is ready, and answers each request with a line. The second answer is `{"id":"2","ok":true,"result":{"value":"Example Domain"}}`.
+
+[The example](https://github.com/jowharshamshiri/flint/blob/main/examples/greeting.py) fills in a form and takes a picture, from Python.
+[The API reference](https://github.com/jowharshamshiri/flint/blob/main/docs/api-reference.md) has every method, error and limit.
 
 ## What is in it
 
