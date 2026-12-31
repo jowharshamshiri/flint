@@ -43,12 +43,12 @@ KERNEL=both scripts/recheck.sh crates/flint/src/bin/flint_supervisor crates/flin
 
 It needs the installed toolchain, takes antt from the toolchain's own Bazel build, builds `antt-core` with Cargo the
 first time, and writes under `FLINT_CACHE/recheck`: each program's executable, its log, the recheck's
-work, and a copy of Rattle's sources with flint's claims in it, since a recheck reads them there. With `--from BIN` it reads the proofs of another build of the same sources, and proves nothing itself.
+work, and a copy of Rattle's sources with flint's claims in it, since a recheck reads them there.
 
 A program's claim for the recheck is `tests/recheck/NAME.antt`, the same as its `Guarantee.antt`; `NAME.same` names the proof of
 it, and `NAME.crates` the crates whose specs the claim cites. The claims of the supervisor and the worker are small: no undefined behaviour, no
 panic, and no system call but those that they name. A library has no verdict of its own: what the two programs use of it is in theirs. `toolchain/rattle/rattle/bootstrap/recheck/README.md`
 says what a recheck shows and what it still trusts.
 
-A recheck reads the proofs that AnTT writes at each step, and rack keeps only the results of its own. So `scripts/recheck.sh` has flint's
-Bazel prove each program for it, from the same sources and with the same Rattle, whatever rack has proved before.
+A recheck reads the proofs that AnTT writes at each step, and rack keeps only the results. So `scripts/recheck.sh` has rack prove each program
+from nothing for it, with `rack verify --proof-files`, whatever rack has proved before.
