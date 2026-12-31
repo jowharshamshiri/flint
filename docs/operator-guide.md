@@ -34,9 +34,10 @@ flint --self-test
 
 On Ubuntu 23.10 and later, install it for the whole computer instead, [with leave to isolate its pages](#ubuntu).
 
-- **What a build takes.** By estimate a quarter of an hour on 4 processors and 14 GiB of free memory: rack takes the results of the proofs that its registry checked and
-  published with flint, and checks the rest here. It downloads 200 MB beside rack's own toolchain and cans. If a tool, the processor or the kernel is not enough, it
-  stops and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
+- **What a build takes.** About ten minutes on 4 processors, 11 GiB of free memory and 2.5 GB of disk. That was measured with every proof result at hand: rack takes the
+  results of the proofs that its registry checked and published with flint, and would check here what has none. It downloads 700 MB, 200 MB of it for the programs
+  in C, beside rack's own toolchain of 0.9 GB. The results of flint's own proofs come on top, by estimate 600 MB. If a tool, the processor or the kernel is not
+  enough, it stops and names what is missing. It refuses a download whose SHA-256 is not the one in the source.
 - **The self-test** uses no network and exits with 0 if flint runs and can isolate its processes here. If the processor or the kernel is not one that flint
   runs on, it says which, and so does every other start of flint.
 - **Where it is.** rack keeps all of flint in one folder, and puts the command `flint` on your `PATH`. `rack install --list` says whether a file of it
