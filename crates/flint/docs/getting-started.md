@@ -92,7 +92,8 @@ Run it:
 python3 picture.py
 ```
 
-It prints `example.png, 1280 x 720`. Open the picture: it is the page as flint draws it.
+It prints `example.png, 1280 x 720`. Open the picture: it is the page as flint draws it. Notice the rows of empty boxes among its
+languages: flint draws with fonts of its own, which have no Arabic and no Chinese letters. The text is there all the same, and `evaluate` reads it.
 
 ## Fill in a form
 
