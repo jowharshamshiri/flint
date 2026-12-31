@@ -150,5 +150,6 @@ To remove flint, with its command and all its files:
 rack uninstall flint                  # or: sudo rack uninstall --system flint
 ```
 
-flint itself keeps nothing on disk. What its build downloaded stays in `~/.cache/rattle-fetch`, 200 MB of archives and 490 MB unpacked, so that the next build
-need not download it again. Delete that folder whenever you like.
+flint itself keeps nothing on disk. What its build downloaded, 200 MB of archives and 490 MB unpacked, stays with what rack keeps of that build, so that the
+next one need not download it again, and `rack uninstall` leaves it there. `rack cache list` shows it with its project's path, and
+`rack cache prune --project PATH` removes it.

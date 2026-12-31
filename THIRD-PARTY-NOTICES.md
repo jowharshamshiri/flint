@@ -265,6 +265,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `hatch` | can | Apache-2.0 |
 | `strike` | can | Apache-2.0, with tables made from Unicode's data files (Unicode-3.0) and tests made from Test262 (BSD-3-Clause) |
 | `forage` | can | Apache-2.0 |
+| `fetch` | can | Apache-2.0 |
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
