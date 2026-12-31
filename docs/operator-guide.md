@@ -51,7 +51,7 @@ git clone --branch v0.1157.77171 https://github.com/jowharshamshiri/flint.git
 rack install --path flint/crates/flint
 ```
 
-This takes about two hours and 22 GiB of free memory, by estimate, since nothing of flint is taken on trust: every
+This takes about an hour on 4 processors and 20 GiB of free memory, by estimate, since nothing of flint is taken on trust: every
 proof of it and of its libraries is checked on your computer.
 
 ## Let flint isolate its pages

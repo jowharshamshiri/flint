@@ -93,22 +93,21 @@ too, takes the results that rack kept of them. The two differ much, and were mea
 - **Kept results**: a whole run of the script in a new checkout, on 4 processors, with `FLINT_MEMORY_MB=20000`, the files of `deps.lock` and
   rack's kept proof results there already. It is of commit 9878ed90 (2026-12-29), where flint's Bazel proved the probes, and not rack, and where
   rack was run for each crate by itself, and not once for all.
-- **From nothing**: `rack build --all`, which the script runs, of commit 7f8c31f1 (2026-12-29) on 2 processors, with rack's memory limited to 28 GiB. rack had
-  no kept result, and took those of the cans that its registry publishes. The rest of a run from nothing has not been measured, nor a build on more
-  processors, which may take more memory at once.
+- **From nothing**: each crate and program built by itself with `rack build`, one after another on 4 processors, of commit ce833135 (2026-12-31), with the memory of
+  the large ones limited to 26 GiB. rack had no kept result of flint's, and took those of the cans that its registry publishes. The rest of a run from nothing
+  has not been measured, nor `rack build --all`, which builds the small crates together, nor a build on more processors, which may take more memory at once.
 
 | Need | Kept results | From nothing |
 |---|---|---|
-| Wall time | 76 min (4,584 s): the toolchain's checks 401 s, the crates and the two programs 3,517 s, the probes 624 s, all else 42 s | the crates, the two programs and the probes 128 min (7,658 s); the probes' tests 17 s |
+| Wall time | 76 min (4,584 s): the toolchain's checks 401 s, the crates and the two programs 3,517 s, the probes 624 s, all else 42 s | the crates and the two programs 41 min (2,422 s), and the native programs 3 min; the probes with their tests 4 min |
 | Peak memory of flint's Bazel, its processes' own (anon) | 9.4 GiB, in the probes, which proved the library; 9.2 GiB in the toolchain's checks | not measured |
-| Peak memory of rack's builds | 18.6 GiB (`crates/flint/src/bin/flint_worker`); 13.2 GiB (`crates/webapi`) | 21.9 GiB (`crates/webapi`); [each build](rack.md#the-large-crates) |
+| Peak memory of rack's builds | 18.6 GiB (`crates/flint/src/bin/flint_worker`); 13.2 GiB (`crates/webapi`) | 18.1 GiB (`crates/webapi`); [each build](rack.md#the-large-crates) |
 | Disk, `FLINT_CACHE` | 22 GB: Bazel's output bases for Rattle and flint 20 GB, the files of `deps.lock` 2.6 GB | |
 | Disk, rack's own folders | 12 GB: its toolchain 3.7 GB, the kept proof results 6.1 GB, its archives and what it prepares 2.1 GB. `rack check` keeps up to 10 GiB more | |
 
-The memory of rack's builds has their scratch in it, which rack keeps in memory: 12.6 GiB of `crates/webapi`'s 21.9. `rack test --all`, which
-`scripts/test.sh` runs, takes more: 26.0 GiB for `crates/webapi`, and 143 min (8,551 s) from nothing.
+The memory of rack's builds has their scratch in it, which rack keeps in memory: 6.9 GiB of `crates/webapi`'s 18.1. `rack test --all`, which
+`scripts/test.sh` runs, proves the same and runs the crates' tests, which take about two minutes together. Its memory for `crates/webapi` has not been measured.
 
-So 16 GiB are not enough to prove flint's crates. Give the run 28 GiB at the least, and more if the machine has it: 28 GiB held every one of these builds
-and tests, but the largest left 2 GiB of it.
+So 16 GiB are not enough to prove flint's crates. Give the run 28 GiB, which leaves room for what has not been measured.
 
 They are not enough for upstream's recheck of the compiler itself (33 GB, `toolchain/rattle/rattle/bootstrap/recheck`).

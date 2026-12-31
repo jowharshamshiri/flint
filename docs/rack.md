@@ -35,21 +35,24 @@ After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, an
   together do not fit there;
 - with 4 threads for its theorem in place of 12, and no other theorem beside it: with 12 it runs out of memory.
 
-So `rack build --all` proves the other crates in its first build, and then the large ones, one build after another. From no kept result, on 2 processors, with
-`crates/js/compiler` in the first build, and `crates/paint` and `crates/font` together in one:
+So `rack build --all` proves the other crates in its first build, and then the large ones, one build after another. What each large one takes, built by
+itself on 4 processors, with the results of the crates that it uses taken:
 
 | Build | Time | Memory, with the scratch | Scratch |
 |---|---|---|---|
-| The crates that use no large one, and the probes | 24 min | 9.9 GiB | 7.2 GiB |
-| `crates/js` | 16 min | 13.9 GiB | 6.9 GiB |
-| `crates/css` | 11 min | 12.2 GiB | 6.7 GiB |
-| `crates/layout` | 17 min | 13.5 GiB | 7.3 GiB |
-| `crates/paint` and `crates/font` | 13 min | 16.7 GiB | 7.0 GiB |
-| `crates/webapi` | 35 min | 21.9 GiB | 12.6 GiB |
-| `crates/flint/src/bin/flint_worker` | 11 min | 16.1 GiB | 8.0 GiB |
+| `crates/font` | 1.5 min | 9.4 GiB | 2.5 GiB |
+| `crates/paint` | 2 min | 7.1 GiB | 2.9 GiB |
+| `crates/js/compiler` | 2 min | 7.0 GiB | 1.2 GiB |
+| `crates/layout` | 4 min | 9.7 GiB | 3.0 GiB |
+| `crates/css` | 5 min | 8.7 GiB | 2.7 GiB |
+| `crates/js` | 7 min | 9.7 GiB | 2.7 GiB |
+| `crates/webapi` | 10 min | 18.1 GiB | 6.9 GiB |
+| `crates/flint/src/bin/flint_supervisor` | 1 min | 4.1 GiB | 1.4 GiB |
+| `crates/flint/src/bin/flint_worker` | 1.5 min | 10.3 GiB | 5.1 GiB |
 
-`rack test --all` takes the most for `crates/webapi` too, whose tests are proved with it: 26.0 GiB of memory, 13.7 GiB of it scratch. When a build fills its
-scratch, rack says so, and names the crate that takes the most. A crate that alone takes too much has to be split, or its tests.
+Each of the others takes under a minute and at most 5.6 GiB. `rack test` after such a build takes about the same memory, at most 11.0 GiB, for `crates/js`; what it
+takes for `crates/webapi` has not been measured. When a build fills its scratch, rack says so, and names the crate that takes the most. A crate that alone
+takes too much has to be split, or its tests.
 
 `rack verify` makes the same builds. It takes no published result, so it proves the cans that they use too, and needs more than the table says; how much has
 not been measured. With `--proof-files DIR` it leaves in DIR what AnTT checked at each step, for a recheck ([probes.md](probes.md#recheck-a-program)). It then
