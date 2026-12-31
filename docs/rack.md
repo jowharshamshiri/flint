@@ -28,14 +28,15 @@ After a change to a `rack.toml` or to `rack-workspace.toml`, run `rack lock`, an
 
 ## The large crates
 
-`crates/css`, `crates/layout`, `crates/js`, `crates/webapi` and `crates/flint` have `large = true` in their `rack.toml`. It changes nothing of what is proved, but
-rack then proves the crate
+`crates/css`, `crates/layout`, `crates/font`, `crates/paint`, `crates/js/compiler`, `crates/js`, `crates/webapi` and `crates/flint` have `large = true` in their
+`rack.toml`. It changes nothing of what is proved, but rack then proves the crate
 
 - in a build of its own, after the crates that it uses, whose results it takes. rack gives a build at most 16 GiB of scratch, and all crates
   together do not fit there;
 - with 4 threads for its theorem in place of 12, and no other theorem beside it: with 12 it runs out of memory.
 
-So `rack build --all` makes seven builds, one after another. From no kept result, on 2 processors:
+So `rack build --all` proves the other crates in its first build, and then the large ones, one build after another. From no kept result, on 2 processors, with
+`crates/js/compiler` in the first build, and `crates/paint` and `crates/font` together in one:
 
 | Build | Time | Memory, with the scratch | Scratch |
 |---|---|---|---|
