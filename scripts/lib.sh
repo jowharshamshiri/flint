@@ -28,9 +28,8 @@ need() {
   done
 }
 
-# The oldest released rack that leaves the proof files of a program with large members (docs/rack.md), which scripts/recheck.sh reads: it
-# proves each such member in a build of its own then too, since one build of them all does not fit rack's scratch.
-RACK=0.409
+# The oldest released rack that takes a package of several programs, as crates/flint is, with licences joined by AND (docs/rack.md).
+RACK=0.439
 
 # need_rack: fails if rack is not installed, or is older than RACK.
 need_rack() {

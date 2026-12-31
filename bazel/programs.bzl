@@ -48,6 +48,7 @@ rattle_binary(
     deps = [
         "@rattle//library/std",
 {}    ],
+    const_eval = True,
     o3 = True,
 )
 """.format(rctx.name.rpartition("+")[2], "".join(['        "@{0}//:{0}",\n'.format(name) for name in rctx.attr.deps])))

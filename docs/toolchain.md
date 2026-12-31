@@ -5,7 +5,7 @@ flint's Rattle toolchain is the fork github.com/rattlerack/rattle, pinned as the
 changes on top. A capability that Rattle lacks is added there, never worked around in flint or by switching language.
 
 flint's crates are proved with the Rattle toolchain that their `rack.toml` names, which rack installs ([rack.md](rack.md)). flint's
-Bazel builds the programs of `tests/`, and the proofs of a recheck ([probes.md](probes.md)), with the submodule. flint pins the commit that this toolchain is made of, so both have the same compiler, logic and library.
+Bazel builds the programs of `tests/` with the submodule, whose AnTT also checks the proofs of a recheck ([probes.md](probes.md)). flint pins the commit that this toolchain is made of, so both have the same compiler, logic and library.
 
 ## Rules
 
@@ -65,5 +65,5 @@ that its proofs rest on:
 | cbfef62fc | Total code reads either clock: `std::os::linux::read_clock` (generated beside `clock_gettime`), `Reading::now` total and giving `None` on a refused call, `Instant::checked_now` and `SystemTime::checked_now`; `tests/programs/clocks` reads both from `#![total]` code |
 | 467f091b9 | Total claims assume that every call Linux answers at once returns (`answers_at_once`, `prompt_calls_return`; the logic's `PromptCallsReturn`, proved for every executable's outside and given to every crate's proof beside `ReportsAreFree`): a read of the real or the monotonic clock, `getrandom` with `GRND_NONBLOCK`, `poll` with a timeout of at least 0 and below 2 ^ 31 ms, and `preadv2` or `pwritev2` with `RWF_NOWAIT`. Total code makes them by `std::os::linux::read_random` and `wait_ready`, `std::io::read_ready` and `write_ready`, and `std::random::fill_ready`; `tests/programs/at_once` makes each from `#![total]` code |
 
-The others take a prebuilt AnTT and kept proof results into the Bazel rules, run build scripts, start programs by the crate `process`, build Rattle for macOS, and make the fork's releases. flint uses no build script and not the crate `process`. The backend
+The others take a prebuilt AnTT and kept proof results into the Bazel rules, run build scripts, start programs by the crate `process`, build Rattle for macOS, and make the fork's releases. flint has one build script, `crates/flint/build.rt`, and uses the crate `process` in that alone. The backend
 recheck is upstream's, which reads claims from Rattle's own tree: `scripts/recheck.sh` runs it in a copy that has flint's.

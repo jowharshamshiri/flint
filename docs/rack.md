@@ -51,7 +51,8 @@ So `rack build --all` makes seven builds, one after another. From no kept result
 scratch, rack says so, and names the crate that takes the most. A crate that alone takes too much has to be split, or its tests.
 
 `rack verify` makes the same builds. It takes no published result, so it proves the cans that they use too, and needs more than the table says; how much has
-not been measured. With `--proof-files` it makes one build of all that it proves, so there a crate has to fit together with those below it.
+not been measured. With `--proof-files DIR` it leaves in DIR what AnTT checked at each step, for a recheck ([probes.md](probes.md#recheck-a-program)). It then
+makes one build more, the first, which proves Rattle's logic and library and has 22 GiB of scratch.
 
 ## Add a crate
 
@@ -59,11 +60,12 @@ What it uses is Rattle's library, a published can or another member. For the cra
 
 1. Write `crates/FOLDER/rack.toml`, as `crates/wire` has it, with what only its tests use under `[test-dependencies]`, and a README. All of
    RattleRack has one list of names, so the name of a library that only flint uses begins with `flint_`; a library of general use has a
-   plain name that the registry does not have yet. For a library run `scripts/crate-notices.sh` too, which writes its `LICENSE`, and a
-   `NOTICE` if `THIRD-PARTY-NOTICES.md` lists files of it.
+   plain name that the registry does not have yet. Then run `scripts/crate-notices.sh`, which
+   writes its `LICENSE`; if `THIRD-PARTY-NOTICES.md` lists files of it, also a `NOTICE`, a `LICENSE-ID` for each further licence, and
+   `license` in its `rack.toml`, which names them all.
 2. Add the folder to `rack-workspace.toml` and to the ignored folders of `REPO.bazel`, and run `rack lock`. For a can that is new in
    `rack.lock`, see [cans.md](cans.md).
-3. In `MODULE.bazel`, name the crate beside the others:
+3. If a `BUILD.bazel` of `tests/` uses the crate, by itself or through another, name it in `MODULE.bazel` beside the others:
 
    ```python
    bazel_dep(name = "can.NAME", repo_name = "NAME")
@@ -73,7 +75,7 @@ What it uses is Rattle's library, a published can or another member. For the cra
    )
    ```
 
-   A `BUILD.bazel` of `tests/` then names it `@NAME//:NAME`, and so do its rows in [trust-register.md](trust-register.md), as `@NAME`.
+   A `BUILD.bazel` then names it `@NAME//:NAME`, and so do its rows in [trust-register.md](trust-register.md), as `@NAME`.
 4. Run `rack test` and `rack verify` in its folder, then `tests/deps/members_test.sh`, and build what uses the crate.
 
 `tests/deps/members_test.sh` holds the lists to one another. It also refuses a use of the crates below `crates/js` by any but

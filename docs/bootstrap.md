@@ -10,7 +10,7 @@ once per checkout; every later build uses that compiler.
 ## Before you start
 
 You need x86-64 Linux with AVX2, Bash 4.4 or later, GNU coreutils 8.31 or later, Git 2.42 or later, gcc, curl, jq,
-[rack](https://rattlerack.com/install) 0.409 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
+[rack](https://rattlerack.com/install) 0.439 or later, which builds the crates of `rack-workspace.toml` ([rack.md](rack.md)),
 and [QuickRust](https://github.com/machinefabric/quickrust) (`qrust`), which installs the Rust toolchain that AnTT names, for the recheck's `antt-core`. The
 script checks each of these and says which one is missing. The host's gcc builds only the C parts of AnTT's crates:
 flint's native programs (the launcher, the network and codec helpers and their libraries, the probe launcher and the
