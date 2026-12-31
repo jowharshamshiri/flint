@@ -4,6 +4,21 @@ What JavaScript's BigInt type adds to the integers of the can mathcan, and the e
 text that Number's methods need. It is a leaf crate: it never calls user code. The engine calls mathcan's `BigInt` itself
 for arithmetic, bitwise operators, comparison and text.
 
+```sh
+rack add js_bigint
+```
+
+Doubles go in as their bits. A radix has to be from 2 to 36, which the proof of the program that calls must show:
+
+```rattle
+/// JavaScript's `x.toString(2)`: 0.5 gives `0.1`.
+fn in_binary(x: f64) -> Option<Vec<u8>> {
+    js_bigint::number_to_string(x.to_bits(), 2).ok()
+}
+```
+
+It was written for the JavaScript engine of [flint](https://github.com/jowharshamshiri/flint), a headless web browser engine, and any other program can use it.
+
 ## Contract
 
 Doubles go in and out as their IEEE 754 binary64 bit pattern (`u64`). Text is ASCII bytes, which the engine widens to
@@ -31,9 +46,10 @@ integers and in any radix; and the fixed and exponential forms by exact integer 
 ## Proof and tests
 
 The crate is `#![total]` and builds
-[proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the conversions at their edges (2^53, the largest
+[proved](https://github.com/jowharshamshiri/flint/blob/main/docs/trust-register.md#what-proved-means). `#[test]` functions check the conversions at their edges (2^53, the largest
 and smallest doubles, halfway cases, the size limit), and the formatting of values whose shortest form and exact form
 differ, in radix 10 and others.
 
-Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
-([docs/rack.md](../../../docs/rack.md)).
+## Licence
+
+Apache-2.0.

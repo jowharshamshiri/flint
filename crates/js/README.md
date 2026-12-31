@@ -1,8 +1,27 @@
 # flint_js
 
-The JavaScript engine's main crate: values, the heap and its collector, environments, the bytecode interpreter,
-modules, and the built-in library (docs/specification.md §9 F05, D04). It runs the units that `flint_js_compiler` makes,
-within the limits of §11 (docs/interfaces.md, Limits).
+flint's JavaScript engine: ECMAScript 2026 by a bytecode interpreter, with its values, its heap and collector, its modules and its built-in
+library, within limits of steps, depth and memory that its program sets.
+
+It is a part of [flint](https://github.com/jowharshamshiri/flint), a headless web browser engine, made for that program alone: its interface can change with every
+version of flint.
+
+```sh
+rack add flint_js
+```
+
+A program gives the engine a clock and its own functions by the trait `Host`, and makes an agent with `Agent::new(host)`:
+
+```rattle
+use flint_js::agent::{Agent, Completion, Host};
+use flint_js::value::Value;
+
+/// Runs a script, and gives the value of its last statement.
+fn run<H: Host>(agent: &mut Agent<H>, source: &[u8]) -> Completion<Value> {
+    let unit = agent.parse_script(source)?;
+    agent.evaluate_script(unit)
+}
+```
 
 ## Layout
 
@@ -48,7 +67,7 @@ The engine has no host function of its own. A program that runs it implements `H
 `call`, which runs the functions it makes with `Builtin::Host(id)` and `Builtin::HostConstructor(id)`, `trace`,
 which gives the collector the values it keeps, and `may_compile`, which says whether eval and Function may compile a
 string (HostEnsureCanCompileStrings). Its objects are `Kind::Platform`, a class and a handle, which
-`platform_object` reads. Test262's `print` and `$262` are its runner's (`tests/test262/src/host262.rt`); the unit
+`platform_object` reads. Test262's `print` and `$262` are its runner's (`tests/test262/src/host262.rt` of flint's repository); the unit
 tests' helpers are `src/testing.rt`'s.
 
 A builtin runs in its own realm: `call` and `construct` make the builtin's realm current while it runs, so
@@ -58,10 +77,10 @@ new.target's realm (`prototype_from_constructor`, GetFunctionRealm).
 ### Rules every builtin keeps
 
 - **The spec's steps, in order.** Each function follows ECMA-262 2026's algorithm step by step (the pinned text is
-  deps.lock's `ecma262-2026`), in the order of its observable operations: Test262 checks the order of property
+  `ecma262-2026` in the `deps.lock` of flint's repository), in the order of its observable operations: Test262 checks the order of property
   reads and calls.
-- **Fuel.** A loop over user-sized input charges a step per round (`self.charge(1)?`), as docs/interfaces.md
-  defines the step; work on text pays a step for each 64 code units it scans or writes (`charge_text`; `text`
+- **Fuel.** A loop over user-sized input charges a step per round (`self.charge(1)?`), as [flint's interfaces](https://github.com/jowharshamshiri/flint/blob/main/docs/interfaces.md)
+  define the step; work on text pays a step for each 64 code units it scans or writes (`charge_text`; `text`
   charges a new string's length, `check_length` refuses to build one the fuel left cannot pay for).
 - **Reachability.** The collector runs at safepoints inside any call into user code. A builtin's function, `this`
   and arguments are rooted for its call; anything else a builtin holds in a Rust local across a call that can run
@@ -84,9 +103,11 @@ of the functions it calls with the same budget. `rack check` names the records t
 
 ## Tests
 
-`rack test` runs the crate's tests: `module_tests`, `safety_tests` (docs/specification.md §15 T02 and
+`rack test` runs the crate's tests: `module_tests`, `safety_tests` (flint's specification, T02 and
 T08), `builtins_tests`, one test or more per family, `builtins_string_tests` for String and RegExp, and
 `builtins_array_tests` for Array, ArrayBuffer, the typed arrays and DataView, each checking results through scripts
 run by `testing::value`.
 
-rack builds, tests and verifies it ([docs/rack.md](../../docs/rack.md)).
+## Licence
+
+Apache-2.0.

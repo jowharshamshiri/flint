@@ -4,6 +4,22 @@ The time arithmetic, formats and parsing of the JavaScript engine's Date builtin
 leaf crate: it never calls user code. The engine's local time zone is UTC: LocalTZA is 0 and there is no daylight
 saving time, so local time and UTC time are the same values.
 
+```sh
+rack add js_date
+```
+
+Text is UTF-16, as JavaScript has it:
+
+```rattle
+/// What `new Date(text).toISOString()` gives; none where it throws.
+fn iso(text: &str) -> Option<Vec<u16>> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    js_date::to_iso_string(js_date::time_value(js_date::parse(&units)))
+}
+```
+
+It was written for the JavaScript engine of [flint](https://github.com/jowharshamshiri/flint), a headless web browser engine, and any other program can use it.
+
 ## Contract
 
 Numbers go in and out as their IEEE 754 binary64 bit pattern (`u64`), because the clauses apply
@@ -33,11 +49,12 @@ the arithmetic and text. Strings are UTF-16 code units (`Vec<u16>`).
 ## Proof and tests
 
 The crate is `#![total]` and builds
-[proved](../../../docs/trust-register.md#what-proved-means). `#[test]` functions check the arithmetic at the edges (the time value
+[proved](https://github.com/jowharshamshiri/flint/blob/main/docs/trust-register.md#what-proved-means). `#[test]` functions check the arithmetic at the edges (the time value
 range's ends, the ends of the `i64`s, leap years and centuries, negative years and year 0, months out of range such
 as 12, 13, 144, -1 and ±2^64, fractional and infinite arguments, Test262's evaluation-order cases), each format
 against the examples of the clauses and of Test262, and parsing of every accepted form, of each produced form, and
 of rejected ones; each was shown to fail on a bug planted in the code it covers.
 
-Only `crates/js` and the fuzz targets use it, which `tests/deps/members_test.sh` checks. rack builds, tests and verifies it
-([docs/rack.md](../../../docs/rack.md)).
+## Licence
+
+Apache-2.0 AND BSD-3-Clause; NOTICE says what is from elsewhere.
