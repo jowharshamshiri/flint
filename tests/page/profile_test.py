@@ -1,4 +1,4 @@
-"""What the profile leaves out, through `flint run` (docs/supported-profile.md; docs/specification.md F02, F05).
+"""What the profile leaves out, through `flint run` (crates/flint/docs/supported-profile.md; docs/specification.md F02, F05).
 
     profile_test.py FLINT CA CERTIFICATE KEY [PART...]
 

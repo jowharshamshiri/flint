@@ -1,6 +1,6 @@
 # Making a release
 
-A release is a commit of flint with a tag: its version. `rack install` builds flint from it on each user's computer ([operator-guide.md](operator-guide.md#install)).
+A release is a commit of flint with a tag: its version. `rack install` builds flint from it on each user's computer ([operator-guide.md](../crates/flint/docs/operator-guide.md#install)).
 
 For a computer that has no compiler and no package manager, a release can be made into an archive to unpack as well: [the archive](#the-archive).
 

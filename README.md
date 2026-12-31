@@ -33,7 +33,7 @@ flint --self-test
 ```
 
 Flint isolates each page by user namespaces, and Ubuntu lets only a program use them that is installed for the whole computer with leave for it.
-[The operator guide](docs/operator-guide.md#install) says what the computer needs.
+[The operator guide](crates/flint/docs/operator-guide.md#install) says what the computer needs.
 
 ## Build it for development
 
@@ -72,9 +72,10 @@ It prints `success: Hello, Ada, in result.png of 1280 x 720`, and leaves the pic
 | Document | What it holds |
 |---|---|
 | [docs/specification.md](docs/specification.md) | What Flint is to be: features, protocol, limits, security and acceptance |
-| [docs/api-reference.md](docs/api-reference.md) | Every command, method, error and limit, for an application that drives Flint |
-| [docs/operator-guide.md](docs/operator-guide.md) | Installing Flint, isolation, origins, certificates, recovery, updates |
-| [docs/supported-profile.md](docs/supported-profile.md) | What pages may use |
+| [crates/flint/docs/getting-started.md](crates/flint/docs/getting-started.md) | A tutorial: read a page, take its picture, fill in a form |
+| [crates/flint/docs/api-reference.md](crates/flint/docs/api-reference.md) | Every command, method, error and limit, for an application that drives Flint |
+| [crates/flint/docs/operator-guide.md](crates/flint/docs/operator-guide.md) | Installing Flint, isolation, origins, certificates, recovery, updates |
+| [crates/flint/docs/supported-profile.md](crates/flint/docs/supported-profile.md) | What pages may use |
 | [docs/interfaces.md](docs/interfaces.md) | The processes, their protocols and the crates' interfaces |
 | [docs/trust-register.md](docs/trust-register.md) | What the proofs cover, and what they trust |
 | [docs/conformance.md](docs/conformance.md) | The web-platform-tests and Test262 cases in Flint's profile |

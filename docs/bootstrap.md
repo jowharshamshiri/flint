@@ -1,6 +1,6 @@
 # Setting up the toolchain
 
-This page is for working on flint. To use it, [install it with rack](operator-guide.md#install), which needs none of this.
+This page is for working on flint. To use it, [install it with rack](../crates/flint/docs/operator-guide.md#install), which needs none of this.
 
 flint is built with its own Rattle toolchain, which `scripts/bootstrap.sh` sets up in a checkout
 (docs/specification.md §13). Its compiler is the fork's release of the pinned commit, which the fork's GitHub

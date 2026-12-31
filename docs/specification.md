@@ -156,6 +156,7 @@ flint/
         codec/                 # image/font adapter, no browser semantics
         build.sh               # builds the native programs
       resources/               # the runtime's data: fonts with their licenses, CA bundle
+      docs/                    # for its users: getting started, operator guide, API reference, supported profile
       build.rt                 # has the native programs built, and leaves them and the data for rack install
   schemas/                     # wire-v1.json, ipc-v1.json, snapshot-v1.json
   tests/
@@ -163,7 +164,7 @@ flint/
     profiles/                  # immutable WPT + Test262 case manifests
     fixtures/                  # controlled applications, pixels, TLS fixtures
   examples/                    # Python script using only stdlib
-  docs/                        # API reference, operator guide, supported profile, proof and trust register
+  docs/                        # for work on flint: specification, interfaces, proof and trust register
   scripts/                     # bootstrap, build, test, packaging, verify
   dist/                        # CI-produced archive and signatures
 ```

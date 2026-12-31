@@ -6,6 +6,13 @@ application drives it over standard input and output, one JSON object a line. It
 **flint is for evaluation.** It is built with Rattle, which its authors describe as a research release that has not been audited. Use it with sites that you
 control or are authorized to use, not for browsing the open web.
 
+## Documentation
+
+- [Getting started](https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/getting-started.md): read a page, take its picture, fill in a form
+- [Operator guide](https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/operator-guide.md): install flint, decide what it may reach, keep it running
+- [API reference](https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/api-reference.md): every request, error and limit
+- [Supported profile](https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/supported-profile.md): what pages may use
+
 ## Install it
 
 On Ubuntu 23.10 and later, for the whole computer, since Ubuntu lets only a program installed so isolate its pages:
@@ -39,7 +46,7 @@ Its build uses some tools, and names those that are missing. On Ubuntu 24.04 thi
 sudo apt-get install --no-install-recommends curl make cmake pkg-config patch perl xz-utils
 ```
 
-[The operator guide](https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md) has the rest: isolation on other hosts, certificates, limits, updates and removal.
+[The operator guide](https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/operator-guide.md) has the rest: isolation on other hosts, certificates, limits, updates and removal.
 
 ## A first use
 
@@ -55,7 +62,6 @@ END
 flint says that it is ready, and answers each request with a line. The second answer is `{"id":"2","ok":true,"result":{"value":"Example Domain"}}`.
 
 [The example](https://github.com/jowharshamshiri/flint/blob/main/examples/greeting.py) fills in a form and takes a picture, from Python.
-[The API reference](https://github.com/jowharshamshiri/flint/blob/main/docs/api-reference.md) has every method, error and limit.
 
 ## What is in it
 

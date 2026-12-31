@@ -12,7 +12,7 @@ need git
 need_rack
 cd "$FLINT_ROOT"
 before=$(release_version)
-mapfile -t files < <(git grep -lwE -e "v?${before//./\\.}" -- bazel/release.bzl schemas docs crates/flint/rack.toml crates/flint/src/bin/flint_{supervisor,worker}/release.rt)
+mapfile -t files < <(git grep -lwE -e "v?${before//./\\.}" -- bazel/release.bzl schemas docs crates/flint/docs crates/flint/rack.toml crates/flint/src/bin/flint_{supervisor,worker}/release.rt)
 for file in bazel/release.bzl schemas/wire-v1.json crates/flint/rack.toml crates/flint/src/bin/flint_{supervisor,worker}/release.rt; do
   [[ " ${files[*]} " = *" $file "* ]] || fail "$file does not say $before, the version of bazel/release.bzl"
 done

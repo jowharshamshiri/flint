@@ -29,7 +29,7 @@ refused() {
 }
 
 lacks="a build of the native programs needs what is not installed:"
-names="https://github.com/jowharshamshiri/flint/blob/main/docs/operator-guide.md#install names the packages"
+names="https://github.com/jowharshamshiri/flint/blob/main/crates/flint/docs/operator-guide.md#install names the packages"
 for tool in make cmake pkg-config patch perl xz awk find; do
   mv "$work/tools/$tool" "$work/kept"
   refused "no_$tool" "$lacks $tool. $names" "$toolchain" "${libraries[@]}"

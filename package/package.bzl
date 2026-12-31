@@ -118,9 +118,10 @@ def flint_package(name, runtime, **kwargs):
         files = {
             "//:LICENSE": "",
             "//:THIRD-PARTY-NOTICES.md": "",
-            "//docs:api-reference.md": "docs",
-            "//docs:operator-guide.md": "docs",
-            "//docs:supported-profile.md": "docs",
+            "//crates/flint/docs:api-reference.md": "docs",
+            "//crates/flint/docs:getting-started.md": "docs",
+            "//crates/flint/docs:operator-guide.md": "docs",
+            "//crates/flint/docs:supported-profile.md": "docs",
             "//examples": "examples",
             "//licenses:texts": "licenses",
             "//package:README.md": "",

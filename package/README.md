@@ -41,6 +41,7 @@ Ubuntu 23.10 and later lets a program isolate its processes only if an AppArmor 
 
 | Document | What it is for |
 |---|---|
+| [docs/getting-started.md](docs/getting-started.md) | A tutorial. Its first step, the install, is for flint built from its source |
 | [docs/api-reference.md](docs/api-reference.md) | Every command, method, error and limit |
 | [docs/operator-guide.md](docs/operator-guide.md) | Isolation, origins, certificates, limits and recovery. What it says of installing is for flint built from its source |
 | [docs/supported-profile.md](docs/supported-profile.md) | What pages may use |
