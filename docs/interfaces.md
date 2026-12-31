@@ -225,9 +225,9 @@ the launcher cannot raise it. The deepest page that the limits allow, laid out f
 
 The launcher looks again after as long as it would take to fill the room that is left at 8 MiB a millisecond, and after 1 ms at the
 least. The 32 MiB up to 512 are for what is taken between two looks, and for what no look sees, such as pipes and page tables. They were
-measured on 2026-12-24 (12 processors, Linux 7.0.14) with `tests/children/greedy.c`, a worker that does nothing but touch new pages,
-which that host gives at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
-was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside 24 busy loops. On 2026-12-26, with the 3 GiB of address space, it was 476 MiB in one
+measured on 2026-12-24 with `tests/children/greedy.c`, a worker that does nothing but touch new pages,
+which the kernel gave it at 4.5 MiB a millisecond: the kernel's peak for all the session's memory (`memory.peak` of a cgroup of its own)
+was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside two busy loops for each processor. On 2026-12-26, with the 3 GiB of address space, it was 476 MiB in one
 run. The same worker built with `THIN` touches one page of every 2 MiB that it can map, each with a page table of its own, which no look sees: it was
 refused more at 3 GiB, and the kernel's peak was 15 MiB, 6 of them page tables. An idle session is looked at 17 times a second, for 0.15%
 of a processor. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more

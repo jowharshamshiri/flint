@@ -88,7 +88,7 @@ checkout.
 ## What a run takes
 
 §13 asks 12 cores, 32 GiB of memory and a 100 GB workspace. The first run on a machine proves flint's crates; a later one, in another checkout
-too, takes the results that rack kept of them. The two differ much, and were measured differently, on a host of 16 processors and 46.7 GiB:
+too, takes the results that rack kept of them. The two differ much, and were measured differently:
 
 - **Kept results**: a whole run of the script in a new checkout, on 4 processors, with `FLINT_MEMORY_MB=20000`, the files of `deps.lock` and
   rack's kept proof results there already. It is of commit 9878ed90 (2026-12-29), where flint's Bazel proved the probes, and not rack, and where
