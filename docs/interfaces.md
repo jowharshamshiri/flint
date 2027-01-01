@@ -33,6 +33,12 @@ other ends of five lines that no other has as its descriptors 3 to 7, the last w
 Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
+Linux counts the pipes of a user who is not root by their size, over all of that user's sessions, and past `fs.pipe-user-pages-soft`, 16,384 pages of
+4 KiB unless the host sets it, it gives a new pipe 8 KiB in place of 64. Lines that no worker has are therefore kept at 8 KiB. An idle session
+takes as much as 16 pipes of 64 KiB, its caller's two among them: so about 64 sessions of one user have pipes of the full size. Those beyond work
+the same, with smaller reads and writes: with that share used up, `view_test`'s parts `shows`, `loads`, `slow`, `types` and `timed` passed, `loads`, which
+opens 60 pages, in 37 seconds and not 14, and a key was in the host's picture in 12 ms and not 10. An operator who runs more raises the setting.
+
 What each process may do is in docs/trust-register.md, "The launcher boundary".
 
 ## Command line and exit status (§8.1)
