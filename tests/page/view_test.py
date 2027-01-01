@@ -41,6 +41,12 @@ i.addEventListener('input', () => console.log('typed ' + i.value.length)); docum
     "/carets": """<!doctype html><title>Carets</title><style>body { margin: 0; height: 2000px } input { font: 20px/30px monospace; width: 200px; height: 30px; border: 0; padding: 0; margin: 0 }</style>
 <input id=a style="position: absolute; left: 10px; top: 20px"><input id=b readonly value=fixed style="position: absolute; left: 10px; top: 60px">
 <iframe style="position: absolute; left: 50px; top: 100px; width: 250px; height: 60px; border: 2px solid" srcdoc="<style>body { margin: 0 } input { font: 20px/30px monospace; width: 200px; height: 30px; border: 0; padding: 0; margin: 0 }</style><input value=abc style='position: absolute; left: 5px; top: 7px'>"></iframe>""",
+    # Asks before it is left, in the way that `how` says, and counts how often it was told of it.
+    "/unsaved": """<!doctype html><title>Unsaved</title><style>body { margin: 0 } a { position: absolute; left: 0; top: 0; width: 100px; height: 50px } p { position: absolute; top: 100px }</style><a href=/next>on</a><p>text</p><script>
+const how = new URL(location).searchParams.get('how'); const told = () => localStorage.told = Number(localStorage.told ?? 0) + 1;
+if (how === 'frame') document.body.append(Object.assign(document.createElement('iframe'), { srcdoc: '<script>onbeforeunload = e => e.preventDefault()</' + 'script>', style: 'position: absolute; top: 200px' }));
+addEventListener('beforeunload', e => { told(); window.kind = [e.constructor.name, e.cancelable, e.returnValue]; if (how === 'prevent' || how === 'frame') e.preventDefault(); if (how === 'text') e.returnValue = 'Really?'; if (how === 'empty') e.returnValue = ''; location = '/form'; });
+if (how === 'handler') onbeforeunload = () => 'words of the page';</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -689,6 +695,88 @@ def carets(host):
     check(host.until(lambda: host.caret is None, 5), "and none where no page came", host.caret)
 
 
+def leaving(host):
+    """A page that asks before it is left has its user asked, where he touched it and it goes of itself or by him."""
+    value = lambda source: host.ask("evaluate", source=source, args=[])["result"]["value"]
+    answer = lambda accept: host.say({"answer": {"page": 0, "dialog": host.dialog["number"], "accept": accept}})
+    said = lambda: json.dumps(host.ask("console")["result"])
+
+    def unsaved(how, touched=True):
+        host.dialog = None
+        host.open("/unsaved?how=" + how)
+        value("() => { localStorage.told = 0 }")
+        if touched:
+            host.do(*click(300, 250))
+
+    at = lambda path: host.until(lambda: host.page["url"].endswith(path) and host.page["loaded"], 5)
+    host.show(dialogs=True)
+    for how in ("prevent", "text", "handler", "frame"):
+        unsaved(how)
+        host.do(*click(20, 20))
+        check(host.until(lambda: host.dialog, 5), f"a page that asks by {how} has its user asked", host.dialog)
+        check({**host.dialog, "number": ""} == {"number": "", "kind": "leave", "origin": host.origin, "text": "", "offered": ""}, "in no words of its own", host.dialog)
+        host.dialog, number = None, host.dialog["number"]
+        host.say({"answer": {"page": 0, "dialog": number, "accept": False}})
+        found = value("() => [location.pathname, localStorage.told, kind]")
+        check(found == ["/unsaved", "1", ["BeforeUnloadEvent", True, ""]] and host.dialog is None, "it stays where he says so, and was asked once", (found, host.dialog))
+        host.do(*click(20, 20))
+        check(host.until(lambda: host.dialog, 5), "and is asked again the next time", None)
+        answer(True)
+        check(at("/next"), "it goes where he says so", host.page)
+    for how, touched in (("empty", True), ("none", True), ("prevent", False)):
+        unsaved(how, touched)
+        host.ask("evaluate", source="() => { setTimeout(() => { location = '/next' }) }", args=[])
+        check(at("/next") and host.dialog is None and value("() => localStorage.told") == "1", f"no question of one that {'asks for none' if touched else 'he did not touch'}, though it is told", (how, host.page))
+    # A frame that goes elsewhere by itself is left as well, and the page around it is not.
+    unsaved("frame")
+    value("() => { window.inner = document.querySelector('iframe').contentWindow; inner.onbeforeunload = e => { window.heard = (window.heard ?? 0) + 1; e.preventDefault() }; inner.location = '/next' }")
+    check(host.until(lambda: host.dialog, 5) and host.dialog["kind"] == "leave", "a frame that is left asks too", host.dialog)
+    answer(False)
+    check(value("() => [document.querySelector('iframe').contentDocument.title, heard, localStorage.told]") == ["", 1, "0"], "and stays", None)
+    host.dialog = None
+    value("() => { inner.location = '/next' }")
+    check(host.until(lambda: host.dialog, 5), "or goes", None)
+    answer(True)
+    end = time.monotonic() + 5
+    while (title := value("() => document.querySelector('iframe').contentDocument.title")) != "Next" and time.monotonic() < end:
+        time.sleep(0.05)
+    check(title == "Next" and value("() => [location.pathname, heard]") == ["/unsaved", 2], "where he says so", title)
+    # The program's own hand is not the user's.
+    unsaved("prevent", False)
+    host.ask("click", node=host.ask("query", selector="p")["result"]["node"])
+    host.ask("input", events=click(20, 20))
+    check(at("/next") and host.dialog is None, "nor after a program's own clicks", host.page)
+    for method, params in (("navigate", {"url": host.origin + "/form"}), ("reload", {})):
+        unsaved("prevent")
+        check(host.ask(method, **params)["ok"] and host.dialog is None, f"none for the program's own {method}", host.dialog)
+        check(value("() => localStorage.told") == "1", "of which the page is told all the same", None)
+    unsaved("prevent")
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.dialog, 5), "while he is asked", None)
+    began = time.monotonic()
+    check(host.ask("navigate", url=host.origin + "/form")["ok"] and at("/form") and host.dialog is None and time.monotonic() - began < 2.5, "the program goes its own way", (host.page, time.monotonic() - began))
+    unsaved("prevent")
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.dialog, 5), "where nobody answers", None)
+    check(value("() => location.pathname") == "/unsaved" and "nobody said" in said(), "it stays as a command's time runs out, and the console says so", host.page)
+    for how, ends in (("hides the page", lambda: host.say({"hide": {"page": 0}})), ("has no dialogs any more", lambda: host.show())):
+        host.show(dialogs=True)
+        unsaved("prevent")
+        host.do(*click(20, 20))
+        check(host.until(lambda: host.dialog, 5), "asked once more", None)
+        ends()
+        end = time.monotonic() + 5
+        while not (url := host.ask("info")["result"]["url"] or "").endswith("/next") and time.monotonic() < end:
+            time.sleep(0.05)
+        check(url.endswith("/next"), f"it is left where the host {how}", url)
+    unsaved("prevent")
+    host.do(*click(20, 20))
+    check(at("/next") and host.dialog is None, "and without asking by a host without dialogs", host.page)
+
+
+leaving.more = {"timeoutMs": 4000}
+
+
 def halves(host):
     """An event that was begun is a whole line, whatever flint writes next."""
     # A full pipe has 16 pieces of 4 KiB at the most. Of lines that take three, four or five of them one at least is broken off then.
@@ -815,7 +903,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, carets, hands, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, carets, hands, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():

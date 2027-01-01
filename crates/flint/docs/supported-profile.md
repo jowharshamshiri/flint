@@ -53,7 +53,8 @@ The bundled fonts have Latin, Greek and Cyrillic letters. A page in another scri
 | Supported | Not supported |
 |---|---|
 | `input` of the types `text`, `search`, `tel`, `url`, `email`, `password`, `number`, `checkbox`, `radio`, `hidden`, `submit`, `reset` and `button` | The types for dates, times, months and weeks, and `range`, `color` and `file`, each of which is a text field. `image`, which submits, but shows no picture. Uploading local files |
-| `alert`, `confirm` and `prompt`, where a host shows the page and its dialogs. Without one they return at once as if dismissed, and the console says so | `print`, `showModalDialog`, and the question of `beforeunload` |
+| `beforeunload`, which asks the user where a host shows the page and its dialogs and he did something in the page before |  |
+| `alert`, `confirm` and `prompt`, where a host shows the page and its dialogs. Without one they return at once as if dismissed, and the console says so | `print`, `showModalDialog` |
 | `button`, `textarea`, `select` with `option` and `optgroup`, as a menu or a list box, `fieldset`, `legend`, `label` | `meter`, `progress`, `output` and `datalist` as controls; a `select` that the page takes apart (`appearance: base-select`); `showPicker`; `contenteditable`; `command` and `commandfor` |
 | Submission by GET and POST, URL-encoded, multipart and as plain text, to the page or to a frame of its; `requestSubmit`, `submitter`, `formdata`; reset | `method=dialog` |
 | Validation by `required`, `type`, `min`, `max`, `step`, `minlength`, `maxlength` and `pattern`, custom messages, `ValidityState` | `:valid`, `:invalid`, `:required`, `:read-only`, `:placeholder-shown`, `::placeholder` and their like in a style sheet |
