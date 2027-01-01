@@ -120,6 +120,8 @@ struct Ifc {
     shaped: Vec<ShapedRun>,
     /// The stretch that a line was broken in last.
     stretch: Option<Stretch>,
+    /// What follows the items that came last, up to the next wrap opportunity.
+    ahead: Option<Ahead>,
     /// By paragraph index: the face its first glyph comes from, NO_FACE for none.
     glyph_face: Vec<u32>,
     /// By paragraph index: whether it is a synthesized small capital, drawn at SMALL_CAP_SCALE of its font size.
@@ -429,6 +431,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         glyphs: Vec::new(),
         shaped: Vec::new(),
         stretch: None,
+        ahead: None,
         glyph_face: Vec::new(),
         scaled: Vec::new(),
         levels: Vec::new(),
@@ -2433,52 +2436,100 @@ fn fitting_clusters(ifc: &Ifc, i: usize, j: usize, x: i32, room: i32, has_conten
     (fit, fit_x)
 }
 
+/// What an item adds to what stays on a line with the items before it, which no wrap opportunity parts it from.
+#[derive(Clone, Copy)]
+struct Joined {
+    /// Its width up to its last character that does not hang at a line's end, or the edge of a box.
+    width: i64,
+    /// The white space after that, which counts only once something that does not hang follows.
+    spaces: i64,
+    /// Whether it has a character that does not hang, before which the white space of the items before it counts.
+    holds: bool,
+}
+
+/// What follows each of some items up to the next wrap opportunity, the same for all of them: the first item that it is known for, and the width of what
+/// follows that one and each after it. A paragraph of many boxes without a wrap opportunity is so gone through once, and not again after
+/// each. It rests on the advances as `Stretch` does, and what has a tab is not kept.
+#[derive(Drop)]
+struct Ahead {
+    from: usize,
+    cb_width: i32,
+    widths: Vec<i32>,
+}
+
 /// The width of what follows item `item` up to the next wrap opportunity, which must stay on the line with it:
 /// text, and the start and end edges (margins, borders and paddings) of the inline boxes opening and closing
 /// there. It starts `pos` from the container's start content edge, which a preserved tab's advance depends on.
-fn unbreakable_after<F: Fonts + Drop>(ctx: &Ctx<F>, ifc: &Ifc, item: usize, cb_width: i32, pos: i32) -> i32 {
-    let mut w: i64 = 0;
-    // Collapsible spaces, and white space that hangs at a line's end, count only once something that does not
-    // hang follows them.
-    let mut spaces: i64 = 0;
-    let mut k = item.saturating_add(1);
-    while k < ifc.items.len() {
-        match ifc.items[k] {
+fn unbreakable_after<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, item: usize, cb_width: i32, pos: i32) -> i32 {
+    if let (Some(ahead), false) = (&ifc.ahead, ctx.anew) {
+        if let (Some(&width), true) = (item.checked_sub(ahead.from).and_then(|at| ahead.widths.get(at)), ahead.cb_width == cb_width) {
+            return width;
+        }
+    }
+    let mut parts: Vec<Joined> = Vec::new();
+    let mut has_tab = false;
+    // The width so far, which a tab's advance follows from, and the white space at its end.
+    let (mut w, mut spaces) = (0i64, 0i64);
+    for next in ifc.items.get(item.saturating_add(1)..).unwrap_or(&[]) {
+        let mut part = Joined { width: 0, spaces: 0, holds: false };
+        let mut ends = false;
+        match *next {
             Item::Text { start, end, .. } => {
-                let mut i = start;
-                while i < end {
-                    match ifc.brk(i) {
-                        Break::None => {}
-                        _ => return geom::clamp(w),
+                for i in start..end {
+                    ctx.out.look(1);
+                    if !matches!(ifc.brk(i), Break::None) {
+                        ends = true;
+                        break;
                     }
                     let a = if ifc.ch(i) == 0x09 {
+                        has_tab = true;
                         ifc.tab_advance(i, geom::add(pos, geom::clamp(w.saturating_add(spaces))))
                     } else {
                         ifc.adv(i)
                     };
                     if ifc.is_collapsible(i) || ifc.hangs_at(i) {
                         spaces = spaces.saturating_add(a as i64);
+                        part.spaces = part.spaces.saturating_add(a as i64);
                     } else {
                         w = w.saturating_add(spaces).saturating_add(a as i64);
                         spaces = 0;
+                        part = Joined { width: part.width.saturating_add(part.spaces).saturating_add(a as i64), spaces: 0, holds: true };
                     }
-                    i += 1;
                 }
             }
             Item::Open(id) => {
                 let (s, _) = edge_widths(ctx, id, cb_width);
                 w = w.saturating_add(s as i64);
+                part.width = s as i64;
             }
             Item::Close(id) => {
                 let (_, e) = edge_widths(ctx, id, cb_width);
                 w = w.saturating_add(e as i64);
+                part.width = e as i64;
             }
             Item::Float(_) | Item::Abs(_) | Item::Collapsed => {}
-            Item::Atomic { .. } | Item::Break { .. } => return geom::clamp(w),
+            Item::Atomic { .. } | Item::Break { .. } => ends = true,
         }
-        k += 1;
+        parts.push(part);
+        if ends {
+            break;
+        }
     }
-    geom::clamp(w)
+    let width = geom::clamp(w);
+    // What follows one item alone is as soon found again.
+    if !has_tab && !ctx.anew && parts.len() > 2 {
+        // From the last to the first: what follows each.
+        let mut widths: Vec<i32> = Vec::new();
+        let mut rest = Joined { width: 0, spaces: 0, holds: false };
+        for part in parts.iter().rev() {
+            let between = if rest.holds { part.spaces } else { 0 };
+            rest = Joined { width: part.width.saturating_add(between).saturating_add(rest.width), spaces: 0, holds: part.holds || rest.holds };
+            widths.push(geom::clamp(rest.width));
+        }
+        widths.reverse();
+        ifc.ahead = Some(Ahead { from: item, cb_width, widths });
+    }
+    width
 }
 
 fn contains(list: &[BoxId], id: BoxId) -> bool {
@@ -4246,6 +4297,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         glyphs: Vec::new(),
         shaped: Vec::new(),
         stretch: None,
+        ahead: None,
         glyph_face: Vec::new(),
         scaled: Vec::new(),
         levels: Vec::new(),
