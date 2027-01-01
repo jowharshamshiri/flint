@@ -109,4 +109,8 @@ application with the window be two processes, and let the program [hand the page
 3. The program calls `handOver`. `FLINT_VIEW_EVENT_HOLDER` tells the application, and `flint_view_is_held` is true from then on.
 4. When your user is done, the application calls `flint_view_done`.
 
+What your user did until then is in no [response](api-reference.md#responses) that the program gets, however late it comes. But from then on the program can
+read the page again, a field that still has what was typed included, and gets the responses to what the page's script sends later of itself. So call
+`flint_view_done` once the page has gone on from the sign-in, and not before.
+
 What a page does with what is typed is its own matter: hand over only pages of sites that you trust with it.
