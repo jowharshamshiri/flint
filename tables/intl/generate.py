@@ -21,6 +21,7 @@ The file has records, each with a name; crates/wire/src/records.rt reads it. Eve
 | `locales` | the locales that a session may have, a line each, sorted: a language of languages.txt and a region that CLDR has for it |
 | `calendars` | the calendars in use in each region that has others than the Gregorian, the first the one that is used most, a line each: `JP gregory japanese` |
 | `language/NAME` | the texts of a language, and as `language/shared` what all languages have in common, in the form of the can polyglot |
+| `names/NAME` | what a language calls languages, regions, scripts and calendars, in the same form |
 | `links` | the names of time zones that are others' (ECMA-402 §6.5.1), a line each with the name that is its own: `Asia/Calcutta Asia/Kolkata` |
 | `order/NAME` | the order of a language that is not the root's, as `order/da`, and with its kind `order/de-phonebk` and, for search, `order/da-search`; `order/und-eor` and its like, which all languages have; and as `order/root` that of all others, in the form of the can collate |
 | `places` | the time zones of each country by their own names, sorted, a line each: `NZ Pacific/Auckland Pacific/Chatham` |
@@ -141,10 +142,10 @@ def links(archive):
 
 def texts(archive, languages):
     with tarfile.open(archive) as source:
-        found = {os.path.basename(member.name): source.extractfile(member).read() for member in source if member.isfile()}
-    if sorted(found) != sorted([*languages, "shared"]):
+        found = {os.path.normpath(member.name): source.extractfile(member).read() for member in source if member.isfile()}
+    if sorted(found) != sorted([*languages, *("names/" + name for name in languages), "shared"]):
         sys.exit(f"{archive} has {sorted(found)}, which are not the languages of languages.txt")
-    return {"language/" + name: content for name, content in found.items()}
+    return {name if name.startswith("names/") else "language/" + name: content for name, content in found.items()}
 
 
 def orders(archive, languages):
