@@ -85,8 +85,8 @@ An optional parameter has a question mark.
 | `navigate` | `url`, `wait`? (`domcontentloaded` or `load`, the default) | `url`, `generation`, `status` |
 | `back`, `forward`, `reload` | | As `navigate` |
 | `viewport` | `width`, `height` | `width`, `height` |
-| `query` | `selector` | `node`: the first match in document order, or null |
-| `queryAll` | `selector` | `nodes`: every match, at most 1000 |
+| `query` | `selector`, `within`? | `node`: the first match in document order, or null |
+| `queryAll` | `selector`, `within`? | `nodes`: every match, at most 1000 |
 | `text` | `node` | `text`: its textContent |
 | `attribute` | `node`, `name` | `value`: a string, or null |
 | `rect` | `node` | `rect`: `x`, `y`, `width`, `height` in the viewport, or null without a box |
@@ -96,7 +96,7 @@ An optional parameter has a question mark.
 | `input` | `events`: 1 to 256 of the [events of a hand](#input-events) | `copied`: the text that they copied or cut, or null |
 | `scroll` | `x`, `y` | `x`, `y`: where the page is then; `x` is 0 or less in a page that runs from right to left |
 | `evaluate` | `source`, `args`? | `value` |
-| `wait` | `selector`, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
+| `wait` | `selector`, `within`?, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
 | `collect` | `filters`: each `name`, `url`?, `kinds`?, `methods`?, `requestBody`? | `{}` |
 | `take` | `timeoutMs`? | `lost`, `item`: the next response, or null. See [Responses](#responses) |
 | `screenshot` | `fullPage`? | `mime` (`image/png`), `width`, `height`, `base64` |
@@ -106,6 +106,11 @@ An optional parameter has a question mark.
 | `handOver` | | `{}`: the page is the host's user's alone ([Handing the page over](#handing-the-page-over)) |
 | `takeBack` | | `{}`: that is over, if it was so |
 | `close` | | `{}`, and flint exits |
+
+**Shadow trees.** A selector sees one tree. Without `within` it is the document's, which shadow trees are no part of. With `within`, the node handle
+of an element that has a shadow root, it is that root's tree, whether the root is open or closed. For a host in another shadow tree, go in step by step:
+`query` the outer host, then the inner one `within` it. A node without a shadow root in the document is `INVALID_REQUEST`; for `wait` its tree has nothing in it
+yet, so that a program can wait for a component to make its own. `text`, `attribute`, `rect` and `click` take the handles of any tree.
 
 **Navigation.** `navigate` follows up to 10 redirects, each checked against `allowOrigins` before it is requested. An HTTP error such as 404
 is a success with that `status`, and its page is loaded. Unless it waits for `domcontentloaded` alone, the answer comes once the page is laid

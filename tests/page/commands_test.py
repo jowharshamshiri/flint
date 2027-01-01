@@ -37,6 +37,12 @@ setTimeout(() => { document.querySelector('#box').style.display = 'none'; }, 400
     "/two": "<title>Two</title><p id=box>two</p><script>console.log('second')</script>",
     "/many": "<p>" + "<i></i>" * 1001,
     "/exact": "<p>" + "<i></i>" * 1000,
+    "/shadow": """<style>body{margin:0} button{width:10px}</style><b id=plain></b><div id=open><i class=x>light</i></div><div id=closed></div><div id=later></div><script>
+const grow = (host, mode, markup) => { const root = host.attachShadow({ mode }); root.innerHTML = markup; return root; };
+const own = grow(document.querySelector('#open'), 'open', '<style>button{position:absolute;left:30px;top:40px;width:50px;height:20px}</style><button class=x>in</button><div id=inner></div><slot></slot>');
+own.querySelector('button').onclick = e => { document.title = 'clicked ' + e.composedPath().length + e.isTrusted; };
+grow(own.querySelector('#inner'), 'closed', '<p class=x>deep</p>'); grow(document.querySelector('#closed'), 'closed', '<p class=x>shut</p>');
+setTimeout(() => grow(document.querySelector('#later'), 'open', '<p class=x>late</p>'), 200);</script>""",
     "/tall": "<body style='margin:0'><div style='height:2000px;background:#0f0'></div>",
     "/taller": "<body style='margin:0'><div style='height:4097px'></div>",
 }
@@ -164,6 +170,25 @@ def commands(flint, origin):
     entries = flint.ask("console")["entries"]
     check([e["message"] for e in entries][-2:] == ["d", "second"] and [e["generation"] for e in entries][-2:] == ["1", "2"]
           and [int(e["sequence"]) for e in entries] == list(range(1, 7)), "the console's ring outlives a document", entries)
+
+    flint.ask("navigate", url=origin + "/shadow")
+    texts = lambda **params: [flint.ask("text", node=n)["text"] for n in flint.ask("queryAll", selector=".x", **params)["nodes"]]
+    hosts = {name: flint.ask("query", selector="#" + name)["node"] for name in ["open", "closed", "later", "plain"]}
+    check(texts() == ["light"], "a selector sees nothing of a shadow tree")
+    check(texts(within=hosts["open"]) == ["in"] and texts(within=hosts["closed"]) == ["shut"], "within a host a selector sees its shadow tree, open or closed")
+    inner = flint.ask("query", selector="#inner", within=hosts["open"])["node"]
+    check(texts(within=inner) == ["deep"], "a host in a shadow tree can be looked within")
+    for method in ["query", "queryAll"]:
+        check(flint.ask(method, selector=".x", within=hosts["plain"]) == "INVALID_REQUEST", f"{method} within a node that is no host is INVALID_REQUEST")
+        check(flint.ask(method, selector=".x", within=box) == "STALE_NODE", f"{method} within a node of the last document is STALE_NODE")
+        check(flint.ask(method, selector="p[", within=hosts["open"]) == "INVALID_SELECTOR", f"{method} within a host refuses a selector that does not parse")
+    late = flint.ask("wait", selector=".x", within=hosts["later"], state="visible")
+    check(isinstance(late, dict) and flint.ask("text", node=late["node"]) == {"text": "late"}, "wait within a host lets it make its shadow tree first", late)
+    button = flint.ask("query", selector="button", within=hosts["open"])["node"]
+    check(flint.ask("rect", node=button) == {"rect": {"x": 30, "y": 40, "width": 50, "height": 20}}, "what a shadow tree's sheet styles is laid out so", flint.ask("rect", node=button))
+    flint.ask("click", node=button)
+    title = flint.ask("evaluate", source="() => document.title")
+    check(title == {"value": "clicked 7true"}, "a click reaches a button in a shadow tree", title)
 
     flint.ask("navigate", url=origin + "/many")
     check(flint.ask("queryAll", selector="i") == "RESOURCE_LIMIT", "queryAll of 1001 nodes is RESOURCE_LIMIT")
