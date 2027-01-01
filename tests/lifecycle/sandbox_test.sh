@@ -109,16 +109,39 @@ exec 3<> "$work/to" 4<> "$work/of"
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=$work
 start_ready "$escape_rt" "$work/flint.json" --view
 held() { find "/proc/$1/fd" -lname "$work/to" -o -lname "$work/of" | wc -l; }
-[ "$(held "$(supervisor_of "$LAUNCHER_PID")")" = 2 ] || fail "view_hidden: the supervisor has not the view's streams"
-worker=$(worker_of "$LAUNCHER_PID")
-[ -n "$worker" ] || fail "view_hidden: there is no worker"
-for pid in $worker; do
-  [ "$(held "$pid")" = 0 ] || fail "view_hidden: $pid has a stream of the host's"
+# Linux shows the descriptors of a process that leaves no core dump, as each of flint's programs is, to the host's root alone. The child in the
+# worker's place is none of those, so any user sees what that place was given.
+shows() { [ -r "/proc/$1/fd" ] && [ -x "/proc/$1/fd" ]; }
+unseen=
+# The test holds both itself: a look finds them where they are.
+[ "$(held $$)" = 2 ] || fail "view_hidden: a look at descriptors does not find the host's streams"
+supervisor=$(supervisor_of "$LAUNCHER_PID")
+[ -n "$supervisor" ] || fail "view_hidden: there is no supervisor"
+if shows "$supervisor"; then
+  [ "$(held "$supervisor")" = 2 ] || fail "view_hidden: the supervisor has not the view's streams"
+else
+  unseen="the supervisor"
+fi
+seen=0
+for pid in $(worker_of "$LAUNCHER_PID"); do
+  name=$(cat "/proc/$pid/comm")
+  if shows "$pid"; then
+    [ "$(held "$pid")" = 0 ] || fail "view_hidden: $name has a stream of the host's"
+    [ "$name" != flint_worker ] || seen=1
+  else
+    unseen+="${unseen:+, }$name"
+  fi
 done
-[ "$(held "$LAUNCHER_PID")" = 0 ] || fail "view_hidden: the launcher kept a stream of the host's"
+[ "$seen" = 1 ] || fail "view_hidden: the worker's descriptors were not looked at"
+if shows "$LAUNCHER_PID"; then
+  [ "$(held "$LAUNCHER_PID")" = 0 ] || fail "view_hidden: the launcher kept a stream of the host's"
+else
+  unseen+="${unseen:+, }the launcher"
+fi
 send '{"id":"1","method":"close","params":{}}'
 receive
 finish
 exec 3>&- 4>&-
 [ "$STATUS" = 0 ] || fail "view_hidden: exited with $STATUS"
+[ -z "$unseen" ] || echo "NOT LOOKED AT view_hidden: this user may not see the descriptors of $unseen"
 echo "PASS view_hidden"
