@@ -76,7 +76,7 @@ which this is.
 What a valid request gets depends on the session's state (`crates/automation/src/state.rt`, §7): in Idle and
 Failed, `back` and `forward` answer `NO_HISTORY` and the methods that need a document answer `NO_DOCUMENT`.
 `importState` is accepted only in Idle and Failed (`INVALID_REQUEST` in Ready). While the document of a page's own
-navigation comes, `close` is carried out at once, and any other method waits for the document.
+navigation comes, `collect`, `take` and `close` are carried out at once, and any other method waits for the document.
 
 ### Reading a page
 
@@ -88,6 +88,21 @@ navigation comes, `close` is carried out at once, and any other method waits for
 | `evaluate` | the function's value, awaited if it is a promise. As JSON.stringify writes it: an undefined member is left out, an undefined element is null, and `toJSON` is called | `JS_EXCEPTION` with what was thrown, or for a source that is no function; `SERIALIZATION` for a function, symbol, BigInt, cycle or number that is not finite; over 1 MiB `RESOURCE_LIMIT`. A script that runs past a limit, or a promise that is not settled by the timeout, ends the page (Failed) |
 | `console` | the session's last 128 entries, those of its earlier documents among them | |
 | `screenshot` | the viewport, or with `fullPage` the page from its top | a page over 1920 × 4096, or a PNG over 11 MiB, `RESOURCE_LIMIT` |
+
+### The page's responses
+
+`collect` and `take` are the supervisor's alone: the worker is not told of them, and what it says of a request is its kind, by the fetch's `destination`, where a
+frame's document is a `document`. `crates/automation/src/responses.rt` has the filters, what is kept, its limit and the texts; the supervisor tells it
+
+| When | By |
+|---|---|
+| the page asks for a fetch that is no CORS preflight, before it waits for room | `Hub::heed` |
+| a navigation's request is about to be made, or is refused by the allowlist | `Hub::heed_trip` |
+| a head or a piece of a body comes from the network helper, for the page or for a document | `Hub::overhear` |
+| a request ends otherwise: refused, past a limit, given up, by the end of its page or of the network helper | `Hub::refuse`, `cut_off`, `cancel`, `drop_page`, `drop_own`, `lose_network`, `proceed` |
+
+The page is given an answer by `Hub::pass_on`, `refuse` and `cut_off` alone, each of which tells of it. Without filters there is one look at the empty list for
+each request. `take` waits in the supervisor's loop, as `wait` does, and follows where the page goes by itself; it asks the worker nothing.
 
 ### Acting on a page
 
@@ -368,7 +383,7 @@ cases, the lifecycle's signals, and isolation).
 
 ## The `flint_automation` crate
 
-`crates/automation` is `#![total]` and [proved](trust-register.md#what-proved-means): commands as data (§6, §8.2), over `flint_wire` alone. It reads no pipe and no clock. The supervisor and the worker both write and read
+`crates/automation` is `#![total]` and [proved](trust-register.md#what-proved-means): commands as data (§6, §8.2), over `flint_wire` and, for `responses`, `flint_transport`. It reads no pipe and no clock. The supervisor and the worker both write and read
 their messages with it, so each text has one definition.
 
 | Module | Gives |
@@ -376,6 +391,7 @@ their messages with it, so each text has one definition.
 | `state` | `State`, `admit(state, method) -> Admission`: what a method gets in each state of the session (§7), with its contract |
 | `request` | `integer`, `string`, `is_set`, `generation_of`: a request's checked parameters; `to_page(request, time)`, `viewport`, `screenshot`, `CONSOLE`: the page's command for it; `acts(method)`: whether what it makes the page go to is waited for |
 | `reply` | `refusal`, `result_of(frame, method)`, `size`, `entries`: a page's reply, each `None` where it is not what the method answers |
+| `responses` | `Responses {collect(request), is_asked, asks(Ticket, Asked), is_open, head, body, give_up, ended, cancel, leave, take, nothing}`: the filters of `collect`, and the responses that are kept until `take` has given them, by their `Ticket` (`Page(id)`, `Document`, `Refused`); `is_withheld(name)`: a header that is never given; `is_preflight(fetch)`; `matches(pattern, text)`; `MAX_KEPT` (64 MiB), `MAX_SENT`, `MAX_ADDRESS` |
 | `result` | `node`, `nodes`, `member`, `place`, `rect`, `size`, `picture_head`, `info`: the results' texts, a length exact in CSS pixels; `cut(text, most)` |
 | `wait` | `Awaited {named, is_reached(visible)}`: when a wait ends; `time_of(request, session)`, `GRACE_MS` |
 | `console` | `Console {new, push(generation, severity, message), result}`: the last 128 entries |

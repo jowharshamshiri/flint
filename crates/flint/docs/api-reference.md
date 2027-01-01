@@ -62,8 +62,8 @@ The JSON Schemas in `schemas/` are exact: `wire-v1.json` for this protocol, `sna
 
 | State | When | What it accepts |
 |---|---|---|
-| Idle | From the start | `info`, `navigate`, `viewport`, `exportState`, `importState`, `close` |
-| Loading | A navigation is under way | `close`; other commands wait for it |
+| Idle | From the start | `info`, `navigate`, `viewport`, `collect`, `take`, `exportState`, `importState`, `close` |
+| Loading | A navigation is under way | `collect`, `take`, `close`; other commands wait for it |
 | Ready | There is a document | Every method but `importState` |
 | Failed | The page ended, or a navigation failed | As Idle |
 
@@ -95,6 +95,8 @@ An optional parameter has a question mark.
 | `scroll` | `x`, `y` | `x`, `y`: where the page is then; `x` is 0 or less in a page that runs from right to left |
 | `evaluate` | `source`, `args`? | `value` |
 | `wait` | `selector`, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
+| `collect` | `filters`: each `name`, `url`?, `kinds`?, `methods`?, `requestBody`? | `{}` |
+| `take` | `timeoutMs`? | `lost`, `item`: the next response, or null. See [Responses](#responses) |
 | `screenshot` | `fullPage`? | `mime` (`image/png`), `width`, `height`, `base64` |
 | `console` | | `entries`: `sequence`, `generation`, `severity`, `message` |
 | `exportState` | | `snapshot` |
@@ -161,6 +163,61 @@ Each but `text` and `edit` may have `modifiers`: a list of `Shift`, `Control`, `
 - **Text** goes to the field that has the focus. Without one it is lost, and that is no error.
 - **`copied`** is never a password, unless the page's own script gives it.
 - One event that is not as the table says makes the whole `INVALID_REQUEST`, and nothing of it is done.
+
+## Responses
+
+The data that a page's scripts fetch is often what a program wants, and not its drawing. Say with `collect` which responses to keep, let the
+page ask for them, and `take` them one by one:
+
+```jsonl
+{"id":"5","method":"collect","params":{"filters":[{"name":"items","url":"https://app.example/graphql","methods":["POST"],"requestBody":"\"ItemList\""}]}}
+{"id":"5","ok":true,"result":{}}
+{"id":"6","method":"click","params":{"node":{"generation":"1","nodeId":"18"}}}
+{"id":"6","ok":true,"result":{}}
+{"id":"7","method":"take","params":{"timeoutMs":5000}}
+{"id":"7","ok":true,"result":{"lost":0,"item":{"type":"response","filter":"items","generation":"1","kind":"fetch","request":{"method":"POST","url":"https://app.example/graphql","type":"application/json","size":24,"base64":"eyJvcGVyYXRpb24iOiJJdGVtTGlzdCJ9"},"status":200,"headers":[{"name":"Content-Type","value":"application/json"}],"error":null,"size":11,"base64":"eyJkYXRhIjp7fX0=","more":false}}}
+```
+
+**`collect` comes first.** A request that the page made before it is not kept. To have everything that a page loads, call `collect` before the
+first `navigate`: what the page has in its memory cache does not come again, and a response with status 304 comes as it is, without the body.
+The filters stay over navigations, until the next `collect` replaces them. What was kept by then is still there to take.
+
+A filter takes a request that all its members match; of several filters, the first that does.
+
+| Member | Matches |
+|---|---|
+| `name` | Nothing: the response says it as its `filter`. 1 to 64 letters, digits, hyphens or underscores. Several filters may have the same |
+| `url` | The whole address, without its fragment. `*` stands for any characters or none, every other character for itself |
+| `kinds` | `document` (the session's or a frame's), `script`, `style`, `image`, `font`, or `fetch`: what scripts ask for, and all that is none of the others. `["fetch"]` by default |
+| `methods` | The method as it is sent, such as `POST` |
+| `requestBody` | A text that is somewhere in the body that is sent, such as the name of a GraphQL operation |
+
+**`take`** gives what is kept in the order in which the responses ended. If nothing is kept, it waits for `timeoutMs`, 0 to 60000 and the session's by default,
+and then `item` is null. So it is at once if nothing can come: without filters, or without a page. It does not say that the page's scripts have seen the
+response: use `wait` for what they make of it.
+
+| Member of `item` | Value |
+|---|---|
+| `type` | `response`, or `rest` for more of the body of the one before |
+| `filter` | The name of the filter that took it |
+| `generation` | The document that asked; null for the session's own document |
+| `kind` | One of the filters' kinds |
+| `request` | `method`, `url`, and of its body the `type` (its Content-Type, or null), the `size` in bytes and the `base64` |
+| `status`, `headers` | The response's; null and empty if none came. Each header has `name` and `value`, in the order they came, each byte of them as one code point |
+| `error` | null, or why it is not whole: `TLS_ERROR`, `NETWORK_ERROR`, `TIMEOUT`, `RESOURCE_LIMIT`, `POLICY_DENIED`, or `CANCELED` if the page gave it up or was left |
+| `size`, `base64` | The body as far as it came, without its content coding: its length in bytes, and the bytes |
+| `more` | true if the next `take` has more of this body, as `{"type":"rest","base64","more"}`. Decode each part by itself, and put the bytes together |
+
+- `base64` is null for a body that there was no room for, and for a redirect's. `lost` counts the responses that had no room at all, between the item before and this one.
+- A redirect is a response by itself, and where it leads is another request, which a filter has to match too.
+- A response that scripts may not read by CORS comes too. A CORS preflight does not.
+- A response whose body goes on and on comes when it ends.
+
+**Taking slowly holds up neither the page nor a command**, but what is kept counts toward the session's memory. `collect` with no filters, `[]`, drops it all.
+
+**No cookie and none of the browser's credentials come out.** A request has no header here but its body's Content-Type, its address has no name or password, and a
+response comes without `Set-Cookie`, `Set-Cookie2`, `Cookie`, `Cookie2`, `Authorization`, `Authentication-Info` and headers that start with `Proxy-`. **Bodies and addresses are as they were
+sent.** A password that the page posts, or a token that a site puts in a body, an address or a header of its own, is there: keep what you take as you would keep a password.
 
 ## Errors
 
@@ -237,6 +294,11 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | `text` of `type` and of `input` | 65,536 bytes; 64 as what a key types | `INVALID_REQUEST` |
 | `events` of `input` | 256 | `INVALID_REQUEST` |
 | `source`; `args` | 262,144 bytes; 1 MiB | `INVALID_REQUEST` |
+| Filters of `collect`; `methods` of one | 16; 16 | `INVALID_REQUEST` |
+| A filter's `url`; its `requestBody` | 4096 bytes; 256 bytes | `INVALID_REQUEST` |
+| Responses that are kept | 64 MiB with what is still arriving, each with 256 bytes for itself and 32 for each header | The response comes without its body, or is counted in `lost` |
+| Body of a request that is kept; its address | 1 MiB; 65,536 bytes | The body is left out; the response is counted in `lost` |
+| Body in one answer of `take` | 9 MiB | The next `take` has more |
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
 

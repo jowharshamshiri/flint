@@ -128,6 +128,8 @@ def parameters(launcher, origin):
         "evaluate": {"required": {"source": "() => 1"}, "bad": {"source": [1, "x" * (256 * 1024 + 1)], "args": [{}, 1, ["x" * MIB]]}},
         "wait": {"required": {"selector": "p", "state": "attached"},
                  "bad": {"selector": ["p" * 4097], "state": ["gone"], "timeoutMs": [0, "1", 1.5]}},
+        "collect": {"required": {"filters": []}, "bad": {"filters": [None, {}, [1], [{}], [{"name": "a", "url": ""}]]}},
+        "take": {"bad": {"timeoutMs": [-1, 60001, "1", 1.5]}},
         "screenshot": {"bad": {"fullPage": [1, "true", None]}},
         "importState": {"required": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "bad": {"snapshot": [None, {}, {"version": 2, "cookies": [], "origins": []}]}},
     }

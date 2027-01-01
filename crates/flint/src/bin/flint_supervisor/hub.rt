@@ -15,6 +15,7 @@ use crate::child::{self, Broken, CODEC_GENERATION, Child, Ended, Launcher, PageL
 use crate::os;
 use flint_automation::console::MAX_ENTRIES;
 use flint_automation::reply;
+use flint_automation::responses::{self, Responses, Ticket};
 use flint_automation::wait::GRACE_MS;
 use crumbs::Context;
 use jaws::{Kind, Value};
@@ -171,6 +172,8 @@ pub struct Hub {
     /// The supervisor's own requests of the network helper and of the worker.
     own: Option<Awaited>,
     command: Option<Awaited>,
+    /// What the program asked to have of the responses (§8.2, `collect`).
+    pub responses: Responses,
     /// What the page told of its history that the session has not taken, in order.
     pub news: Vec<News>,
     /// What a page that ended had for the console, until the session takes it: each entry's severity and message.
@@ -262,6 +265,7 @@ impl Hub {
             jobs: Vec::new(),
             own: None,
             command: None,
+            responses: Responses::new(),
             news: Vec::new(),
             words: Vec::new(),
             has_ended: false,
@@ -611,9 +615,62 @@ impl Hub {
         if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
     }
 
+    /// Refuses a request of the page's.
     #[unconfined]
     fn refuse(&mut self, id: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
+        self.responses.ended(Ticket::Page(id), Some(code));
         self.tell(FrameKind::Reply, id, &ipc::failure_payload(code, message), true)
+    }
+
+    /// Gives the page what the network helper said of its request, and keeps what the program asked to have of it.
+    #[unconfined]
+    fn pass_on(&mut self, id: u64, frame: &Frame, last: bool) -> Result<(), (Who, Broken)> {
+        self.overhear(Ticket::Page(id), frame, last);
+        self.tell(frame.kind, id, ipc::payload_text(frame), last)
+    }
+
+    /// Ends the body of a request of the page's in an error, after `chunks` pieces of it.
+    #[unconfined]
+    fn cut_off(&mut self, id: u64, chunks: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
+        self.responses.ended(Ticket::Page(id), Some(code));
+        self.tell(FrameKind::Chunk, id, &cut_short(chunks, code, message), true)
+    }
+
+    /// Keeps what the program asked to have of a response, from what the network helper said of its request.
+    fn overhear(&mut self, ticket: Ticket, frame: &Frame, last: bool) {
+        if !self.responses.is_open(ticket) {
+            return;
+        }
+        if frame.kind == FrameKind::Reply {
+            if exchange::failure(frame).is_none() {
+                match exchange::response(frame) {
+                    Ok(response) => self.responses.head(ticket, response.status, &response.headers),
+                    Err(exchange::Unbelievable::Headers) => self.responses.ended(ticket, Some(Code::ResourceLimit)),
+                    Err(_) => self.responses.ended(ticket, Some(Code::NetworkError)),
+                }
+            }
+        } else if let Some(bytes) = exchange::chunk_bytes(frame) {
+            self.responses.body(ticket, &bytes);
+        }
+        if last {
+            self.responses.ended(ticket, exchange::failure(frame));
+        }
+    }
+
+    /// Tells of a request that the page makes, if the program has asked for any: the browser's own preflights are none.
+    fn heed(&mut self, id: u64, fetch: &Fetch) {
+        if !self.responses.is_asked() || responses::is_preflight(fetch) {
+            return;
+        }
+        let Ok(target) = url::parse(&fetch.url, None) else { return };
+        self.responses.asks(Ticket::Page(id), responses::Asked {
+            generation: self.worker.as_ref().map(|worker| worker.generation),
+            kind: fetch.destination,
+            method: fetch.method.name(),
+            url: referrer::without_credentials(&target).without_fragment().as_bytes(),
+            body: &fetch.body,
+            mime: route::header(&fetch.headers, b"content-type"),
+        });
     }
 
     /// A frame of the page's on its line to the network helper.
@@ -637,6 +694,7 @@ impl Hub {
             Some(origin) if origin == fetch.source_origin => {}
             _ => return violation(Violation::Malformed),
         }
+        self.heed(id, &fetch);
         self.held.push_back((id, fetch));
         self.take_up()
     }
@@ -723,6 +781,7 @@ impl Hub {
     /// frame of one that had ended crossed the page's word.
     #[unconfined]
     fn cancel(&mut self, id: u64) -> Result<(), (Who, Broken)> {
+        self.responses.give_up(Ticket::Page(id));
         let held = self.held.len();
         self.held.retain(|entry| entry.0 != id);
         if self.held.len() < held {
@@ -754,6 +813,7 @@ impl Hub {
     /// Gives up everything that the page asked for: it is about to be replaced, or is gone.
     #[unconfined]
     pub fn drop_page(&mut self) {
+        self.responses.leave();
         self.held = VecDeque::new();
         for relay in &mut self.relays {
             if relay.dropped {
@@ -782,6 +842,11 @@ impl Hub {
         };
         if let Some(own) = self.own.as_mut() {
             if own.id == id {
+                // A lookup brings no body, and is no response.
+                if own.max_body > 0 {
+                    self.overhear(Ticket::Document, &frame, last);
+                }
+                let Some(own) = self.own.as_mut() else { return Ok(()) };
                 return own.take(frame, event).map_err(violation);
             }
         }
@@ -850,7 +915,7 @@ impl Hub {
                         }
                         self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(chunks), counted: 0, dropped: true });
                     }
-                    return self.tell(FrameKind::Chunk, page, &cut_short(chunks.unwrap_or(0), Code::ResourceLimit, OVER), true);
+                    return self.cut_off(page, chunks.unwrap_or(0), Code::ResourceLimit, OVER);
                 }
                 if !last {
                     let passed = match chunks {
@@ -859,11 +924,11 @@ impl Hub {
                     };
                     self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), counted: counted.saturating_add(length), dropped: false });
                 }
-                return self.tell(frame.kind, page, ipc::payload_text(frame), last);
+                return self.pass_on(page, frame, last);
             }
         };
         if !ok {
-            return self.tell(FrameKind::Reply, page, ipc::payload_text(frame), true);
+            return self.pass_on(page, frame, true);
         }
         let Some(found) = exchange::resolved(frame) else { return Err(violation(Violation::Malformed)) };
         if let Some(Host::Domain(name)) = target.host() {
@@ -916,6 +981,11 @@ impl Hub {
         self.names.push((name.to_vec(), addresses.to_vec(), os::now_ms().saturating_add(NAME_MS)));
     }
 
+    /// Whether the page has said that it ended.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
+    }
+
     pub fn has_network(&self) -> bool {
         self.network.is_some()
     }
@@ -957,6 +1027,7 @@ impl Hub {
             let _ = child::terminate(&mut self.launcher, network);
         }
         self.own = None;
+        self.responses.ended(Ticket::Document, Some(Code::NetworkError));
         for (id, _) in std::mem::replace(&mut self.held, VecDeque::new()) {
             let _ = self.refuse(id, Code::NetworkError, b"the network helper broke");
         }
@@ -965,7 +1036,7 @@ impl Hub {
             if !relay.dropped {
                 // A page that is gone meanwhile hears nothing.
                 let _ = match relay.stage {
-                    Stage::Fetching(Some(chunks)) => self.tell(FrameKind::Chunk, relay.page, &cut_short(chunks, Code::NetworkError, b"the network helper broke"), true),
+                    Stage::Fetching(Some(chunks)) => self.cut_off(relay.page, chunks, Code::NetworkError, b"the network helper broke"),
                     _ => self.refuse(relay.page, Code::NetworkError, b"the network helper broke"),
                 };
             }
@@ -1054,6 +1125,7 @@ impl Hub {
     /// Gives up the supervisor's own request: what still comes of it is dropped.
     #[unconfined]
     pub fn drop_own(&mut self) {
+        self.responses.cancel(Ticket::Document);
         let Some(own) = self.own.take() else { return };
         if let Some(network) = self.network.as_mut() {
             if let Some(framed) = network.channel.cancel(own.id) {
@@ -1189,7 +1261,7 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, unstarted: _, ca_bundle: _, ends: _, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, news: _, words: _, has_ended: _ } = self;
+        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, unstarted: _, ca_bundle: _, ends: _, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, responses: _, news: _, words: _, has_ended: _ } = self;
         let worker = end(&mut launcher, worker);
         let codec = end(&mut launcher, codec);
         let network = end(&mut launcher, network);

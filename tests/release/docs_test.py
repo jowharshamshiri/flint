@@ -17,6 +17,10 @@ ROWS = {
     "queryAllNodes": "Matches of `queryAll`", "screenshotMaxWidth": "Screenshot", "screenshotMaxHeight": "Screenshot", "screenshotPngBytes": "Screenshot",
     "consoleMessageBytes": "Console message; messages kept", "consoleEntries": "Console message; messages kept", "historyEntries": "History entries",
     "redirects": "Redirects of a navigation", "urlBytes": "`url`",
+    "filters": "Filters of `collect`; `methods` of one", "filterMethods": "Filters of `collect`; `methods` of one",
+    "filterUrlBytes": "A filter's `url`; its `requestBody`", "filterRequestBodyBytes": "A filter's `url`; its `requestBody`", "keptBytes": "Responses that are kept",
+    "keptRequestBodyBytes": "Body of a request that is kept; its address", "keptAddressBytes": "Body of a request that is kept; its address",
+    "takeBytes": "Body in one answer of `take`",
 }
 ELSEWHERE = ("configBytes", "caBundleBytes", "allowOrigins")
 UNTOLD = ("jsonDepth", "duplicateWindow", "requestIdChars", "caBundlePathBytes")

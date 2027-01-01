@@ -123,7 +123,8 @@ def requests(session):
         "info": {}, "navigate": {"url": session.origin + "/one"}, "back": {}, "forward": {}, "reload": {}, "viewport": {"width": 640, "height": 480},
         "query": {"selector": "p"}, "queryAll": {"selector": "p"}, "text": {"node": node}, "attribute": {"node": node, "name": "id"},
         "rect": {"node": node}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "input": {"events": [{"type": "out"}]}, "scroll": {"x": 0, "y": 0},
-        "evaluate": {"source": "() => 1"}, "wait": {"selector": "p", "state": "attached"}, "screenshot": {}, "console": {}, "exportState": {},
+        "evaluate": {"source": "() => 1"}, "wait": {"selector": "p", "state": "attached"}, "collect": {"filters": [{"name": "a"}]},
+        "take": {"timeoutMs": 200}, "screenshot": {}, "console": {}, "exportState": {},
         "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "close": {},
     }
 
@@ -148,7 +149,7 @@ def table(launcher, origin):
                     wanted = "NO_HISTORY"
                 elif method == "navigate":
                     then = "Ready"
-                elif method not in ("info", "viewport", "exportState", "importState"):
+                elif method not in ("info", "viewport", "collect", "take", "exportState", "importState"):
                     wanted = "NO_DOCUMENT"
             elif method == "importState":
                 wanted = "INVALID_REQUEST"
@@ -264,7 +265,7 @@ def watchdog(launcher, origin):
         return Session(launcher, origin, "Ready", TIMEOUT)
 
     # A child that is stopped does nothing any more: only the supervisor ends the command.
-    methods = [m for m in requests(Session(launcher, origin, "Idle")) if m not in ("info", "navigate", "exportState", "importState", "close", "back", "forward", "reload")]
+    methods = [m for m in requests(Session(launcher, origin, "Idle")) if m not in ("info", "navigate", "collect", "take", "exportState", "importState", "close", "back", "forward", "reload")]
     for method in methods:
         session = ready()
         params = requests(session)[method]
@@ -276,7 +277,7 @@ def watchdog(launcher, origin):
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
     in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, selector="p", state="attached", timeoutMs=300)
     session.end()
-    for method, then in [("info", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
+    for method, then in [("info", "Ready"), ("collect", "Ready"), ("take", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
         session = ready()
         params = requests(session)[method]
         os.kill(session.child("flint_worker"), signal.SIGSTOP)

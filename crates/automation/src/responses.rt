@@ -1,0 +1,568 @@
+//! What a program has of the page's responses (docs/specification.md §8.2, "Responses"): the filters that `collect` gives, and the
+//! responses to the requests that one matches, which are kept until `take` has given them. Nothing is kept, or compared, without a filter.
+//!
+//! The supervisor tells of each request, by its `Ticket`, when the page asks (`asks`), when the response's head comes (`head`), with each
+//! piece of the body (`body`) and at the end (`ended`, `give_up`). A request that no filter matches has nothing here, and telling of it does nothing.
+//!
+//! No header of a request comes in here but its body's type, and none of a response that `is_withheld` names is kept.
+
+use std::collections::VecDeque;
+use std::vec::Vec;
+use flint_transport::base64;
+use flint_transport::exchange::{self, Destination, Fetch, Header};
+use flint_transport::route;
+use flint_wire::envelope::Request;
+use flint_wire::errors::Code;
+use flint_wire::text::Text;
+
+/// The most that all kept items have together (§11), and what each counts beside its bytes, as each of its headers counts a part of it.
+pub const MAX_KEPT: usize = 64 * 1024 * 1024;
+const ITEM_BYTES: usize = 256;
+const HEADER_BYTES: usize = 32;
+/// The longest body of a request that is kept.
+pub const MAX_SENT: usize = 1024 * 1024;
+/// The longest address of a request that is kept.
+pub const MAX_ADDRESS: usize = 64 * 1024;
+/// A body is kept in blocks of this many bytes, but for the last: a multiple of three, so that their base64 is that of the whole.
+const BLOCK_BYTES: usize = 768 * 1024;
+/// How many blocks one answer has at most: 9 MiB, which are 12 MiB of base64.
+const PART_BLOCKS: usize = 12;
+
+/// Which request the supervisor tells of: one of the page's, by its number on the page's line, or the navigation's own.
+/// `Refused` is a navigation that is not begun, since its address is not allowed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ticket {
+    Page(u64),
+    Document,
+    Refused,
+}
+
+/// One filter of `collect`'s: what is None, or empty, matches any.
+#[derive(Drop)]
+struct Filter {
+    name: Vec<u8>,
+    url: Option<Vec<u8>>,
+    kinds: Vec<Vec<u8>>,
+    methods: Vec<Vec<u8>>,
+    sent: Option<Vec<u8>>,
+}
+
+/// What a request is, as the filters see it.
+#[derive(Clone, Copy)]
+pub struct Asked<'a> {
+    /// The document that asks; None for the session's own document.
+    pub generation: Option<u64>,
+    pub kind: Destination,
+    pub method: &'a [u8],
+    /// Without a fragment, and without a name or password.
+    pub url: &'a [u8],
+    pub body: &'a [u8],
+    /// The body's Content-Type.
+    pub mime: Option<&'a [u8]>,
+}
+
+/// A response that is kept, or on its way.
+#[derive(Drop)]
+struct Item {
+    filter: Vec<u8>,
+    generation: Option<u64>,
+    kind: Destination,
+    method: Vec<u8>,
+    url: Vec<u8>,
+    mime: Option<Vec<u8>>,
+    /// The request's body, and how long it is; None where it is not kept.
+    sent: Option<Vec<u8>>,
+    sent_bytes: usize,
+    status: Option<u16>,
+    headers: Vec<Header>,
+    /// The response's body, and how long it is; None where it is not kept.
+    blocks: Option<VecDeque<Vec<u8>>>,
+    bytes: usize,
+    /// What it was not whole for.
+    error: Option<&'static [u8]>,
+    /// What it counts toward `MAX_KEPT`.
+    counted: usize,
+}
+
+/// A response on its way.
+#[derive(Drop)]
+struct Open {
+    ticket: Ticket,
+    /// The page has given it up: if it fails now, it is for that.
+    given_up: bool,
+    item: Item,
+}
+
+/// The filters and what is kept.
+#[derive(Drop)]
+pub struct Responses {
+    filters: Vec<Filter>,
+    open: Vec<Open>,
+    /// Each with how many were lost since the one before.
+    kept: VecDeque<(u64, Item)>,
+    /// What is left of the body of the one that was given last.
+    rest: VecDeque<Vec<u8>>,
+    /// How many were lost since the last that is kept.
+    lost: u64,
+    /// What all have together.
+    counted: usize,
+}
+
+/// The names of a response's headers that are not given (§8.2, "Secrets"): what sets or has cookies or credentials.
+const WITHHELD: [&[u8]; 6] = [b"set-cookie", b"set-cookie2", b"cookie", b"cookie2", b"authorization", b"authentication-info"];
+
+/// Whether a response's header is not given.
+pub fn is_withheld(name: &[u8]) -> bool {
+    if let Some(start) = name.get(..6) {
+        if route::same_name(start, b"proxy-") {
+            return true;
+        }
+    }
+    for withheld in WITHHELD {
+        if route::same_name(name, withheld) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The headers that are given.
+fn given(headers: &[Header]) -> Vec<Header> {
+    let mut out: Vec<Header> = Vec::new();
+    for header in headers {
+        if !is_withheld(&header.name) {
+            out.push(header.clone());
+        }
+    }
+    out
+}
+
+/// Where `needle` is in `text` first, from `from` on.
+fn find(text: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if text.len() < needle.len() {
+        return None;
+    }
+    for at in from..(text.len() - needle.len()).saturating_add(1) {
+        if text.get(at..).is_some_and(|rest| rest.starts_with(needle)) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Whether a pattern matches all of `text`: `*` stands for any bytes or none, and every other byte for itself.
+pub fn matches(pattern: &[u8], text: &[u8]) -> bool {
+    let mut parts = pattern.split(|&b| b == b'*');
+    let Some(first) = parts.next() else { return text.len() == 0 };
+    if !text.starts_with(first) {
+        return false;
+    }
+    let mut at = first.len();
+    // Each part but the last is taken where it comes first; the last has to be the end.
+    let mut last: Option<&[u8]> = None;
+    for part in parts {
+        if let Some(middle) = last {
+            match find(text, middle, at) {
+                Some(found) => at = found.saturating_add(middle.len()),
+                None => return false,
+            }
+        }
+        last = Some(part);
+    }
+    match last {
+        Some(end) => match text.get(at..) {
+            Some(rest) => rest.ends_with(end),
+            None => false,
+        },
+        None => at == text.len(),
+    }
+}
+
+impl Filter {
+    fn takes(&self, asked: &Asked<'_>) -> bool {
+        if let Some(url) = &self.url {
+            if !matches(url, asked.url) {
+                return false;
+            }
+        }
+        if !self.kinds.is_empty() && !has(&self.kinds, asked.kind.name()) {
+            return false;
+        }
+        if !self.methods.is_empty() && !has(&self.methods, asked.method) {
+            return false;
+        }
+        match &self.sent {
+            Some(sent) => find(asked.body, sent, 0).is_some(),
+            None => true,
+        }
+    }
+}
+
+fn has(list: &[Vec<u8>], one: &[u8]) -> bool {
+    for entry in list {
+        if entry.as_slice() == one {
+            return true;
+        }
+    }
+    false
+}
+
+/// A filter's array of strings; empty without one.
+fn strings(filter: jaws::Value<'_>, name: &str) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if let Some(list) = filter.get(name) {
+        for element in list.elements() {
+            if let Some(text) = element.as_str() {
+                out.push(text.as_bytes().to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// The filters of a `collect`, which `flint_wire::envelope::parse` has checked.
+fn filters_of(request: &Request) -> Vec<Filter> {
+    let mut out: Vec<Filter> = Vec::new();
+    let Some(list) = request.parameter("filters") else { return out };
+    for filter in list.elements() {
+        let text = |name: &str| -> Option<Vec<u8>> { Some(filter.get(name)?.as_str()?.as_bytes().to_vec()) };
+        let mut kinds = strings(filter, "kinds");
+        if kinds.is_empty() {
+            kinds.push(Destination::Fetch.name().to_vec());
+        }
+        out.push(Filter { name: text("name").unwrap_or(Vec::new()), url: text("url"), kinds, methods: strings(filter, "methods"), sent: text("requestBody") });
+    }
+    out
+}
+
+/// Whether a request is a CORS preflight, which is the browser's own: no page can set this header (Fetch, "forbidden request-header").
+pub fn is_preflight(fetch: &Fetch) -> bool {
+    fetch.method.name() == b"OPTIONS" && route::header(&fetch.headers, b"access-control-request-method").is_some()
+}
+
+impl Responses {
+    pub fn new() -> Responses {
+        Responses { filters: Vec::new(), open: Vec::new(), kept: VecDeque::new(), rest: VecDeque::new(), lost: 0, counted: 0 }
+    }
+
+    /// Takes the filters of a `collect` in place of those before. None of them drops all that is kept.
+    pub fn collect(&mut self, request: &Request) {
+        self.filters = filters_of(request);
+        if self.filters.is_empty() {
+            *self = Responses::new();
+        }
+    }
+
+    /// Whether there are filters, so that requests are to be told of.
+    pub fn is_asked(&self) -> bool {
+        !self.filters.is_empty()
+    }
+
+    /// Counts this much more; false, and counts nothing, if there is no room for it.
+    fn holds(&mut self, more: usize) -> bool
+        ensures within { result ≡ true → self.new.counted ≤ types.responses-MAX_KEPT }
+        ensures none { result ≡ false → self.new.counted ≡ self.old.counted }
+    {
+        if more > MAX_KEPT || self.counted > MAX_KEPT - more {
+            return false;
+        }
+        self.counted += more;
+        true
+    }
+
+    fn release(&mut self, less: usize) {
+        self.counted = self.counted.saturating_sub(less);
+    }
+
+    fn lose(&mut self) {
+        self.lost = self.lost.saturating_add(1);
+    }
+
+    /// A request is made: if a filter matches it, its response is kept.
+    pub fn asks(&mut self, ticket: Ticket, asked: Asked<'_>) {
+        let mut name: Option<Vec<u8>> = None;
+        for filter in &self.filters {
+            if filter.takes(&asked) {
+                name = Some(filter.name.clone());
+                break;
+            }
+        }
+        let Some(filter) = name else { return };
+        if asked.url.len() > MAX_ADDRESS {
+            return self.lose();
+        }
+        let mime = match asked.mime {
+            Some(mime) => Some(mime.to_vec()),
+            None => None,
+        };
+        let mut counted = ITEM_BYTES.saturating_add(filter.len()).saturating_add(asked.method.len()).saturating_add(asked.url.len())
+            .saturating_add(asked.mime.map_or(0, |mime| mime.len()));
+        if !self.holds(counted) {
+            return self.lose();
+        }
+        let mut sent: Option<Vec<u8>> = None;
+        if asked.body.len() <= MAX_SENT && self.holds(asked.body.len()) {
+            counted = counted.saturating_add(asked.body.len());
+            sent = Some(asked.body.to_vec());
+        }
+        let item = Item {
+            filter,
+            generation: asked.generation,
+            kind: asked.kind,
+            method: asked.method.to_vec(),
+            url: asked.url.to_vec(),
+            mime,
+            sent,
+            sent_bytes: asked.body.len(),
+            status: None,
+            headers: Vec::new(),
+            blocks: Some(VecDeque::new()),
+            bytes: 0,
+            error: None,
+            counted,
+        };
+        self.open.push(Open { ticket, given_up: false, item });
+    }
+
+    /// Whether the response of this request is kept, and is not over.
+    pub fn is_open(&self, ticket: Ticket) -> bool {
+        for open in &self.open {
+            if open.ticket == ticket {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes the response of this request from those on their way.
+    fn close(&mut self, ticket: Ticket) -> Option<Open> {
+        let mut found: Option<Open> = None;
+        let mut others: Vec<Open> = Vec::new();
+        for open in std::mem::replace(&mut self.open, Vec::new()) {
+            if open.ticket == ticket && found.is_none() { found = Some(open) } else { others.push(open) }
+        }
+        self.open = others;
+        found
+    }
+
+    /// The response's head came. Nobody reads the body of a redirect, so that is over with it.
+    pub fn head(&mut self, ticket: Ticket, status: u16, headers: &[Header]) {
+        let Some(mut open) = self.close(ticket) else { return };
+        let headers = given(headers);
+        let mut counted: usize = 0;
+        for header in &headers {
+            counted = counted.saturating_add(HEADER_BYTES).saturating_add(header.name.len()).saturating_add(header.value.len());
+        }
+        if !self.holds(counted) {
+            self.release(open.item.counted);
+            return self.lose();
+        }
+        open.item.counted = open.item.counted.saturating_add(counted);
+        let leads_on = route::is_redirect(status) && route::header(&headers, b"location").is_some();
+        open.item.status = Some(status);
+        open.item.headers = headers;
+        if leads_on {
+            open.item.blocks = None;
+            self.keep(open.item);
+        } else {
+            self.open.push(open);
+        }
+    }
+
+    /// More of the response's body came. If there is no room for it, none of the body is kept.
+    pub fn body(&mut self, ticket: Ticket, bytes: &[u8]) {
+        let Some(mut open) = self.close(ticket) else { return };
+        open.item.bytes = open.item.bytes.saturating_add(bytes.len());
+        if let Some(mut blocks) = open.item.blocks.take() {
+            if self.holds(bytes.len()) {
+                open.item.counted = open.item.counted.saturating_add(bytes.len());
+                add(&mut blocks, bytes);
+                open.item.blocks = Some(blocks);
+            } else {
+                let mut dropped: usize = 0;
+                for block in &blocks {
+                    dropped = dropped.saturating_add(block.len());
+                }
+                self.release(dropped);
+                open.item.counted = open.item.counted.saturating_sub(dropped);
+            }
+        }
+        self.open.push(open);
+    }
+
+    /// The page gives a request up: if it fails from now on, it is for that.
+    pub fn give_up(&mut self, ticket: Ticket) {
+        for open in &mut self.open {
+            if open.ticket == ticket {
+                open.given_up = true;
+            }
+        }
+    }
+
+    /// The request is over: `error` is what it failed of.
+    pub fn ended(&mut self, ticket: Ticket, error: Option<Code>) {
+        let Some(mut open) = self.close(ticket) else { return };
+        open.item.error = match error {
+            Some(_) if open.given_up => Some(b"CANCELED"),
+            Some(code) => Some(reason(code)),
+            None => None,
+        };
+        self.keep(open.item);
+    }
+
+    /// What is still to come of a response is dropped.
+    pub fn cancel(&mut self, ticket: Ticket) {
+        self.give_up(ticket);
+        self.ended(ticket, Some(Code::NetworkError));
+    }
+
+    /// The page is gone: so are its requests that are not over.
+    pub fn leave(&mut self) {
+        let mut others: Vec<Open> = Vec::new();
+        for mut open in std::mem::replace(&mut self.open, Vec::new()) {
+            match open.ticket {
+                Ticket::Page(_) => {
+                    open.item.error = Some(b"CANCELED");
+                    self.keep(open.item);
+                }
+                Ticket::Document | Ticket::Refused => others.push(open),
+            }
+        }
+        self.open = others;
+    }
+
+    fn keep(&mut self, item: Item) {
+        let lost = std::mem::replace(&mut self.lost, 0);
+        self.kept.push_back((lost, item));
+    }
+
+    /// The result of a `take` that has something to give: the next response, or more of the body of the one before. None if nothing is kept.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        let mut out = Text::new();
+        if !self.rest.is_empty() {
+            out.raw(b"{\"lost\":0,\"item\":{\"type\":\"rest\"");
+            self.part(&mut out);
+            out.raw(b"}}");
+            return Some(out.bytes);
+        }
+        let (lost, item) = self.kept.pop_front()?;
+        out.raw(b"{\"lost\":");
+        out.number(lost);
+        out.raw(b",\"item\":{\"type\":\"response\"");
+        push_head(&mut out, &item);
+        let mut held: usize = 0;
+        match item.blocks {
+            Some(blocks) => {
+                for block in &blocks {
+                    held = held.saturating_add(block.len());
+                }
+                self.rest = blocks;
+                self.part(&mut out);
+            }
+            None => out.raw(b",\"base64\":null,\"more\":false"),
+        }
+        // What of its body goes out counts no more with each part that does.
+        self.release(item.counted.saturating_sub(held));
+        out.raw(b"}}");
+        Some(out.bytes)
+    }
+
+    /// Writes as much of the body that is being given as one answer has.
+    fn part(&mut self, out: &mut Text) {
+        out.raw(b",\"base64\":\"");
+        for _ in 0..PART_BLOCKS {
+            let Some(block) = self.rest.pop_front() else { break };
+            base64::push(&mut out.bytes, &block);
+            self.release(block.len());
+        }
+        out.raw(b"\",\"more\":");
+        out.boolean(!self.rest.is_empty());
+    }
+
+    /// The result of a `take` that has nothing to give.
+    pub fn nothing(&mut self) -> Vec<u8> {
+        let mut out = Text::new();
+        out.raw(b"{\"lost\":");
+        out.number(std::mem::replace(&mut self.lost, 0));
+        out.raw(b",\"item\":null}");
+        out.bytes
+    }
+}
+
+/// What a response that is not whole is told with (schemas/wire-v1.json, "response").
+fn reason(code: Code) -> &'static [u8] {
+    match code {
+        Code::TlsError | Code::Timeout | Code::ResourceLimit | Code::PolicyDenied => code.name(),
+        _ => Code::NetworkError.name(),
+    }
+}
+
+/// Adds bytes to a body's blocks, each of which but the last is full.
+fn add(blocks: &mut VecDeque<Vec<u8>>, bytes: &[u8]) {
+    let mut room: usize = 0;
+    if let Some(last) = blocks.back_mut() {
+        room = BLOCK_BYTES.saturating_sub(last.len()).min(bytes.len());
+        last.extend_from_slice(&bytes[..room]);
+    }
+    for block in bytes[room..].chunks(BLOCK_BYTES) {
+        blocks.push_back(block.to_vec());
+    }
+}
+
+/// The members of a response but its body.
+fn push_head(out: &mut Text, item: &Item) {
+    out.raw(b",\"filter\":");
+    out.string(&item.filter);
+    out.raw(b",\"generation\":");
+    match item.generation {
+        Some(generation) => out.counter(generation),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",\"kind\":");
+    out.string(item.kind.name());
+    out.raw(b",\"request\":{\"method\":");
+    out.string(&item.method);
+    out.raw(b",\"url\":");
+    out.string(&item.url);
+    out.raw(b",\"type\":");
+    match &item.mime {
+        Some(mime) => out.string(&exchange::widened(mime)),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",\"size\":");
+    out.number(item.sent_bytes as u64);
+    out.raw(b",\"base64\":");
+    match &item.sent {
+        Some(sent) => {
+            out.raw(b"\"");
+            base64::push(&mut out.bytes, sent);
+            out.raw(b"\"");
+        }
+        None => out.raw(b"null"),
+    }
+    out.raw(b"},\"status\":");
+    match item.status {
+        Some(status) => out.number(status as u64),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",\"headers\":[");
+    let mut first = true;
+    for header in &item.headers {
+        if !first {
+            out.raw(b",");
+        }
+        first = false;
+        out.raw(b"{\"name\":");
+        out.string(&exchange::widened(&header.name));
+        out.raw(b",\"value\":");
+        out.string(&exchange::widened(&header.value));
+        out.raw(b"}");
+    }
+    out.raw(b"],\"error\":");
+    match item.error {
+        Some(error) => out.string(error),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",\"size\":");
+    out.number(item.bytes as u64);
+}

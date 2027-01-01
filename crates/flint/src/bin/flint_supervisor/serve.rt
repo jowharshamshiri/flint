@@ -16,6 +16,7 @@
 use flint_automation::console::Console;
 use flint_automation::reply;
 use flint_automation::request;
+use flint_automation::responses::Ticket;
 use flint_automation::result;
 use flint_automation::state::{self, Admission, State};
 use flint_automation::wait;
@@ -440,11 +441,14 @@ fn failed(session: &mut Session, failure: Failure) -> Astray {
 fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by: Option<Url>, source: Option<Source>, step: Move, target: Option<usize>, deadline: u64)
     -> Result<(), Astray>
 {
-    if let Err(denial) = session.hub.broker.allow.authorize(&url) {
+    let allowed = session.hub.broker.allow.authorize(&url);
+    let trip = Trip::new(url, by.as_ref(), source.clone(), post, deadline);
+    if let Err(denial) = allowed {
+        session.hub.heed_trip(Ticket::Refused, &trip);
+        session.hub.responses.ended(Ticket::Refused, Some(Code::PolicyDenied));
         return Err(failed(session, Failure::Denied(denial.message())));
     }
     session.hub.drop_own();
-    let trip = Trip::new(url, by.as_ref(), source.clone(), post, deadline);
     session.travel = Some(Travel { trip, delivery: None, step, target, source, by_page: by.is_some(), deadline });
     Ok(())
 }
@@ -488,6 +492,7 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
     loop {
         let Some(mut travel) = session.travel.take() else { return Ok(true) };
         if os::remaining(travel.deadline) == 0 {
+            session.hub.responses.ended(Ticket::Document, Some(Code::Timeout));
             return Err(if travel.delivery.is_some() && session.hub.is_asked() {
                 lost(session, Who::Worker, Broken::Timeout)
             } else {
@@ -694,6 +699,7 @@ fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astr
     match (who, is_delivering(session)) {
         (Who::Network, false) => {
             session.travel = None;
+            session.hub.responses.ended(Ticket::Document, Some(Code::NetworkError));
             Err(failed(session, Failure::Broken(broken)))
         }
         // The page's own requests fail with it, and so does the rest of its document.
@@ -1109,22 +1115,7 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
             }
         }
         let generation = session.next_generation;
-        let went = if is_delivering(session) {
-            Ok(true)
-        } else {
-            match absorb(session) {
-                Some(wanted) => {
-                    let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-                    set_off(session, wanted, deadline)
-                }
-                None => Ok(true),
-            }
-        };
-        let went = match went {
-            Ok(_) => advance(session),
-            Err(astray) => Err(astray),
-        };
-        match went {
+        match go_along(session) {
             Ok(_) => {}
             Err(astray) => if astray.stays {
                 let _ = tell_astray(session, astray);
@@ -1137,6 +1128,52 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
             asked = false;
         }
     }
+}
+
+/// Gives the program the next response that is kept for it, once there is one; what is kept is given in every state. The page goes on meanwhile, as in a wait.
+#[unconfined]
+fn take(session: &mut Session, request: &Request) -> Handled {
+    let id = &request.id;
+    let ends = os::now_ms().saturating_add(wait::time_of(request, session.timeout_ms as u64));
+    loop {
+        if let Some(result) = session.hub.responses.take() {
+            return answer(envelope::success(id, &result));
+        }
+        // Without a page, or a filter, nothing comes.
+        let comes = session.hub.responses.is_asked() && (session.travel.is_some() || session.document.is_some() && !session.hub.has_ended());
+        if !comes || os::remaining(ends) == 0 {
+            return answer(envelope::success(id, &session.hub.responses.nothing()));
+        }
+        if let Err((who, broken)) = session.hub.round(false, ends) {
+            if who == Who::Network && session.travel.is_none() {
+                if !session.hub.restart_network() {
+                    return broke(session, id, who, broken);
+                }
+            } else if session.travel.is_none() {
+                return broke(session, id, who, broken);
+            } else if let Err(astray) = unsettled(session, who, broken) {
+                return failure_of(id, astray);
+            }
+        }
+        if let Err(astray) = go_along(session) {
+            if !astray.stays {
+                return failure_of(id, astray);
+            }
+            let _ = tell_astray(session, astray);
+        }
+    }
+}
+
+/// Goes on with where the page goes by itself while a command waits, as far as that goes without waiting.
+#[unconfined]
+fn go_along(session: &mut Session) -> Result<bool, Astray> {
+    if !is_delivering(session) {
+        if let Some(wanted) = absorb(session) {
+            let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
+            set_off(session, wanted, deadline)?;
+        }
+    }
+    advance(session)
 }
 
 /// Takes what the page wrote to its console since it was asked last into the session's ring: whether the page is there still, or an error if
@@ -1216,7 +1253,7 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
         if request.method == Method::Wait {
             return wait_command(session, &request, wait::time_of(&request, session.timeout_ms as u64));
         }
-        if request.method != Method::Close {
+        if state::admit(State::Loading, request.method) != Admission::Run {
             if let Err(astray) = arrive(session) {
                 if !tell_astray(session, astray) {
                     return Handled { response: envelope::failure(Some(id), Code::Internal, b"a child could not be ended"), close: false, fatal: true };
@@ -1282,6 +1319,11 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
         Method::ImportState => import_state(session, &request),
         Method::Screenshot => screenshot(session, &request),
         Method::Query | Method::QueryAll | Method::Text | Method::Attribute | Method::Rect => page_command(session, &request),
+        Method::Collect => {
+            session.hub.responses.collect(&request);
+            answer(envelope::success(id, b"{}"))
+        }
+        Method::Take => take(session, &request),
         Method::Wait => {
             let time = wait::time_of(&request, session.timeout_ms as u64);
             wait_command(session, &request, time)
