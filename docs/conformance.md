@@ -8,16 +8,18 @@ rules file under `tests/profiles/`; a test fails if the committed manifest is no
 
 What of F20 is there today: a session's `timeZone`, which is the local time of Date, and its `locale`, which `navigator.language`, `navigator.languages` and the
 `Accept-Language` of every request name (`tests/page/locality_test.py`); `Intl` with `getCanonicalLocales`, `supportedValuesOf`, `NumberFormat`, `DateTimeFormat`,
-`PluralRules`, `ListFormat`, `RelativeTimeFormat`, `Locale`, `Segmenter` and `Collator`; and `toLocaleString`, `toLocaleDateString`, `toLocaleTimeString`, `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` by them. Texts are those of Unicode CLDR 49. Where they differ from those of browsers, which have ICU,
+`PluralRules`, `ListFormat`, `RelativeTimeFormat`, `Locale`, `Segmenter`, `Collator` and `DisplayNames`; and `toLocaleString`, `toLocaleDateString`, `toLocaleTimeString`, `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` by them. Texts are those of Unicode CLDR 49. Where they differ from those of browsers, which have ICU,
 the can polyglot's `conformance/README.md` says why.
 
 What is not:
 
-- **The rest of `Intl`:** DisplayNames. A script that uses it without a test for it throws a TypeError.
+- **DurationFormat.** A script that uses it without a test for it throws a TypeError.
 - **Three kinds of order:** `zhuyin` and `unihan`, by which Chinese characters stand by their sound in Zhuyin and by their radicals, and `searchjl`, which finds Korean by first consonants. A Collator that is asked for one has the
   language's own, `resolvedOptions()` says so, and Locale's `getCollations` does not name them.
 - **Greek capitals without accents:** `toLocaleUpperCase('el')` keeps them, as Unicode's default conversion does, where browsers drop them. Only the letters of Turkish, Azeri and Lithuanian have capitals of their own.
-- **The calendars** `japanese`, `islamic-civil`, `islamic-tbla` and `islamic-umalqura`. A format that is asked for one has the locale's own, and `resolvedOptions()` says so.
+- **Calendars with other rules:** `chinese`, `dangi`, `hebrew`, `indian`, `coptic`, `ethiopic`, `ethioaa`, and the Islamic ones by sighting, `islamic` and `islamic-rgsa`. A format that is asked for one has the locale's own, and
+  `resolvedOptions()` says so. Of those that are there, `japanese` counts by the emperors since 23 October 1868 and before by the Gregorian eras, as CLDR 49 has it, and the Islamic ones name the years before the Hijra as such.
+- **Dates by `iso8601`** are as ISO 8601 writes them if they are whole and of numbers, `2027-01-01`, and else as the language writes those of the Gregorian calendar, where browsers write `2027 January 1` in most languages.
 - **The names of time zones.** `Date.prototype.toString` and `toTimeString` name a zone as the Time Zone Database does, `GMT+0200 (CEST)`, where browsers
   write its name in the page's language. UTC is `Coordinated Universal Time`. ECMA-262 2026 §21.4.4.41.3 leaves the name to the implementation.
 
@@ -1330,7 +1332,6 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
 | `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
 | `intl` | §9 F20, out of profile: DurationFormat, Temporal, other calendars and other languages | 2208: these, with six cases of the Chinese and the dangi calendar and three that need Manx, Slovenian or Serbian |
-| `intl-to-come` | §9 F20, in the profile: what is not there yet, [above](#internationalization-f20) | 60 |
 | `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8359: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition; and `test/staging/sm/statements/regress-642975.js`, which reads `RegExp.lastMatch` of the legacy-regexp proposal without its feature |
 | `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
