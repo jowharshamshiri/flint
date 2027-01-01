@@ -2,8 +2,8 @@
 
     generate.py languages.txt ZONES TZDATA cldr-json.zip LANGUAGES > crates/flint/resources/intl.dat
 
-ZONES is the folder that zones.sh makes, TZDATA the archive that it makes it from, and LANGUAGES a tar of the files that the can polyglot's
-own program makes from CLDR: one for each language, and `shared`. //tables/intl:intl_data_test makes the file anew and compares it with the one in the tree.
+ZONES is the folder that zones.sh makes, TZDATA the archive that it makes it from, and LANGUAGES the tar that
+languages.py makes from CLDR by the can polyglot's own program: a file for each language, and `shared`. //tables/intl:intl_data_test makes the file anew and compares it with the one in the tree.
 
 The file has records, each with a name; crates/wire/src/records.rt reads it. Every number has 4 bytes, the lowest first:
 
