@@ -21,7 +21,7 @@ from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
 
 LANGUAGES = "ar cs da de en es fa fr he hi id it ja ko nl pl pt ru sv th tr uk vi zh".split()
 ASKED = f"""() => {LANGUAGES}.map(l => [new Date(0).toLocaleDateString(l, {{dateStyle: 'full', timeZone: 'Asia/Tehran'}}), (1234.5).toLocaleString(l),
-    new Intl.PluralRules(l).select(2), ['\\u00e4', 'ch', '\\u4e00', 'z', '\\u4e01', 'A', 'd', 'a', '\\u00f6', '2', '10', 'i', '\\u0131'].sort(new Intl.Collator(l).compare).join('')].join(' '))"""
+    new Intl.PluralRules(l).select(2), new Intl.DisplayNames(l, {{type: 'region'}}).of('JP'), new Date(0).toLocaleDateString(l, {{calendar: 'islamic-umalqura', timeZone: 'UTC'}}), ['\\u00e4', 'ch', '\\u4e00', 'z', '\\u4e01', 'A', 'd', 'a', '\\u00f6', '2', '10', 'i', '\\u0131'].sort(new Intl.Collator(l).compare).join('')].join(' '))"""
 # What some languages have for their own, as Node.js sorts it: in Danish capitals come first and ä last, in Czech ch after h, in Turkish the i without a dot
 # before the other, and in Chinese characters by their sound before all letters.
 SORTED = {"en": "102aA\u00e4chdi\u0131\u00f6z\u4e00\u4e01", "da": "102Aachdi\u0131z\u00e4\u00f6\u4e00\u4e01", "cs": "102aA\u00e4dchi\u0131\u00f6z\u4e00\u4e01", "tr": "102aA\u00e4chd\u0131i\u00f6z\u4e00\u4e01", "zh": "102\u4e01\u4e00aA\u00e4chdi\u0131\u00f6z"}
@@ -123,7 +123,7 @@ def main():
             told = {kind: session(folder, origin, work, lambda flint: value(flint, ASKED)) for kind, folder in folders.items()}
             check(len(set(map(str, told.values()))) == 1, "both give the same answers", told)
             answer = told[True]
-            check(len(set(answer)) == len(LANGUAGES) and answer[4].startswith("Thursday, January 1, 1970 1,234.5 other "), "each language its own", answer)
+            check(len(set(answer)) == len(LANGUAGES) and answer[4].startswith("Thursday, January 1, 1970 1,234.5 other Japan 10/22/1389 AH "), "each language its own", answer)
             orders = {language: answer[LANGUAGES.index(language)].split(" ")[-1] for language in SORTED}
             check(orders == SORTED, "each language has its own order", orders)
             # memory
