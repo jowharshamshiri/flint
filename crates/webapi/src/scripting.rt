@@ -12,6 +12,7 @@ use crate::csp;
 use muzzle::Inline;
 use crate::dynamic;
 use crate::encoding::{self, Declared};
+use crate::custom;
 use crate::events::fire;
 use crate::exception;
 use crate::frames;
@@ -137,6 +138,9 @@ pub struct Scripting {
     /// The scripts running that the parser runs: only they may write to it.
     writers: u32,
     ignore_destructive_writes: u32,
+    /// How many elements the parser is having made by their constructors, which may write nothing to it ("throw-on-dynamic-markup-insertion
+    /// counter", HTML §8.4).
+    constructing: u32,
     /// The steps of what the parser did to the tree are running, not those of a script's operation.
     pub by_parser: bool,
     /// The line and the column of the text of the script element that the parser has just read, until it is prepared.
@@ -181,6 +185,7 @@ impl Scripting {
             current: None,
             writers: 0,
             ignore_destructive_writes: 0,
+            constructing: 0,
             by_parser: false,
             place: None,
             certain: false,
@@ -503,8 +508,12 @@ fn parse(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
                     return Ok(());
                 }
             }
-            // It was upgraded as it was settled.
-            Yield::Custom => checkpoint(agent, budget)?,
+            Yield::Custom => {
+                make_custom(agent, true, budget)?;
+                if agent.host.page.scripting.parser.is_none() {
+                    return Ok(());
+                }
+            }
             Yield::Done => return stop(agent, budget),
         }
     }
@@ -530,9 +539,66 @@ fn refuses(agent: &mut Agent<Window>) -> Completion<bool> {
     Ok(true)
 }
 
+/// Has the constructor of a custom element make the one that the parser wants, if its name is defined ("create an element for a token", HTML
+/// §13.2.6.1): it is made and gets its attributes, and its reactions to them run, before the parser puts it into the tree. `alone` says that no
+/// script called the parser.
+#[unconfined]
+fn make_custom(agent: &mut Agent<Window>, alone: bool, budget: u32) -> Completion<()> {
+    let wanted = match &agent.host.page.scripting.parser {
+        Some(parser) => parser.wanted().cloned(),
+        None => return Err(Abrupt::Defect),
+    };
+    // The last one is in its place, which it has heard of.
+    let Some(wanted) = wanted else { return Ok(()) };
+    // What is in a template is in a document of its own, without a window.
+    if wanted.document != agent.host.page.document || !custom::is_defined(&agent.host, &wanted.local, wanted.is.as_deref()) {
+        return Ok(());
+    }
+    if alone {
+        checkpoint(agent, budget)?;
+        if agent.host.page.scripting.parser.is_none() {
+            return Ok(());
+        }
+    }
+    agent.host.page.scripting.constructing = agent.host.page.scripting.constructing.saturating_add(1);
+    let made = construct_custom(agent, wanted, budget);
+    agent.host.page.scripting.constructing = agent.host.page.scripting.constructing.saturating_sub(1);
+    let node = made?;
+    let host = &mut agent.host;
+    let Some(parser) = &mut host.page.scripting.parser else { return Ok(()) };
+    // One that its reactions put into another document is not for this one: the parser makes a plain one then.
+    let _ = parser.give(&host.nodes.dom, node);
+    Ok(())
+}
+
+/// The custom element that the parser wants, with its attributes, and in no tree.
+#[unconfined]
+fn construct_custom(agent: &mut Agent<Window>, wanted: hatch::Wanted, budget: u32) -> Completion<NodeId> {
+    let plain = done!(agent, agent.host.nodes.dom.create_element(wanted.document, name::Namespace::Html, None, wanted.local));
+    let base = agent.roots.len();
+    let object = custom::created(agent, plain, wanted.is, budget)?;
+    agent.roots.push(object);
+    let node = match nodes::node_of(agent, object) {
+        Some(node) => node,
+        None => return Err(Abrupt::Defect),
+    };
+    done!(agent, agent.host.nodes.dom.append_attributes(node, wanted.attributes));
+    let settled = settle_parsed(agent, budget);
+    agent.roots.truncate(base);
+    settled?;
+    if done!(agent, agent.host.nodes.dom.parent(node)).is_some() {
+        done!(agent, agent.host.nodes.dom.remove(node, false));
+    }
+    Ok(node)
+}
+
 /// The steps of what the parser did to the tree.
 #[unconfined]
 fn settle_parsed(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    // A root that a template declared is no change of the tree, and hides what its host has.
+    if agent.host.page.scripting.parser.as_mut().map_or(false, |parser| parser.has_left_out()) {
+        agent.host.page.styles.tree_has_changed();
+    }
     agent.host.page.scripting.by_parser = true;
     let settled = node_api::settle(agent, budget);
     agent.host.page.scripting.by_parser = false;
@@ -1367,7 +1433,7 @@ fn insert(agent: &mut Agent<Window>, id: u32, node: NodeId, this: Value, texts: 
     let scripting = &agent.host.page.scripting;
     let state = dynamic::Document {
         xml,
-        throw_counter: 0,
+        throw_counter: agent.host.page.scripting.constructing,
         ignore_destructive_writes: if in_page { scripting.ignore_destructive_writes } else { 0 },
         unload_counter: 0,
         active_parser_aborted: false,
@@ -1417,7 +1483,7 @@ fn write_steps(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
         }
         match yielded {
             Yield::Script(element) => end_tag(agent, element, budget)?,
-            Yield::Custom => {}
+            Yield::Custom => make_custom(agent, false, budget)?,
             Yield::NeedInput | Yield::Done => {
                 if !is_paused(agent) {
                     return Ok(());
