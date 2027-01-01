@@ -199,8 +199,11 @@ after each poll that says standard output is ready, so that it never waits for a
 finished before an answer.
 
 A dialog of the page's script is a request on the page's line to the network, `{"dialog":{"kind","text","offered"}}`, which the supervisor
-answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it a tenth of a command's time,
-and at least 300 ms, before that ends (half of a time under 600 ms), and as the document is left. It passes on no input meanwhile, so that the
+answers itself, by `{"accept","late","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it a tenth of a command's time,
+and at least 300 ms, before that ends (half of a time under 600 ms), and as the document is left. A page that is about to go elsewhere is told and its user asked before the worker says where to
+(`flint_webapi::history::decide`), so a command's answer still comes after that; a frame, in a task of its own, where something in it listens.
+For the program's own navigation the supervisor asks the worker, by `{"leave":{}}`, to tell the page, and waits 250 ms at the most.
+`late` in the answer to a dialog says that the time was over. The supervisor passes on no input while a dialog is open, so that the
 host's answer is never behind more than the worker takes. The request has room beside the 8 exchanges that a page may have open: a line
 takes 64.
 

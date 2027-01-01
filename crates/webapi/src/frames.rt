@@ -13,7 +13,7 @@ use crate::cors::Credentials;
 use crate::crossing;
 use crate::csp;
 use muzzle::{Csp, Disposition, Inline};
-use crate::events::{self, fire};
+use crate::events::{fire_before_unload, hears_any, self, fire};
 use crate::fetch::{Mode, Referrer, Request, Response};
 use crate::headers::{self, extract_mime_type};
 use crate::history::{self, Navigation, Place, Post, Source};
@@ -130,6 +130,8 @@ pub enum FrameTask {
     Storage(Told),
     /// The script of a `javascript:` URL is to run in the frame.
     Script(u64, u64, Vec<u8>),
+    /// The frame is to show another document, which the one of this realm asked for, and its own listens to hear that it is left.
+    Leave(u64, u64, u32, Box<Place>),
 }
 
 /// A document to show, before there is any of it.
@@ -804,6 +806,59 @@ fn go(agent: &mut Agent<Window>, number: u64, place: Place, budget: u32) -> Comp
         leave(agent, before)?;
         return went;
     }
+    if wanted.url.scheme() != "javascript" && hears_it_left(&agent.host, realm) {
+        // It is told in a task of its own, before anything is fetched (§7.4.2.2).
+        let by = agent.host.page.realm;
+        let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
+        frame.navigation = frame.navigation.saturating_add(1);
+        let navigation = frame.navigation;
+        return later(agent, parent, FrameTask::Leave(number, navigation, by, Box::new(place)));
+    }
+    set_out(agent, number, place)
+}
+
+/// Whether the document of `realm`, or one in its frames, listens for `beforeunload`.
+fn hears_it_left(host: &Window, realm: u32) -> bool {
+    let mut realms: Vec<u32> = vec![realm];
+    let mut windows: Vec<Target> = Vec::new();
+    while let Some(realm) = realms.pop() {
+        if let Some(local) = host.local(realm) {
+            windows.push(Target::Host(local.window));
+        }
+        // A frame's document is in no frame of its own, so this comes to an end.
+        if windows.len() <= host.frames.list.len() {
+            realms.extend(host.frames.list.iter().filter(|frame| frame.parent == realm).map(|frame| frame.realm));
+        }
+    }
+    hears_any(host, &windows, b"beforeunload")
+}
+
+/// The document of a frame is told that it is left, and its user is asked where it wants that: the frame sets out unless he says no.
+#[unconfined]
+fn leave_frame(agent: &mut Agent<Window>, number: u64, navigation: u64, by: u32, place: Place, budget: u32) -> Completion<()> {
+    let realm = match agent.host.frames.at(number) {
+        Some(frame) if frame.navigation == navigation => frame.realm,
+        _ => return Ok(()),
+    };
+    let before = enter(agent, realm)?;
+    let may = history::may_leave_with(agent, false, budget);
+    leave(agent, before)?;
+    // What it did meanwhile may have taken the frame away, or sent it elsewhere.
+    if !may? || agent.host.frames.at(number).map_or(true, |frame| frame.navigation != navigation) || agent.host.local(by).is_none() {
+        return Ok(());
+    }
+    let before = enter(agent, by)?;
+    let went = set_out(agent, number, place);
+    leave(agent, before)?;
+    went
+}
+
+/// Has the frame of this number go where `place` says, which the entered document asks for.
+#[unconfined]
+fn set_out(agent: &mut Agent<Window>, number: u64, place: Place) -> Completion<()> {
+    let wanted = place.wanted.clone();
+    let Some(frame) = agent.host.frames.at(number) else { return Ok(()) };
+    let (parent, element) = (frame.parent, frame.element);
     let fetch = frame.fetch;
     stop_fetch(agent, fetch)?;
     let by = agent.host.page.realm;
@@ -1228,6 +1283,7 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
         Some(FrameTask::Show(number, navigation, made)) => show(agent, number, navigation, *made, budget),
         Some(FrameTask::Script(number, navigation, source)) => run_script(agent, number, navigation, &source, budget),
         Some(FrameTask::Storage(told)) => storage::hear(agent, &told, budget),
+        Some(FrameTask::Leave(number, navigation, by, place)) => leave_frame(agent, number, navigation, by, *place, budget),
         None => Ok(()),
     }
 }
@@ -1580,6 +1636,23 @@ fn keep_navigations(agent: &mut Agent<Window>) -> Completion<()> {
         }
     }
     Ok(())
+}
+
+/// Tells the entered document and those in its frames that they are about to be left: whether any asks that its user be asked.
+#[unconfined]
+pub fn before_unload(agent: &mut Agent<Window>, budget: u32) -> Completion<bool> {
+    if budget == 0 {
+        return Ok(false);
+    }
+    let mut asks = fire_before_unload(agent, budget)?;
+    for number in children(agent) {
+        let Some(realm) = agent.host.frames.at(number).map(|frame| frame.realm) else { continue };
+        let before = enter(agent, realm)?;
+        let asked = before_unload(agent, budget - 1);
+        leave(agent, before)?;
+        asks = asked? || asks;
+    }
+    Ok(asks)
 }
 
 /// Fires the events of a document that goes away, and those of the documents in its frames.
