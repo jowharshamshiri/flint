@@ -223,7 +223,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
-| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
+| `custom-elements` | the same | Scoped registries, form-associated elements with what ElementInternals has for them, and the ARIA members of ElementInternals |
 | `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter`, and of a document `anchors`, `all`, `embeds` and `plugins`; `show()` of a dialog, `list` of an input, `form` of an `object`, `appendHTMLUnsafe`, `prependHTMLUnsafe` and `CSS.highlights`; and the groups of `details` that a `name` makes |
 | `xpath-xslt` | the same | XPath and XSLT |
 | `domparser-xmlserializer` | the same | XMLSerializer |
@@ -274,7 +274,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `selectors-outside-profile` | F09's list of selectors | `:lang()`, `:invalid`, `::first-line`, `::first-letter` |
 | `at-rules-outside-profile` | F09's list of features | @container |
 | `properties-outside-profile` | F10, F11 | `content-visibility`; `reading-flow` and `reading-order`, 27 cases of `shadow-dom/focus-navigation/` |
-| `test-harness-actions` | §2 Excluded: accessibility platform bridges | A subtest that asks its driver for an element's computed role |
+| `test-harness-actions` | §2 Excluded: accessibility platform bridges | A case or a subtest that asks its driver for an element's computed role |
 
 The cases and subtests that `contradicts-frozen-standard` takes out:
 
@@ -330,7 +330,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
-| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
+| `custom-elements` | the same | Scoped registries |
 | `selectors-outside-profile` | F09's list of selectors | Pseudo-classes and pseudo-elements that F09 does not name |
 | `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features, in `@media` and `matchMedia` |
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
@@ -961,8 +961,10 @@ page's scripts. It keeps 199 interfaces:
   they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. `:defined` matches, in selectors and styles, each
   element but one that waits for its definition or whose constructor failed. The document's parser has the constructor of a defined name make
   the element, before it has attributes, children or a parent; `document.write` and its like throw meanwhile. What a fragment's markup has is upgraded as it comes into the document. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
-  `attachInternals`, and what `:state()` asks for: that selector is read and matches nothing. `define` reads `formAssociated` and the callbacks that go with it,
-  which nothing calls yet, and of `disabledFeatures` only `shadow` names something that an element has.
+  and form-associated elements: `define` reads `formAssociated` and the callbacks that go with it, which nothing calls.
+- ElementInternals (HTML): `attachInternals` gives an autonomous custom element its one, unless the definition's `disabledFeatures` name `internals`, with
+  `shadowRoot`, a closed one too, and `states`, a CustomStateSet, which `:state()` asks of in selectors and styles. Not covered, and absent: what it has for
+  forms, its labels and the ARIA members.
 - Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
   `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets`, `adoptedStyleSheets`, `elementFromPoint` and `elementsFromPoint`, which browsers have there and the standard has of documents alone; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
@@ -1040,7 +1042,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `transports-outside-profile` | F07: APIs outside profile absent | WebSocket, EventSource, WebTransport, sendBeacon |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `web-assembly` | §2 Excluded | WebAssembly |
-| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()`; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
+| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, form-associated elements with what ElementInternals has for them, and the ARIA members of ElementInternals; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
 | `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
@@ -1260,7 +1262,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
-| `custom-elements` | F04, F07: the same | `ElementInternals` and form-associated custom elements | 1 |
+| `custom-elements` | F04, F07: the same | Form-associated custom elements | 1 |
 | `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
 | `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
 | `structured-clone` | F07: the same | Cases that are told by `postMessage` | 6 |

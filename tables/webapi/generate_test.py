@@ -76,6 +76,10 @@ def main(argv):
     check([(m[0], m[3], m[4]) for m in t.members]
           == [("item", 1, 0), ("entries", 0, g.ITERATOR), ("keys", 0, 0), ("values", 0, 0), ("forEach", 1, 0)],
           "only an iterable of pairs has methods of its own")
+    t = tables("[Exposed=Window] interface S { setlike<DOMString>; };")
+    check([(m[0], m[3], m[4]) for m in t.members if m[0] != "size"]
+          == [("entries", 0, 0), ("keys", 0, 0), ("values", 0, g.ITERATOR), ("forEach", 1, 0), ("has", 1, 0), ("add", 1, 0), ("delete", 1, 0), ("clear", 0, 0)]
+          and [m[0] for m in t.members][0] == "size", "a setlike has what a set has, and goes over its values")
 
     t = tables("""
     [Exposed=Window] interface E {
@@ -118,7 +122,7 @@ def main(argv):
     check(max(len(t.interfaces), len(t.handlers), max(f[3] for f in t.functions)) < 256, "the places fit a u8")
     # The notices of the files that it is made from are quoted as they are, in the comments of its head.
     code = "".join(line for line in text.splitlines(True) if not line.startswith("//"))
-    check(code.isascii() and '"alert"' not in code, "the text is ASCII and names nothing outside the profile")
+    check(code.isascii() and '"WebSocket"' not in code, "the text is ASCII and names nothing outside the profile")
     if FAILURES:
         sys.stderr.write(f"generate_test.py: {len(FAILURES)} failed\n")
         sys.exit(1)
