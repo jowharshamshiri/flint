@@ -48,10 +48,10 @@ No promises of automation undetectability are made. Flint honestly identifies it
 |---|---|
 | D01 | New native engine, not a browser fork or embedding. All browser logic and JS runtime source is Rattle `.rt`. |
 | D02 | Linux x86-64 with AVX2, kernel 6.8+ for distribution; build on a fixed Ubuntu 24.04 x86-64 image. Native Windows/macOS/ARM binaries are out of scope because upstream Rattle's documented target is x86-64 Linux. |
-| D03 | Headless from inception: CPU rasterization, RGBA framebuffer, no X11, Wayland or GPU dependencies. |
+| D03 | Headless from inception: CPU rasterization, RGBA framebuffer, no X11, Wayland or GPU dependencies. That holds for an embedded session too: Flint gives pixels, and the application that embeds it draws them. |
 | D04 | Own bytecode interpreter; no JIT or native code generation from webpage scripts. Interpreter step budget and bounded GC permit predictable resource accounting. |
 | D05 | Single main-thread deterministic event loop per worker. No parallel JS execution; network broker handles concurrent I/O. Distinct OS processes provide cross-instance isolation. |
-| D06 | One automation client uses inherited stdin/stdout pipes, serial commands; no listening socket or remote control endpoint. |
+| D06 | One automation client uses inherited stdin/stdout pipes, serial commands; a host that shows the page has two inherited streams of its own beside them (§8.4); no listening socket or remote control endpoint. |
 | D07 | Supervisor owns allowlists, privileged I/O, cookies, navigation authority, resource limits and session state. Sandboxed worker owns DOM, JS, style, layout and pixels. A fresh worker is spawned for cross-origin top-level navigation and terminated when its generation is retired. |
 | D08 | Ancillary audited libraries may handle transport/TLS, text shaping and image codec primitives only. All browser policy, layout, parsing, execution and control remain Rattle. Foreign code is outside proofs and isolated from the supervisor in helpers. |
 | D09 | Web standards are the specification for behavior within the committed feature set. Test262 and WPT exercise the actual executable; conformance scope is fixed at contract baseline, not a moving target. Where the frozen cases and the browsers agree on another behavior than a standard's text, Flint has theirs and docs/conformance.md records it: an IntersectionObserver's `isIntersecting` is false until the lowest threshold is reached. |
@@ -59,6 +59,7 @@ No promises of automation undetectability are made. Flint honestly identifies it
 | D11 | All network access is confined to exact operator-configured origins. Redirects and subresource/fetch requests are reauthorized by the broker. Default session is ephemeral. |
 | D12 | No broad production/untrusted-web claim is permitted on the strength of proofs. Audit and release gate §12 apply to the pinned toolchain, kernel assumptions, proof specifications and composed browser. |
 | D13 | No browser cache persisted between jobs. Within one page, resources may use bounded memory cache with HTTP validation rules. Persistence is explicit through a versioned state snapshot over the control channel. |
+| D14 | Any application can embed Flint as its web view. The application owns its window and everything that touches the system; Flint gives the picture and takes the input, by one interface that is the same on every system and in every language. What shows a page to a person, Flint's own programs among it, is a host like any other, without a way in that another lacks (§8.4). |
 
 "From scratch" means new browser implementation, not reimplementing cryptography, OS process isolation, font shaping or image codecs. The only project-authored non-Rattle runtime code is narrow foreign-library adapter/launcher code; there is no off-the-shelf browser or JS engine in the distribution.
 
@@ -158,7 +159,7 @@ flint/
       resources/               # the runtime's data: fonts with their licenses, CA bundle
       docs/                    # for its users: getting started, operator guide, API reference, supported profile
       build.rt                 # has the native programs built, and leaves them and the data for rack install
-  schemas/                     # wire-v1.json, ipc-v1.json, snapshot-v1.json
+  schemas/                     # wire-v1.json, ipc-v1.json, view-v1.json, snapshot-v1.json
   tests/
     unit/ integration/ contracts/ e2e/ safety/ perf/
     profiles/                  # immutable WPT + Test262 case manifests
@@ -222,9 +223,10 @@ A page that navigates during click/evaluate follows the same Loading transition.
 ./flint --version
 ./flint --self-test
 ./flint run --config ./flint.json
+./flint run --config ./flint.json --view
 ```
 
-`--version` prints one line, `flint 0.1162.75832 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
+With `--view` the caller gives two more descriptors, 3 to read from and 4 to write to, which are the view (§8.4); one that is missing is exit 2. `--version` prints one line, `flint 0.1162.75832 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
 
 Config schema, with unknown fields rejected:
 
@@ -262,7 +264,7 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 | navigate | {url,wait?:"domcontentloaded"|"load"} → {url,generation,status} | absolute URL, default load; follows ≤10 redirects; HTTP error document still returned if parsed; transport failure is error |
 | back, forward | {} → same result as navigate | NO_HISTORY at boundary; restore scroll for existing entry, reload across documents |
 | reload | {} → same as navigate | replaces current document, no history append |
-| viewport | {width,height} → {width,height} | resizes surface, marks layout dirty |
+| viewport | {width,height} → {width,height} | resizes surface, marks layout dirty; INVALID_REQUEST while a host shows the page, which has the size of its place there (§8.4) |
 | query | {selector} → {node:NodeHandle|null} | first matching connected element in document order; invalid selector error |
 | queryAll | {selector} → {nodes:NodeHandle[]} | max 1000, RESOURCE_LIMIT rather than silent truncation |
 | text | {node} → {text:string} | textContent, not innerText |
@@ -300,7 +302,62 @@ Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERRO
 
 ### 8.3 Internal protocol
 
-Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
+Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, view, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
+
+A `view` frame, from the supervisor to the worker, says where a host shows the page and what its user does. It has no reply, and comes also while a request waits there. A worker's pictures go to the supervisor by a pipe of their own, as bytes with a head of fixed size (§8.4).
+
+### 8.4 Embedding
+
+**What it is.** An application shows a session's page in a place of its own window, as it would with a system's web view: the whole window, a part of it, or something that is no window at all. The application, the *host*, owns the window, its frame, title, size and place, the clipboard and the keyboard. Flint makes the picture of the page, and does in the page what the host says that its user did. Flint opens no window, connects to no display and asks the system for nothing.
+
+**Two parties.** The *program* drives the session by the protocol (§8.2). The *host* shows it by the *view*, two streams of bytes beside the protocol: descriptors 3, host to Flint, and 4, Flint to host. Whoever starts Flint makes both and may keep the view, as an application that embeds does, or hand it to another process. A view costs nothing until a host shows the page: without that Flint paints nothing, and a session started without `--view` is as it was.
+
+| | The program | The host |
+|---|---|---|
+| Loads pages, reads documents, runs script in them, has cookies and snapshots | yes | no |
+| Sees the page | `screenshot` | every change, as it comes |
+| Acts in the page | the commands, `input` among them | input |
+| Learns of | answers | the page's origin and title, the pointer's shape |
+| When it ends | the session ends | the view ends; the session and the page go on |
+
+**The view's streams** are frames: a length of 4 bytes, big-endian, at most 16 MiB, a byte that says the kind, and the frame. Kind 1 is a JSON object, kind 2 a picture. Everything of one direction is in one stream, so that its order says what came first. Input from the host that does not fit this, or `schemas/view-v1.json`, ends the view, and is told in a last frame. There are no descriptors, handles or memory that two processes share: any language and any system has streams of bytes.
+
+| Host to Flint | Says |
+|---|---|
+| `show` | show the page in this width, height and scale, or in others than before |
+| `hide` | paint it no more |
+| `input` | a number that rises, the generation of the document that the user saw, and events: those of the command `input` (§8.2) |
+
+| Flint to host | Says |
+|---|---|
+| a picture | a rectangle of a page's pixels (below) |
+| `page` | a page's document: its generation, URL, origin, whether it came securely, whether it has loaded, its title |
+| `cursor` | the pointer's shape, by CSS's names |
+| `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
+| `copied` | text that the user copied or cut in a field |
+| `ended` | that the host broke the view, and how |
+
+**The picture.** A picture frame has the page, the generation of its document, the layer, the number of the last input that the page had done with before, the size of the whole, a rectangle, whether it is the last of this picture, and then the rectangle's rows as RGBA, 8 bits each, opaque. The host keeps the whole picture, puts each rectangle into it, and shows it after the last. The page is painted when something changed and a host shows it, at most once for each of its animation frames, 60 a second, after all input that waits; only the rectangle around what changed is sent. No picture is painted while the last one is not taken, so a slow host gets fewer pictures and not later ones. What floats over the page is a layer of its own with its own size and place: the host lays it over the picture, and may let it reach out of the view, where the page itself cannot. The insertion point, a field's selection, the message of a field that is not valid and what floats are in the view and never in a `screenshot`.
+
+**Size and scale.** Width and height are in CSS pixels; the picture has as many pixels as they come to at the scale, from 1 to 4, and at most 3840 by 2160. The scale is taken to the nearest 120th. The page is painted for it, text and lines sharp in it, and `devicePixelRatio` says it. All places in input are in CSS pixels, taken to the nearest 64th. While a host shows the page its size is the page's viewport, and the command `viewport` answers INVALID_REQUEST. Of several pictures that a page offers for screens of several densities (`srcset`, `image-set()`) the one for a scale of 1 is shown.
+
+**Input.** The events are those of the command `input`, and do what they do there. The host says which editing command a key is, since systems differ. Input for the generation of a document that is not there any more is dropped.
+
+**What a person types** is in no line of the protocol, no diagnostic and no error that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does, and a program can read it there by the commands that read a page.
+
+**What each process may reach.**
+
+| Process | Gets for the view | Never has |
+|---|---|---|
+| Launcher | passes the two descriptors to the supervisor, if it was started with `--view`, and closes its own | what comes over them |
+| Supervisor | reads and writes the view; checks every frame of the host's, and the head of every picture of a worker's against the page's size and generation, before it passes them on | a display; it has no way to make a socket |
+| Page worker | input events that the supervisor checked; the write end of a pipe to the supervisor, for its pictures | the view's streams, the host, the display: no descriptor, path or socket of any |
+| Network and codec helper | nothing | the same |
+| Host | the pictures and messages | cookies, storage, the document, script in it |
+
+The supervisor puts the page's number and generation into each picture itself. So a page cannot give its picture out as another's, and a host that shows whose page it is takes the origin of the generation that the picture has, which `page` told before the first picture of it.
+
+**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; the dialogs of `alert`, `confirm` and `prompt`, which return at once; pages that a page opens; frames of another origin, which stay blank (F14).
 
 ## 9. Functional requirements and compatibility profile
 
@@ -326,6 +383,7 @@ The following profile is intentionally finite. The frozen requirements-to-test m
 | F16 | Process lifecycle: successful self-test, no inherited secrets, clean close and EOF, reset on worker crash, watchdog termination and process cleanup; no silent sandbox disable. |
 | F17 | Distribution: clean-host archive works with no installed browser, language runtime, compiler, package manager or display server. Files executable in unpack directory, depend only on stated kernel/CPU and namespace prerequisites. |
 | F18 | Proof compliance: proved builds, checked API invariants, review of proof assumptions and foreign boundaries, no unproved release artifacts. |
+| F19 | Embedding: everything in §8.4. A session without a view behaves, and starts, as if there were none. |
 
 CSS animations/transitions accept time-based 2D transform/opacity/color interpolation and normal completion events; viewport screenshots represent current actual animation time. No claim of fixed-time deterministic animation unless fixture controls time/state. Media queries report actual configured viewport and default light color preference rather than impersonating client hardware.
 

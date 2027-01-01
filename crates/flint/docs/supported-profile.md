@@ -37,6 +37,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Masks from pictures and gradients: `mask` and its longhands, with `-webkit-` before them too | The `<mask>` element as a mask, `mask-border`, `clip-path`, and masks of elements inside an `svg` |
 | Underlines, overlines and lines through text, in each style and any thickness | Their offset, and gaps in them around letters |
 | PNG, JPEG, and SVG shapes, in HTML, as pictures and as masks | Other picture formats, audio, video |
+| The scale of a page that a host shows ([API reference](api-reference.md#the-view)), which `devicePixelRatio` tells: text, lines, shadows and SVG are drawn for it | `srcset` and `image-set()` by that scale: the picture for a scale of 1 is shown. Media queries for the resolution |
 | Canvas 2D: shapes, text, images, transforms, pixels. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
 | Text in any direction; Noto Sans, Serif and Mono, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
 
