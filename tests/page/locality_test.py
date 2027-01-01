@@ -20,7 +20,10 @@ PAGES = {
     "/": b"<!doctype html><title>One</title><iframe src=/frame></iframe>",
     "/frame": b"<!doctype html><script>parent.framed = [new Date(0).getHours(), navigator.language]</script>",
     "/told": b"told",
+    "/dated": b"<!doctype html><title>Dated</title>",
 }
+# The last is a page that was changed at 12:00 UTC.
+CHANGED = {"/dated": "Wed, 15 Jul 2026 12:00:00 GMT"}
 CAME = {}
 
 # 15 July 2026, 12:00 UTC.
@@ -34,6 +37,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200 if self.path in PAGES else 404)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
+        if self.path in CHANGED:
+            self.send_header("Last-Modified", CHANGED[self.path])
         self.end_headers()
         self.wfile.write(body)
 
@@ -65,7 +70,16 @@ def named(flint):
     got = value(flint, "() => [navigator.language, navigator.languages.length, navigator.languages[0], window.framed]")
     check(got == ["fa-IR", 1, "fa-IR", [3, "fa-IR"]], "navigator has the locale, and a frame both", got)
     value(flint, "() => fetch('/told').then(r => r.text())")
-    check([CAME.get(path) for path in PAGES] == [["fa-IR"]] * 3, "a document's request, a frame's and a script's have the locale", CAME)
+    check([CAME.get(path) for path in ("/", "/frame", "/told")] == [["fa-IR"]] * 3, "a document's request, a frame's and a script's have the locale", CAME)
+
+
+    # Without a Last-Modified it is the time now, to a second.
+    got = value(flint, """() => { const [M, D, Y, h, m, s] = document.lastModified.split(/[^0-9]/);
+        return [document.lastModified, Math.abs(new Date(Y, M - 1, D, h, m, s) - Date.now()) < 5000]; }""")
+    check(got[1] is True, "document.lastModified is in local time", got)
+    flint.ask("navigate", url=value(flint, "() => origin") + "/dated")
+    got = value(flint, "() => document.lastModified")
+    check(got == "07/15/2026 15:30:00", "so is that which a response names", got)
 
 
 def changes(flint):
