@@ -107,6 +107,19 @@ refused ca_nul caBundle "{\"version\":1,$ok_origins,\"caBundle\":\"a\\u0000b\"}"
 refused ca_absent caBundle "{\"version\":1,$ok_origins,\"caBundle\":\"no-such.pem\"}"
 printf 'not a certificate\n' > "$dir/not.pem"
 refused ca_not_pem caBundle "{\"version\":1,$ok_origins,\"caBundle\":\"not.pem\"}"
+
+# timeZone and locale: a string of 1 to 64 bytes, and one that the package has
+refused zone_empty timeZone "{\"version\":1,$ok_origins,\"timeZone\":\"\"}"
+refused zone_not_string timeZone "{\"version\":1,$ok_origins,\"timeZone\":0}"
+refused zone_long timeZone "{\"version\":1,$ok_origins,\"timeZone\":\"$(printf %065d 0)\"}"
+refused zone_unknown timeZone "{\"version\":1,$ok_origins,\"timeZone\":\"Mars/Base\"}"
+refused zone_abbreviation timeZone "{\"version\":1,$ok_origins,\"timeZone\":\"CEST\"}"
+refused locale_empty locale "{\"version\":1,$ok_origins,\"locale\":\"\"}"
+refused locale_not_string locale "{\"version\":1,$ok_origins,\"locale\":null}"
+refused locale_unknown locale "{\"version\":1,$ok_origins,\"locale\":\"xx-US\"}"
+refused locale_without_region locale "{\"version\":1,$ok_origins,\"locale\":\"fa\"}"
+refused locale_case locale "{\"version\":1,$ok_origins,\"locale\":\"fa-ir\"}"
+refused locale_region locale "{\"version\":1,$ok_origins,\"locale\":\"fa-US\"}"
 { cat "$pem"; head -c $((4 * 1024 * 1024)) /dev/zero | tr '\0' 'A'; } > "$dir/big.pem"
 refused ca_over_4MiB caBundle "{\"version\":1,$ok_origins,\"caBundle\":\"big.pem\"}"
 
@@ -133,7 +146,9 @@ accepted specification_example '{
   "viewport": {"width": 1280, "height": 720},
   "timeoutMs": 30000,
   "maxParallelRequests": 8,
-  "caBundle": "./fixture-ca.pem"
+  "caBundle": "./fixture-ca.pem",
+  "timeZone": "UTC",
+  "locale": "en-US"
 }' '{"width":1280,"height":720}'
 accepted bounds '{"version":1,"allowOrigins":["http://127.0.0.1:8080","https://[::1]:8443","http://[::1]","https://xn--bcher-kva.example","https://10.1.2.3:1"],"viewport":{"width":1920,"height":1080},"timeoutMs":100,"maxParallelRequests":1}' '{"width":1920,"height":1080}'
 accepted smallest_viewport "{\"version\":1,$ok_origins,\"viewport\":{\"width\":1,\"height\":1},\"timeoutMs\":60000}" '{"width":1,"height":1}'
