@@ -95,6 +95,8 @@ class Flint:
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={})
         self.ready = json.loads(self.process.stdout.readline())
         self.next = 0
+        # The last answer, whole.
+        self.last = None
 
     def ask(self, method, **params):
         self.next += 1
@@ -102,6 +104,7 @@ class Flint:
         self.process.stdin.flush()
         answer = json.loads(self.process.stdout.readline())
         assert answer["id"] == str(self.next), answer
+        self.last = answer
         return answer.get("result") if answer["ok"] else answer["error"]["code"]
 
     def close(self):

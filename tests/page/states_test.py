@@ -277,7 +277,9 @@ def watchdog(launcher, origin):
         params = requests(session)[method]
         os.kill(session.child("flint_worker"), signal.SIGSTOP)
         in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, **params)
-        check(session.go("/")["status"] == 200, "and a navigation goes on")
+        began = time.monotonic()
+        answer = session.go("/")
+        check(isinstance(answer, dict) and answer["status"] == 200, f"and a navigation goes on after {method}", (answer, session.flint.last, f"{round((time.monotonic() - began) * 1000)} ms, of {TIMEOUT}"))
         session.end()
     session = ready()
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
