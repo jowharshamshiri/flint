@@ -955,7 +955,8 @@ page's scripts. It keeps 206 interfaces:
 - `window.open` (HTML), where a host shows opened pages (docs/specification.md §8.4). The other window is in another process, so its opener gets what any
   origin may use of it, of the same origin too: `w.document` is a SecurityError, and a page that opens an empty window and writes into it fails there. Its
   `location.href` can be read where it is of the reader's origin, and `length` is 0 and `opener` null whatever they are. A `javascript:` or `data:` URL
-  opens nothing and sends no window anywhere, and the console says so. Ports cannot go to another page.
+  opens nothing and sends no window anywhere, and the console says so. Ports cannot go to another page. `Cross-Origin-Opener-Policy`
+  is read of the document that comes, in a secure context: that of a response which redirects to it is not.
 - `navigator.userActivation` (HTML): a key but Escape and a mouse button count, for 5 seconds, in the document that they went to, in those around
   it, and in those in it that are of its origin.
 - `FileReader` (File API) for a `Blob` or `File`: `readAsArrayBuffer`, `readAsText`, `readAsDataURL`, `readAsBinaryString`, `abort` and its events. A text in an

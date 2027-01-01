@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -40,6 +41,11 @@ PAGES = {
         plain.onclick = () => { opened = (window.how || (() => open('SERVICE/other')))(); };
     </script>""",
     ("app", "/token"): None,
+    ("app", "/two"): STYLE + """<title>Two</title><style>iframe{display:block;border:0;width:200px;height:60px}</style><iframe></iframe><iframe></iframe><script>
+        var got = null, one = frames[0], two = frames[1];
+        two.eval("var tries = () => { got = open('SERVICE/other'); return got; }");
+        onload = () => { one.document.body.innerHTML = '<button style="width:200px;height:40px">x</button>'; one.document.body.style.margin = 0;
+            one.document.querySelector('button').onclick = () => { got = [two.tries(), open('', 'nowhere')]; }; };</script>""",
     ("app", "/same"): STYLE + "<title>Same</title><script>onmessage = e => e.source.postMessage(['same', e.data, opener === e.source], e.origin)</script>",
     ("service", "/login"): STYLE + "<title>Log in</title><form action=/consent method=post><button id=go>Go on</button><input name=user value=ada></form>",
     ("service", "/consent"): STYLE + "<title>Consent</title><script>setTimeout(() => location = '/done?code=' + 42, 50)</script>",
@@ -160,6 +166,19 @@ class Host:
                     self.pages.pop(value["page"], None)
         return bool(got)
 
+    def flood(self, page, size, seconds=10):
+        """Moves the pointer over a page until the host has written so many bytes: false if flint does not take them in that time."""
+        self.number += 1
+        body = b"\x01" + json.dumps({"input": {"page": page, "number": str(self.number), "generation": self.pages[page]["generation"], "events": [{"type": "move", "x": x % 200, "y": 5} for x in range(256)]}}).encode()
+        left, ends = (struct.pack(">I", len(body)) + body) * (size // len(body) + 1), time.monotonic() + seconds
+        os.set_blocking(self.to, False)
+        while left and time.monotonic() < ends:
+            self.take(0)
+            if select.select([], [self.to], [], 0.05)[1]:
+                left = left[os.write(self.to, left[: 1 << 16]) :]
+        os.set_blocking(self.to, True)
+        return not left
+
     def until(self, done, seconds=20):
         ends = time.monotonic() + seconds
         while time.monotonic() < ends:
@@ -183,15 +202,23 @@ class Host:
     def newest(self):
         return self.told("opens")[-1]["page"]
 
-    def memory(self):
-        """What each of the session's processes has resident, in MiB, as the launcher counts it."""
+    def processes(self):
+        """The session's processes, by their ids and names."""
         out, pids = [], [self.process.pid]
         for pid in pids:
             for task in os.listdir(f"/proc/{pid}/task"):
                 with open(f"/proc/{pid}/task/{task}/children", encoding="ascii") as children:
                     pids += map(int, children.read().split())
-            with open(f"/proc/{pid}/statm", encoding="ascii") as statm, open(f"/proc/{pid}/comm", encoding="ascii") as comm:
-                out.append((comm.read().strip(), round(int(statm.read().split()[1]) * 4096 / (1 << 20), 1)))
+            with open(f"/proc/{pid}/comm", encoding="ascii") as comm:
+                out.append((pid, comm.read().strip()))
+        return out
+
+    def memory(self):
+        """What each of them has resident, in MiB, as the launcher counts it."""
+        out = []
+        for pid, name in self.processes():
+            with open(f"/proc/{pid}/statm", encoding="ascii") as statm:
+                out.append((name, round(int(statm.read().split()[1]) * 4096 / (1 << 20), 1)))
         return out
 
     def close(self):
@@ -331,7 +358,7 @@ def links(host, app, service):
 def policies(host, app, service):
     """Cross-Origin-Opener-Policy (HTML §7.1.3)."""
     more = host.servers["service"].more
-    for policy, known in (("same-origin", False), ("same-origin-allow-popups", False), ("unsafe-none", True)):
+    for policy, known in (("same-origin", False), ("same-origin-allow-popups", False), ("noopener-allow-popups", False), ("unsafe-none", True)):
         more["/other"] = {"Cross-Origin-Opener-Policy": policy}
         host.ask("navigate", url=app + "/")
         host.at(0, "App")
@@ -342,11 +369,14 @@ def policies(host, app, service):
         host.say({"end": {"page": page}})
         host.until(lambda: page not in host.pages)
     del more["/other"]
-    host.servers["app"].more["/"] = {"Cross-Origin-Opener-Policy": "same-origin-allow-popups"}
-    host.ask("navigate", url=app + "/")
-    host.at(0, "App")
-    page = opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
-    check(page and host.until(lambda: host.run("() => [opened.closed, seen.length]") == [False, 1]), "a page that allows its popups keeps them")
+    for policy in ("same-origin-allow-popups", "noopener-allow-popups"):
+        host.servers["app"].more["/"] = {"Cross-Origin-Opener-Policy": policy}
+        host.ask("navigate", url=app + "/")
+        host.at(0, "App")
+        page = opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+        check(page and host.until(lambda: host.run("() => [opened.closed, seen.length]") == [False, 1]), f"a page with {policy} keeps those that it opens")
+        host.say({"end": {"page": page}})
+        host.until(lambda: page not in host.pages)
     del host.servers["app"].more["/"]
 
 
@@ -369,7 +399,50 @@ def outlives(host, app, service):
     check(host.run("() => document.title") == "App", "and its opener goes on")
 
 
-PARTS = [signs_in, reaches, blocks, links, policies, outlives]
+def deeds(host, app, service):
+    """What the user does in a document is for that one and those around it."""
+    host.ask("navigate", url=app + "/two")
+    host.at(0, "Two")
+    host.click(0, 20, 20)
+    check(host.until(lambda: host.run("() => got !== null && got.length") == 2) and host.run("() => got.map(w => w && w.closed)") == [None, False], "a click in a frame opens a window for it, and none for the frame beside it", host.run("() => got && got.map(String)"))
+    check(host.until(lambda: len(host.told("opens")) == 1), "which the host is told of", host.told("opens"))
+
+
+def busy(host, app, service):
+    """A page that does not read keeps nobody from the others, nor from its end."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    first = [pid for pid, name in host.processes() if name == "flint_worker"]
+    page = opened(host, "() => open('/same')", "Same")
+    (worker,) = [pid for pid, name in host.processes() if name == "flint_worker" and pid not in first]
+    os.kill(worker, signal.SIGSTOP)
+    check(host.flood(page, 24 << 20), "what the user does in a page that does not read is taken from the host")
+    before = host.run("() => { window.clicked = 0; document.getElementById('in').onclick = () => { clicked++; }; return clicked; }")
+    host.click(0, 20, 20)
+    check(before == 0 and host.until(lambda: host.run("() => clicked") == 1, 5), "and the page beside it has its own")
+    host.say({"end": {"page": page}})
+    check(host.until(lambda: {"page": page} in host.told("closes"), 5) and sum(name == "flint_worker" for name, _ in host.memory()) == 1, "and its user closes it", host.memory())
+
+
+def unseen(host, app, service):
+    """A host that stops reading shows nothing any more: what it alone could show ends."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+    workers = lambda: sum(name == "flint_worker" for name, _ in host.memory())
+    check(workers() == 2, "there are two pages", host.memory())
+    # Its reading end alone is closed: another takes its place here.
+    silent, _ = os.pipe()
+    os.dup2(silent, host.of)
+    host.run("() => { document.title = 'to be told'; }")
+    ends = time.monotonic() + 10
+    while workers() > 1 and time.monotonic() < ends:
+        host.run("() => 1")
+        time.sleep(0.05)
+    check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
+
+
+PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, busy, unseen]
 
 
 def main():
