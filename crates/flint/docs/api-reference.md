@@ -187,7 +187,7 @@ session's page.
 | `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
 | `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
 | `copied` | `page`, `text` | The user copied or cut this in a field |
-| `dialog` | `page`, `open`: `number`, `kind`, `origin`, `text`, `offered`, or null | Script of the page waits in `alert`, `confirm` or `prompt`. Show the origin with the text, which is the page's own. Null if the dialog was dismissed without the host, as happens before a command that waits for the page runs out of time |
+| `dialog` | `page`, `open`: `number`, `kind`, `origin`, `text`, `offered`, or null | Script of the page waits in `alert`, `confirm` or `prompt`. Show the origin with the text, which is the page's own. Input is dropped while it is open. Null if the dialog was dismissed without the host, as happens before a command that waits for the page runs out of time |
 | `ended` | `reason` | The host said what is none of the view's, or ended its stream. It is the last frame, and the session goes on |
 
 A picture's frame has a head of 54 bytes and then pixels. The head's numbers are unsigned and big-endian:
