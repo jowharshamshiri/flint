@@ -765,7 +765,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,553 cases: 2,067 included (1,565 at `webapi`, 502 at `page`), 4,486 excluded; 177 included cases are partial.
+6,553 cases: 2,091 included (1,588 at `webapi`, 503 at `page`), 4,462 excluded; 172 included cases are partial.
 
 ### Properties that only a script names
 
@@ -947,7 +947,8 @@ page's scripts. It keeps 174 interfaces:
 - `FileReader` (File API) for a `Blob` or `File`: `readAsArrayBuffer`, `readAsText`, `readAsDataURL`, `readAsBinaryString`, `abort` and its events. A text in an
   encoding other than UTF-8, by the label given or the type's `charset`, ends in a NotReadableError, which the console explains.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
-  well-formed XML gives a document whose root is a `parsererror`.
+  well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
+  back (`outerHTML`, XMLSerializer).
 - `ResizeObserver` (Resize Observer), with `ResizeObserverEntry` and `ResizeObserverSize`: `observe` of the content box, the border box or the content box in
   pixels of the device, which are those of CSS; `unobserve` and `disconnect`. Every line is horizontal, so the inline size is the width. An element of an `svg`
   element is as large as the rectangle around what it shows.
