@@ -51,7 +51,9 @@ if (how === 'handler') onbeforeunload = () => 'words of the page';</script>""",
     # Signs in as sites do: by script and by a form, to an address that sends what it got on to another.
     "/signs": """<!doctype html><title>Signs</title><style>body { margin: 0 } input, button { position: absolute; left: 0; width: 200px; height: 30px } button { top: 40px }</style>
 <form id=f method=post action=/passes-on><input id=i name=pin><button id=b type=button>go</button></form><script>const send = to => fetch(to, { method: 'POST', body: i.value || 'nothing' }).then(r => r.text());
-b.onclick = () => { send('/echo'); send('/passes-on').then(() => { window.passed = true; }); };</script>""",
+const think = () => { const end = performance.now() + 200; while (performance.now() < end); };
+b.onclick = () => { think(); send('/echo'); send('/passes-on').then(() => { window.passed = true; }); new Image().src = '/seen?' + i.value; }; f.onsubmit = think;
+i.onkeydown = e => { if (e.key == 'Escape') { think(); history.pushState(0, '', '/signs?' + i.value); location.reload(); } };</script>""",
     # Asks its user as the parser puts an element in, which stands still meanwhile.
     "/parses": """<!doctype html><title>Parses</title><script>window.said = []; customElements.define('x-ask', class extends HTMLElement { connectedCallback() { said.push('in', confirm('go on?')); } });
 </script><x-ask>a</x-ask><p id=after>after</p><script>said.push(document.querySelectorAll('x-ask').length)</script><x-ask>b</x-ask><p id=last>last</p>""",
@@ -615,6 +617,7 @@ def keeps(host):
     """What the page sends while it is its user's alone is in no response that the program gets, then or later; what it sends before and after is."""
     ask = lambda method, **params: host.ask(method, **params).get("result")
     plain = lambda part: base64.b64decode(part["base64"] or "")
+    filters = [{"name": "all", "kinds": ["document", "fetch", "image"]}]
     def all(wait=0):
         items = []
         while (item := ask("take", timeoutMs=wait)["item"]) is not None:
@@ -622,34 +625,73 @@ def keeps(host):
         return items
     send = lambda to: ask("evaluate", source="to => send(to)", args=[to])
     secret = "heron77"
-    def sign_in(how):
-        """The user types and sends, and the program takes the page back while the server still thinks."""
-        host.do(*click(20, 10), *[event for text in secret for event in letter(text)])
-        host.do(*how)
-        time.sleep(0.3)
-    host.show()
-    host.open("/signs")
-    ask("collect", filters=[{"name": "all", "kinds": ["document", "fetch"]}])
+    typed = [event for text in secret for event in letter(text)]
+    enter = [{"type": "keyDown", "key": "Enter", "code": "Enter"}, {"type": "keyUp", "key": "Enter", "code": "Enter"}]
+    def at_once(*said):
+        """The host says all this in one write."""
+        bodies = [b"\x01" + json.dumps(words).encode() for words in said]
+        os.write(host.to, b"".join(struct.pack(">I", len(body)) + body for body in bodies))
+    def sends(events):
+        host.number += 1
+        return {"input": {"page": 0, "number": str(host.number), "generation": host.page["generation"], "events": list(events)}}
+    ends = {"the program takes the page back": lambda events: (at_once(sends(events)), host.ask("takeBack")), "the user is done": lambda events: at_once(sends(events), {"done": {"page": 0}}),
+            "the host hides the page": lambda events: at_once(sends(events), {"hide": {"page": 0}})}
+    def fresh():
+        host.show()
+        host.open("/signs")
+        ask("collect", filters=[])
+        ask("collect", filters=filters)
+
+    fresh()
     send("/echo?before")
     check(host.ask("handOver")["ok"] and all() == [("POST", "/echo?before", b"nothing", b"nothing")], "what was kept before can still be taken", None)
-    sign_in(click(20, 50))
-    check(ask("collect", filters=[{"name": "more", "kinds": ["document", "fetch"]}]) == {} and all(200) == [], "nothing is kept then, nor by filters that are given then", None)
-    check(host.ask("takeBack")["ok"] and all(1500) == [], "nor comes what was sent then, where a redirect sends it again", None)
+    host.do(*click(20, 10), *typed, *click(20, 50))
+    check(ask("collect", filters=filters) == {} and all(1500) == [], "nothing is kept then, nor by filters that are given then", None)
+    # All of it came to its end by now, its redirect too, whose address is as any other afterwards.
+    host.ask("takeBack")
     check(ask("evaluate", source="() => [passed, i.value]", args=[])["value"] == [True, secret], "though all of it was sent", None)
     ask("evaluate", source="() => { i.value = ''; }", args=[])
     send("/echo?again")
-    check(all(500) == [("POST", "/echo?again", b"nothing", b"nothing")], "what is sent after does, to the same address too", None)
-    # The same by the form's own submission, whose document comes once the page is the program's again.
+    check(all(500) == [("POST", "/echo?again", b"nothing", b"nothing")], "what is sent after is, to the same address too", None)
+    for how, end in ends.items():
+        # The page still thinks as it is taken back, and what it sends then is its user's.
+        fresh()
+        host.ask("handOver")
+        host.do(*click(20, 10), *typed)
+        end(click(20, 50))
+        check(all(1800) == [], f"{how} right behind a click: nothing of it comes, where a redirect sends it again neither", None)
+        check(ask("evaluate", source="() => [passed, i.value]", args=[])["value"] == [True, secret], "though all of it was sent", None)
+        ask("evaluate", source="() => { i.value = ''; }", args=[])
+        send("/echo?again")
+        check([item[1] for item in all(500)] == ["/echo?again"], "what is sent after is", None)
+        # The same by the form's own submission, whose document comes once the page is the program's again.
+        fresh()
+        host.ask("handOver")
+        host.do(*click(20, 10), *typed)
+        end(enter)
+        check(all(2000) == [], f"{how} right behind Enter: the form's document does not come, by way of its redirect", None)
+        check(ask("info")["url"].endswith("/echo?again") and ask("evaluate", source="() => document.body.textContent", args=[])["value"] == "pin=" + secret, "though it is there", None)
+        host.show()
+        host.open("/signs")
+        check([item[:2] for item in all(300)] == [("GET", "/signs")], "the next document is", None)
+        # And by a reload, of an address that has what was typed.
+        fresh()
+        host.ask("handOver")
+        host.do(*click(20, 10), *typed)
+        end([{"type": "keyDown", "key": "Escape", "code": "Escape"}])
+        check(all(1500) == [], f"{how} right behind a key that loads the page again: its document does not come", None)
+        check(ask("info")["url"].endswith("/signs?" + secret) and ask("evaluate", source="() => i.value", args=[])["value"] == "", "though it was loaded again", None)
+    # What the program has the page send as soon as it has it back is the program's.
+    fresh()
     host.ask("handOver")
-    sign_in([{"type": "keyDown", "key": "Enter", "code": "Enter"}, {"type": "keyUp", "key": "Enter", "code": "Enter"}])
-    check(host.ask("takeBack")["ok"] and all(2000) == [], "a form's document does not come either, by way of its redirect", None)
-    check(host.until(lambda: host.page["url"].endswith("/echo?again")) and ask("evaluate", source="() => document.body.textContent", args=[])["value"] == "pin=" + secret, "though it is there", host.page)
-    host.open("/signs")
-    check([item[:2] for item in all(300)] == [("GET", "/signs")], "the next document does", None)
-    written = json.dumps([line for line in host.lines if "textContent" not in json.dumps(line)])
-    found = [line for line in host.lines if "item" in line.get("result", {}) and line["result"]["item"]]
-    told = json.dumps(found) + "".join(str(plain(item)) + str(plain(item["request"])) for item in (line["result"]["item"] for line in found))
-    check(len(found) == 3 and secret not in told and base64.b64encode(secret.encode()).decode()[:-2] not in told, "no response has what was typed", len(found))
+    host.do(*click(20, 10))
+    at_once(sends(click(20, 50)))
+    host.ask("takeBack")
+    send("/echo?mine")
+    check([item[1] for item in all(1500)] == ["/echo?mine"], "what the program sends right behind is there, and nothing of the user's", None)
+    found = [line["result"]["item"] for line in host.lines if line.get("result", {}).get("item")]
+    told = json.dumps(found) + "".join(str(plain(item)) + str(plain(item["request"])) for item in found)
+    check(len(found) == 9 and secret not in told and base64.b64encode(secret.encode()).decode()[:-2] not in told, "no response has what was typed", len(found))
 
 
 def takes(host):

@@ -104,8 +104,10 @@ frame's document is a `document`. `crates/automation/src/responses.rt` has the f
 | a head or a piece of a body comes from the network helper, for the page or for a document | `Hub::overhear` |
 | a request ends otherwise: refused, past a limit, given up, by the end of its page or of the network helper | `Hub::refuse`, `cut_off`, `cancel`, `drop_page`, `drop_own`, `lose_network`, `proceed` |
 
-While the page is handed over to its host's user, `heed` and `heed_trip` tell of nothing, and `hush` a request instead: where its redirect (`Hub::follow`) or the request
-after its preflight goes is not told of either, and a navigation stays so to its end.
+While the page is its host's user's alone, `heed` and `heed_trip` tell of nothing. What the user did until then may still be on its way as it is taken back, so the
+page itself marks what it sends: `held`, of each fetch with its preflight and its redirects, and of each navigation, which stays so to its end. Input and the word of who
+has the page come to the worker in one stream, in their order, and the mark is lifted by a task of the page's that stands behind all that the input had it do
+(`flint_webapi::history::hand_over`), which the worker has it come to before it does what a program asks.
 
 The page is given an answer by `Hub::pass_on`, `refuse` and `cut_off` alone, each of which tells of it. Without filters there is one look at the empty list for
 each request. `take` waits in the supervisor's loop, as `wait` does, and follows where the page goes by itself; it asks the worker nothing.
@@ -332,7 +334,7 @@ before the answer to what caused them. One of another origin than the document's
 | `{"scrolled":{"x":N,"y":N}}` | how far the page is scrolled now, in 1/64 of a CSS pixel; `x` is below 0 to the left of where a page that runs from right to left starts |
 | `{"entry":{"url","state","replace"}}` | the document has a new history entry, or its current one another URL and state (JSON, or null) |
 | `{"moved":{"delta":N}}` | the page went to another entry of its document |
-| `{"navigate":{"url","replace","form","post","policy","upgrade"}}`, `form` null or the number of a form's submission, `post` null or its `{"type","body"}`, `policy` the referrer policy, or empty, `upgrade` whether the document upgrades its insecure requests; `{"reload":{}}`, `{"traverse":{"delta":N}}` | the page is to go elsewhere; of several, the last counts |
+| `{"navigate":{"url","replace","form","post","policy","upgrade","held"}}`, `form` null or the number of a form's submission, `post` null or its `{"type","body"}`, `policy` the referrer policy, or empty, `upgrade` whether the document upgrades its insecure requests, `held` whether the page was its user's alone as it asked (§8.4); `{"reload":{"held":BOOL}}`, `{"traverse":{"delta":N,"held":BOOL}}` | the page is to go elsewhere; of several, the last counts |
 | `{"ended":{"entries":[{"severity","message"}]}}` | the page has ended, by a limit, a defect, or a document or policy that is not supported: what it wrote to its console since that was asked last, and the limit after it; once, and at most 128 entries |
 
 ### A page's requests and jobs
@@ -343,7 +345,7 @@ its kind, its generation, and an id that is one more than the last. The supervis
 
 | The page asks | The supervisor |
 |---|---|
-| for a fetch, `{"fetch":{...},"credentials":BOOL,"crossed":BOOL}` with no addresses | ends the worker unless `sourceOrigin` is its document's; refuses a URL that the allowlist or S02 does not permit (`POLICY_DENIED`); resolves the host, whose addresses it uses again for 60 s and checks each time; takes out any `Cookie` header and, with credentials, puts in the session's cookies, those of a cross-site request alone where `crossed` says that a redirect to it came by way of another site; and passes on the answer, whose `Set-Cookie` it stores |
+| for a fetch, `{"fetch":{...},"credentials":BOOL,"crossed":BOOL,"held":BOOL}` with no addresses | ends the worker unless `sourceOrigin` is its document's; refuses a URL that the allowlist or S02 does not permit (`POLICY_DENIED`); resolves the host, whose addresses it uses again for 60 s and checks each time; takes out any `Cookie` header and, with credentials, puts in the session's cookies, those of a cross-site request alone where `crossed` says that a redirect to it came by way of another site; and passes on the answer, whose `Set-Cookie` it stores |
 | to cancel a fetch | tells the network helper, whose last frame of it still goes to the page |
 | for a codec job, any but `selfTest` | passes it to a codec helper of the page's own, which it starts for the first job and ends with the worker |
 
@@ -432,7 +434,7 @@ their messages with it, so each text has one definition.
 | `state` | `State`, `admit(state, method) -> Admission`: what a method gets in each state of the session (§7), with its contract |
 | `request` | `integer`, `string`, `is_set`, `generation_of`: a request's checked parameters; `to_page(request, time)`, `viewport`, `screenshot`, `CONSOLE`: the page's command for it; `acts(method)`: whether what it makes the page go to is waited for |
 | `reply` | `refusal`, `result_of(frame, method)`, `size`, `entries`: a page's reply, each `None` where it is not what the method answers |
-| `responses` | `Responses {collect(request), is_asked, asks(Ticket, Asked), is_open, head, body, give_up, ended, cancel, leave, take, nothing, hush(number, url, is_preflight), hushed(number), leads(url), is_leading, is_led_to(url)}`: the filters of `collect`, and the responses that are kept until `take` has given them, by their `Ticket` (`Page(id)`, `Document`, `Refused`); `is_withheld(name)`: a header that is never given; `is_preflight(fetch)`; `matches(pattern, text)`; `MAX_KEPT` (64 MiB), `MAX_SENT`, `MAX_ADDRESS` |
+| `responses` | `Responses {collect(request), is_asked, asks(Ticket, Asked), is_open, head, body, give_up, ended, cancel, leave, take, nothing}`: the filters of `collect`, and the responses that are kept until `take` has given them, by their `Ticket` (`Page(id)`, `Document`, `Refused`); `is_withheld(name)`: a header that is never given; `is_preflight(fetch)`; `matches(pattern, text)`; `MAX_KEPT` (64 MiB), `MAX_SENT`, `MAX_ADDRESS` |
 | `result` | `node`, `nodes`, `member`, `place`, `rect`, `size`, `picture_head`, `info`: the results' texts, a length exact in CSS pixels; `cut(text, most)` |
 | `wait` | `Awaited {named, is_reached(visible)}`: when a wait ends; `time_of(request, session)`, `GRACE_MS` |
 | `console` | `Console {new, push(generation, severity, message), result}`: the last 128 entries |
