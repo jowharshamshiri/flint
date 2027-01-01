@@ -8,6 +8,7 @@ EXCLUSIONS is in the manifest, one line each, sorted by path: its path, then its
 INTERPRETING.md runs it in), then "-"; or for a test out of the profile, "-" and the ids of every exclusion of
 EXCLUSIONS that matches it.
 A test matches an exclusion by one of its features, flags or includes, by a folder it is in, or by its own path.
+EXCLUSIONS says under `adopted` which features that Test262 still calls proposed the editions of the contract have, each with where.
 An exclusion that rests on what its tests say of themselves has that `line`: it is refused once one of them no longer has it.
 """
 
@@ -118,7 +119,10 @@ def load_exclusions(path, test262):
                     if exclusion["line"] not in source.read().split("\n"):
                         raise ManifestError(f"exclusion {exclusion['id']}: {test} no longer has the line {exclusion['line']!r}, on which it rests")
     excluded = {feature for exclusion in catalogue["exclusions"] for feature in exclusion["features"]}
-    unexcluded = sorted(proposed - excluded)
+    for feature in catalogue["adopted"]:
+        if feature not in proposed or feature in excluded:
+            raise ManifestError(f"{feature} is adopted, but Test262 does not propose it or an exclusion names it")
+    unexcluded = sorted(proposed - excluded - set(catalogue["adopted"]))
     if unexcluded:
         raise ManifestError(f"Test262 proposes features that no exclusion names: {', '.join(unexcluded)}")
     for root in catalogue["roots"]:
