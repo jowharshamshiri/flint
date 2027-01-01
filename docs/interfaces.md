@@ -619,8 +619,20 @@ the can unicoil's case mapping and normalization) and `js_date`. Identifiers and
 
 `Date.parse`, and `new Date(string)`, accept the Date Time String Format (§21.4.1.32) in all its forms and the forms
 that `Date.prototype.toString`, `toDateString` and `toUTCString` give, which ECMA-262 2026 §21.4.3.2 requires to read
-back; any other string is NaN. §21.4.3.2 lets an implementation fall back to heuristics or formats of its own, and
-Flint has none, so that a time value never depends on guessing. Local time is that of the agent's `zone`, a time zone of the can `sundial`, or UTC without one.
+back. §21.4.3.2 lets an implementation have formats of its own. Flint has those that pages write most and all browsers
+read alike (`crates/js/date/src/written.rt`), in English and with letters of any case; the whole string has to fit:
+
+```text
+date [[","] " " time]
+date   M "/" D "/" YYYY
+       month " " D [","] " " YYYY
+       D " " month [","] " " YYYY
+time   h ":" mm [":" ss] [" " ("AM" | "PM")] [" GMT" [("+" | "-") HHMM]]
+```
+
+M, D and h have one or two digits, and a month is its name or the first three letters of it: `1/5/2027`, `January 5, 2027`,
+`5 Jan 2027 1:07 PM`. It is local time but with GMT, and 00:00 without a time. Any other string is NaN, as is a day that its month
+does not have (`2/30/2027`), an hour out of its range and a year of two digits: nothing is guessed. Local time is that of the agent's `zone`, a time zone of the can `sundial`, or UTC without one.
 
 ### Modules
 
