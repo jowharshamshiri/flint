@@ -282,10 +282,14 @@ could bring what the user types answers `HANDED_OVER` and does nothing: `navigat
 `takeBack` and `close` go on, so wait with `wait` for an element that only a signed-in user's page has.
 
 A selector may then ask of an attribute whether it is there, as in `[data-user]`, or its whole value, as in `[name="pin"]`. Parts of a value
-(`^=`, `*=` and the like), a flag for its case, and the attribute `value` are `HANDED_OVER`, since many pages copy what is typed into attributes.
+(`^=`, `*=` and the like), a flag for its case, and the attribute `value` are `HANDED_OVER`, since many pages copy what is typed there.
+
+flint gives the program nothing of what is typed. A page's own script still can: where it copies what is typed into an attribute, its address
+(`info`), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
+value too. A page that does none of this tells nothing. So hand over a page only where its site is trusted with what the user types there.
 
 It ends with `takeBack`, when the host says `done` or `hide`, and with the view. After it the page is as the user left it, and a program can read
-it: what is still in a field, too. For a user who must type what the program is not to see, run the host as a process of its own.
+it: what is still in a field, too, and by `console` what the page logged meanwhile. For a user who must type what the program is not to see, run the host as a process of its own.
 
 ## Errors
 

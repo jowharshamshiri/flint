@@ -32,7 +32,7 @@ PAGES = {
 addEventListener('keydown', e => { if (e.key === 'F2') e.preventDefault(); }); for (const at of [window, a, b]) for (const type of ['focus', 'blur']) at.addEventListener(type, e => { if (e.target === at) said.push([type, at.id ?? 'window']) });</script>""",
     "/copies": """<!doctype html><title>Copies</title><style>body { margin: 0 } input { position: absolute; left: 0; top: 0; width: 200px; height: 30px }</style><input id=i name=pin class=field><div id=log style="position: absolute; top: 50px"></div>
 <script>window.seen = []; i.addEventListener('input', () => { i.setAttribute('value', i.value); i.dataset.held = i.value; i.title = i.value; if (i.value === 'heron77') log.dataset.signed = 'in'; });
-document.addEventListener('mousemove', e => seen.push(e.buttons)); document.addEventListener('keyup', e => seen.push(e.key));</script>""",
+i.addEventListener('input', () => console.log('typed ' + i.value.length)); document.addEventListener('mousemove', e => seen.push(e.buttons)); document.addEventListener('keyup', e => seen.push(e.key));</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -521,12 +521,17 @@ def hands(host):
         found = host.ask("query", selector=selector)
         check(found["ok"] and (found["result"]["node"] is not None) == there, f"{selector} is not", found)
     check(code("query", selector="[") == "INVALID_SELECTOR", "one that is none is that still", None)
-    check([code("info"), code("rect", node=node), code("exportState"), code("wait", selector="#log[data-signed]", state="attached", timeoutMs=5000)] == ["ok"] * 4, "what waits for him goes on", None)
+    check([code("exportState"), code("wait", selector="#log[data-signed]", state="attached", timeoutMs=5000)] == ["ok"] * 2, "what waits for him goes on", None)
+    info = host.ask("info")
+    check(info["ok"] and info["result"]["url"] == host.origin + "/copies", "and info has the page's address", info)
+    box = host.ask("rect", node=node)
+    check(box["ok"] and tuple(box["result"].get("rect", box["result"])[side] for side in ("width", "height")) == (206, 34), "and rect the size of what is there", box)
     written = json.dumps(host.lines)
     check("heron77" not in written and base64.b64encode(b"heron77").decode()[:-2] not in written, "and nothing that the program got has it", None)
     check(code("takeBack") == "ok" and host.until(lambda: host.holder is False), "the program takes it back", host.holder)
     seen = host.ask("evaluate", source="() => [i.value, seen[1]]", args=[])
     check(seen["result"]["value"] == ["heron77", 0], "what it then asks for it gets, and nothing was held as the page went over", seen)
+    check("typed 7" in json.dumps(host.ask("console")["result"]), "and what the page logged meanwhile", None)
     for how, ends in (("is done", lambda: host.say({"done": {"page": 0}})), ("hides the page", lambda: host.say({"hide": {"page": 0}})), ("breaks the view", lambda: host.say({"nothing": {}}))):
         host.show()
         check(code("handOver") == "ok" and code("evaluate", source="() => 1", args=[]) == "HANDED_OVER", "it is his again", None)
@@ -567,6 +572,18 @@ def deaf(host):
     own_size(host, "once nobody takes the pictures the page has the program's size again")
 
 
+def loads(host):
+    """A host hears that a page has loaded each time, however the pictures of it went through the pipe."""
+    host.show(1280, 720, 1.5)
+    missed = []
+    for count in range(60):
+        path = ("/form", "/next")[count % 2]
+        host.ask("navigate", url=host.origin + path)
+        if not host.until(lambda: host.page and host.page["url"].endswith(path) and host.page["loaded"], 5):
+            missed.append(count)
+    check(missed == [], "the host is told of each page that has loaded", missed)
+
+
 def titles(host):
     host.show()
     host.open("/long")
@@ -589,7 +606,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, hands, asks, slow, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, hands, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
