@@ -2,6 +2,7 @@
 //! submits and how it submits them, and the editing of a text control's text. `controls` has the members that script sees.
 
 use crate::body::{self, FormData, Given};
+use crate::caret;
 use crate::csp;
 use crate::events::{self, form_of};
 use crate::files;
@@ -27,6 +28,7 @@ use nest::events::Target;
 use nest::name;
 use nest::node::{Dom, Exception, NodeId};
 use flint_policy::url;
+use flint_wire::input::Step;
 use slither::Url;
 use std::collections::HashMap;
 use std::vec::Vec;
@@ -1443,7 +1445,7 @@ fn wrapped(text: &[u16], columns: usize) -> Vec<u16> {
             }
             let shown = rest.get(..columns).unwrap_or(rest);
             let mut at = shown.iter().rposition(|&unit| unit == 0x20).map_or(shown.len(), |space| space.saturating_add(1));
-            if splits_pair(rest, at) {
+            if caret::splits_pair(rest, at) {
                 // A character of two units stays whole, though it is longer than a line of one.
                 at = if at > 1 { at.saturating_sub(1) } else { at.saturating_add(1) };
             }
@@ -1674,8 +1676,10 @@ pub fn is_writable(host: &Window, element: NodeId) -> bool {
 pub enum Edit {
     Insert,
     LineBreak,
-    Backward,
-    Forward,
+    Paste,
+    Cut,
+    /// Deletes what is selected, or a step on or back.
+    Delete(Step, bool),
 }
 
 impl Edit {
@@ -1684,8 +1688,14 @@ impl Edit {
         match self {
             Edit::Insert => b"insertText",
             Edit::LineBreak => b"insertLineBreak",
-            Edit::Backward => b"deleteContentBackward",
-            Edit::Forward => b"deleteContentForward",
+            Edit::Paste => b"insertFromPaste",
+            Edit::Cut => b"deleteByCut",
+            Edit::Delete(Step::Word, false) => b"deleteWordBackward",
+            Edit::Delete(Step::Word, true) => b"deleteWordForward",
+            Edit::Delete(Step::Line, false) => b"deleteSoftLineBackward",
+            Edit::Delete(Step::Line, true) => b"deleteSoftLineForward",
+            Edit::Delete(_, false) => b"deleteContentBackward",
+            Edit::Delete(_, true) => b"deleteContentForward",
         }
     }
 }
@@ -1707,33 +1717,6 @@ fn input_event(agent: &mut Agent<Window>, element: NodeId, kind: &[u8], edit: &[
     fired
 }
 
-/// Whether the unit at `at` is the second half of a pair.
-fn splits_pair(text: &[u16], at: usize) -> bool {
-    let low = |unit: Option<&u16>| -> bool {
-        match unit {
-            Some(&unit) => unit >= 0xdc00 && unit <= 0xdfff,
-            None => false,
-        }
-    };
-    let high = |unit: Option<&u16>| -> bool {
-        match unit {
-            Some(&unit) => unit >= 0xd800 && unit <= 0xdbff,
-            None => false,
-        }
-    };
-    at > 0 && low(text.get(at)) && high(text.get(at - 1))
-}
-
-/// The place one character before or after `at`.
-fn beside(text: &[u16], at: usize, forward: bool) -> usize {
-    let next = if forward { at.saturating_add(1).min(text.len()) } else { at.saturating_sub(1) };
-    if splits_pair(text, next) {
-        if forward { next.saturating_add(1) } else { next.saturating_sub(1) }
-    } else {
-        next
-    }
-}
-
 /// Edits the text of a control that is writable, at its selection, with the events of a user's edit.
 #[unconfined]
 pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16], budget: u32) -> Completion<()> {
@@ -1742,17 +1725,17 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
     if kind != Control::TextArea {
         text = without_line_ends(&text);
     }
-    let data = if how == Edit::Insert { Some(text.clone()) } else { None };
+    let brings = how == Edit::Insert || how == Edit::Paste;
+    let data = if brings { Some(text.clone()) } else { None };
     if !input_event(agent, element, b"beforeinput", how.name(), data.as_deref(), true, budget)? || !is_writable(&agent.host, element) {
         return Ok(());
     }
     let old = text_in(&agent.host, element);
     let (mut start, mut end, _) = selection_of(&agent.host, element);
     if start == end {
-        if how == Edit::Backward {
-            start = beside(&old, start, false);
-        } else if how == Edit::Forward {
-            end = beside(&old, end, true);
+        if let Edit::Delete(step, forward) = how {
+            let to = caret::moved(&old, start, step, forward);
+            if forward { end = to } else { start = to }
         }
     }
     if kind == Control::Input(InputType::Number) {
@@ -1762,7 +1745,7 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
     if let Some(most) = length_limit(&agent.host.nodes.dom, element, b"maxlength") {
         let kept = old.len().saturating_sub(end.saturating_sub(start));
         let mut room = most.saturating_sub(kept).min(text.len());
-        if splits_pair(&text, room) {
+        if caret::splits_pair(&text, room) {
             room = room.saturating_sub(1);
         }
         text.truncate(room);
@@ -1783,7 +1766,7 @@ pub fn edit(agent: &mut Agent<Window>, element: NodeId, how: Edit, given: &[u16]
     state.edited = true;
     state.selection = (place, place, 0);
     agent.host.page.view.changed();
-    let data = if how == Edit::Insert { Some(text.as_slice()) } else { None };
+    let data = if brings { Some(text.as_slice()) } else { None };
     input_event(agent, element, b"input", how.name(), data, false, budget)?;
     Ok(())
 }
@@ -1805,70 +1788,6 @@ pub fn step_by_key(agent: &mut Agent<Window>, element: NodeId, up: bool, budget:
     input_event(agent, element, b"input", how, Some(&written), false, budget)?;
     events::fire(agent, Target::Node(element), None, b"change", I_EVENT, (true, false), &[], budget)?;
     Ok(())
-}
-
-/// Moves the insertion point of a control's text as an arrow, Home or End does.
-pub fn move_caret(host: &mut Window, element: NodeId, forward: bool, whole: bool) {
-    let text = text_in(host, element);
-    let (start, end, _) = selection_of(host, element);
-    let to = if whole {
-        // To an end of the line.
-        let mut place = if forward { text.len() } else { 0 };
-        let mut at: usize = 0;
-        for &unit in &text {
-            if unit == 0x0a {
-                if forward && at >= end {
-                    place = at;
-                    break;
-                }
-                if !forward && at < start {
-                    place = at.saturating_add(1);
-                }
-            }
-            at = at.saturating_add(1);
-        }
-        place
-    } else if start != end {
-        if forward { end } else { start }
-    } else {
-        beside(&text, start, forward)
-    };
-    select(host, element, to, to, 0);
-}
-
-/// Moves the insertion point of a `textarea` a line up or down, by the lines of its text.
-pub fn move_line(host: &mut Window, element: NodeId, down: bool) {
-    let text = value_of(host, element);
-    let (start, end, _) = selection_of(host, element);
-    let at = if down { end } else { start };
-    let mut starts: Vec<usize> = Vec::new();
-    starts.push(0);
-    let mut place: usize = 0;
-    for &unit in &text {
-        place = place.saturating_add(1);
-        if unit == 0x0a {
-            starts.push(place);
-        }
-    }
-    let mut line: usize = 0;
-    for (number, &from) in starts.iter().enumerate() {
-        if from <= at {
-            line = number;
-        }
-    }
-    let column = at.saturating_sub(starts.get(line).copied().unwrap_or(0));
-    let wanted = if down { line.saturating_add(1) } else { line.saturating_sub(1) };
-    let to = match starts.get(wanted) {
-        Some(&from) if wanted != line => {
-            let last = match starts.get(wanted.saturating_add(1)) {
-                Some(&next) => next.saturating_sub(1),
-                None => text.len(),
-            };
-            from.saturating_add(column).min(last)
-        }
-        _ => if down { text.len() } else { 0 },
-    };
-    select(host, element, to, to, 0);
 }
 
 /// Tells of a value that the user edited and is done with (§4.10.5.5): the `change` event, once.

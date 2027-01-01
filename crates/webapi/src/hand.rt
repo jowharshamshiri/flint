@@ -1,0 +1,904 @@
+//! Input as a person's hand gives it (docs/specification.md §8.4): the pointer as it moves, its buttons and its wheel, each key as it goes
+//! down and up, and text without a key, with the events that each gives and what they do (UI Events, Pointer Events, Input Events, HTML
+//! §6.4). `input` has the focus, what the pointer is over and what activating an element does.
+
+use crate::caret;
+use crate::clipboard::{self, Transfer};
+use crate::events;
+use crate::forms::{self, Control, Edit, InputType};
+use crate::frames;
+use crate::geometry;
+use crate::input;
+use crate::interfaces::*;
+use crate::nodes::done;
+use crate::text as units;
+use crate::window::Window;
+use flint_js::agent::{Agent, Completion, MAX_ACTIVATIONS};
+use flint_js::value::{Value, from_u32};
+use flint_wire::input::{ALT, ALT_GRAPH, Act, Button, CAPS_LOCK, CTRL, Command, Event, Key, META, NUM_LOCK, Place, SHIFT, Step};
+use nest::events::Target;
+use nest::name;
+use nest::node::NodeId;
+use std::vec::Vec;
+
+/// How far from a click the next one in a row may be, in layout units.
+const NEAR: u32 = 4 * 64;
+
+/// Where the pointer is in the viewport, in layout units, and what is down with it.
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    pub x: i32,
+    pub y: i32,
+    /// The buttons that are down, as `buttons` has them.
+    pub buttons: u32,
+    /// The button that changed, as `button` has it; -1 for none.
+    pub button: i32,
+    /// Which click in a row this is, for the events of a press.
+    pub clicks: u32,
+    pub modifiers: u32,
+}
+
+/// A button that is down: in which document, on what, and which click in a row it is.
+#[derive(Clone, Copy)]
+struct Pressed {
+    button: i32,
+    realm: u32,
+    on: NodeId,
+    clicks: u32,
+}
+
+/// The last click: where it was, when, and which one in a row of the same button's.
+#[derive(Clone, Copy)]
+pub struct Clicked {
+    at: (i32, i32),
+    when: u64,
+    count: u32,
+    button: i32,
+}
+
+/// A selection in a text control that follows the pointer.
+#[derive(Clone, Copy)]
+struct Drag {
+    realm: u32,
+    control: NodeId,
+    /// What was selected as it began, which stays selected.
+    from: (usize, usize),
+    /// How many clicks began it: one selects by characters, two by words, three by lines.
+    clicks: u32,
+}
+
+/// What the hand holds. That of the page's own document is the one that counts.
+#[derive(Drop)]
+pub struct Hand {
+    /// Where the pointer was last, in or out of the page's viewport, in layout units.
+    at: Option<(i32, i32)>,
+    buttons: u32,
+    modifiers: u32,
+    /// `pointerdown` was canceled: no mouse events until every button is up (Pointer Events §11.3).
+    quiet: bool,
+    /// The buttons that are down on something, in the order that they went down.
+    pressed: Vec<Pressed>,
+    drag: Option<Drag>,
+    /// What the space bar was pressed on, which its release clicks.
+    space: Option<(u32, NodeId)>,
+}
+
+impl Hand {
+    pub fn new() -> Hand {
+        Hand { at: None, buttons: 0, modifiers: 0, quiet: false, pressed: Vec::new(), drag: None, space: None }
+    }
+
+    pub fn forget(&mut self, node: NodeId) {
+        if self.drag.map_or(false, |drag| drag.control == node) {
+            self.drag = None;
+        }
+        if self.space.map_or(false, |(_, on)| on == node) {
+            self.space = None;
+        }
+    }
+}
+
+/// The pointer at a place, with what the hand holds.
+pub fn pointer(host: &mut Window, at: (i32, i32)) -> Pointer {
+    let (buttons, modifiers) = match input::input_of(host, 0) {
+        Some(input) => (input.hand.buttons, input.hand.modifiers),
+        None => (0, 0),
+    };
+    Pointer { x: at.0, y: at.1, buttons, button: -1, clicks: 0, modifiers }
+}
+
+fn hand(host: &mut Window) -> Option<&mut Hand> {
+    Some(&mut input::input_of(host, 0)?.hand)
+}
+
+/// The values of a mouse event's or a keyboard event's modifiers, whose getters for Shift, Control, Alt and Meta these are.
+pub fn modifier_values(modifiers: u32, getters: [u32; 4]) -> Vec<(u32, Value)> {
+    let mut out: Vec<(u32, Value)> = Vec::new();
+    for (getter, bit) in getters.iter().zip([SHIFT, CTRL, ALT, META]) {
+        out.push((*getter, Value::Boolean(modifiers & bit != 0)));
+    }
+    for (name, bit) in [(b"AltGraph".as_slice(), ALT_GRAPH), (b"CapsLock".as_slice(), CAPS_LOCK), (b"NumLock".as_slice(), NUM_LOCK)] {
+        if let Some(place) = events::modifier(name) {
+            out.push((place, Value::Boolean(modifiers & bit != 0)));
+        }
+    }
+    out
+}
+
+/// What an event of the user's does, in a task of its own: the text that it copied, if it did.
+#[unconfined]
+pub fn take(agent: &mut Agent<Window>, event: &Event) -> Completion<Option<Vec<u16>>> {
+    agent.begin_task();
+    let budget = MAX_ACTIVATIONS;
+    if !matches!(event.act, Act::Text(_) | Act::Edit(..)) {
+        if let Some(hand) = hand(&mut agent.host) {
+            hand.modifiers = event.modifiers;
+        }
+    }
+    match &event.act {
+        Act::Move(place) => {
+            moved(agent, Some(units_at(*place)), budget)?;
+            Ok(None)
+        }
+        Act::Out => {
+            moved(agent, None, budget)?;
+            Ok(None)
+        }
+        Act::Down(place, button) => {
+            input::by_pointer(&mut agent.host, true);
+            down(agent, units_at(*place), *button, budget)?;
+            Ok(None)
+        }
+        Act::Up(place, button) => {
+            up(agent, units_at(*place), *button, budget)?;
+            Ok(None)
+        }
+        Act::Wheel(place, by) => {
+            wheel(agent, units_at(*place), *by, budget)?;
+            Ok(None)
+        }
+        _ => {
+            if matches!(event.act, Act::KeyDown(_)) {
+                input::by_pointer(&mut agent.host, false);
+            }
+            let realm = input::focused_realm(&agent.host);
+            let before = frames::enter(agent, realm)?;
+            let copied = typed(agent, event, budget);
+            frames::leave(agent, before)?;
+            copied
+        }
+    }
+}
+
+/// What an event of the keyboard does in the document that keys go to, which is entered.
+#[unconfined]
+fn typed(agent: &mut Agent<Window>, event: &Event, budget: u32) -> Completion<Option<Vec<u16>>> {
+    match &event.act {
+        Act::KeyDown(key) => key_down(agent, key, event.modifiers, budget),
+        Act::KeyUp(key) => {
+            key_up(agent, key, event.modifiers, budget)?;
+            Ok(None)
+        }
+        Act::Text(text) => {
+            insert(agent, &units::units(text), Edit::Insert, budget)?;
+            Ok(None)
+        }
+        Act::Edit(command, text) => {
+            let (_, copied) = carry_out(agent, *command, &units::units(text), budget)?;
+            Ok(copied)
+        }
+        Act::Move(_) | Act::Down(..) | Act::Up(..) | Act::Out | Act::Wheel(..) => Ok(None),
+    }
+}
+
+fn units_at(place: Place) -> (i32, i32) {
+    (geometry::units_of(place.x.to_bits()), geometry::units_of(place.y.to_bits()))
+}
+
+// ---- The pointer
+
+/// The pointer is at a place of the page's viewport, or out of it.
+#[unconfined]
+fn moved(agent: &mut Agent<Window>, to: Option<(i32, i32)>, budget: u32) -> Completion<()> {
+    if let Some(hand) = hand(&mut agent.host) {
+        hand.at = to;
+    }
+    let held = to.and_then(|to| held_at(&mut agent.host, to));
+    if let Some((realm, at)) = held {
+        let before = frames::enter(agent, realm)?;
+        let told = move_held(agent, at, budget);
+        frames::leave(agent, before)?;
+        told?;
+    } else if let Some(at) = to.filter(|&at| is_within(&agent.host, at)) {
+        let pointer = pointer(&mut agent.host, at);
+        hover_at(agent, pointer, budget)?;
+    } else {
+        input::track(agent, None, budget)?;
+    }
+    // A selection goes on though the pointer left the view.
+    match to {
+        Some(at) => drag_to(agent, at),
+        None => Ok(()),
+    }
+}
+
+/// Whether a point is in the entered document's viewport.
+pub fn is_within(host: &Window, at: (i32, i32)) -> bool {
+    let (width, height) = host.page.viewport;
+    at.0 >= 0 && at.1 >= 0 && (at.0 as i64) < width as i64 * 64 && (at.1 as i64) < height as i64 * 64
+}
+
+/// While a button is down the pointer's events are those of the document that it went down in, wherever the pointer is: that document's
+/// realm, and where in its viewport a point of the page's is.
+fn held_at(host: &mut Window, at: (i32, i32)) -> Option<(u32, (i32, i32))> {
+    let realm = hand(host)?.pressed.first()?.realm;
+    if !host.local(realm)?.active {
+        return None;
+    }
+    Some((realm, input::point_in(host, realm, at)?))
+}
+
+/// What the pointer's events are told to while a button is down: what is there, and out of the document's viewport its root.
+#[unconfined]
+fn held_target(agent: &mut Agent<Window>, at: Pointer, budget: u32) -> Completion<Option<NodeId>> {
+    if is_within(&agent.host, (at.x, at.y)) {
+        return input::track(agent, Some(at), budget);
+    }
+    input::track(agent, None, budget)?;
+    Ok(agent.host.nodes.dom.document_element(agent.host.page.document).unwrap_or(None))
+}
+
+/// The pointer moves with a button down, in the document that it went down in.
+#[unconfined]
+fn move_held(agent: &mut Agent<Window>, at: (i32, i32), budget: u32) -> Completion<()> {
+    let at = pointer(&mut agent.host, at);
+    let Some(over) = held_target(agent, at, budget)? else { return Ok(()) };
+    let quiet = hand(&mut agent.host).map_or(false, |hand| hand.quiet);
+    input::tell_move(agent, over, at, quiet, budget)
+}
+
+/// Moves the pointer to a point of the entered document's viewport, and in a frame's box to one of the document there.
+#[unconfined]
+fn hover_at(agent: &mut Agent<Window>, at: Pointer, budget: u32) -> Completion<()> {
+    let quiet = hand(&mut agent.host).map_or(false, |hand| hand.quiet);
+    let Some(pointed) = input::point_at(agent, at, quiet, budget)? else { return Ok(()) };
+    let Some((realm, (x, y))) = input::within_frame(&agent.host, pointed, (at.x, at.y)) else { return Ok(()) };
+    if budget == 0 || agent.host.local(realm).map_or(true, |local| !local.active) {
+        return Ok(());
+    }
+    let before = frames::enter(agent, realm)?;
+    let told = hover_at(agent, Pointer { x, y, ..at }, budget - 1);
+    frames::leave(agent, before)?;
+    told
+}
+
+/// A button as `buttons` and as `button` have it (UI Events §5.3.1).
+fn numbers(button: Button) -> (u32, i32) {
+    match button {
+        Button::Left => (1, 0),
+        Button::Middle => (4, 1),
+        Button::Right => (2, 2),
+        Button::Back => (8, 3),
+        Button::Forward => (16, 4),
+    }
+}
+
+/// Moves the pointer to where a button goes down or up, if it is not there.
+#[unconfined]
+fn reach(agent: &mut Agent<Window>, at: Pointer, budget: u32) -> Completion<()> {
+    let to = Some((at.x, at.y));
+    if hand(&mut agent.host).map_or(false, |hand| hand.at == to) { Ok(()) } else { moved(agent, to, budget) }
+}
+
+/// A button goes down.
+#[unconfined]
+fn down(agent: &mut Agent<Window>, at: (i32, i32), button: Button, budget: u32) -> Completion<()> {
+    let (bit, number) = numbers(button);
+    let before = pointer(&mut agent.host, at);
+    if before.buttons & bit != 0 {
+        return Ok(());
+    }
+    reach(agent, before, budget)?;
+    if let Some(hand) = hand(&mut agent.host) {
+        hand.buttons |= bit;
+        hand.drag = None;
+    }
+    press_at(agent, Pointer { buttons: before.buttons | bit, button: number, ..before }, before.buttons == 0, budget)
+}
+
+/// A button goes up.
+#[unconfined]
+fn up(agent: &mut Agent<Window>, at: (i32, i32), button: Button, budget: u32) -> Completion<()> {
+    let (bit, number) = numbers(button);
+    let before = pointer(&mut agent.host, at);
+    if before.buttons & bit == 0 {
+        return Ok(());
+    }
+    reach(agent, before, budget)?;
+    if let Some(hand) = hand(&mut agent.host) {
+        hand.buttons &= !bit;
+        hand.drag = None;
+    }
+    let left = before.buttons & !bit;
+    if let Some((realm, (x, y))) = held_at(&mut agent.host, at) {
+        let entered = frames::enter(agent, realm)?;
+        let told = release(agent, Pointer { x, y, buttons: left, button: number, ..before }, left == 0, budget);
+        frames::leave(agent, entered)?;
+        told?;
+    }
+    settle(&mut agent.host, number, left == 0);
+    Ok(())
+}
+
+/// Forgets a press that is over, wherever it ended.
+fn settle(host: &mut Window, button: i32, last: bool) {
+    let Some(hand) = hand(host) else { return };
+    hand.quiet = hand.quiet && !last;
+    let Some(realm) = hand.pressed.iter().find(|pressed| pressed.button == button).map(|pressed| pressed.realm) else { return };
+    hand.pressed.retain(|pressed| pressed.button != button);
+    if let Some(input) = input::input_of(host, realm) {
+        input.active = None;
+    }
+}
+
+/// Clicks at a point of the page's viewport with a hand that holds nothing (§8.2).
+#[unconfined]
+pub fn click_at(agent: &mut Agent<Window>, at: (i32, i32), budget: u32) -> Completion<()> {
+    if let Some(hand) = hand(&mut agent.host) {
+        *hand = Hand::new();
+    }
+    moved(agent, Some(at), budget)?;
+    down(agent, at, Button::Left, budget)?;
+    up(agent, at, Button::Left, budget)
+}
+
+/// A button goes down at a point of the entered document's viewport. In a frame's box it does in the frame's document.
+#[unconfined]
+fn press_at(agent: &mut Agent<Window>, at: Pointer, first: bool, budget: u32) -> Completion<()> {
+    let Some(pointed) = input::track(agent, Some(at), budget)? else {
+        input::move_focus(agent, None, false, budget)?;
+        return Ok(());
+    };
+    if let Some((realm, (x, y))) = input::within_frame(&agent.host, pointed, (at.x, at.y)) {
+        if budget == 0 || agent.host.local(realm).map_or(true, |local| !local.active) {
+            return Ok(());
+        }
+        let before = frames::enter(agent, realm)?;
+        let told = press_at(agent, Pointer { x, y, ..at }, first, budget - 1);
+        frames::leave(agent, before)?;
+        return told;
+    }
+    let now = agent.host.elapsed()?;
+    let clicks = match agent.host.page.input.clicked {
+        Some(last) if last.button == at.button && last.at.0.abs_diff(at.x) <= NEAR && last.at.1.abs_diff(at.y) <= NEAR
+            && now.saturating_sub(last.when) <= input::DOUBLE_CLICK => last.count.saturating_add(1),
+        _ => 1,
+    };
+    let at = Pointer { clicks, ..at };
+    let mut on = pointed;
+    agent.host.page.input.active = Some(on);
+    // The first button is the pointer's press, and another one while it is down a move of it (Pointer Events §4.1.1). A canceled
+    // pointerdown keeps the mouse events from being fired. What each event did may have moved what is there, so the next one asks again.
+    let mut compatible = !hand(&mut agent.host).map_or(false, |hand| hand.quiet);
+    if first {
+        compatible = input::mouse(agent, on, b"pointerdown", at, (true, true), None, budget)?;
+        if let Some(hand) = hand(&mut agent.host) {
+            hand.quiet = !compatible;
+        }
+    } else {
+        input::mouse(agent, on, b"pointermove", at, (true, true), None, budget)?;
+    }
+    if compatible {
+        if let Some(under) = input::track(agent, Some(at), budget)? {
+            on = under;
+            agent.host.page.input.active = Some(on);
+        }
+    }
+    agent.host.page.input.start = Some(on);
+    agent.host.page.input.pressed = input::around(&agent.host.nodes.dom, on);
+    let realm = agent.host.page.realm;
+    if let Some(hand) = hand(&mut agent.host) {
+        hand.pressed.push(Pressed { button: at.button, realm, on, clicks });
+    }
+    if compatible && input::mouse(agent, on, b"mousedown", at, (false, true), None, budget)? {
+        let to = input::focusable_around(&mut agent.host, on);
+        // A field that takes text shows its focus however it came (Selectors 4 §9.5).
+        let shows = to.map_or(false, |to| forms::is_writable(&agent.host, to));
+        input::move_focus(agent, to, shows, budget)?;
+        if at.button == 0 {
+            input::press_option(agent, on, budget)?;
+            select_from(agent, on, at)?;
+        }
+    }
+    if at.button == 2 {
+        if let Some(on) = input::connected(&agent.host, Some(on)) {
+            input::mouse(agent, on, b"contextmenu", at, (false, true), None, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// A button goes up at a point of the viewport of the entered document, in which it went down, or out of it.
+#[unconfined]
+fn release(agent: &mut Agent<Window>, at: Pointer, last: bool, budget: u32) -> Completion<()> {
+    let pressed = hand(&mut agent.host).and_then(|hand| hand.pressed.iter().find(|pressed| pressed.button == at.button).copied());
+    let clicks = pressed.map_or(1, |pressed| pressed.clicks);
+    let at = Pointer { clicks, ..at };
+    let Some(pointed) = held_target(agent, at, budget)? else { return Ok(()) };
+    input::mouse(agent, pointed, if last { b"pointerup" } else { b"pointermove" }, at, (true, true), None, budget)?;
+    let mut released = Some(pointed);
+    if !hand(&mut agent.host).map_or(false, |hand| hand.quiet) {
+        released = held_target(agent, at, budget)?;
+        if let Some(over) = released {
+            input::mouse(agent, over, b"mouseup", at, (false, true), None, budget)?;
+        }
+    }
+    settle(&mut agent.host, at.button, false);
+    // The click goes to what both the press and the release were on.
+    let on = pressed.and_then(|pressed| input::connected(&agent.host, Some(pressed.on)));
+    let target = match (on, released) {
+        (Some(on), Some(released)) => input::common(&agent.host.nodes.dom, on, released),
+        _ => None,
+    };
+    let now = agent.host.elapsed()?;
+    agent.host.page.input.clicked = target.map(|_| Clicked { at: (at.x, at.y), when: now, count: clicks, button: at.button });
+    let Some(target) = target else { return Ok(()) };
+    if input::is_disabled(&agent.host, target) {
+        return Ok(());
+    }
+    if at.button != 0 {
+        input::mouse(agent, target, b"auxclick", at, (false, true), None, budget)?;
+        return Ok(());
+    }
+    input::mouse(agent, target, b"click", at, (false, true), None, budget)?;
+    // Each second click in a row is a double one (UI Events §4.3.5).
+    if clicks % 2 == 0 && input::connected(&agent.host, Some(target)).is_some() {
+        input::mouse(agent, target, b"dblclick", at, (false, true), None, budget)?;
+    }
+    Ok(())
+}
+
+// ---- Selecting with the pointer
+
+/// The text control that an element is or is in.
+fn control_around(host: &Window, element: NodeId) -> Option<NodeId> {
+    input::path_of(&host.nodes.dom, Some(element)).into_iter().rev()
+        .find(|&around| forms::control_of(&host.nodes.dom, around).map_or(false, |kind| kind.is_text()))
+}
+
+/// What so many clicks at a place of a text select: nothing, the word or the line. Of a password a word would tell where it ends.
+fn range_at(host: &Window, control: NodeId, place: usize, clicks: u32) -> (usize, usize) {
+    let text = forms::text_in(host, control);
+    match clicks % 3 {
+        1 => (place, place),
+        2 => if is_password(host, control) { (0, text.len()) } else { caret::word_at(&text, place) },
+        _ => caret::line_at(&text, place),
+    }
+}
+
+fn is_password(host: &Window, control: NodeId) -> bool {
+    forms::control_of(&host.nodes.dom, control) == Some(Control::Input(InputType::Password))
+}
+
+/// A press on a text control puts its insertion point there and begins a selection; with Shift it moves the end of the one that there is.
+#[unconfined]
+fn select_from(agent: &mut Agent<Window>, on: NodeId, at: Pointer) -> Completion<()> {
+    let Some(control) = control_around(&agent.host, on).filter(|&control| input::focused(&agent.host) == Some(control)) else { return Ok(()) };
+    let Some(place) = geometry::place_at(agent, control, at.x, at.y)? else { return Ok(()) };
+    let from = if at.modifiers & SHIFT != 0 {
+        let (fixed, _) = ends_of(&agent.host, control);
+        (fixed, fixed)
+    } else {
+        range_at(&agent.host, control, place, at.clicks)
+    };
+    let realm = agent.host.page.realm;
+    if let Some(hand) = hand(&mut agent.host) {
+        hand.drag = Some(Drag { realm, control, from, clicks: at.clicks });
+    }
+    stretch(agent, control, from, (place, place))
+}
+
+/// Selects from what a selection began with to a range that the pointer is at.
+#[unconfined]
+fn stretch(agent: &mut Agent<Window>, control: NodeId, from: (usize, usize), to: (usize, usize)) -> Completion<()> {
+    let direction = if to.0 < from.0 { 2 } else if to.1 > from.1 { 1 } else { 0 };
+    change_selection(agent, control, (from.0.min(to.0), from.1.max(to.1), direction))
+}
+
+/// Has the selection that follows the pointer go to a point of the page's viewport, which may be out of it.
+#[unconfined]
+fn drag_to(agent: &mut Agent<Window>, at: (i32, i32)) -> Completion<()> {
+    let Some(drag) = hand(&mut agent.host).and_then(|hand| hand.drag) else { return Ok(()) };
+    let Some((x, y)) = input::point_in(&agent.host, drag.realm, at) else { return Ok(()) };
+    if agent.host.local(drag.realm).map_or(true, |local| !local.active) {
+        return Ok(());
+    }
+    let before = frames::enter(agent, drag.realm)?;
+    let done = drag_here(agent, drag, x, y);
+    frames::leave(agent, before)?;
+    done
+}
+
+#[unconfined]
+fn drag_here(agent: &mut Agent<Window>, drag: Drag, x: i32, y: i32) -> Completion<()> {
+    if input::focused(&agent.host) != Some(drag.control) {
+        return Ok(());
+    }
+    let Some(place) = geometry::place_at(agent, drag.control, x, y)? else { return Ok(()) };
+    let to = range_at(&agent.host, drag.control, place, drag.clicks);
+    stretch(agent, drag.control, drag.from, to)
+}
+
+/// The end of a control's selection that stays, and the one that moves, where the insertion point is.
+pub fn ends_of(host: &Window, control: NodeId) -> (usize, usize) {
+    let (start, end, direction) = forms::selection_of(host, control);
+    if direction == 2 { (end, start) } else { (start, end) }
+}
+
+/// Selects in a text control as the user does: its `select` event tells of what is selected then (HTML §4.10.20), and its insertion point is
+/// in view.
+#[unconfined]
+fn change_selection(agent: &mut Agent<Window>, control: NodeId, to: (usize, usize, u8)) -> Completion<()> {
+    if forms::select(&mut agent.host, control, to.0, to.1, to.2) {
+        if to.0 < to.1 {
+            input::queue_select(agent, control)?;
+        }
+        agent.host.page.view.repaint();
+    }
+    input::show_caret(agent, control)
+}
+
+// ---- The wheel
+
+/// The wheel is turned at a point of the page's viewport.
+#[unconfined]
+fn wheel(agent: &mut Agent<Window>, at: (i32, i32), by: Place, budget: u32) -> Completion<()> {
+    let at = pointer(&mut agent.host, at);
+    wheel_at(agent, at, by, budget)?;
+    Ok(())
+}
+
+/// The wheel is turned over the entered document: whether anything in it took it, by a listener or by scrolling. What a frame's document
+/// does not take is the one's around it.
+#[unconfined]
+fn wheel_at(agent: &mut Agent<Window>, at: Pointer, by: Place, budget: u32) -> Completion<bool> {
+    let Some(pointed) = input::track(agent, Some(at), budget)? else { return Ok(false) };
+    if let Some((realm, (x, y))) = input::within_frame(&agent.host, pointed, (at.x, at.y)) {
+        if budget > 0 && agent.host.local(realm).map_or(false, |local| local.active) {
+            let before = frames::enter(agent, realm)?;
+            let taken = wheel_at(agent, Pointer { x, y, ..at }, by, budget - 1);
+            frames::leave(agent, before)?;
+            if taken? {
+                return Ok(true);
+            }
+            return scroll_by(agent, pointed, by);
+        }
+    }
+    let mut values = input::mouse_values(agent, b"wheel", at, None)?;
+    values.extend_from_slice(&[(WHEEL_EVENT_DELTA_X, Value::Number(by.x.to_bits())), (WHEEL_EVENT_DELTA_Y, Value::Number(by.y.to_bits()))]);
+    if !events::fire(agent, Target::Node(pointed), None, b"wheel", I_WHEEL_EVENT, (true, true), &values, budget)? {
+        return Ok(true);
+    }
+    scroll_by(agent, pointed, by)
+}
+
+/// Scrolls what is around an element and can be, or the document: whether it moved.
+#[unconfined]
+fn scroll_by(agent: &mut Agent<Window>, from: NodeId, by: Place) -> Completion<bool> {
+    let (x, y) = units_at(by);
+    let to = (if x == 0 { None } else { Some(x) }, if y == 0 { None } else { Some(y) });
+    let around = input::around(&agent.host.nodes.dom, from);
+    let scroller = geometry::scroller_around(agent, &around, to)?;
+    let before = agent.host.page.view.count();
+    geometry::scroll(agent, scroller, to, true)?;
+    Ok(agent.host.page.view.count() != before)
+}
+
+// ---- The keyboard
+
+/// The number that older scripts know a key by (UI Events §9.3.1): a letter's or a digit's own, and for others that of their place.
+fn number_of(key: &Key) -> u32 {
+    if let [letter] = key.key.as_slice() {
+        if letter.is_ascii_alphanumeric() {
+            return letter.to_ascii_uppercase() as u32;
+        }
+    }
+    for (name, number) in NUMBERS {
+        if name == key.key.as_slice() || name == key.code.as_slice() {
+            return number;
+        }
+    }
+    // F1 to F12.
+    if let [b'F', digits @ ..] = key.key.as_slice() {
+        let mut number: u32 = 0;
+        for digit in digits {
+            number = number.saturating_mul(10).saturating_add(digit.wrapping_sub(b'0') as u32);
+        }
+        if number >= 1 && number <= 12 {
+            return 111 + number;
+        }
+    }
+    0
+}
+
+const NUMBERS: [(&[u8], u32); 47] = [
+    (b"Backspace", 8), (b"Tab", 9), (b"Enter", 13), (b"Shift", 16), (b"Control", 17), (b"Alt", 18), (b"CapsLock", 20), (b"Escape", 27),
+    (b"Space", 32), (b"PageUp", 33), (b"PageDown", 34), (b"End", 35), (b"Home", 36), (b"ArrowLeft", 37), (b"ArrowUp", 38), (b"ArrowRight", 39),
+    (b"ArrowDown", 40), (b"Insert", 45), (b"Delete", 46), (b"Meta", 91), (b"Numpad0", 96), (b"Numpad1", 97), (b"Numpad2", 98), (b"Numpad3", 99),
+    (b"Numpad4", 100), (b"Numpad5", 101), (b"Numpad6", 102), (b"Numpad7", 103), (b"Numpad8", 104), (b"Numpad9", 105), (b"NumpadMultiply", 106),
+    (b"NumpadAdd", 107), (b"NumpadSubtract", 109), (b"NumpadDecimal", 110), (b"NumpadDivide", 111), (b"Semicolon", 186), (b"Equal", 187),
+    (b"Comma", 188), (b"Minus", 189), (b"Period", 190), (b"Slash", 191), (b"Backquote", 192), (b"BracketLeft", 219), (b"Backslash", 220),
+    (b"BracketRight", 221), (b"Quote", 222), (b"AltGraph", 225),
+];
+
+/// Where on the keyboard a key is that there is more than one of (UI Events §5.6.1.4).
+fn location_of(code: &[u8]) -> u32 {
+    if code.starts_with(b"Numpad") {
+        3
+    } else if code.starts_with(b"Arrow") || code.starts_with(b"Bracket") {
+        0
+    } else if code.ends_with(b"Left") {
+        1
+    } else if code.ends_with(b"Right") {
+        2
+    } else {
+        0
+    }
+}
+
+/// Fires a key's event at the element that keys go to: whether it was not canceled.
+#[unconfined]
+fn key_event(agent: &mut Agent<Window>, kind: &[u8], key: &Key, modifiers: u32, budget: u32) -> Completion<bool> {
+    let Some(target) = input::key_target(&agent.host) else { return Ok(true) };
+    let window = agent.host.page.this;
+    let base = agent.roots.len();
+    let written = agent.string(&units::units(&key.key))?;
+    agent.roots.push(written);
+    let code = agent.ascii(&key.code)?;
+    agent.roots.push(code);
+    // For keypress, the character's number too (UI Events §9.3).
+    let typed = if key.key.as_slice() == b"Enter" { 13 } else { units::units(&key.text).first().copied().unwrap_or(0) as u32 };
+    let is_press = kind == b"keypress";
+    let number = if is_press { typed } else { number_of(key) };
+    let mut values = modifier_values(modifiers, [KEYBOARD_EVENT_SHIFT_KEY, KEYBOARD_EVENT_CTRL_KEY, KEYBOARD_EVENT_ALT_KEY, KEYBOARD_EVENT_META_KEY]);
+    values.extend_from_slice(&[(UI_EVENT_VIEW, window), (KEYBOARD_EVENT_KEY, written), (KEYBOARD_EVENT_CODE, code),
+        (KEYBOARD_EVENT_REPEAT, Value::Boolean(key.repeat)), (KEYBOARD_EVENT_LOCATION, Value::Number(from_u32(location_of(&key.code)))),
+        (UI_EVENT_WHICH, Value::Number(from_u32(number))), (KEYBOARD_EVENT_KEY_CODE, Value::Number(from_u32(number))),
+        (KEYBOARD_EVENT_CHAR_CODE, Value::Number(from_u32(if is_press { typed } else { 0 })))]);
+    let fired = events::fire(agent, Target::Node(target), None, kind, I_KEYBOARD_EVENT, (true, true), &values, budget);
+    agent.roots.truncate(base);
+    fired
+}
+
+/// What a key does to a text with Shift alone where its sender names no command: it selects as it would move.
+fn implied(key: &Key, modifiers: u32) -> Option<Command> {
+    if key.command.is_some() || modifiers & (SHIFT | CTRL | ALT | META) != SHIFT {
+        return key.command;
+    }
+    Some(match key.key.as_slice() {
+        b"ArrowLeft" => Command::Select(Step::Character, false),
+        b"ArrowRight" => Command::Select(Step::Character, true),
+        b"ArrowUp" => Command::Select(Step::Row, false),
+        b"ArrowDown" => Command::Select(Step::Row, true),
+        b"Home" => Command::Select(Step::Line, false),
+        b"End" => Command::Select(Step::Line, true),
+        _ => return None,
+    })
+}
+
+/// The space bar holds nothing down any more: what it was pressed on, if it was.
+fn let_space_go(host: &mut Window) -> Option<(u32, NodeId)> {
+    let held = hand(host)?.space.take()?;
+    if let Some(input) = input::input_of(host, held.0) {
+        input.active = None;
+    }
+    Some(held)
+}
+
+/// A key goes down in the entered document: the text that it copied, if it did.
+#[unconfined]
+pub fn key_down(agent: &mut Agent<Window>, key: &Key, modifiers: u32, budget: u32) -> Completion<Option<Vec<u16>>> {
+    if !key.repeat {
+        let_space_go(&mut agent.host);
+    }
+    let focused = input::focused(&agent.host);
+    if !key_event(agent, b"keydown", key, modifiers, budget)? {
+        return Ok(None);
+    }
+    if let Some(command) = implied(key, modifiers) {
+        let (is_done, copied) = carry_out(agent, command, &units::units(&key.text), budget)?;
+        if is_done || command == Command::Paste {
+            return Ok(copied);
+        }
+    }
+    let named = key.key.as_slice();
+    if (named == b"Enter" || key.text.len() > 0) && !key_event(agent, b"keypress", key, modifiers, budget)? {
+        return Ok(None);
+    }
+    if input::is_named(named) {
+        // With Control, Alt or Meta these are commands of the system's, which its sender names.
+        // A key that had the focus moved as it went down does not activate what has it now (UI Events §3.5).
+        let moved = named == b"Enter" && input::focused(&agent.host) != focused && focused_text(&agent.host).is_none();
+        if modifiers & (CTRL | ALT | META) == 0 && !moved {
+            input::default_of(agent, if named == b"Tab" && modifiers & SHIFT != 0 { b"Shift+Tab" } else { named }, budget)?;
+        }
+        return Ok(None);
+    }
+    if named == b"PageUp" || named == b"PageDown" {
+        return page_by(agent, named == b"PageDown").map(|_| None);
+    }
+    if key.text.len() == 0 {
+        return Ok(None);
+    }
+    let text = units::units(&key.text);
+    if insert(agent, &text, Edit::Insert, budget)? {
+        return Ok(None);
+    }
+    let Some(element) = input::focused(&agent.host) else {
+        return if named == b" " { page_by(agent, modifiers & SHIFT == 0).map(|_| None) } else { Ok(None) };
+    };
+    let kind = forms::control_of(&agent.host.nodes.dom, element);
+    if kind == Some(Control::Select) {
+        choose_by(agent, element, &text, budget)?;
+    } else if named == b" " {
+        // The space bar clicks a control or a summary as it goes up, and a link not at all.
+        if input::is_clicked_by_space(&agent.host, element) {
+            if focused != Some(element) || input::is_disabled(&agent.host, element) {
+                return Ok(None);
+            }
+            let realm = agent.host.page.realm;
+            agent.host.page.input.active = Some(element);
+            if let Some(hand) = hand(&mut agent.host) {
+                hand.space = Some((realm, element));
+            }
+        } else if kind.is_none() {
+            page_by(agent, modifiers & SHIFT == 0)?;
+        }
+    }
+    Ok(None)
+}
+
+/// A key goes up in the entered document.
+#[unconfined]
+pub fn key_up(agent: &mut Agent<Window>, key: &Key, modifiers: u32, budget: u32) -> Completion<()> {
+    let goes_on = key_event(agent, b"keyup", key, modifiers, budget)?;
+    let Some((realm, element)) = let_space_go(&mut agent.host) else { return Ok(()) };
+    if goes_on && key.key.as_slice() == b" " && realm == agent.host.page.realm && input::focused(&agent.host) == Some(element) {
+        input::click_by_key(agent, element, budget)?;
+    }
+    Ok(())
+}
+
+/// Scrolls by a page, less what keeps the reader's place.
+#[unconfined]
+fn page_by(agent: &mut Agent<Window>, forward: bool) -> Completion<()> {
+    let height = agent.host.page.viewport.1.min(1 << 20) as i32;
+    let by = (height.saturating_sub(40).max(height / 2).max(1)).saturating_mul(64);
+    input::scroll_keyed(agent, (None, Some(if forward { by } else { 0 - by })))
+}
+
+/// Chooses the next option of a drop-down box or a list whose label begins with what was typed, going round.
+#[unconfined]
+fn choose_by(agent: &mut Agent<Window>, select: NodeId, typed: &[u16], budget: u32) -> Completion<()> {
+    let wanted = name::ascii_lowercase(typed);
+    let mut found: Option<NodeId> = None;
+    let mut first: Option<NodeId> = None;
+    let mut past = false;
+    for (option, selected) in done!(agent, forms::options_of(&mut agent.host, select)) {
+        let label = name::ascii_lowercase(&forms::option_text(&agent.host.nodes.dom, option));
+        let fits = label.starts_with(&wanted) && !input::is_disabled(&agent.host, option);
+        if fits && past && found.is_none() {
+            found = Some(option);
+        }
+        if fits && first.is_none() && !selected {
+            first = Some(option);
+        }
+        past = past || selected;
+    }
+    if let Some(option) = found.or(first) {
+        done!(agent, forms::choose(&mut agent.host, select, &[option]));
+        forms::tell_changed(agent, select, budget)?;
+    }
+    Ok(())
+}
+
+// ---- Text and the editing commands
+
+/// Puts text into the field that has the focus, if it takes any: whether one does.
+#[unconfined]
+pub fn insert(agent: &mut Agent<Window>, given: &[u16], how: Edit, budget: u32) -> Completion<bool> {
+    let Some(element) = input::focused(&agent.host).filter(|&element| forms::is_writable(&agent.host, element)) else { return Ok(false) };
+    forms::edit(agent, element, how, given, budget)?;
+    input::show_caret(agent, element)?;
+    Ok(true)
+}
+
+/// The text control that has the focus.
+fn focused_text(host: &Window) -> Option<NodeId> {
+    input::focused(host).filter(|&element| forms::control_of(&host.nodes.dom, element).map_or(false, |kind| kind.is_text()))
+}
+
+/// Does an editing command in the entered document: whether it was one for what has the focus, and the text that it copied.
+#[unconfined]
+fn carry_out(agent: &mut Agent<Window>, command: Command, given: &[u16], budget: u32) -> Completion<(bool, Option<Vec<u16>>)> {
+    match command {
+        Command::Copy | Command::Cut => return Ok((true, copy(agent, command == Command::Cut, budget)?)),
+        Command::Paste => {
+            let Some(target) = input::key_target(&agent.host) else { return Ok((false, None)) };
+            let told = clipboard::fire(agent, Target::Node(target), b"paste", Transfer::of_text(given), budget)?;
+            if told.goes_on {
+                insert(agent, given, Edit::Paste, budget)?;
+            }
+            return Ok((true, None));
+        }
+        _ => {}
+    }
+    let Some(control) = focused_text(&agent.host) else { return Ok((false, None)) };
+    let is_done = match command {
+        Command::SelectAll => {
+            let end = forms::text_in(&agent.host, control).len();
+            change_selection(agent, control, (0, end, 0))?;
+            true
+        }
+        // In a field of a number the arrows up and down step it.
+        Command::Move(Step::Row, _) if forms::control_of(&agent.host.nodes.dom, control) == Some(Control::Input(InputType::Number)) => false,
+        Command::Move(step, forward) => {
+            go(agent, control, step, forward, false)?;
+            true
+        }
+        Command::Select(step, forward) => {
+            go(agent, control, step, forward, true)?;
+            true
+        }
+        Command::Delete(step, forward) => {
+            insert(agent, &[], Edit::Delete(hidden_step(&agent.host, control, step), forward), budget)?;
+            true
+        }
+        Command::Copy | Command::Cut | Command::Paste => false,
+    };
+    Ok((is_done, None))
+}
+
+/// A step by words in a password goes over all of it, since where its words end is not for who looks on.
+fn hidden_step(host: &Window, control: NodeId, step: Step) -> Step {
+    if step == Step::Word && is_password(host, control) { Step::Text } else { step }
+}
+
+/// Moves the insertion point of a text control, or with `selects` the end of its selection that moves.
+#[unconfined]
+pub fn go(agent: &mut Agent<Window>, control: NodeId, step: Step, forward: bool, selects: bool) -> Completion<()> {
+    let text = forms::text_in(&agent.host, control);
+    let step = hidden_step(&agent.host, control, step);
+    if selects {
+        let (fixed, at) = ends_of(&agent.host, control);
+        let to = caret::moved(&text, at, step, forward);
+        let direction = if to < fixed { 2 } else if to > fixed { 1 } else { 0 };
+        return change_selection(agent, control, (fixed.min(to), fixed.max(to), direction));
+    }
+    let (start, end, _) = forms::selection_of(&agent.host, control);
+    let from = if forward { end } else { start };
+    // One character on or back from a selection is its end.
+    let to = if step == Step::Character && start != end { from } else { caret::moved(&text, from, step, forward) };
+    change_selection(agent, control, (to, to, 0))
+}
+
+/// Copies what is selected in the field that has the focus, or what a listener gives in its place; `cuts` takes it out. A password is not
+/// copied.
+#[unconfined]
+fn copy(agent: &mut Agent<Window>, cuts: bool, budget: u32) -> Completion<Option<Vec<u16>>> {
+    let Some(target) = input::key_target(&agent.host) else { return Ok(None) };
+    let told = clipboard::fire(agent, Target::Node(target), if cuts { b"cut" } else { b"copy" }, Transfer::empty(), budget)?;
+    if !told.goes_on {
+        return Ok(if told.text.len() > 0 { Some(told.text) } else { None });
+    }
+    let Some(control) = focused_text(&agent.host).filter(|&control| !is_password(&agent.host, control)) else { return Ok(None) };
+    let (start, end, _) = forms::selection_of(&agent.host, control);
+    let selected = forms::text_in(&agent.host, control).get(start..end).unwrap_or(&[]).to_vec();
+    if selected.len() == 0 {
+        return Ok(None);
+    }
+    if cuts {
+        insert(agent, &[], Edit::Cut, budget)?;
+    }
+    Ok(Some(selected))
+}

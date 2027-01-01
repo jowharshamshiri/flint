@@ -123,6 +123,7 @@ def parameters(launcher, origin):
         "attribute": {"required": {"node": node, "name": "id"}, "bad": {"node": handle, "name": [1, None]}},
         "type": {"required": {"text": "x"}, "bad": {"text": [1, None, "x" * (64 * 1024 + 1), "é" * (32 * 1024 + 1)]}},
         "key": {"required": {"key": "Tab"}, "bad": {"key": ["a", "tab", 9]}},
+        "input": {"required": {"events": [{"type": "out"}]}, "bad": {"events": [[], {}, "out", [{"type": "off"}], [{"type": "move", "x": 0}]]}},
         "scroll": {"required": {"x": 0, "y": 0}, "bad": {"x": ["1", None], "y": [True]}},
         "evaluate": {"required": {"source": "() => 1"}, "bad": {"source": [1, "x" * (256 * 1024 + 1)], "args": [{}, 1, ["x" * MIB]]}},
         "wait": {"required": {"selector": "p", "state": "attached"},
@@ -218,7 +219,7 @@ def pictures(launcher, origin):
 
 def crashes(launcher, origin):
     for method, params in [("query", {"selector": "p"}), ("queryAll", {"selector": "p"}), ("text", "#p"), ("attribute", "#p"), ("rect", "#p"), ("click", "#p"),
-                           ("type", {"text": "x"}), ("key", {"key": "Tab"}), ("scroll", {"x": 0, "y": 0}), ("viewport", {"width": 640, "height": 480}),
+                           ("type", {"text": "x"}), ("key", {"key": "Tab"}), ("input", {"events": [{"type": "out"}]}), ("scroll", {"x": 0, "y": 0}), ("viewport", {"width": 640, "height": 480}),
                            ("evaluate", {"source": "() => 1"}), ("wait", {"selector": "p", "state": "attached"}), ("screenshot", {}), ("console", {})]:
         session = Session(launcher, origin)
         if isinstance(params, str):

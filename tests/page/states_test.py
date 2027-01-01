@@ -122,7 +122,7 @@ def requests(session):
     return {
         "info": {}, "navigate": {"url": session.origin + "/one"}, "back": {}, "forward": {}, "reload": {}, "viewport": {"width": 640, "height": 480},
         "query": {"selector": "p"}, "queryAll": {"selector": "p"}, "text": {"node": node}, "attribute": {"node": node, "name": "id"},
-        "rect": {"node": node}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "scroll": {"x": 0, "y": 0},
+        "rect": {"node": node}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "input": {"events": [{"type": "out"}]}, "scroll": {"x": 0, "y": 0},
         "evaluate": {"source": "() => 1"}, "wait": {"selector": "p", "state": "attached"}, "screenshot": {}, "console": {}, "exportState": {},
         "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "close": {},
     }

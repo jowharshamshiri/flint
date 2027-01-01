@@ -14,10 +14,9 @@ tests/profiles/wpt/open.json names the included cases that are open, each with i
 accepts of them a failure by their time limit, and no other (gate.py's `settle`).
 
 A page of testharness.js reports to its window, which this asks for with `evaluate`. What testdriver.js asks of a browser this does
-with Flint's commands, as far as they reach (§8.2): a click, keys, simple pointer and key actions (Shift with Tab alone), the cookies that a document has
+with Flint's commands (§8.2): a click; keys, and the pointer's, the wheel's and the keyboard's actions, by `input`; the cookies that a document has
 (read from `exportState`; the test server expires them, as `importState` is refused while there is a page) and the console's entries.
-A wheel, a button that is held down and a pointer that only moves are in no command, and an action that needs one is refused (VENDOR's
-comment has the one move that is taken).
+An action of a touch or a pen is refused.
 
     WPT_ONLY   runs only the cases whose id starts with one of these prefixes, separated by spaces: for development, and never a
                pass of the gate
@@ -63,23 +62,7 @@ VENDOR = """
 (() => {
   const asked = window.__flint_asked = [], waiting = new Map();
   let last = 0;
-  // No command only moves the pointer, so a sequence that does nothing else is refused, with one exception. Before the first click Flint's
-  // pointer is nowhere. A page may first put it somewhere for the click that follows to come from there: that click, on an element neither in
-  // the first nor around it, enters its element from nowhere just as it would from there. So the first such move is taken, and the page may be
-  // judged only once that click has come: what is drawn or reported with the pointer still where no command put it is a failure. What the
-  // first element would have seen is not told either way; a page that waits for it or asserts it fails by itself.
-  let clicked = false, parked = null;
-  window.__flint_parked = () => parked !== null;
   const own = (what, element, given) => new Promise((resolve, reject) => {
-    if (what === "move") {
-      if (clicked || parked || !element) return reject(new Error("the driver has no pointer that only moves"));
-      parked = element;
-      return resolve();
-    }
-    if (what === "click") {
-      clicked = true;
-      if (parked && !parked.contains(element) && !element.contains(parked)) parked = null;
-    }
     const id = ++last;
     waiting.set(id, [resolve, reject]);
     asked.push({ id, what, element, given });
@@ -99,7 +82,12 @@ VENDOR = """
   };
   const internal = window.test_driver_internal;
   internal.in_automation = true;
-  internal.click = element => ask("click", element, null);
+  // `query` finds no element of a frame, so one there is clicked at its center.
+  internal.click = async element => {
+    if (element.ownerDocument.defaultView === window.top) return ask("click", element, null);
+    element.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return internal.action_sequence([{ type: "pointer", id: "click", actions: [{ type: "pointerMove", x: 0, y: 0, origin: element }, { type: "pointerDown" }, { type: "pointerUp" }] }]);
+  };
   internal.send_keys = (element, keys) => ask("keys", element, keys);
   internal.get_all_cookies = () => ask("cookies", null, { host: location.hostname, path: location.pathname, secure: isSecureContext });
   internal.get_named_cookie = async name => {
@@ -149,52 +137,93 @@ VENDOR = """
       return () => { listeners.delete(listener); };
     },
   } } };
-  internal.action_sequence = actions => {
-    // A press and release over an element is a click; keys go one by one. Others are not Flint's to do.
-    let over = null, moved = false, down = false, shift = null;
-    const steps = [], keys = value => steps.push(() => ["keys", document.activeElement, value]);
+  // Where the top window's viewport has a point of a window's.
+  const outward = (from, x, y) => {
+    for (let at = from; at !== at.top; at = at.parent) {
+      const frame = at.frameElement, box = frame.getBoundingClientRect();
+      x += box.left + frame.clientLeft;
+      y += box.top + frame.clientTop;
+    }
+    return [x, y];
+  };
+  const center = element => {
+    const box = element.getClientRects()[0] || element.getBoundingClientRect();
+    const { innerWidth, innerHeight } = element.ownerDocument.defaultView;
+    const middle = (from, to, most) => (Math.max(0, from) + Math.min(most, to)) / 2;
+    return [middle(box.left, box.right, innerWidth), middle(box.top, box.bottom, innerHeight)];
+  };
+  const wait = duration => new Promise(done => setTimeout(done, duration));
+  const pointers = window.top.__flint_pointers ||= {};
+  // WebDriver's "dispatch actions": the sources go on together, a tick at a time. A place is worked out when its tick comes.
+  internal.action_sequence = async actions => {
+    const ticks = Math.max(0, ...actions.map(source => source.actions.length));
     for (const source of actions) {
-      for (const action of source.actions) {
+      const kind = source.parameters && source.parameters.pointerType;
+      if (source.type === "pointer" && kind && kind !== "mouse") throw new Error("the driver has no " + kind);
+    }
+    for (let tick = 0; tick < ticks; tick++) {
+      const given = [];
+      let duration = 0;
+      for (const source of actions) {
+        const action = source.actions[tick];
+        if (!action) continue;
+        duration = Math.max(duration, action.duration || 0);
+        const at = pointers[source.id] ||= [0, 0];
+        const place = () => {
+          if (action.origin === "pointer") return [at[0] + action.x, at[1] + action.y];
+          // The element may be of a frame.
+          const element = action.origin && action.origin.nodeType ? action.origin : null;
+          const from = element ? center(element) : [0, 0];
+          return outward(element ? element.ownerDocument.defaultView : window, from[0] + action.x, from[1] + action.y);
+        };
         if (action.type === "pointerMove") {
-          over = action.origin instanceof Element ? action.origin : document.elementFromPoint(action.x, action.y);
-          moved = true;
-        } else if (action.type === "pointerDown") {
-          down = true;
-        } else if (action.type === "pointerUp") {
-          if (down && over) { const element = over; steps.push(() => ["click", element, null]); }
-          down = false;
-        } else if (action.type === "keyDown" && action.value === "\ue008") {
-          shift = "alone";
-        } else if (action.type === "keyUp" && action.value === "\ue008") {
-          // Shift by itself is asked for too, and refused: no command has it.
-          if (shift === "alone") keys("\ue008");
-          shift = null;
-        } else if (action.type === "keyDown") {
-          keys((shift ? "\ue008" : "") + action.value);
-          shift = shift && "used";
-        } else if (action.type !== "keyUp" && action.type !== "pause") {
-          return Promise.reject(new Error("the driver has no " + action.type));
+          const to = place(), steps = Math.ceil((action.duration || 0) / 20);
+          for (let step = 1; step < steps; step++) {
+            await ask("actions", null, [{ type: "move", at: at.map((from, axis) => from + (to[axis] - from) * step / steps) }]);
+            await wait(20);
+          }
+          duration = Math.max(0, duration - steps * 20);
+          pointers[source.id] = to;
+          given.push({ type: "move", at: to });
+        } else if (action.type === "pointerDown" || action.type === "pointerUp") {
+          given.push({ type: action.type === "pointerDown" ? "down" : "up", at, button: ["left", "middle", "right", "back", "forward"][action.button || 0] });
+        } else if (action.type === "scroll") {
+          given.push({ type: "wheel", at: place(), by: [action.deltaX, action.deltaY] });
+        } else if (action.type === "keyDown" || action.type === "keyUp") {
+          given.push({ type: action.type, value: action.value });
+        } else if (action.type !== "pause") {
+          throw new Error("the driver has no " + action.type);
         }
       }
+      if (given.length) await ask("actions", null, given);
+      if (duration) await wait(duration);
     }
-    if (down) return Promise.reject(new Error("the driver holds no button down"));
-    if (shift) return Promise.reject(new Error("the driver holds no key down"));
-    if (moved && !steps.length) return ask("move", over, null);
-    return steps.reduce((before, step) => before.then(() => ask(...step())), Promise.resolve());
   };
 })();
 """
 LOOK = """() => {
-  if (window.__flint_report) return { report: window.__flint_report, parked: !!window.__flint_parked && window.__flint_parked() };
+  if (window.__flint_report) return { report: window.__flint_report };
   const next = window.__flint_asked && window.__flint_asked.find(a => !a.taken);
   if (!next) return null;
   next.taken = true;
   return { id: next.id, what: next.what, given: next.given };
 }"""
-PARKED = "the page only moved the pointer before it was judged, and the driver has no such move"
-# WebDriver's code points for the keys that `key` has (testdriver's send_keys).
-KEYS = {"\ue008\ue004": "Shift+Tab", "\ue003": "Backspace", "\ue004": "Tab", "\ue006": "Enter", "\ue007": "Enter", "\ue00c": "Escape", "\ue010": "End", "\ue011": "Home",
-        "\ue012": "ArrowLeft", "\ue013": "ArrowUp", "\ue014": "ArrowRight", "\ue015": "ArrowDown", "\ue017": "Delete"}
+# WebDriver's code points for keys (WebDriver §17.4.2): each key's `key` and `code`. Of a modifier those from U+E050 on are its right one.
+KEYS = {
+    "\ue003": ("Backspace", "Backspace"), "\ue004": ("Tab", "Tab"), "\ue006": ("Enter", "Enter"), "\ue007": ("Enter", "NumpadEnter"), "\ue008": ("Shift", "ShiftLeft"),
+    "\ue009": ("Control", "ControlLeft"), "\ue00a": ("Alt", "AltLeft"), "\ue00c": ("Escape", "Escape"), "\ue00d": (" ", "Space"), "\ue00e": ("PageUp", "PageUp"),
+    "\ue00f": ("PageDown", "PageDown"), "\ue010": ("End", "End"), "\ue011": ("Home", "Home"), "\ue012": ("ArrowLeft", "ArrowLeft"), "\ue013": ("ArrowUp", "ArrowUp"),
+    "\ue014": ("ArrowRight", "ArrowRight"), "\ue015": ("ArrowDown", "ArrowDown"), "\ue016": ("Insert", "Insert"), "\ue017": ("Delete", "Delete"),
+    "\ue03d": ("Meta", "MetaLeft"), "\ue050": ("Shift", "ShiftRight"), "\ue051": ("Control", "ControlRight"), "\ue052": ("Alt", "AltRight"), "\ue053": ("Meta", "MetaRight"),
+    **{chr(0xe030 + n): ("F%d" % n, "F%d" % n) for n in range(1, 13)},
+}
+# The keys of a US keyboard that give a sign, without and with Shift.
+SIGNS = {"Space": "  ", "Minus": "-_", "Equal": "=+", "BracketLeft": "[{", "BracketRight": "]}", "Backslash": "\\|", "Semicolon": ";:", "Quote": "'\"", "Backquote": "`~",
+         "Comma": ",<", "Period": ".>", "Slash": "/?", **{"Digit%d" % n: str(n) + sign for n, sign in enumerate(")!@#$%^&*(")}}
+MODIFIERS = ("Shift", "Control", "Alt", "Meta")
+# What a key does with Control on Linux, where the cases run.
+COMMANDS = {"a": "selectAll", "c": "copy", "x": "cut", "ArrowLeft": "moveWordBackward", "ArrowRight": "moveWordForward", "Backspace": "deleteWordBackward", "Delete": "deleteWordForward",
+            "Home": "moveStart", "End": "moveEnd"}
 # testharness.js's own limits are 10 s and, for a case that says it is long, 60 s; a page has that and some more.
 LIMIT = {False: 15, True: 60}
 VIEWPORT = (800, 600)
@@ -235,6 +264,8 @@ class Session:
         self.last = 0
         # The last console entry that the page was told of, once it listens, and those whose call is not known yet.
         self.heard, self.unmarked = None, []
+        # The modifiers that the page has had pressed.
+        self.held = []
         self.read()
 
     def read(self):
@@ -302,10 +333,43 @@ def tell_entries(session):
         session.need("evaluate", source="entries => __flint_logged(entries)", args=[known])
 
 
+def key_event(session, value, goes_down):
+    """The `input` event of a key of WebDriver's."""
+    key, code = KEYS.get(value, (value, ""))
+    if value not in KEYS:
+        letter = re.fullmatch("[A-Za-z]", value)
+        code = "Key" + value.upper() if letter else next((code for code, signs in SIGNS.items() if value in signs), "")
+    if key in MODIFIERS:
+        session.held = [name for name in session.held if name != key] + [key] * goes_down
+    event = {"type": "keyDown" if goes_down else "keyUp", "key": key, "code": code, "modifiers": sorted(session.held)}
+    commands = {"Control", "Alt", "Meta"} & set(session.held)
+    if goes_down and "Control" in session.held and key in COMMANDS:
+        command = COMMANDS[key]
+        event["command"] = command.replace("move", "select") if "Shift" in session.held else command
+    elif goes_down and key not in MODIFIERS and (value not in KEYS or key == " ") and not commands:
+        event["text"] = key
+    return event
+
+
+def actions_of(session, given):
+    """The `input` events of one tick of a page's actions."""
+    out = []
+    for action in given:
+        if action["type"] in ("keyDown", "keyUp"):
+            out.append(key_event(session, action["value"], action["type"] == "keyDown"))
+            continue
+        x, y = action["at"]
+        event = {"type": action["type"], "x": x, "y": y, "modifiers": sorted(session.held)}
+        if "button" in action:
+            event["button"] = action["button"]
+        if "by" in action:
+            event["dx"], event["dy"] = action["by"]
+        out.append(event)
+    return out
+
+
 def serve_request(session, asked):
     """Does what the page asked of testdriver.js, and tells it."""
-    if asked.get("parked"):
-        raise Gone(PARKED)
     if asked["what"] in ("cookies", "log"):
         value = None
         if asked["what"] == "cookies":
@@ -313,6 +377,10 @@ def serve_request(session, asked):
         elif session.heard is None:
             session.heard = max([int(entry["sequence"]) for entry in session.need("console")["entries"]], default=-1)
         session.need("evaluate", source="(id, value) => __flint_answer(id, null, value)", args=[asked["id"], value])
+        return
+    if asked["what"] == "actions":
+        done = session.ask("input", events=actions_of(session, asked["given"]))
+        session.need("evaluate", source="(id, error) => __flint_answer(id, error)", args=[asked["id"], "%s: %s" % done if isinstance(done, tuple) else None])
         return
     error = None
     session.need("evaluate", source="id => __flint_mark(id, true)", args=[asked["id"]])
@@ -327,13 +395,17 @@ def serve_request(session, asked):
             done = {} if disabled else done
     else:
         session.need("evaluate", source="id => { __flint_asked.find(a => a.id === id).element.focus(); }", args=[asked["id"]])
-        for part in re.findall("\ue008\ue004|[\ue000-\uf8ff]|[^\ue000-\uf8ff]+", asked["given"]):
-            if part in KEYS:
-                done = session.ask("key", key=KEYS[part])
-            elif "\ue000" <= part <= "\uf8ff":
-                done = ("UNSUPPORTED", "the driver has no key %04x" % ord(part))
+        # WebDriver lets the modifiers of a text go at its end (§12.5.3), and presses each other key and lets it go.
+        events = []
+        for value in asked["given"]:
+            if KEYS.get(value, ("",))[0] in MODIFIERS:
+                events.append(key_event(session, value, KEYS[value][0] not in session.held))
             else:
-                done = session.ask("type", text=part)
+                events += [key_event(session, value, True), key_event(session, value, False)]
+        for name in list(session.held):
+            events.append(key_event(session, next(value for value, (key, _) in KEYS.items() if key == name), False))
+        for start in range(0, len(events), 256):
+            done = session.ask("input", events=events[start:start + 256])
             if isinstance(done, tuple):
                 break
     if isinstance(done, tuple):
@@ -359,8 +431,6 @@ def report_of(session, url, limit):
             time.sleep(pause)
             pause = min(pause * 1.5, 0.2)
         elif "report" in seen:
-            if seen["parked"]:
-                raise Gone(PARKED)
             return json.loads(seen["report"])
         else:
             serve_request(session, seen)
@@ -432,8 +502,7 @@ class Pictures:
         return (most, count), None
 
 
-# Ends when the page is as it is to be drawn, with null, or when it asks for something of its driver, with that; with `parked` when it is to be
-# drawn with the pointer where no command put it.
+# Ends when the page is as it is to be drawn, with null, or when it asks for something of its driver, with that.
 SETTLED = """rendered => new Promise(resolve => {
   const root = document.documentElement;
   const waits = () => root && (root.classList.contains("reftest-wait") || root.classList.contains("test-wait"));
@@ -445,7 +514,7 @@ SETTLED = """rendered => new Promise(resolve => {
     } else if (waits()) {
       setTimeout(look, 20);
     } else {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.__flint_parked && window.__flint_parked() ? { parked: true } : null)));
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)));
     }
   };
   if (root && !rendered) root.dispatchEvent(new Event("TestRendered", { bubbles: true }));
