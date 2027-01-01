@@ -19,6 +19,7 @@ use flint_automation::request;
 use flint_automation::result;
 use flint_automation::state::{self, Admission, State};
 use flint_automation::wait;
+use crate::events::Events;
 use crate::view::{View, margin};
 use crate::broker::{Broker, Failure, Fetched, Trip, Upgrade};
 use crate::child::{Broken, Ended, Launcher};
@@ -26,6 +27,7 @@ use crate::hub::{self, Awaited, Hub, News, Piece, Who};
 use crate::os::{self, Read};
 use crate::release;
 use crate::cli::{fail, EXIT_FATAL, EXIT_INVALID, EXIT_OK, EXIT_STARTUP};
+use flint_policy::origin::Origin;
 use flint_policy::referrer::{Policy, Source};
 use flint_policy::url;
 use flint_session::history::{Entry, History, MAX_ENTRIES};
@@ -68,6 +70,10 @@ pub struct Session {
     next_generation: u64,
     /// The navigation that is under way.
     travel: Option<Travel>,
+    /// The origin that the page asked for and the session does not allow, until its next document.
+    refused: Option<Vec<u8>>,
+    /// Where the page is that could not be loaded or is no more, and why, until the host was told.
+    failure: Option<(Url, Code)>,
     /// The console's last entries.
     console: Console,
 }
@@ -196,7 +202,9 @@ fn retire(session: &mut Session, broken: Broken) -> Result<Ended, Broken> {
 #[unconfined]
 fn fail_session(session: &mut Session) -> Result<Ended, Broken> {
     session.state = State::Failed;
-    session.document = None;
+    if let Some(url) = session.document.take().and_then(|document| url::parse(&document.url, None).ok()) {
+        session.failure = Some((url, Code::ProcessCrash));
+    }
     session.travel = None;
     session.hub.drop_own();
     let ended = session.hub.end_worker();
@@ -208,8 +216,29 @@ fn fail_session(session: &mut Session) -> Result<Ended, Broken> {
 fn broke(session: &mut Session, id: &[u8], who: Who, broken: Broken) -> Handled {
     let ended = retire(session, broken);
     let (code, message) = broken_code(&session.hub, who, broken, ended == Ok(Ended::Memory));
+    fell(session, None, code);
     let fatal = ended.is_err();
     Handled { response: envelope::failure(Some(id), code, message), close: false, fatal }
+}
+
+/// Notes why there is no page any more, and where it was to be, if it was on its way there.
+fn fell(session: &mut Session, goal: Option<Url>, code: Code) {
+    if let Some(url) = goal.or(session.failure.take().map(|failure| failure.0)) {
+        session.failure = Some((url, code));
+    }
+}
+
+/// Tells the host and the program how things are, where that is other than they were told.
+fn note(session: &mut Session) {
+    if let (Some(view), Some((url, code))) = (session.hub.view.as_mut(), session.failure.take()) {
+        view.fail(&url, code);
+    }
+    if session.hub.events.is_on() {
+        let (shown, held) = session.hub.view.as_ref().map_or((false, false), |view| (view.shows(), view.is_held()));
+        let url = session.document.as_ref().map(|document| document.url.as_slice());
+        let line = envelope::session_event(shown, held, url, session.refused.as_deref());
+        session.hub.events.note(line);
+    }
 }
 
 /// What handling a request came to: the response line, whether the session closes, and whether the supervisor
@@ -414,6 +443,7 @@ fn astray(code: Code, message: &[u8], fatal: bool) -> Astray {
 fn lost(session: &mut Session, who: Who, broken: Broken) -> Astray {
     let ended = retire(session, broken);
     let (code, message) = broken_code(&session.hub, who, broken, ended == Ok(Ended::Memory));
+    fell(session, None, code);
     let fatal = ended.is_err();
     astray(code, message, fatal)
 }
@@ -445,6 +475,9 @@ fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by:
     -> Result<(), Astray>
 {
     if let Err(denial) = session.hub.broker.allow.authorize(&url) {
+        if by.is_some() {
+            session.refused = Some(Origin::of(&url).serialize());
+        }
         return Err(failed(session, Failure::Denied(denial.message())));
     }
     session.hub.drop_own();
@@ -489,6 +522,22 @@ fn ask_redirect(session: &mut Session, redirect: &(u64, Url, Url, u8), deadline:
 /// session's.
 #[unconfined]
 fn advance(session: &mut Session) -> Result<bool, Astray> {
+    let goal = session.travel.as_ref().map(|travel| (travel.trip.goal().clone(), travel.by_page));
+    let gone = go_on(session);
+    if let Err(astray) = &gone {
+        if !astray.stays {
+            fell(session, goal.map(|goal| goal.0), astray.code);
+        } else if let Some((url, true)) = goal.filter(|_| astray.code == Code::PolicyDenied) {
+            session.refused = Some(Origin::of(&url).serialize());
+        }
+    }
+    note(session);
+    gone
+}
+
+/// As `advance`.
+#[unconfined]
+fn go_on(session: &mut Session) -> Result<bool, Astray> {
     loop {
         let Some(mut travel) = session.travel.take() else { return Ok(true) };
         if os::remaining(travel.deadline) == 0 {
@@ -664,6 +713,8 @@ fn commit(session: &mut Session, step: Move, target: Option<usize>, source: Opti
     }
     session.document = Some(Committed { generation: delivery.generation, url, status: delivery.fetched.status });
     session.state = State::Ready;
+    session.refused = None;
+    session.failure = None;
 }
 
 /// Waits until the navigation that is under way has come to its document.
@@ -726,6 +777,7 @@ fn loaded(session: &mut Session, wait: &[u8], deadline: u64) -> Result<(), Astra
         Asked::Done(_) => Ok(()),
         Asked::Refused(code, message) => {
             let fatal = retire(session, Broken::Refused).is_err();
+            fell(session, None, code);
             Err(astray(code, &message, fatal))
         }
         Asked::Broke(who, broken) => Err(lost(session, who, broken)),
@@ -1086,6 +1138,7 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
     // The page that is there was asked, and has not answered.
     let mut asked = false;
     loop {
+        note(session);
         if !is_delivering(session) {
             if !asked {
                 if let Err((who, broken)) = session.hub.begin(&request::to_page(request, Some(os::remaining(ends) as u64)), 0) {
@@ -1340,7 +1393,7 @@ fn start(config: Config, ca_bundle: Vec<u8>, views: bool) -> Result<Session, u8>
         Ok(network) => network,
         Err(broken) => return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message())),
     };
-    let mut hub = Hub::new(launcher, Broker::new(allowed), network, ca_bundle, config.max_parallel_requests as usize, if views { Some(View::new()) } else { None });
+    let mut hub = Hub::new(launcher, Broker::new(allowed), network, ca_bundle, config.max_parallel_requests as usize, if views { Some(View::new()) } else { None }, Events::new(config.events));
     if let Err(broken) = hub.start_worker(IDLE_GENERATION, None) {
         let _ = hub.stop();
         return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message()));
@@ -1363,6 +1416,8 @@ fn start(config: Config, ca_bundle: Vec<u8>, views: bool) -> Result<Session, u8>
         document: None,
         next_generation: IDLE_GENERATION + 1,
         travel: None,
+        refused: None,
+        failure: None,
         console: Console::new(),
     })
 }
@@ -1464,6 +1519,7 @@ fn serve(mut session: Session) -> u8 {
                     answer(envelope::failure(id, rejection.code, rejection.message))
                 }
             };
+            session.hub.events.finish();
             let written = os::line(os::STDOUT, &handled.response);
             if handled.fatal {
                 let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"the launcher could not end a child");

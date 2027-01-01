@@ -33,6 +33,9 @@ addEventListener('keydown', e => { if (e.key === 'F2') e.preventDefault(); }); f
     "/copies": """<!doctype html><title>Copies</title><style>body { margin: 0 } input { position: absolute; left: 0; top: 0; width: 200px; height: 30px }</style><input id=i name=pin class=field><div id=log style="position: absolute; top: 50px"></div>
 <script>window.seen = []; i.addEventListener('input', () => { i.setAttribute('value', i.value); i.dataset.held = i.value; i.title = i.value; if (i.value === 'heron77') log.dataset.signed = 'in'; });
 i.addEventListener('input', () => console.log('typed ' + i.value.length)); document.addEventListener('mousemove', e => seen.push(e.buttons)); document.addEventListener('keyup', e => seen.push(e.key));</script>""",
+    "/hops": "<!doctype html><title>Hops</title><script>function hop(n) { for (let i = 0; i < 25; i++) history.replaceState(0, '', '/hops?' + 'x'.repeat(3000) + n++); if (n < 2000) setTimeout(hop, 0, n); else document.title = 'Landed'; }</script><body onclick='hop(0)' style='height: 300px'>",
+    "/away": "<!doctype html><title>Away</title><body style='margin: 0; height: 300px' onclick=\"location = 'https://accounts.example/sign-in?user=1'\">",
+    "/heavy": "<!doctype html><title>Heavy</title><body onclick='let all = []; for (;;) all.push(new Array(1e6).fill(1))' style='height: 300px'>",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -44,7 +47,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/never"):
             time.sleep(8)
-        body = PAGES.get(self.path, "").encode()
+        if self.path == "/cut":
+            self.close_connection = True
+            return
+        body = PAGES.get(self.path.split("?")[0], "").encode()
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -90,10 +96,10 @@ def pixels_of(png):
 class Host:
     """A session's program and its host in one. The view's ends are `to` and `of`."""
 
-    def __init__(self, launcher, origin, folder):
+    def __init__(self, launcher, origin, folder, more=None):
         config = os.path.join(folder, "flint.json")
         with open(config, "w", encoding="utf-8") as out:
-            json.dump({"version": 1, "allowOrigins": [origin], "timeoutMs": 10000}, out)
+            json.dump({"version": 1, "allowOrigins": [origin], "timeoutMs": 10000, **(more or {})}, out)
         theirs, self.to = os.pipe()
         self.of, ours = os.pipe()
         place = lambda: (os.dup2(theirs, 3), os.dup2(ours, 4))
@@ -106,6 +112,8 @@ class Host:
         self.unread, self.ended = b"", False
         # All that flint wrote to its program.
         self.lines, self.folder = [self.ready], folder
+        # The events among them that are not answers, as they came.
+        self.events = []
         # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
         self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
         self.dialog = None
@@ -117,7 +125,16 @@ class Host:
         request = {"id": str(self.count), "method": method, "params": params}
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
+        while True:
+            answer = self.line()
+            if "event" not in answer:
+                return answer
+
+    def line(self):
+        """The next line that flint wrote to its program."""
         self.lines.append(json.loads(self.process.stdout.readline()))
+        if "event" in self.lines[-1]:
+            self.events.append(self.lines[-1])
         return self.lines[-1]
 
     def say(self, words, kind=1):
@@ -245,7 +262,7 @@ def shows(host):
     host.show()
     check(not host.take(0.5), "without a document there is nothing to show", host.page)
     host.open("/form")
-    check(host.page == {"page": 0, "generation": host.page["generation"], "url": host.origin + "/form", "origin": host.origin, "secure": True, "loaded": True, "title": "Sign in"}, "a host is told whose page it is", host.page)
+    check(host.page == {"page": 0, "generation": host.page["generation"], "url": host.origin + "/form", "origin": host.origin, "secure": True, "loaded": True, "title": "Sign in", "failed": None}, "a host is told whose page it is", host.page)
     host.same("the host has the page's pixels")
     host.rects.clear()
     seen = host.do(*click(20, 220))
@@ -541,6 +558,74 @@ def hands(host):
         check(found == ["ok", "ok"], "for the program too", found)
 
 
+def tells(host):
+    """What a program that asked for events hears without asking: how things are, as it changes."""
+    page = lambda url, refused=None: [{"page": "0", "opener": None, "url": url and host.origin + url, "refused": refused}]
+
+    def comes(wanted, what):
+        """It is told, if not at once; an event may stand before the answer to what made it."""
+        end = time.monotonic() + 5
+        while host.events[-1:] != [wanted] and time.monotonic() < end:
+            host.ask("info")
+            time.sleep(0.02)
+        check(host.events[-1:] == [wanted], what, host.events[-1:])
+
+    state = lambda shown, holder, pages: {"event": "session", "shown": shown, "holder": holder, "pages": pages}
+    comes(state(False, "both", page(None)), "first how it is at the start")
+    host.show()
+    comes(state(True, "both", page(None)), "then that a host shows the page")
+    host.ask("navigate", url=host.origin + "/away")
+    comes(state(True, "both", page("/away")), "where it is")
+    host.until(lambda: host.page and host.page["loaded"] and host.picture)
+    host.ask("handOver")
+    comes(state(True, "host", page("/away")), "who has it")
+    host.do(*click(20, 20))
+    comes(state(True, "host", page("/away", "https://accounts.example")), "and which origin the page asked for in vain, without what it asked there")
+    host.say({"done": {"page": 0}})
+    comes(state(True, "both", page("/away", "https://accounts.example")), "until its next document")
+    host.ask("navigate", url=host.origin + "/hops")
+    comes(state(True, "both", page("/hops")), "which has none")
+    before = len(host.events)
+    host.ask("evaluate", source="() => 1", args=[])
+    host.ask("info")
+    host.quiet()
+    check(len(host.events) == before and not select.select([host.process.stdout], [], [], 0.3)[0], "and nothing while nothing changed", host.events[before:])
+    # A program that does not read holds nothing up: the page goes through 2,000 addresses of 3 KB, and the host sees it land.
+    host.until(lambda: host.page["url"].endswith("/hops") and host.page["loaded"])
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.page["title"] == "Landed", 30), "the page goes on while the program does not read", host.page["title"])
+    while not host.line()["pages"][0]["url"].endswith("1999"):
+        pass
+    count = len(host.events) - before
+    check(count < 200, "which then has the newest, and few that are not", count)
+    check(host.ask("info")["result"]["url"].endswith("1999"), "and its answers after it", None)
+    host.say({"hide": {"page": 0}})
+    comes(state(False, "both", host.events[-1]["pages"]), "and that no host shows it any more")
+
+
+tells.more = {"events": True}
+
+
+def fails(host):
+    """The host hears that a page could not be loaded, or is no more, and why."""
+    host.show()
+    host.open("/form")
+    answer = host.ask("navigate", url="http://127.0.0.1:1/gone")
+    check(not answer["ok"] and answer["error"]["code"] == "POLICY_DENIED" and not host.take(0.5), "a page that is not left tells nothing", host.page)
+    answer = host.ask("navigate", url=host.origin + "/cut")
+    code = answer["error"]["code"]
+    check(host.until(lambda: host.page["failed"]), "a load that failed is told", host.page)
+    check(host.page == {"page": 0, "generation": "0", "url": host.origin + "/cut", "origin": host.origin, "secure": True, "loaded": False, "title": "", "failed": code}, "by its address and the code that the program has", (code, host.page))
+    host.open("/heavy")
+    check(host.page["failed"] is None, "the next document has not failed", host.page)
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.page["failed"], 20) and host.page["failed"] == "RESOURCE_LIMIT" and host.page["url"].endswith("/heavy"), "a page that a limit ended is told of", host.page)
+    host.open("/form")
+    worker = [int(row.split()[0]) for row in subprocess.run(["ps", "-o", "pid=,comm=", "--ppid", str(host.process.pid)], capture_output=True, text=True).stdout.split("\n") if "flint_worker" in row][0]
+    os.kill(worker, 9)
+    check(host.until(lambda: host.page["failed"]) and host.page["failed"] == "PROCESS_CRASH" and host.page["url"].endswith("/form"), "and one whose process crashed", host.page)
+
+
 def own_size(host, what):
     """The page is as large as the program has it, and no scale is left of the host's."""
     sizes = lambda: host.ask("evaluate", source="() => [innerWidth, innerHeight, devicePixelRatio]", args=[])["result"]["value"]
@@ -606,7 +691,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, hands, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, hands, tells, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
@@ -617,7 +702,7 @@ def main():
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:
-            host = Host(launcher_of(sys.argv[1]), origin, folder)
+            host = Host(launcher_of(sys.argv[1]), origin, folder, getattr(part, "more", None))
             try:
                 check(host.ready.get("event") == "ready", "flint is ready", host.ready)
                 part(host)

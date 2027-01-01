@@ -194,6 +194,10 @@ The supervisor keeps who has the page: while it was handed over `flint_automatio
 worker, which is told, refuses a selector that asks for more than whole attributes
 (`flint_webapi::inspect::tells_more_than_whole_attributes`).
 
+Where the configuration asks for events, `crates/flint/src/bin/flint_supervisor/events.rt` writes them: a line at a time, at most 4,096 bytes
+after each poll that says standard output is ready, so that it never waits for a program that does not read. A line that was begun is
+finished before an answer.
+
 A dialog of the page's script is a request on the page's line to the network, `{"dialog":{"kind","text","offered"}}`, which the supervisor
 answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it a tenth of a command's time,
 and at least 300 ms, before that ends (half of a time under 600 ms), and as the document is left. It passes on no input meanwhile, so that the
