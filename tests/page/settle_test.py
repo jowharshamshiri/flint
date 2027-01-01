@@ -133,8 +133,8 @@ def meanwhile(page):
     check(isinstance(answer, dict) and took < 1, "the next wait has the document that comes", (answer, took))
     check(SENT == [("GET", "/slow")], "which was asked for once", SENT)
 
-    flint.ask("navigate", url=page.origin + "/posting")
     SENT.clear()
+    flint.ask("navigate", url=page.origin + "/posting")
     for _ in range(4):
         flint.ask("wait", selector="#next", state="attached", timeoutMs=100)
     check(isinstance(flint.ask("wait", selector="#next", state="attached"), dict) and SENT == [("POST", "/slow")], "a form is sent once, however many wait", SENT)
