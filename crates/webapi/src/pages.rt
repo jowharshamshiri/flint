@@ -1,0 +1,538 @@
+//! The windows of other pages (docs/specification.md §8.4, "Opened pages"): `window.open`, what stands here for a window that is in another
+//! process, and what passes between the two. Script gets of such a window what any origin may use of a window (HTML §7.2.1.3.1), and no document.
+//! What it asks for goes to the supervisor, which knows who opened whom; what it is told comes from there.
+
+use crate::crossing;
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::messages::{self, Due};
+use crate::packed;
+use crate::realm::FOREIGN;
+use crate::reflect::base_url;
+use crate::text as units;
+use crate::things;
+use crate::window::{Severity, Window, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtin::Builtin;
+use flint_js::builtins::argument;
+use flint_js::object::Kind;
+use flint_js::property::{Property, Slot};
+use flint_js::value::{Value, from_u32, from_u64, to_i64_exact};
+use flint_policy::referrer::Policy;
+use flint_policy::url;
+use flint_wire::pipe::now_ms;
+use flint_wire::window::{self, FromPage, Goal, MAX_MESSAGES, MAX_NAME, MAX_WAITING, Mate, Opening, Place, ToPage};
+use nest::name;
+use slither::Url;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// How long the supervisor may take to say whether a window is opened, in milliseconds: it asks nobody.
+const ANSWER_MS: u64 = 10_000;
+
+/// The most windows of other pages that are kept by what stands for them: a page names the frames that speak for it itself.
+const MAX_KEPT: usize = 256;
+
+/// The other pages, as far as this one knows of them.
+#[derive(Drop)]
+pub struct Pages {
+    /// The page's own number, and the window that opened it.
+    pub number: u32,
+    pub opener: Option<Place>,
+    /// Those that it may speak to, and those that were opened since it was told.
+    mates: Vec<Mate>,
+    fresh: Vec<u32>,
+    /// Those that it closed, which are on their way to their end.
+    closing: Vec<u32>,
+    /// What stands for each window here: the window's, and its location's.
+    stands: HashMap<(u32, u64), (Value, Value)>,
+    /// What is to be said, and how many messages, of so many bytes, have not been handed on yet.
+    words: Vec<FromPage>,
+    sent: u32,
+    bytes: u64,
+}
+
+impl Pages {
+    pub fn new() -> Pages {
+        Pages { number: 0, opener: None, mates: Vec::new(), fresh: Vec::new(), closing: Vec::new(), stands: HashMap::new(), words: Vec::new(), sent: 0, bytes: 0 }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for (window, location) in self.stands.values() {
+            out.push(*window);
+            out.push(*location);
+        }
+    }
+
+    /// What a page's document is told of the others as it opens.
+    pub fn begin(&mut self, number: u32, opener: Option<Place>, mates: Vec<Mate>) {
+        self.number = number;
+        self.opener = opener;
+        self.mates = mates;
+    }
+
+    pub fn say(&mut self, said: FromPage) {
+        self.words.push(said);
+    }
+
+    /// What is to be said since this was asked last.
+    pub fn take_words(&mut self) -> Vec<FromPage> {
+        std::mem::replace(&mut self.words, Vec::new())
+    }
+
+    fn is_closed(&self, page: u32) -> bool {
+        self.closing.contains(&page) || !self.fresh.contains(&page) && !self.mates.iter().any(|mate| mate.page == page)
+    }
+
+    fn url(&self, page: u32) -> Option<&[u8]> {
+        self.mates.iter().find(|mate| mate.page == page)?.url.as_deref()
+    }
+}
+
+// ---- What stands for a window
+
+/// What a function of such a window does.
+const CLOSED: u32 = 0;
+const SELF: u32 = 1;
+const LENGTH: u32 = 2;
+const OPENER: u32 = 3;
+const LOCATION: u32 = 4;
+const SET_LOCATION: u32 = 5;
+const CLOSE: u32 = 6;
+const FOCUS: u32 = 7;
+const BLUR: u32 = 8;
+const POST_MESSAGE: u32 = 9;
+const HREF: u32 = 10;
+const SET_HREF: u32 = 11;
+const REPLACE: u32 = 12;
+
+/// The properties of a window and of a location: the function that reads each, or is called, and the one that sets it.
+const OF_WINDOW: [(&[u8], u32, Option<u32>, bool); 13] = [
+    (b"window", SELF, None, false),
+    (b"self", SELF, None, false),
+    (b"location", LOCATION, Some(SET_LOCATION), false),
+    (b"close", CLOSE, None, true),
+    (b"closed", CLOSED, None, false),
+    (b"focus", FOCUS, None, true),
+    (b"blur", BLUR, None, true),
+    (b"frames", SELF, None, false),
+    (b"length", LENGTH, None, false),
+    (b"top", SELF, None, false),
+    (b"opener", OPENER, None, false),
+    (b"parent", SELF, None, false),
+    (b"postMessage", POST_MESSAGE, None, true),
+];
+const OF_LOCATION: [(&[u8], u32, Option<u32>, bool); 2] = [(b"href", HREF, Some(SET_HREF), false), (b"replace", REPLACE, None, true)];
+
+/// What stands for a window of another page; the same each time, as long as it is kept.
+#[unconfined]
+pub fn window(agent: &mut Agent<Window>, place: Place) -> Completion<Value> {
+    Ok(stand(agent, place)?.0)
+}
+
+#[unconfined]
+fn stand(agent: &mut Agent<Window>, place: Place) -> Completion<(Value, Value)> {
+    if let Some(&known) = agent.host.pages.stands.get(&(place.page, place.window)) {
+        return Ok(known);
+    }
+    if agent.host.pages.stands.len() >= MAX_KEPT {
+        // Those of frames go: each is another object when it is met again.
+        agent.host.pages.stands.retain(|known, _| known.1 == 0);
+    }
+    let base = agent.roots.len();
+    let made = match make(agent, place, false) {
+        Ok(window) => make(agent, place, true).map(|location| (window, location)),
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    let made = made?;
+    agent.host.pages.stands.insert((place.page, place.window), made);
+    Ok(made)
+}
+
+/// Makes it, or its location: a Proxy with the traps that stand before a window of another origin. It is rooted until the caller lets go.
+#[unconfined]
+fn make(agent: &mut Agent<Window>, place: Place, is_location: bool) -> Completion<Value> {
+    let target = agent.object(Kind::Ordinary, Value::Null)?;
+    agent.roots.push(Value::Object(target));
+    let properties: &[(&[u8], u32, Option<u32>, bool)] = if is_location { &OF_LOCATION } else { &OF_WINDOW };
+    for &(word, reads, writes, is_operation) in properties {
+        let function = function(agent, place, reads, word)?;
+        let setter = match writes {
+            Some(writes) => self::function(agent, place, writes, word)?,
+            None => Value::Undefined,
+        };
+        let slot = if is_operation { Slot::Data(function, false) } else { Slot::Accessor(function, setter) };
+        let key = agent.key(word)?;
+        agent.put_own(target, key, Property { slot, enumerable: false, configurable: true })?;
+    }
+    let made = Value::Object(crossing::before(agent, target, &[Value::Number(from_u32(place.page)), Value::Boolean(is_location), Value::Number(from_u64(place.window))])?);
+    agent.roots.push(made);
+    Ok(made)
+}
+
+#[unconfined]
+fn function(agent: &mut Agent<Window>, place: Place, does: u32, word: &[u8]) -> Completion<Value> {
+    let captured = [Value::Number(from_u32(does)), Value::Number(from_u32(place.page)), Value::Number(from_u64(place.window))];
+    let made = agent.builtin_function(Builtin::Host(FOREIGN), &captured, if does == POST_MESSAGE || does == REPLACE { 1 } else { 0 }, word)?;
+    agent.roots.push(made);
+    Ok(made)
+}
+
+fn whole(value: Value) -> Option<u64> {
+    let Value::Number(bits) = value else { return None };
+    u64::try_from(to_i64_exact(bits)?).ok()
+}
+
+/// What a function of a window of another page does, whatever it is called on.
+#[unconfined]
+pub fn call(agent: &mut Agent<Window>, function: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let captured = agent.captured(function)?;
+    let (Some(does), Some(page), Some(window)) = (whole(argument(&captured, 0)), whole(argument(&captured, 1)), whole(argument(&captured, 2))) else { return Err(Abrupt::Defect) };
+    let (Ok(does), Ok(page)) = (u32::try_from(does), u32::try_from(page)) else { return Err(Abrupt::Defect) };
+    let place = Place { page, window };
+    Ok(match does {
+        CLOSED => Value::Boolean(agent.host.pages.is_closed(page)),
+        SELF => self::window(agent, place)?,
+        // How many frames it has, and who opened it, is not told.
+        LENGTH => Value::Number(from_u32(0)),
+        OPENER => Value::Null,
+        LOCATION => stand(agent, place)?.1,
+        SET_LOCATION | SET_HREF => {
+            go(agent, page, argument(arguments, 0), false, budget)?;
+            Value::Undefined
+        }
+        REPLACE => {
+            go(agent, page, argument(arguments, 0), true, budget)?;
+            Value::Undefined
+        }
+        HREF => {
+            let Some(url) = agent.host.pages.url(page).map(|url| url.to_vec()) else { return Err(crossing::insecure(agent)) };
+            agent.string(&units::units(&url))?
+        }
+        CLOSE => {
+            if !agent.host.pages.is_closed(page) && page != 0 {
+                agent.host.pages.closing.push(page);
+                agent.host.pages.say(FromPage::Close(page));
+            }
+            Value::Undefined
+        }
+        FOCUS => {
+            agent.host.pages.say(FromPage::Raise(page));
+            Value::Undefined
+        }
+        BLUR => Value::Undefined,
+        POST_MESSAGE => {
+            post(agent, place, arguments, budget)?;
+            Value::Undefined
+        }
+        _ => return Err(Abrupt::Defect),
+    })
+}
+
+// ---- Opening and sending elsewhere
+
+/// Where a page is sent for a URL that script gave.
+enum Sent {
+    To(Goal),
+    /// An empty document.
+    Blank,
+    /// Nowhere: the console says why.
+    Nowhere,
+}
+
+/// What the supervisor is told of `to`, which the entered document sends another page to.
+#[unconfined]
+fn goal(agent: &mut Agent<Window>, to: &Url, policy: Policy) -> Sent {
+    if to.scheme() == "about" && to.path() == "blank" {
+        return Sent::Blank;
+    }
+    if to.scheme() != "http" && to.scheme() != "https" {
+        agent.host.log_error(b"Another window is not sent to a URL that is not of http or https: its document cannot be reached from here");
+        return Sent::Nowhere;
+    }
+    let mut to = to.clone();
+    let page = &agent.host.page;
+    if page.upgrades() && url::host_and_port(&to) == url::host_and_port(page.source()) {
+        url::upgrade(&mut to);
+    }
+    Sent::To(Goal { url: to.to_string().into_bytes(), policy: policy.name().to_vec() })
+}
+
+/// The URL that script gives a window, for the document whose script asks.
+#[unconfined]
+fn parsed(agent: &mut Agent<Window>, given: &[u16]) -> Completion<Url> {
+    let realm = messages::caller(agent);
+    let Some(document) = agent.host.local(realm).map(|local| local.document) else { return Err(Abrupt::Defect) };
+    let base = base_url(agent, document)?;
+    match url::parse(&units::utf8(given), Some(&base)) {
+        Ok(url) => Ok(url),
+        Err(_) => Err(exception::throw(agent, b"SyntaxError", b"The URL is not one")),
+    }
+}
+
+#[unconfined]
+fn go(agent: &mut Agent<Window>, page: u32, given: Value, replace: bool, budget: u32) -> Completion<()> {
+    let given = things::scalar(agent, given, budget)?;
+    let to = parsed(agent, &given)?;
+    let policy = agent.host.page.referrer_policy;
+    if let Sent::To(goal) = goal(agent, &to, policy) {
+        agent.host.pages.say(FromPage::Go { page, goal, replace });
+    }
+    Ok(())
+}
+
+/// What `features` say (HTML §7.2.2.1).
+#[derive(Drop)]
+struct Features {
+    noopener: bool,
+    noreferrer: bool,
+    popup: bool,
+    size: (Option<u32>, Option<u32>),
+}
+
+/// A feature's value as a boolean.
+fn is_on(value: &[u8]) -> bool {
+    value.len() == 0 || value == b"yes" || value == b"true" || whole_of(value).map_or(false, |number| number != 0)
+}
+
+/// The number that a text begins with.
+fn whole_of(value: &[u8]) -> Option<u32> {
+    let mut out: Option<u32> = None;
+    for &byte in value {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        out = Some(out.unwrap_or(0).saturating_mul(10).saturating_add((byte - b'0') as u32));
+    }
+    out
+}
+
+fn features(given: &[u16]) -> Features {
+    let mut words: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let is_separator = |byte: u8| byte == b'=' || byte == b',' || byte.is_ascii_whitespace();
+    let text = units::utf8(given).to_ascii_lowercase();
+    for part in text.split(|&byte| byte == b',') {
+        // A name ends at a separator, and its value after an `=` at the next.
+        let start = part.iter().position(|&byte| !is_separator(byte)).unwrap_or(part.len());
+        let rest = part.get(start..).unwrap_or(&[]);
+        let end = rest.iter().position(|&byte| is_separator(byte)).unwrap_or(rest.len());
+        let name = rest.get(..end).unwrap_or(&[]);
+        let after = rest.get(end..).unwrap_or(&[]);
+        let value = match after.iter().position(|&byte| byte == b'=') {
+            Some(at) => after.get(at..).unwrap_or(&[]),
+            None => &[],
+        };
+        let from = value.iter().position(|&byte| !is_separator(byte)).unwrap_or(value.len());
+        let value = value.get(from..).unwrap_or(&[]);
+        let until = value.iter().position(|&byte| is_separator(byte)).unwrap_or(value.len());
+        let name: &[u8] = match name {
+            b"screenx" => b"left",
+            b"screeny" => b"top",
+            b"innerwidth" => b"width",
+            b"innerheight" => b"height",
+            other => other,
+        };
+        if name.len() > 0 {
+            words.push((name.to_vec(), value.get(..until).unwrap_or(&[]).to_vec()));
+        }
+    }
+    let value = |name: &[u8]| -> Option<&[u8]> { words.iter().rev().find(|word| word.0.as_slice() == name).map(|word| word.1.as_slice()) };
+    let on = |name: &[u8], without: bool| -> bool { value(name).map_or(without, is_on) };
+    let noreferrer = on(b"noreferrer", false);
+    let others = words.iter().any(|word| word.0.as_slice() != b"noopener" && word.0.as_slice() != b"noreferrer");
+    let popup = others && match value(b"popup") {
+        Some(given) => is_on(given),
+        None => !on(b"location", false) && !on(b"toolbar", false) || !on(b"menubar", false) || !on(b"resizable", true) || !on(b"scrollbars", false) || !on(b"status", false),
+    };
+    let side = |name: &[u8]| -> Option<u32> { value(name).and_then(whole_of).filter(|&side| side > 0).map(|side| side.max(100).min(100_000)) };
+    Features { noopener: noreferrer || on(b"noopener", false), noreferrer, popup, size: (side(b"width"), side(b"height")) }
+}
+
+/// What came of asking for a window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// None is opened.
+    Blocked,
+    /// One that this page does not know.
+    Apart,
+    Page(u32),
+}
+
+/// Asks the supervisor for a window, and waits for its word.
+#[unconfined]
+fn ask(agent: &mut Agent<Window>, opening: &Opening) -> Option<Opened> {
+    let deadline = now_ms()?.saturating_add(ANSWER_MS);
+    let frame = agent.host.line.as_mut()?.ask(&window::open(opening), deadline)?;
+    let opened = frame.member("result")?.get("opened")?;
+    if opened.is_null() {
+        return Some(Opened::Blocked);
+    }
+    let page = opened.get("page")?;
+    let is_fresh = opened.get("fresh")?.as_bool()?;
+    if is_fresh {
+        // What the user did is used up.
+        for realm in agent.host.shown_realms() {
+            if let Some(local) = agent.host.local_mut(realm) {
+                local.activated = None;
+            }
+        }
+    }
+    if page.is_null() {
+        return Some(Opened::Apart);
+    }
+    let page = u32::try_from(flint_wire::text::integer(page, 0, 1_000_000)?).ok()?;
+    // The supervisor's list of pages that has it is on its way.
+    if is_fresh {
+        agent.host.pages.fresh.push(page);
+    }
+    Some(Opened::Page(page))
+}
+
+/// Opens a window for the entered document: `to` is where it goes, None for an empty one.
+#[unconfined]
+pub fn opened(agent: &mut Agent<Window>, to: Option<Goal>, name: &[u16], opener: bool, popup: bool, size: (Option<u32>, Option<u32>)) -> Opened {
+    let realm = agent.host.page.realm;
+    let window = agent.host.window_number(realm).unwrap_or(0);
+    let name = units::utf8(name);
+    let name = if name.len() > MAX_NAME { Vec::new() } else { name };
+    ask(agent, &Opening { goal: to, name, window, opener, popup, size }).unwrap_or(Opened::Blocked)
+}
+
+/// Opens a window for a link or a form of the entered document that names none which is there, to a URL: false where none is opened.
+#[unconfined]
+pub fn opened_for(agent: &mut Agent<Window>, to: &Url, name: &[u16], opener: bool, policy: Policy) -> bool {
+    if to.scheme() != "http" && to.scheme() != "https" {
+        return false;
+    }
+    let Sent::To(goal) = goal(agent, to, policy) else { return false };
+    opened(agent, Some(goal), name, opener, false, (None, None)) != Opened::Blocked
+}
+
+/// `window.open(url, target, features)` (HTML §7.2.2.1, "window open steps").
+#[unconfined]
+fn open(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let given = match argument(arguments, 0) {
+        Value::Undefined => Vec::new(),
+        value => things::scalar(agent, value, budget)?,
+    };
+    let target = match argument(arguments, 1) {
+        Value::Undefined => name::ascii(b"_blank"),
+        value => text(agent, value, budget)?,
+    };
+    let said = match argument(arguments, 2) {
+        Value::Undefined | Value::Null => Vec::new(),
+        value => text(agent, value, budget)?,
+    };
+    let to = if given.len() == 0 { None } else { Some(parsed(agent, &given)?) };
+    let wanted = features(&said);
+    // A window that is there takes the document.
+    if let (Some(realm), false) = (frames::chosen(agent, &target), wanted.noopener) {
+        if let Some(to) = to {
+            frames::send(agent, realm, to, budget)?;
+        }
+        return Ok(agent.host.local(realm).map_or(Value::Null, |local| local.this));
+    }
+    let policy = if wanted.noreferrer { Policy::NoReferrer } else { agent.host.page.referrer_policy };
+    let to = match &to {
+        Some(to) => match goal(agent, to, policy) {
+            Sent::To(goal) => Some(goal),
+            Sent::Blank => None,
+            Sent::Nowhere => return Ok(Value::Null),
+        },
+        None => None,
+    };
+    let name = if name::equal_ignoring_ascii_case(&target, &name::ascii(b"_blank")) { Vec::new() } else { target };
+    match opened(agent, to, &name, !wanted.noopener, wanted.popup, wanted.size) {
+        Opened::Page(page) => window(agent, Place { page, window: 0 }),
+        Opened::Apart => Ok(Value::Null),
+        Opened::Blocked => {
+            agent.host.log(Severity::Warn, &units::units(b"A window was not opened: no host shows it, the page's user did nothing that it would be for, or there are as many as there may be"));
+            Ok(Value::Null)
+        }
+    }
+}
+
+/// The members of a window that have to do with other pages; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let is_top = agent.host.page.around.is_none();
+    Ok(Some(match id {
+        WINDOW_OPEN => open(agent, arguments, budget)?,
+        WINDOW_OPENER => match agent.host.pages.opener {
+            Some(place) if is_top => window(agent, place)?,
+            _ => Value::Null,
+        },
+        WINDOW_CLOSE => {
+            // The session's own page is closed by its session, and a frame by nobody.
+            let number = agent.host.pages.number;
+            if is_top && number != 0 {
+                agent.host.pages.say(FromPage::Close(number));
+            }
+            Value::Undefined
+        }
+        _ => return Ok(None),
+    }))
+}
+
+// ---- Messages
+
+/// `postMessage` of a window of another page.
+#[unconfined]
+fn post(agent: &mut Agent<Window>, to: Place, arguments: &[Value], budget: u32) -> Completion<()> {
+    let source = messages::caller(agent);
+    let (wanted, transfer) = messages::addressed(agent, arguments, source, budget)?;
+    let parts = messages::packed_for_others(agent, argument(arguments, 0), transfer, budget)?;
+    let size = parts.len() as u64;
+    let pages = &mut agent.host.pages;
+    if pages.sent >= MAX_MESSAGES || pages.bytes.saturating_add(size) > MAX_WAITING {
+        return Err(exception::throw(agent, b"DataCloneError", b"Messages to other windows that were not handed on yet are 256, or have 2 MiB, the most they may"));
+    }
+    pages.sent = pages.sent.saturating_add(1);
+    pages.bytes = pages.bytes.saturating_add(size);
+    let Some(local) = agent.host.local(source) else { return Err(Abrupt::Defect) };
+    let opaque = local.origin.tuple().is_none();
+    let from = agent.host.window_number(source).unwrap_or(0);
+    let mut written: Vec<u8> = Vec::new();
+    flint_transport::base64::push(&mut written, &parts);
+    agent.host.pages.say(FromPage::Post { to, from, origin: wanted.map(|wanted| wanted.serialize()), opaque, parts: written });
+    Ok(())
+}
+
+/// Takes what the supervisor says of the other pages, or from them.
+#[unconfined]
+pub fn told(agent: &mut Agent<Window>, told: ToPage) -> Completion<()> {
+    match told {
+        ToPage::Mates(mates) => {
+            let pages = &mut agent.host.pages;
+            pages.fresh.retain(|page| !mates.iter().any(|mate| mate.page == *page));
+            pages.closing.retain(|page| mates.iter().any(|mate| mate.page == *page));
+            pages.mates = mates;
+            Ok(())
+        }
+        ToPage::Taken { messages, bytes } => {
+            let pages = &mut agent.host.pages;
+            pages.sent = pages.sent.saturating_sub(messages);
+            pages.bytes = pages.bytes.saturating_sub(bytes);
+            Ok(())
+        }
+        ToPage::Message { from, to, origin, wanted, parts } => {
+            // The document that it is for: the supervisor knows the page's alone.
+            let realm = agent.host.realm_of_window(to);
+            let reader = realm.and_then(|realm| agent.host.local(realm)).filter(|local| local.active && !local.hidden);
+            let is_for = reader.map_or(false, |local| wanted.map_or(true, |wanted| local.origin.tuple().is_some() && local.origin.serialize() == wanted));
+            let (Some(realm), true) = (realm, is_for) else {
+                agent.host.pages.say(FromPage::Heard);
+                return Ok(());
+            };
+            let read = flint_transport::base64::decode(&parts).and_then(|bytes| packed::unpack(&bytes));
+            // What does not fit beside what waits here is heard of as one that cannot be read.
+            let parts = match read {
+                Some(parts) if agent.host.ports.take_room(parts.bytes) => Some(parts),
+                _ => None,
+            };
+            messages::queue(agent, realm, Due::Foreign { parts, origin, from })
+        }
+    }
+}

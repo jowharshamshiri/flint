@@ -1,0 +1,472 @@
+//! The pages of a session that opened each other, and what passes between them (docs/specification.md §8.4, "Opened pages"). A page's worker is
+//! believed in nothing but what its own document may say: who speaks, of which origin, and whom it may reach is known here alone.
+
+use crate::hub::OWN;
+use flint_policy::url;
+use flint_wire::window::{ACTIVE_MS, Goal, MAX_MESSAGES, MAX_PAGES, MAX_WAITING, Mate, Opening, Place, ToPage};
+use slither::Url;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+/// What a document's `Cross-Origin-Opener-Policy` says (HTML §7.1.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opener {
+    Unsafe,
+    SameOrigin,
+    AllowPopups,
+}
+
+impl Opener {
+    pub fn of(header: Option<&[u8]>) -> Opener {
+        // A structured token: what follows a `;` are its parameters.
+        let word = header.unwrap_or(b"").split(|&byte| byte == b';').next().unwrap_or(b"").trim_ascii();
+        match word {
+            b"same-origin" => Opener::SameOrigin,
+            b"same-origin-allow-popups" => Opener::AllowPopups,
+            _ => Opener::Unsafe,
+        }
+    }
+}
+
+/// A message that waits for a page.
+#[derive(Drop)]
+struct Post {
+    from: Place,
+    /// The document that sent it, by its generation.
+    generation: u64,
+    origin: Vec<u8>,
+    wanted: Option<Vec<u8>>,
+    to: u64,
+    parts: Vec<u8>,
+    size: u64,
+}
+
+/// Where a page is to go for another.
+#[derive(Clone, Drop)]
+pub struct Go {
+    pub goal: Goal,
+    /// The page that says so.
+    pub by: Url,
+    pub replace: bool,
+}
+
+/// A page, as far as others may have to do with it.
+#[derive(Drop)]
+struct Member {
+    number: u32,
+    /// The pages of one group may reach each other.
+    group: u32,
+    /// Who opened it, by the document's window.
+    opener: Option<Place>,
+    name: Vec<u8>,
+    /// Its document, and the generation of that; none for an empty window, or where a document is on its way.
+    document: Option<(u64, Url)>,
+    policy: Opener,
+    /// When the user last did something in the page, that no window was opened for since, and whether he did in this document or one of the same
+    /// origin before.
+    touched: Option<u64>,
+    was_active: bool,
+    /// Its own messages that wait for others, and the bytes of their parts.
+    sent: u32,
+    bytes: u64,
+    /// Those that wait for it: it has one at a time.
+    inbox: VecDeque<Post>,
+    busy: bool,
+    /// What it was told of the others.
+    told: Option<Vec<Mate>>,
+    go: Option<Go>,
+    /// The size that was wished for it.
+    size: (Option<u32>, Option<u32>),
+}
+
+impl Member {
+    fn new(number: u32, group: u32) -> Member {
+        Member {
+            number, group, opener: None, name: Vec::new(), document: None, policy: Opener::Unsafe, touched: None, was_active: false, sent: 0, bytes: 0, inbox: VecDeque::new(), busy: false, told: None,
+            go: None, size: (None, None),
+        }
+    }
+
+    fn origin(&self) -> Option<Vec<u8>> {
+        self.document.as_ref().and_then(|(_, url)| url::origin(url))
+    }
+
+    fn is_active(&self, now: u64) -> bool {
+        self.touched.map_or(false, |then| now.saturating_sub(then) < ACTIVE_MS)
+    }
+}
+
+/// What came of `window.open`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// No window is opened, as in a browser that blocks it.
+    Blocked,
+    /// The window of this number, which was there before.
+    Known(u32),
+    New(u32),
+}
+
+/// What a page is to be told, by its number.
+pub type Telling = (u32, ToPage);
+
+#[derive(Drop)]
+pub struct Group {
+    members: Vec<Member>,
+    next: u32,
+    /// The pages that are to end.
+    closing: Vec<u32>,
+    tellings: Vec<Telling>,
+}
+
+/// The names that are of no window but the asker's own, and those around it.
+fn is_reserved(name: &[u8]) -> bool {
+    name.len() == 0 || name.first() == Some(&b'_')
+}
+
+impl Group {
+    pub fn new() -> Group {
+        let mut members: Vec<Member> = Vec::new();
+        members.push(Member::new(OWN, OWN));
+        Group { members, next: OWN + 1, closing: Vec::new(), tellings: Vec::new() }
+    }
+
+    fn get(&self, number: u32) -> Option<&Member> {
+        self.members.iter().find(|member| member.number == number)
+    }
+
+    fn get_mut(&mut self, number: u32) -> Option<&mut Member> {
+        self.members.iter_mut().find(|member| member.number == number)
+    }
+
+    /// Whether a page may reach another: both are there, and of one group.
+    fn reaches(&self, from: u32, to: u32) -> bool {
+        match (self.get(from), self.get(to)) {
+            (Some(one), Some(other)) => one.group == other.group,
+            _ => false,
+        }
+    }
+
+    pub fn opener(&self, number: u32) -> Option<Place> {
+        self.get(number)?.opener
+    }
+
+    pub fn name(&self, number: u32) -> &[u8] {
+        self.get(number).map_or(&[], |member| member.name.as_slice())
+    }
+
+    pub fn rename(&mut self, number: u32, name: Vec<u8>) {
+        if let Some(member) = self.get_mut(number) {
+            member.name = name;
+        }
+    }
+
+    pub fn size(&self, number: u32) -> (Option<u32>, Option<u32>) {
+        self.get(number).map_or((None, None), |member| member.size)
+    }
+
+    /// The user did something in a page that it may open a window for.
+    pub fn touch(&mut self, number: u32, now: u64) {
+        if let Some(member) = self.get_mut(number) {
+            member.touched = Some(now);
+            member.was_active = true;
+        }
+    }
+
+    pub fn is_active(&self, number: u32, now: u64) -> bool {
+        self.get(number).map_or(false, |member| member.is_active(now))
+    }
+
+    /// A page asks for a window, as `opening` says. `shows` is whether a host shows those that are opened.
+    pub fn open(&mut self, by: u32, opening: &Opening, shows: bool, now: u64) -> Opened {
+        let Some(asker) = self.get(by) else { return Opened::Blocked };
+        let Some(at) = asker.document.as_ref().map(|(_, url)| url.clone()) else { return Opened::Blocked };
+        let (group, is_active) = (asker.group, asker.is_active(now));
+        let go = opening.goal.as_ref().map(|goal| Go { goal: goal.clone(), by: at, replace: false });
+        if opening.opener && !is_reserved(&opening.name) {
+            if let Some(known) = self.members.iter_mut().find(|member| member.group == group && member.name == opening.name && member.number != by) {
+                if go.is_some() {
+                    known.go = go;
+                }
+                return Opened::Known(known.number);
+            }
+        }
+        if !shows || !is_active || self.members.len() >= MAX_PAGES || self.next > 1_000_000 {
+            return Opened::Blocked;
+        }
+        if let Some(asker) = self.get_mut(by) {
+            asker.touched = None;
+        }
+        let number = self.next;
+        self.next = self.next.saturating_add(1);
+        let mut member = Member::new(number, if opening.opener { group } else { number });
+        if opening.opener {
+            member.opener = Some(Place { page: by, window: opening.window });
+        }
+        if !is_reserved(&opening.name) {
+            member.name = opening.name.clone();
+        }
+        member.size = opening.size;
+        member.go = go;
+        self.members.push(member);
+        self.spread();
+        Opened::New(number)
+    }
+
+    /// Where a page is to go for another, once.
+    pub fn take_go(&mut self, number: u32) -> Option<Go> {
+        self.get_mut(number)?.go.take()
+    }
+
+    /// A page sends another somewhere.
+    pub fn send(&mut self, by: u32, page: u32, goal: Goal, replace: bool) {
+        if !self.reaches(by, page) {
+            return;
+        }
+        let Some(at) = self.get(by).and_then(|member| member.document.as_ref()).map(|(_, url)| url.clone()) else { return };
+        if let Some(member) = self.get_mut(page) {
+            member.go = Some(Go { goal, by: at, replace });
+        }
+    }
+
+    /// A page closes one: itself if it was opened, one that it opened, or one of its own origin that was.
+    pub fn close(&mut self, by: u32, page: u32) {
+        let Some(member) = self.get(page) else { return };
+        let own = self.get(by).and_then(|asker| asker.origin());
+        let may = by == page || self.reaches(by, page) && (member.opener.map_or(false, |opener| opener.page == by) || own.is_some() && own == member.origin());
+        if page != OWN && may {
+            self.end(page);
+        }
+    }
+
+    /// A page is to end.
+    pub fn end(&mut self, page: u32) {
+        if page != OWN && self.get(page).is_some() && !self.closing.contains(&page) {
+            self.closing.push(page);
+        }
+    }
+
+    pub fn take_closing(&mut self) -> Vec<u32> {
+        std::mem::replace(&mut self.closing, Vec::new())
+    }
+
+    /// Whether a page may have another brought to the front.
+    pub fn may_raise(&self, by: u32, page: u32, now: u64) -> bool {
+        self.reaches(by, page) && self.is_active(by, now)
+    }
+
+    /// A page is gone.
+    pub fn remove(&mut self, number: u32) {
+        self.leave(number);
+        self.members.retain(|member| member.number != number);
+        self.closing.retain(|other| *other != number);
+        for member in &mut self.members {
+            if member.opener.map_or(false, |opener| opener.page == number) {
+                member.opener = None;
+            }
+        }
+        self.spread();
+    }
+
+    /// A page's document is no more, and its worker with it: what waited for it is heard by nobody, and what it sent is no longer counted.
+    pub fn leave(&mut self, number: u32) {
+        let Some(member) = self.get_mut(number) else { return };
+        member.document = None;
+        member.sent = 0;
+        member.bytes = 0;
+        member.busy = false;
+        member.told = None;
+        let waiting = std::mem::replace(&mut member.inbox, VecDeque::new());
+        for post in waiting {
+            self.give_back(&post);
+        }
+        self.tellings.retain(|telling| telling.0 != number);
+    }
+
+    /// Whether what the user did in a page's last document, which was at `before`, counts for the next at `url` (HTML §7.4.6.1, "sticky activation to
+    /// carry over"): `asked_by` is the page that asked for it, and `crossed` whether another origin redirected to it.
+    pub fn carry(&mut self, number: u32, before: Option<&Url>, url: &Url, asked_by: Option<&Url>, crossed: bool) -> bool {
+        let Some(member) = self.get_mut(number) else { return false };
+        let own = url::origin(url);
+        let carries = member.was_active && !crossed && own.is_some() && before.and_then(url::origin) == own && asked_by.and_then(url::origin) == own;
+        member.was_active = carries;
+        member.touched = None;
+        carries
+    }
+
+    /// A document with this opener policy is about to be a page's: where its policy and that of the document before, or of the one that opened an
+    /// empty window, do not go together, the page is of a group of its own from now on (HTML §7.1.3.2).
+    pub fn part(&mut self, number: u32, before: Option<&Url>, url: &Url, policy: Opener) {
+        let Some(member) = self.get(number) else { return };
+        let first = before.is_none();
+        let (was, at) = match (before, member.opener.and_then(|opener| self.get(opener.page))) {
+            (Some(before), _) => (member.policy, url::origin(before)),
+            // An empty window is as its opener.
+            (None, Some(opener)) => (opener.policy, opener.origin()),
+            (None, None) => (policy, url::origin(url)),
+        };
+        let agree = match (was, policy) {
+            (Opener::Unsafe, Opener::Unsafe) => true,
+            (Opener::Unsafe, _) => false,
+            (Opener::AllowPopups, Opener::Unsafe) => first,
+            (_, Opener::Unsafe) => false,
+            _ => was == policy && at.is_some() && at == url::origin(url),
+        };
+        let apart = self.next;
+        if !agree {
+            self.next = self.next.saturating_add(1);
+        }
+        let mut lost = false;
+        for member in &mut self.members {
+            if member.number == number {
+                member.policy = policy;
+                if !agree {
+                    lost = true;
+                    member.group = apart;
+                    member.opener = None;
+                    member.name = Vec::new();
+                }
+            }
+        }
+        if lost {
+            for member in &mut self.members {
+                if member.opener.map_or(false, |opener| opener.page == number) {
+                    member.opener = None;
+                }
+            }
+            self.spread();
+        }
+    }
+
+    /// The worker of a page has its document of this generation, and hears what is for it.
+    pub fn enter(&mut self, number: u32, generation: u64, url: &Url) {
+        let Some(member) = self.get_mut(number) else { return };
+        if member.document.as_ref().map_or(false, |(known, _)| *known == generation) {
+            return;
+        }
+        member.document = Some((generation, url.clone()));
+        self.spread();
+    }
+
+    /// The document's address is another now, of the same origin.
+    pub fn move_to(&mut self, number: u32, url: &Url) {
+        let Some(member) = self.get_mut(number) else { return };
+        if let Some((_, known)) = &mut member.document {
+            *known = url.clone();
+        }
+        self.spread();
+    }
+
+    /// The other pages that a page may speak to, as it may know them.
+    pub fn mates(&self, number: u32, url: Option<&Url>) -> Vec<Mate> {
+        let mut out: Vec<Mate> = Vec::new();
+        let Some(own) = self.get(number) else { return out };
+        let origin = url.and_then(url::origin).or(own.origin());
+        for other in &self.members {
+            if other.number != number && other.group == own.group {
+                let known = other.document.as_ref().filter(|(_, url)| origin.is_some() && url::origin(url) == origin);
+                out.push(Mate { page: other.number, url: known.map(|(_, url)| url.to_string().into_bytes()) });
+            }
+        }
+        out
+    }
+
+    /// A page was told of these with its document.
+    pub fn told(&mut self, number: u32, mates: Vec<Mate>) {
+        if let Some(member) = self.get_mut(number) {
+            member.told = Some(mates);
+        }
+    }
+
+    /// Has each page that has a document told of the others, if they are other than it was told.
+    fn spread(&mut self) {
+        let mut numbers: Vec<u32> = Vec::new();
+        for member in &self.members {
+            if member.document.is_some() {
+                numbers.push(member.number);
+            }
+        }
+        for number in numbers {
+            let mates = self.mates(number, None);
+            let Some(member) = self.get_mut(number) else { continue };
+            if member.told.as_ref() != Some(&mates) {
+                member.told = Some(mates.clone());
+                self.tellings.push((number, ToPage::Mates(mates)));
+            }
+        }
+    }
+
+    /// What pages are to be told, in order.
+    pub fn take_tellings(&mut self) -> Vec<Telling> {
+        std::mem::replace(&mut self.tellings, Vec::new())
+    }
+
+    // ---- Messages
+
+    /// A page's document sends a message: false if it has sent more than may wait, which it knows.
+    pub fn post(&mut self, by: u32, to: Place, from: u64, wanted: Option<Vec<u8>>, opaque: bool, parts: Vec<u8>, size: u64) -> bool {
+        let reaches = self.reaches(by, to.page);
+        let Some(sender) = self.get_mut(by) else { return true };
+        if sender.sent >= MAX_MESSAGES || sender.bytes.saturating_add(size) > MAX_WAITING {
+            return false;
+        }
+        let Some((generation, origin)) = sender.document.as_ref().map(|(generation, url)| (*generation, url::origin(url))) else { return true };
+        sender.sent = sender.sent.saturating_add(1);
+        sender.bytes = sender.bytes.saturating_add(size);
+        let origin = match origin {
+            Some(origin) if !opaque => origin,
+            _ => b"null".to_vec(),
+        };
+        let post = Post { from: Place { page: by, window: from }, generation, origin, wanted, to: to.window, parts, size };
+        match self.get_mut(to.page) {
+            // In an empty window nobody listens.
+            Some(reader) if reaches && reader.document.is_some() => {
+                reader.inbox.push_back(post);
+                self.pump(to.page);
+            }
+            _ => self.give_back(&post),
+        }
+        true
+    }
+
+    /// Tells the page that sent a message that it waits no more, if its document is there still.
+    fn give_back(&mut self, post: &Post) {
+        let Some(sender) = self.get_mut(post.from.page) else { return };
+        if sender.document.as_ref().map_or(true, |(generation, _)| *generation != post.generation) {
+            return;
+        }
+        sender.sent = sender.sent.saturating_sub(1);
+        sender.bytes = sender.bytes.saturating_sub(post.size);
+        self.tellings.push((post.from.page, ToPage::Taken { messages: 1, bytes: post.size }));
+    }
+
+    /// Gives a page the next message that is for it, if it has done with the last.
+    fn pump(&mut self, number: u32) {
+        let Some(waiting) = self.get(number).map(|member| member.inbox.len()) else { return };
+        for _ in 0..waiting {
+            let Some(reader) = self.get_mut(number) else { return };
+            if reader.busy {
+                return;
+            }
+            let Some(post) = reader.inbox.pop_front() else { return };
+            // Whom it is for is asked now: the page may be another since.
+            let is_for = post.wanted.is_none() || post.wanted == reader.origin();
+            reader.busy = is_for;
+            self.give_back(&post);
+            if is_for {
+                let Post { from, generation: _, origin, wanted, to, parts, size: _ } = post;
+                self.tellings.push((number, ToPage::Message { from, to, origin, wanted, parts }));
+            }
+        }
+    }
+
+    /// A page has done with the message that it was given: false if it was given none.
+    pub fn heard(&mut self, number: u32) -> bool {
+        let Some(member) = self.get_mut(number) else { return true };
+        if !member.busy {
+            return false;
+        }
+        member.busy = false;
+        self.pump(number);
+        true
+    }
+}
