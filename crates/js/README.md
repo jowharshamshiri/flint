@@ -55,10 +55,10 @@ The families installed: Object, Function (with GeneratorFunction, AsyncFunction,
 Promise, Reflect, Proxy, Array (with the Array Iterators), ArrayBuffer, the typed arrays and DataView, the Error
 constructors (with AggregateError and Error.isError), Boolean, Number and BigInt (with the global parseInt,
 parseFloat, isNaN and isFinite), Math, JSON, Date (in the local time of the agent's `zone`, or UTC, with Annex B's getYear, setYear and toGMTString), Map, Set,
-WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), Intl (with DateTimeFormat, ListFormat, Locale, NumberFormat, PluralRules, RelativeTimeFormat and Segmenter) for an agent that has a `Library`, the URI functions and Annex B's escape and
+WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), Intl (with Collator, DateTimeFormat, ListFormat, Locale, NumberFormat, PluralRules, RelativeTimeFormat and Segmenter) for an agent that has a `Library`, the URI functions and Annex B's escape and
 unescape, String (with Annex B's substr, HTML methods, trimLeft and trimRight) and RegExp (with Annex B's compile; the
 legacy static properties such as RegExp.$1 are outside the profile). String's case mapping, normalization and
-localeCompare come from `js_string`; RegExp's matching from the can strike, whose steps are the task's fuel; Date's
+localeCompare come from `js_string`, and with a `Library` localeCompare from `js_intl`; RegExp's matching from the can strike, whose steps are the task's fuel; Date's
 arithmetic, forms and parser from `js_date`; locales, and numbers, dates, plurals and lists as languages write them, and the characters and words of a text, from `js_intl`; BigInts from the can mathcan, with what
 JavaScript adds to them, and Number's text from `js_bigint`; and Math's functions from Rattle's standard library, mathcan
 and `js_math`.
