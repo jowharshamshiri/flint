@@ -55,6 +55,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/never":
             RELEASED.wait()
             return
+        if self.path == "/none":
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path in FILES:
             time.sleep(0.2)
             kind, content = FILES[self.path]
@@ -279,6 +283,7 @@ def watchdog(launcher, origin):
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
     in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, selector="p", state="attached", timeoutMs=300)
     session.end()
+    left = []
     for method, then in [("info", "Ready"), ("collect", "Ready"), ("take", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
         session = ready()
         params = requests(session)[method]
@@ -288,7 +293,20 @@ def watchdog(launcher, origin):
         took = (time.monotonic() - began) * 1000
         good = answer == "INVALID_REQUEST" if method == "importState" else isinstance(answer, dict)
         check(good and took <= TIMEOUT + 250 and session.state() == then, f"{method} needs no answer of the page that is there", (str(answer)[:100], took))
+        if method in ("navigate", "back", "reload"):
+            left.append(round(took))
         session.end()
+    # It is given 250 ms to hear that it is left, and as long again for its console, and no more. The least of them has no delay of the machine's.
+    check(min(left) < 700, "and is not waited for more than twice as it is left", left)
+    # One that is late to hear it, and stays after all since what comes has no document, answers what it is asked next as itself.
+    session = Session(launcher, origin, "Ready")
+    for turn, late in enumerate([400, 700, 400]):
+        session.flint.ask("evaluate", source="""late => { window.late = late; window.hides ??= (addEventListener('beforeunload', () => { const end = performance.now() + window.late; while (performance.now() < end); hides++; }), 0); }""", args=[late])
+        began = time.monotonic()
+        answers = [session.go("/none"), session.flint.ask("evaluate", source="() => hides"), session.flint.ask("query", selector="#field"), session.state()]
+        check(answers[0] == "NO_DOCUMENT" and answers[1] == {"value": turn + 1} and isinstance(answers[2], dict) and answers[2]["node"] and answers[3] == "Ready",
+              f"a page that stays after it was {late} ms late to hear that it is left answers as itself", (answers, round((time.monotonic() - began) * 1000)))
+    session.end()
     session = ready()
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
     began = time.monotonic()
