@@ -205,6 +205,10 @@ rows.
 `//tests/page:view_test` is a host in Python alone, which has the two streams and nothing else of Flint's; it prints how long it takes from a
 key to the picture that has it.
 
+A dialog of the page's script is a request on the page's line to the network, `{"dialog":{"kind","text","offered"}}`, which the supervisor
+answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it 300 ms before the time of a
+command ends.
+
 ## Internal protocol (§8.3)
 
 Every private pipe carries `ipc-v1.json` frames: a 4-byte big-endian length (1 to 16 MiB), then one JSON object.
