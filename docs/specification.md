@@ -265,8 +265,8 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 | back, forward | {} → same result as navigate | NO_HISTORY at boundary; restore scroll for existing entry, reload across documents |
 | reload | {} → same as navigate | replaces current document, no history append |
 | viewport | {width,height} → {width,height} | resizes surface, marks layout dirty |
-| query | {selector} → {node:NodeHandle|null} | first matching connected element in document order; invalid selector error |
-| queryAll | {selector} → {nodes:NodeHandle[]} | max 1000, RESOURCE_LIMIT rather than silent truncation |
+| query | {selector,within?:NodeHandle} → {node:NodeHandle|null} | first matching connected element in document order; invalid selector error. A selector sees one tree: the document's, or with `within`, which names a host, its shadow tree's, open or closed. INVALID_REQUEST for a node that is no host |
+| queryAll | {selector,within?} → {nodes:NodeHandle[]} | as query; max 1000, RESOURCE_LIMIT rather than silent truncation |
 | text | {node} → {text:string} | textContent, not innerText |
 | attribute | {node,name} → {value:string|null} | DOM attribute value |
 | rect | {node} → {rect:{x,y,width,height}|null} | bounding client rectangle, including scroll offset |
@@ -276,7 +276,7 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 | input | {events:[1 to 256 events]} → {copied:string|null} | input as a person's hand gives it, below; one that the schema does not have makes the whole INVALID_REQUEST; wait for initiated top-level load if any |
 | scroll | {x,y} → {x,y} | absolute document scroll, finite CSS pixels clamped to scrollable range |
 | evaluate | {source,args?} → {value} | source is JS function expression, invoked once with JSON array args (default []); await returned Promise; deep JSON-compatible result; top-level undefined represented null; cycles/functions/symbols/nonfinite numbers reject SERIALIZATION |
-| wait | {selector,state:"attached"|"visible"|"hidden",timeoutMs?} → {node:NodeHandle|null} | selector rechecked after relevant document changes; visible means nonzero rendered box with visible display/visibility; hidden includes detached; default session timeout |
+| wait | {selector,within?,state:"attached"|"visible"|"hidden",timeoutMs?} → {node:NodeHandle|null} | selector rechecked after relevant document changes, as query's, a host without a shadow tree having nothing in it yet; visible means nonzero rendered box with visible display/visibility; hidden includes detached; default session timeout |
 | collect | {filters:[{name,url?,kinds?,methods?,requestBody?}]} → {} | from now on keeps the responses to requests that a filter matches, in place of the filters before; [] ends that and drops what is kept; in every state |
 | take | {timeoutMs?} → {lost,item:object|null} | the next kept response, or a further part of its body; waits for one if none is there; in every state |
 | screenshot | {fullPage?:boolean} → {mime:"image/png",width,height,base64} | default viewport; full-page max 1920×4096; if larger or PNG body exceeds 11 MiB error RESOURCE_LIMIT; flush current layout/paint before capture |
