@@ -12,7 +12,7 @@ import sys
 FAILURES = []
 # The schema's limits by the rows that tell of them, those that the text tells of, and those of the protocol's own form.
 ROWS = {
-    "lineBytes": "Request line", "typeTextBytes": "`text` of `type`", "selectorBytes": "`selector`, `name`", "attributeNameBytes": "`selector`, `name`",
+    "lineBytes": "Request line", "typeTextBytes": "`text` of `type` and of `input`", "selectorBytes": "`selector`, `name`", "attributeNameBytes": "`selector`, `name`",
     "evaluateSourceBytes": "`source`; `args`", "evaluateArgsBytes": "`source`; `args`", "evaluateResultBytes": "Value of `evaluate`",
     "queryAllNodes": "Matches of `queryAll`", "screenshotMaxWidth": "Screenshot", "screenshotMaxHeight": "Screenshot", "screenshotPngBytes": "Screenshot",
     "consoleMessageBytes": "Console message; messages kept", "consoleEntries": "Console message; messages kept", "historyEntries": "History entries",
