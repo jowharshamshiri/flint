@@ -599,7 +599,9 @@ static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
 // The worker's lines to the helpers: the read and the write end of each pipe, its requests to the network helper, their
 // answers, its jobs for the codec helper and theirs. The launcher keeps the worker's ends for the next worker.
-static int lines[4][2];
+static int lines[5][2];
+// How many of them there are: the fifth is for the worker's pictures, if flint was started with a view.
+static int line_count = 4;
 
 // Empties the lines of what an ended worker left in them. That is a page's, so nothing of it stays for the children to come, which start as
 // copies of the launcher. (splice to /dev/null would not do: it takes from a pipe that it can be read without waiting, as the worker does.)
@@ -607,7 +609,7 @@ static bool drain_lines(void) {
   char rest[65536];
   bool drained = true;
   int error = 0;
-  for (int i = 0; i < 4 && drained; i++) {
+  for (int i = 0; i < line_count && drained; i++) {
     ssize_t got;
     while ((got = read(lines[i][0], rest, sizeof rest)) != 0) {
       if (got < 0 && errno == EINTR) continue;
@@ -700,12 +702,13 @@ static const char *spawn_child(uint64_t generation, enum role role) {
   } else if (fcntl(child_in, F_SETFL, 0) != 0) {
     failure = "making the worker's input blocking";
   } else {
-    int fds[7] = {child_in, child_out, devnull, lines[0][1], lines[1][0], lines[2][1], lines[3][0]};
+    // The eighth is there if the fifth line is.
+    int fds[8] = {child_in, child_out, devnull, lines[0][1], lines[1][0], lines[2][1], lines[3][0], lines[4][1]};
     static char worker_name[] = "flint_worker", network_name[] = "flint_network", codec_name[] = "flint_codec",
                 fonts_inside[] = "/fonts";
     char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
          *codec_argv[] = {codec_name, fonts_inside, NULL};
-    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 7, worker_argv)
+    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 3 + line_count, worker_argv)
                 : role == NETWORK ? start(role, network_program, fds, 3, network_argv)
                                   : start(role, codec_program, fds, 3, codec_argv);
     if (pid < 0) {
@@ -1028,11 +1031,19 @@ static void reap(void) {
 }
 
 int main(int argc, char **argv) {
-  (void)argc;
   require_host();
   require_stack();
-  // Descriptors 3 and above are the launcher's own from here on.
-  if (syscall(SYS_close_range, 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
+  // With a view, descriptors 3 and 4 are the host's streams, which the supervisor gets and no other process. No write to a host that does not
+  // read waits. All above are the launcher's own from here on.
+  bool views = argc == 5 && strcmp(argv[4], "--view") == 0;
+  for (int i = 3; views && i < 5; i++) {
+    int flags = fcntl(i, F_GETFL);
+    if (flags < 0 || fcntl(i, F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(i, F_SETFD, FD_CLOEXEC) != 0) {
+      startup_failed("taking the view's descriptors 3 and 4");
+    }
+  }
+  if (syscall(SYS_close_range, views ? 5 : 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
+  if (views) line_count = 5;
   char own[PATH_MAX];
   own_folder(own, sizeof own);
   int supervisor_program = open_own(own, "flint_supervisor");
@@ -1076,15 +1087,19 @@ int main(int argc, char **argv) {
   }
   // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
   int bundle = open_own(own, "resources/ca-bundle.pem");
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < line_count; i++) {
     if (pipe2(lines[i], O_CLOEXEC | O_NONBLOCK) != 0) startup_failed("making the worker's lines");
   }
-  int fds[11] = {0,           1,           2,           to_supervisor[0], to_launcher[1], folder, bundle,
-                 lines[0][0], lines[1][1], lines[2][0], lines[3][1]};
-  supervisor = start(SUPERVISOR, supervisor_program, fds, 11, argv);
+  int fds[14] = {0,           1,           2,           to_supervisor[0], to_launcher[1], folder, bundle,
+                 lines[0][0], lines[1][1], lines[2][0], lines[3][1], 3, 4, lines[4][0]};
+  supervisor = start(SUPERVISOR, supervisor_program, fds, views ? 14 : 11, argv);
   if (supervisor < 0) sandbox_failed("starting the supervisor");
   close(supervisor_program);
   close(bundle);
+  if (views) {
+    close(3);
+    close(4);
+  }
   close(to_supervisor[0]);
   close(to_launcher[1]);
   replies = to_supervisor[1];
