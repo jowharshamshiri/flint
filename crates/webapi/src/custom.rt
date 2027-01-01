@@ -1,0 +1,931 @@
+//! Custom elements as scripts see them (HTML §4.13): each window's `customElements`, which elements are custom, and the reactions by which
+//! they hear of what becomes of them.
+//!
+//! What an operation did to the tree is known once it is done, as the store's effects (`nest::mutate`). `node_api::settle` takes them then,
+//! which is when the standard runs the reactions of an operation that script called ([CEReactions]): so it notes them here, runs the scripts
+//! that came into the document, and then the reactions. An operation that one of those calls settles by itself first.
+//!
+//! A window that defined no element costs nothing but what its parser notes of elements with an `is` attribute.
+
+use crate::events::{member_flag, member_value};
+use crate::exception;
+use crate::interfaces::*;
+use crate::node_api::node_argument;
+use crate::nodes::{self, done, object};
+use crate::realm::{CUSTOM_REACTIONS, Interfaces};
+use crate::window::{Window, call_back, checkpoint, queue_function, report_from, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::convert::is_callable;
+use flint_js::heap::Roots;
+use flint_js::value::{Ref, Value};
+use nest::mutate::Effect;
+use nest::name::{self, Namespace};
+use nest::node::{NodeId, ScriptState};
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+
+/// The reactions of one element that run one after another, each of which is charged.
+const MAX_REACTIONS: u32 = 1_000_000;
+
+/// The names that SVG and MathML have with a hyphen, which no custom element may have (HTML §4.13.3).
+const RESERVED: [&[u8]; 8] = [
+    b"annotation-xml", b"color-profile", b"font-face", b"font-face-src", b"font-face-uri", b"font-face-format", b"font-face-name", b"missing-glyph",
+];
+
+/// Whether `name` is a valid custom element name (HTML §4.13.3).
+pub fn is_valid_name(name: &[u16]) -> bool {
+    match name.first() {
+        Some(&first) => if first < 0x61 || first > 0x7A {
+            return false;
+        },
+        None => return false,
+    }
+    name.contains(&0x2D) && !name.iter().any(|&unit| unit >= 0x41 && unit <= 0x5A) && name::is_valid_element_local_name(name)
+        && !RESERVED.iter().any(|reserved| name::is(name, reserved))
+}
+
+/// What an element hears of, by its callback's place in `Definition::callbacks`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callback {
+    Connected,
+    Disconnected,
+    Moved,
+    Adopted,
+    AttributeChanged,
+}
+
+const CALLBACKS: [&[u8]; 5] = [b"connectedCallback", b"disconnectedCallback", b"connectedMoveCallback", b"adoptedCallback", b"attributeChangedCallback"];
+
+/// Those of a form-associated element, which a definition asks for though no form tells of anything yet (docs/conformance.md).
+const FORM_CALLBACKS: [&[u8]; 4] = [b"formAssociatedCallback", b"formResetCallback", b"formDisabledCallback", b"formStateRestoreCallback"];
+
+/// A custom element definition (HTML §4.13.3).
+#[derive(Drop)]
+struct Definition {
+    name: Vec<u16>,
+    /// The element's own name: another than `name` for a customized built-in element.
+    local: Vec<u16>,
+    constructor: Ref,
+    /// Undefined where it has none.
+    callbacks: [Value; 5],
+    observed: Vec<Vec<u16>>,
+    /// The elements that its constructor is upgrading, the innermost last; None once the constructor of HTMLElement gave one out.
+    building: Vec<Option<NodeId>>,
+}
+
+/// A window's custom element registry.
+#[derive(Drop)]
+pub struct Registry {
+    definitions: Vec<Definition>,
+    names: HashMap<Vec<u16>, usize>,
+    constructors: HashMap<Ref, usize>,
+    /// A definition is being made: its getters may not make another.
+    defining: bool,
+    /// The promises of `whenDefined`.
+    waiting: Vec<(Vec<u16>, Value)>,
+    object: Value,
+}
+
+impl Registry {
+    pub fn new() -> Registry {
+        Registry { definitions: Vec::new(), names: HashMap::new(), constructors: HashMap::new(), defining: false, waiting: Vec::new(), object: Value::Undefined }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.definitions.len() == 0
+    }
+
+    /// The registry lives with its window, and holds what it was given.
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.push(self.object);
+        for definition in &self.definitions {
+            out.push(Value::Object(definition.constructor));
+            out.extend_from_slice(&definition.callbacks);
+        }
+        for &(_, promise) in &self.waiting {
+            out.push(promise);
+        }
+    }
+
+    /// "Look up a custom element definition" (§4.13.3) for an HTML element of this name.
+    fn find(&self, local: &[u16], is: Option<&[u16]>) -> Option<usize> {
+        for wanted in [Some(local), is] {
+            let Some(&index) = wanted.and_then(|wanted| self.names.get(wanted)) else { continue };
+            if self.definitions.get(index).map_or(false, |definition| definition.local.as_slice() == local) {
+                return Some(index);
+            }
+        }
+        None
+    }
+}
+
+/// A definition by the realm of its window and its place there.
+type Place = (u32, usize);
+
+/// The custom element state of an element (DOM §4.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Undefined, or no custom element at all.
+    Plain,
+    Failed,
+    /// Its constructor is upgrading it.
+    Precustomized,
+    Custom,
+}
+
+#[derive(Clone, Drop)]
+enum Given {
+    Text(Option<Vec<u16>>),
+    Object(Value),
+}
+
+#[derive(Clone, Drop)]
+enum Reaction {
+    Upgrade(Place),
+    Call(Callback, Vec<Given>),
+}
+
+/// What is known of an element beside the tree.
+#[derive(Drop)]
+struct Custom {
+    /// Its `is` value, which is no attribute.
+    is: Option<Vec<u16>>,
+    state: State,
+    definition: Option<Place>,
+    reactions: VecDeque<Reaction>,
+}
+
+/// The custom elements of a page and its frames, and the reactions that are to run.
+#[derive(Drop)]
+pub struct Customs {
+    /// Whether a window ever defined an element.
+    active: bool,
+    /// Whether an element ever had an `is` value.
+    has_is: bool,
+    kept: HashMap<NodeId, Custom>,
+    /// How many are kept until those of released nodes are looked for.
+    room: usize,
+    /// The elements with reactions, for each operation that is under way.
+    stack: Vec<Vec<NodeId>>,
+    /// Elements that an operation has just made, for it to settle.
+    arrived: Vec<NodeId>,
+    /// The operation is none that script called: its reactions run in a microtask.
+    later: bool,
+    /// The elements whose reactions that microtask runs, once it is queued.
+    backup: Vec<NodeId>,
+}
+
+impl Customs {
+    pub fn new() -> Customs {
+        Customs { active: false, has_is: false, kept: HashMap::new(), room: 64, stack: Vec::new(), arrived: Vec::new(), later: false, backup: Vec::new() }
+    }
+
+    fn state(&self, node: NodeId) -> State {
+        self.kept.get(&node).map_or(State::Plain, |custom| custom.state)
+    }
+
+    /// An element with reactions lives until they have run, with what they are given.
+    pub fn trace(&self, objects: &[Option<Ref>], out: &mut Roots) {
+        for (&node, custom) in &self.kept {
+            if custom.reactions.len() == 0 {
+                continue;
+            }
+            if let Some(&Some(object)) = objects.get(node) {
+                out.values.push(Value::Object(object));
+            }
+            for reaction in &custom.reactions {
+                if let Reaction::Call(_, given) = reaction {
+                    for one in given {
+                        if let Given::Object(value) = one {
+                            out.values.push(*value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn definition(host: &Window, place: Place) -> Option<&Definition> {
+    host.local(place.0)?.registry.definitions.get(place.1)
+}
+
+/// The definition at `place`, which is of the entered window or of another.
+fn definition_mut(host: &mut Window, place: Place) -> Option<&mut Definition> {
+    if host.page.realm == place.0 {
+        return host.page.registry.definitions.get_mut(place.1);
+    }
+    host.frames.others_mut().get_mut(&place.0)?.registry.definitions.get_mut(place.1)
+}
+
+/// What is kept of an element, from now on.
+fn keep(host: &mut Window, node: NodeId) -> Option<&mut Custom> {
+    if host.customs.kept.len() >= host.customs.room && !host.customs.kept.contains_key(&node) {
+        let dom = &host.nodes.dom;
+        host.customs.kept.retain(|&id, _| dom.node(id).is_ok());
+        host.customs.room = host.customs.kept.len().saturating_mul(2).max(64);
+    }
+    if !host.customs.kept.contains_key(&node) {
+        host.customs.kept.insert(node, Custom { is: None, state: State::Plain, definition: None, reactions: VecDeque::new() });
+    }
+    host.customs.kept.get_mut(&node)
+}
+
+/// The definition for an element of the document of a window, by its name and its `is` value; None if there is none.
+fn lookup(host: &Window, node: NodeId) -> Option<Place> {
+    let element = host.nodes.dom.element(node).ok()?;
+    if !element.namespace.is_html() {
+        return None;
+    }
+    let realm = host.realm_of_document(host.nodes.dom.node_document(node).ok()?)?;
+    let is = host.customs.kept.get(&node).and_then(|custom| custom.is.as_deref());
+    Some((realm, host.local(realm)?.registry.find(&element.local, is)?))
+}
+
+// ---- Which elements there are
+
+/// Takes note of the elements that parsers made since the last operation (HTML §13.2.6.1, "create an element for the token"): one's `is` value is
+/// its attribute's, and one of a window's document is to be upgraded, though `innerHTML` made it for an element that is not in the tree.
+pub fn parsed(host: &mut Window) {
+    for node in std::mem::replace(&mut host.nodes.elements.customs, Vec::new()) {
+        if host.customs.active {
+            host.customs.arrived.push(node);
+        }
+        // One that the parser moved comes again.
+        if host.customs.kept.contains_key(&node) {
+            continue;
+        }
+        if let Ok(Some(value)) = host.nodes.dom.attribute_value(node, b"is") {
+            host.customs.has_is = true;
+            if let Some(custom) = keep(host, node) {
+                custom.is = Some(value);
+            }
+        }
+    }
+}
+
+/// The elements of a copy have the `is` values of those that they are copies of, and those of a defined name are to be upgraded (DOM §4.4, "clone
+/// a single node").
+pub fn cloned(host: &mut Window, from: NodeId, to: NodeId) -> Result<(), nest::node::Exception> {
+    if host.customs.has_is {
+        let mut work: Vec<(NodeId, NodeId)> = vec![(from, to)];
+        // Each step looks at one node and its copy.
+        for _ in 0..host.nodes.dom.capacity() {
+            let Some((source, copy)) = work.pop() else { break };
+            let is = host.customs.kept.get(&source).and_then(|custom| custom.is.clone());
+            if is.is_some() {
+                if let Some(custom) = keep(host, copy) {
+                    custom.is = is;
+                }
+            }
+            let (source, copy) = (host.nodes.dom.node(source)?, host.nodes.dom.node(copy)?);
+            work.extend(source.children.iter().copied().zip(copy.children.iter().copied()));
+            if let (Some(a), Some(b)) = (source.element(), copy.element()) {
+                if let (Some(a), Some(b)) = (a.template_contents, b.template_contents) {
+                    work.push((a, b));
+                }
+            }
+        }
+    }
+    if host.customs.active {
+        if host.nodes.dom.node(to)?.is_element() {
+            host.customs.arrived.push(to);
+        }
+        let below = host.nodes.dom.descendant_elements(to)?;
+        host.customs.arrived.extend(below);
+    }
+    Ok(())
+}
+
+// ---- Reactions
+
+/// Puts a reaction into an element's queue, and the element among those of the operation under way.
+fn enqueue(host: &mut Window, node: NodeId, reaction: Reaction) {
+    if let Some(custom) = keep(host, node) {
+        custom.reactions.push_back(reaction);
+        if let Some(elements) = host.customs.stack.last_mut() {
+            elements.push(node);
+        }
+    }
+}
+
+/// "Try to upgrade" (§4.13.5).
+fn try_upgrade(host: &mut Window, node: NodeId) {
+    if host.customs.state(node) == State::Plain {
+        if let Some(place) = lookup(host, node) {
+            enqueue(host, node, Reaction::Upgrade(place));
+        }
+    }
+}
+
+/// "Enqueue a custom element callback reaction" (§4.13.6), for a callback that the element has.
+fn call_later(host: &mut Window, node: NodeId, callback: Callback, given: Vec<Given>) {
+    let place = host.customs.kept.get(&node).and_then(|custom| custom.definition);
+    let Some(known) = place.and_then(|place| definition(host, place)) else { return };
+    if known.callbacks.get(callback as usize).map_or(false, |callback| callback.is_object()) {
+        enqueue(host, node, Reaction::Call(callback, given));
+    }
+}
+
+/// An attribute of an element has another value: what its definition observes, it hears of.
+fn attribute_changed(host: &mut Window, node: NodeId, local: &[u16], namespace: &Namespace, old: Option<&[u16]>, new: Option<&[u16]>) {
+    let place = host.customs.kept.get(&node).and_then(|custom| custom.definition);
+    let Some(known) = place.and_then(|place| definition(host, place)) else { return };
+    if known.observed.iter().any(|observed| observed.as_slice() == local) {
+        let given = vec![Given::Text(Some(local.to_vec())), Given::Text(old.map(|old| old.to_vec())), Given::Text(new.map(|new| new.to_vec())), Given::Text(namespace.url())];
+        call_later(host, node, Callback::AttributeChanged, given);
+    }
+}
+
+/// Begins to take the reactions of an operation: how many were under way, for `end`.
+pub fn begin(host: &mut Window) -> usize {
+    let under_way = host.customs.stack.len();
+    if host.customs.active {
+        host.customs.stack.push(Vec::new());
+    }
+    under_way
+}
+
+/// The elements with reactions of the operation that began when so many were under way: it is done.
+pub fn end(host: &mut Window, under_way: usize) -> Vec<NodeId> {
+    let elements = if host.customs.stack.len() > under_way { host.customs.stack.pop().unwrap_or(Vec::new()) } else { Vec::new() };
+    host.customs.stack.truncate(under_way);
+    elements
+}
+
+/// Notes what an operation did that custom elements hear of, before the scripts run that it put into the document.
+#[unconfined]
+pub fn note(agent: &mut Agent<Window>, effects: &[Effect]) -> Completion<()> {
+    if !agent.host.customs.active {
+        return Ok(());
+    }
+    for node in std::mem::replace(&mut agent.host.customs.arrived, Vec::new()) {
+        try_upgrade(&mut agent.host, node);
+    }
+    for effect in effects {
+        let is_custom = match effect {
+            Effect::Connected(node) | Effect::Removed { node, .. } | Effect::Moved { node, .. } | Effect::Adopted { node, .. } | Effect::AttributeChanged { element: node, .. } =>
+                agent.host.customs.state(*node) == State::Custom,
+            _ => continue,
+        };
+        match effect {
+            Effect::Connected(node) => if is_custom {
+                call_later(&mut agent.host, *node, Callback::Connected, Vec::new());
+            } else {
+                try_upgrade(&mut agent.host, *node);
+            },
+            Effect::Removed { node, old_ancestor, .. } if is_custom => {
+                if agent.host.nodes.dom.is_connected(*old_ancestor) == Ok(true) {
+                    call_later(&mut agent.host, *node, Callback::Disconnected, Vec::new());
+                }
+            }
+            Effect::Moved { node, .. } if is_custom => moved(&mut agent.host, *node),
+            Effect::Adopted { node, old_document } if is_custom => {
+                let old = if agent.host.nodes.dom.node(*old_document).is_ok() { object(agent, *old_document)? } else { Value::Null };
+                agent.roots.push(old);
+                let new = match agent.host.nodes.dom.node_document(*node) {
+                    Ok(document) => object(agent, document),
+                    Err(_) => Ok(Value::Null),
+                };
+                agent.roots.pop();
+                call_later(&mut agent.host, *node, Callback::Adopted, vec![Given::Object(old), Given::Object(new?)]);
+            }
+            Effect::AttributeChanged { element, local, namespace, old, new } if is_custom => {
+                attribute_changed(&mut agent.host, *element, local, namespace, old.as_deref(), new.as_deref());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A move within the document: an element without a callback for it hears that it was taken out and put in.
+fn moved(host: &mut Window, node: NodeId) {
+    if host.nodes.dom.is_connected(node) != Ok(true) {
+        return;
+    }
+    let place = host.customs.kept.get(&node).and_then(|custom| custom.definition);
+    let Some(known) = place.and_then(|place| definition(host, place)) else { return };
+    if known.callbacks.get(Callback::Moved as usize).map_or(false, |callback| callback.is_object()) {
+        call_later(host, node, Callback::Moved, Vec::new());
+    } else {
+        call_later(host, node, Callback::Disconnected, Vec::new());
+        call_later(host, node, Callback::Connected, Vec::new());
+    }
+}
+
+/// Runs the reactions of an operation's elements, now that it is done ("invoke custom element reactions"), or has a microtask run them if no script called
+/// the operation.
+#[unconfined]
+pub fn react(agent: &mut Agent<Window>, elements: Vec<NodeId>, later: bool, budget: u32) -> Completion<()> {
+    if elements.len() == 0 {
+        return Ok(());
+    }
+    if later {
+        let is_queued = agent.host.customs.backup.len() > 0;
+        agent.host.customs.backup.extend(elements);
+        return if is_queued { Ok(()) } else { queue_function(agent, CUSTOM_REACTIONS, &[]) };
+    }
+    for &node in &elements {
+        for _ in 0..MAX_REACTIONS {
+            let Some(reaction) = agent.host.customs.kept.get_mut(&node).and_then(|custom| custom.reactions.pop_front()) else { break };
+            agent.charge(1)?;
+            if agent.host.nodes.dom.node(node).is_err() {
+                continue;
+            }
+            match reaction {
+                Reaction::Upgrade(place) => try_it(agent, node, place, budget)?,
+                Reaction::Call(callback, given) => call(agent, node, callback, &given, budget)?,
+            }
+            checkpoint(agent, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs the reactions of an operation that ended so, one that threw among them, and ends as it did.
+#[unconfined]
+fn settled(agent: &mut Agent<Window>, acted: Completion<()>, elements: Vec<NodeId>, budget: u32) -> Completion<()> {
+    let base = agent.roots.len();
+    match acted {
+        Ok(()) => {}
+        Err(Abrupt::Throw(error)) => agent.roots.push(error),
+        limit => return limit,
+    }
+    let ran = react(agent, elements, false, budget);
+    agent.roots.truncate(base);
+    ran?;
+    acted
+}
+
+/// The microtask of the reactions of what no script did.
+#[unconfined]
+pub fn react_later(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let elements = std::mem::replace(&mut agent.host.customs.backup, Vec::new());
+    react(agent, elements, false, budget)
+}
+
+/// Has the operation that is about to be settled run its reactions in a microtask: a user's act, and no script's, made it.
+pub fn by_user(host: &mut Window) {
+    host.customs.later = true;
+}
+
+/// Whether the operation that is settled is one of `by_user`.
+pub fn take_later(host: &mut Window) -> bool {
+    std::mem::replace(&mut host.customs.later, false)
+}
+
+/// Calls an element's callback, and reports what it throws.
+#[unconfined]
+fn call(agent: &mut Agent<Window>, node: NodeId, callback: Callback, given: &[Given], budget: u32) -> Completion<()> {
+    let place = agent.host.customs.kept.get(&node).and_then(|custom| custom.definition);
+    let Some(known) = place.and_then(|place| definition(&agent.host, place)) else { return Ok(()) };
+    let Some(&function) = known.callbacks.get(callback as usize) else { return Ok(()) };
+    let base = agent.roots.len();
+    agent.roots.push(function);
+    for one in given {
+        if let Given::Object(value) = one {
+            agent.roots.push(*value);
+        }
+    }
+    let called = call_steps(agent, node, function, given, budget);
+    agent.roots.truncate(base);
+    called
+}
+
+#[unconfined]
+fn call_steps(agent: &mut Agent<Window>, node: NodeId, function: Value, given: &[Given], budget: u32) -> Completion<()> {
+    let this = object(agent, node)?;
+    agent.roots.push(this);
+    let mut arguments: Vec<Value> = Vec::new();
+    for one in given {
+        let value = match one {
+            Given::Text(Some(units)) => agent.string(units)?,
+            Given::Text(None) => Value::Null,
+            Given::Object(value) => *value,
+        };
+        agent.roots.push(value);
+        arguments.push(value);
+    }
+    match call_back(agent, function, function, this, &arguments, budget) {
+        Ok(_) => Ok(()),
+        Err(Abrupt::Throw(error)) => report_from(agent, function, error, budget),
+        Err(limit) => Err(limit),
+    }
+}
+
+// ---- Upgrades and constructors
+
+/// Upgrades an element, and reports what its constructor throws.
+#[unconfined]
+fn try_it(agent: &mut Agent<Window>, node: NodeId, place: Place, budget: u32) -> Completion<()> {
+    let Some(known) = definition(&agent.host, place) else { return Ok(()) };
+    let constructor = Value::Object(known.constructor);
+    match upgrade(agent, node, place, budget) {
+        Err(Abrupt::Throw(error)) => report_from(agent, constructor, error, budget),
+        other => other,
+    }
+}
+
+/// "Upgrade an element" (§4.13.5).
+#[unconfined]
+fn upgrade(agent: &mut Agent<Window>, node: NodeId, place: Place, budget: u32) -> Completion<()> {
+    if agent.host.customs.state(node) != State::Plain {
+        return Ok(());
+    }
+    let Some(known) = definition(&agent.host, place) else { return Ok(()) };
+    let constructor = Value::Object(known.constructor);
+    let Some(custom) = keep(&mut agent.host, node) else { return Err(Abrupt::Defect) };
+    custom.state = State::Failed;
+    custom.definition = Some(place);
+    let attributes = done!(agent, agent.host.nodes.dom.element(node)).attributes.clone();
+    // They go into its own queue, whose reactions run as soon as this one is done.
+    agent.host.customs.stack.push(Vec::new());
+    for attribute in &attributes {
+        attribute_changed(&mut agent.host, node, &attribute.local, &attribute.namespace, None, Some(&attribute.value));
+    }
+    if done!(agent, agent.host.nodes.dom.is_connected(node)) {
+        call_later(&mut agent.host, node, Callback::Connected, Vec::new());
+    }
+    agent.host.customs.stack.pop();
+    let base = agent.roots.len();
+    let own = object(agent, node)?;
+    agent.roots.push(own);
+    let depth = match definition_mut(&mut agent.host, place) {
+        Some(known) => {
+            known.building.push(Some(node));
+            known.building.len().saturating_sub(1)
+        }
+        None => return Err(Abrupt::Defect),
+    };
+    if let Some(custom) = agent.host.customs.kept.get_mut(&node) {
+        custom.state = State::Precustomized;
+    }
+    let made = construct(agent, constructor, budget);
+    if let Some(known) = definition_mut(&mut agent.host, place) {
+        known.building.truncate(depth);
+    }
+    let ended = match made {
+        Ok(made) => if made == own { Ok(()) } else { Err(agent.type_error(b"The custom element constructor returned another object than its element")) },
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    if let Some(custom) = agent.host.customs.kept.get_mut(&node) {
+        if ended.is_ok() {
+            custom.state = State::Custom;
+        } else {
+            custom.state = State::Failed;
+            custom.definition = None;
+            custom.reactions = VecDeque::new();
+        }
+    }
+    ended
+}
+
+/// Calls a custom element constructor with `new`, in its own realm.
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<Value> {
+    let before = agent.enter_realm(agent.object_realm(constructor).unwrap_or(agent.realm))?;
+    let made = agent.construct(constructor, &[], constructor, budget);
+    agent.enter_realm(before)?;
+    made
+}
+
+/// The object of an element that `createElement` made plain, whose names were found right, and with the `is` value it was given ("create an
+/// element", DOM §4.9, with the synchronous custom elements flag): that of its definition's constructor, if it has one.
+#[unconfined]
+pub fn created(agent: &mut Agent<Window>, node: NodeId, is: Option<Vec<u16>>, budget: u32) -> Completion<Value> {
+    if is.is_some() {
+        agent.host.customs.has_is = true;
+        if let Some(custom) = keep(&mut agent.host, node) {
+            custom.is = is;
+        }
+    }
+    if !agent.host.customs.active {
+        return object(agent, node);
+    }
+    let Some(place) = lookup(&agent.host, node) else { return object(agent, node) };
+    let Some(known) = definition(&agent.host, place) else { return Err(Abrupt::Defect) };
+    let constructor = Value::Object(known.constructor);
+    if known.local != known.name {
+        try_it(agent, node, place, budget)?;
+        return object(agent, node);
+    }
+    match construct_as(agent, constructor, node, budget) {
+        Ok(made) => {
+            done!(agent, agent.host.nodes.dom.release_whole(node));
+            agent.host.customs.kept.remove(&node);
+            Ok(made)
+        }
+        Err(Abrupt::Throw(error)) => {
+            report_from(agent, constructor, error, budget)?;
+            if let Some(custom) = keep(&mut agent.host, node) {
+                custom.state = State::Failed;
+            }
+            nodes::object_as(agent, node, I_HTML_UNKNOWN_ELEMENT)
+        }
+        Err(limit) => Err(limit),
+    }
+}
+
+/// The element that an autonomous element's constructor makes, if it is as one may be: bare, of the document and the name of `plain`.
+#[unconfined]
+fn construct_as(agent: &mut Agent<Window>, constructor: Value, plain: NodeId, budget: u32) -> Completion<Value> {
+    let made = construct(agent, constructor, budget)?;
+    let node = match crate::collections::platform(agent, made) {
+        Some((class, handle)) if Interfaces::inherits(class as usize, I_HTML_ELEMENT as usize) => handle as usize,
+        _ => return Err(agent.type_error(b"The custom element constructor made no HTMLElement")),
+    };
+    let wanted = done!(agent, agent.host.nodes.dom.element(plain)).local.clone();
+    let document = done!(agent, agent.host.nodes.dom.node_document(plain));
+    let found = done!(agent, agent.host.nodes.dom.node(node));
+    let wrong: Option<&'static [u8]> = match found.element() {
+        Some(element) => if element.attributes.len() > 0 {
+            Some(b"The custom element constructor gave its element attributes")
+        } else if found.children.len() > 0 {
+            Some(b"The custom element constructor gave its element children")
+        } else if found.parent.is_some() {
+            Some(b"The custom element constructor gave its element a parent")
+        } else if found.document != document {
+            Some(b"The custom element constructor made an element of another document")
+        } else if element.local != wanted {
+            Some(b"The custom element constructor made an element of another name")
+        } else {
+            None
+        },
+        None => return Err(Abrupt::Defect),
+    };
+    match wrong {
+        Some(why) => Err(exception::throw(agent, b"NotSupportedError", why)),
+        None => Ok(made),
+    }
+}
+
+/// The constructor of HTMLElement and of the interfaces that inherit from it ([HTMLConstructor], HTML §3.2.3), that of the one at `interface`.
+#[unconfined]
+pub fn html_constructor(agent: &mut Agent<Window>, interface: u8, new_target: Value, budget: u32) -> Completion<Value> {
+    let Value::Object(target) = new_target else { return Err(Abrupt::Defect) };
+    let index = if new_target == agent.host.page.interfaces.object(interface) { None } else { agent.host.page.registry.constructors.get(&target).copied() };
+    let Some(index) = index else { return Err(agent.type_error(b"Illegal constructor")) };
+    let place: Place = (agent.host.page.realm, index);
+    let Some(known) = definition(&agent.host, place) else { return Err(Abrupt::Defect) };
+    let is_autonomous = known.name == known.local;
+    let (local, is) = (known.local.clone(), if is_autonomous { None } else { Some(known.name.clone()) });
+    let wanted = if is_autonomous { I_HTML_ELEMENT } else { nodes::html_interface(&local) };
+    if wanted != interface {
+        return Err(agent.type_error(b"Illegal constructor"));
+    }
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() {
+        given
+    } else {
+        let realm = agent.function_realm(new_target)?;
+        match agent.host.local(realm) {
+            Some(local) => local.interfaces.prototype(interface),
+            None => agent.host.page.interfaces.prototype(interface),
+        }
+    };
+    let building = definition(&agent.host, place).and_then(|known| known.building.last().copied());
+    let Some(building) = building else {
+        let document = agent.host.page.document;
+        let node = done!(agent, agent.host.nodes.dom.create_element(document, Namespace::Html, None, local));
+        // No parser made it, so its script runs as soon as it can.
+        done!(agent, agent.host.nodes.dom.set_script_state(node, ScriptState::new()));
+        agent.host.customs.has_is = agent.host.customs.has_is || is.is_some();
+        if let Some(custom) = keep(&mut agent.host, node) {
+            custom.is = is;
+            custom.state = State::Custom;
+            custom.definition = Some(place);
+        }
+        return nodes::object_with(agent, node, Some(prototype));
+    };
+    let Some(node) = building else { return Err(agent.type_error(b"The custom element constructor made its element already")) };
+    let made = object(agent, node)?;
+    let Value::Object(o) = made else { return Err(Abrupt::Defect) };
+    agent.set_prototype_of(o, prototype, budget)?;
+    if let Some(last) = definition_mut(&mut agent.host, place).and_then(|known| known.building.last_mut()) {
+        *last = None;
+    }
+    Ok(made)
+}
+
+// ---- CustomElementRegistry
+
+/// A callback of a prototype object, undefined if it has none.
+#[unconfined]
+fn callback_of(agent: &mut Agent<Window>, prototype: Value, name: &[u8], budget: u32) -> Completion<Value> {
+    let value = member_value(agent, prototype, name, budget)?;
+    if value == Value::Undefined || is_callable(&agent.heap, value) { Ok(value) } else { Err(agent.type_error(b"A custom element's callback is no function")) }
+}
+
+/// A static member of a constructor that is a list of strings, if it is there.
+#[unconfined]
+fn strings_of(agent: &mut Agent<Window>, constructor: Value, name: &[u8], budget: u32) -> Completion<Vec<Vec<u16>>> {
+    let value = member_value(agent, constructor, name, budget)?;
+    if value == Value::Undefined {
+        return Ok(Vec::new());
+    }
+    if !value.is_object() {
+        return Err(agent.type_error(b"A custom element's list of names is no list"));
+    }
+    let values = agent.iterable_to_list(value, budget)?;
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(&values);
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    for &value in &values {
+        match text(agent, value, budget) {
+            Ok(units) => out.push(units),
+            Err(abrupt) => {
+                agent.roots.truncate(base);
+                return Err(abrupt);
+            }
+        }
+    }
+    agent.roots.truncate(base);
+    Ok(out)
+}
+
+/// What `define` reads of a constructor, which its getters may make throw: its callbacks, which are rooted, and the attributes it observes.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<([Value; 5], Vec<Vec<u16>>)> {
+    let prototype = member_value(agent, constructor, b"prototype", budget)?;
+    if !prototype.is_object() {
+        return Err(agent.type_error(b"The custom element constructor's prototype is no object"));
+    }
+    agent.roots.push(prototype);
+    let mut callbacks = [Value::Undefined; 5];
+    for (slot, name) in callbacks.iter_mut().zip(CALLBACKS) {
+        let callback = callback_of(agent, prototype, name, budget)?;
+        agent.roots.push(callback);
+        *slot = callback;
+    }
+    let hears = callbacks.get(Callback::AttributeChanged as usize).map_or(false, |callback| callback.is_object());
+    let observed = if !hears { Vec::new() } else { strings_of(agent, constructor, b"observedAttributes", budget)? };
+    // What it asks not to have, attachInternals and attachShadow, no element has yet.
+    strings_of(agent, constructor, b"disabledFeatures", budget)?;
+    if member_flag(agent, constructor, b"formAssociated", budget)? == Some(true) {
+        for name in FORM_CALLBACKS {
+            callback_of(agent, prototype, name, budget)?;
+        }
+    }
+    Ok((callbacks, observed))
+}
+
+/// `define(name, constructor, options)`.
+#[unconfined]
+fn define(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<()> {
+    let wanted = text(agent, argument(arguments, 0), budget)?;
+    let constructor = argument(arguments, 1);
+    if !is_callable(&agent.heap, constructor) {
+        return Err(agent.type_error(b"The custom element constructor is no function"));
+    }
+    let options = argument(arguments, 2);
+    if !options.is_nullish() && !options.is_object() {
+        return Err(agent.type_error(b"The options are not an object"));
+    }
+    let extends = match member_value(agent, options, b"extends", budget)? {
+        Value::Undefined => None,
+        given => Some(text(agent, given, budget)?),
+    };
+    let Value::Object(function) = constructor else { return Err(Abrupt::Defect) };
+    if !agent.is_constructor(constructor) {
+        return Err(agent.type_error(b"The custom element constructor is no constructor"));
+    }
+    if !is_valid_name(&wanted) {
+        return Err(exception::throw(agent, b"SyntaxError", b"The name is no valid custom element name"));
+    }
+    let registry = &agent.host.page.registry;
+    if registry.names.contains_key(&wanted) {
+        return Err(exception::throw(agent, b"NotSupportedError", b"The name is defined already"));
+    }
+    if registry.constructors.contains_key(&function) {
+        return Err(exception::throw(agent, b"NotSupportedError", b"The constructor is that of another custom element"));
+    }
+    let local = match extends {
+        None => wanted.clone(),
+        Some(extends) => {
+            if is_valid_name(&extends) || nodes::html_interface(&extends) == I_HTML_UNKNOWN_ELEMENT {
+                return Err(exception::throw(agent, b"NotSupportedError", b"A custom element may extend none but HTML's own elements"));
+            }
+            extends
+        }
+    };
+    if agent.host.page.registry.defining {
+        return Err(exception::throw(agent, b"NotSupportedError", b"Another custom element is being defined"));
+    }
+    let realm = agent.host.page.realm;
+    agent.host.page.registry.defining = true;
+    let base = agent.roots.len();
+    agent.roots.push(constructor);
+    let read = read(agent, constructor, budget);
+    // What was read may have run script, which left this window entered again.
+    agent.host.page.registry.defining = false;
+    agent.roots.truncate(base);
+    let (callbacks, observed) = read?;
+    let is_builtin = local != wanted;
+    let index = agent.host.page.registry.definitions.len();
+    agent.host.page.registry.definitions.push(Definition { name: wanted.clone(), local: local.clone(), constructor: function, callbacks, observed, building: Vec::new() });
+    agent.host.page.registry.names.insert(wanted.clone(), index);
+    agent.host.page.registry.constructors.insert(function, index);
+    if !agent.host.customs.active {
+        agent.host.customs.active = true;
+        agent.host.customs.stack.push(Vec::new());
+    }
+    // The elements of the document that were waiting for it, in tree order.
+    let elements = done!(agent, agent.host.nodes.dom.descendant_elements(agent.host.page.document));
+    agent.charge(elements.len() as u64)?;
+    for node in elements {
+        let is_one = agent.host.nodes.dom.element(node).map_or(false, |element| element.namespace.is_html() && element.local == local)
+            && (!is_builtin || agent.host.customs.kept.get(&node).map_or(false, |custom| custom.is.as_deref() == Some(wanted.as_slice())));
+        if is_one {
+            enqueue(&mut agent.host, node, Reaction::Upgrade((realm, index)));
+        }
+    }
+    let waiting = match agent.host.page.registry.waiting.iter().position(|entry| entry.0 == wanted) {
+        Some(at) => agent.host.page.registry.waiting.remove(at).1,
+        None => return Ok(()),
+    };
+    agent.roots.push(waiting);
+    let resolved = agent.resolve_promise(waiting, constructor, budget);
+    agent.roots.pop();
+    resolved
+}
+
+/// `whenDefined(name)`.
+#[unconfined]
+fn when_defined(agent: &mut Agent<Window>, wanted: Vec<u16>, budget: u32) -> Completion<Value> {
+    if !is_valid_name(&wanted) {
+        return Err(exception::throw(agent, b"SyntaxError", b"The name is no valid custom element name"));
+    }
+    let registry = &agent.host.page.registry;
+    if let Some(entry) = registry.waiting.iter().find(|entry| entry.0 == wanted) {
+        return Ok(entry.1);
+    }
+    let constructor = registry.names.get(&wanted).and_then(|&index| registry.definitions.get(index)).map(|known| known.constructor);
+    let promise = agent.new_promise()?;
+    match constructor {
+        Some(constructor) => {
+            agent.roots.push(promise);
+            let resolved = agent.resolve_promise(promise, Value::Object(constructor), budget);
+            agent.roots.pop();
+            resolved?;
+        }
+        None => agent.host.page.registry.waiting.push((wanted, promise)),
+    }
+    Ok(promise)
+}
+
+/// The members of CustomElementRegistry, and the window's `customElements`; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    Ok(Some(match id {
+        WINDOW_CUSTOM_ELEMENTS => {
+            if agent.host.page.registry.object == Value::Undefined {
+                let made = Interfaces::own_object(agent, I_CUSTOM_ELEMENT_REGISTRY, 0)?;
+                agent.host.page.registry.object = made;
+            }
+            agent.host.page.registry.object
+        }
+        CUSTOM_ELEMENT_REGISTRY_DEFINE | CUSTOM_ELEMENT_REGISTRY_UPGRADE => {
+            let under_way = begin(&mut agent.host);
+            let acted = if id == CUSTOM_ELEMENT_REGISTRY_DEFINE { define(agent, arguments, budget) } else { upgrade_below(agent, first) };
+            let elements = end(&mut agent.host, under_way);
+            settled(agent, acted, elements, budget)?;
+            Value::Undefined
+        }
+        CUSTOM_ELEMENT_REGISTRY_GET => {
+            let wanted = text(agent, first, budget)?;
+            let registry = &agent.host.page.registry;
+            registry.names.get(&wanted).and_then(|&index| registry.definitions.get(index)).map_or(Value::Undefined, |known| Value::Object(known.constructor))
+        }
+        CUSTOM_ELEMENT_REGISTRY_GET_NAME => {
+            if !is_callable(&agent.heap, first) {
+                return Err(agent.type_error(b"The custom element constructor is no function"));
+            }
+            let Value::Object(function) = first else { return Err(Abrupt::Defect) };
+            let registry = &agent.host.page.registry;
+            let found = registry.constructors.get(&function).and_then(|&index| registry.definitions.get(index)).map(|known| known.name.clone());
+            crate::node_api::string_or_null(agent, found)?
+        }
+        CUSTOM_ELEMENT_REGISTRY_WHEN_DEFINED => {
+            let wanted = text(agent, first, budget)?;
+            when_defined(agent, wanted, budget)?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `upgrade(root)`.
+#[unconfined]
+fn upgrade_below(agent: &mut Agent<Window>, root: Value) -> Completion<()> {
+    let root = node_argument(agent, root)?;
+    let below = done!(agent, agent.host.nodes.dom.descendant_elements(root));
+    agent.charge(below.len() as u64)?;
+    try_upgrade(&mut agent.host, root);
+    for node in below {
+        try_upgrade(&mut agent.host, node);
+    }
+    Ok(())
+}
