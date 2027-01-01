@@ -258,7 +258,7 @@ ends the run with status 4.
 
 | Request payload | The launcher |
 |---|---|
-| `{"op":"spawn","role":"worker"}`, `"network"` or `"codec"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them. For a worker it says which lines it has, `{"lines":N}`: those from descriptor 7 + 5 N of the supervisor's on. With four workers it refuses another. A worker that has ended keeps its set until it is terminated, and the supervisor ends the session if the launcher names a set that there is not, or that another worker has |
+| `{"op":"spawn","role":"worker","page":N}`, the same for `"codec"`, or `{"op":"spawn","role":"network"}` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them. For a worker it says which lines it has, `{"lines":N}`: those from descriptor 7 + 5 N of the supervisor's on. With four workers it refuses another. A worker that has ended keeps its set until it is terminated, and the supervisor ends the session if the launcher names a set that there is not, or that another worker has |
 | `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends (a writer of `.in`, which kept the child's reads waiting, and a reader of `.out`) and removes their names |
 | `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it, and says why it ended: `{"ended":"memory"}` if the launcher had ended it for the session's memory (below), else `{"ended":"other"}` |
 
@@ -268,7 +268,7 @@ or `{"ok":false,"error":{...}}`, with the request's id and generation.
 #### The session's memory
 
 Section 11 gives a session 512 MiB for all its processes. The launcher adds up what they have resident (`/proc/PID/statm`, its own
-included) and ends the page, its worker and its codec helper, once that is over 480 MiB. The supervisor hears of it when it has the
+included) and once that is over 480 MiB ends a page, its worker and its codec helper: of the pages that were opened the one that has the most, and then the next, until the rest is within; the session's own page only where there is no other. The supervisor hears of it when it has the
 generation ended, and answers `RESOURCE_LIMIT`; the console has the same words. A process that ends in any other way is
 `PROCESS_CRASH`, one that is refused memory too: Rattle's runtime ends it with SIGTRAP and without a word, as it does one whose stack
 is used up, so that nothing tells the two apart. A session
