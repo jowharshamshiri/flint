@@ -12,21 +12,24 @@
 //   4  the supervisor's control requests, which the launcher reads
 //   5  the launcher's private folder, a detached tmpfs that no path reaches
 //   6  the packaged CA bundle, resources/ca-bundle.pem, read-only
-//   7  the page worker's requests to the network helper, which the supervisor reads and passes on
-//   8  the network helper's answers to the page worker, which the supervisor writes
-//   9  the page worker's jobs for the codec helper, which the supervisor reads and passes on
-//   10 the codec helper's answers to the page worker, which the supervisor writes
+//   7 to 26  the lines of up to four page workers, five for each:
+//     +0 the worker's requests to the network helper, which the supervisor reads and passes on
+//     +1 the network helper's answers to the worker, which the supervisor writes
+//     +2 the worker's jobs for the codec helper, which the supervisor reads and passes on
+//     +3 the codec helper's answers to the worker, which the supervisor writes
+//     +4 the worker's pictures for a host that shows its page, which the supervisor reads
+//   27, 28 with --view, the host's stream and the one to it
 //
 // The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
 // launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
 // program, flint_worker, flint_network or flint_codec beside it, as an isolated child with the .in FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
-// it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of 7 to 10,
-// as its descriptors 3 to 6: there is one worker at a time, and each finds them empty. They are pipes and not FIFOs since
-// the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. The supervisor asks the launcher to
+// it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of five
+// lines that no other has, as its descriptors 3 to 7, the last with --view alone: the answer to its spawn says which, and it finds them
+// empty. They are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
 //
-// Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's seven), and a seccomp filter. A worker
+// Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's seven, or eight with --view), and a seccomp filter. A worker
 // also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The network
 // helper has the same but for the network, which is the host's, and its read-only root holds only the host's
 // resolver files in /etc; its filter allows Internet sockets but no bind, listen or accept. The codec helper has a
@@ -83,7 +86,9 @@ enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 
 // A control frame is short; anything longer is a broken supervisor.
 #define MAX_CONTROL_FRAME 512
-#define MAX_CHILDREN 8
+// Four page workers, each with a codec helper, and the network helper.
+#define MAX_PAGES 4
+#define MAX_CHILDREN (2 * MAX_PAGES + 1)
 
 // The memory that the session's processes may have in use together (docs/specification.md §11: 512 MiB), less what they may take
 // between two looks at it and what no look sees, such as pipes and page tables (docs/interfaces.md says how that was measured).
@@ -587,6 +592,7 @@ struct child {
   int keep_in;   // the launcher's writer of w<generation>.in, until the supervisor has attached
   int keep_out;  // the launcher's reader of w<generation>.out, until then
   bool named;    // whether the FIFOs still have names
+  int lines;     // a worker's: which of the lines it has
 };
 
 static struct child children[MAX_CHILDREN];
@@ -597,21 +603,22 @@ static int codec_program = -1;
 static int devnull = -1;
 static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
-// The worker's lines to the helpers: the read and the write end of each pipe, its requests to the network helper, their
-// answers, its jobs for the codec helper and theirs. The launcher keeps the worker's ends for the next worker.
-static int lines[5][2];
-// How many of them there are: the fifth is for the worker's pictures, if flint was started with a view.
-static int line_count = 4;
+// The lines of each page's worker: the read and the write end of each pipe, its requests to the network helper, their answers, its jobs for the
+// codec helper, theirs, and its pictures. The launcher keeps the workers' ends for the workers to come.
+enum { LINES = 5 };
+static int lines[MAX_PAGES][LINES][2];
+// Whether flint was started with a view: without one no worker gets the line for pictures.
+static bool views = false;
 
-// Empties the lines of what an ended worker left in them. That is a page's, so nothing of it stays for the children to come, which start as
-// copies of the launcher. (splice to /dev/null would not do: it takes from a pipe that it can be read without waiting, as the worker does.)
-static bool drain_lines(void) {
+// Empties the lines `page` of what an ended worker left in them. That is a page's, so nothing of it stays for the children to come, which start
+// as copies of the launcher. (splice to /dev/null would not do: it takes from a pipe that it can be read without waiting, as the worker does.)
+static bool drain_lines(int page) {
   char rest[65536];
   bool drained = true;
   int error = 0;
-  for (int i = 0; i < line_count && drained; i++) {
+  for (int i = 0; i < LINES && drained; i++) {
     ssize_t got;
-    while ((got = read(lines[i][0], rest, sizeof rest)) != 0) {
+    while ((got = read(lines[page][i][0], rest, sizeof rest)) != 0) {
       if (got < 0 && errno == EINTR) continue;
       if (got < 0 && errno == EAGAIN) break;
       if (got < 0) {
@@ -673,11 +680,15 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     if (!children[i].used) slot = &children[i];
   }
   if (slot == NULL) return "too many children";
+  int page = 0;
   if (role == WORKER) {
+    bool taken[MAX_PAGES] = {false};
     for (int i = 0; i < MAX_CHILDREN; i++) {
-      if (children[i].pid != 0 && children[i].role == WORKER) return "there is a worker already";
+      if (children[i].used && children[i].role == WORKER) taken[children[i].lines] = true;
     }
-    if (!drain_lines()) return "emptying the worker's lines";
+    while (page < MAX_PAGES && taken[page]) page++;
+    if (page == MAX_PAGES) return "every page's lines are taken";
+    if (!drain_lines(page)) return "emptying the worker's lines";
   }
   char in[32], out[32];
   fifo_name(in, sizeof in, generation, "in");
@@ -687,7 +698,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     unlinkat(folder, in, 0);
     return "making the worker's output FIFO";
   }
-  *slot = (struct child){.pid = 0, .used = true, .role = role, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true};
+  *slot = (struct child){.pid = 0, .used = true, .role = role, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true, .lines = page};
   // Readers first, so that the writers' opens do not wait: the child's standard input is a reader of .in. Until the
   // supervisor has opened its own end, the launcher holds a writer of .in, so that the child's first read waits for
   // the supervisor rather than finding no writer and the end of its input; and a reader of .out, so that the child's
@@ -702,13 +713,13 @@ static const char *spawn_child(uint64_t generation, enum role role) {
   } else if (fcntl(child_in, F_SETFL, 0) != 0) {
     failure = "making the worker's input blocking";
   } else {
-    // The eighth is there if the fifth line is.
-    int fds[8] = {child_in, child_out, devnull, lines[0][1], lines[1][0], lines[2][1], lines[3][0], lines[4][1]};
+    int(*own)[2] = lines[page];
+    int fds[3 + LINES] = {child_in, child_out, devnull, own[0][1], own[1][0], own[2][1], own[3][0], own[4][1]};
     static char worker_name[] = "flint_worker", network_name[] = "flint_network", codec_name[] = "flint_codec",
                 fonts_inside[] = "/fonts";
     char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
          *codec_argv[] = {codec_name, fonts_inside, NULL};
-    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 3 + line_count, worker_argv)
+    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 3 + LINES - !views, worker_argv)
                 : role == NETWORK ? start(role, network_program, fds, 3, network_argv)
                                   : start(role, codec_program, fds, 3, codec_argv);
     if (pid < 0) {
@@ -860,7 +871,9 @@ static enum served serve_control(int from) {
   switch (c.op) {
     case SPAWN: {
       const char *failure = spawn_child(c.generation, c.role);
-      replied = reply(&c, "{}", failure, failure == NULL ? 0 : errno);
+      char result[24] = "{}";
+      if (failure == NULL && c.role == WORKER) snprintf(result, sizeof result, "{\"lines\":%d}", find(c.generation)->lines);
+      replied = reply(&c, result, failure, failure == NULL ? 0 : errno);
       break;
     }
     case ATTACHED:
@@ -1035,7 +1048,7 @@ int main(int argc, char **argv) {
   require_stack();
   // With a view, descriptors 3 and 4 are the host's streams, which the supervisor gets and no other process. No write to a host that does not
   // read waits. All above are the launcher's own from here on.
-  bool views = argc == 5 && strcmp(argv[4], "--view") == 0;
+  views = argc == 5 && strcmp(argv[4], "--view") == 0;
   for (int i = 3; views && i < 5; i++) {
     int flags = fcntl(i, F_GETFL);
     if (flags < 0 || fcntl(i, F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(i, F_SETFD, FD_CLOEXEC) != 0) {
@@ -1044,7 +1057,6 @@ int main(int argc, char **argv) {
     }
   }
   if (syscall(SYS_close_range, views ? 5 : 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
-  if (views) line_count = 5;
   char own[PATH_MAX];
   own_folder(own, sizeof own);
   int supervisor_program = open_own(own, "flint_supervisor");
@@ -1088,12 +1100,21 @@ int main(int argc, char **argv) {
   }
   // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
   int bundle = open_own(own, "resources/ca-bundle.pem");
-  for (int i = 0; i < line_count; i++) {
-    if (pipe2(lines[i], O_CLOEXEC | O_NONBLOCK) != 0) startup_failed("making the worker's lines");
+  int fds[7 + MAX_PAGES * LINES + 2] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder, bundle};
+  int count = 7;
+  for (int page = 0; page < MAX_PAGES; page++) {
+    for (int i = 0; i < LINES; i++) {
+      if (pipe2(lines[page][i], O_CLOEXEC | O_NONBLOCK) != 0) startup_failed("making the workers' lines");
+      // The supervisor writes what answers the worker, and reads the others.
+      bool answers = i == 1 || i == 3;
+      fds[count++] = lines[page][i][answers];
+    }
   }
-  int fds[14] = {0,           1,           2,           to_supervisor[0], to_launcher[1], folder, bundle,
-                 lines[0][0], lines[1][1], lines[2][0], lines[3][1], 3, 4, lines[4][0]};
-  supervisor = start(SUPERVISOR, supervisor_program, fds, views ? 14 : 11, argv);
+  if (views) {
+    fds[count++] = 3;
+    fds[count++] = 4;
+  }
+  supervisor = start(SUPERVISOR, supervisor_program, fds, count, argv);
   if (supervisor < 0) sandbox_failed("starting the supervisor");
   close(supervisor_program);
   close(bundle);

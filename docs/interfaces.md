@@ -25,14 +25,11 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 4 | the supervisor's control requests (frames), which the launcher reads |
 | 5 | the launcher's private folder: a tmpfs reachable through no path, holding the children's FIFOs |
 | 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
-| 7, 8 | the page worker's requests to the network helper, which the supervisor reads, and their answers, which it writes |
-| 9, 10 | the page worker's jobs for the codec helper, and their answers, likewise |
-| 11, 12 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
-| 13 | with `--view`, the page worker's pictures and words for the host, which the supervisor reads |
+| 7 to 26 | the lines of four page workers, five for each: its requests to the network helper, which the supervisor reads, and their answers, which it writes; its jobs for the codec helper, and their answers, likewise; and its pictures and words for the host, which the supervisor reads |
+| 27, 28 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
 
 A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1 and `/dev/null` as 2. A worker also gets the
-other ends of 7 to 10 as its descriptors 3 to 6, and with `--view` that of 13 as its 7; there is one worker at a time, and the launcher empties these pipes before
-each. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
+other ends of five lines that no other has as its descriptors 3 to 7, the last with `--view` alone. The launcher chooses them, and empties them before. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
 Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
@@ -255,11 +252,11 @@ ends the run with status 4.
 
 | Request payload | The launcher |
 |---|---|
-| `{"op":"spawn","role":"worker"}`, `"network"` or `"codec"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them |
+| `{"op":"spawn","role":"worker"}`, `"network"` or `"codec"` | makes `w<generation>.in` and `.out` in the private folder and starts an isolated worker, the network helper or the codec helper on them. For a worker it says which lines it has, `{"lines":N}`: those from descriptor 7 + 5 N of the supervisor's on. With four workers it refuses another. A worker that has ended keeps its set until it is terminated, and the supervisor ends the session if the launcher names a set that there is not, or that another worker has |
 | `{"op":"attached"}` | after the supervisor has opened both FIFOs: closes its own ends (a writer of `.in`, which kept the child's reads waiting, and a reader of `.out`) and removes their names |
 | `{"op":"terminate"}` | kills the generation's child with SIGKILL and reaps it, and says why it ended: `{"ended":"memory"}` if the launcher had ended it for the session's memory (below), else `{"ended":"other"}` |
 
-Each reply, on descriptor 3, is `{"ok":true,"streamed":false,"result":{}}`, for `terminate` with what it says in `result`,
+Each reply, on descriptor 3, is `{"ok":true,"streamed":false,"result":{}}`, for `terminate` and for a worker's `spawn` with what it says in `result`,
 or `{"ok":false,"error":{...}}`, with the request's id and generation.
 
 #### The session's memory

@@ -2,6 +2,7 @@
 //! ipc-v1.json). The launcher starts and ends them; the supervisor talks to each over its two FIFOs and checks
 //! every frame that it reads with `flint_wire::ipc::Channel` before acting on it.
 
+use crate::lines::{Lent, Lines};
 use crate::os::{self, Fd, Read, Written};
 use std::vec::Vec;
 use flint_wire::frame::Frames;
@@ -22,6 +23,15 @@ pub enum Broken {
     Timeout,
     /// The launcher refused the request.
     Refused,
+    /// The launcher said of a worker that it has lines that there are none of, or that another worker has.
+    Lines,
+}
+
+impl Broken {
+    /// Whether the supervisor cannot go on.
+    pub fn is_fatal(self) -> bool {
+        matches!(self, Broken::Refused | Broken::Lines)
+    }
 }
 
 impl Broken {
@@ -31,6 +41,7 @@ impl Broken {
             Broken::Ended => b"the child's channel ended",
             Broken::Timeout => b"the child did not answer before the command's deadline",
             Broken::Refused => b"the launcher could not start the child",
+            Broken::Lines => b"the launcher gave the page worker lines that it may not have",
         }
     }
 }
@@ -56,11 +67,17 @@ fn ended_of(frame: &Frame) -> Option<Ended> {
     }
 }
 
+/// Which lines a worker was lent, by the launcher's answer to its spawn.
+fn named_lines(frame: &Frame) -> Option<u64> {
+    frame.member("result")?.get("lines")?.as_u64()
+}
+
 /// The launcher's control channel.
 #[derive(Drop)]
 pub struct Launcher {
     next_id: u64,
     frames: Frames,
+    lent: Lent,
 }
 
 /// Reads frames from `fd` until there is one, or the deadline passes.
@@ -93,7 +110,7 @@ fn next_frame(fd: u32, frames: &mut Frames, deadline: u64) -> Result<Frame, Brok
 
 impl Launcher {
     pub fn new() -> Launcher {
-        Launcher { next_id: 1, frames: Frames::new() }
+        Launcher { next_id: 1, frames: Frames::new(), lent: Lent::new() }
     }
 
     /// Sends a control request for `generation` and waits for its reply.
@@ -143,7 +160,7 @@ impl Port {
         Some(Port { input, output, frames: Frames::new(), queue: Vec::new(), sent: 0, lent: false })
     }
 
-    /// One of the worker's lines, which the launcher made: it is empty for each worker.
+    /// One of a worker's lines, which the launcher made: it is empty for each worker.
     fn lent(reads: u32, writes: u32) -> Port {
         Port { input: Fd { number: writes }, output: Fd { number: reads }, frames: Frames::new(), queue: Vec::new(), sent: 0, lent: true }
     }
@@ -235,6 +252,8 @@ pub struct Child {
     pub channel: Channel,
     /// A page worker's lines to the network helper and to the codec helper.
     pub lines: Option<(PageLine, PageLine)>,
+    /// What the launcher lent a page worker, for these and for its pictures.
+    pub lent: Option<Lines>,
 }
 
 fn fifo_name(generation: u64, end: &[u8]) -> Vec<u8> {
@@ -253,23 +272,30 @@ pub const CODEC_GENERATION: u64 = u64::MAX - 1;
 /// network and codec helpers serve every generation, and their channels' frames carry generation 0.
 #[unconfined]
 pub fn spawn(launcher: &mut Launcher, generation: u64, role: Role) -> Result<Child, Broken> {
-    launcher.control(generation, Control::Spawn(role))?;
-    // On a failure the launcher still holds the generation: end it.
-    let Some(port) = Port::open(generation) else {
-        let _ = launcher.control(generation, Control::Terminate);
-        return Err(Broken::Ended);
-    };
-    let lines = if role == Role::Worker {
-        Some((
-            PageLine { port: Port::lent(os::PAGE_REQUESTS, os::PAGE_REPLIES), served: Served::new(Role::Network, generation) },
-            // The codec helper's frames have no generation: a page's client of it is the same as any other's.
-            PageLine { port: Port::lent(os::PAGE_JOBS, os::PAGE_JOB_REPLIES), served: Served::new(Role::Codec, 0) },
-        ))
+    let answer = launcher.control(generation, Control::Spawn(role))?;
+    let lent = if role == Role::Worker {
+        let Some(lent) = named_lines(&answer).and_then(|number| launcher.lent.lend(number)) else {
+            let _ = launcher.control(generation, Control::Terminate);
+            return Err(Broken::Lines);
+        };
+        Some(lent)
     } else {
         None
     };
+    // On a failure the launcher still holds the generation: end it.
+    let Some(port) = Port::open(generation) else {
+        if let (Ok(_), Some(lent)) = (launcher.control(generation, Control::Terminate), lent) {
+            launcher.lent.take_back(lent);
+        }
+        return Err(Broken::Ended);
+    };
+    let lines = lent.map(|lent| (
+        PageLine { port: Port::lent(lent.requests, lent.replies), served: Served::new(Role::Network, generation) },
+        // The codec helper's frames have no generation: a page's client of it is the same as any other's.
+        PageLine { port: Port::lent(lent.jobs, lent.job_replies), served: Served::new(Role::Codec, 0) },
+    ));
     let channel_generation = if role == Role::Worker { generation } else { 0 };
-    let child = Child { generation, port, channel: Channel::new(role, channel_generation), lines };
+    let child = Child { generation, port, channel: Channel::new(role, channel_generation), lines, lent };
     if let Err(broken) = launcher.control(generation, Control::Attached) {
         let _ = terminate(launcher, child);
         return Err(broken);
@@ -280,7 +306,7 @@ pub fn spawn(launcher: &mut Launcher, generation: u64, role: Role) -> Result<Chi
 /// Ends a child: the launcher kills and reaps it, and its FIFOs are closed. It says whether it had ended the child for its memory before.
 #[unconfined]
 pub fn terminate(launcher: &mut Launcher, child: Child) -> Result<Ended, Broken> {
-    let Child { generation, port, channel: _, lines } = child;
+    let Child { generation, port, channel: _, lines, lent } = child;
     port.close();
     if let Some((network, codec)) = lines {
         let PageLine { port: network, served: _ } = network;
@@ -289,6 +315,10 @@ pub fn terminate(launcher: &mut Launcher, child: Child) -> Result<Ended, Broken>
         codec.close();
     }
     let answer = launcher.control(generation, Control::Terminate)?;
+    // Its worker is dead and reaped.
+    if let Some(lent) = lent {
+        launcher.lent.take_back(lent);
+    }
     match ended_of(&answer) {
         Some(ended) => Ok(ended),
         None => Err(Broken::Violation(Violation::Malformed)),
