@@ -37,6 +37,8 @@ PAGES = {
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/never"):
+            time.sleep(8)
         body = PAGES.get(self.path, "").encode()
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -338,8 +340,41 @@ def asks(host):
     host.ask("evaluate", source="() => { setTimeout(() => { said = confirm('a') }) }", args=[])
     check(host.until(lambda: host.dialog), "one is open", None)
     began = time.monotonic()
-    check(value("() => said") is False and time.monotonic() - began < 10, "a command ends it before its own time ends", time.monotonic() - began)
+    said, took = value("() => said"), time.monotonic() - began
+    check(said is False and 8.5 < took < 9.7, "a command ends it a tenth of its own time before that ends", (said, took))
     check(host.until(lambda: host.dialog is None), "which the host is told", host.dialog)
+    # What the user does meanwhile is dropped, however much it is: the answer comes through.
+    ask_later = lambda: (setattr(host, "dialog", None), host.ask("evaluate", source="() => { setTimeout(() => { said = confirm('a') }) }", args=[]), check(host.until(lambda: host.dialog), "one is open again", None))
+    host.ask("evaluate", source="() => { d.onclick = null; window.moves = []; for (const type of ['pointermove', 'click', 'keydown']) document.addEventListener(type, e => moves.push([e.type, e.buttons])) }", args=[])
+    host.do({"type": "move", "x": 20, "y": 20}, {"type": "down", "x": 20, "y": 20, "button": "left"})
+    ask_later()
+    many = [{"type": "move", "x": n % 90, "y": 5} for n in range(256)]
+    sent = 0
+    while sent < 12 << 20:
+        host.do(*many)
+        sent += len(json.dumps(many))
+    host.do(*click(30, 30), *letter("a"))
+    answer(accept=True)
+    began = time.monotonic()
+    while (said := value("() => said")) is not True and time.monotonic() - began < 5:
+        time.sleep(0.02)
+    check(said is True and time.monotonic() - began < 5, "input while a dialog is open holds nothing up", (said, time.monotonic() - began))
+    seen = host.do({"type": "move", "x": 40, "y": 40})
+    host.until(lambda: host.seen >= seen, 1)
+    check(value("() => moves.filter(([type, buttons]) => type !== 'pointermove').length") == 0, "nor is it done after", None)
+    check(value("() => moves.at(-1)") == ["pointermove", 0], "and no button is held any more", None)
+    # A page that is left has its dialog dismissed before that, and its script goes on: what it says is in the console.
+    host.dialog = None
+    host.ask("evaluate", source="() => { setTimeout(() => console.log('asked', confirm('a'))) }", args=[])
+    check(host.until(lambda: host.dialog), "one is open as the page is left", None)
+    host.open("/next")
+    check(host.dialog is None and "asked false" in json.dumps(host.ask("console")["result"]), "a page that is left does not wait for its user", host.dialog)
+    # With all its requests under way a page can ask still.
+    host.ask("evaluate", source="() => { for (let i = 0; i < 20; i++) fetch('/never?' + i); setTimeout(() => { window.said = confirm('a') }, 50) }", args=[])
+    host.dialog = None
+    check(host.until(lambda: host.dialog, 5), "a page with all its requests open has its dialog", None)
+    answer(accept=True)
+    check(value("() => new Promise(done => setTimeout(() => done(said), 50))") is True, "and the answer", None)
     host.show()
     check(value("() => [alert('x'), confirm('x'), prompt('x', 'y')]") == [None, False, None], "a host without dialogs has none", host.dialog)
     check("nobody sees" in json.dumps(host.ask("console")["result"]), "which the console says", None)

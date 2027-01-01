@@ -206,8 +206,10 @@ rows.
 key to the picture that has it.
 
 A dialog of the page's script is a request on the page's line to the network, `{"dialog":{"kind","text","offered"}}`, which the supervisor
-answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it 300 ms before the time of a
-command ends.
+answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it a tenth of a command's time,
+and at least 300 ms, before that ends (half of a time under 600 ms), and as the document is left. It passes on no input meanwhile, so that the
+host's answer is never behind more than the worker takes. The request has room beside the 8 exchanges that a page may have open: a line
+takes 64.
 
 ## Internal protocol (§8.3)
 

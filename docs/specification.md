@@ -370,7 +370,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 
 **Input.** The events are those of the command `input`, and do what they do there. The host says which editing command a key is, since systems differ. Input for the generation of a document that is not there any more is dropped.
 
-**Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open shortly before a command's time ends is dismissed, and so is one that the host leaves. The text is the page's, and the host has to say whose it is: the message has the origin.
+**Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open when nine tenths of a command's time are over is dismissed, so that the page can do what the command asks; so is one that the host leaves, and one of a page that is left. Input while a dialog is open is dropped, and no key or button is held after it. The text is the page's, and the host has to say whose it is: the message has the origin.
 
 **What a person types** is in no line of the protocol, no diagnostic and no error that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does, and a program can read it there by the commands that read a page.
 
