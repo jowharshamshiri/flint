@@ -20,9 +20,9 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Supported | Not supported |
 |---|---|
 | ECMAScript 2026: classes, modules with import maps, async functions, generators, regular expressions, BigInt, typed arrays, Proxy | SharedArrayBuffer and Atomics, WeakRef and FinalizationRegistry, Intl beyond neutral defaults, WebAssembly |
-| DOM, events, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme, `IntersectionObserver` with a root, a root margin and thresholds | Workers of every kind, custom rendering APIs |
+| DOM, events, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme, `IntersectionObserver` with a root, a root margin and thresholds, `ResizeObserver` | Workers of every kind, custom rendering APIs |
 | `performance`: `now`, `mark`, `measure`, `timing`, `getEntries` and its like, and `PerformanceObserver`, for marks, measures and the entry of the navigation | Entries of resources, paints, long tasks and input. What was before the response came, such as the connection: it is 0 |
-| `fetch`, XMLHttpRequest, FormData, Blob, URL, TextEncoder and TextDecoder | WebRTC, push, notifications |
+| `fetch`, XMLHttpRequest, FormData, Blob, URL, TextEncoder and TextDecoder. `AbortController` and `AbortSignal`, with `timeout` and `any`, for `fetch`, `Request` and listeners | Streams: the `body` of a request or a response. WebRTC, push, notifications |
 | `localStorage`, `sessionStorage`, `document.cookie`, history | IndexedDB |
 | `crypto.getRandomValues`, `crypto.randomUUID` | Web Crypto's other operations, passkeys |
 

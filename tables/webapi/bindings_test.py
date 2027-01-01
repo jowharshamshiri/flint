@@ -65,8 +65,9 @@ def main(argv):
     check(interfaces["Headers"]["length"] == 0 and interfaces["Request"]["length"] == 1,
           "constructors' lengths are their fewest required arguments")
     check("body" not in {x.get("name") for x in interfaces["Response"]["members"]}, "streams are left out")
-    events = [d for d in m["dictionaries"] if d["name"] == "AddEventListenerOptions"][0]
-    check({f["name"] for f in events["fields"]} == {"passive", "once"}, "a dictionary's left-out fields are gone")
+    request = [d for d in m["dictionaries"] if d["name"] == "RequestInit"][0]
+    given = {f["name"] for f in request["fields"]}
+    check("signal" in given and not {"priority", "duplex"} & given, "a dictionary's left-out fields are gone")
     check(any(e["name"] == "RequestMode" for e in m["enums"]), "the enums members reach are in the model")
 
     tiny = idl.parse("""

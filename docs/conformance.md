@@ -224,7 +224,6 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
 | `custom-elements` | the same | CustomElementRegistry and reactions |
-| `abort` | the same | AbortController, AbortSignal |
 | `xpath-xslt` | the same | XPath and XSLT |
 | `domparser-xmlserializer` | the same | DOMParser, XMLSerializer |
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
@@ -761,14 +760,14 @@ Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-sec
 `document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base),
 the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
 `timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `navigation-timing/`, `performance-timeline/`,
-`subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
+`resize-observer/`, `subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
 `referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,313 cases: 1,919 included (1,462 at `webapi`, 457 at `page`), 4,394 excluded; 176 included cases are partial.
+6,553 cases: 2,067 included (1,565 at `webapi`, 502 at `page`), 4,486 excluded; 177 included cases are partial.
 
 ### Properties that only a script names
 
@@ -944,6 +943,12 @@ page's scripts. It keeps 174 interfaces:
 - `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the members that reach
   other windows (`top`, `parent`, `frames`, `length`, `frameElement`, and `opener`, which is null), timers, animation frames, `queueMicrotask`,
   `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
+- `AbortController` and `AbortSignal` (DOM, Fetch): `abort`, `timeout`, `any`, `aborted`, `reason`, `throwIfAborted` and `onabort`; the `signal` of `fetch`, of a
+  `Request` and of `addEventListener`. A signal that is aborted ends the fetch and its connection, and rejects its promise or the reading of its body, one
+  that came whole and was not read among them. The timers of `AbortSignal.timeout` count among the page's 256.
+- `ResizeObserver` (Resize Observer), with `ResizeObserverEntry` and `ResizeObserverSize`: `observe` of the content box, the border box or the content box in
+  pixels of the device, which are those of CSS; `unobserve` and `disconnect`. Every line is horizontal, so the inline size is the width. An element of an `svg`
+  element is as large as the rectangle around what it shows.
 - `performance` (High Resolution Time, Performance Timeline, User Timing, Navigation Timing): `now`, `timeOrigin`, `mark`, `measure`, `clearMarks`,
   `clearMeasures`, `getEntries`, `getEntriesByType`, `getEntriesByName`, `timing`, `navigation` and `toJSON`, and `PerformanceObserver` for the types of entry
   that Flint has: `mark`, `measure` and `navigation`. An observer of another type is told of nothing, which the console says. The time origin is when the
@@ -978,7 +983,7 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `AbortSignal`, `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, custom elements, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
 `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
@@ -997,7 +1002,6 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `encodings` | F03: encoding UTF-8 only | Decoding, encoding or sniffing an encoding other than UTF-8 |
 | `cross-origin-documents` | §2 Excluded; F14 | Embedding or opening a document of another origin (cross-origin fetches stay in, under F14) |
 | `streams` | F07: Headers/Request/Response, Fetch | ReadableStream, WritableStream, TransformStream, and bodies read or sent as streams |
-| `abort` | F04, F07: APIs outside profile absent | AbortController, AbortSignal |
 | `file-reading` | F07: Blob | File's constructor, FileReader, FileReaderSync, FileList |
 | `web-crypto-subtle` | F07: crypto.getRandomValues and randomUUID | SubtleCrypto and CryptoKey |
 | `csp-outside-profile` | F08's list of directives | Directives F08 does not name, and CSP reports over the network |
@@ -1042,12 +1046,17 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `url-credentials` | §12 S02: no URL userinfo | A fetch from a URL with a user name and a password |
 | `selectors-outside-profile` | F09's list of selectors | Cases that ask `:lang()` alone what a `meta` element's Content-Language is |
 | `printing` | §2 Excluded | Print reftests |
-| `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: two cases, and three subtests of a third |
-| `layout-observers` | F07: APIs outside profile absent; IntersectionObserver with its root, root margin and thresholds | ResizeObserver, and of IntersectionObserver `scrollMargin`, `trackVisibility`, `delay` and `isVisible`: the cases of `v2/`, those of scroll margins, and seven subtests of `idlharness.window.html` |
-| `recorded-choice` | §3 D09 | Five cases of `/intersection-observer/` that expect what the standards leave to the user agent, where Flint chose another: below |
+| `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: five cases, and three subtests of a sixth; multiple columns: one case |
+| `layout-observers` | F07: APIs outside profile absent; IntersectionObserver with its root, root margin and thresholds | Of IntersectionObserver, `scrollMargin`, `trackVisibility`, `delay` and `isVisible`: the cases of `v2/`, those of scroll margins, and seven subtests of `idlharness.window.html` |
+| `recorded-choice` | §3 D09 | Five cases of `/intersection-observer/` that expect what the standards leave to the user agent, where Flint chose another: below. `scrollbars.html` of `/resize-observer/`, which expects scrollbars to take room: Flint draws none (CSS Overflow 3 leaves it to the user agent) |
+| `page-cache` | §4: Worker owns transient DOM/realm | `/performance-timeline/not-restored-reasons/`: documents kept whole to be shown again |
 | `svg-outside-profile` | F11: SVG basic shapes | Three cases of `/intersection-observer/`: an `image` element within an `svg` element, and a shape's place in `vh` |
 | `image-decode` | F04, F07: APIs outside profile absent | `HTMLImageElement.decode()` |
 | `canvas-outside-profile` | F11's Canvas 2D | `toBlob` and `toDataURL` of a canvas |
+
+Of Resize Observer, Flint has one behaviour that the text does not give, as a frozen case and the browsers have it: `observe` of an element that the
+observer has already, for the same box, changes nothing. The text observes it anew, so that the observer is told of it again; `notify.html` expects no error of
+a loop where a callback does so.
 
 Of Intersection Observer, Flint has two behaviours that the text does not give, as the frozen cases and the browsers have them:
 
@@ -1177,6 +1186,9 @@ parser-inserted", would let a parser-inserted script past `strict-dynamic`. Flin
 fetched, and counts a hash only if the module was checked against it. `script-src-strict_dynamic_modulepreload_parser_inserted_module.html`
 and `script-src-strict_dynamic_modulepreload_integrity_mismatch.html` of `/content-security-policy/script-src/` expect this.
 
+`either-outcome` leaves out `/xhr/abort-after-stop.window.html` too, which expects an `abort` event of a request that `window.stop()` ends. HTML has the
+fetch canceled, "discarding any tasks queued" for it, and does not say what its request is told; Flint fires `error`.
+
 `either-outcome` also leaves out `/fetch/http-cache/partial.any.html` and `post-patch.any.html`: RFC 9111 lets a cache store a
 partial response (§3.3) or the content that answers a POST (§9.3.3 of RFC 9110) and asks none to. It leaves out
 `history_pushstate_too_many_calls.optional.html` and `history_replacestate_too_many_calls.optional.html` too, which want a limit on how
@@ -1194,7 +1206,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 538 included, all at `page`, and 942 excluded; 64 included cases are partial.
+1,480 cases: 550 included, all at `page`, and 930 excluded; 64 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1205,7 +1217,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `not-automated` | §14: suite-native harnesses | Manual tests | 63 |
 | `tentative` | §3 D09 | Cases that WPT marks tentative | 238 |
 | `xml-documents` | §2: UTF-8 HTML | XHTML | 4 |
-| `forms-outside-profile` | F12's lists of controls and input types; "excluding local file upload" | An `input` of the type `date`, `month`, `week`, `time`, `datetime-local`, `range`, `color`, `image` or `file`; `meter`, `progress`, `output` and `datalist`; the `switch` attribute. By subtest, the same types and elements where a case goes through all of them, and a `datalist` ancestor | 102 |
+| `forms-outside-profile` | F12's lists of controls and input types; "excluding local file upload" | An `input` of the type `date`, `month`, `week`, `time`, `datetime-local`, `range`, `color`, `image` or `file`; `meter`, `progress`, `output` and `datalist`; the `switch` attribute. By subtest, the same types and elements where a case goes through all of them, and a `datalist` ancestor | 110 |
 | `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
 | `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
 | `input-events-outside-profile` | F12's list of events | Touch and pen, with `touch-action`, a second mouse; `textInput`, composition and drag events | 124 |
@@ -1223,12 +1235,10 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
 | `file-reading` | F07: Blob | Cases whose set-up makes a `File` | 4 |
 | `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; `:active` of what a key or a label presses, in two cases; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too; `textarea::placeholder`, by which three cases color a hint. That a text area's hint keeps its lines, `tests/page/forms_test.py` asks | 14 |
-| `abort` | §14: dependencies requiring an excluded feature | `focus-dynamic-type-change-on-blur.html`, which waits by the `get_signal` of testharness.js, an AbortController. What it asks of focus, `tests/page/forms_test.py` asks too | 20 |
 | `encodings` | F03: encoding UTF-8 only | Pages in EUC-JP and windows-1252; the subtest of `accept-charset="iso-8859-1"` | 2 |
 | `embedded-objects` | F14's frames | The focus of a document in an `object`; `submission-checks.window.html`, whose forms go to a `frame` element | 2 |
 | `image-maps` | §9: the profile is finite, and names no image map | `autofocus-area.html`, and two cases of the pointer over areas | 3 |
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
-| `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests, two submissions and `email-value-idn.html`, and by subtest: below | 5 |
 | `over-budget` | §11: 100,000 live DOM nodes | `options-length-too-large.html`, whose select has 100,000 options; the page ends with RESOURCE_LIMIT | 1 |
