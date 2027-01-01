@@ -244,8 +244,8 @@ def commands(flint, origin):
     check(heard == {"value": "whole,around,whole"}, "each click is heard where it was", heard)
     points = flint.ask("evaluate", source="() => { const h = document.querySelector('#whole'), r = h.shadowRoot, n = e => e && (e.id || e.localName), all = (of, y) => of.elementsFromPoint(650, y).map(n).join(); "
                        "return [n(document.elementFromPoint(650, 20)), n(r.elementFromPoint(650, 20)), n(document.elementFromPoint(650, 80)), n(r.elementFromPoint(650, 80)), all(document, 20), all(r, 20), "
-                       "r.elementFromPoint(-1, 1), document.createElement('div').attachShadow({ mode: 'open' }).elementFromPoint(650, 20)]; }")
-    check(points == {"value": ["light", "light", "whole", "rest", "light,whole,open,body,html", "light,around,whole,open,body,html", None, None]}, "a shadow root says what is at a point as its tree sees it", points)
+                       "r.elementFromPoint(-1, 1), (() => { r.innerHTML = '<slot id=own>its own</slot>'; h.textContent = ''; const seen = [n(document.elementFromPoint(605, 5)), n(r.elementFromPoint(605, 5))]; r.innerHTML = '<slot></slot>'; h.textContent = 'text'; seen.push(n(r.elementFromPoint(605, 5))); return seen.join(); })(), document.createElement('div').attachShadow({ mode: 'open' }).elementFromPoint(650, 20)]; }")
+    check(points == {"value": ["light", "light", "whole", "rest", "light,whole,open,body,html", "light,around,whole,open,body,html", None, "whole,own,whole", None]}, "a shadow root says what is at a point as its tree sees it", points)
 
     flint.ask("navigate", url=origin + "/many")
     check(flint.ask("queryAll", selector="i") == "RESOURCE_LIMIT", "queryAll of 1001 nodes is RESOURCE_LIMIT")
