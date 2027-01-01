@@ -755,9 +755,9 @@ written against them hold:
 ## WPT: the event loop, Web APIs, scripts and security
 
 Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-security-policy/`, `cookies/`, `cors/`,
-`encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/` and `origin/`, `html/semantics/scripting-1/`,
-`document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base),
-the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
+`encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/`, `origin/` and `sandboxing/`, `html/semantics/scripting-1/`,
+`document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base), the cases of `embedded-content/the-iframe-element/` whose name begins with `sandbox` or
+`iframe_sandbox`, the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
 `timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `navigation-timing/`, `performance-timeline/`,
 `resize-observer/`, `subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
@@ -766,7 +766,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,553 cases: 2,090 included (1,587 at `webapi`, 503 at `page`), 4,463 excluded; 171 included cases are partial.
+6,654 cases: 2,104 included (1,588 at `webapi`, 516 at `page`), 4,550 excluded; 171 included cases are partial.
 
 ### Properties that only a script names
 
@@ -975,11 +975,27 @@ page's scripts. It keeps 196 interfaces:
 An `iframe` shows a document of the page's own origin in a window of its own, whose realm is another of the page's agent: from an
 address, `srcdoc`, a `javascript:` or `blob:` URL, or empty. The page and its frames have one event loop and one session history.
 A document of another origin is blocked (F14), and so are those whose origin is opaque: a `data:` URL's, and one in a `sandbox`
-without `allow-same-origin`. It is not fetched, or not shown where a redirect leads to it; the frame has an empty document in its
-place, `contentDocument` is null, and the element's `load` event fires. Script sees of its window what
+without `allow-same-origin`, as the table below says. It is not fetched, or not shown where a redirect leads to it; the frame has
+an empty document in its place, `contentDocument` is null, and the element's `load` event fires. Script sees of its window what
 HTML §7.2.1 lets any origin see; the same holds for a frame that `document.domain` parts from the page. The same goes for a document that `frame-src`,
-`frame-ancestors` or `X-Frame-Options` keeps out. A `sandbox` without `allow-scripts` runs none. A page has at most 256 frames, 16
-deep. `object`, `embed` and `frame` show no document: an `object` without `data` shows its fallback content, the children in it.
+`frame-ancestors` or `X-Frame-Options` keeps out. A page has at most 256 frames, 16 deep. `object`, `embed` and `frame` show no document: an `object` without `data` shows its fallback content, the children in it.
+
+A frame's document has what the `sandbox` attribute of each frame around it allows (HTML §7.1.5). The attribute is read as the frame sets
+out, and a change of it counts for the next document. The console says what is refused.
+
+| Word | What it allows | Without it |
+|---|---|---|
+| `allow-same-origin` | The page's origin | flint has no origin of its own to give. A document from an address is not shown, nor is an empty one or a `srcdoc` whose scripts would run. An empty one or a `srcdoc` whose scripts do not run is shown, and the page sees it as one of its own origin |
+| `allow-scripts` | Scripts, `autofocus` and the refresh of a `meta` element | None of them |
+| `allow-forms` | The submission of forms | None, by a button or by script |
+| `allow-modals` | `alert`, `confirm` and `prompt`, and the question of `beforeunload` | They return as if dismissed, and nobody is asked |
+| `allow-top-navigation` | To send the page elsewhere: by its `location`, by a link or a form, or through the history | A `SecurityError` of `location`; the others do nothing |
+| `allow-top-navigation-by-user-activation` | The same for five seconds after the user pressed a key or a button in the document, in one in it, or in one of its origin around it | The same |
+
+A document in a sandbox sends the documents in it and around it elsewhere, but for the page's own, and none beside it. None in a sandbox sets
+`document.domain`. `allow-downloads`, `allow-pointer-lock`, `allow-orientation-lock`, `allow-presentation`, `allow-storage-access-by-user-activation` and
+`allow-top-navigation-to-custom-protocols` count for nothing: flint has none of what they allow. Nor do `allow-popups` and
+`allow-popups-to-escape-sandbox`, while a page opens no window.
 
 An `Integrity-Policy` header has the scripts and style sheets of a document refused that are asked for without integrity metadata
 (Subresource Integrity §3.10); the reports that it and its report-only form ask for are not sent.

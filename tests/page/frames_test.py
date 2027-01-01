@@ -455,12 +455,114 @@ def realms(page):
               ["frame", True, True], "what a callback of a frame's throws is of its realm, a revoked proxy's among it")
 
 
+def sandbox(page):
+    """What a frame's sandbox keeps from its document (HTML §7.1.5)."""
+    made = """window.made = async (words, text, then, around = document) => { const f = around.createElement('iframe'); if (words !== null) f.setAttribute('sandbox', words); f.srcdoc = text;
+        const loaded = new Promise(r => { f.onload = r; }); around.body.append(f); if (then) then(f); await loaded; return window.f = f; }; window.script = s => '<body><script>' + s + '<' + '/script>'"""
+
+    def console():
+        return [entry["message"] for entry in page.flint.ask("console")["entries"]]
+
+    def said(run, *parts):
+        before = len(console())
+        value = run()
+        new = console()[before:]
+        return value, [any(part in message for message in new) for part in parts]
+
+    def fresh():
+        page.go("/empty")
+        page.run("() => { " + made + "; window.secret = 1; window.reached = []; }")
+
+    reach = "script(\"parent.reached.push(origin, parent.secret)\")"
+    shown = "[f.contentDocument && f.contentDocument.URL, reached]"
+    fresh()
+    value, told = said(lambda: page.run("async () => { const f = await made('allow-scripts', " + reach + "); return " + shown + "; }"), "no allow-same-origin")
+    check(value == [None, []] and told == [True], "a srcdoc whose sandbox allows scripts and not the page's origin is not shown, and the console says it", (value, told))
+    page.same("""async () => { const f = document.createElement('iframe'); f.sandbox = 'allow-scripts'; document.body.append(f); const first = f.contentDocument, loaded = new Promise(r => { f.onload = r; });
+        f.src = 'about:blank?x'; await loaded; return [first, f.contentDocument]; }""", [None, None], "nor is its first empty document, nor another empty one")
+    page.same("""async () => { const f = document.createElement('iframe'); f.sandbox = 'allow-scripts'; document.body.append(f); f.src = 'javascript:parent.reached.push("url")'; await new Promise(r => setTimeout(r, 50));
+        return [f.contentDocument, reached]; }""", [None, []], "no javascript: URL runs there")
+    page.same("async () => { const f = await made('allow-scripts', '<iframe srcdoc=\"' + " + reach + ".replaceAll('\"', '&quot;').replace('parent.reached', 'top.reached') + '\"></iframe>'); return " + shown + "; }", [None, []],
+              "nor is a frame in it")
+    page.same("async () => { const f = await made('allow-scripts allow-same-origin', " + reach + "); return " + shown + "; }", ["about:srcdoc", [page.origin, 1]], "one that is allowed both goes on as the page's")
+    for words, then, now in [("", "f.removeAttribute('sandbox')", "taken away"), ("", "f.sandbox = 'allow-scripts'", "set to more"), ("allow-scripts", "f.sandbox = 'allow-scripts allow-same-origin'", "set to all")]:
+        page.same("async () => { reached.length = 0; const f = await made('" + words + "', " + reach + ", f => { " + then + "; }); return reached; }", [], f"a sandbox of '{words}' that is {now} after its frame set out holds for what comes")
+    page.same("""async () => { const f = await made('allow-same-origin', '<body>'); f.sandbox = 'allow-same-origin allow-scripts'; const s = f.contentDocument.createElement('script'); s.text = 'top.reached.push(1)'; f.contentDocument.body.append(s);
+        return reached; }""", [], "and what it is changed to gives the document that is there nothing")
+    page.same("""async () => { const f = await made('allow-same-origin allow-scripts', '<body>'); const inner = await made(null, script("top.reached.push('in')"), null, f.contentDocument), out = [...reached]; reached.length = 0;
+        const g = await made('allow-same-origin', '<body>'); await made(null, script("top.reached.push('in')"), null, g.contentDocument); return [out, reached]; }""", [["in"], []], "a frame in it has what is kept from it")
+
+    # Who is sent elsewhere.
+    both = "allow-scripts allow-same-origin"
+    for what, words, code in [
+        ("by its location", both, "try { top.location = '/inner?gone' } catch (e) { top.reached.push(e.name) }"),
+        ("by location.replace", both, "try { parent.location.replace('/inner?gone') } catch (e) { top.reached.push(e.name) }"),
+        ("by a timer that is the function itself", both, "setTimeout(top.location.assign.bind(top.location, '/inner?gone'))"),
+        ("by its location's hash", both, "try { top.location.hash = 'gone' } catch (e) { top.reached.push(e.name) }"),
+    ]:
+        fresh()
+        value, told = said(lambda: page.run("async code => { await made('" + words + "', script(code)); await new Promise(r => setTimeout(r, 60)); return [location.pathname + location.hash, reached]; }", code), "no allow-top-navigation")
+        check(value is not None and value[0] == "/empty" and value[1] in ([], ["SecurityError"]) and told == [True], f"a frame in a sandbox does not send the page elsewhere {what}", (value, told))
+    for target in ["_top", "_parent", "_blank"]:
+        for markup in [f"<a href='/inner?gone' target={target}>x</a>", f"<form action=/inner target={target}><button>x</button></form>"]:
+            fresh()
+            page.run("async text => { await made('allow-same-origin allow-forms', text); f.contentDocument.querySelector('a, button').click(); await new Promise(r => setTimeout(r, 60)); }", markup)
+            check(page.flint.ask("info")["url"] == page.origin + "/empty", f"nor does {markup}", page.flint.ask("info"))
+    fresh()
+    page.same("""async () => { const other = document.createElement('iframe'); other.name = 'beside'; document.body.append(other); await made('allow-same-origin', '<a href=/inner target=beside>x</a><a href=/inner target=within>y</a><iframe name=within></iframe>');
+        const [a, b] = f.contentDocument.querySelectorAll('a'); a.click(); b.click(); const within = f.contentDocument.querySelector('iframe'); await new Promise(r => { within.onload = r; }); await new Promise(r => setTimeout(r, 60));
+        return [other.contentWindow.location.href, within.contentWindow.location.pathname]; }""", ["about:blank", "/inner"], "it sends no frame beside it elsewhere, and does one in it")
+    page.same("""async () => { const outer = await made(null, '<body>'), d = outer.contentDocument, g = d.createElement('iframe'); g.sandbox = '""" + both + """'; g.srcdoc = script("parent.location = '/inner'"); const went = new Promise(r => { outer.onload = r; }); d.body.append(g);
+        await went; return outer.contentWindow.location.pathname; }""", "/inner", "a document around it that is not the page's own may be sent elsewhere, as the standard has it")
+    fresh()
+    page.run("async code => { made('" + both + " allow-top-navigation', script(code)); }", "top.location = '/inner?went'")
+    check(page.flint.ask("wait", selector="title", state="attached", timeoutMs=3000) is not None and wait_url(page, "/inner?went"), "allow-top-navigation lets it", page.flint.ask("info"))
+
+    for words, goes in [("", False), (" allow-top-navigation", True)]:
+        fresh()
+        value, told = said(lambda: page.run("async code => { history.pushState(1, '', '#second'); await made('" + both + words + "', script(code)); await new Promise(r => setTimeout(r, 80)); return location.hash; }", "history.back()"), "no allow-top-navigation")
+        check(value == ("" if goes else "#second") and told == [not goes], f"a frame of '{both + words}' takes the page {'' if goes else 'no '}step back", (value, told))
+    fresh()
+    value = page.run("async code => { await made('" + both + "', script(code)); await new Promise(r => setTimeout(r, 80)); return [f.contentWindow.location.hash, f.contentWindow.seen]; }",
+                     "onpopstate = () => { window.seen = location.hash + '.' }; onload = () => setTimeout(() => { location.hash = 'a'; location.hash = 'b'; setTimeout(() => history.back(), 10) })")
+    check(value == ["#a", "#a."], "and one goes back itself", value)
+
+    # What the user's deed allows.
+    fresh()
+    page.run("async () => { await made('allow-same-origin allow-top-navigation-by-user-activation', '<a id=l href=/inner?deed target=_top>x</a>'); f.contentDocument.getElementById('l').click(); await new Promise(r => setTimeout(r, 60)); }")
+    check(page.flint.ask("info")["url"] == page.origin + "/empty", "allow-top-navigation-by-user-activation does not let script alone", page.flint.ask("info"))
+    page.run("() => { f.contentDocument.getElementById('l').focus() }")
+    page.flint.ask("key", key="Enter")
+    check(wait_url(page, "/inner?deed"), "and does its user", page.flint.ask("info"))
+
+    # Forms and dialogs.
+    form = "<form action=/inner><button>x</button></form>"
+    fresh()
+    submits = "async words => { await made(words, '" + form + "'); const form = f.contentDocument.forms[0]; let heard = 0; form.onsubmit = () => { heard++; }; form.querySelector('button').click(); form.submit(); form.requestSubmit(); await new Promise(r => setTimeout(r, 100)); return [heard, f.contentWindow.location.href]; }"
+    value, told = said(lambda: page.run(submits, "allow-same-origin"), "no allow-forms")
+    check(value == [0, "about:srcdoc"] and told == [True], "without allow-forms a form is submitted by no button and no script", (value, told))
+    value = page.run(submits, "allow-same-origin allow-forms")
+    check(value is not None and value[0] >= 1 and value[1].startswith(page.origin + "/inner"), "and with it it is", value)
+    value, told = said(lambda: page.run("async code => { await made('" + both + "', script(code)); return reached; }", "top.reached.push(alert('a'), confirm('b'), prompt('c'))"), "no allow-modals")
+    check(value == [None, False, None] and told == [True], "without allow-modals a frame asks its user nothing", (value, told))
+    _, told = said(lambda: page.run("async code => { await made('" + both + " allow-modals', script(code)); }", "alert('a')"), "no allow-modals")
+    check(told == [False], "and with it it may", told)
+
+
+def wait_url(page, ending):
+    for _ in range(60):
+        if page.flint.ask("info")["url"].endswith(ending):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, resizing, pointing, focus, referrers, blocked, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
+    for part in [loading, history, painting, resizing, pointing, focus, referrers, blocked, sandbox, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:

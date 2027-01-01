@@ -26,6 +26,7 @@ use crate::realm::Interfaces;
 use crate::performance::{self, Visit};
 use crate::reflect::{base_url, referrer_policy};
 use crate::request::Destination;
+use crate::sandbox;
 use crate::scripting::{self, load_if_done};
 use crate::sources::Written;
 use crate::storage::{self, Told};
@@ -105,6 +106,8 @@ struct Frame {
     coming: Option<Place>,
     /// How it came to what it is to show.
     visit: Visit,
+    /// What its sandbox kept as it set out last, from the document that comes.
+    sandbox: u32,
 }
 
 /// The page's frames, and the state of every document but the one that is entered.
@@ -220,12 +223,24 @@ impl Frames {
         &mut self.others
     }
 
+    /// The realm of the document that was entered before the one that is now.
+    pub fn entered_before(&self) -> Option<u32> {
+        self.entered.last().copied()
+    }
+
     pub fn is_entered(&self, realm: u32) -> bool {
         self.entered.contains(&realm)
     }
 }
 
 impl Window {
+    pub fn local_mut(&mut self, realm: u32) -> Option<&mut Local> {
+        if self.page.realm == realm {
+            return Some(&mut *self.page);
+        }
+        self.frames.others.get_mut(&realm).map(|local| &mut **local)
+    }
+
     /// The state of the document whose window's realm is `realm`.
     pub fn local(&self, realm: u32) -> Option<&Local> {
         if self.page.realm == realm {
@@ -519,6 +534,10 @@ pub fn navigate_target(agent: &mut Agent<Window>, element: NodeId, given: Option
     let target = done!(agent, target_of(&agent.host, element, given));
     let realm = chosen(agent, &target);
     let Navigation::To { url, replace, form, post, source } = navigation else { return Err(Abrupt::Defect) };
+    let own = agent.host.page.realm;
+    if !sandbox::may_send(agent, own, realm)? {
+        return Ok(());
+    }
     if realm != agent.host.page.realm && realm != 0 {
         let Some(frame) = agent.host.frames.list.iter().find(|frame| frame.realm == realm) else { return Ok(()) };
         let number = frame.number;
@@ -632,12 +651,13 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Com
     let document = done!(agent, agent.host.nodes.dom.create_document(true, b"text/html"));
     done!(agent, loading::fill(&mut agent.host.nodes.dom, document));
     let Ok(blank) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
+    let parent = agent.host.page.realm;
+    let kept = sandbox_of(agent, parent, element)?;
     let around = agent.host.page.document;
     let base = base_url(agent, around)?;
-    let made = local_document(agent, blank, base)?;
-    let parent = agent.host.page.realm;
+    let made = if sandbox::is_foreign(kept) { refused(agent, &blank)? } else { local_document(agent, blank, base)? };
     let named = done!(agent, agent.host.nodes.dom.attribute_value(element, b"name")).unwrap_or(Vec::new());
-    let realm = open_window(agent, document, &made, None, (parent, element), named)?;
+    let realm = open_window(agent, document, &made, None, (parent, element), named, kept)?;
     let proxy = match agent.host.local(realm) {
         Some(local) => local.this,
         None => return Err(Abrupt::Defect),
@@ -646,7 +666,7 @@ pub fn connected(agent: &mut Agent<Window>, element: NodeId, budget: u32) -> Com
     agent.host.frames.next = number.saturating_add(1);
     let Ok(first) = url::parse(b"about:blank", None) else { return Err(Abrupt::Defect) };
     let place = Place { wanted: Wanted { url: first, post: None, text: None, policy: Policy::Empty, replace: true, by_element: true, form: false, blob: None, policies: None, held: false }, document: agent.host.frames.new_document(), state: Value::Null };
-    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, stream: None, busy: false, place, coming: None, visit: Visit::Navigate });
+    agent.host.frames.list.push(Frame { number, element, parent, realm, proxy, initial: true, navigation: 0, fetch: None, stream: None, busy: false, place, coming: None, visit: Visit::Navigate, sandbox: kept });
     process(agent, element, true, budget)
 }
 
@@ -873,9 +893,11 @@ fn set_out(agent: &mut Agent<Window>, number: u64, place: Place, visit: Visit) -
     let fetch = frame.fetch;
     stop_fetch(agent, fetch)?;
     let by = agent.host.page.realm;
+    let kept = sandbox_of(agent, parent, element)?;
     let Some(frame) = agent.host.frames.at_mut(number) else { return Ok(()) };
     frame.fetch = None;
     frame.visit = visit;
+    frame.sandbox = kept;
     frame.navigation = frame.navigation.saturating_add(1);
     let navigation = frame.navigation;
     if wanted.url.scheme() == "javascript" {
@@ -911,7 +933,6 @@ fn set_out(agent: &mut Agent<Window>, number: u64, place: Place, visit: Visit) -
         let made = if wanted.url.path() == "blank" { local_document(agent, wanted.url.clone(), base)? } else { refused(agent, &wanted.url)? };
         return later(agent, parent, FrameTask::Show(number, navigation, Box::new(made)));
     }
-    let sandboxed = done!(agent, is_opaque_sandbox(&agent.host.nodes.dom, element));
     let page_origin = agent.host.page.origin.clone();
     let mut request = Request::new(wanted.url.clone(), page_origin.clone());
     request.mode = Mode::Navigate;
@@ -934,7 +955,7 @@ fn set_out(agent: &mut Agent<Window>, number: u64, place: Place, visit: Visit) -
     if agent.host.page.upgrades() {
         url::upgrade(&mut goes_to);
     }
-    if sandboxed || !Origin::of(&goes_to).same(&page_origin) {
+    if kept & sandbox::ORIGIN != 0 || !Origin::of(&goes_to).same(&page_origin) {
         // The policies are asked all the same, so that what they refuse is reported.
         net::is_refused(agent, request);
         agent.host.log_error(b"A frame of another origin is blocked");
@@ -1007,6 +1028,23 @@ pub fn stepped(agent: &mut Agent<Window>, url: &Url, state: Value, replace: bool
     record(agent, number, place)
 }
 
+/// The realms of the frames that show another document, URL or state at an entry of the page's history than they do now.
+pub fn changed(host: &Window, places: &[(u64, Place)]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for (number, place) in places {
+        if let Some(frame) = host.frames.at(*number) {
+            if !is_same(&frame.place, place) {
+                out.push(frame.realm);
+            }
+        }
+    }
+    out
+}
+
+fn is_same(shown: &Place, place: &Place) -> bool {
+    shown.document == place.document && shown.wanted.url.to_string().into_bytes() == place.wanted.url.to_string().into_bytes() && shown.state == place.state
+}
+
 /// Has each frame show what it did at an entry of the page's history (§7.4.3), where that is another than it shows.
 #[unconfined]
 pub fn go_to(agent: &mut Agent<Window>, places: &[(u64, Place)], budget: u32) -> Completion<()> {
@@ -1021,7 +1059,7 @@ pub fn go_to(agent: &mut Agent<Window>, places: &[(u64, Place)], budget: u32) ->
             go(agent, *number, place, Visit::BackForward, budget)?;
             continue;
         }
-        if shown.wanted.url.to_string().into_bytes() == place.wanted.url.to_string().into_bytes() && shown.state == place.state {
+        if is_same(&shown, &place) {
             continue;
         }
         let (url, state) = (place.wanted.url.clone(), place.state);
@@ -1036,12 +1074,14 @@ pub fn go_to(agent: &mut Agent<Window>, places: &[(u64, Place)], budget: u32) ->
     Ok(())
 }
 
-/// Whether the element's `sandbox` attribute gives its document an opaque origin.
-fn is_opaque_sandbox(dom: &Dom, element: NodeId) -> Result<bool, Exception> {
-    Ok(match dom.attribute_value(element, b"sandbox")? {
-        Some(given) => !crate::reflect::has_keyword(&given, b"allow-same-origin"),
-        None => false,
-    })
+/// What is kept from a document in this element of the document of `outer`: what its words keep, and what is kept from that one.
+#[unconfined]
+fn sandbox_of(agent: &mut Agent<Window>, outer: u32, element: NodeId) -> Completion<u32> {
+    let own = match done!(agent, agent.host.nodes.dom.attribute_value(element, b"sandbox")) {
+        Some(given) => sandbox::read(&given),
+        None => 0,
+    };
+    Ok(own | agent.host.local(outer).map_or(0, |local| local.sandbox))
 }
 
 #[unconfined]
@@ -1310,11 +1350,10 @@ fn run_script(agent: &mut Agent<Window>, number: u64, navigation: u64, source: &
         Some(frame) if frame.navigation == navigation => frame.realm,
         _ => return Ok(()),
     };
-    if !agent.host.local(realm).map_or(false, |local| local.scripted) {
-        return Ok(());
-    }
+    // Nor does any in the document in the place of one that is not shown, before which no wall stands.
+    let runs = agent.host.local(realm).map_or(false, |local| local.scripted() && !local.hidden);
     let before = enter(agent, realm)?;
-    let ran = script_value(agent, source, budget);
+    let ran = if runs { script_value(agent, source, budget) } else { Ok(None) };
     let made = match ran {
         Ok(Some(written)) => {
             let document = agent.host.page.document;
@@ -1387,10 +1426,17 @@ fn script_value(agent: &mut Agent<Window>, source: &[u8], budget: u32) -> Comple
 
 /// Shows a document in the frame of this number, in the place of the one that is there. The entered document is the one around it.
 #[unconfined]
-fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, budget: u32) -> Completion<()> {
-    let (old, element, parent, proxy, initial) = match agent.host.frames.at(number) {
-        Some(frame) if frame.navigation == navigation => (frame.realm, frame.element, frame.parent, frame.proxy, frame.initial),
+fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, given: Made, budget: u32) -> Completion<()> {
+    let (old, element, parent, proxy, initial, kept) = match agent.host.frames.at(number) {
+        Some(frame) if frame.navigation == navigation => (frame.realm, frame.element, frame.parent, frame.proxy, frame.initial, frame.sandbox),
         _ => return Ok(()),
+    };
+    let made = if sandbox::is_foreign(kept) && !given.hidden {
+        agent.host.log_error(b"A frame is blocked: its sandbox has allow-scripts and no allow-same-origin, and flint has no origin of its own for it");
+        stop_fetch(agent, given.stream)?;
+        refused(agent, &given.url)?
+    } else {
+        given
     };
     let (kind, essence) = loading::kind_of(&made.headers, &made.body);
     let is_xml = !made.hidden && made.stream.is_none() && kind == Kind::Xml;
@@ -1404,7 +1450,7 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
     };
     let reuses = initial && !made.hidden && agent.host.local(old).map_or(false, |local| local.origin.same(&made.origin));
     let realm = if reuses {
-        renew(agent, old, document, &made)?;
+        renew(agent, old, document, &made, kept)?;
         old
     } else {
         discard(agent, old, true, budget, MAX_DEPTH + 1)?;
@@ -1413,8 +1459,8 @@ fn show(agent: &mut Agent<Window>, number: u64, navigation: u64, made: Made, bud
             Some(frame) if frame.navigation == navigation => {}
             _ => return Ok(()),
         }
-        let kept = agent.host.local(old).map_or(Vec::new(), |local| local.name.clone());
-        open_window(agent, document, &made, Some(proxy), (parent, element), kept)?
+        let named = agent.host.local(old).map_or(Vec::new(), |local| local.name.clone());
+        open_window(agent, document, &made, Some(proxy), (parent, element), named, kept)?
     };
     let coming = match agent.host.frames.at_mut(number) {
         Some(frame) => {
@@ -1508,7 +1554,7 @@ pub fn loaded(agent: &mut Agent<Window>) -> Completion<()> {
 
 /// Makes a window for `document` in a realm of its own: the realm.
 #[unconfined]
-fn open_window(agent: &mut Agent<Window>, document: NodeId, made: &Made, proxy: Option<Value>, around: (u32, NodeId), named: Vec<u16>)
+fn open_window(agent: &mut Agent<Window>, document: NodeId, made: &Made, proxy: Option<Value>, around: (u32, NodeId), named: Vec<u16>, kept: u32)
     -> Completion<u32>
 {
     let began = agent.host.elapsed()?;
@@ -1517,11 +1563,10 @@ fn open_window(agent: &mut Agent<Window>, document: NodeId, made: &Made, proxy: 
     let generation = agent.host.generation;
     let viewport = agent.host.local(around.0).and_then(|local| local.view.content_size(around.1)).unwrap_or(crate::view::FRAME);
     let realm = agent.create_realm()?;
-    let scripted = runs_scripts(agent, around)?;
     let upgraded_around = agent.host.local(around.0).map_or(false, |outer| outer.upgrades());
     let mut local = Local::new(realm, document, made.url.clone(), made.policies.clone(), secure, (began, began_at), generation);
     local.around = Some(around);
-    local.scripted = scripted;
+    local.sandbox = kept;
     local.upgraded_around = upgraded_around;
     local.name = named;
     local.viewport = viewport;
@@ -1537,18 +1582,6 @@ fn open_window(agent: &mut Agent<Window>, document: NodeId, made: &Made, proxy: 
     installed?;
     crossing::raise(agent)?;
     Ok(realm)
-}
-
-/// Whether the scripts of a document in a frame run: `around` is the realm of the document around it, and its element there.
-#[unconfined]
-fn runs_scripts(agent: &mut Agent<Window>, around: (u32, NodeId)) -> Completion<bool> {
-    if !agent.host.local(around.0).map_or(false, |local| local.scripted) {
-        return Ok(false);
-    }
-    Ok(match done!(agent, agent.host.nodes.dom.attribute_value(around.1, b"sandbox")) {
-        Some(given) => crate::reflect::has_keyword(&given, b"allow-scripts"),
-        None => true,
-    })
 }
 
 /// What a document has from how it came.
@@ -1568,26 +1601,22 @@ fn describe(local: &mut Local, made: &Made) {
 /// Puts a document in the place of the empty one that a frame began with, whose window it takes over (§7.5.1 "initialize the
 /// Document object").
 #[unconfined]
-fn renew(agent: &mut Agent<Window>, realm: u32, document: NodeId, made: &Made) -> Completion<()> {
+fn renew(agent: &mut Agent<Window>, realm: u32, document: NodeId, made: &Made, kept: u32) -> Completion<()> {
     let before = enter(agent, realm)?;
-    let renewed = renew_entered(agent, document, made);
+    let renewed = renew_entered(agent, document, made, kept);
     leave(agent, before)?;
     renewed?;
     crossing::raise(agent)
 }
 
 #[unconfined]
-fn renew_entered(agent: &mut Agent<Window>, document: NodeId, made: &Made) -> Completion<()> {
+fn renew_entered(agent: &mut Agent<Window>, document: NodeId, made: &Made, kept: u32) -> Completion<()> {
     drop_children(agent, MAX_ACTIVATIONS, MAX_DEPTH + 1)?;
-    let scripted = match agent.host.page.around {
-        Some(around) => runs_scripts(agent, around)?,
-        None => true,
-    };
     let upgraded_around = match agent.host.page.around {
         Some((outer, _)) => agent.host.local(outer).map_or(false, |outer| outer.upgrades()),
         None => false,
     };
-    agent.host.page.scripted = scripted;
+    agent.host.page.sandbox = kept;
     agent.host.page.upgraded_around = upgraded_around;
     let page = &mut agent.host.page;
     page.document = document;
@@ -1662,7 +1691,8 @@ pub fn before_unload(agent: &mut Agent<Window>, budget: u32) -> Completion<bool>
     if budget == 0 {
         return Ok(false);
     }
-    let mut asks = fire_before_unload(agent, budget)?;
+    // A document whose sandbox keeps the dialogs from it has nobody asked ("prompt to unload").
+    let mut asks = fire_before_unload(agent, budget)? && agent.host.page.sandbox & sandbox::MODALS == 0;
     for number in children(agent) {
         let Some(realm) = agent.host.frames.at(number).map(|frame| frame.realm) else { continue };
         let before = enter(agent, realm)?;
