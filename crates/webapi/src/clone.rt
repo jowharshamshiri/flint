@@ -17,12 +17,12 @@ use crate::things::{Thing, make};
 use crate::window::{Window, text};
 use flint_js::agent::{Abrupt, Agent, Completion};
 use flint_js::atom::Key;
-use flint_js::bigint;
+use flint_js::bigint::{self, BigInt};
 use flint_js::builtins::buffer::{ElementType, ViewSlots};
 use flint_js::builtins::typed_array::TypedArraySlots;
 use flint_js::collections::Entries;
+use flint_js::heap::HEAP_LIMIT;
 use flint_js::object::{Collection, Kind};
-use flint_js::operators::string_to_bigint;
 use flint_js::property::{Property, Slot};
 use flint_js::realm::Intrinsic;
 use flint_js::value::{Ref, Value};
@@ -36,6 +36,9 @@ pub const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
 pub const PART: usize = 16;
 pub const BOXED: usize = 48;
 pub const OBJECT: usize = 32;
+
+/// The most bytes of the heap that a byte counted for a part may come to: an empty object is two parts.
+const HEAP_PER_PART: usize = 8;
 
 /// The most objects that one value may hold.
 const MAX_OBJECTS: usize = 1_000_000;
@@ -61,8 +64,7 @@ pub enum Part {
     /// The bits of a double.
     Number(u64),
     Text(Box<Vec<u16>>),
-    /// Its decimal digits.
-    BigInt(Box<Vec<u16>>),
+    BigInt(Box<BigInt>),
     /// The object of this number: they are counted as they come.
     Known(usize),
     /// Keys and their values follow.
@@ -270,10 +272,11 @@ fn primitive(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value)
             Part::Text(boxed(agent, writing, units)?)
         }
         Value::BigInt(r) => {
-            let Some(digits) = bigint::get(&agent.heap, r).map(|given| bigint::digits(given, 10)) else { return Err(Abrupt::Defect) };
-            let digits = digits?;
-            agent.charge_text(digits.len() as u64)?;
-            Part::BigInt(boxed(agent, writing, digits.iter().map(|&digit| digit as u16).collect())?)
+            let Some(given) = bigint::get(&agent.heap, r).map(|given| given.clone()) else { return Err(Abrupt::Defect) };
+            let bytes = bigint::bytes(&given);
+            agent.charge_text(bytes as u64)?;
+            count(agent, writing, bytes)?;
+            Part::BigInt(Box::new(given))
         }
         _ => return Ok(false),
     };
@@ -452,19 +455,47 @@ enum Filling {
 struct Reading<'a> {
     /// The parts that are left, the next last: each is read once, and is gone then.
     parts: Vec<Part>,
+    /// The most bytes that the heap may come to hold.
+    most: usize,
     /// Each object by its number.
     memory: Vec<Value>,
     work: Vec<Filling>,
     ports: &'a [Value],
 }
 
+/// What a page makes of another's message: no more than half of what its heap has left, whatever that one sends. None if it would be more, and
+/// what was made is garbage then.
+#[unconfined]
+pub fn deserialize_foreign(agent: &mut Agent<Window>, parts: Parts, budget: u32) -> Completion<Option<Value>> {
+    // What is garbage takes nothing away: it goes first, if the message could come near the bound.
+    if agent.heap.bytes.saturating_add(parts.bytes.saturating_mul(HEAP_PER_PART)) > HEAP_LIMIT / 2 {
+        let roots = agent.trace_roots();
+        agent.heap.collect(&roots);
+    }
+    let most = agent.heap.bytes.saturating_add(HEAP_LIMIT.saturating_sub(agent.heap.bytes) / 2);
+    // Each part makes little of its own but for its bytes, which are counted.
+    if agent.heap.bytes.saturating_add(parts.bytes) > most {
+        return Ok(None);
+    }
+    read_whole(agent, parts, &[], most, budget)
+}
+
 /// "StructuredDeserialize" (§2.7.6): the value in the entered realm, with `ports` as those that came with the message.
 #[unconfined]
 pub fn deserialize(agent: &mut Agent<Window>, parts: Parts, ports: &[Value], budget: u32) -> Completion<Value> {
+    match read_whole(agent, parts, ports, usize::MAX, budget)? {
+        Some(value) => Ok(value),
+        None => Err(Abrupt::Defect),
+    }
+}
+
+/// The value, or None once the heap holds more than `most` bytes.
+#[unconfined]
+fn read_whole(agent: &mut Agent<Window>, parts: Parts, ports: &[Value], most: usize, budget: u32) -> Completion<Option<Value>> {
     let base = agent.roots.len();
     let mut parts = parts.parts;
     parts.reverse();
-    let mut reading = Reading { parts, memory: Vec::new(), work: Vec::new(), ports };
+    let mut reading = Reading { parts, most, memory: Vec::new(), work: Vec::new(), ports };
     let made = read_all(agent, &mut reading, budget);
     agent.roots.truncate(base);
     made
@@ -472,11 +503,14 @@ pub fn deserialize(agent: &mut Agent<Window>, parts: Parts, ports: &[Value], bud
 
 /// Makes the value, with each object rooted until its caller is done.
 #[unconfined]
-fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -> Completion<Value> {
+fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -> Completion<Option<Value>> {
     let Some(first) = reading.parts.pop() else { return Err(Abrupt::Defect) };
     let made = read(agent, reading, first, budget)?;
     while let Some(mut filling) = reading.work.pop() {
         agent.charge(1)?;
+        if agent.heap.bytes > reading.most {
+            return Ok(None);
+        }
         let Some(part) = reading.parts.pop() else { return Err(Abrupt::Defect) };
         if let Part::End = part {
             finish(agent, filling)?;
@@ -517,7 +551,7 @@ fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -
         }
         reading.work.insert(depth, filling);
     }
-    Ok(made)
+    Ok(if agent.heap.bytes > reading.most { None } else { Some(made) })
 }
 
 /// Gives a Map or a Set its entries.
@@ -542,10 +576,7 @@ fn read_primitive(agent: &mut Agent<Window>, part: &Part) -> Completion<Option<V
         Part::Boolean(given) => return Ok(Some(Value::Boolean(*given))),
         Part::Number(bits) => return Ok(Some(Value::Number(*bits))),
         Part::Text(units) => agent.string(units)?,
-        Part::BigInt(digits) => {
-            let Some(given) = string_to_bigint(digits) else { return Err(Abrupt::Defect) };
-            agent.bigint_value(given)?
-        }
+        Part::BigInt(given) => agent.bigint_value((**given).clone())?,
         _ => return Ok(None),
     };
     agent.roots.push(made);
