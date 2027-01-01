@@ -899,7 +899,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `tables/webapi/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//tables/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 198 interfaces:
+page's scripts. It keeps 199 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -950,19 +950,21 @@ page's scripts. It keeps 198 interfaces:
 - Custom elements (HTML): `customElements` with `define`, `get`, `getName`, `whenDefined` and `upgrade`, and the constructors of HTMLElement and of the
   interfaces that inherit from it. An element may be an autonomous one or, by `is`, a customized built-in one. Its callbacks run as the operation ends that
   they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. `:defined` matches, in selectors and styles, each
-  element but one that waits for its definition or whose constructor failed. An element that the document's parser makes is a plain one until it is in the tree, and is upgraded there before what follows it is read: its constructor sees attributes and a parent, where the standard
-  has it run before there are any. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
+  element but one that waits for its definition or whose constructor failed. The document's parser has the constructor of a defined name make
+  the element, before it has attributes, children or a parent; `document.write` and its like throw meanwhile. What a fragment's markup has is upgraded as it comes into the document. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
   `attachInternals`, and what `:state()` asks for: that selector is read and matches nothing. `define` reads `formAssociated` and the callbacks that go with it,
   which nothing calls yet, and of `disabledFeatures` only `shadow` names something that an element has.
 - Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
-  `clonable`, `host`, `onslotchange`, `innerHTML`, `activeElement`, `styleSheets` and `adoptedStyleSheets`; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
+  `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets` and `adoptedStyleSheets`; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
   mutation observers. A node that a slot was given by hand is the slot's as it comes to the host, which the DOM Standard puts off until the next assignment and browsers do not. Styles and
   boxes follow the flat tree; `:host`, `:host()` and `::slotted()` match, in `querySelector` and `matches` too. `:host()` takes no selector with a combinator in a list within it.
   A style sheet in a shadow tree that has the same text as another one there, or is the same object, counts once among the 1,000 that may apply to shadow trees,
   and so do its rules. The Tab key goes through a host's tree and a slot's content where these are, each in its own order; a slot without a box is no stop itself.
   A host that delegates the focus gives it to what has it in its tree already, else to the first there with `autofocus`, else to the first that can have it, for
-  `focus()` and for a press of the pointer. Not covered: roots declared in markup (`shadowrootmode`), which stay templates; `getHTML`; `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
+  `focus()` and for a press of the pointer. A `template` with `shadowrootmode` declares a root in a
+  document's markup and in what `setHTMLUnsafe` and `parseHTMLUnsafe` read, with `shadowrootdelegatesfocus`, `shadowrootclonable`, `shadowrootserializable` and `shadowrootslotassignment`, which a template's IDL attributes reflect; in `innerHTML` and for
+  `DOMParser` it is a template. Not covered: `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
   `elementFromPoint` of a shadow root, which the standard has of documents alone.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
   well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
