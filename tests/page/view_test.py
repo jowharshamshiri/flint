@@ -595,6 +595,30 @@ def hands(host):
         check(found == ["ok", "ok"], "for the program too", found)
 
 
+def takes(host):
+    """A program that waits for a response leaves the page's dialogs to its user, and tells how the session is meanwhile."""
+    host.show(dialogs=True)
+    host.open("/asks")
+    host.ask("collect", filters=[{"name": "all"}])
+    host.ask("evaluate", source="() => { setTimeout(() => { said = confirm('a') }) }", args=[])
+    check(host.until(lambda: host.dialog), "a dialog is open", None)
+    number = host.dialog["number"]
+    for time_out in (0, 300, 1000):
+        check(host.ask("take", timeoutMs=time_out)["result"] == {"lost": 0, "item": None}, f"take with {time_out} ms has nothing", None)
+    host.quiet()
+    check(host.dialog and host.dialog["number"] == number, "and the dialog is open still", host.dialog)
+    host.say({"answer": {"page": 0, "dialog": number, "accept": True}})
+    check(host.ask("evaluate", source="() => said", args=[])["result"]["value"] is True, "which its user answers", None)
+    before = len(host.events)
+    host.ask("evaluate", source="() => { setTimeout(() => history.pushState(0, '', '/asks?on'), 200) }", args=[])
+    host.ask("take", timeoutMs=1500)
+    seen = [event["pages"][0]["url"] for event in host.events[before:]]
+    check(host.origin + "/asks?on" in seen, "a program that waits in take is told where the page is", seen)
+
+
+takes.more = {"events": True}
+
+
 def parses(host):
     """A page's dialog in a reaction of an element, as the parser puts it in, holds the parser up and no longer."""
     value = lambda source: host.ask("evaluate", source=source, args=[])["result"]["value"]
@@ -925,7 +949,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, carets, hands, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, carets, hands, takes, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
