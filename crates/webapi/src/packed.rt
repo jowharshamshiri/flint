@@ -1,0 +1,545 @@
+//! A serialized value as bytes, for a message to a document of another process. Ports have no such form.
+//!
+//! A part is a byte that says its kind and what the kind has: numbers little-endian, a text or bytes after their length of four bytes. Who sends
+//! them is another page, which nobody has to believe: `unpack` takes only what `clone::serialize` could have written, so that what is made of it
+//! holds to all that the engine and the page's objects rest on.
+
+use crate::blob::Blob;
+use crate::clone::{BOXED, ERRORS, OBJECT, PART, Part, Parts};
+use flint_js::atom::index_of;
+use flint_js::builtins::buffer::{ELEMENT_TYPES, ElementType, MAX_BYTE_LENGTH};
+use flint_js::value::{NAN_BITS, is_nan};
+use nest::name;
+use std::boxed::Box;
+use std::vec::Vec;
+
+/// The most bytes that a message to another page may have.
+pub const MAX_PACKED_BYTES: usize = 1024 * 1024;
+
+/// Why a value has no such form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unsendable {
+    Port,
+    Long,
+}
+
+const UNDEFINED: u8 = 0;
+const NULL: u8 = 1;
+const FALSE: u8 = 2;
+const TRUE: u8 = 3;
+const NUMBER: u8 = 4;
+const TEXT: u8 = 5;
+const BIG_INT: u8 = 6;
+const KNOWN: u8 = 7;
+const OBJECT_KIND: u8 = 8;
+const ARRAY: u8 = 9;
+const KEY: u8 = 10;
+const INDEX: u8 = 11;
+const MAP: u8 = 12;
+const SET: u8 = 13;
+const END: u8 = 14;
+const WRAPPED: u8 = 15;
+const DATE: u8 = 16;
+const REG_EXP: u8 = 17;
+const ERROR: u8 = 18;
+const BUFFER: u8 = 19;
+const TYPED_ARRAY: u8 = 20;
+const DATA_VIEW: u8 = 21;
+const BLOB: u8 = 22;
+const PIXELS: u8 = 23;
+
+// ---- Writing
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Unsendable> {
+    if bytes.len() > MAX_PACKED_BYTES.saturating_sub(out.len()) {
+        return Err(Unsendable::Long);
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_length(out: &mut Vec<u8>, length: usize) -> Result<(), Unsendable> {
+    match u32::try_from(length) {
+        Ok(length) => put(out, &length.to_le_bytes()),
+        Err(_) => Err(Unsendable::Long),
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Unsendable> {
+    put_length(out, bytes.len())?;
+    put(out, bytes)
+}
+
+fn put_text(out: &mut Vec<u8>, units: &[u16]) -> Result<(), Unsendable> {
+    put_length(out, units.len())?;
+    for unit in units {
+        put(out, &unit.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// A number that may be none.
+fn put_maybe(out: &mut Vec<u8>, number: Option<u64>) -> Result<(), Unsendable> {
+    match number {
+        Some(number) => {
+            put(out, &[1])?;
+            put(out, &number.to_le_bytes())
+        }
+        None => put(out, &[0]),
+    }
+}
+
+/// The bytes of a serialized value.
+pub fn pack(parts: &Parts) -> Result<Vec<u8>, Unsendable> {
+    let mut out: Vec<u8> = Vec::new();
+    for part in &parts.parts {
+        pack_part(&mut out, part)?;
+    }
+    Ok(out)
+}
+
+fn pack_part(out: &mut Vec<u8>, part: &Part) -> Result<(), Unsendable> {
+    match part {
+        Part::Undefined => put(out, &[UNDEFINED]),
+        Part::Null => put(out, &[NULL]),
+        Part::Boolean(given) => put(out, &[if *given { TRUE } else { FALSE }]),
+        Part::Number(bits) => {
+            put(out, &[NUMBER])?;
+            put(out, &bits.to_le_bytes())
+        }
+        Part::Text(units) => {
+            put(out, &[TEXT])?;
+            put_text(out, units)
+        }
+        Part::BigInt(digits) => {
+            put(out, &[BIG_INT])?;
+            put_text(out, digits)
+        }
+        Part::Known(number) => {
+            put(out, &[KNOWN])?;
+            put_length(out, *number)
+        }
+        Part::Object => put(out, &[OBJECT_KIND]),
+        Part::Array(length) => {
+            put(out, &[ARRAY])?;
+            put(out, &length.to_le_bytes())
+        }
+        Part::Key(name) => {
+            put(out, &[KEY])?;
+            put_text(out, name)
+        }
+        Part::Index(index) => {
+            put(out, &[INDEX])?;
+            put(out, &index.to_le_bytes())
+        }
+        Part::Map => put(out, &[MAP]),
+        Part::Set => put(out, &[SET]),
+        Part::End => put(out, &[END]),
+        Part::Wrapped => put(out, &[WRAPPED]),
+        Part::Date(time) => {
+            put(out, &[DATE])?;
+            put(out, &time.to_le_bytes())
+        }
+        Part::RegExp(held) => {
+            put(out, &[REG_EXP])?;
+            put_text(out, &held.0)?;
+            put_text(out, &held.1)
+        }
+        Part::Error(kind, message) => {
+            put(out, &[ERROR, *kind, if message.is_some() { 1 } else { 0 }])?;
+            match message {
+                Some(units) => put_text(out, units),
+                None => Ok(()),
+            }
+        }
+        Part::Buffer(held) => {
+            put(out, &[BUFFER])?;
+            put_maybe(out, held.1)?;
+            put_bytes(out, &held.0)
+        }
+        Part::TypedArray(slots) => {
+            let place = ELEMENT_TYPES.iter().position(|element| *element == slots.0).and_then(|place| u8::try_from(place).ok());
+            put(out, &[TYPED_ARRAY, place.unwrap_or(0)])?;
+            put(out, &slots.1.to_le_bytes())?;
+            put_maybe(out, slots.2)
+        }
+        Part::DataView(slots) => {
+            put(out, &[DATA_VIEW])?;
+            put(out, &slots.0.to_le_bytes())?;
+            put_maybe(out, slots.1)
+        }
+        Part::Blob(held) => {
+            put(out, &[BLOB])?;
+            put_bytes(out, &held.0.kind)?;
+            put_bytes(out, &held.0.bytes)?;
+            match &held.1 {
+                Some((name, modified)) => {
+                    put(out, &[1])?;
+                    put_text(out, name)?;
+                    put(out, &modified.to_le_bytes())
+                }
+                None => put(out, &[0]),
+            }
+        }
+        Part::Pixels(held) => {
+            put(out, &[PIXELS])?;
+            put(out, &held.0.to_le_bytes())?;
+            put(out, &held.1.to_le_bytes())?;
+            put_bytes(out, &held.2)
+        }
+        Part::Port(_) => Err(Unsendable::Port),
+    }
+}
+
+// ---- Reading
+
+/// An object whose own parts are being read.
+#[derive(Clone, Copy)]
+enum Open {
+    Object,
+    /// Its length, which every index is below.
+    Array(u32),
+    Error,
+    /// Whether a key has come whose value has not.
+    Map(bool),
+    Set,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    parts: Vec<Part>,
+    /// What is counted for the parts, as `clone` counts it.
+    count: usize,
+    /// For each object that came, the length of it and the most that it may have, if it is a buffer.
+    objects: Vec<Option<(u64, Option<u64>)>>,
+    open: Vec<Open>,
+}
+
+/// The parts of a value from a message of another page; None for bytes that `pack` does not write.
+pub fn unpack(bytes: &[u8]) -> Option<Parts> {
+    if bytes.len() > MAX_PACKED_BYTES {
+        return None;
+    }
+    let mut reader = Reader { bytes, at: 0, parts: Vec::new(), count: 0, objects: Vec::new(), open: Vec::new() };
+    reader.value()?;
+    // Each round reads one byte at the least.
+    for _ in 0..bytes.len() {
+        if reader.open.len() == 0 {
+            break;
+        }
+        reader.entry()?;
+    }
+    if reader.open.len() > 0 || reader.at != bytes.len() {
+        return None;
+    }
+    Some(Parts { parts: reader.parts, bytes: reader.count })
+}
+
+impl Reader<'_> {
+    fn take(&mut self, length: usize) -> Option<&[u8]> {
+        let end = self.at.checked_add(length)?;
+        let found = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(found)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    fn short(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn long(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.byte()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn maybe(&mut self) -> Option<Option<u64>> {
+        if self.flag()? { Some(Some(self.long()?)) } else { Some(None) }
+    }
+
+    /// The bits of a double: the engine has one NaN alone.
+    fn double(&mut self) -> Option<u64> {
+        let bits = self.long()?;
+        if is_nan(bits) && bits != NAN_BITS { None } else { Some(bits) }
+    }
+
+    fn run(&mut self) -> Option<Vec<u8>> {
+        let length = self.short()? as usize;
+        let found = self.take(length)?.to_vec();
+        self.count = self.count.saturating_add(length);
+        Some(found)
+    }
+
+    fn text(&mut self) -> Option<Vec<u16>> {
+        let length = (self.short()? as usize).checked_mul(2)?;
+        let mut units: Vec<u16> = Vec::new();
+        for pair in self.take(length)?.chunks_exact(2) {
+            units.push(u16::from_le_bytes(pair.try_into().ok()?));
+        }
+        self.count = self.count.saturating_add(length);
+        Some(units)
+    }
+
+    fn push(&mut self, part: Part) {
+        self.count = self.count.saturating_add(PART);
+        self.parts.push(part);
+    }
+
+    /// Something of a part's is in a box.
+    fn boxed(&mut self) {
+        self.count = self.count.saturating_add(BOXED);
+    }
+
+    /// An object came, which has the next number.
+    fn object(&mut self, buffer: Option<(u64, Option<u64>)>) {
+        self.count = self.count.saturating_add(OBJECT);
+        self.objects.push(buffer);
+    }
+
+    /// What comes next in the object that is open: its end, or an entry with its value.
+    fn entry(&mut self) -> Option<()> {
+        let open = *self.open.last()?;
+        if self.bytes.get(self.at) == Some(&END) {
+            self.at = self.at.saturating_add(1);
+            if let Open::Map(true) = open {
+                return None;
+            }
+            self.open.pop();
+            self.push(Part::End);
+            return Some(());
+        }
+        match open {
+            Open::Set => {}
+            Open::Map(half) => if let Some(last) = self.open.last_mut() {
+                *last = Open::Map(!half);
+            },
+            Open::Object | Open::Array(_) | Open::Error => self.key(open)?,
+        }
+        self.value()
+    }
+
+    fn key(&mut self, open: Open) -> Option<()> {
+        match self.byte()? {
+            INDEX => {
+                let index = self.short()?;
+                let fits = match open {
+                    Open::Array(length) => index < length,
+                    Open::Object => index < u32::MAX,
+                    _ => false,
+                };
+                if !fits {
+                    return None;
+                }
+                self.push(Part::Index(index));
+            }
+            KEY => {
+                let written = self.text()?;
+                let fits = match open {
+                    Open::Error => name::is(&written, b"cause"),
+                    // An array's length is no property that is copied.
+                    Open::Array(_) => !name::is(&written, b"length"),
+                    _ => true,
+                };
+                // An index is written as one.
+                if !fits || index_of(&written).is_some() {
+                    return None;
+                }
+                self.boxed();
+                self.push(Part::Key(Box::new(written)));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A value that is no object, by the byte that said its kind; None too for the kind of one that is.
+    fn primitive(&mut self, kind: u8) -> Option<Part> {
+        Some(match kind {
+            FALSE => Part::Boolean(false),
+            TRUE => Part::Boolean(true),
+            NUMBER => Part::Number(self.double()?),
+            TEXT => {
+                self.boxed();
+                Part::Text(Box::new(self.text()?))
+            }
+            BIG_INT => {
+                let digits = self.text()?;
+                let body = if digits.first() == Some(&0x2d) { digits.get(1..)? } else { digits.as_slice() };
+                if body.len() == 0 || !body.iter().all(|&digit| digit >= 0x30 && digit <= 0x39) {
+                    return None;
+                }
+                self.boxed();
+                Part::BigInt(Box::new(digits))
+            }
+            _ => return None,
+        })
+    }
+
+    /// The buffer of a view: its length, and the most that it may have.
+    fn buffer_of_view(&mut self) -> Option<(u64, Option<u64>)> {
+        match self.byte()? {
+            KNOWN => {
+                let number = self.short()? as usize;
+                let held = (*self.objects.get(number)?)?;
+                self.push(Part::Known(number));
+                Some(held)
+            }
+            BUFFER => self.buffer(),
+            _ => None,
+        }
+    }
+
+    fn buffer(&mut self) -> Option<(u64, Option<u64>)> {
+        let most = self.maybe()?;
+        let bytes = self.run()?;
+        let length = bytes.len() as u64;
+        if most.map_or(false, |most| most < length || most > MAX_BYTE_LENGTH) {
+            return None;
+        }
+        self.boxed();
+        self.object(Some((length, most)));
+        self.push(Part::Buffer(Box::new((bytes, most))));
+        Some((length, most))
+    }
+
+    /// A view, whose buffer follows, of elements of `size` bytes.
+    fn view(&mut self, element: Option<ElementType>, size: u64) -> Option<()> {
+        let offset = self.long()?;
+        let length = self.maybe()?;
+        self.boxed();
+        self.object(None);
+        self.push(match element {
+            Some(element) => Part::TypedArray(Box::new((element, offset, length))),
+            None => Part::DataView(Box::new((offset, length))),
+        });
+        let (held, most) = self.buffer_of_view()?;
+        let end = match length {
+            Some(length) => offset.checked_add(length.checked_mul(size)?)?,
+            // One without a length goes to the end of a buffer that can be resized.
+            None => if most.is_some() { offset } else { return None },
+        };
+        if size == 0 || offset % size != 0 || end > held { None } else { Some(()) }
+    }
+
+    /// A value: an object that has parts of its own is open then.
+    fn value(&mut self) -> Option<()> {
+        let kind = self.byte()?;
+        match kind {
+            UNDEFINED => self.push(Part::Undefined),
+            NULL => self.push(Part::Null),
+            KNOWN => {
+                let number = self.short()? as usize;
+                if number >= self.objects.len() {
+                    return None;
+                }
+                self.push(Part::Known(number));
+            }
+            OBJECT_KIND => self.opened(Part::Object, Open::Object),
+            ARRAY => {
+                let length = self.short()?;
+                self.opened(Part::Array(length), Open::Array(length));
+            }
+            MAP => self.opened(Part::Map, Open::Map(false)),
+            SET => self.opened(Part::Set, Open::Set),
+            WRAPPED => {
+                self.object(None);
+                self.push(Part::Wrapped);
+                let inner = self.byte()?;
+                let part = self.primitive(inner)?;
+                self.push(part);
+            }
+            DATE => {
+                let time = self.double()?;
+                let given = f64::from_bits(time);
+                // A time is a whole number of milliseconds within what a Date holds (TimeClip), or none.
+                if !is_nan(time) && !(given >= -8.64e15 && given <= 8.64e15 && given == (given as i64) as f64 && time != NEGATIVE_ZERO) {
+                    return None;
+                }
+                self.object(None);
+                self.push(Part::Date(time));
+            }
+            REG_EXP => {
+                let source = self.text()?;
+                let flags = self.text()?;
+                self.boxed();
+                self.object(None);
+                self.push(Part::RegExp(Box::new((source, flags))));
+            }
+            ERROR => {
+                let kind = self.byte()?;
+                if kind as usize >= ERRORS.len() {
+                    return None;
+                }
+                let message = if self.flag()? {
+                    self.boxed();
+                    Some(Box::new(self.text()?))
+                } else {
+                    None
+                };
+                self.opened(Part::Error(kind, message), Open::Error);
+            }
+            BUFFER => {
+                self.buffer()?;
+            }
+            TYPED_ARRAY => {
+                let place = self.byte()? as usize;
+                let element = *ELEMENT_TYPES.get(place)?;
+                self.view(Some(element), element.size())?;
+            }
+            DATA_VIEW => self.view(None, 1)?,
+            BLOB => {
+                let kind = self.run()?;
+                let bytes = self.run()?;
+                if !kind.iter().all(|&byte| byte >= 0x20 && byte <= 0x7e && !byte.is_ascii_uppercase()) {
+                    return None;
+                }
+                let file = if self.flag()? {
+                    let name = self.text()?;
+                    Some((name, i64::from_le_bytes(self.take(8)?.try_into().ok()?)))
+                } else {
+                    None
+                };
+                self.boxed();
+                self.object(None);
+                self.push(Part::Blob(Box::new((Blob { bytes, kind }, file))));
+            }
+            PIXELS => {
+                let width = self.short()?;
+                let height = self.short()?;
+                let bytes = self.run()?;
+                let wanted = (width as u64).saturating_mul(height as u64).saturating_mul(4);
+                if wanted == 0 || bytes.len() as u64 != wanted {
+                    return None;
+                }
+                self.boxed();
+                self.object(None);
+                self.push(Part::Pixels(Box::new((width, height, bytes))));
+            }
+            _ => {
+                let part = self.primitive(kind)?;
+                self.push(part);
+            }
+        }
+        Some(())
+    }
+
+    fn opened(&mut self, part: Part, open: Open) {
+        self.object(None);
+        self.push(part);
+        self.open.push(open);
+    }
+}
+
+const NEGATIVE_ZERO: u64 = 1 << 63;
