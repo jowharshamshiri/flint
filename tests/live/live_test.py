@@ -55,7 +55,7 @@ class Picture:
                 out.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def shown(name, html, steps):
+def shown(name, html, steps, scale=100, view=(W, H)):
     """What the user sees after the page has loaded, and after each step: what it says, the still picture, the live one, and what floats."""
     cases, codec, font = sys.argv[1:4]
     jobs, answers = os.pipe(), os.pipe()
@@ -64,13 +64,13 @@ def shown(name, html, steps):
     page = subprocess.Popen([cases], stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=place, pass_fds=(3, 4, *jobs, *answers))
     for end in (*jobs, *answers):
         os.close(end)
-    data, _ = page.communicate(json.dumps({"html": html, "steps": steps}).encode(), timeout=60)
+    data, _ = page.communicate(json.dumps({"view": [*view, scale], "html": html, "steps": steps}).encode(), timeout=60)
     helper.wait(timeout=10)
     out = []
     while data:
         line, data = data.split(b"\n", 1)
         said = json.loads(line)
-        sizes = [(W, H), (W, H)] + ([tuple(said["float"][2:])] if said["float"] else [])
+        sizes = [view, tuple(said["size"])] + ([tuple(said["float"][2:])] if said["float"] else [])
         pictures = []
         for index, (width, height) in enumerate(sizes):
             pictures.append(Picture(width, height, data[:width * height * 4]))
@@ -179,7 +179,48 @@ def cursors(name):
     check(found == ["default", "pointer", "grab", "text", "wait", "default"], "the pointer has the shape of what it is over", found)
 
 
-CASES = {"field": field, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "cursors": cursors}
+def changes(name):
+    html = STYLE % "#m { position: absolute; top: 200px; width: 20px; height: 20px; background: #00f } input { top: 10px; width: 200px; height: 30px } #b { position: absolute; top: 100px; width: 50px; height: 20px }" + (
+        "<input><div id=m></div><div id=b onclick='m.style.left = `70px`'></div><canvas id=c width=30 height=30 style='position: absolute; left: 300px; top: 20px'></canvas>"
+        "<div id=s style='position: absolute; left: 200px; top: 100px; width: 50px; height: 50px; overflow: auto; scrollbar-width: none'><div style='height: 500px; background: linear-gradient(red, blue)'></div></div>"
+        "<iframe id=f style='position: absolute; left: 300px; top: 200px; width: 60px; height: 60px; border: 0' srcdoc='<body style=\"margin: 0\"><div onclick=\"style.background = `#0f0`\" style=\"height: 20px\">'></iframe>"
+        "<div style='position: absolute; top: 150px; width: 50px; height: 20px' onclick='c.getContext(`2d`).fillRect(5, 6, 7, 8)'></div>")
+    seen = shown(name, html, [[{"type": "move", "x": 250, "y": 5}], press(50, 25), key("a", "a"), press(20, 110), [{"type": "wheel", "x": 220, "y": 120, "dx": 0, "dy": 40}], press(310, 210), press(20, 160), [{"type": "move", "x": 21, "y": 161}]])
+    at = [step[0]["changed"] for step in seen]
+    check(at[0] == [0, 0, W, H], "the first picture is the whole", at[0])
+    check(at[1] is None and at[8] is None, "where nothing changed there is none", (at[1], at[8]))
+    within = lambda rect, x, y, right, bottom: rect and rect[0] >= x and rect[1] >= y and rect[0] + rect[2] <= right and rect[1] + rect[3] <= bottom
+    check(within(at[2], 10, 10, 11, 40), "an insertion point is a pixel wide", at[2])
+    check(within(at[3], 10, 10, 30, 40), "a letter changes its own place", at[3])
+    check(within(at[4], 0, 10, 211, 220) and at[4][1] + at[4][3] == 220, "what moves changes where it was and where it is", at[4])
+    check(at[5] == [200, 100, 50, 50], "what scrolls changes its box", at[5])
+    check(at[6] == [300, 200, 60, 20], "a frame's document changes its part", at[6])
+    check(at[7] == [305, 26, 7, 8], "a canvas changes where it was drawn on", at[7])
+
+
+def scales(name):
+    html = STYLE % "input { top: 10px; width: 120px; height: 30px; border: 1px solid #00f; border-radius: 6px }" + "<input value=one>" + LIST % "100px" + "<script>said = devicePixelRatio</script>"
+    for scale in (125, 200, 400):
+        seen = shown(f"{name}{scale}", html, [press(20, 25), press(50, 115), press(50, 138)], scale)
+        check(seen[0][0]["said"] == scale / 100 and seen[0][0]["size"] == [W * scale // 100, H * scale // 100], f"at {scale} percent a picture has the pixels for it", seen[0][0])
+        border = seen[0][2].box((0, 0, 255))
+        check(border == tuple(edge * scale // 100 if edge % 4 == 0 else (edge * scale + 50) // 100 for edge in (10, 10, 132, 42)), "its edges are where they are on the page", border)
+        check(seen[2][0]["float"][:2] == [10, 130] and seen[2][3].width == (150 * scale + 50) // 100, "a list has its place in CSS pixels and its picture in the device's", seen[2][0]["float"])
+        check(seen[3][0]["said"] == ["change alpha"] or seen[3][0]["float"] is None, "and places of the pointer are the page's", seen[3][0])
+
+
+def large(name):
+    """The time that a repaint takes: of no fixed limit, but told."""
+    html = "<!doctype html><style>body { font: 16px/24px sans-serif; background: #f5f5f5 } main { width: 420px; margin: 60px auto; padding: 32px; background: #fff; border-radius: 12px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2) } input { display: block; width: 100%; height: 40px; margin: 12px 0; font: inherit }</style><main><h1>Sign in</h1><p>To go on to the application, say who you are.</p><input id=i autofocus><input type=password><button>Go on</button></main>"
+    for scale, view in ((100, (1280, 720)), (200, (1280, 720)), (200, (1920, 1080))):
+        seen = shown(f"{name}{scale}", html, [key(letter, letter) for letter in "abcdef"], scale, view)
+        times = sorted(step[0]["ms"] for step in seen[2:])
+        changed = seen[-1][0]["changed"]
+        print(f"{view[0]} x {view[1]} at {scale} percent: a letter is painted in {times[len(times) // 2]} ms (from {times[0]} to {times[-1]}), {changed[2]} x {changed[3]} pixels changed; the first picture took {seen[0][0]['ms']} ms")
+        check(changed[2] * changed[3] < 40000, "a letter in a large page changes little", changed)
+
+
+CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "cursors": cursors}
 
 
 def main():
