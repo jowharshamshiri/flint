@@ -48,6 +48,10 @@ if (how === 'frame') document.body.append(Object.assign(document.createElement('
 addEventListener('beforeunload', e => { told(); window.kind = [e.constructor.name, e.cancelable, e.returnValue]; if (how === 'prevent' || how === 'frame') e.preventDefault(); if (how === 'text') e.returnValue = 'Really?'; if (how === 'empty') e.returnValue = ''; location = '/form'; });
 if (how === 'handler') onbeforeunload = () => 'words of the page';</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
+    # Signs in as sites do: by script and by a form, to an address that sends what it got on to another.
+    "/signs": """<!doctype html><title>Signs</title><style>body { margin: 0 } input, button { position: absolute; left: 0; width: 200px; height: 30px } button { top: 40px }</style>
+<form id=f method=post action=/passes-on><input id=i name=pin><button id=b type=button>go</button></form><script>const send = to => fetch(to, { method: 'POST', body: i.value || 'nothing' }).then(r => r.text());
+b.onclick = () => { send('/echo'); send('/passes-on').then(() => { window.passed = true; }); };</script>""",
     # Asks its user as the parser puts an element in, which stands still meanwhile.
     "/parses": """<!doctype html><title>Parses</title><script>window.said = []; customElements.define('x-ask', class extends HTMLElement { connectedCallback() { said.push('in', confirm('go on?')); } });
 </script><x-ask>a</x-ask><p id=after>after</p><script>said.push(document.querySelectorAll('x-ask').length)</script><x-ask>b</x-ask><p id=last>last</p>""",
@@ -83,6 +87,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ConnectionError:
             # Who asked was ended meanwhile.
             self.close_connection = True
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/passes-on":
+            time.sleep(0.8)
+        self.send_response(307 if self.path == "/passes-on" else 200)
+        if self.path == "/passes-on":
+            self.send_header("Location", "/echo?again")
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -595,6 +611,47 @@ def hands(host):
         check(found == ["ok", "ok"], "for the program too", found)
 
 
+def keeps(host):
+    """What the page sends while it is its user's alone is in no response that the program gets, then or later; what it sends before and after is."""
+    ask = lambda method, **params: host.ask(method, **params).get("result")
+    plain = lambda part: base64.b64decode(part["base64"] or "")
+    def all(wait=0):
+        items = []
+        while (item := ask("take", timeoutMs=wait)["item"]) is not None:
+            items.append((item["request"]["method"], item["request"]["url"].removeprefix(host.origin), plain(item["request"]), item["base64"] and plain(item)))
+        return items
+    send = lambda to: ask("evaluate", source="to => send(to)", args=[to])
+    secret = "heron77"
+    def sign_in(how):
+        """The user types and sends, and the program takes the page back while the server still thinks."""
+        host.do(*click(20, 10), *[event for text in secret for event in letter(text)])
+        host.do(*how)
+        time.sleep(0.3)
+    host.show()
+    host.open("/signs")
+    ask("collect", filters=[{"name": "all", "kinds": ["document", "fetch"]}])
+    send("/echo?before")
+    check(host.ask("handOver")["ok"] and all() == [("POST", "/echo?before", b"nothing", b"nothing")], "what was kept before can still be taken", None)
+    sign_in(click(20, 50))
+    check(ask("collect", filters=[{"name": "more", "kinds": ["document", "fetch"]}]) == {} and all(200) == [], "nothing is kept then, nor by filters that are given then", None)
+    check(host.ask("takeBack")["ok"] and all(1500) == [], "nor comes what was sent then, where a redirect sends it again", None)
+    check(ask("evaluate", source="() => [passed, i.value]", args=[])["value"] == [True, secret], "though all of it was sent", None)
+    ask("evaluate", source="() => { i.value = ''; }", args=[])
+    send("/echo?again")
+    check(all(500) == [("POST", "/echo?again", b"nothing", b"nothing")], "what is sent after does, to the same address too", None)
+    # The same by the form's own submission, whose document comes once the page is the program's again.
+    host.ask("handOver")
+    sign_in([{"type": "keyDown", "key": "Enter", "code": "Enter"}, {"type": "keyUp", "key": "Enter", "code": "Enter"}])
+    check(host.ask("takeBack")["ok"] and all(2000) == [], "a form's document does not come either, by way of its redirect", None)
+    check(host.until(lambda: host.page["url"].endswith("/echo?again")) and ask("evaluate", source="() => document.body.textContent", args=[])["value"] == "pin=" + secret, "though it is there", host.page)
+    host.open("/signs")
+    check([item[:2] for item in all(300)] == [("GET", "/signs")], "the next document does", None)
+    written = json.dumps([line for line in host.lines if "textContent" not in json.dumps(line)])
+    found = [line for line in host.lines if "item" in line.get("result", {}) and line["result"]["item"]]
+    told = json.dumps(found) + "".join(str(plain(item)) + str(plain(item["request"])) for item in (line["result"]["item"] for line in found))
+    check(len(found) == 3 and secret not in told and base64.b64encode(secret.encode()).decode()[:-2] not in told, "no response has what was typed", len(found))
+
+
 def takes(host):
     """A program that waits for a response leaves the page's dialogs to its user, and tells how the session is meanwhile."""
     host.show(dialogs=True)
@@ -949,7 +1006,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, carets, hands, takes, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, carets, hands, keeps, takes, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():

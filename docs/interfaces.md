@@ -104,6 +104,9 @@ frame's document is a `document`. `crates/automation/src/responses.rt` has the f
 | a head or a piece of a body comes from the network helper, for the page or for a document | `Hub::overhear` |
 | a request ends otherwise: refused, past a limit, given up, by the end of its page or of the network helper | `Hub::refuse`, `cut_off`, `cancel`, `drop_page`, `drop_own`, `lose_network`, `proceed` |
 
+While the page is handed over to its host's user, `heed` and `heed_trip` tell of nothing, and `hush` a request instead: where its redirect (`Hub::follow`) or the request
+after its preflight goes is not told of either, and a navigation stays so to its end.
+
 The page is given an answer by `Hub::pass_on`, `refuse` and `cut_off` alone, each of which tells of it. Without filters there is one look at the empty list for
 each request. `take` waits in the supervisor's loop, as `wait` does, and follows where the page goes by itself; it asks the worker nothing.
 
@@ -429,7 +432,7 @@ their messages with it, so each text has one definition.
 | `state` | `State`, `admit(state, method) -> Admission`: what a method gets in each state of the session (§7), with its contract |
 | `request` | `integer`, `string`, `is_set`, `generation_of`: a request's checked parameters; `to_page(request, time)`, `viewport`, `screenshot`, `CONSOLE`: the page's command for it; `acts(method)`: whether what it makes the page go to is waited for |
 | `reply` | `refusal`, `result_of(frame, method)`, `size`, `entries`: a page's reply, each `None` where it is not what the method answers |
-| `responses` | `Responses {collect(request), is_asked, asks(Ticket, Asked), is_open, head, body, give_up, ended, cancel, leave, take, nothing}`: the filters of `collect`, and the responses that are kept until `take` has given them, by their `Ticket` (`Page(id)`, `Document`, `Refused`); `is_withheld(name)`: a header that is never given; `is_preflight(fetch)`; `matches(pattern, text)`; `MAX_KEPT` (64 MiB), `MAX_SENT`, `MAX_ADDRESS` |
+| `responses` | `Responses {collect(request), is_asked, asks(Ticket, Asked), is_open, head, body, give_up, ended, cancel, leave, take, nothing, hush(number, url, is_preflight), hushed(number), leads(url), is_leading, is_led_to(url)}`: the filters of `collect`, and the responses that are kept until `take` has given them, by their `Ticket` (`Page(id)`, `Document`, `Refused`); `is_withheld(name)`: a header that is never given; `is_preflight(fetch)`; `matches(pattern, text)`; `MAX_KEPT` (64 MiB), `MAX_SENT`, `MAX_ADDRESS` |
 | `result` | `node`, `nodes`, `member`, `place`, `rect`, `size`, `picture_head`, `info`: the results' texts, a length exact in CSS pixels; `cut(text, most)` |
 | `wait` | `Awaited {named, is_reached(visible)}`: when a wait ends; `time_of(request, session)`, `GRACE_MS` |
 | `console` | `Console {new, push(generation, severity, message), result}`: the last 128 entries |

@@ -217,6 +217,7 @@ response: use `wait` for what they make of it.
 - A redirect is a response by itself, and where it leads is another request, which a filter has to match too.
 - A response that scripts may not read by CORS comes too. A CORS preflight does not.
 - A response whose body goes on and on comes when it ends.
+- What the page sends while it is [handed over](#handing-the-page-over) does not come.
 
 **Taking slowly holds up neither the page nor a command**, but what is kept counts toward the session's memory. `collect` with no filters, `[]`, drops it all.
 
@@ -301,10 +302,13 @@ a `screenshot`.
 A program that needs a person to sign in gives the page to the host's user with `handOver`. Until it is over, every method that acts in the page or
 could bring what the user types answers `HANDED_OVER` and does nothing: `navigate`, `back`, `forward`, `reload`, `click`, `type`, `key`, `input`,
 `scroll`, `importState`, `evaluate`, `screenshot`, `text`, `attribute` and `console`. `info`, `query`, `queryAll`, `rect`, `wait`, `exportState`,
-`takeBack` and `close` go on, so wait with `wait` for an element that only a signed-in user's page has.
+`collect`, `take`, `takeBack` and `close` go on, so wait with `wait` for an element that only a signed-in user's page has.
 
 A selector may then ask of an attribute whether it is there, as in `[data-user]`, or its whole value, as in `[name="pin"]`. Parts of a value
 (`^=`, `*=` and the like), a flag for its case, and the attribute `value` are `HANDED_OVER`, since many pages copy what is typed there.
+
+`take` gives no response to what the page sends meanwhile, now or later, nor where a redirect sends it on, since what is typed may be in it. Filters that `collect`
+gives meanwhile hold for what is sent after. What was kept before can still be taken, and what was sent before may still come.
 
 flint gives the program nothing of what is typed. A page's own script still can: where it copies what is typed into an attribute, its address
 (`info`, and the events), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
