@@ -28,7 +28,7 @@ while os.open(os.devnull, os.O_RDONLY) < 5:
 PAGES = {
     "/form": """<!doctype html><title>Sign in</title><style>body { margin: 0; font: 20px/30px monospace } input, select { position: absolute; left: 10px; width: 200px; height: 30px; border: 0; padding: 0; margin: 0; font: inherit; background: #eee; outline: 0 }</style>
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><div style="position: absolute; top: 200px; width: 50px; height: 50px; background: #00f; cursor: crosshair" onclick="document.title = 'Clicked'; style.background = '#0f0'"></div>""",
-    "/next": "<!doctype html><title>Next</title><body style='background: #0a0'>",
+    "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/busy": "<!doctype html><title>Busy</title><body style='margin: 0'><div id=d style='height: 2000px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; requestAnimationFrame(step); })()</script>",
 }
 
@@ -238,6 +238,10 @@ def shows(host):
     old = host.page["generation"]
     host.open("/next")
     check(host.page["generation"] != old and host.at_pixel(5, 5) == (0, 0xAA, 0) and host.picture[:2] == (600, 450), "the next document is shown in the same place", host.page)
+    check(host.ask("evaluate", source="() => first", args=[])["result"]["value"] == [400, 300, 1.5], "which its first script knows", None)
+    check(host.ask("info")["result"]["viewport"] == {"width": 400, "height": 300}, "and so does the program", None)
+    refused = host.ask("viewport", width=800, height=600)
+    check(not refused["ok"] and refused["error"]["code"] == "INVALID_REQUEST", "the program does not change the size of what a host shows", refused)
     host.do(*click(20, 220), generation=old)
     host.say({"hide": {"page": 0}})
     host.quiet()
@@ -245,6 +249,7 @@ def shows(host):
     host.ask("evaluate", source="() => { document.body.style.background = '#00f' }", args=[])
     host.quiet()
     check(host.rects == [], "what is hidden is painted no more", host.rects)
+    check(host.ask("viewport", width=800, height=600)["ok"], "and has the size that the program says", None)
     host.show()
     check(host.until(lambda: host.picture[:2] == (400, 300)) and host.at_pixel(5, 5) == (0, 0, 255), "and comes back as it is then", host.picture[:2])
 

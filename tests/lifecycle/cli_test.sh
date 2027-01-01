@@ -31,4 +31,8 @@ refused run_alone run
 refused run_without_path run --config
 refused run_with_more run --config a.json b
 refused run_misspelled run --conf a.json
+refused run_with_more_than_a_view run --config a.json --view more
+# A view's two streams are the caller's, at descriptors 3 and 4.
+refused run_with_a_view_without_streams run --config a.json --view 3<&- 4>&-
+refused run_with_a_view_without_its_output run --config a.json --view 3< /dev/null 4>&-
 refused config_first --config a.json run

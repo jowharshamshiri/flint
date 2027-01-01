@@ -616,7 +616,7 @@ class Wire(Target):
 
 # --- 7. The internal protocol. ------------------------------------------------------------------------------------------------------
 
-KINDS = ["request", "reply", "chunk", "cancel", "storageRead", "storageWrite", "renderJob", "renderReply", "fatal"]
+KINDS = ["request", "reply", "chunk", "cancel", "storageRead", "storageWrite", "renderJob", "renderReply", "fatal", "view"]
 CODES = ["INVALID_REQUEST", "DUPLICATE_ID", "UNSUPPORTED", "POLICY_DENIED", "TLS_ERROR", "NETWORK_ERROR", "TIMEOUT", "RESOURCE_LIMIT", "NO_DOCUMENT", "NO_HISTORY", "INVALID_SELECTOR", "STALE_NODE", "NOT_INTERACTABLE", "JS_EXCEPTION",
          "SERIALIZATION", "PROCESS_CRASH", "INTERNAL"]
 COUNTER = re.compile(r"0|[1-9][0-9]{0,19}")
