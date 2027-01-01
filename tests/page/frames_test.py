@@ -572,7 +572,7 @@ def main():
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:
-            flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder)
+            flint = Flint(launcher_of(sys.argv[1]), [origin, other], folder, 30000)
             try:
                 part(Page(flint, origin, other))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
