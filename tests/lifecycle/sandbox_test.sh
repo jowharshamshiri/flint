@@ -79,9 +79,14 @@ out=$(ulimit -S -s 4096 && "$rt/flint" --self-test 2> "$STDERR_FILE") || fail "s
 [[ $out == '{"selfTest":"passed",'* ]] || fail "stack: printed $out"
 status=0
 out=$(ulimit -s 4096 && "$rt/flint" --self-test 2> "$STDERR_FILE") || status=$?
-[ "$status" = 3 ] && [ -z "$out" ] || fail "stack: with a hard limit of 4 MiB it exited with $status and printed $out"
-[ "$(cat "$STDERR_FILE")" = '{"level":"error","code":"STARTUP","message":"launcher: the hard limit of the stack (ulimit -H -s) is under the 16 MiB that flint needs"}' ] ||
-  fail "stack: said $(cat "$STDERR_FILE")"
+if (ulimit -s 4096 && ulimit -s 16384) 2> /dev/null; then
+  # The host's root may raise a hard limit too.
+  [ "$status" = 0 ] && [[ $out == '{"selfTest":"passed",'* ]] || fail "stack: with a hard limit of 4 MiB that may be raised it exited with $status and printed $out"
+else
+  [ "$status" = 3 ] && [ -z "$out" ] || fail "stack: with a hard limit of 4 MiB it exited with $status and printed $out"
+  [ "$(cat "$STDERR_FILE")" = '{"level":"error","code":"STARTUP","message":"launcher: the hard limit of the stack (ulimit -H -s) is under the 16 MiB that flint needs"}' ] ||
+    fail "stack: said $(cat "$STDERR_FILE")"
+fi
 echo "PASS stack"
 
 # A caller's hard limit of core dumps of 0, as sudo sets it, is no matter to flint, whatever kernel.core_pattern is.
