@@ -382,7 +382,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 
 The supervisor puts the page's number and generation into each picture itself. So a page cannot give its picture out as another's, and a host that shows whose page it is takes the origin of the generation that the picture has, which `page` told before the first picture of it.
 
-**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; the dialogs of `alert`, `confirm` and `prompt`, which return at once; pages that a page opens; frames of another origin, which stay blank (F14).
+**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; the dialogs of `alert`, `confirm` and `prompt`, which a page does not have; pages that a page opens; frames of another origin, which stay blank (F14).
 
 ## 9. Functional requirements and compatibility profile
 
