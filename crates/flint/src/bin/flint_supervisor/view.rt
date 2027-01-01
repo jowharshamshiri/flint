@@ -47,12 +47,36 @@ struct Told {
 /// What the host asks of the page's worker: the payload of a frame of the kind `view`.
 pub type Words = Vec<u8>;
 
+/// A dialog of the page's script, for which it waits.
+#[derive(Drop)]
+struct Dialog {
+    /// As the host was told.
+    number: u64,
+    /// The page's request.
+    request: u64,
+}
+
+/// What a user said to a dialog: the page's request, and the result that it is answered with.
+pub type Answer = (u64, Vec<u8>);
+
+/// How long before a command's time ends a dialog that is open is dismissed, in milliseconds, so that the page can go on with the command.
+pub const DISMISS_MS: u64 = 300;
+
+/// The longest text of a dialog, in bytes: what the worker cuts it to, at most 3 a UTF-16 unit.
+const DIALOG_BYTES: usize = 3 * 4096;
+
 #[derive(Drop)]
 pub struct View {
     /// What came of a frame of the host's, and of the worker's.
     host: Frames,
     worker: Frames,
     place: Option<Place>,
+    /// It can show dialogs, and the one that is open.
+    dialogs: bool,
+    dialog: Option<Dialog>,
+    asked: u64,
+    /// What a dialog was answered with, until the page is told.
+    answer: Option<Answer>,
     /// The size that the program gives the page, which it has while no host shows it.
     program: (u32, u32),
     document: Option<Document>,
@@ -74,7 +98,7 @@ pub struct View {
 impl View {
     pub fn new() -> View {
         View {
-            host: Frames::new(), worker: Frames::new(), place: None, program: (1280, 720), document: None, title: Vec::new(), loaded: false, told: None, floats: false,
+            host: Frames::new(), worker: Frames::new(), place: None, dialogs: false, dialog: None, asked: 0, answer: None, program: (1280, 720), document: None, title: Vec::new(), loaded: false, told: None, floats: false,
             queue: VecDeque::new(), sent: 0, waiting: 0, over: false, gone: false,
         }
     }
@@ -120,14 +144,15 @@ impl View {
         words.raw(b"{\"ended\":{\"reason\":");
         words.string(why);
         words.raw(b"}}");
+        self.dismiss();
         self.put(view::words(&words.bytes));
         self.over = true;
         self.place.take().map(|_| view::hide(self.program))
     }
 
-    /// Writes what the host takes.
+    /// Writes what the host takes. Once it takes nothing any more the view is over, which the worker is to be told.
     #[unconfined]
-    pub fn flush(&mut self) {
+    pub fn flush(&mut self) -> Option<Words> {
         while let Some(first) = self.queue.front() {
             let rest = first.get(self.sent..).unwrap_or(&[]);
             if rest.len() == 0 {
@@ -140,15 +165,19 @@ impl View {
                     self.sent = self.sent.saturating_add(count);
                     self.waiting = self.waiting.saturating_sub(count);
                 }
-                Written::Full => return,
+                Written::Full => return None,
                 Written::Gone => {
                     self.gone = true;
+                    self.over = true;
                     self.queue = VecDeque::new();
                     self.waiting = 0;
                     self.sent = 0;
+                    self.dismiss();
+                    return self.place.take().map(|_| view::hide(self.program));
                 }
             }
         }
+        None
     }
 
     /// Reads what the host says: what the worker is to be told of it, in order.
@@ -180,13 +209,25 @@ impl View {
 
     fn act(&mut self, said: Said) -> Option<Words> {
         match said {
-            Said::Show { page: PAGE, place } => {
-                let words = view::show(&place);
+            Said::Show { page: PAGE, place, dialogs } => {
+                let words = view::show(&place, dialogs);
+                self.dialogs = dialogs;
+                if !dialogs {
+                    self.dismiss();
+                }
                 self.place = Some(place);
                 self.tell();
                 Some(words)
             }
+            Said::Answer { page: PAGE, number, accepts, text } => {
+                // One to a dialog that was dismissed meanwhile is none.
+                if let Some(dialog) = self.dialog.take_if(|dialog| dialog.number == number) {
+                    self.answer = Some((dialog.request, result_of(accepts, &text)));
+                }
+                None
+            }
             Said::Hide { page: PAGE } => {
+                self.dismiss();
                 self.place = None;
                 self.told = None;
                 self.floats = false;
@@ -204,6 +245,9 @@ impl View {
 
     /// The worker has another document, or none: what of the last one's is not whole is nothing. Where it is to be shown.
     pub fn enter(&mut self, document: Option<Document>) -> Option<Words> {
+        // The page that waited for it is gone.
+        self.dismiss();
+        self.answer = None;
         self.worker = Frames::new();
         self.title = Vec::new();
         self.loaded = false;
@@ -213,7 +257,51 @@ impl View {
             self.put(view::words(b"{\"float\":{\"page\":0,\"at\":null}}"));
         }
         self.tell();
-        self.place.as_ref().map(view::show)
+        self.place.as_ref().map(|place| view::show(place, self.dialogs))
+    }
+
+    /// The page's request `request` asks its user by a dialog, which the host is told of: false if it is none as the worker may ask.
+    pub fn ask(&mut self, request: u64, dialog: Value<'_>) -> bool {
+        let Some((kind, text, offered)) = dialog_of(dialog) else { return false };
+        let (Some(document), None, true) = (&self.document, &self.dialog, self.dialogs && self.place.is_some()) else {
+            // It asks as the host goes, or more than one at a time.
+            self.answer = Some((request, result_of(false, b"")));
+            return true;
+        };
+        self.asked = self.asked.saturating_add(1);
+        let mut words = Text::new();
+        words.raw(b"{\"dialog\":{\"page\":0,\"open\":{\"number\":");
+        words.counter(self.asked);
+        words.raw(b",\"kind\":");
+        words.string(kind);
+        words.raw(b",\"origin\":");
+        words.string(&document.origin);
+        words.raw(b",\"text\":");
+        words.string(text);
+        words.raw(b",\"offered\":");
+        words.string(offered);
+        words.raw(b"}}}");
+        self.put(view::words(&words.bytes));
+        self.dialog = Some(Dialog { number: self.asked, request });
+        true
+    }
+
+    /// Whether the page waits for its user's word.
+    pub fn asks(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    /// Ends the dialog that is open, as if the user had dismissed it.
+    pub fn dismiss(&mut self) {
+        if let Some(dialog) = self.dialog.take() {
+            self.answer = Some((dialog.request, result_of(false, b"")));
+            self.put(view::words(b"{\"dialog\":{\"page\":0,\"open\":null}}"));
+        }
+    }
+
+    /// What the page is to be told of its dialog.
+    pub fn take_answer(&mut self) -> Option<Answer> {
+        self.answer.take()
     }
 
     /// Tells the host how the page is, if that is other than it was told.
@@ -322,6 +410,27 @@ impl View {
         }
         Some(())
     }
+}
+
+/// The kind, the text and the offered answer of a dialog that the worker asks for.
+fn dialog_of<'a>(dialog: Value<'a>) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+    if dialog.kind() != Kind::Object || text::unknown_member(dialog, &["kind", "text", "offered"]).is_some() {
+        return None;
+    }
+    let text = |name: &str| -> Option<&'a [u8]> { dialog.get(name)?.as_str().map(|text| text.as_bytes()).filter(|text| text.len() <= DIALOG_BYTES) };
+    let kind = text("kind").filter(|&kind| kind == b"alert" || kind == b"confirm" || kind == b"prompt")?;
+    Some((kind, text("text")?, text("offered")?))
+}
+
+/// The reply to the page's request.
+fn result_of(accepts: bool, text: &[u8]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"ok\":true,\"streamed\":false,\"result\":{\"accept\":");
+    out.boolean(accepts);
+    out.raw(b",\"text\":");
+    out.string(text);
+    out.raw(b"}}");
+    out.bytes
 }
 
 /// `{"x","y"}`: where something floats, in CSS pixels, no farther than a page reaches.

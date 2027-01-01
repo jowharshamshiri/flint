@@ -28,7 +28,9 @@ while os.open(os.devnull, os.O_RDONLY) < 5:
 PAGES = {
     "/form": """<!doctype html><title>Sign in</title><style>body { margin: 0; font: 20px/30px monospace } input, select { position: absolute; left: 10px; width: 200px; height: 30px; border: 0; padding: 0; margin: 0; font: inherit; background: #eee; outline: 0 }</style>
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><div style="position: absolute; top: 200px; width: 50px; height: 50px; background: #00f; cursor: crosshair" onclick="document.title = 'Clicked'; style.background = '#0f0'"></div>""",
+    "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
+    "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
     "/busy": "<!doctype html><title>Busy</title><body style='margin: 0'><div id=d style='height: 2000px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; requestAnimationFrame(step); })()</script>",
 }
 
@@ -97,6 +99,7 @@ class Host:
         self.unread, self.ended = b"", False
         # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
         self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
+        self.dialog = None
         self.seen, self.rects, self.whole, self.before = 0, [], True, None
 
     def ask(self, method, **params):
@@ -110,8 +113,8 @@ class Host:
         body = bytes([kind]) + (words if isinstance(words, bytes) else json.dumps(words).encode())
         os.write(self.to, struct.pack(">I", len(body)) + body)
 
-    def show(self, width=400, height=300, scale=1, page=0):
-        self.say({"show": {"page": page, "width": width, "height": height, "scale": scale}})
+    def show(self, width=400, height=300, scale=1, page=0, **more):
+        self.say({"show": {"page": page, "width": width, "height": height, "scale": scale, **more}})
 
     def do(self, *events, generation=None):
         self.number += 1
@@ -144,6 +147,8 @@ class Host:
                     self.shape = value["shape"]
                 elif name == "copied":
                     self.copied = value["text"]
+                elif name == "dialog":
+                    self.dialog = value["open"]
                 elif name == "ended":
                     self.over = value["reason"]
                 else:
@@ -298,6 +303,83 @@ def breaks(host):
     host.ask("evaluate", source="() => { document.body.style.background = '#00f' }", args=[])
     host.quiet()
     check(host.rects == [], "and nothing more comes", host.rects)
+    own_size(host, "the page has the program's size again")
+
+
+def asks(host):
+    """Script waits in its dialogs for what the user says, and no longer than there is one who can."""
+    value = lambda source: host.ask("evaluate", source=source, args=[])["result"]["value"]
+    answer = lambda **said: host.say({"answer": {"page": 0, "dialog": host.dialog["number"], **said}})
+    host.show(dialogs=True)
+    host.open("/asks")
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.dialog), "a dialog goes to the host", None)
+    check(host.dialog == {"number": "1", "kind": "alert", "origin": host.origin, "text": "one\ntwo", "offered": ""}, "with its text, and whose it is", host.dialog)
+    answer(accept=True)
+    check(host.until(lambda: host.dialog and host.dialog["kind"] == "confirm"), "one comes after the other", host.dialog)
+    answer(accept=True)
+    check(host.until(lambda: host.dialog and host.dialog["kind"] == "prompt"), "and a third", host.dialog)
+    check(host.dialog["offered"] == "me", "that offers an answer", host.dialog)
+    answer(accept=True, text="you")
+    check(value("() => said") == [["start"], None, True, "you"], "script has what the user said", None)
+    for name, ends in (("is dismissed", lambda: answer(accept=False, text="no")), ("is open as the host hides the page", lambda: host.say({"hide": {"page": 0}}))):
+        host.dialog = None
+        host.show(dialogs=True)
+        host.ask("evaluate", source="() => { said.length = 0; setTimeout(() => said.push(confirm('a') , prompt('b', 'c'))) }", args=[])
+        check(host.until(lambda: host.dialog), "a dialog of a timer's", None)
+        ends()
+        if name == "is dismissed":
+            check(host.until(lambda: host.dialog and host.dialog["kind"] == "prompt"), "the next", host.dialog)
+            answer(accept=False)
+        check(value("() => said") == [False, None], f"one that {name} says no", None)
+    # A command that the page cannot do meanwhile dismisses it in time.
+    host.show(dialogs=True)
+    host.dialog = None
+    host.ask("evaluate", source="() => { setTimeout(() => { said = confirm('a') }) }", args=[])
+    check(host.until(lambda: host.dialog), "one is open", None)
+    began = time.monotonic()
+    check(value("() => said") is False and time.monotonic() - began < 10, "a command ends it before its own time ends", time.monotonic() - began)
+    check(host.until(lambda: host.dialog is None), "which the host is told", host.dialog)
+    host.show()
+    check(value("() => [alert('x'), confirm('x'), prompt('x', 'y')]") == [None, False, None], "a host without dialogs has none", host.dialog)
+    check("nobody sees" in json.dumps(host.ask("console")["result"]), "which the console says", None)
+
+
+def own_size(host, what):
+    """The page is as large as the program has it, and no scale is left of the host's."""
+    sizes = lambda: host.ask("evaluate", source="() => [innerWidth, innerHeight, devicePixelRatio]", args=[])["result"]["value"]
+    end = time.monotonic() + 5
+    while (found := sizes()) != [1280, 720, 1] and time.monotonic() < end:
+        time.sleep(0.05)
+    check(found == [1280, 720, 1] and host.ask("info")["result"]["viewport"] == {"width": 1280, "height": 720}, what, found)
+    check(host.ask("viewport", width=800, height=600)["ok"], "which the program may change", None)
+
+
+def leaves(host):
+    """A host that ends the stream that it speaks on."""
+    host.show(400, 300, 2)
+    host.open("/form")
+    os.close(host.to)
+    host.to = os.open(os.devnull, os.O_WRONLY)
+    check(host.until(lambda: host.over), "a host that ends its stream is told that the view is over", host.over)
+    own_size(host, "and the page has the program's size again")
+
+
+def deaf(host):
+    """A host that takes nothing any more, though it speaks still."""
+    host.show(400, 300, 2)
+    host.open("/form")
+    os.close(host.of)
+    host.of, end = os.pipe()
+    os.close(end)
+    host.do(*click(20, 220))
+    own_size(host, "once nobody takes the pictures the page has the program's size again")
+
+
+def titles(host):
+    host.show()
+    host.open("/long")
+    check(host.page["title"] == "x" * 1023, "a long title is cut, and not within a character", host.page["title"][-3:])
 
 
 def timed(host):
@@ -316,7 +398,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, slow, breaks, timed]
+PARTS = [shows, types, asks, slow, breaks, leaves, deaf, titles, timed]
 
 
 def main():

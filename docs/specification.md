@@ -317,16 +317,17 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | Loads pages, reads documents, runs script in them, has cookies and snapshots | yes | no |
 | Sees the page | `screenshot` | every change, as it comes |
 | Acts in the page | the commands, `input` among them | input |
-| Learns of | answers | the page's origin and title, the pointer's shape |
+| Learns of | answers | the page's origin and title, the pointer's shape, dialogs |
 | When it ends | the session ends | the view ends; the session and the page go on |
 
 **The view's streams** are frames: a length of 4 bytes, big-endian, at most 16 MiB, a byte that says the kind, and the frame. Kind 1 is a JSON object, kind 2 a picture. Everything of one direction is in one stream, so that its order says what came first. Input from the host that does not fit this, or `schemas/view-v1.json`, ends the view, and is told in a last frame. There are no descriptors, handles or memory that two processes share: any language and any system has streams of bytes.
 
 | Host to Flint | Says |
 |---|---|
-| `show` | show the page in this width, height and scale, or in others than before |
+| `show` | show the page in this width, height and scale, or in others than before; whether the host can show dialogs |
 | `hide` | paint it no more |
 | `input` | a number that rises, the generation of the document that the user saw, and events: those of the command `input` (§8.2) |
+| `answer` | what the user said to a dialog |
 
 | Flint to host | Says |
 |---|---|
@@ -335,6 +336,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `cursor` | the pointer's shape, by CSS's names |
 | `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
 | `copied` | text that the user copied or cut in a field |
+| `dialog` | script of the page asks its user something by `alert`, `confirm` or `prompt`: the text and whose it is; or that it does no more |
 | `ended` | that the host broke the view, and how |
 
 **The picture.** A picture frame has the page, the generation of its document, the layer, the number of the last input that the page had done with before, the size of the whole, a rectangle, whether it is the last of this picture, and then the rectangle's rows as RGBA, 8 bits each, opaque. The host keeps the whole picture, puts each rectangle into it, and shows it after the last. The page is painted when something changed and a host shows it, at most once for each of its animation frames, 60 a second, after all input that waits; only the rectangle around what changed is sent. No picture is painted while the last one is not taken, so a slow host gets fewer pictures and not later ones. What floats over the page is a layer of its own with its own size and place: the host lays it over the picture, and may let it reach out of the view, where the page itself cannot. The insertion point, a field's selection, the message of a field that is not valid and what floats are in the view and never in a `screenshot`.
@@ -342,6 +344,8 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 **Size and scale.** Width and height are in CSS pixels; the picture has as many pixels as they come to at the scale, from 1 to 4, and at most 3840 by 2160. The scale is taken to the nearest 120th. The page is painted for it, text and lines sharp in it, and `devicePixelRatio` says it. All places in input are in CSS pixels, taken to the nearest 64th. While a host shows the page its size is the page's viewport, and the command `viewport` answers INVALID_REQUEST. Of several pictures that a page offers for screens of several densities (`srcset`, `image-set()`) the one for a scale of 1 is shown.
 
 **Input.** The events are those of the command `input`, and do what they do there. The host says which editing command a key is, since systems differ. Input for the generation of a document that is not there any more is dropped.
+
+**Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open shortly before a command's time ends is dismissed, and so is one that the host leaves. The text is the page's, and the host has to say whose it is: the message has the origin.
 
 **What a person types** is in no line of the protocol, no diagnostic and no error that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does, and a program can read it there by the commands that read a page.
 
@@ -357,7 +361,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 
 The supervisor puts the page's number and generation into each picture itself. So a page cannot give its picture out as another's, and a host that shows whose page it is takes the origin of the generation that the picture has, which `page` told before the first picture of it.
 
-**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; the dialogs of `alert`, `confirm` and `prompt`, which a page does not have; pages that a page opens; frames of another origin, which stay blank (F14).
+**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; a question before a page is left (`beforeunload`); pages that a page opens; frames of another origin, which stay blank (F14).
 
 ## 9. Functional requirements and compatibility profile
 
