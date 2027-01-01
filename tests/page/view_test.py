@@ -57,6 +57,12 @@ i.onkeydown = e => { if (e.key == 'Escape') { think(); history.pushState(0, '', 
     # Asks its user as the parser puts an element in, which stands still meanwhile.
     "/parses": """<!doctype html><title>Parses</title><script>window.said = []; customElements.define('x-ask', class extends HTMLElement { connectedCallback() { said.push('in', confirm('go on?')); } });
 </script><x-ask>a</x-ask><p id=after>after</p><script>said.push(document.querySelectorAll('x-ask').length)</script><x-ask>b</x-ask><p id=last>last</p>""",
+    # Writes down each event that a hand makes, with what script can tell of it.
+    "/hears": """<!doctype html><title>Hears</title><style>* { font: 20px/30px monospace; padding: 0; margin: 0; border: 0 } input, select, #d { position: absolute; left: 0; width: 200px; height: 30px } #d { top: 100px; height: 60px; overflow: auto }</style>
+<body style="height: 3000px"><input id=i style="top: 0"><select id=s style="top: 40px"><option>one<option>two</select><div id=d><div style="height: 300px">text to select</div></div><script>window.heard = [];
+for (const type of 'pointerover pointerenter pointerout pointerleave pointermove pointerdown pointerup mouseover mouseout mousemove mousedown mouseup click dblclick auxclick contextmenu wheel scroll keydown keypress keyup beforeinput input change focus blur select copy cut paste selectionchange'.split(' '))
+  addEventListener(type, e => heard.push([type, e.constructor.name, e.target.id ?? e.target.nodeName, e.isTrusted, e.bubbles, e.cancelable, ...'clientX clientY button buttons detail deltaX deltaY key code repeat shiftKey ctrlKey altKey metaKey inputType data pointerId pointerType'.split(' ').map(name => e[name] ?? null),
+    e.clipboardData?.getData('text') ?? null, navigator.userActivation?.isActive ?? null]), true);</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
     "/busy": "<!doctype html><title>Busy</title><body style='margin: 0'><div id=d style='height: 2000px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; requestAnimationFrame(step); })()</script>",
@@ -384,6 +390,35 @@ def slow(host):
     check(host.until(lambda: host.picture is not None and host.seen == 0 and len(host.rects) > 8), "the host gets pictures once it reads", len(host.rects))
 
 
+def alike(host):
+    """The same acts make the same events, done by the host's user or by the program's `input`."""
+    acts = [[{"type": "move", "x": 5, "y": 5}], click(20, 10), *[letter(text) for text in "a\u00e9"], [{"type": "keyDown", "key": "b", "code": "KeyB", "text": "b", "repeat": True, "modifiers": ["CapsLock"]}, {"type": "keyUp", "key": "b", "code": "KeyB"}],
+            [{"type": "keyDown", "key": "ArrowLeft", "code": "ArrowLeft", "command": "selectWordBackward", "modifiers": ["Control", "Shift"]}, {"type": "keyUp", "key": "ArrowLeft"}],
+            [{"type": "edit", "command": "cut"}], [{"type": "keyDown", "key": "v", "command": "paste", "text": "pasted words", "modifiers": ["Control"]}, {"type": "keyUp", "key": "v"}], [{"type": "text", "text": "\u6f22"}],
+            click(20, 10) + click(20, 10), [{"type": "down", "x": 20, "y": 10, "button": "right"}, {"type": "up", "x": 20, "y": 10, "button": "right"}], [{"type": "keyDown", "key": "Tab"}, {"type": "keyUp", "key": "Tab"}],
+            [{"type": "keyDown", "key": "ArrowDown"}, {"type": "keyUp", "key": "ArrowDown"}], [{"type": "move", "x": 10, "y": 115}, {"type": "down", "x": 10, "y": 115, "button": "left"}, {"type": "move", "x": 90, "y": 115}, {"type": "up", "x": 90, "y": 115, "button": "left"}],
+            [{"type": "wheel", "x": 20, "y": 120, "dx": 0, "dy": 40}], [{"type": "wheel", "x": 300, "y": 250, "dx": 0, "dy": 60}], [{"type": "out"}]]
+    heard = []
+    host.show()
+    for by_host in (True, False):
+        host.open("/hears")
+        for act in acts:
+            if by_host:
+                seen = host.do(*act)
+                host.until(lambda: host.seen >= seen, 2)
+            else:
+                check(host.ask("input", events=act)["ok"], "the program does it", act)
+            # What an act has come only later, such as a scroll's event with the next frame, is before the next act's.
+            host.ask("evaluate", source="() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(0))))", args=[])
+        heard.append(host.ask("evaluate", source="() => [heard, i.value, s.value, scrollY, d.scrollTop]", args=[])["result"]["value"])
+    (by_user, *after), (by_program, *after_program) = heard
+    kinds = {event[0] for event in by_user}
+    check({"pointermove", "mousedown", "click", "dblclick", "contextmenu", "wheel", "scroll", "keydown", "keypress", "keyup", "beforeinput", "input", "change", "focus", "blur", "cut", "paste"} <= kinds, "a page hears events of each kind", sorted(kinds))
+    differ = next(((n, one, other) for n, (one, other) in enumerate(zip(by_user + [None], by_program + [None])) if one != other), None)
+    check(differ is None and len(by_user) == len(by_program), f"{len(by_user)} events are the same, in the same order", (len(by_user), len(by_program), differ))
+    check(after == after_program, "and so is what is left of them", (after, after_program))
+
+
 def breaks(host):
     host.show()
     host.open("/form")
@@ -502,6 +537,9 @@ def typed(host):
     for how, word in words.items():
         forms = forms_of(word)
         check(not any(form in written for form in forms), f"what was {how} is in none of it", None)
+    # Nor does it come letter by letter: a key has no line of its own, and nothing that flint writes names one.
+    told = [word for word in (b'"key"', b'"text"', b'"number"', b"keyDown", b"KeyK") if word in written]
+    check(not told, "nor key by key", told)
 
 
 def keys(host):
@@ -1048,7 +1086,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, carets, hands, keeps, takes, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, alike, keys, carets, hands, keeps, takes, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
