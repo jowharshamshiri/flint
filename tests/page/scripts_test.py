@@ -130,6 +130,8 @@ def sizes(page):
     border = page.run("""async () => { log = []; const p = new ResizeObserver(l => log.push(l[0].borderBoxSize[0].inlineSize)); p.observe($('box'), { box: 'border-box' }); await frame(); await frame();
         $('box').style.borderWidth = '10px'; await frame(); await frame(); p.disconnect(); return log; }""")
     check(border == [124.5, 140.5], "a border box is observed where that is asked for", border)
+    same = page.run("""async () => { let n = 0; errors = []; const p = new ResizeObserver(() => { n++; p.observe($('box')); }); p.observe($('box')); await frame(); await frame(); await frame(); p.disconnect(); return [n, errors.length]; }""")
+    check(same == [1, 0], "an element that is observed already goes on as it is", same)
     # What a callback makes deeper is told of in the same frame, and what is as deep or less in the next, with an error.
     loops = page.run("""async () => { log = []; errors = []; let n = 0; const p = new ResizeObserver(l => { for (const e of l) { log.push(e.target.id + n); } if (n++ === 0) { $('box').style.width = '300px'; $('in').style.width = '100px'; } });
         p.observe($('box')); p.observe($('in')); await frame(); await frame(); await frame(); p.disconnect(); return [log, errors]; }""")
