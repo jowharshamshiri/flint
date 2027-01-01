@@ -184,9 +184,8 @@ whose helper is missing runs without it, and may still pass.
 
 The cases that run at `page`, of the five manifests html-dom.json, css.json, webapi.json, layout-paint.json and forms.json, are `//tests/page:wpt_test`: each is a
 page that `flint run` navigates to in a session of its own, on WPT's own test server. testharness.js reports to its window, which
-`evaluate` reads; what testdriver.js asks for, a click, keys and simple pointer actions, is done with the commands `click`, `key` and
-`type`, and a gesture that no command makes is refused; pictures are those of `screenshot`. A first move of the pointer alone is taken only for a
-click elsewhere to come from there, and a page judged before that click fails. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
+`evaluate` reads; what testdriver.js asks for, a click, keys, and the actions of a mouse, a wheel and a keyboard, is done with the commands `click` and
+`input`, and a touch or a pen is refused; pictures are those of `screenshot`. The runtime is Flint's in all but two places. Flint allows `http` for literal loopback
 addresses alone and no name that resolves to one, and WPT's server is `http://web-platform.test` on loopback: the gate's supervisor
 (`crates/flint/src/bin/flint_supervisor/wpt.rt`) takes `http` origins with names, and its network helper (`tests/page/wpt_names.c`) finds WPT's names,
 and nothing else, on loopback.
@@ -231,7 +230,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
 | `streams` | the same | `streamHTML` and its kin, which return a WritableStream |
 | `trusted-types` | F04, F07, F08 | Trusted Types |
-| `input-events-outside-profile` | F12: keyboard/pointer/mouse/input/change/submit events | Touch, wheel, composition, drag and device events, and pointer actions that no command of §8.2 has: a button held between two commands, a pointer that only moves |
+| `input-events-outside-profile` | F12: keyboard/pointer/mouse/wheel/clipboard/input/change/submit events | Touch, composition, drag and device events, the `mousewheel` of old, and `setPointerCapture` |
 | `layout-outside-profile` | F07, F10 | CSS scroll snapping, VisualViewport |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
@@ -247,8 +246,6 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
 | `values-outside-profile`, by subtest: `-webkit-right` | F10; CSS Text 3 #text-align-property | `/css/css-align/blocks/justify-self-text-align-2.html` sets aside its block of `justify-self: normal`, which `text-align: -webkit-right` is to move: no frozen standard has the value, so the declaration is invalid |
-| `input-events-outside-profile` | F12's list of events; §8.2: absolute document scroll | `/css/css-overflow/scroll-inside-with-border-radius.html`, whose only input is a wheel over a box that scrolls |
-| `gestures-without-a-command` | §8.2: `click` {node}, and `key` | `/css/css-text-decor/invalidation/text-decoration-thickness.html`, which hovers a link with a pointer that only moves |
 | `values-outside-profile`, by subtest: ruby | F10 | `/css/css-align/blocks/align-content-block-display-coverage.html` sets aside `display: ruby-text`, a value that Flint does not have |
 | `values-outside-profile`, by subtest: `fit-content()` | F10: calc/min/max/clamp | `/css/css-tables/fixed-layout-2.html` sets aside its table of `width: fit-content(0)`, a function of CSS Sizing 4 |
 | `range`, by id | F07: APIs outside profile absent | Four cases of `css-text/` that read what is shown by `getSelection().toString()` or `document.createRange()` alone: `/css/css-text/text-transform/math/text-transform-math-auto-003.html`, `text-transform-full-size-kana-009.html`, `text-transform-upperlower-107.html` and `/css/css-text/white-space/trailing-space-before-block-in-inline-001.html` |
@@ -349,7 +346,6 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `domparser-xmlserializer` | F07: APIs outside profile absent | DOMParser |
 | `structured-clone` | the same | postMessage |
 | `font-loading` | the same | `document.fonts` |
-| `input-events-outside-profile` | F12's list of events; §8.2 | A pointer that only moves |
 | `layout-outside-profile` | F10 | A `meta` element of the name `viewport` |
 | `over-budget` | §11: 100,000 CSS rules | `css-cascade/tons-of-declarations-crash`, which makes 131,072 rules; the page ends with RESOURCE_LIMIT |
 
@@ -918,7 +914,8 @@ page's scripts. It keeps 174 interfaces:
   `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
   `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
 - Input: `UIEvent`, `FocusEvent`, `MouseEvent`, `PointerEvent` (without coalesced and predicted events and the angles),
-  `KeyboardEvent`, `InputEvent` (without `dataTransfer` and target ranges), `SubmitEvent` and `FormDataEvent`.
+  `WheelEvent`, `KeyboardEvent`, `InputEvent` (without `dataTransfer` and target ranges), `ClipboardEvent` with the texts of its `DataTransfer` (without its
+  files and items), `SubmitEvent` and `FormDataEvent`.
 - Forms (F12): `HTMLFormElement`, `HTMLInputElement`, `HTMLTextAreaElement`, `HTMLSelectElement`, `HTMLOptionElement`,
   `HTMLOptGroupElement`, `HTMLButtonElement`, `HTMLLabelElement`, `HTMLFieldSetElement`, `HTMLLegendElement`, `ValidityState`,
   `HTMLFormControlsCollection`, `HTMLOptionsCollection` and `RadioNodeList`, and the `Option` constructor. An `input` whose type F12 does not name (`date`,
@@ -1190,7 +1187,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 462 included, all at `page`, and 1,018 excluded; 64 included cases are partial.
+1,480 cases: 538 included, all at `page`, and 942 excluded; 64 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1204,8 +1201,8 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `forms-outside-profile` | F12's lists of controls and input types; "excluding local file upload" | An `input` of the type `date`, `month`, `week`, `time`, `datetime-local`, `range`, `color`, `image` or `file`; `meter`, `progress`, `output` and `datalist`; the `switch` attribute. By subtest, the same types and elements where a case goes through all of them, and a `datalist` ancestor | 102 |
 | `customizable-select` | F12: native select/option | `appearance: base-select`, `::picker()`, `::checkmark` and `selectedcontent` | 178 |
 | `pickers` | F07: APIs outside profile absent | `showPicker()` | 14 |
-| `input-events-outside-profile` | F12's list of events | Touch, pen and wheel, with `touch-action`; `textInput`, composition and drag events | 134 |
-| `gestures-without-a-command` | §8.2: `click` {node}, and `key` with its named keys | Cases whose every subtest needs a gesture that no command makes: another button, a button held as the pointer moves or between two steps, a click off the center of an element, a pointer that only moves, or a key that `key` does not name: a letter, Space, a modifier, an access key. A case that dispatches its own events, or that `click`, `key`, `type` or `scroll` drives, is in. `type` gives `beforeinput`, `input` and `change`, and no key events. `query` finds no node in a frame and `click` takes a node alone, so what a case asks of an element there leaves too | 76 |
+| `input-events-outside-profile` | F12's list of events | Touch and pen, with `touch-action`, a second mouse; `textInput`, composition and drag events | 124 |
+| `user-agent-widgets` | F12's lists of controls; HTML §15.5, which leaves them to the user agent | The buttons that step a number, the handle that resizes a list, and access keys, none of which Flint has | 5 |
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
@@ -1213,16 +1210,16 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `custom-elements` | F04, F07: the same | Custom elements and `ElementInternals` | 1 |
 | `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
 | `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
-| `structured-clone` | F07: the same | Cases that are told by `postMessage` | 5 |
+| `structured-clone` | F07: the same | Cases that are told by `postMessage` | 6 |
 | `top-layer` | F07, F12 | Modal dialogs | 2 |
 | `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 22 |
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
 | `file-reading` | F07: Blob | Cases whose set-up makes a `File` | 4 |
-| `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too; `textarea::placeholder`, by which three cases color a hint. That a text area's hint keeps its lines, `tests/page/forms_test.py` asks | 12 |
+| `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; `:active` of what a key or a label presses, in two cases; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too; `textarea::placeholder`, by which three cases color a hint. That a text area's hint keeps its lines, `tests/page/forms_test.py` asks | 14 |
 | `abort` | §14: dependencies requiring an excluded feature | `focus-dynamic-type-change-on-blur.html`, which waits by the `get_signal` of testharness.js, an AbortController. What it asks of focus, `tests/page/forms_test.py` asks too | 20 |
 | `encodings` | F03: encoding UTF-8 only | Pages in EUC-JP and windows-1252; the subtest of `accept-charset="iso-8859-1"` | 2 |
 | `embedded-objects` | F14's frames | The focus of a document in an `object`; `submission-checks.window.html`, whose forms go to a `frame` element | 2 |
-| `image-maps` | §9: the profile is finite, and names no image map | `autofocus-area.html` | 1 |
+| `image-maps` | §9: the profile is finite, and names no image map | `autofocus-area.html`, and two cases of the pointer over areas | 3 |
 | `pseudo-elements-in-script` | F07: the same | `UIEvent.pseudoTarget` | 1 |
 | `resize-observer` | F07: the same | By subtest: six of `focus-fixup-rule-one-no-dialogs.html` | 0 |
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |

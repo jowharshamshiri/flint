@@ -91,6 +91,7 @@ An optional parameter has a question mark.
 | `click` | `node` | `{}` |
 | `type` | `text` | `{}` |
 | `key` | `key`: `Tab`, `Shift+Tab`, `Enter`, `Escape`, `Backspace`, `Delete`, `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home` or `End` | `{}` |
+| `input` | `events`: 1 to 256 of the [events of a hand](#input-events) | `copied`: the text that they copied or cut, or null |
 | `scroll` | `x`, `y` | `x`, `y`: where the page is then; `x` is 0 or less in a page that runs from right to left |
 | `evaluate` | `source`, `args`? | `value` |
 | `wait` | `selector`, `state` (`attached`, `visible` or `hidden`), `timeoutMs`? | `node`, or null for `hidden` where nothing matches |
@@ -111,6 +112,9 @@ is hidden, disabled, or covered there. What has `pointer-events: none` covers no
 an action makes the page navigate, the answer comes once the new document has loaded. If the response is 204 or 205 the action has succeeded, and the
 page stays. If it is a download, the page stays and the answer is `UNSUPPORTED`.
 
+**`input`** gives the page what a person's hand does: see [Input events](#input-events). Use it where `click`, `type` and `key` do not reach: a hover,
+a drag, the wheel, or a page that listens to each key.
+
 **`evaluate`** takes a JavaScript function expression, calls it with `args`, and awaits a promise. The value is what `JSON.stringify` would
 write: undefined is null, and a function, a cycle or a number that is not finite is `SERIALIZATION`.
 
@@ -120,6 +124,43 @@ write: undefined is null, and a function, a cycle or a number that is not finite
 it has what the page logged until then, and after that a line that names the limit: ask for it once the next `navigate` has left Failed. What a page logged since `console` was asked last is lost if
 its process ends before it can tell: when a command or a navigation runs out of time and the page does not answer, when the session's memory is
 used up, of which the console says only that, and when a process crashes.
+
+## Input events
+
+`input` takes a list of these, and does them in order. The page hears of each as it would of a person's.
+
+```json
+{"id":"7","method":"input","params":{"events":[
+  {"type":"down","x":40,"y":20,"button":"left"},
+  {"type":"move","x":160,"y":20},
+  {"type":"up","x":160,"y":20,"button":"left"},
+  {"type":"keyDown","key":"a","code":"KeyA","text":"a"},
+  {"type":"keyUp","key":"a","code":"KeyA"},
+  {"type":"keyDown","key":"v","code":"KeyV","modifiers":["Control"],"command":"paste","text":"from the clipboard"}]}}
+```
+
+| `type` | Members | What it is |
+|---|---|---|
+| `move` | `x`, `y` | The pointer moves |
+| `down`, `up` | `x`, `y`, `button`: `left`, `middle`, `right`, `back` or `forward` | A button goes down or up. The pointer moves there first if it is elsewhere |
+| `out` | | The pointer leaves the view |
+| `wheel` | `x`, `y`, `dx`, `dy` | The wheel turns over a place, by so many CSS pixels to the right and down |
+| `keyDown` | `key`, `code`?, `text`?, `repeat`?, `command`? | A key goes down. `key` and `code` are those of UI Events; `text` is what it types |
+| `keyUp` | `key`, `code`? | It goes up |
+| `text` | `text` | Text without a key, as an input method gives it |
+| `edit` | `command`, `text`? | An editing command without a key, as from a menu |
+
+Each but `text` and `edit` may have `modifiers`: a list of `Shift`, `Control`, `Alt`, `Meta`, `AltGraph`, `CapsLock` and `NumLock`, those that are down.
+
+- **Places** are in CSS pixels from the top left corner of the viewport. What is held down stays so in the next `input`, until its `up`. A move with a
+  button held may leave the viewport, and the page goes on hearing of it.
+- **Commands** say what a key does to a field, since systems have different keys for it: `copy`, `cut`, `paste`, which needs the pasted `text`, and
+  `selectAll`; `move` or `select`, with `Backward`, `Forward`, `WordBackward`, `WordForward`, `LineStart`, `LineEnd`, `Start`, `End`, `Up` or `Down` after
+  it, as in `selectWordForward`; `delete` with one of the first six. Without a command a key does what `key` has it do, an arrow with Shift selects,
+  the space bar clicks a button or a checkbox as it goes up, and `PageUp` and `PageDown` scroll.
+- **Text** goes to the field that has the focus. Without one it is lost, and that is no error.
+- **`copied`** is never a password, unless the page's own script gives it.
+- One event that is not as the table says makes the whole `INVALID_REQUEST`, and nothing of it is done.
 
 ## Errors
 
@@ -193,7 +234,8 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Request line | 16 MiB | The session closes |
 | `url` | 8192 bytes | `INVALID_REQUEST` |
 | `selector`, `name` | 4096 bytes | `INVALID_REQUEST` |
-| `text` of `type` | 65,536 bytes | `INVALID_REQUEST` |
+| `text` of `type` and of `input` | 65,536 bytes; 64 as what a key types | `INVALID_REQUEST` |
+| `events` of `input` | 256 | `INVALID_REQUEST` |
 | `source`; `args` | 262,144 bytes; 1 MiB | `INVALID_REQUEST` |
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
