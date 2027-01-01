@@ -26,6 +26,11 @@ ASKED = f"""() => {LANGUAGES}.map(l => [new Date(0).toLocaleDateString(l, {{date
 # before the other, and in Chinese characters by their sound before all letters.
 SORTED = {"en": "102aA\u00e4chdi\u0131\u00f6z\u4e00\u4e01", "da": "102Aachdi\u0131z\u00e4\u00f6\u4e00\u4e01", "cs": "102aA\u00e4dchi\u0131\u00f6z\u4e00\u4e01", "tr": "102aA\u00e4chd\u0131i\u00f6z\u4e00\u4e01", "zh": "102\u4e01\u4e00aA\u00e4chdi\u0131\u00f6z"}
 
+# A Collator that searches has no kinds of order, so that its tag names none, and no custom of its language, as in Node.js.
+SEARCH = """() => ['de-u-co-phonebk', 'da', 'th', 'de-u-kf-upper'].map(l => { const o = new Intl.Collator(l, {usage: 'search', collation: 'phonebk'}).resolvedOptions();
+    return [o.locale, o.collation, o.caseFirst, o.ignorePunctuation].join(' ') })"""
+SEARCHED = ["de default false false", "da default false false", "th default false false", "de-u-kf-upper default upper false"]
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -94,6 +99,8 @@ def session(folder, origin, work, run):
     flint = Flint(os.path.join(folder, "flint", "flint"), [origin], work)
     flint.ask("navigate", url=origin + "/")
     out = run(flint)
+    searched = flint.ask("evaluate", source=SEARCH)["value"]
+    check(searched == SEARCHED, "a search goes by its own rules", searched)
     check(flint.close() == 0, "flint ends with 0")
     return out
 
