@@ -953,7 +953,16 @@ page's scripts. It keeps 196 interfaces:
   element but one that waits for its definition or whose constructor failed. An element that the document's parser makes is a plain one until it is in the tree, and is upgraded there before what follows it is read: its constructor sees attributes and a parent, where the standard
   has it run before there are any. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
   `attachInternals`, and what `:state()` asks for: that selector is read and matches nothing. `define` reads `formAssociated` and the callbacks that go with it,
-  which nothing calls yet, and `disabledFeatures`, which names nothing that an element has.
+  which nothing calls yet, and of `disabledFeatures` only `shadow` names something that an element has.
+- Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
+  `clonable`, `host`, `onslotchange`, `innerHTML`, `activeElement`, `styleSheets` and `adoptedStyleSheets`; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
+  `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
+  mutation observers. A node that a slot was given by hand is the slot's as it comes to the host, which the DOM Standard puts off until the next assignment and browsers do not. Styles and
+  boxes follow the flat tree; `:host`, `:host()` and `::slotted()` match, in `querySelector` and `matches` too. `:host()` takes no selector with a combinator in a list within it.
+  A style sheet in a shadow tree that has the same text as another one there, or is the same object, counts once among the 100 that may apply, and so do its rules.
+  Not covered: roots declared in markup (`shadowrootmode`), which stay templates; `getHTML`; what `delegatesFocus` asks for, and the order of the Tab key through slots: it
+  goes by the tree of the document; `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
+  `elementFromPoint` of a shadow root, which the standard has of documents alone.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
   well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
   back (`outerHTML`, XMLSerializer).
@@ -994,7 +1003,7 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
 `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
