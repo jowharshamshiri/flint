@@ -119,6 +119,7 @@ def flint_package(name, runtime, **kwargs):
             "//:LICENSE": "",
             "//:THIRD-PARTY-NOTICES.md": "",
             "//crates/flint/docs:api-reference.md": "docs",
+            "//crates/flint/docs:embedding.md": "docs",
             "//crates/flint/docs:getting-started.md": "docs",
             "//crates/flint/docs:operator-guide.md": "docs",
             "//crates/flint/docs:supported-profile.md": "docs",
