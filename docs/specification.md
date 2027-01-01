@@ -15,7 +15,7 @@ Flint implements its own HTML parser, DOM, JavaScript interpreter, web platform 
 
 **Owner-established constraints:** from-scratch browser; Rattle as implementation language; modern automation, portable distribution, small footprint; no dependence on an installed browser; no existing browser engine. These decisions are final.
 
-**Adopted decisions:** launch platform is x86-64 Linux, headless graphical output only, one top-level page per instance, process-based isolation and local JSON Lines control. The engine includes a real JavaScript VM, not a foreign JavaScript engine. The compatibility profile is deliberately measurable. It is intended for modern document and application workflows, not unlimited arbitrary-web compatibility.
+**Adopted decisions:** launch platform is x86-64 Linux, no display of its own: pictures on request, or a view that an application embeds in its own window (§8.4); one top-level page per instance and the pages that it opens in such an application, process-based isolation and local JSON Lines control. The engine includes a real JavaScript VM, not a foreign JavaScript engine. The compatibility profile is deliberately measurable. It is intended for modern document and application workflows, not unlimited arbitrary-web compatibility.
 
 **Infrastructure scope:** no continuously operated service, accounts, browser cloud, subscription infrastructure or GPU farm is required. Build/test infrastructure consists of Linux x86-64 workers, isolated test networks and an artifact repository.
 
@@ -30,6 +30,7 @@ Flint implements its own HTML parser, DOM, JavaScript interpreter, web platform 
 | Native JavaScript VM | Execute application code and asynchronous interactions |
 | Software rendering | Produce visually useful viewport and full-page PNG captures without display server or GPU |
 | User input simulation | Click, type, keyboard navigation, scroll, select controls and submit forms through normal DOM event behavior |
+| Embedding | Any application, in any language, shows a session's page in a place of its own window and hands on what its user does there (§8.4) |
 | Browser state | In-memory origin storage and cookies; intentional persistence through explicit export/import |
 | Local automation | Language-neutral commands, inspection, script evaluation, errors and deterministic waits |
 | Dependency-free browser installation | Extract one signed archive; no system browser, daemon or graphical desktop |
@@ -38,7 +39,7 @@ Supported workloads: document extraction after scripts run; navigation through l
 
 Supported documents are UTF-8 HTML served using HTTP(S). JSON and text are supported as fetch bodies. PNG and JPEG resources, SVG files shown by `img` or as a mask within F11's shapes, bundled sans/serif/monospace fonts and packaged WOFF2 fonts are rendered. Supported application patterns include client-side routing, ES modules, async fetch, timers and normal DOM updates. Developer-controlled pages and fixtures are the acceptance workloads.
 
-Excluded: desktop chrome, arbitrary browser extensions, installed browser attachment, browser extension compatibility, device emulation, WebRTC, audio/video/DRM playback, WebGL/WebGPU, WebAssembly, PDF viewing, printing, OS integration, passkeys, service/shared/dedicated workers, push notifications, IndexedDB, cross-origin embedded documents, accessibility platform bridges, remote debugging server, third-party cookie access, proxy rotation, identity/fingerprint impersonation and challenge/CAPTCHA bypass. International text is supported through Unicode, shaping and bidi; vertical writing and complex print layout are excluded. Out-of-profile content can be partially rendered according to standard graceful fallback; unsupported APIs are absent or return their specified unsupported-operation result, never fabricated success.
+Excluded: desktop chrome, a window of the engine's own (the application that embeds it has one), arbitrary browser extensions, installed browser attachment, browser extension compatibility, device emulation, WebRTC, audio/video/DRM playback, WebGL/WebGPU, WebAssembly, PDF viewing, printing, OS integration, passkeys, service/shared/dedicated workers, push notifications, IndexedDB, cross-origin embedded documents, accessibility platform bridges, remote debugging server, third-party cookie access, proxy rotation, identity/fingerprint impersonation and challenge/CAPTCHA bypass (a person who answers a check himself in an application that embeds Flint bypasses nothing). International text is supported through Unicode, shaping and bidi; vertical writing and complex print layout are excluded. Out-of-profile content can be partially rendered according to standard graceful fallback; unsupported APIs are absent or return their specified unsupported-operation result, never fabricated success.
 
 No promises of automation undetectability are made. Flint honestly identifies itself in browser metadata and honors site authorization boundaries. It does not imitate another browser to circumvent bot defenses.
 
@@ -48,17 +49,18 @@ No promises of automation undetectability are made. Flint honestly identifies it
 |---|---|
 | D01 | New native engine, not a browser fork or embedding. All browser logic and JS runtime source is Rattle `.rt`. |
 | D02 | Linux x86-64 with AVX2, kernel 6.8+ for distribution; build on a fixed Ubuntu 24.04 x86-64 image. Native Windows/macOS/ARM binaries are out of scope because upstream Rattle's documented target is x86-64 Linux. |
-| D03 | Headless from inception: CPU rasterization, RGBA framebuffer, no X11, Wayland or GPU dependencies. |
+| D03 | Headless from inception: CPU rasterization, RGBA framebuffer, no X11, Wayland or GPU dependencies. That holds for an embedded session too: Flint gives pixels, and the application that embeds it draws them. |
 | D04 | Own bytecode interpreter; no JIT or native code generation from webpage scripts. Interpreter step budget and bounded GC permit predictable resource accounting. |
 | D05 | Single main-thread deterministic event loop per worker. No parallel JS execution; network broker handles concurrent I/O. Distinct OS processes provide cross-instance isolation. |
-| D06 | One automation client uses inherited stdin/stdout pipes, serial commands; no listening socket or remote control endpoint. |
-| D07 | Supervisor owns allowlists, privileged I/O, cookies, navigation authority, resource limits and session state. Sandboxed worker owns DOM, JS, style, layout and pixels. A fresh worker is spawned for cross-origin top-level navigation and terminated when its generation is retired. |
+| D06 | One automation client uses inherited stdin/stdout pipes, serial commands; a host that shows the page has two inherited streams of its own beside them (§8.4); no listening socket or remote control endpoint. Nothing but the ready line comes unasked, unless the configuration asks for events. |
+| D07 | Supervisor owns allowlists, privileged I/O, cookies, navigation authority, resource limits and session state. Sandboxed worker owns DOM, JS, style, layout and pixels. A fresh worker is spawned for cross-origin top-level navigation and terminated when its generation is retired. A page that another page opens (§8.4) has workers of its own, whatever its origin. |
 | D08 | Ancillary audited libraries may handle transport/TLS, text shaping and image codec primitives only. All browser policy, layout, parsing, execution and control remain Rattle. Foreign code is outside proofs and isolated from the supervisor in helpers. |
 | D09 | Web standards are the specification for behavior within the committed feature set. Test262 and WPT exercise the actual executable; conformance scope is fixed at contract baseline, not a moving target. Where the frozen cases and the browsers agree on another behavior than a standard's text, Flint has theirs and docs/conformance.md records it: an IntersectionObserver's `isIntersecting` is false until the lowest threshold is reached. |
 | D10 | Rattle proof builds are the release path, not unproved fast builds. The project owns a pinned toolchain fork and does not rely on upstream maintenance. |
 | D11 | All network access is confined to exact operator-configured origins. Redirects and subresource/fetch requests are reauthorized by the broker. Default session is ephemeral. |
 | D12 | No broad production/untrusted-web claim is permitted on the strength of proofs. Audit and release gate §12 apply to the pinned toolchain, kernel assumptions, proof specifications and composed browser. |
 | D13 | No browser cache persisted between jobs. Within one page, resources may use bounded memory cache with HTTP validation rules. Persistence is explicit through a versioned state snapshot over the control channel. |
+| D14 | Any application can embed Flint as its web view. The application owns its window and everything that touches the system; Flint gives the picture and takes the input, by one interface that is the same on every system and in every language. What shows a page to a person, Flint's own programs among it, is a host like any other, without a way in that another lacks (§8.4). |
 
 "From scratch" means new browser implementation, not reimplementing cryptography, OS process isolation, font shaping or image codecs. The only project-authored non-Rattle runtime code is narrow foreign-library adapter/launcher code; there is no off-the-shelf browser or JS engine in the distribution.
 
@@ -97,6 +99,17 @@ All components run on one host. No cloud dependencies exist. One launcher starts
 
 **Failure isolation:** worker/helper crash yields typed error; the supervisor terminates/cancels the affected generation and cleans up all owned processes. A failed navigation invalidates the partial page. Restarting a page requires an explicit new navigate. No invisible replay of mutations or form submissions.
 
+**An application that embeds Flint** (§8.4) is two parties to a session, which may be one program or two:
+
+```text
+ Program ── stdin/stdout: commands, answers ──▶┌────────────┐            ┌─────────────┐
+                                               │ Supervisor │◀─ pictures ┤ Page worker │
+ Host    ── view, in: size, input ────────────▶│            ├─ input ───▶│             │
+ (window)◀─ view, out: pictures, cursor, … ────└────────────┘            └─────────────┘
+```
+
+The host draws the pictures in its window by whatever means its system and its language have.
+
 ## 5. Technology stack and toolchain
 
 | Responsibility | Selected technology |
@@ -110,6 +123,7 @@ All components run on one host. No cloud dependencies exist. One launcher starts
 | Image codecs | libpng, libjpeg-turbo; Little CMS 2 for color management of tagged images; zlib for codec support; packaged static helper. An SVG file is no codec's: the engine reads it and draws it as it draws SVG in HTML |
 | Fonts and bidi | FreeType, HarfBuzz, FriBidi, WOFF2 decoder, bundled Noto Sans/Serif/Mono fonts |
 | Browser graphics | Rattle display list and CPU rasterizer, premultiplied RGBA8 surfaces |
+| Embedding library | `flint_view`, C11 without a dependency: a header and a source that a host may build in. It runs in the host's process, not in Flint's, and does nothing that the documented streams do not allow |
 | OS security | Linux namespaces, no_new_privs, seccomp-BPF, resource limits, process groups and cgroups v2 where available; narrow launcher adapter |
 | Protocol | UTF-8 JSON Lines v1 externally; length-prefixed UTF-8 JSON internally |
 | Fixtures | Python 3 standard library HTTP(S) test server, pinned WPT runner and Test262 harness; development only |
@@ -155,6 +169,7 @@ flint/
         network/               # libcurl adapter, TLS/HTTP I/O, no policy
         codec/                 # image/font adapter, no browser semantics
         build.sh               # builds the native programs
+      view/                    # the embedding library for hosts, in C; no part of Flint's processes
       resources/               # the runtime's data: fonts with their licenses, CA bundle
       docs/                    # for its users: getting started, operator guide, API reference, supported profile
       build.rt                 # has the native programs built, and leaves them and the data for rack install
@@ -163,7 +178,7 @@ flint/
     unit/ integration/ contracts/ e2e/ safety/ perf/
     profiles/                  # immutable WPT + Test262 case manifests
     fixtures/                  # controlled applications, pixels, TLS fixtures
-  examples/                    # Python script using only stdlib
+  examples/                    # Python script using only stdlib; a small application that embeds Flint
   docs/                        # for work on flint: specification, interfaces, proof and trust register
   scripts/                     # bootstrap, build, test, packaging, verify
   dist/                        # CI-produced archive and signatures
@@ -198,6 +213,8 @@ Identifiers are unsigned 64-bit counters serialized as decimal strings (maximum 
 | Request | requestId; generation; sourceOrigin; destination URL; method; ordered header pairs; body bytes; kind document/script/style/image/font/fetch; redirectCount; status; monotonic deadline |
 | Cookie | name, value, domain, hostOnly, path, secure, httpOnly, sameSite, expiresAt nullable, creation order; uniqueness (name,domain,hostOnly,path), checked per origin and cookie rules |
 | Storage | origin→map of UTF-16 DOMString keys/values; localStorage persists across same-session navigations; sessionStorage is separate per top-level session; quota measured as UTF-8 encoded snapshot size |
+| View | whether a host shows it; width and height in CSS pixels; scale, the pixels of the picture for a CSS pixel, in 120ths; holder both/host |
+| Opened page | page, a counter from 1 that is never reused, the session's own page being 0; opener page or none; name; a document, history and sessionStorage of its own; at most 3 at once |
 | Layout | nodeId, rect{x,y,w,h} in CSS pixels, fragment order, clip, stacking order; hidden/nonplaced nodes have no box |
 | Console | sequence ID, generation, severity, UTF-8 message (max 4 KiB); bounded last 128 entries; no network headers or credentials |
 | Snapshot | version:1; cookies[]; origins[] with localStorage key/value arrays; sorted stable serialization; no document, history, sessionStorage, JS VM, network cache or executable data |
@@ -212,7 +229,7 @@ Session state machine:
 | Failed | navigate, viewport, import/export, info, close | Loading, Failed, Closed |
 | Closed | none | terminal |
 
-A page that navigates during click/evaluate follows the same Loading transition. A same-document fragment or history-state change preserves generation and realm. Snapshots are supplied by the caller, are not encrypted by Flint, require explicit opt-in, and are validated atomically before application. The state export is the caller's secret-bearing artifact. On import validate version, limits, allowed origins, cookie scope and fields before replacing cookie/localStorage maps; import only in Idle or Failed. Reject an invalid snapshot without changing state. No browser-generated state file remains on disk.
+A page that navigates during click/evaluate follows the same Loading transition. A same-document fragment or history-state change preserves generation and realm. Snapshots are supplied by the caller, are not encrypted by Flint, require explicit opt-in, and are validated atomically before application. The state export is the caller's secret-bearing artifact. While the page is handed to a host, §8.4 narrows what Ready, Idle and Failed accept. On import validate version, limits, allowed origins, cookie scope and fields before replacing cookie/localStorage maps; import only in Idle or Failed. Reject an invalid snapshot without changing state. No browser-generated state file remains on disk.
 
 ## 8. Automation and IPC contracts
 
@@ -222,9 +239,10 @@ A page that navigates during click/evaluate follows the same Loading transition.
 ./flint --version
 ./flint --self-test
 ./flint run --config ./flint.json
+./flint run --config ./flint.json --view
 ```
 
-`--version` prints one line, `flint 0.1162.75832 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
+With `--view` the caller gives two more descriptors, 3 to read from and 4 to write to, which are the view (§8.4); one that is missing is exit 2. `--version` prints one line, `flint 0.1162.75832 protocol=1`. `--self-test` tests executable compatibility and process isolation without external networking; exit 0 only if all checks pass. Invalid arguments/configuration exit 2 with JSON error on stderr. Startup/sandbox failure exit 3. Normal close/EOF exit 0. Fatal supervisor error exit 4. SIGTERM performs cleanup within two seconds; SIGKILL is handled by launcher parent-death cleanup of children, verified by tests.
 
 Config schema, with unknown fields rejected:
 
@@ -239,7 +257,7 @@ Config schema, with unknown fields rejected:
 }
 ```
 
-allowOrigins REQUIRED, 1–64 unique origins, exact canonical matches only; loopback HTTP permitted only when deliberately specified by operator. Other non-HTTPS document requests are rejected. viewport defaults as example, each dimension 1–1920, height up to 1080; device scale 1. timeoutMs defaults 30000, 100–60000. maxParallelRequests defaults 8, range 1–8. File must be ≤64 KiB. caBundle is optional: an operator-supplied path to a PEM CA trust bundle, resolved relative to the config file, max 4 MiB. Default is the packaged public CA bundle. The operator owns trust decisions; chain and hostname checks remain enabled for all HTTPS connections. The bundle is read only during startup and supplied to the network helper as bytes, not a path. No flags disable TLS verification or isolation. Program inherits no proxy or credential environment variables.
+allowOrigins REQUIRED, 1–64 unique origins, exact canonical matches only; loopback HTTP permitted only when deliberately specified by operator. Other non-HTTPS document requests are rejected. viewport defaults as example, each dimension 1–1920, height up to 1080; device scale 1. timeoutMs defaults 30000, 100–60000. maxParallelRequests defaults 8, range 1–8. File must be ≤64 KiB. events is optional, default false: true asks for event lines (§8.4). caBundle is optional: an operator-supplied path to a PEM CA trust bundle, resolved relative to the config file, max 4 MiB. Default is the packaged public CA bundle. The operator owns trust decisions; chain and hostname checks remain enabled for all HTTPS connections. The bundle is read only during startup and supplied to the network helper as bytes, not a path. No flags disable TLS verification or isolation. Program inherits no proxy or credential environment variables.
 
 ### 8.2 External protocol
 
@@ -254,7 +272,7 @@ One fully buffered JSON object per line, newline \n, max 16 MiB per line, UTF-8.
 {"id":"3","ok":false,"error":{"code":"STALE_NODE","message":"Node belongs to a retired document."}}
 ```
 
-Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id,ok:false,error:{code,message}}. The ready line is the only unsolicited event. No protocol server, access token or multiplexer. The parent process owns control authority; page scripts cannot send control commands.
+Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id,ok:false,error:{code,message}}. The ready line is the only unsolicited event, unless the configuration's `events` is true. No protocol server, access token or multiplexer. The parent process owns control authority; page scripts cannot send control commands.
 
 | Method | Params → result | Semantics |
 |---|---|---|
@@ -271,22 +289,119 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 | click | {node} → {} | scroll into view, use center hit test, reject hidden/occluded/disabled element; normal pointer/mouse/focus/click and activation behavior; wait for initiated top-level load if any |
 | type | {text} → {} | send text to focused writable input/textarea; replacement/selection semantics and input/change events as appropriate; no clipboard |
 | key | {key:"Tab"|"Shift+Tab"|"Enter"|"Escape"|"Backspace"|"Delete"|"ArrowLeft"|"ArrowRight"|"ArrowUp"|"ArrowDown"|"Home"|"End"} → {} | keyboard events and applicable default actions |
+| input | {events:[…]} → {} | 1 to 256 of §8.4's input events, done in order as from a person's hand; answered once the page has done with them, a navigation that they begin included, as for click |
 | scroll | {x,y} → {x,y} | absolute document scroll, finite CSS pixels clamped to scrollable range |
 | evaluate | {source,args?} → {value} | source is JS function expression, invoked once with JSON array args (default []); await returned Promise; deep JSON-compatible result; top-level undefined represented null; cycles/functions/symbols/nonfinite numbers reject SERIALIZATION |
 | wait | {selector,state:"attached"|"visible"|"hidden",timeoutMs?} → {node:NodeHandle|null} | selector rechecked after relevant document changes; visible means nonzero rendered box with visible display/visibility; hidden includes detached; default session timeout |
 | screenshot | {fullPage?:boolean} → {mime:"image/png",width,height,base64} | default viewport; full-page max 1920×4096; if larger or PNG body exceeds 11 MiB error RESOURCE_LIMIT; flush current layout/paint before capture |
 | console | {} → {entries:[{sequence,generation,severity,message}]} | snapshot of ring; returns empty list if no logs |
+| handOver | {} → {} | gives the page to the host's user alone (§8.4); NO_HOST if no host shows it |
+| takeBack | {} → {} | ends that; does nothing if it is not so |
 | exportState | {} → {snapshot} | explicit secret-bearing snapshot, no logging |
 | importState | {snapshot} → {} | apply §7 validation atomically |
 | close | {} → {} | ack then terminate child processes and exit |
 
 `type` text ≤64 KiB UTF-8. Selector ≤4 KiB. `evaluate` source ≤256 KiB, args/result ≤1 MiB. No script-level access to application files, pipes, process APIs, browser supervisor metadata, or foreign adapter entry points. Commands that need a current document in Idle/Failed return NO_DOCUMENT. TimeoutMs measured from full command validation; every external command terminates by timeout+250 ms including watchdog cancellation. Timeout or resource exhaustion during script/interaction invalidates worker, returns error and leaves Failed (may have performed authorized network side effects; never auto-retry). A failed read-only wait leaves the page intact. A command starting a navigation waits up to the same deadline; navigation by JS outside commands settles independently and info reports current state.
 
-Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERROR, NETWORK_ERROR, TIMEOUT, RESOURCE_LIMIT, NO_DOCUMENT, NO_HISTORY, INVALID_SELECTOR, STALE_NODE, NOT_INTERACTABLE, JS_EXCEPTION, SERIALIZATION, PROCESS_CRASH, INTERNAL. Codes are stable; messages human-readable and not parsed. Invalid input has no mutation; runtime errors may leave permitted prior side effects. External retries only by caller with new ID and knowledge of side effects.
+Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERROR, NETWORK_ERROR, TIMEOUT, RESOURCE_LIMIT, NO_DOCUMENT, NO_HISTORY, INVALID_SELECTOR, STALE_NODE, NOT_INTERACTABLE, JS_EXCEPTION, SERIALIZATION, PROCESS_CRASH, NO_HOST, HANDED_OVER, INTERNAL. Codes are stable; messages human-readable and not parsed. Invalid input has no mutation; runtime errors may leave permitted prior side effects. External retries only by caller with new ID and knowledge of side effects.
 
 ### 8.3 Internal protocol
 
-Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
+Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, input, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
+
+An `input` frame, from the supervisor to the worker, has input events and no reply, and comes also while a request waits there. A worker's pictures go to the supervisor by a pipe of their own, as bytes with a head of fixed size (§8.4).
+
+### 8.4 Embedding
+
+**What it is.** An application shows a session's page in a place of its own window, as it would with a system's web view: the whole window, a part of it, or something that is no window at all. The application, the *host*, owns the window, its frame, title, size and place, the clipboard and the keyboard. Flint makes the picture of the page, and does in the page what the host says that its user did. Flint opens no window, connects to no display and asks the system for nothing.
+
+**Two parties.** The *program* drives the session by the protocol (§8.2). The *host* shows it by the *view*, two streams of bytes beside the protocol: descriptors 3, host to Flint, and 4, Flint to host. Whoever starts Flint makes both and may keep the view, as an application that embeds does, or hand it to another process, which then sees what a person types while the program does not. A view costs nothing until a host shows the page: without that Flint paints nothing, and a session started without `--view` is as it was.
+
+| | The program | The host |
+|---|---|---|
+| Loads pages, reads documents, runs script in them, has cookies and snapshots | yes | no |
+| Sees the page | `screenshot` | every change, as it comes |
+| Acts in the page | the commands, `input` among them | input |
+| Learns of | answers; events, if it asked for them | the page's origin and title, cursor, focus, dialogs, pages to be opened |
+| When it ends | the session ends | the view ends; the session and the page go on |
+
+**The view's streams** are frames: a length of 4 bytes, big-endian, at most 16 MiB, a byte that says the kind, and the frame. Kind 1 is a JSON object, kind 2 a picture. Everything of one direction is in one stream, so that its order says what came first. Input from the host that does not fit this, or `schemas/view-v1.json`, ends the view, and is told in a last frame. There are no descriptors, handles or memory that two processes share: any language and any system has streams of bytes. An application may speak this itself, or build in the library `flint_view`, which starts Flint, keeps the host's copy of the picture, and has each system's table of keys.
+
+| Host to Flint | Says |
+|---|---|
+| `show` | show page N in this width, height and scale, or in others than before; whether the host can show dialogs |
+| `hide` | paint it no more |
+| `input` | a number that rises, the generation of the picture that the user saw, and events: those below |
+| `focus` | the view has the keyboard, or lost it; come to by Tab from before it or after it |
+| `answer` | what the user said to a dialog |
+| `done` | the user has done with a page that was handed over |
+
+| Flint to host | Says |
+|---|---|
+| a picture | a rectangle of a page's pixels (below) |
+| `page` | a page's document: its generation, URL, origin, whether it came securely, whether it loads or failed and by which code, its title |
+| `cursor` | the pointer's shape, by CSS's names |
+| `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
+| `unused` | the number of an input whose key neither the page nor its fields did anything with, so that the host may: a shortcut of its own. Of a page that was handed over, as of any, it goes to the host alone, and the program hears nothing of it |
+| `leave` | Tab went past the last thing in the page, or before the first: the focus is the host's to move |
+| `caret` | where the insertion point is, for what the host's system shows beside it |
+| `copied` | text that the user copied or cut in a field |
+| `dialog` | `alert`, `confirm`, `prompt`, or leaving a page that asks first: its text and whose it is |
+| `opens` | the page wants another page opened, with its URL |
+| `holder` | the page was handed to the host's user, or taken back |
+
+**The picture.** A picture frame has the page, the generation of its document, the layer, the number of the last input that the page had done with before, the size of the whole, a rectangle, whether it is the last of this picture, and then the rectangle's rows as RGBA, 8 bits each, opaque. The host keeps the whole picture, puts each rectangle into it, and shows it after the last. The page is painted when something changed and a host shows it, at most once for each of its animation frames, 60 a second, after all input that waits; only the rectangle around what changed is sent. No picture is painted while the last one is not taken, so a slow host gets fewer pictures and not later ones. What floats over the page is a layer of its own with its own size and place: the host lays it over the picture, and may let it reach out of the view, where the page itself cannot. The insertion point, a field's selection, the message of a field that is not valid and what floats are in the view and never in a `screenshot`.
+
+**Size and scale.** Width and height are in CSS pixels; the picture has as many pixels as they come to at the scale, from 1 to 4, and at most 3840 by 2160. The page is laid out and painted for that scale, text and lines sharp in it, and `devicePixelRatio` says it. All places in input are in CSS pixels, in 64ths. While a host shows the page its size is the page's viewport, and the command `viewport` answers INVALID_REQUEST.
+
+**Input.** The same events come from a host's user and, by the command `input`, from a program:
+
+| Event | Has |
+|---|---|
+| `move`, `down`, `up`, `out` | place, button, modifiers; clicks that follow one another Flint counts itself |
+| `wheel` | place, distance each way |
+| `key` | `down` or `up`, UI Events' `code` for the key's place and `key` for its meaning, the text that it gives, whether it repeats, modifiers, and the editing command that it is on this system, if any |
+| `text` | text without a key: a paste, or what an input method made |
+
+The page gets from them the events that a browser gives for a person's hand, in their order, `isTrusted` among them: a button held while the pointer moves selects or drags, a letter is `keydown`, `beforeinput`, `input` and `keyup`, and a script that cancels one cancels what follows from it. The editing commands are a closed list: copy, cut, paste, select all, and moving, selecting and deleting by character, word, line and whole field. The host says which a key is, since systems differ, and the page does it after a `keydown` that no script canceled. Paste brings its text with it; a page cannot ask for the clipboard. `click`, `type` and `key` stay, for a program that means an element and not a place.
+
+**Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open when a command's time ends is dismissed. The text is the page's, and the host has to say whose it is: the message has the origin.
+
+**Who has the page.** In general both act, one whole act after the other: an application that embeds is both. `handOver` gives the page to the host's user alone. Then `navigate`, `back`, `forward`, `reload`, `click`, `type`, `key`, `input`, `scroll`, `importState`, `evaluate`, `screenshot`, `text`, `attribute` and `console` answer HANDED_OVER and do nothing: some would act under his hands, and the others could bring what he types. `info`, `query`, `queryAll`, `rect`, `wait`, `exportState`, `takeBack` and `close` go on, so that a program can wait with `wait` for what only a signed-in person's page has. `query`, `wait` and `rect` cannot tell what is in a field: a selector such as `[value]` sees the attribute, and not what was typed. What a page's own script writes of it into an attribute they do see, as some libraries of pages do. It ends by `takeBack`, by the host's `done`, by its `hide`, or with the view. Keys and buttons that are held are released for the page then.
+
+**Events.** With `events` in the configuration, Flint writes a line whenever this is other than the last such line said:
+
+```json
+{"event":"session","shown":true,"holder":"host","pages":[{"page":"0","opener":null,"url":"https://app.example/","refused":null}]}
+```
+
+`refused` names an origin that the page asked for and the session does not allow, until its next document. An event stands between answers, never within one, and says how things are, not each step to there: while the program does not read, Flint goes on and keeps the newest alone.
+
+**What a person types** is in no line of the protocol, no diagnostic and no error that Flint writes of itself, and the console gets none of it from Flint. It comes by the view, goes through the supervisor to the page, and each clears its buffer once it was passed on. The host sees it, as the host of every web view does: so for a person who must type what the program is not to see, the host is another process than the program, and the page is handed over. The page then holds it as a page does. A program that has the page back gets, by `evaluate` for the value of a field that is still there or by `screenshot`, what the page has, and `exportState` has the cookies of a sign-in.
+
+**What each process may reach.**
+
+| Process | Gets for the view | Never has |
+|---|---|---|
+| Launcher | passes the two descriptors to the supervisor, if it was started with `--view`, and closes its own | what comes over them |
+| Supervisor | reads and writes the view; checks every frame of the host's, and the head of every picture of a worker's against the page's size and generation, before it passes them on | a display; it has no way to make a socket |
+| Page worker | input events that the supervisor checked; the write end of a pipe to the supervisor, for its pictures | the view's streams, the host, the display: no descriptor, path or socket of any |
+| Network and codec helper | nothing | the same |
+| Host | the pictures and messages | cookies, storage, the document, script in it |
+
+The supervisor puts the page's number and generation into each picture itself. So a page cannot give its picture out as another's, and a host that shows whose page it is takes the origin of the generation that the picture has, which `page` told before the first picture of it. Input for the generation of another document is dropped.
+
+**Pages that a page opens.** `window.open`, and a link or form whose target is a new window, do so if a click or key of the last 5 seconds made them (HTML's transient activation) and a host shows the page. The new page has a number, and the host is told by `opens` with its opener; it gives it a place with `show`, or refuses it with `hide`. It is of the same session: the same cookies, localStorage, `allowOrigins` and limits. At most 3 are open at once, each with workers and a codec helper of its own, whatever its origin. What the web gives an opener and what it opened works across them as messages by way of the supervisor, which puts in the sender's origin itself:
+
+- `window.open`'s result and `opener`: `postMessage` with a target origin, `close`, `closed`, `focus`, setting `location`; and reading `location` while the other page's document is of the reader's own origin;
+- `BroadcastChannel`, and the `storage` event, between documents of one origin; a write to localStorage or a cookie is told to the other pages' copies at once, in the order that the supervisor had them;
+- `noopener`, `noreferrer` and `Cross-Origin-Opener-Policy`, which cut the two apart.
+
+Any other use of the other window, such as its `document` or a function of its script, is a SecurityError for documents of the same origin too: they are in two processes. A page past the third, one that no click made, and every one without a host is not opened: `window.open` gives null, and a link with such a target goes to its own page. An opened page ends when it closes itself, when its opener closes it, and when the host hides it or ends. The protocol's commands are the session's own page's.
+
+**What stands on this.** Two hosts are works of their own, and each is a host as this section has it. A *plain window* shows a page that was handed over to a person, with its origin in a place where the page cannot draw. An *application whose interface is HTML* brings its own pages: under an origin of a scheme that no site has, from a folder that the configuration names, with messages between page and application in documents of that origin alone. A session shows an application's own pages or the web's, never both, in any page or frame: so a site has no way to either, and an application that has to show a site starts a second session. Several windows of one application are several pages of one session.
+
+**Left out.** A window, menu or tray of Flint's own; drawing on a surface of the host's, and textures of a GPU; a picture that lets the host's window shine through; the text that an input method is still composing, of which the page gets only the result; touch, pen and drag and drop; selecting and copying text that is in no field; files to upload or download; screen readers; the page's own icon; frames of another origin, which stay blank (F14).
 
 ## 9. Functional requirements and compatibility profile
 
@@ -300,18 +415,20 @@ The following profile is intentionally finite. The frozen requirements-to-test m
 | F04 | DOM Core: Document, Node, Element, HTMLElement, Text, Comment, DocumentFragment; creation/insert/append/remove/replace/clone, attributes, classList, dataset, textContent, innerHTML, outerHTML, querySelector(All), getElementById, basic collections, traversal, mutation observer. Maintain identity and correct connectedness; invalid mutation throws standard exception. |
 | F05 | JS language: lexical grammar, literals, destructuring, functions/closures, arrow functions, lexical environments, hoisting, object/prototype semantics, getters/setters, classes, private members, modules (static/dynamic import, export, top-level await), generators/iterators, async/await, Promise, try/catch/finally, operators including optional chaining/nullish, regular expressions, eval and Function bounded by policy, strict/non-strict semantics. ECMAScript Number, BigInt, String, Boolean, Symbol, null/undefined, Object, Array, Map/Set/WeakMap/WeakSet, Date, Math, JSON, RegExp, Error, ArrayBuffer/DataView/typed arrays, Reflect/Proxy and Promise builtins. Out of profile: SharedArrayBuffer/Atomics, WeakRef/FinalizationRegistry, Intl beyond locale-neutral defaults, experimental proposals. No JIT. Test262 profile verifies semantics, including abrupt completions and UTF-16 indexing. |
 | F06 | Web event loop: tasks, promise/mutation microtasks at standard checkpoints, setTimeout/setInterval/clear, requestAnimationFrame, performance.now, Date.now. Execute queued jobs fairly within CPU/fuel budget. Script errors surface to console, do not crash supervisor. Timers use real monotonic time; no detection-related timing manipulation. |
-| F07 | Web APIs: window/document, location/history, navigator truthful metadata, screen/viewport dimensions, matchMedia over F09's media features, IntersectionObserver with its root, root margin and thresholds, console, URL/URLSearchParams, TextEncoder/TextDecoder, atob/btoa, Blob, Headers/Request/Response, Fetch, XMLHttpRequest, FormData, localStorage/sessionStorage, document.cookie, crypto.getRandomValues and randomUUID. Implement synchronous DOM bindings, asynchronous network jobs, standard failure behaviors and same-origin/CORS constraints. APIs outside profile absent. |
+| F07 | Web APIs: window/document, location/history, navigator truthful metadata, screen/viewport dimensions, matchMedia over F09's media features, IntersectionObserver with its root, root margin and thresholds, alert, confirm and prompt, window.open, opener, postMessage between windows, MessageChannel and BroadcastChannel as far as §8.4 says, console, URL/URLSearchParams, TextEncoder/TextDecoder, atob/btoa, Blob, Headers/Request/Response, Fetch, XMLHttpRequest, FormData, localStorage/sessionStorage, document.cookie, crypto.getRandomValues and randomUUID. Implement synchronous DOM bindings, asynchronous network jobs, standard failure behaviors and same-origin/CORS constraints. APIs outside profile absent. |
 | F08 | Scripts: inline/external classic scripts with sync/defer/async order, module graph resolution using relative/absolute URLs and import maps, module evaluation and rejection, script MIME checks and integrity for SHA-256/384/512 SRI. No bypass of Content Security Policy. CSP enforce script-src/default-src/connect-src/img-src/style-src/font-src/base-uri/form-action, inline nonces/hashes/eval restrictions; reject documents with unimplemented mandatory security directives that affect execution rather than silently ignoring them. |
 | F09 | CSS parsing and cascade: stylesheet, inline styles, selectors (type/class/id/attribute/descendant/child/sibling, :is/:not/:where, :has, structural nth-child, :hover/:focus/:disabled/:checked), specificity, inheritance, important, cascade layers, custom properties/var, shorthand expansion, @import, @media width/height/orientation/prefers-color-scheme, @supports, CSSOM style and getComputedStyle. Invalid CSS ignored under normal CSS rules. |
 | F10 | Layout: normal block/inline formatting, text wrap, margin collapse, box sizing, percentage/auto and px/em/rem/vw/vh units, calc/min/max/clamp, flexbox, grid (explicit/implicit tracks, auto placement, minmax/fr), tables, floats/clear, positioned boxes (relative/absolute/fixed/sticky), overflow/scroll, stacking contexts, z-index, 2D transforms, aspect-ratio. Geometry uses checked finite coordinates; pathological nesting/size reaches limits rather than corrupting state. |
 | F11 | Rendering: solid fills, borders/radius, box shadow, backgrounds with images/linear gradients, opacity, masks of an element's box by images and gradients (CSS Masking 1's `mask` and its longhands, and their `-webkit-` names; the image a PNG, JPEG or SVG file, fetched with CORS; no `<mask>` element, `mask-border` or mask of an SVG element's own), clipping, text decoration, shaped Unicode/bidi text, image object-fit/position, SVG basic shapes/path/fill/stroke in HTML and in an SVG file that an `img` or a mask shows (there also `use` of the file's own elements; no scripts run and nothing is loaded for it), basic Canvas 2D (rect/path/fill/stroke/text/image, save/restore, transform, imageData). Exact stable paint order, compositing and hit test. Screenshot returns real pixels, not DOM approximation. CSS unsupported declarations follow fallback; no 3D filters/compositing requirement. |
-| F12 | Forms/input: native button/input text/password/email/search/number/checkbox/radio/hidden/submit, textarea, select/option, labels, focus/blur, selection ranges, validation for required/type/min/max/pattern, keyboard/pointer/mouse/input/change/submit events, disabled/readOnly, FormData and URL-encoded/multipart submission excluding local file upload. Default activation follows standard behavior, including event cancellation. |
+| F12 | Forms/input: native button/input text/password/email/search/number/checkbox/radio/hidden/submit, textarea, select/option, labels, focus/blur, selection ranges, validation for required/type/min/max/pattern, keyboard/pointer/mouse/wheel/clipboard/input/change/submit events, disabled/readOnly, FormData and URL-encoded/multipart submission excluding local file upload. Default activation follows standard behavior, including event cancellation. |
 | F13 | Session state: honor host-only/domain/path/Secure/HttpOnly/SameSite/expiry cookies, public suffix restrictions with frozen maintained PSL data, browser storage isolation by canonical origin, quota and export/import. No file side effects. HttpOnly invisible to scripts. State is cleared on session close; explicit snapshot round-trips exactly for allowed origins. |
 | F14 | Security: same-origin restrictions, CORS preflights and credentials, mixed-content blocking, CSP, no file:// or javascript: top-level navigation, no raw host I/O, remote network restricted by policy; data/blob URLs for bounded internal resources only. No cross-origin frame embedding (blocked). HTTPS→HTTP subresources always denied. |
 | F15 | Automation: every §8 method validated, with response schema, timeout, state effects, input semantics, screenshot and stale handles tested. Host automation is privileged, but still origin-bounded. |
 | F16 | Process lifecycle: successful self-test, no inherited secrets, clean close and EOF, reset on worker crash, watchdog termination and process cleanup; no silent sandbox disable. |
 | F17 | Distribution: clean-host archive works with no installed browser, language runtime, compiler, package manager or display server. Files executable in unpack directory, depend only on stated kernel/CPU and namespace prerequisites. |
 | F18 | Proof compliance: proved builds, checked API invariants, review of proof assumptions and foreign boundaries, no unproved release artifacts. |
+| F19 | Embedding: everything in §8.4 but opened pages. A session without a view behaves, and starts, as if there were none. |
+| F20 | Opened pages: §8.4's pages that a page opens, and what passes between them. |
 
 CSS animations/transitions accept time-based 2D transform/opacity/color interpolation and normal completion events; viewport screenshots represent current actual animation time. No claim of fixed-time deterministic animation unless fixture controls time/state. Media queries report actual configured viewport and default light color preference rather than impersonating client hardware.
 
@@ -353,7 +470,7 @@ Performance targets are engineering acceptance budgets, not present-day measurem
 | N08 | Watchdog and limit tests | terminate exceeding generation by command deadline+250 ms; process tree cleaned ≤2 s on close |
 | N09 | Network failures and crash recovery | no hidden replay; next valid navigation after failure works without restarting supervisor unless supervisor itself crashed |
 
-Hard caps per session: 100,000 live DOM nodes; DOM depth 256; 512 elements that markup has open at once, those within `template` elements counted together; 1024 attributes of an element in markup, those that a tag repeats among them; for one document or one piece of markup that script sets, copies of formatting elements that markup does not nest right of 16,777,216 characters of their attributes' names and values, and 32 for each attribute, and 16,777,216 nodes looked at for the places that `<template for>` fills; 100 active stylesheet resources; 100,000 CSS rules; 512 requests per navigation; 8 simultaneous requests; decoded resource 16 MiB each; aggregate decoded resources 64 MiB per generation; header bytes 64 KiB per response; JS heap 128 MiB; source/module aggregate 16 MiB; per task bytecode fuel 10 million steps; stack depth 1024 activations; 256 pending timers; 32 MiB surface buffer (screenshot dimensions §8); 16 MiB memory cache; 5 MiB localStorage and 5 MiB sessionStorage per origin with 16 MiB combined total; 300 cookies total, 4 KiB each; 512 MiB aggregate process memory hard ceiling; max 64 allowed origins. All accounting includes decoded, not just compressed, size. Supervisor wall-clock deadline is authoritative if bytecode limit cannot account for native loops or helper stalls. Reject resource creation before exceeding limits; if page integrity cannot be preserved, invalidate generation and return RESOURCE_LIMIT. Do not silently drop authorized state writes. Document limits explicitly.
+Hard caps per session: 100,000 live DOM nodes; DOM depth 256; 512 elements that markup has open at once, those within `template` elements counted together; 1024 attributes of an element in markup, those that a tag repeats among them; for one document or one piece of markup that script sets, copies of formatting elements that markup does not nest right of 16,777,216 characters of their attributes' names and values, and 32 for each attribute, and 16,777,216 nodes looked at for the places that `<template for>` fills; 100 active stylesheet resources; 100,000 CSS rules; 512 requests per navigation; 8 simultaneous requests; decoded resource 16 MiB each; aggregate decoded resources 64 MiB per generation; header bytes 64 KiB per response; JS heap 128 MiB; source/module aggregate 16 MiB; per task bytecode fuel 10 million steps; stack depth 1024 activations; 256 pending timers; 32 MiB surface buffer (screenshot dimensions §8), and for a view twice 3840 by 2160 pixels; 16 MiB memory cache; 3 opened pages; 1024 input events that wait for a page; 5 MiB localStorage and 5 MiB sessionStorage per origin with 16 MiB combined total; 300 cookies total, 4 KiB each; 512 MiB aggregate process memory hard ceiling; max 64 allowed origins. The pages of a session share its memory, its requests at once and its localStorage; any other cap of a page or a document is each page's. Over the memory ceiling the opened pages end first, and then the session's page. All accounting includes decoded, not just compressed, size. Supervisor wall-clock deadline is authoritative if bytecode limit cannot account for native loops or helper stalls. Reject resource creation before exceeding limits; if page integrity cannot be preserved, invalidate generation and return RESOURCE_LIMIT. Do not silently drop authorized state writes. Document limits explicitly.
 
 ## 12. Security, privacy and resilience
 
@@ -363,13 +480,15 @@ S01 — Launcher requires functioning isolated namespaces and seccomp; hard fail
 
 S02 — Network helper cannot decide policy. Supervisor authorizes canonical origins for all requests, redirects and DNS results; block private/link-local/loopback destination addresses, except an explicitly allowed literal IPv4/IPv6 address origin with an exact port and matching resolved address (link-local destinations are always denied). Domain-name URL resolving to any private/link-local/loopback address is rejected. Revalidate each connection/redirect; connect only to checked resolved addresses and preserve TLS hostname verification. No environment proxies, no unrestricted file protocols, no URL userinfo, no direct DNS rebinding bypass. Establish controls for secure cookie/SOP/CORS/CSP checks.
 
-S03 — Secrets: no inherited credential-bearing environmental variables, login/password/body/cookie contents in logs, source-code dumps or telemetry. No external telemetry. ExportState only over private parent-owned pipe; document sensitivity prominently. No persistent user profile. Explicit operator trust roots only, no certificate-ignore switch. CI uses isolated fixture CA; no production trust bypass.
+S03 — Secrets: no inherited credential-bearing environmental variables, login/password/body/cookie contents and nothing that a person typed in logs, source-code dumps or telemetry. No external telemetry. ExportState only over private parent-owned pipe; document sensitivity prominently. No persistent user profile. Explicit operator trust roots only, no certificate-ignore switch. CI uses isolated fixture CA; no production trust bypass.
 
 S04 — Validate every boundary field and every length using checked arithmetic. Preserve atomic state updates, cap decompression, font/image dimensions, redirects, memory and stack. Reject noncanonical/invalid protocol JSON before execution. Parent controls network authorization even if page worker is compromised. Failure may leave external side effects; report this to caller, do not retry mutations.
 
 S05 — Toolchain security: freeze full commit and transitive sources; independently inspect known holes, patch exploitable or contract-invalidating defects in local fork; maintain reviewed patch history; verify upstream bootstrap reproducibility and backend proof recheck; track exact proof assumptions (frontend, kernel, CPU, AnTT, foreign library and bootstrap trust). Fuzz release binaries in isolated environments. No undocumented axioms, disabled proof checks or unreviewed FFI.
 
 S06 — Release authorization: independent security review of pinned Rattle/AnTT trust base, process isolation, browser policy, exposed parsers, VM and helper boundaries is REQUIRED before product shipment, even into authorized-origin use. Deliver written findings with reproductions, remediation and retest evidence. Accept only if every critical/high issue and any finding undermining memory isolation, origin policy or proof claims is remediated and independently retested. Explicit approval must delimit authorized-origin deployments and residual limitations. If the review cannot establish that bounded deployment is acceptable, source/code/fixtures and isolated lab build can be delivered for engineering evaluation, but the distributable release is blocked. No public unrestricted hostile-web use or claim of audited security until this gate passes. Formal proofs do not substitute for the audit.
+
+S07 — Embedding: a page's process has no way to the host or to a display; its picture reaches the host only through the supervisor, which checks its form and says itself whose it is. Whatever a page does, it cannot have its picture taken for another document's, get input that was made for another, read the clipboard, open a page without the user's click or key, or learn of the host more than the size, the scale and whether it has the focus. A worker that breaks the form of its pictures is ended. A host is trusted with what its user does and with nothing else of the session.
 
 ## 13. Build, deployment and operation
 
@@ -422,6 +541,8 @@ Freeze before implementation: timestamped source snapshots of ECMA-262 2026, WHA
 | T07 F17, N01–N09 | Extract package on clean Linux host without browser, perform §10 E2E and every resource/latency test; benchmark artifacts use same release candidate. |
 | T08 F18, S05 | Proof builds and independent backend check; inspect proof/axiom register; property tests on length bounds, URL policy, DOM tree invariants, JS stack accounting, layout geometry and raster bounds. |
 | T09 S06 | Independent audited security evidence; automated regressions for every remediated finding; explicit release approval scoped to authorized origins. |
+| T10 F19, S07 | A host without a display, in Python alone, holds the view: every message and every sentence of §8.4, broken and oversized frames both ways, a host that does not read, one that ends. What was typed is a marker, looked for as text, base64 and single keys in every protocol line, event, diagnostic and error, and asked for by `query`, `wait` and `rect` while the page is handed over. A child in the worker's place tries each way to the host and to a display, and is refused. The same acts by the view and by `input` give a page the same events. On an X11 and on a Wayland desktop the example host shows a page in a part of its window, and a form is filled in by hand. The time from a key to the changed picture is measured, by the input's number in the picture. |
+| T11 F20 | Two sites and an opened page: a sign-in by another service, messages with right and wrong target origins, each way to close, the opener policies, storage and cookies told across, the memory of all of them, and a hostile page on either side. |
 
 Fuzz parser, JS lexer/VM, CSS, wire, URL, DOM operation sequences, image/font adapter and IPC under process isolation for ≥24 CPU-hours per listed target, each with valid and invalid corpus. Zero unresolved crashes, out-of-bounds, leaks across origin, deadlocks or unbounded growth; minimized reproducers become mandatory regression tests. Run own tests on every change; profile+security/perf gates on release candidate. Unit coverage percentages do not substitute for passing behavior. Security audit manually reviews meaningful proofs against requirements and tests actual OS confinement.
 
@@ -440,7 +561,9 @@ The parts of the release in the order they depend on each other; they do not rep
 | Layout and paint | CSS | Layout and CPU paint; codec/font helper; display list, hit test, text, SVG and canvas. Pass T04, N03/N05 budgets with static fixtures. F10–F11. |
 | Web APIs | Network and state, HTML and DOM, JavaScript | Web APIs, script scheduling/module integration, CSP, Fetch, event loop, storage binding. Pass T03 and applicable T02/T06. F06–F08, F14. |
 | Page worker | Layout and paint, Web APIs | Input, controls/forms, page worker orchestration, all automation commands and screenshots. Pass T05 and protocol/E2E T06/T07. F12,F15. |
-| Integration and packaging | Page worker | Integrate limits, failure recovery, cache, clean build and packaging, operator docs and examples; run full acceptance candidate on clean host. F16–F17, N01–N09, T07. |
+| Embedding | Page worker | A person's input, what a field and a list show, the view, its library and the example host. Pass T10. F19, S07. |
+| Opened pages | Embedding | Several pages in a session, and what passes between them. Pass T11. F20. |
+| Integration and packaging | Opened pages | Integrate limits, failure recovery, cache, clean build and packaging, operator docs and examples; run full acceptance candidate on clean host. F16–F17, N01–N09, T07. |
 | Release review | Integration and packaging | Independent proof/spec/security review, fuzz gates, reproducible release, remediation/retest and final security signoff. T08,T09, S05–S06, F18. |
 
 Network and state, HTML and DOM, and JavaScript can proceed in parallel. No part may change public schema or scope independently. Contract changes require coordinated update and retest before merging.
@@ -472,10 +595,10 @@ Network and state, HTML and DOM, and JavaScript can proceed in parallel. No part
 
 - [ ] Rattle browser and JavaScript VM are original implementations; no existing engine shipped or used at runtime.
 - [ ] Pinned toolchain and native helper dependencies pass the compatibility probes and license review.
-- [ ] All F01–F18 requirements implemented and demonstrated.
+- [ ] All F01–F20 requirements implemented and demonstrated.
 - [ ] All commands, schemas, state transitions and error paths conform to the contracts.
 - [ ] Every in-profile Test262/WPT test passes; all exclusions have scope-based rationale.
-- [ ] All T01–T08 automated gates, including fuzzing and failure recovery, pass.
+- [ ] All T01–T08, T10 and T11 automated gates, including fuzzing and failure recovery, pass.
 - [ ] N01–N09 limits achieved and raw evidence retained.
 - [ ] Process isolation, origin policy, TLS, CSP and secret handling verified.
 - [ ] Proof builds verified; trust assumptions and foreign boundaries documented.
