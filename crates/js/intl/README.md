@@ -42,7 +42,7 @@ for, and kept. It need not be here before: `Library::with_records` takes the rec
 | `Library::zone_name(name)`, `session_zone()` | §6.5: the primary name of a time zone, by any of its names in any case of letters |
 | `NumberSettings`, `Library::numbers(settings)` | §16: a polyglot `NumberFormat` |
 | `Library::resolve_tag(tags, keys)` | The same as `resolve` for the keys `co`, `kn` and `kf`, which need no texts of the language |
-| `CollatorSettings`, `Library::order_of(tag, is_search, kind)`, `collations(tag)`, `compare(settings, a, b)` | §10: which of CLDR's orders a locale has, and two texts by it, by the can collate. `lacks_order` and `read_order` are for `order/root`, which all need, and the order of `order_of` |
+| `CollatorSettings`, `Library::order_of(tag, is_search, kind)`, `collations(tag)`, `collations_of(tag)`, `compare(settings, a, b)` | §10: which of CLDR's orders a locale has, and two texts by it, by the can collate. `lacks_order` and `read_order` are for `order/root`, which all need, and the order of `order_of` |
 | `PluralSettings`, `Library::plural(..)`, `plural_of_range(..)`, `plurals(..)` | §17.5: the form of a word beside a number as it is written, or beside a range, and the forms that there are |
 | `ListSettings`, `Library::lists(settings)` | §14: a polyglot `ListFormat` |
 | `RelativeSettings`, `Library::relative(settings)`, `time_unit(name)` | §18: a polyglot `RelativeFormat`, and the unit of `day` or `days` |
