@@ -1,6 +1,6 @@
 #!/bin/bash
 # The build refuses a native program that the pinned C toolchain (deps.lock: c-toolchain) did not build alone
-# (native/build.sh check, with which every build of a program ends). It accepts flint's native programs,
+# (crates/flint/native/build.sh check, with which every build of a program ends). It accepts flint's native programs,
 # and refuses:
 #   - a program that also holds an object of the host's compiler or C library: its .comment holds another GCC's record;
 #   - a program that holds no object of the pinned toolchain;

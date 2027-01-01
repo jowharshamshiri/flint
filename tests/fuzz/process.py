@@ -3,7 +3,7 @@
 Rattle's compiler has no instrument for coverage, so `Blocks` makes one: every basic block that can be reached from a function of the
 program's symbol table gets a breakpoint, in a copy of the program, and the first time that a block runs its breakpoint is taken out.
 That costs a stop for each block once in a campaign, and then nothing. It sees which blocks have run, not how often nor in what order.
-A program that GCC instrumented (native/coverage.c) has a map in shared memory instead, `Shared`.
+A program that GCC instrumented (tests/fuzz/codec/coverage.c) has a map in shared memory instead, `Shared`.
 """
 
 import ctypes
@@ -220,7 +220,7 @@ class Blocks:
 
 
 class Shared:
-    """The coverage of a program that native/coverage.c is linked into: a byte for each place that ran, in a map that it shares."""
+    """The coverage of a program that tests/fuzz/codec/coverage.c is linked into: a byte for each place that ran, in a map that it shares."""
 
     SIZE = 1 << 18
     left = None

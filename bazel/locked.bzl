@@ -65,7 +65,7 @@ filegroup(
 """
 
 _C_TOOLCHAIN_BUILD = """
-# The C toolchain that every native program is built with (deps.lock: c-toolchain), run by native/build.sh. Its
+# The C toolchain that every native program is built with (deps.lock: c-toolchain), run by crates/flint/native/build.sh. Its
 # debugger, the Python that the debugger embeds, and its documentation are left out.
 filegroup(
     name = "toolchain",

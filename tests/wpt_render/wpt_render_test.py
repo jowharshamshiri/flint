@@ -3,7 +3,7 @@ and paint through the wpt_render runner and judging them as WPT's runner does (d
 
     WPT_GATE=GATE [WPT_ONLY=PREFIX] wpt_render_test.py RUNNER CODEC FONT SOURCEFILE MANIFEST...
 
-RUNNER is the wpt_render binary; CODEC is the codec and font helper (native/codec), which this starts with the
+RUNNER is the wpt_render binary; CODEC is the codec and font helper (crates/flint/native/codec), which this starts with the
 folder of FONT, one of the bundled fonts, and gives the runner as its descriptors 3 (the helper's jobs) and 4 (its
 replies); SOURCEFILE is the snapshot's tools/manifest/sourcefile.py, which locates the
 snapshot's root; each MANIFEST is a frozen manifest (tests/profiles/wpt/*.json). GATE is the `run` value whose
