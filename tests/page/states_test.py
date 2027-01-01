@@ -87,13 +87,13 @@ class Session:
         self.folder = tempfile.TemporaryDirectory()
         self.origin = origin
         self.flint = Flint(launcher, [origin], self.folder.name, timeout)
-        if state == "Ready":
-            for path in ["/one", "/", "/two"]:
-                self.go(path)
-            self.flint.ask("back")
-        elif state == "Failed":
-            self.go("/")
-            self.go("/drop")
+        steps = {"Ready": ["/one", "/", "/two", "back"], "Failed": ["/", "/drop"]}.get(state, [])
+        for step in steps:
+            began = time.monotonic()
+            answer = self.flint.ask("back") if step == "back" else self.go(step)
+            # What is tested afterwards would fail as if it were at fault itself.
+            if (step == "/drop") == isinstance(answer, dict):
+                sys.exit(f"FAIL the start of a session that is to be {state}: {step} answered {answer} after {round((time.monotonic() - began) * 1000)} ms, of {timeout}")
 
     def go(self, path):
         return self.flint.ask("navigate", url=self.origin + path)
