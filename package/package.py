@@ -137,6 +137,8 @@ def main():
             fail(f"two files are {path}")
         files[path] = read(source)
     files["README.md"] = files["README.md"].replace(b"@RELEASE@", release.encode())
+    # The package has its resources in a folder of its own, and the notices name them by the repository's.
+    files["THIRD-PARTY-NOTICES.md"] = files["THIRD-PARTY-NOTICES.md"].replace(b"crates/flint/resources/", b"resources/")
     licences = {f"{name}/{os.path.basename(path)}": member(plan["locked"][name], path) for name, paths in LICENCES.items() for path in paths}
     files.update({"licenses/libraries/" + path: data for path, data in licences.items()})
     files["sbom.spdx.json"] = as_json(sbom(release, build, commit, created, [lock[name] for name in sorted([*LICENCES, *CARRIED])]))
