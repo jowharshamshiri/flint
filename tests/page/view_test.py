@@ -28,6 +28,8 @@ while os.open(os.devnull, os.O_RDONLY) < 5:
 PAGES = {
     "/form": """<!doctype html><title>Sign in</title><style>body { margin: 0; font: 20px/30px monospace } input, select { position: absolute; left: 10px; width: 200px; height: 30px; border: 0; padding: 0; margin: 0; font: inherit; background: #eee; outline: 0 }</style>
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><div style="position: absolute; top: 200px; width: 50px; height: 50px; background: #00f; cursor: crosshair" onclick="document.title = 'Clicked'; style.background = '#0f0'"></div>""",
+    "/keys": """<!doctype html><title>Keys</title><style>body { margin: 0 } div { height: 2000px }</style><input id=a><button id=b onclick="said.push('click')">b</button><div id=d></div><script>window.said = [];
+addEventListener('keydown', e => { if (e.key === 'F2') e.preventDefault(); }); for (const at of [window, a, b]) for (const type of ['focus', 'blur']) at.addEventListener(type, e => { if (e.target === at) said.push([type, at.id ?? 'window']) });</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -99,9 +101,12 @@ class Host:
         self.origin, self.count, self.number = origin, 0, 0
         self.ready = json.loads(self.process.stdout.readline())
         self.unread, self.ended = b"", False
+        # All that flint wrote to its program.
+        self.lines, self.folder = [self.ready], folder
         # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
         self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
         self.dialog = None
+        self.unused, self.left = [], []
         self.seen, self.rects, self.whole, self.before = 0, [], True, None
 
     def ask(self, method, **params):
@@ -109,7 +114,8 @@ class Host:
         request = {"id": str(self.count), "method": method, "params": params}
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
-        return json.loads(self.process.stdout.readline())
+        self.lines.append(json.loads(self.process.stdout.readline()))
+        return self.lines[-1]
 
     def say(self, words, kind=1):
         body = bytes([kind]) + (words if isinstance(words, bytes) else json.dumps(words).encode())
@@ -149,6 +155,10 @@ class Host:
                     self.shape = value["shape"]
                 elif name == "copied":
                     self.copied = value["text"]
+                elif name == "unused":
+                    self.unused.append((int(value["number"]), value["event"]))
+                elif name == "leave":
+                    self.left.append(value["back"])
                 elif name == "dialog":
                     self.dialog = value["open"]
                 elif name == "ended":
@@ -209,6 +219,8 @@ class Host:
         return tuple(self.picture[2][start:start + 3])
 
     def close(self):
+        if self.process.poll() is not None:
+            return
         answer = self.ask("close")
         check(answer["ok"] and self.process.wait(10) == 0, "flint ends with 0", (answer, self.process.poll(), self.process.stderr.read()[-300:]))
         check(self.until(lambda: self.ended), "and its stream to the host ends", None)
@@ -380,6 +392,94 @@ def asks(host):
     check("nobody sees" in json.dumps(host.ask("console")["result"]), "which the console says", None)
 
 
+def typed(host):
+    """What a person types comes by the view, and is in nothing that flint writes of itself: no answer, error, console, diagnostic or file."""
+    words = {"typed in a field": "kestrel7", "pasted": "gannet8", "said to a dialog": "plover9", "in a frame that is refused": "dunlin6"}
+    host.show(dialogs=True)
+    host.open("/form")
+    host.do(*click(20, 20))
+    for letter_ in words["typed in a field"]:
+        host.do(*letter(letter_))
+    host.do({"type": "edit", "command": "paste", "text": words["pasted"]})
+    host.ask("evaluate", source="() => { window.addEventListener('error', () => {}); setTimeout(() => { window.said = prompt('who?'); throw new Error('after') }) }", args=[])
+    check(host.until(lambda: host.dialog), "a dialog asks", None)
+    host.say({"answer": {"page": 0, "dialog": host.dialog["number"], "accept": True, "text": words["said to a dialog"]}})
+    lengths = host.ask("evaluate", source="() => [i.value.length, said.length]", args=[])["result"]["value"]
+    check(lengths == [15, 7], "the page has it all", lengths)
+    failed = [host.ask("evaluate", source="() => { throw new Error('no') }", args=[]), host.ask("query", selector="["), host.ask("wait", selector="#none", state="visible", timeoutMs=200),
+              host.ask("nothing"), host.ask("text", node={"generation": "9", "nodeId": "9"}), host.ask("navigate", url="http://127.0.0.1:1/")]
+    check(all(not answer["ok"] for answer in failed), "commands fail after it", [answer for answer in failed if answer["ok"]])
+    host.ask("console")
+    host.ask("info")
+    host.say({"input": {"page": 0, "number": "1", "generation": "1", "events": [{"type": "text", "text": words["in a frame that is refused"], "more": 1}]}})
+    check(host.until(lambda: host.over), "and a frame of the host's is refused", None)
+    host.close()
+    written = json.dumps(host.lines).encode() + host.over.encode() + host.process.stderr.read()
+    for folder, _, names in os.walk(host.folder):
+        for name in names:
+            with open(os.path.join(folder, name), "rb") as file:
+                written += name.encode() + file.read()
+    forms_of = lambda word: [word.encode(), *(base64.b64encode(b"x" * shift + word.encode())[2 * shift:-4] for shift in range(3))]
+    control = json.dumps({"text": "a kestrel7"}) + base64.b64encode(b"..a gannet8 flew").decode()
+    check(all(any(form in control.encode() for form in forms_of(word)) for word in ("kestrel7", "gannet8")), "a word that is there would be found", control)
+    for how, word in words.items():
+        forms = forms_of(word)
+        check(not any(form in written for form in forms), f"what was {how} is in none of it", None)
+
+
+def keys(host):
+    """A key that nobody in the page did anything with is the host's, and so is the focus past the page's ends."""
+    value = lambda source: host.ask("evaluate", source=source, args=[])["result"]["value"]
+    key = lambda name, text="", **more: {"type": "keyDown", "key": name, **({"text": text} if text else {}), **more}
+    host.show()
+    host.open("/keys")
+
+    def told(*events):
+        host.unused.clear()
+        host.left.clear()
+        number = host.do(*events)
+        value("() => 0")
+        host.quiet()
+        return [event for seen, event in host.unused if seen == number]
+
+    for what, events, wanted in [
+        ("a key that does nothing", [key("F5")], [0]), ("one with Control", [key("t", modifiers=["Control"])], [0]), ("a letter without a field", [key("x", "x")], [0]),
+        ("one that script took", [key("F2")], []), ("one that scrolls", [key("ArrowDown")], []), ("and one that cannot scroll", [key("Home"), key("Home")], [1]), ("Escape", [key("Escape")], [0]),
+    ]:
+        found = told(*events)
+        check(found == wanted, f"{what}: {'is the host`s' if wanted else 'is the page`s'}", found)
+    host.do(*click(20, 10))
+    for what, events, wanted in [
+        ("a letter in a field", [key("x", "x")], []), ("a step in it", [key("ArrowLeft")], []), ("a command in it", [key("a", modifiers=["Control"], command="selectAll")], []), ("another with Control", [key("k", modifiers=["Control"])], [0]),
+        ("Tab within the page", [key("Tab")], []), ("Enter on a button", [key("Enter")], []), ("a letter on a button", [key("x", "x")], [0]),
+    ]:
+        found = told(*events)
+        check(found == wanted, f"{what}: {'is the host`s' if wanted else 'is the page`s'}", found)
+    check(told(key("Tab")) == [] and host.left == [False] and value("() => document.activeElement.id") == "b", "Tab on the last leaves the page", host.left)
+    value("() => { said.length = 0 }")
+    host.say({"focus": {"page": 0, "has": False}})
+    check(value("() => [document.hasFocus(), document.activeElement.id, ...said]") == [False, "b", ["blur", "b"], ["blur", "window"]], "the page is told that the focus is elsewhere", value("() => said"))
+    value("() => { said.length = 0 }")
+    host.say({"focus": {"page": 0, "has": True, "from": "start"}})
+    check(value("() => [document.hasFocus(), document.activeElement.id, said[0]]") == [True, "a", ["focus", "window"]], "and comes back at its start", value("() => said"))
+    check(told(key("Tab", modifiers=["Shift"])) == [] and host.left == [True], "Shift and Tab on the first leave it the other way", host.left)
+    host.do({"type": "edit", "command": "moveEnd"})
+    host.quiet()
+    host.rects.clear()
+    host.say({"focus": {"page": 0, "has": False}})
+    check(host.until(lambda: host.rects, 5), "the insertion point goes with the focus", None)
+    host.quiet()
+    host.rects.clear()
+    host.say({"focus": {"page": 0, "has": True}})
+    check(host.until(lambda: host.rects, 5), "and comes with it", None)
+    host.say({"focus": {"page": 0, "has": False}})
+    host.say({"focus": {"page": 0, "has": True, "from": "end"}})
+    check(value("() => document.activeElement.id") == "b", "or at its end", None)
+    host.say({"focus": {"page": 0, "has": False}})
+    host.open("/form")
+    check(value("() => document.hasFocus()") is False, "a page that comes meanwhile does not have it", None)
+
+
 def own_size(host, what):
     """The page is as large as the program has it, and no scale is left of the host's."""
     sizes = lambda: host.ask("evaluate", source="() => [innerWidth, innerHeight, devicePixelRatio]", args=[])["result"]["value"]
@@ -433,7 +533,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, asks, slow, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, asks, slow, breaks, leaves, deaf, titles, timed]
 
 
 def main():

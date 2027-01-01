@@ -327,6 +327,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `show` | show the page in this width, height and scale, or in others than before; whether the host can show dialogs |
 | `hide` | paint it no more |
 | `input` | a number that rises, the generation of the document that the user saw, and events: those of the command `input` (§8.2) |
+| `focus` | the view has the keyboard, or lost it; come to by Tab from before it or after it |
 | `answer` | what the user said to a dialog |
 
 | Flint to host | Says |
@@ -335,6 +336,8 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `page` | a page's document: its generation, URL, origin, whether it came securely, whether it has loaded, its title |
 | `cursor` | the pointer's shape, by CSS's names |
 | `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
+| `unused` | the number of an input whose key neither the page nor its fields did anything with, so that the host may: a shortcut of its own. It goes to the host alone, and the program hears nothing of it |
+| `leave` | Tab went past the last thing in the page, or before the first: the focus is the host's to move |
 | `copied` | text that the user copied or cut in a field |
 | `dialog` | script of the page asks its user something by `alert`, `confirm` or `prompt`: the text and whose it is; or that it does no more |
 | `ended` | that the host broke the view, and how |
@@ -347,7 +350,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 
 **Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open when nine tenths of a command's time are over is dismissed, so that the page can do what the command asks; so is one that the host leaves, and one of a page that is left. Input while a dialog is open is dropped, and no key or button is held after it. The text is the page's, and the host has to say whose it is: the message has the origin.
 
-**What a person types** is in no line of the protocol, no diagnostic and no error that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does, and a program can read it there by the commands that read a page.
+**What a person types** is in no line of the protocol, no diagnostic, no error and no console entry that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does: its script can do with it what it will, and a program can read it there by the commands that read a page. It stays in the supervisor's memory until that is used again, and in the page's processes, the worker and the codec helper that shapes its text, as long as the page keeps it and until that memory is used again. None of these processes leaves a core dump, nor lets another program of the same user read its memory: each makes itself undumpable before it has anything, which the self-test checks. Flint does not guard it from a system that swaps, which writes memory to its disk, nor from the system's administrator, who can read all memory.
 
 **What each process may reach.**
 

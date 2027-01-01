@@ -671,7 +671,8 @@ fn here(host: &Window, realm: u32, element: NodeId) -> Option<NodeId> {
     None
 }
 
-/// Moves the focus to the next element, or back to the one before; from the last it goes around.
+/// Moves the focus to the next element, or back to the one before. From the last it goes around, or where a host shows the page on to what
+/// the host has: the page keeps its own focus until the host says that it has it no more.
 #[unconfined]
 fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
     let own = agent.host.page.realm;
@@ -681,10 +682,18 @@ fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
     whole_order(&mut agent.host, &mut order, 0);
     frames::leave(agent, before)?;
     let count = order.len();
+    let live = agent.host.live;
     if count == 0 {
+        if live {
+            agent.host.leaves = Some(back);
+        }
         return Ok(());
     }
     let place = order.iter().position(|&(realm, element)| realm == own && Some(element) == from);
+    if live && place.map_or(false, |place| if back { place == 0 } else { place == count - 1 }) {
+        agent.host.leaves = Some(back);
+        return Ok(());
+    }
     let next = match (place, back) {
         (Some(place), false) => place.saturating_add(1) % count,
         (Some(place), true) => if place == 0 { count - 1 } else { place - 1 },
@@ -698,6 +707,53 @@ fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
     let moved = tab_to(agent, to, budget);
     frames::leave(agent, before)?;
     moved
+}
+
+/// The host's user went to something else than the page, or came back to it: by the Tab key, to its first element, or with `to_end` to its last.
+/// What has the focus in the page keeps it for that time, and hears of both, as its window does (HTML §6.6.4).
+#[unconfined]
+pub fn attend(agent: &mut Agent<Window>, has: bool, to_end: Option<bool>, budget: u32) -> Completion<()> {
+    if has != agent.host.attended {
+        agent.host.attended = has;
+        let realm = focused_realm(&agent.host);
+        let before = frames::enter(agent, realm)?;
+        let told = tell_attended(agent, has, budget);
+        frames::leave(agent, before)?;
+        told?;
+    }
+    let Some(to_end) = to_end.filter(|_| has) else { return Ok(()) };
+    let mut order: Vec<(u32, NodeId)> = Vec::new();
+    let before = frames::enter_state(agent, 0)?;
+    whole_order(&mut agent.host, &mut order, 0);
+    frames::leave(agent, before)?;
+    let Some(&(realm, to)) = (if to_end { order.last() } else { order.first() }) else { return Ok(()) };
+    let before = frames::enter(agent, realm)?;
+    let moved = tab_to(agent, to, budget);
+    frames::leave(agent, before)?;
+    moved
+}
+
+#[unconfined]
+fn tell_attended(agent: &mut Agent<Window>, has: bool, budget: u32) -> Completion<()> {
+    let window = agent.host.page.window;
+    if has {
+        focus_event(agent, Target::Host(window), b"focus", false, None, budget)?;
+    }
+    if let Some(element) = focused(&agent.host) {
+        if !has {
+            crate::float::close(&mut agent.host);
+            forms::commit(agent, element, budget)?;
+        }
+        for (kind, bubbles) in if has { [(b"focus".as_slice(), false), (b"focusin".as_slice(), true)] } else { [(b"blur".as_slice(), false), (b"focusout".as_slice(), true)] } {
+            if focused(&agent.host) == Some(element) {
+                focus_event(agent, Target::Node(element), kind, bubbles, None, budget)?;
+            }
+        }
+    }
+    if !has {
+        focus_event(agent, Target::Host(window), b"blur", false, None, budget)?;
+    }
+    Ok(())
 }
 
 #[unconfined]
@@ -1498,22 +1554,23 @@ pub fn press(agent: &mut Agent<Window>, named: &[u8]) -> Completion<bool> {
 
 /// What a key does that no listener canceled.
 #[unconfined]
-pub fn default_of(agent: &mut Agent<Window>, named: &[u8], budget: u32) -> Completion<()> {
+pub fn default_of(agent: &mut Agent<Window>, named: &[u8], budget: u32) -> Completion<bool> {
     if let Some(element) = focused(&agent.host) {
         if key_in_control(agent, element, named, budget)? {
-            return Ok(());
+            return Ok(true);
         }
     }
     if named == b"Tab" || named == b"Shift+Tab" {
         // What was pressed is so no more once the focus leaves it.
         agent.host.page.input.active = None;
-        return tab(agent, named == b"Shift+Tab", budget);
+        tab(agent, named == b"Shift+Tab", budget)?;
+        return Ok(true);
     }
     if named == b"Enter" {
         // An element that a click activates is activated by the key as if it were clicked (HTML §6.4.5).
         return match focused(&agent.host) {
-            Some(element) => if activated_by(&agent.host, Target::Node(element), false).is_some() { click_by_key(agent, element, budget) } else { Ok(()) },
-            None => Ok(()),
+            Some(element) => if activated_by(&agent.host, Target::Node(element), false).is_some() { click_by_key(agent, element, budget).map(|_| true) } else { Ok(false) },
+            None => Ok(false),
         };
     }
     let by = if named == b"ArrowUp" {
@@ -1529,14 +1586,14 @@ pub fn default_of(agent: &mut Agent<Window>, named: &[u8], budget: u32) -> Compl
     } else if named == b"End" {
         (None, Some(flint_layout::geom::LIMIT))
     } else {
-        return Ok(());
+        return Ok(false);
     };
     scroll_keyed(agent, by)
 }
 
-/// Scrolls as a key does: what is around what has the focus, or was pressed in it, or the page.
+/// Scrolls as a key does: what is around what has the focus, or was pressed in it, or the page. Whether anything moved.
 #[unconfined]
-pub fn scroll_keyed(agent: &mut Agent<Window>, by: (Option<i32>, Option<i32>)) -> Completion<()> {
+pub fn scroll_keyed(agent: &mut Agent<Window>, by: (Option<i32>, Option<i32>)) -> Completion<bool> {
     let mut from: Vec<NodeId> = agent.host.page.input.pressed.iter().copied().filter(|&node| connected(&agent.host, Some(node)).is_some()).collect();
     if let Some(element) = focused(&agent.host) {
         if !from.contains(&element) {
@@ -1544,7 +1601,9 @@ pub fn scroll_keyed(agent: &mut Agent<Window>, by: (Option<i32>, Option<i32>)) -
         }
     }
     let scroller = geometry::scroller_around(agent, &from, by)?;
-    geometry::scroll(agent, scroller, by, true)
+    let before = agent.host.page.view.count();
+    geometry::scroll(agent, scroller, by, true)?;
+    Ok(agent.host.page.view.count() != before)
 }
 
 /// A node and the nodes around it, innermost first.
@@ -1644,7 +1703,7 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
                 has = has || local.document == node;
                 at = local.around.map(|(parent, _)| parent);
             }
-            Value::Boolean(has)
+            Value::Boolean(has && agent.host.attended)
         }
         _ => {
             let index = match tab_index(&agent.host.nodes.dom, node) {
