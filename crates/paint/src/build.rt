@@ -21,7 +21,8 @@ use flint_layout::style::{BorderStyle, DecorationStyle, Display, Overflow, Posit
 use flint_layout::text::{FaceId, Fonts, GlyphMask};
 use flint_layout::tree::{self, BoxId, Content, Edits, Mark, Tree};
 use scrawl::{Mask, Path, Picture, Pixel, Rule};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// How many levels painting goes down, more than any page that layout takes needs, so that none is painted in part. The boxes on the way
@@ -35,6 +36,38 @@ const MAX_LEVELS: usize = 4 * tree::MAX_DEPTH + 4;
 #[derive(Drop)]
 struct Glyphs {
     masks: HashMap<(u32, i32, u32, i32), Option<usize>>,
+}
+
+/// What each line of a block container holds, so that a line is painted without asking every box of the container whether it is on it. Each list is in
+/// order by its first numbers, the line's among its container's and a box's, and each has of a line what `line_content` would find on it by going
+/// through all: a text box by its runs, an atomic inline by its item, and an inline box by its fragments or by what it holds.
+#[derive(Drop)]
+struct Held {
+    /// By line and parent, in the order that the parent's children paint in: that order's number, and the child.
+    children: Vec<(usize, BoxId, usize, BoxId)>,
+    /// By line and text box, in the order of the line: the item's number, and the run.
+    runs: Vec<(usize, BoxId, usize, usize)>,
+    /// By line: the atomic inlines on it.
+    atomics: Vec<(usize, BoxId)>,
+    /// By line and inline box: the number of the box's fragment there.
+    fragments: Vec<(usize, BoxId, usize)>,
+}
+
+impl Held {
+    fn children_of(&self, line: usize, parent: BoxId) -> Vec<BoxId> {
+        let from = self.children.partition_point(|one| (one.0, one.1) < (line, parent));
+        self.children.get(from..).unwrap_or(&[]).iter().take_while(|one| (one.0, one.1) == (line, parent)).map(|one| one.3).collect()
+    }
+
+    fn runs_of(&self, line: usize, owner: BoxId) -> Vec<usize> {
+        let from = self.runs.partition_point(|one| (one.0, one.1) < (line, owner));
+        self.runs.get(from..).unwrap_or(&[]).iter().take_while(|one| (one.0, one.1) == (line, owner)).map(|one| one.3).collect()
+    }
+
+    fn fragments_of(&self, line: usize, k: BoxId) -> Vec<usize> {
+        let from = self.fragments.partition_point(|one| (one.0, one.1) < (line, k));
+        self.fragments.get(from..).unwrap_or(&[]).iter().take_while(|one| (one.0, one.1) == (line, k)).map(|one| one.2).collect()
+    }
 }
 
 #[derive(Drop)]
@@ -57,6 +90,10 @@ struct Builder<'a, F: Fonts + Drop> {
     hits: bool,
     /// The part of the page that the list is for; None for all of it.
     shown: Option<Shown>,
+    /// By block container: what its lines hold, once they are painted.
+    held: HashMap<BoxId, Rc<Held>>,
+    /// Each line asks every box of its container instead, which comes to the same.
+    every: bool,
 }
 
 /// The part of the page that a list is rendered for: what is sure to draw nothing there may stay out of the list. Each box is judged by
@@ -97,10 +134,15 @@ struct BoxClip {
 /// and the canvas color: the root element's background, or the body's when the root's is transparent (CSS
 /// Backgrounds 3 §2.11.2); white when both are. A list with `shown` is for that part of the page alone.
 pub fn display_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F, images: Vec<Picture>, shown: Option<Shown>) -> (DisplayList, Pixel) {
+    display_list_asking(tree, layout, fonts, images, shown, false)
+}
+
+/// As `display_list`, which comes to the same if each line asks `every` box of its container whether it is on it.
+pub fn display_list_asking<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F, images: Vec<Picture>, shown: Option<Shown>, every: bool) -> (DisplayList, Pixel) {
     let (hosts, hosted) = hosting(tree);
     let mut list = DisplayList::at(shown.as_ref().map_or(Scale::ONE, |shown| shown.scale));
     list.images = images;
-    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: false, shown };
+    let mut b = Builder { tree, layout, fonts, list, glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: false, shown, held: HashMap::new(), every };
     let mut canvas = color::white();
     if let Some(root) = tree.root {
         let (c, from) = canvas_background(tree, root);
@@ -138,8 +180,13 @@ pub fn canvas_color(tree: &Tree) -> Pixel {
 /// Where the boxes of `tree` are, in the order they paint, clipped and transformed as they are: a list for `display::hits`. A box
 /// that is not visible, or whose `pointer-events` is none, is nowhere.
 pub fn hit_list<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F) -> DisplayList {
+    hit_list_asking(tree, layout, fonts, false)
+}
+
+/// As `hit_list`, with `every` as `display_list_asking` has it.
+pub fn hit_list_asking<F: Fonts + Drop>(tree: &Tree, layout: &Layout, fonts: &mut F, every: bool) -> DisplayList {
     let (hosts, hosted) = hosting(tree);
-    let mut b = Builder { tree, layout, fonts, list: DisplayList::new(), glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: true, shown: None };
+    let mut b = Builder { tree, layout, fonts, list: DisplayList::new(), glyphs: Glyphs { masks: HashMap::new() }, canvas_from: None, hosts, hosted, transformed: 0, hits: true, shown: None, held: HashMap::new(), every };
     if let Some(root) = tree.root {
         b.stacking_context(root, 0);
     }
@@ -1016,11 +1063,11 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
                 Some(l) => l.clone(),
                 None => return,
             };
-            for line in lines.iter() {
-                self.inline_fragments(c, id, line);
-                self.edge_decorations(c, id, line, false);
-                self.line_content(c, id, line, depth + 1);
-                self.edge_decorations(c, id, line, true);
+            for (at, line) in lines.iter().enumerate() {
+                self.inline_fragments(c, id, line, at);
+                self.edge_decorations(c, id, line, at, false);
+                self.line_content(c, id, line, at, depth + 1);
+                self.edge_decorations(c, id, line, at, true);
             }
         }
         let has_lines = match self.layout.lines.get(id) {
@@ -1056,8 +1103,8 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             Some(l) => l.clone(),
             None => return,
         };
-        for line in lines.iter() {
-            self.line_content(id, id, line, depth + 1);
+        for (at, line) in lines.iter().enumerate() {
+            self.line_content(id, id, line, at, depth + 1);
             // Runs the block container owns itself, text-overflow's markers (CSS Overflow 4 §5.1), paint after
             // the line's content.
             for it in line.items.iter() {
@@ -1074,45 +1121,131 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         }
     }
 
-    /// Paints what box `parent` holds on `line` of block container `container`, in tree order (CSS 2 Appendix E,
+    /// Whether box `k` is a text box, and whether it is an inline box whose contents are its container's lines'.
+    fn line_part(&self, k: BoxId) -> Option<(bool, bool)> {
+        self.tree.get(k).map(|b| match (&b.content, b.style.display) {
+            (Content::Text(_), _) => (true, false),
+            (Content::LineBreak, _) => (false, false),
+            (_, Display::Inline) => (false, b.replaced.is_none()),
+            _ => (false, false),
+        })
+    }
+
+    /// What the lines of block container `container` hold.
+    fn held(&mut self, container: BoxId) -> Rc<Held> {
+        if let Some(held) = self.held.get(&container) {
+            return held.clone();
+        }
+        // Each box that the lines may reach, by the walk that line_content goes: its parent, and its place among that one's children.
+        let mut met: HashMap<BoxId, (BoxId, usize)> = HashMap::new();
+        let mut inlines: Vec<BoxId> = Vec::new();
+        let mut parents: Vec<BoxId> = vec![container];
+        for next in 0..self.tree.boxes.len() {
+            let Some(&parent) = parents.get(next) else { break };
+            for (place, &k) in self.children(parent).iter().enumerate() {
+                let Some((_, plain_inline)) = self.line_part(k) else { continue };
+                if met.contains_key(&k) {
+                    continue;
+                }
+                met.insert(k, (parent, place));
+                if plain_inline {
+                    parents.push(k);
+                    inlines.push(k);
+                }
+            }
+        }
+        let mut held = Held { children: Vec::new(), runs: Vec::new(), atomics: Vec::new(), fragments: Vec::new() };
+        let lines: &[Line] = self.layout.lines.get(container).map_or(&[], |lines| lines.as_slice());
+        // Each box on a line, and then the boxes around it.
+        let mut on: Vec<(usize, BoxId)> = Vec::new();
+        let mut baselines: HashMap<i32, Vec<usize>> = HashMap::new();
+        for (at, line) in lines.iter().enumerate() {
+            baselines.entry(line.baseline).or_insert(Vec::new()).push(at);
+            for (number, item) in line.items.iter().enumerate() {
+                match *item {
+                    LineItem::Text(r) => if let Some(run) = self.layout.runs.get(r) {
+                        held.runs.push((at, run.owner, number, r));
+                        on.push((at, run.owner));
+                    },
+                    LineItem::Atomic(a) => {
+                        held.atomics.push((at, a));
+                        on.push((at, a));
+                    }
+                }
+            }
+        }
+        // A fragment says its line by the baseline, which two lines may share: it is on both.
+        for &k in inlines.iter() {
+            let fragments = self.geometry(k).map_or(&[][..], |g| g.fragments.as_slice());
+            for (number, fragment) in fragments.iter().enumerate() {
+                for &at in baselines.get(&fragment.line).map_or(&[][..], |lines| lines.as_slice()) {
+                    held.fragments.push((at, k, number));
+                    on.push((at, k));
+                }
+            }
+        }
+        let mut known: HashSet<(usize, BoxId)> = HashSet::new();
+        for &(at, k) in on.iter() {
+            let mut child = k;
+            for _ in 0..tree::MAX_DEPTH {
+                let Some(&(parent, place)) = met.get(&child) else { break };
+                if !known.insert((at, child)) {
+                    break;
+                }
+                held.children.push((at, parent, place, child));
+                child = parent;
+            }
+        }
+        held.children.sort();
+        held.runs.sort();
+        held.atomics.sort();
+        held.fragments.sort();
+        let held = Rc::new(held);
+        self.held.insert(container, held.clone());
+        held
+    }
+
+    /// The fragments of inline box `k` on line `at`, `line`, of block container `container`, which the baseline names.
+    fn fragments_on(&mut self, container: BoxId, k: BoxId, line: &Line, at: usize) -> Vec<flint_layout::frag::InlineFragment> {
+        if self.every {
+            return self.geometry(k).map_or(Vec::new(), |g| g.fragments.iter().filter(|f| f.line == line.baseline).copied().collect());
+        }
+        let numbers = self.held(container).fragments_of(at, k);
+        self.geometry(k).map_or(Vec::new(), |g| numbers.iter().filter_map(|&number| g.fragments.get(number).copied()).collect())
+    }
+
+    /// Paints what box `parent` holds on `line` of block container `container`, its `at`th, in tree order (CSS 2 Appendix E,
     /// step 7): an inline box's backgrounds and borders on the line before its contents, text runs, and atomic
     /// inlines.
-    fn line_content(&mut self, container: BoxId, parent: BoxId, line: &Line, depth: usize) {
+    fn line_content(&mut self, container: BoxId, parent: BoxId, line: &Line, at: usize, depth: usize) {
         if depth >= MAX_LEVELS {
             return;
         }
-        for &k in self.children(parent).iter() {
-            let (is_text, plain_inline) = match self.tree.get(k) {
-                Some(b) => match (&b.content, b.style.display) {
-                    (Content::Text(_), _) => (true, false),
-                    (Content::LineBreak, _) => (false, false),
-                    (_, Display::Inline) => (false, b.replaced.is_none()),
-                    _ => (false, false),
-                },
-                None => continue,
-            };
+        let held = if self.every { None } else { Some(self.held(container)) };
+        let children = match &held {
+            Some(held) => held.children_of(at, parent),
+            None => self.children(parent),
+        };
+        self.list.looked = self.list.looked.saturating_add(children.len());
+        for &k in children.iter() {
+            let Some((is_text, plain_inline)) = self.line_part(k) else { continue };
             if is_text {
-                for it in line.items.iter() {
-                    if let LineItem::Text(r) = *it {
-                        let owned = match self.layout.runs.get(r) {
-                            Some(run) => run.owner == k,
-                            None => false,
-                        };
-                        if owned {
-                            self.text_run(r, container, line);
-                        }
-                    }
+                let runs: Vec<usize> = match &held {
+                    Some(held) => held.runs_of(at, k),
+                    None => line.items.iter().filter_map(|item| match *item {
+                        LineItem::Text(r) if self.layout.runs.get(r).map_or(false, |run| run.owner == k) => Some(r),
+                        _ => None,
+                    }).collect(),
+                };
+                for &r in runs.iter() {
+                    self.text_run(r, container, line);
                 }
                 continue;
             }
-            let mut atomic_here = false;
-            for it in line.items.iter() {
-                if let LineItem::Atomic(a) = *it {
-                    if a == k {
-                        atomic_here = true;
-                    }
-                }
-            }
+            let atomic_here = match &held {
+                Some(held) => held.atomics.binary_search(&(at, k)).is_ok(),
+                None => line.items.iter().any(|item| matches!(*item, LineItem::Atomic(a) if a == k)),
+            };
             if atomic_here {
                 if self.in_flow(k) {
                     self.atomic(k, depth + 1);
@@ -1124,36 +1257,30 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
             }
             let here = self.in_flow(k);
             if here {
-                self.inline_fragments(container, k, line);
-                self.edge_decorations(container, k, line, false);
+                self.inline_fragments(container, k, line, at);
+                self.edge_decorations(container, k, line, at, false);
             } else if self.placed(k) {
                 // It paints at its own place in the stacking order.
                 continue;
             }
-            self.line_content(container, k, line, depth + 1);
+            self.line_content(container, k, line, at, depth + 1);
             if here {
-                self.edge_decorations(container, k, line, true);
+                self.edge_decorations(container, k, line, at, true);
             }
         }
     }
 
     /// The backgrounds and borders of inline box `k`'s fragments on `line` of block container `container`: each
     /// fragment paints on its own line, which its content area may reach past.
-    fn inline_fragments(&mut self, container: BoxId, k: BoxId, line: &Line) {
-        let frags = match self.geometry(k) {
-            Some(g) => g.fragments.clone(),
-            None => Vec::new(),
-        };
-        for f in frags.iter() {
-            if f.line == line.baseline {
-                self.fragment_decorations(k, &f.rect, f.starts, f.ends, (container, line.baseline));
-            }
+    fn inline_fragments(&mut self, container: BoxId, k: BoxId, line: &Line, at: usize) {
+        for f in self.fragments_on(container, k, line, at).iter() {
+            self.fragment_decorations(k, &f.rect, f.starts, f.ends, (container, line.baseline));
         }
     }
 
     /// The decorations of the boxes around inline box `k` over its margins, borders and paddings on `line`, which a decorating box skips of
     /// itself alone (CSS Text Decoration 4 §2): the lines through the text if `through`, which paint over it, and else those under it.
-    fn edge_decorations(&mut self, container: BoxId, k: BoxId, line: &Line, through: bool) {
+    fn edge_decorations(&mut self, container: BoxId, k: BoxId, line: &Line, at: usize, through: bool) {
         if self.hits || !tree::is_visible(self.tree, k) {
             return;
         }
@@ -1161,15 +1288,13 @@ impl<'a, F: Fonts + Drop> Builder<'a, F> {
         if decorations.len() == 0 {
             return;
         }
-        let Some(g) = self.geometry(k).cloned() else { return };
-        for f in g.fragments.iter() {
-            if f.line != line.baseline {
-                continue;
-            }
+        let fragments = self.fragments_on(container, k, line, at);
+        let Some((border, padding, margin)) = self.geometry(k).map(|g| (g.border, g.padding, g.margin)) else { return };
+        for f in fragments.iter() {
             let (left, right) = self.edges(k, f);
-            let edge = |side: usize| geom::add(g.border[side], g.padding[side]);
-            let before = Rect { x0: geom::sub(f.rect.x0, g.margin[LEFT]), x1: geom::add(f.rect.x0, edge(LEFT)), ..f.rect };
-            let after = Rect { x0: geom::sub(f.rect.x1, edge(RIGHT)), x1: geom::add(f.rect.x1, g.margin[RIGHT]), ..f.rect };
+            let edge = |side: usize| geom::add(border[side], padding[side]);
+            let before = Rect { x0: geom::sub(f.rect.x0, margin[LEFT]), x1: geom::add(f.rect.x0, edge(LEFT)), ..f.rect };
+            let after = Rect { x0: geom::sub(f.rect.x1, edge(RIGHT)), x1: geom::add(f.rect.x1, margin[RIGHT]), ..f.rect };
             for (is_there, over) in [(left, before), (right, after)] {
                 for d in decorations.iter() {
                     if is_there && over.x0 < over.x1 && (d.side == Side::Through) == through {
