@@ -2,6 +2,9 @@
 //! helper and the codec helper, whose frames it reads and writes in one loop, so that a page's requests go on while a command
 //! waits, and between commands.
 //!
+//! A session has its own page, and those that it opened (`Pages`). Each has a worker and a codec helper that are its alone; the network helper, the
+//! cookies, the storage and the room for requests are the session's. What breaks is named with the page that it is of (`Who`).
+//!
 //! The page asks for each of its requests here and connects to nothing itself. Each is authorized like a navigation's
 //! (`broker`): its URL by the allowlist, before anything is sent for it, and its host's addresses; it carries the session's
 //! cookies where the page says that credentials go with it, and its response's go into the jar. Its codec jobs go to a codec
@@ -47,12 +50,15 @@ const MAX_NAMES: usize = 64;
 /// How long the network helper may take to start and take its trust roots.
 pub const START_MS: u64 = 5000;
 
-/// Which process broke.
+/// The session's own page, which the protocol's commands are for.
+pub const OWN: u32 = 0;
+
+/// Which process broke: a page's worker or codec helper, by the page's number, or the network helper of them all.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Who {
-    Worker,
+    Worker(u32),
+    Codec(u32),
     Network,
-    Codec,
 }
 
 /// What a request of the supervisor's own has brought so far.
@@ -114,7 +120,8 @@ enum Stage {
 /// A request of the page's that the network helper works on.
 #[derive(Drop)]
 struct Relay {
-    /// Its id on the page's line, and that of the network helper's request.
+    /// The page's number, its id on that page's line, and that of the network helper's request.
+    of: u32,
     page: u64,
     network: u64,
     url: Url,
@@ -143,14 +150,205 @@ const MAX_DECODED: u64 = 64 * 1024 * 1024;
 /// What the console is told of a resource that would pass it.
 const OVER: &'static [u8] = b"A resource was not loaded: with it the page's would be more than 64 MiB, the most they may";
 
+/// A page: its worker, the codec helper that works for it alone, and what is under way for both.
+pub struct Page {
+    number: u32,
+    pub worker: Option<Child>,
+    codec: Option<Child>,
+    /// The URL of the worker's document.
+    pub url: Option<Url>,
+    /// Its requests that wait for room, in order, by their ids on its line.
+    held: VecDeque<(u64, Fetch)>,
+    /// How many bytes its resources have, decoded: its document's, those of its requests, and its pictures' pixels.
+    decoded: u64,
+    /// Its codec jobs.
+    jobs: Vec<Job>,
+    /// The supervisor's own requests: of the network helper, for a navigation of the page's, and of the worker.
+    sent: Option<Awaited>,
+    command: Option<Awaited>,
+    /// What the page told of its history that the session has not taken, in order.
+    pub news: Vec<News>,
+    /// What a page that ended had for the console, until the session takes it: each entry's severity and message.
+    pub words: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The worker has said that its page ended.
+    has_ended: bool,
+}
+
+impl Page {
+    fn new(number: u32) -> Page {
+        Page {
+            number,
+            worker: None,
+            codec: None,
+            url: None,
+            held: VecDeque::new(),
+            decoded: 0,
+            jobs: Vec::new(),
+            sent: None,
+            command: None,
+            news: Vec::new(),
+            words: Vec::new(),
+            has_ended: false,
+        }
+    }
+
+    /// Whether the page has said that it ended.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
+    }
+
+    /// The worker's whole answer to what it was asked, once.
+    pub fn answered(&mut self) -> Option<Awaited> {
+        let command = self.command.take()?;
+        if command.done {
+            return Some(command);
+        }
+        self.command = Some(command);
+        None
+    }
+
+    /// Whether the worker was asked something that nobody has the answer to yet.
+    pub fn is_asked(&self) -> bool {
+        self.command.is_some()
+    }
+
+    /// Whether a navigation waits for its response, or for a name: its document's bytes wait for the page that takes them.
+    fn awaits_response(&self) -> bool {
+        self.sent.as_ref().map_or(false, |sent| !sent.answered)
+    }
+
+    /// Whether all that the supervisor's own request brings is here, or it has none.
+    pub fn is_sent_done(&self) -> bool {
+        self.sent.as_ref().map_or(true, |sent| sent.done)
+    }
+
+    /// The line to the network helper.
+    fn line(&mut self) -> Option<&mut PageLine> {
+        Some(&mut self.worker.as_mut()?.lines.as_mut()?.0)
+    }
+
+    /// Keeps what a page that ended had for the console: false if that is none of the protocol's, or came before.
+    fn end(&mut self, frame: &Frame, ended: Value<'_>) -> bool {
+        let single = frame.payload().map_or(false, |payload| payload.len() == 1);
+        if !single || ended.kind() != Kind::Object || ended.len() != 1 || self.has_ended {
+            return false;
+        }
+        match reply::entries(ended) {
+            Some(entries) if entries.len() <= MAX_ENTRIES => {
+                self.has_ended = true;
+                self.words = entries;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What a page's request says of its history; None for one that is none of the protocol's.
+    fn news_of(&self, frame: &Frame) -> Option<News> {
+        let payload = frame.payload()?;
+        if payload.len() != 1 {
+            return None;
+        }
+        let object = |name: &str, members: &[&str]| -> Option<Value<'_>> {
+            let value = payload.get(name)?;
+            let whole = value.kind() == Kind::Object && value.len() == members.len() && text::unknown_member(value, members).is_none();
+            if whole { Some(value) } else { None }
+        };
+        let integer = |value: Value<'_>| -> Option<i64> { text::signed(value, -(i32::MAX as i64), i32::MAX as i64) };
+        let url_of = |at: Value<'_>| -> Option<Url> { url::parse(at.get("url")?.as_str()?.as_bytes(), None).ok() };
+        if let Some(at) = object("scrolled", &["x", "y"]) {
+            let (x, y) = (i32::try_from(integer(at.get("x")?)?).ok()?, i32::try_from(integer(at.get("y")?)?).ok()?);
+            return if y < 0 { None } else { Some(News::Scrolled(x, y)) };
+        }
+        if let Some(at) = object("entry", &["url", "state", "replace"]) {
+            let state = at.get("state")?;
+            let state = if state.is_null() { None } else { Some(state.as_str()?.as_bytes().to_vec()) };
+            let url = url_of(at)?;
+            // A document's URL changes within its origin alone.
+            if url.origin()? != self.url.as_ref()?.origin()? {
+                return None;
+            }
+            return Some(News::Entry { url, state, replace: at.get("replace")?.as_bool()? });
+        }
+        if let Some(at) = object("moved", &["delta"]) {
+            return Some(News::Moved(i32::try_from(integer(at.get("delta")?)?).ok()?));
+        }
+        if let Some(at) = object("navigate", &["url", "replace", "form", "post", "policy", "upgrade", "held"]) {
+            let form = at.get("form")?;
+            let form = if form.is_null() { None } else { Some(u64::try_from(integer(form)?).ok()?) };
+            let post = at.get("post")?;
+            let post = if post.is_null() {
+                None
+            } else {
+                if post.kind() != Kind::Object || post.len() != 2 {
+                    return None;
+                }
+                let mime = post.get("type")?.as_str()?.as_bytes().to_vec();
+                // The type is one header's value.
+                if mime.iter().any(|&byte| byte < 0x20 || byte > 0x7e) {
+                    return None;
+                }
+                Some((mime, flint_transport::base64::decode(post.get("body")?.as_str()?.as_bytes())?))
+            };
+            let written = at.get("policy")?.as_str()?.as_bytes();
+            let policy = referrer::named(written);
+            if policy.name() != written {
+                return None;
+            }
+            let (replace, upgrade, held) = (at.get("replace")?.as_bool()?, at.get("upgrade")?.as_bool()?, at.get("held")?.as_bool()?);
+            return Some(News::Navigate { url: url_of(at)?, replace, form, post, policy, upgrade, held });
+        }
+        if let Some(at) = object("traverse", &["delta", "held"]) {
+            return Some(News::Traverse { delta: i32::try_from(integer(at.get("delta")?)?).ok()?, held: at.get("held")?.as_bool()? });
+        }
+        if object("stopped", &[]).is_some() {
+            return Some(News::Stopped);
+        }
+        Some(News::Reload { held: object("reload", &["held"])?.get("held")?.as_bool()? })
+    }
+
+    /// Where its worker's pictures are read from.
+    fn pictures(&self) -> Option<u32> {
+        Some(self.worker.as_ref()?.lent?.pictures)
+    }
+}
+
+/// The session's pages: its own, which is there from the start to the end, and those that it opened, by numbers that rise.
+pub struct Pages {
+    pub own: Page,
+    opened: Vec<Page>,
+}
+
+impl Pages {
+    fn new() -> Pages {
+        Pages { own: Page::new(OWN), opened: Vec::new() }
+    }
+
+    pub fn get(&self, number: u32) -> Option<&Page> {
+        if number == OWN { Some(&self.own) } else { self.opened.iter().find(|page| page.number == number) }
+    }
+
+    pub fn get_mut(&mut self, number: u32) -> Option<&mut Page> {
+        if number == OWN { Some(&mut self.own) } else { self.opened.iter_mut().find(|page| page.number == number) }
+    }
+
+    fn numbers(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        out.push(OWN);
+        for page in &self.opened {
+            out.push(page.number);
+        }
+        out
+    }
+}
+
 pub struct Hub {
     pub launcher: Launcher,
     pub broker: Broker,
     /// The origins' storage: each page works on a copy of its own origin's, and says what it writes.
     pub storage: Storage,
-    /// How many requests may be made at once (`maxParallelRequests`), a navigation's own among them.
+    /// How many requests may be made at once (`maxParallelRequests`), by all pages, a navigation's own among them.
     parallel: usize,
-    pub worker: Option<Child>,
     /// None after one that broke, if no other started in time: the next request that needs one starts it.
     network: Option<Child>,
     /// A network helper could not be started: the supervisor cannot go on.
@@ -161,29 +359,12 @@ pub struct Hub {
     pub ends: Option<u64>,
     /// Until when a dialog of the page's may be open meanwhile.
     pub patience: Option<u64>,
-    codec: Option<Child>,
-    /// The URL of the worker's document.
-    pub page: Option<Url>,
+    pub pages: Pages,
     relays: Vec<Relay>,
-    /// The page's requests that wait for room, in order, by their ids on its line.
-    held: VecDeque<(u64, Fetch)>,
     /// The names that were resolved, each with its addresses and until when they are used.
     names: Vec<(Vec<u8>, Vec<Address>, u64)>,
-    /// How many bytes the resources of the worker's page have, decoded: its document's, those of its requests, and its pictures' pixels.
-    decoded: u64,
-    /// The page's codec jobs.
-    jobs: Vec<Job>,
-    /// The supervisor's own requests of the network helper and of the worker.
-    own: Option<Awaited>,
-    command: Option<Awaited>,
     /// What the program asked to have of the responses (§8.2, `collect`).
     pub responses: Responses,
-    /// What the page told of its history that the session has not taken, in order.
-    pub news: Vec<News>,
-    /// What a page that ended had for the console, until the session takes it: each entry's severity and message.
-    pub words: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The worker has said that its page ended.
-    has_ended: bool,
     /// The host's view of the page, if flint was started with one.
     pub view: Option<View>,
     /// What the program is told unasked.
@@ -238,25 +419,26 @@ enum Watched {
     /// The host says something, or takes more, and the page's pictures.
     Host,
     ToHost,
-    Pictures,
+    Pictures(u32),
     /// The program takes more of what it is told unasked.
     ToProgram,
 }
 
+/// An end of what passes through the supervisor: a page's, by its number, or the network helper's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    Worker,
-    PageNetwork,
-    PageCodec,
+    Worker(u32),
+    PageNetwork(u32),
+    PageCodec(u32),
+    Codec(u32),
     Network,
-    Codec,
 }
 
 fn who(side: Side) -> Who {
     match side {
-        Side::Worker | Side::PageNetwork | Side::PageCodec => Who::Worker,
+        Side::Worker(number) | Side::PageNetwork(number) | Side::PageCodec(number) => Who::Worker(number),
+        Side::Codec(number) => Who::Codec(number),
         Side::Network => Who::Network,
-        Side::Codec => Who::Codec,
     }
 }
 
@@ -264,28 +446,18 @@ impl Hub {
     pub fn new(launcher: Launcher, broker: Broker, network: Child, ca_bundle: Vec<u8>, parallel: usize, view: Option<View>, events: Events) -> Hub {
         Hub {
             parallel,
-            decoded: 0,
-            held: VecDeque::new(),
             launcher,
             broker,
             storage: Storage::new(),
-            worker: None,
             network: Some(network),
             unstarted: false,
             ca_bundle,
             ends: None,
             patience: None,
-            codec: None,
-            page: None,
+            pages: Pages::new(),
             relays: Vec::new(),
             names: Vec::new(),
-            jobs: Vec::new(),
-            own: None,
-            command: None,
             responses: Responses::new(),
-            news: Vec::new(),
-            words: Vec::new(),
-            has_ended: false,
             view,
             events,
             refused: None,
@@ -294,11 +466,11 @@ impl Hub {
 
     fn port(&mut self, side: Side) -> Option<&mut child::Port> {
         match side {
-            Side::Worker => Some(&mut self.worker.as_mut()?.port),
-            Side::PageNetwork => Some(&mut self.worker.as_mut()?.lines.as_mut()?.0.port),
-            Side::PageCodec => Some(&mut self.worker.as_mut()?.lines.as_mut()?.1.port),
+            Side::Worker(number) => Some(&mut self.pages.get_mut(number)?.worker.as_mut()?.port),
+            Side::PageNetwork(number) => Some(&mut self.pages.get_mut(number)?.line()?.port),
+            Side::PageCodec(number) => Some(&mut self.pages.get_mut(number)?.worker.as_mut()?.lines.as_mut()?.1.port),
+            Side::Codec(number) => Some(&mut self.pages.get_mut(number)?.codec.as_mut()?.port),
             Side::Network => Some(&mut self.network.as_mut()?.port),
-            Side::Codec => Some(&mut self.codec.as_mut()?.port),
         }
     }
 
@@ -320,12 +492,23 @@ impl Hub {
             watched.push((os::STDIN, os::POLLIN));
             purposes.push(Watched::Input);
         }
-        // Each side with the one that what it says is passed on to.
-        let sides = [(Side::Worker, Side::Worker), (Side::PageNetwork, Side::Network), (Side::PageCodec, Side::Codec),
-            (Side::Network, Side::PageNetwork), (Side::Codec, Side::PageCodec)];
-        for (side, other) in sides {
-            // A navigation waits for no page that does not read.
-            let held = side != other && !self.awaits_response() && self.backlog(other) > MAX_BACKLOG;
+        // What a side says is not read while the one that it is passed on to has too much waiting.
+        let numbers = self.pages.numbers();
+        let mut sides: Vec<(Side, bool)> = Vec::new();
+        // The network helper's answers are for any page: they wait for the slowest, but where a navigation waits for its response, which waits
+        // for no page that does not read.
+        let mut held = false;
+        let helper = self.backlog(Side::Network) > MAX_BACKLOG;
+        for &number in &numbers {
+            let awaits = self.pages.get(number).map_or(false, |page| page.awaits_response());
+            held = held || !awaits && self.backlog(Side::PageNetwork(number)) > MAX_BACKLOG;
+            sides.push((Side::Worker(number), false));
+            sides.push((Side::PageNetwork(number), !awaits && helper));
+            sides.push((Side::PageCodec(number), !awaits && self.backlog(Side::Codec(number)) > MAX_BACKLOG));
+            sides.push((Side::Codec(number), !awaits && self.backlog(Side::PageCodec(number)) > MAX_BACKLOG));
+        }
+        sides.push((Side::Network, held));
+        for (side, held) in sides {
             let Some(port) = self.port(side) else { continue };
             if !held {
                 watched.push((port.reads(), os::POLLIN));
@@ -336,7 +519,7 @@ impl Hub {
                 purposes.push(Watched::Write(side));
             }
         }
-        let busy = self.backlog(Side::Worker) > MAX_BACKLOG;
+        let busy = self.backlog(Side::Worker(OWN)) > MAX_BACKLOG;
         if let Some(view) = &self.view {
             if view.hears() && !busy {
                 watched.push((os::VIEW_INPUT, os::POLLIN));
@@ -346,9 +529,13 @@ impl Hub {
                 watched.push((os::VIEW_OUTPUT, os::POLLOUT));
                 purposes.push(Watched::ToHost);
             }
-            if let (true, Some(pictures)) = (view.takes(), self.worker.as_ref().and_then(|worker| worker.lent).map(|lent| lent.pictures)) {
-                watched.push((pictures, os::POLLIN));
-                purposes.push(Watched::Pictures);
+            if view.takes() {
+                for &number in &numbers {
+                    if let Some(pictures) = self.pages.get(number).and_then(|page| page.pictures()) {
+                        watched.push((pictures, os::POLLIN));
+                        purposes.push(Watched::Pictures(number));
+                    }
+                }
             }
         }
         if self.events.waits() {
@@ -386,16 +573,16 @@ impl Hub {
                 Watched::Host => {
                     let said = self.view.as_mut().map_or(Vec::new(), |view| view.hear());
                     for words in said {
-                        self.tell_page(&words)?;
+                        self.tell_page(OWN, &words)?;
                     }
                     self.show_host()?;
                 }
                 Watched::ToHost => self.show_host()?,
                 Watched::ToProgram => self.events.flush(),
-                Watched::Pictures => {
-                    let from = self.worker.as_ref().and_then(|worker| worker.lent).map(|lent| lent.pictures);
+                Watched::Pictures(number) => {
+                    let from = self.pages.get(number).and_then(|page| page.pictures());
                     if let (Some(view), Some(pictures)) = (&mut self.view, from) && !view.take(pictures) {
-                        return Err((Who::Worker, Broken::Violation(Violation::Malformed)));
+                        return Err((Who::Worker(number), Broken::Violation(Violation::Malformed)));
                     }
                     self.show_host()?;
                 }
@@ -406,17 +593,17 @@ impl Hub {
 
     /// Tells the page's worker what the host says of it.
     #[unconfined]
-    fn tell_page(&mut self, words: &[u8]) -> Result<(), (Who, Broken)> {
-        let Some(worker) = self.worker.as_mut() else { return Ok(()) };
+    fn tell_page(&mut self, number: u32, words: &[u8]) -> Result<(), (Who, Broken)> {
+        let Some(worker) = self.pages.get_mut(number).and_then(|page| page.worker.as_mut()) else { return Ok(()) };
         let Some(framed) = ipc::framed(FrameKind::View, 0, worker.generation, words) else { return Ok(()) };
-        if worker.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
+        if worker.port.send(&framed) { Ok(()) } else { Err((Who::Worker(number), Broken::Ended)) }
     }
 
     /// Hands the page to its user alone, or back to the program too.
     #[unconfined]
     pub fn hand_over(&mut self, held: bool) -> Result<(), (Who, Broken)> {
         if let Some(words) = self.view.as_mut().and_then(|view| view.hand_over(held)) {
-            self.tell_page(&words)?;
+            self.tell_page(OWN, &words)?;
         }
         self.show_host()
     }
@@ -434,10 +621,10 @@ impl Hub {
     #[unconfined]
     fn show_host(&mut self) -> Result<(), (Who, Broken)> {
         if let Some(words) = self.view.as_mut().and_then(|view| view.flush()) {
-            self.tell_page(&words)?;
+            self.tell_page(OWN, &words)?;
         }
         match self.view.as_mut().and_then(|view| view.take_answer()) {
-            Some((request, result)) => self.tell(FrameKind::Reply, request, &result, true),
+            Some((request, result)) => self.tell(OWN, FrameKind::Reply, request, &result, true),
             None => Ok(()),
         }
     }
@@ -462,11 +649,11 @@ impl Hub {
                 Err(broken) => return Err((who(side), broken)),
             };
             let acted = match side {
-                Side::Worker => self.worker_says(frame),
-                Side::PageNetwork => self.page_asks(&frame),
-                Side::PageCodec => self.page_job(&frame),
+                Side::Worker(number) => self.worker_says(number, frame),
+                Side::PageNetwork(number) => self.page_asks(number, &frame),
+                Side::PageCodec(number) => self.page_job(number, &frame),
                 Side::Network => self.network_says(frame),
-                Side::Codec => self.codec_says(&frame),
+                Side::Codec(number) => self.codec_says(number, &frame),
             };
             acted?;
         }
@@ -475,123 +662,44 @@ impl Hub {
     // ---- The worker's answers
 
     #[unconfined]
-    fn worker_says(&mut self, frame: Frame) -> Result<(), (Who, Broken)> {
-        let violation = |violation: Violation| (Who::Worker, Broken::Violation(violation));
-        let Some(worker) = self.worker.as_mut() else { return Ok(()) };
+    fn worker_says(&mut self, number: u32, frame: Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| (Who::Worker(number), Broken::Violation(violation));
+        let Some(page) = self.pages.get_mut(number) else { return Ok(()) };
+        let Some(worker) = page.worker.as_mut() else { return Ok(()) };
         let event = worker.channel.receive(&frame).map_err(violation)?;
         let id = match event {
             Event::Reply { id, .. } | Event::Chunk { id, .. } => id,
-            Event::Fatal { code: _ } => return Err((Who::Worker, Broken::Ended)),
+            Event::Fatal { code: _ } => return Err((Who::Worker(number), Broken::Ended)),
             Event::Page => {
                 if let Some(ended) = frame.member("ended") {
-                    return if self.end_page(&frame, ended) { Ok(()) } else { Err(violation(Violation::Malformed)) };
+                    return if page.end(&frame, ended) { Ok(()) } else { Err(violation(Violation::Malformed)) };
                 }
-                return match self.news_of(&frame) {
-                    Some(news) if self.news.len() < MAX_NEWS => {
-                        self.news.push(news);
+                return match page.news_of(&frame) {
+                    Some(news) if page.news.len() < MAX_NEWS => {
+                        page.news.push(news);
                         Ok(())
                     }
                     _ => Err(violation(Violation::Malformed)),
                 };
             }
-            Event::Write => return if self.write(&frame) { Ok(()) } else { Err(violation(Violation::Malformed)) },
+            Event::Write => return if self.write(number, &frame) { Ok(()) } else { Err(violation(Violation::Malformed)) },
         };
-        match self.command.as_mut() {
+        match page.command.as_mut() {
             Some(command) if command.id == id => command.take(frame, event).map_err(violation),
             // The channel takes answers to what the worker was asked alone: this is one that was given up, and came late.
             _ => Ok(()),
         }
     }
 
-    /// Keeps what a page that ended had for the console: false if that is none of the protocol's, or came before.
-    fn end_page(&mut self, frame: &Frame, ended: Value<'_>) -> bool {
-        let single = frame.payload().map_or(false, |payload| payload.len() == 1);
-        if !single || ended.kind() != Kind::Object || ended.len() != 1 || self.has_ended {
-            return false;
-        }
-        match reply::entries(ended) {
-            Some(entries) if entries.len() <= MAX_ENTRIES => {
-                self.has_ended = true;
-                self.words = entries;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// What a page's request says of its history; None for one that is none of the protocol's.
-    fn news_of(&self, frame: &Frame) -> Option<News> {
-        let payload = frame.payload()?;
-        if payload.len() != 1 {
-            return None;
-        }
-        let object = |name: &str, members: &[&str]| -> Option<Value<'_>> {
-            let value = payload.get(name)?;
-            let whole = value.kind() == Kind::Object && value.len() == members.len() && text::unknown_member(value, members).is_none();
-            if whole { Some(value) } else { None }
-        };
-        let integer = |value: Value<'_>| -> Option<i64> { text::signed(value, -(i32::MAX as i64), i32::MAX as i64) };
-        let url_of = |at: Value<'_>| -> Option<Url> { url::parse(at.get("url")?.as_str()?.as_bytes(), None).ok() };
-        if let Some(at) = object("scrolled", &["x", "y"]) {
-            let (x, y) = (i32::try_from(integer(at.get("x")?)?).ok()?, i32::try_from(integer(at.get("y")?)?).ok()?);
-            return if y < 0 { None } else { Some(News::Scrolled(x, y)) };
-        }
-        if let Some(at) = object("entry", &["url", "state", "replace"]) {
-            let state = at.get("state")?;
-            let state = if state.is_null() { None } else { Some(state.as_str()?.as_bytes().to_vec()) };
-            let url = url_of(at)?;
-            // A document's URL changes within its origin alone.
-            if url.origin()? != self.page.as_ref()?.origin()? {
-                return None;
-            }
-            return Some(News::Entry { url, state, replace: at.get("replace")?.as_bool()? });
-        }
-        if let Some(at) = object("moved", &["delta"]) {
-            return Some(News::Moved(i32::try_from(integer(at.get("delta")?)?).ok()?));
-        }
-        if let Some(at) = object("navigate", &["url", "replace", "form", "post", "policy", "upgrade", "held"]) {
-            let form = at.get("form")?;
-            let form = if form.is_null() { None } else { Some(u64::try_from(integer(form)?).ok()?) };
-            let post = at.get("post")?;
-            let post = if post.is_null() {
-                None
-            } else {
-                if post.kind() != Kind::Object || post.len() != 2 {
-                    return None;
-                }
-                let mime = post.get("type")?.as_str()?.as_bytes().to_vec();
-                // The type is one header's value.
-                if mime.iter().any(|&byte| byte < 0x20 || byte > 0x7e) {
-                    return None;
-                }
-                Some((mime, flint_transport::base64::decode(post.get("body")?.as_str()?.as_bytes())?))
-            };
-            let written = at.get("policy")?.as_str()?.as_bytes();
-            let policy = referrer::named(written);
-            if policy.name() != written {
-                return None;
-            }
-            let (replace, upgrade, held) = (at.get("replace")?.as_bool()?, at.get("upgrade")?.as_bool()?, at.get("held")?.as_bool()?);
-            return Some(News::Navigate { url: url_of(at)?, replace, form, post, policy, upgrade, held });
-        }
-        if let Some(at) = object("traverse", &["delta", "held"]) {
-            return Some(News::Traverse { delta: i32::try_from(integer(at.get("delta")?)?).ok()?, held: at.get("held")?.as_bool()? });
-        }
-        if object("stopped", &[]).is_some() {
-            return Some(News::Stopped);
-        }
-        Some(News::Reload { held: object("reload", &["held"])?.get("held")?.as_bool()? })
-    }
-
     /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of
     /// the protocol's, or that the session has no room for, which the page's own copy would have refused.
     #[unconfined]
-    fn write(&mut self, frame: &Frame) -> bool {
+    fn write(&mut self, number: u32, frame: &Frame) -> bool {
         let Some(payload) = frame.payload() else { return false };
         let text = |name: &str| -> Option<&[u8]> { Some(payload.get(name)?.as_str()?.as_bytes()) };
         let bytes = |name: &str| -> Option<Vec<u8>> { flint_transport::base64::decode(text(name)?) };
         let count = payload.len();
-        let Some(page) = self.page.clone() else { return false };
+        let Some(page) = self.pages.get(number).and_then(|page| page.url.clone()) else { return false };
         let (Some(op), Some(origin)) = (text("op"), url::origin(&page)) else { return false };
         // The page speaks for its own document alone.
         if text("origin") != Some(origin.as_slice()) {
@@ -624,76 +732,75 @@ impl Hub {
         self.storage.set(&origin, area, &key, &value).is_ok()
     }
 
-    /// Asks the worker something: `answered` gives the answer once all of it is here.
+    /// Asks a page's worker something: `answered` gives the answer once all of it is here.
     #[unconfined]
-    pub fn begin(&mut self, payload: &[u8], max_body: usize) -> Result<(), (Who, Broken)> {
-        let Some(worker) = self.worker.as_mut() else { return Err((Who::Worker, Broken::Ended)) };
+    pub fn begin(&mut self, number: u32, payload: &[u8], max_body: usize) -> Result<(), (Who, Broken)> {
+        let broke = |broken: Broken| Err((Who::Worker(number), broken));
+        let Some(page) = self.pages.get_mut(number) else { return broke(Broken::Ended) };
+        let Some(worker) = page.worker.as_mut() else { return broke(Broken::Ended) };
         match worker.ask(payload) {
             Ok(id) => {
-                self.command = Some(Awaited::new(id, max_body));
+                page.command = Some(Awaited::new(id, max_body));
                 Ok(())
             }
-            Err(broken) => Err((Who::Worker, broken)),
+            Err(broken) => broke(broken),
         }
-    }
-
-    /// The worker's whole answer to what it was asked, once.
-    pub fn answered(&mut self) -> Option<Awaited> {
-        let command = self.command.take()?;
-        if command.done {
-            return Some(command);
-        }
-        self.command = Some(command);
-        None
-    }
-
-    /// Whether the worker was asked something that nobody has the answer to yet.
-    pub fn is_asked(&self) -> bool {
-        self.command.is_some()
     }
 
     /// Gives up what the worker was asked, and waits until it has let go of it.
     #[unconfined]
-    pub fn give_up(&mut self, deadline: u64) {
-        let Some(id) = self.command.as_ref().map(|command| command.id) else { return };
-        if let Some(worker) = self.worker.as_mut() {
+    pub fn give_up(&mut self, number: u32, deadline: u64) {
+        let Some(page) = self.pages.get_mut(number) else { return };
+        let Some(id) = page.command.as_ref().map(|command| command.id) else { return };
+        if let Some(worker) = page.worker.as_mut() {
             if let Some(framed) = worker.channel.cancel(id) {
                 let _ = worker.port.send(&framed);
             }
         }
-        while self.command.is_some() && self.answered().is_none() {
+        loop {
+            let Some(page) = self.pages.get_mut(number) else { return };
+            if !page.is_asked() || page.answered().is_some() {
+                return;
+            }
             if os::remaining(deadline) == 0 {
-                self.command = None;
+                page.command = None;
                 return;
             }
             match self.round(false, deadline) {
                 Ok(_) => {}
                 Err((Who::Network, _)) if self.restart_network() => {}
                 // A worker that breaks, or does not answer, is about to be ended by who gives it up.
-                Err(_) => self.command = None,
+                Err(_) => self.forget(number),
             }
+        }
+    }
+
+    /// Waits for no answer of a page's worker any more.
+    fn forget(&mut self, number: u32) {
+        if let Some(page) = self.pages.get_mut(number) {
+            page.command = None;
         }
     }
 
     /// Asks the worker something and waits for the whole answer, its page going on meanwhile. A network helper that breaks is started
     /// again, and the error is its only if that fails.
     #[unconfined]
-    pub fn ask_worker(&mut self, payload: &[u8], max_body: usize, deadline: u64) -> Result<Awaited, (Who, Broken)> {
-        self.begin(payload, max_body)?;
+    pub fn ask_worker(&mut self, number: u32, payload: &[u8], max_body: usize, deadline: u64) -> Result<Awaited, (Who, Broken)> {
+        self.begin(number, payload, max_body)?;
         loop {
-            if let Some(answer) = self.answered() {
+            if let Some(answer) = self.pages.get_mut(number).and_then(|page| page.answered()) {
                 return Ok(answer);
             }
             if os::remaining(deadline) == 0 {
-                self.command = None;
-                return Err((Who::Worker, Broken::Timeout));
+                self.forget(number);
+                return Err((Who::Worker(number), Broken::Timeout));
             }
             if let Err((side, broken)) = self.round(false, deadline) {
                 // The page's own requests fail with it; the page goes on.
                 if side == Who::Network && self.restart_network() {
                     continue;
                 }
-                self.command = None;
+                self.forget(number);
                 return Err((side, broken));
             }
         }
@@ -701,41 +808,45 @@ impl Hub {
 
     // ---- The page's requests
 
-    /// The page's line to the network helper.
-    fn line(&mut self) -> Option<&mut PageLine> {
-        Some(&mut self.worker.as_mut()?.lines.as_mut()?.0)
-    }
-
     /// Gives the page a frame of a request of its own; the last one closes it.
     #[unconfined]
-    fn tell(&mut self, kind: FrameKind, id: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
-        let Some(line) = self.line() else { return Ok(()) };
+    fn tell(&mut self, number: u32, kind: FrameKind, id: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
+        let Some(line) = self.pages.get_mut(number).and_then(|page| page.line()) else { return Ok(()) };
         let Some(framed) = line.served.frame(kind, id, payload) else { return Err((Who::Network, Broken::Violation(Violation::Length))) };
         if last {
             line.served.close(id);
         }
-        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
+        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker(number), Broken::Ended)) }
+    }
+
+    /// The program hears of the responses of the session's own page alone: nothing more comes of this one.
+    fn close(&mut self, number: u32, id: u64, code: Code) {
+        if number == OWN {
+            self.responses.ended(Ticket::Page(id), Some(code));
+        }
     }
 
     /// Refuses a request of the page's.
     #[unconfined]
-    fn refuse(&mut self, id: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
-        self.responses.ended(Ticket::Page(id), Some(code));
-        self.tell(FrameKind::Reply, id, &ipc::failure_payload(code, message), true)
+    fn refuse(&mut self, number: u32, id: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
+        self.close(number, id, code);
+        self.tell(number, FrameKind::Reply, id, &ipc::failure_payload(code, message), true)
     }
 
     /// Gives the page what the network helper said of its request, and keeps what the program asked to have of it.
     #[unconfined]
-    fn pass_on(&mut self, id: u64, frame: &Frame, last: bool) -> Result<(), (Who, Broken)> {
-        self.overhear(Ticket::Page(id), frame, last);
-        self.tell(frame.kind, id, ipc::payload_text(frame), last)
+    fn pass_on(&mut self, number: u32, id: u64, frame: &Frame, last: bool) -> Result<(), (Who, Broken)> {
+        if number == OWN {
+            self.overhear(Ticket::Page(id), frame, last);
+        }
+        self.tell(number, frame.kind, id, ipc::payload_text(frame), last)
     }
 
     /// Ends the body of a request of the page's in an error, after `chunks` pieces of it.
     #[unconfined]
-    fn cut_off(&mut self, id: u64, chunks: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
-        self.responses.ended(Ticket::Page(id), Some(code));
-        self.tell(FrameKind::Chunk, id, &cut_short(chunks, code, message), true)
+    fn cut_off(&mut self, number: u32, id: u64, chunks: u64, code: Code, message: &[u8]) -> Result<(), (Who, Broken)> {
+        self.close(number, id, code);
+        self.tell(number, FrameKind::Chunk, id, &cut_short(chunks, code, message), true)
     }
 
     /// Whether the page is its host's user's alone.
@@ -766,13 +877,13 @@ impl Hub {
 
     /// Tells of a request that the page makes, if the program has asked for any: the browser's own preflights are none, and nothing is told
     /// of one that the page makes while it is its user's alone: the page says which those are, as what it was given until then may be on its way still.
-    fn heed(&mut self, id: u64, fetch: &Fetch) {
-        if !self.responses.is_asked() || responses::is_preflight(fetch) || fetch.held || self.is_handed_over() {
+    fn heed(&mut self, number: u32, id: u64, fetch: &Fetch) {
+        if number != OWN || !self.responses.is_asked() || responses::is_preflight(fetch) || fetch.held || self.is_handed_over() {
             return;
         }
         let Ok(target) = url::parse(&fetch.url, None) else { return };
         self.responses.asks(Ticket::Page(id), responses::Asked {
-            generation: self.worker.as_ref().map(|worker| worker.generation),
+            generation: self.pages.own.worker.as_ref().map(|worker| worker.generation),
             kind: fetch.destination,
             method: fetch.method.name(),
             url: told_as(&target).as_bytes(),
@@ -783,9 +894,9 @@ impl Hub {
 
     /// A frame of the page's on its line to the network helper.
     #[unconfined]
-    fn page_asks(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
-        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
-        let asked = match self.line() {
+    fn page_asks(&mut self, number: u32, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker(number), Broken::Violation(violation)));
+        let asked = match self.pages.get_mut(number).and_then(|page| page.line()) {
             Some(line) => match line.served.receive(frame) {
                 Ok(asked) => asked,
                 Err(broke) => return violation(broke),
@@ -794,7 +905,7 @@ impl Hub {
         };
         let id = match asked {
             Asked::Request(id) => id,
-            Asked::Cancel(id) => return self.cancel(id),
+            Asked::Cancel(id) => return self.cancel(number, id),
         };
         if let Some(dialog) = frame.member("dialog") {
             let is_one = frame.payload().map_or(false, |payload| payload.len() == 1);
@@ -803,33 +914,47 @@ impl Hub {
         }
         let Some(fetch) = exchange::asked(frame) else { return violation(Violation::Malformed) };
         // The page speaks for its own document alone.
-        match self.page.as_ref().and_then(url::origin) {
+        match self.pages.get(number).and_then(|page| page.url.as_ref()).and_then(url::origin) {
             Some(origin) if origin == fetch.source_origin => {}
             _ => return violation(Violation::Malformed),
         }
-        self.heed(id, &fetch);
-        self.held.push_back((id, fetch));
+        self.heed(number, id, &fetch);
+        if let Some(page) = self.pages.get_mut(number) {
+            page.held.push_back((id, fetch));
+        }
         self.take_up()
     }
 
-    /// Makes the page's requests that wait, as far as there is room beside those under way.
+    /// Makes the pages' requests that wait, as far as there is room beside those under way.
     #[unconfined]
     fn take_up(&mut self) -> Result<(), (Who, Broken)> {
-        while self.relays.len().saturating_add(if self.is_own_done() { 0 } else { 1 }) < self.parallel {
-            let Some((id, fetch)) = self.held.pop_front() else { return Ok(()) };
-            self.make(id, fetch)?;
+        loop {
+            // One of each page's in turn: none waits for all that another asks for.
+            let mut made = false;
+            for number in self.pages.numbers() {
+                let navigations = self.pages.numbers().iter().filter(|&&number| self.pages.get(number).map_or(false, |page| !page.is_sent_done())).count();
+                if self.relays.len().saturating_add(navigations) >= self.parallel {
+                    return Ok(());
+                }
+                if let Some((id, fetch)) = self.pages.get_mut(number).and_then(|page| page.held.pop_front()) {
+                    self.make(number, id, fetch)?;
+                    made = true;
+                }
+            }
+            if !made {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Makes a request of the page's, if it may reach what it asks for.
     #[unconfined]
-    fn make(&mut self, id: u64, fetch: Fetch) -> Result<(), (Who, Broken)> {
-        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
-        let Some(page) = self.page.clone() else { return violation(Violation::Kind) };
+    fn make(&mut self, number: u32, id: u64, fetch: Fetch) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker(number), Broken::Violation(violation)));
+        let Some(page) = self.pages.get(number).and_then(|page| page.url.clone()) else { return violation(Violation::Kind) };
         let Ok(target) = url::parse(&fetch.url, None) else { return violation(Violation::Malformed) };
         if let Err(denial) = self.broker.allow.authorize_subresource(&page, &target) {
-            return self.refuse(id, Code::PolicyDenied, denial.message());
+            return self.refuse(number, id, Code::PolicyDenied, denial.message());
         }
         let context = if !fetch.crossed && site::same_site(&page, &target) { Context::SameSite } else { Context::CrossSite };
         let credentials = fetch.credentials;
@@ -839,12 +964,12 @@ impl Hub {
                     Some(host) => route::permitted(host, &[address]),
                     None => None,
                 };
-                let Some(addresses) = permitted else { return self.refuse(id, Code::PolicyDenied, b"the address is not one a request may reach") };
+                let Some(addresses) = permitted else { return self.refuse(number, id, Code::PolicyDenied, b"the address is not one a request may reach") };
                 (self.fetch_of(fetch, &target, addresses, context), Stage::Fetching(None))
             }
             Some(Route::Resolve(name)) => {
                 if let Some(found) = self.known(&name) {
-                    return self.send_fetch(id, fetch, target, &found, context);
+                    return self.send_fetch(number, id, fetch, target, &found, context);
                 }
                 // One lookup serves every request that waits for the same name.
                 let mut asked: Option<u64> = None;
@@ -857,21 +982,21 @@ impl Hub {
                         }
                     }
                 }
-                if let Some(number) = asked {
-                    self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage: Stage::Resolving(fetch), counted: 0, dropped: false });
+                if let Some(lookup) = asked {
+                    self.relays.push(Relay { of: number, page: id, network: lookup, url: target, context, credentials, stage: Stage::Resolving(fetch), counted: 0, dropped: false });
                     return Ok(());
                 }
                 (exchange::resolve_payload(&name), Stage::Resolving(fetch))
             }
-            None => return self.refuse(id, Code::PolicyDenied, b"the URL's host is not one the network can reach"),
+            None => return self.refuse(number, id, Code::PolicyDenied, b"the URL's host is not one the network can reach"),
         };
-        let Some(network) = self.network.as_mut() else { return self.refuse(id, Code::NetworkError, b"the network helper is gone") };
+        let Some(network) = self.network.as_mut() else { return self.refuse(number, id, Code::NetworkError, b"the network helper is gone") };
         match network.ask(&payload) {
-            Ok(number) => {
-                self.relays.push(Relay { page: id, network: number, url: target, context, credentials, stage, counted: 0, dropped: false });
+            Ok(sent) => {
+                self.relays.push(Relay { of: number, page: id, network: sent, url: target, context, credentials, stage, counted: 0, dropped: false });
                 Ok(())
             }
-            Err(Broken::Violation(Violation::Id)) => self.refuse(id, Code::ResourceLimit, b"too many requests are open"),
+            Err(Broken::Violation(Violation::Id)) => self.refuse(number, id, Code::ResourceLimit, b"too many requests are open"),
             Err(broken) => Err((Who::Network, broken)),
         }
     }
@@ -893,31 +1018,34 @@ impl Hub {
     /// The page gave a request up. The network helper ends one that was sent, whose last frame the page is still given; the last
     /// frame of one that had ended crossed the page's word.
     #[unconfined]
-    fn cancel(&mut self, id: u64) -> Result<(), (Who, Broken)> {
-        self.responses.give_up(Ticket::Page(id));
-        let held = self.held.len();
-        self.held.retain(|entry| entry.0 != id);
-        if self.held.len() < held {
-            return self.refuse(id, Code::NetworkError, b"the page gave the request up");
+    fn cancel(&mut self, number: u32, id: u64) -> Result<(), (Who, Broken)> {
+        if number == OWN {
+            self.responses.give_up(Ticket::Page(id));
+        }
+        let Some(page) = self.pages.get_mut(number) else { return Ok(()) };
+        let held = page.held.len();
+        page.held.retain(|entry| entry.0 != id);
+        if page.held.len() < held {
+            return self.refuse(number, id, Code::NetworkError, b"the page gave the request up");
         }
         let mut resolving = false;
-        let mut number: Option<u64> = None;
+        let mut sent: Option<u64> = None;
         for relay in &mut self.relays {
-            if relay.page == id && !relay.dropped {
+            if relay.of == number && relay.page == id && !relay.dropped {
                 match relay.stage {
                     Stage::Resolving(_) => {
                         relay.dropped = true;
                         resolving = true;
                     }
-                    Stage::Fetching(_) => number = Some(relay.network),
+                    Stage::Fetching(_) => sent = Some(relay.network),
                 }
             }
         }
         if resolving {
-            return self.refuse(id, Code::NetworkError, b"the page gave the request up");
+            return self.refuse(number, id, Code::NetworkError, b"the page gave the request up");
         }
-        let (Some(number), Some(network)) = (number, self.network.as_mut()) else { return Ok(()) };
-        match network.channel.cancel(number) {
+        let (Some(sent), Some(network)) = (sent, self.network.as_mut()) else { return Ok(()) };
+        match network.channel.cancel(sent) {
             Some(framed) => if network.port.send(&framed) { Ok(()) } else { Err((Who::Network, Broken::Ended)) },
             None => Ok(()),
         }
@@ -925,11 +1053,15 @@ impl Hub {
 
     /// Gives up everything that the page asked for: it is about to be replaced, or is gone.
     #[unconfined]
-    pub fn drop_page(&mut self) {
-        self.responses.leave();
-        self.held = VecDeque::new();
+    pub fn drop_page(&mut self, number: u32) {
+        if number == OWN {
+            self.responses.leave();
+        }
+        if let Some(page) = self.pages.get_mut(number) {
+            page.held = VecDeque::new();
+        }
         for relay in &mut self.relays {
-            if relay.dropped {
+            if relay.of != number || relay.dropped {
                 continue;
             }
             relay.dropped = true;
@@ -953,15 +1085,14 @@ impl Hub {
             Event::Chunk { id, eof, length, .. } => (id, true, eof, length),
             Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Network, Broken::Ended)),
         };
-        if let Some(own) = self.own.as_mut() {
-            if own.id == id {
-                // A lookup brings no body, and is no response.
-                if own.max_body > 0 {
-                    self.overhear(Ticket::Document, &frame, last);
-                }
-                let Some(own) = self.own.as_mut() else { return Ok(()) };
-                return own.take(frame, event).map_err(violation);
+        for number in self.pages.numbers() {
+            let Some(most) = self.pages.get(number).and_then(|page| page.sent.as_ref()).filter(|sent| sent.id == id).map(|sent| sent.max_body) else { continue };
+            // A lookup brings no body, and is no response.
+            if most > 0 && number == OWN {
+                self.overhear(Ticket::Document, &frame, last);
             }
+            let Some(sent) = self.pages.get_mut(number).and_then(|page| page.sent.as_mut()) else { return Ok(()) };
+            return sent.take(frame, event).map_err(violation);
         }
         // A lookup may have several that wait for it; a request that was sent has one. One of the supervisor's own that it no
         // longer waits for has none.
@@ -977,14 +1108,15 @@ impl Hub {
         Ok(())
     }
 
-    /// Counts this much more that the page's resources have; false, and counts nothing, if they may not have it. The console is told.
-    fn holds(&mut self, more: u64) -> bool {
-        let sum = self.decoded.saturating_add(more);
+    /// Counts this much more that a page's resources have; false, and counts nothing, if they may not have it. The console is told.
+    fn holds(&mut self, number: u32, more: u64) -> bool {
+        let Some(page) = self.pages.get_mut(number) else { return false };
+        let sum = page.decoded.saturating_add(more);
         if sum > MAX_DECODED {
             self.broker.note(OVER.to_vec());
             return false;
         }
-        self.decoded = sum;
+        page.decoded = sum;
         true
     }
 
@@ -998,7 +1130,7 @@ impl Hub {
             }
             return Ok(());
         }
-        let Relay { page, network: number, url: target, context, credentials, stage, counted, dropped: _ } = relay;
+        let Relay { of: number, page, network: sent, url: target, context, credentials, stage, counted, dropped: _ } = relay;
         let fetch = match stage {
             Stage::Resolving(fetch) => fetch,
             Stage::Fetching(chunks) => {
@@ -1015,58 +1147,60 @@ impl Hub {
                         Err(exchange::Unbelievable::Malformed) => return Err(violation(Violation::Malformed)),
                     }
                 }
-                if !self.holds(length) {
-                    self.decoded = self.decoded.saturating_sub(counted);
+                if !self.holds(number, length) {
+                    if let Some(page) = self.pages.get_mut(number) {
+                        page.decoded = page.decoded.saturating_sub(counted);
+                    }
                     // What is still to come of it is dropped.
                     if !last {
                         if let Some(network) = self.network.as_mut() {
-                            if let Some(framed) = network.channel.cancel(number) {
+                            if let Some(framed) = network.channel.cancel(sent) {
                                 if !network.port.send(&framed) {
                                     return Err((Who::Network, Broken::Ended));
                                 }
                             }
                         }
-                        self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(chunks), counted: 0, dropped: true });
+                        self.relays.push(Relay { of: number, page, network: sent, url: target, context, credentials, stage: Stage::Fetching(chunks), counted: 0, dropped: true });
                     }
-                    return self.cut_off(page, chunks.unwrap_or(0), Code::ResourceLimit, OVER);
+                    return self.cut_off(number, page, chunks.unwrap_or(0), Code::ResourceLimit, OVER);
                 }
                 if !last {
                     let passed = match chunks {
                         Some(count) => count.saturating_add(1),
                         None => 0,
                     };
-                    self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), counted: counted.saturating_add(length), dropped: false });
+                    self.relays.push(Relay { of: number, page, network: sent, url: target, context, credentials, stage: Stage::Fetching(Some(passed)), counted: counted.saturating_add(length), dropped: false });
                 }
-                return self.pass_on(page, frame, last);
+                return self.pass_on(number, page, frame, last);
             }
         };
         if !ok {
-            return self.pass_on(page, frame, true);
+            return self.pass_on(number, page, frame, true);
         }
         let Some(found) = exchange::resolved(frame) else { return Err(violation(Violation::Malformed)) };
         if let Some(Host::Domain(name)) = target.host() {
             self.learn(name.as_bytes(), &found);
         }
-        self.send_fetch(page, fetch, target, &found, context)
+        self.send_fetch(number, page, fetch, target, &found, context)
     }
 
     /// Sends a request of the page's to the addresses that were found for its host, if each is permitted.
     #[unconfined]
-    fn send_fetch(&mut self, page: u64, fetch: Fetch, target: Url, found: &[Address], context: Context) -> Result<(), (Who, Broken)> {
+    fn send_fetch(&mut self, number: u32, page: u64, fetch: Fetch, target: Url, found: &[Address], context: Context) -> Result<(), (Who, Broken)> {
         let permitted = match target.host() {
             Some(host) => route::permitted(host, found),
             None => None,
         };
-        let Some(addresses) = permitted else { return self.refuse(page, Code::PolicyDenied, b"the host resolves to an address that is not public") };
+        let Some(addresses) = permitted else { return self.refuse(number, page, Code::PolicyDenied, b"the host resolves to an address that is not public") };
         let credentials = fetch.credentials;
         let payload = self.fetch_of(fetch, &target, addresses, context);
-        let Some(network) = self.network.as_mut() else { return self.refuse(page, Code::NetworkError, b"the network helper is gone") };
+        let Some(network) = self.network.as_mut() else { return self.refuse(number, page, Code::NetworkError, b"the network helper is gone") };
         match network.ask(&payload) {
-            Ok(number) => {
-                self.relays.push(Relay { page, network: number, url: target, context, credentials, stage: Stage::Fetching(None), counted: 0, dropped: false });
+            Ok(sent) => {
+                self.relays.push(Relay { of: number, page, network: sent, url: target, context, credentials, stage: Stage::Fetching(None), counted: 0, dropped: false });
                 Ok(())
             }
-            Err(Broken::Violation(Violation::Id)) => self.refuse(page, Code::ResourceLimit, b"too many requests are open"),
+            Err(Broken::Violation(Violation::Id)) => self.refuse(number, page, Code::ResourceLimit, b"too many requests are open"),
             Err(broken) => Err((Who::Network, broken)),
         }
     }
@@ -1094,11 +1228,6 @@ impl Hub {
         self.names.push((name.to_vec(), addresses.to_vec(), os::now_ms().saturating_add(NAME_MS)));
     }
 
-    /// Whether the page has said that it ended.
-    pub fn has_ended(&self) -> bool {
-        self.has_ended
-    }
-
     pub fn has_network(&self) -> bool {
         self.network.is_some()
     }
@@ -1108,7 +1237,7 @@ impl Hub {
         self.unstarted
     }
 
-    /// The network helper broke: every request of the page's has failed, and another is started. The jar and the allowlist stay. False if
+    /// The network helper broke: every request of the pages has failed, and another is started. The jar and the allowlist stay. False if
     /// none started: in time for the answer of the command that is being served (§8.2), after which the next that needs one starts it, or
     /// at all, as `is_unstarted` says then.
     #[unconfined]
@@ -1133,24 +1262,27 @@ impl Hub {
         }
     }
 
-    /// Ends the network helper: every request of the page's has failed.
+    /// Ends the network helper: every request of the pages has failed.
     #[unconfined]
     fn lose_network(&mut self) {
         if let Some(network) = self.network.take() {
             let _ = child::terminate(&mut self.launcher, network);
         }
-        self.own = None;
         self.responses.ended(Ticket::Document, Some(Code::NetworkError));
-        for (id, _) in std::mem::replace(&mut self.held, VecDeque::new()) {
-            let _ = self.refuse(id, Code::NetworkError, b"the network helper broke");
+        for number in self.pages.numbers() {
+            let Some(page) = self.pages.get_mut(number) else { continue };
+            page.sent = None;
+            for (id, _) in std::mem::replace(&mut page.held, VecDeque::new()) {
+                let _ = self.refuse(number, id, Code::NetworkError, b"the network helper broke");
+            }
         }
         let relays = std::mem::replace(&mut self.relays, Vec::new());
         for relay in relays {
             if !relay.dropped {
                 // A page that is gone meanwhile hears nothing.
                 let _ = match relay.stage {
-                    Stage::Fetching(Some(chunks)) => self.cut_off(relay.page, chunks, Code::NetworkError, b"the network helper broke"),
-                    _ => self.refuse(relay.page, Code::NetworkError, b"the network helper broke"),
+                    Stage::Fetching(Some(chunks)) => self.cut_off(relay.of, relay.page, chunks, Code::NetworkError, b"the network helper broke"),
+                    _ => self.refuse(relay.of, relay.page, Code::NetworkError, b"the network helper broke"),
                 };
             }
         }
@@ -1160,17 +1292,18 @@ impl Hub {
     /// Where there is no room beside the page's, it takes the place of the one that the page made last: a navigation does not wait for
     /// what the page that it leaves still loads.
     #[unconfined]
-    pub fn begin_own(&mut self, payload: &[u8], max_body: usize) -> Result<(), Broken> {
+    pub fn begin_own(&mut self, number: u32, payload: &[u8], max_body: usize) -> Result<(), Broken> {
         if self.relays.len() >= self.parallel {
-            let mut last: Option<u64> = None;
+            // Its own, if it has one, and else another page's.
+            let mut last: Option<(u32, u64)> = None;
             for relay in &self.relays {
-                if !relay.dropped {
-                    last = Some(relay.page);
+                if !relay.dropped && (relay.of == number || last.map_or(true, |(of, _)| of != number)) {
+                    last = Some((relay.of, relay.page));
                 }
             }
-            if let Some(id) = last {
-                match self.cancel(id) {
-                    Ok(()) | Err((Who::Worker, _)) | Err((Who::Codec, _)) => {}
+            if let Some((of, id)) = last {
+                match self.cancel(of, id) {
+                    Ok(()) | Err((Who::Worker(_) | Who::Codec(_), _)) => {}
                     Err((Who::Network, broken)) => return Err(broken),
                 }
             }
@@ -1180,34 +1313,39 @@ impl Hub {
         }
         let Some(network) = self.network.as_mut() else { return Err(Broken::Ended) };
         let id = network.ask(payload)?;
-        self.own = Some(Awaited::new(id, max_body));
+        if let Some(page) = self.pages.get_mut(number) {
+            page.sent = Some(Awaited::new(id, max_body));
+        }
         Ok(())
     }
 
     /// The network helper's whole answer to the supervisor's own request, once; None while it is on its way.
-    pub fn own_answer(&mut self) -> Result<Option<Awaited>, Broken> {
+    pub fn own_answer(&mut self, number: u32) -> Result<Option<Awaited>, Broken> {
+        let Some(page) = self.pages.get_mut(number) else { return Err(Broken::Ended) };
         // The request went with the network helper that it was made of.
-        let Some(own) = self.own.take() else { return Err(Broken::Ended) };
+        let Some(own) = page.sent.take() else { return Err(Broken::Ended) };
         if own.done {
             return Ok(Some(own));
         }
-        self.own = Some(own);
+        page.sent = Some(own);
         Ok(None)
     }
 
     /// The reply to the supervisor's own request, once: None while it is on its way. What follows it comes by `own_piece`.
-    pub fn own_reply(&mut self) -> Result<Option<Frame>, Broken> {
-        match self.own.as_mut() {
+    pub fn own_reply(&mut self, number: u32) -> Result<Option<Frame>, Broken> {
+        let Some(page) = self.pages.get_mut(number) else { return Err(Broken::Ended) };
+        match page.sent.as_mut() {
             Some(own) => Ok(own.reply.take()),
             None => Err(Broken::Ended),
         }
     }
 
     /// What has come since of the body that follows that reply, at most `most` bytes of it; the request is over with the last.
-    pub fn own_piece(&mut self, most: usize) -> Result<Piece, Broken> {
-        let Some(own) = self.own.as_mut() else { return Err(Broken::Ended) };
+    pub fn own_piece(&mut self, number: u32, most: usize) -> Result<Piece, Broken> {
+        let Some(page) = self.pages.get_mut(number) else { return Err(Broken::Ended) };
+        let Some(own) = page.sent.as_mut() else { return Err(Broken::Ended) };
         if let Some(code) = own.failed {
-            self.own = None;
+            page.sent = None;
             return Ok(Piece::Failed(code));
         }
         let length = own.body.len().min(most);
@@ -1218,28 +1356,20 @@ impl Hub {
         let rest = own.body.split_off(length);
         let piece = std::mem::replace(&mut own.body, rest);
         own.taken = own.taken.saturating_add(length);
-        self.decoded = self.decoded.saturating_add(length as u64);
+        page.decoded = page.decoded.saturating_add(length as u64);
         if is_last {
-            self.own = None;
+            page.sent = None;
         }
         Ok(Piece::Bytes(piece, is_last))
     }
 
-    /// Whether a navigation waits for its response, or for a name: its document's bytes wait for the page that takes them.
-    fn awaits_response(&self) -> bool {
-        self.own.as_ref().map_or(false, |own| !own.answered)
-    }
-
-    /// Whether all that the supervisor's own request brings is here, or it has none.
-    pub fn is_own_done(&self) -> bool {
-        self.own.as_ref().map_or(true, |own| own.done)
-    }
-
     /// Gives up the supervisor's own request: what still comes of it is dropped.
     #[unconfined]
-    pub fn drop_own(&mut self) {
-        self.responses.cancel(Ticket::Document);
-        let Some(own) = self.own.take() else { return };
+    pub fn drop_own(&mut self, number: u32) {
+        if number == OWN {
+            self.responses.cancel(Ticket::Document);
+        }
+        let Some(own) = self.pages.get_mut(number).and_then(|page| page.sent.take()) else { return };
         if let Some(network) = self.network.as_mut() {
             if let Some(framed) = network.channel.cancel(own.id) {
                 let _ = network.port.send(&framed);
@@ -1250,9 +1380,10 @@ impl Hub {
     // ---- The page's codec jobs
 
     #[unconfined]
-    fn page_job(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
-        let violation = |violation: Violation| Err((Who::Worker, Broken::Violation(violation)));
-        let asked = match self.worker.as_mut().and_then(|worker| worker.lines.as_mut()) {
+    fn page_job(&mut self, number: u32, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let violation = |violation: Violation| Err((Who::Worker(number), Broken::Violation(violation)));
+        let Some(page) = self.pages.get_mut(number) else { return Ok(()) };
+        let asked = match page.worker.as_mut().and_then(|worker| worker.lines.as_mut()) {
             Some(lines) => match lines.1.served.receive(frame) {
                 Ok(asked) => asked,
                 Err(broke) => return violation(broke),
@@ -1268,83 +1399,83 @@ impl Hub {
         if !is_job {
             return violation(Violation::Malformed);
         }
-        if self.codec.is_none() {
-            match child::spawn(&mut self.launcher, CODEC_GENERATION, Role::Codec) {
-                Ok(codec) => put(&mut self.launcher, &mut self.codec, codec),
-                Err(broken) => return Err((Who::Codec, broken)),
+        if page.codec.is_none() {
+            match child::spawn(&mut self.launcher, CODEC_GENERATION.saturating_sub(number as u64), Role::Codec) {
+                Ok(codec) => put(&mut self.launcher, &mut page.codec, codec),
+                Err(broken) => return Err((Who::Codec(number), broken)),
             }
         }
-        let Some(codec) = self.codec.as_mut() else { return Ok(()) };
+        let Some(codec) = page.codec.as_mut() else { return Ok(()) };
         match codec.ask(ipc::payload_text(frame)) {
-            Ok(number) => {
+            Ok(job) => {
                 let decodes = frame.member("decodeImage").is_some();
-                self.jobs.push(Job { codec: number, page: Some(id), decodes });
+                page.jobs.push(Job { codec: job, page: Some(id), decodes });
                 Ok(())
             }
-            Err(broken) => Err((Who::Codec, broken)),
+            Err(broken) => Err((Who::Codec(number), broken)),
         }
     }
 
     #[unconfined]
-    fn codec_says(&mut self, frame: &Frame) -> Result<(), (Who, Broken)> {
-        let Some(codec) = self.codec.as_mut() else { return Ok(()) };
+    fn codec_says(&mut self, number: u32, frame: &Frame) -> Result<(), (Who, Broken)> {
+        let Some(page) = self.pages.get_mut(number) else { return Ok(()) };
+        let Some(codec) = page.codec.as_mut() else { return Ok(()) };
         let event = match codec.channel.receive(frame) {
             Ok(event) => event,
-            Err(violation) => return Err((Who::Codec, Broken::Violation(violation))),
+            Err(violation) => return Err((Who::Codec(number), Broken::Violation(violation))),
         };
-        let (number, last) = match event {
+        let (job_id, last) = match event {
             Event::Reply { id, streamed, .. } => (id, !streamed),
             Event::Chunk { id, eof, .. } => (id, eof),
-            Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Codec, Broken::Ended)),
+            Event::Fatal { code: _ } | Event::Write | Event::Page => return Err((Who::Codec(number), Broken::Ended)),
         };
-        let Some((asked, decodes)) = self.jobs.iter().find(|job| job.codec == number).map(|job| (job.page, job.decodes)) else {
-            return Err((Who::Codec, Broken::Violation(Violation::Id)));
+        let Some((asked, decodes)) = page.jobs.iter().find(|job| job.codec == job_id).map(|job| (job.page, job.decodes)) else {
+            return Err((Who::Codec(number), Broken::Violation(Violation::Id)));
         };
         if last {
-            self.jobs.retain(|job| job.codec != number);
+            page.jobs.retain(|job| job.codec != job_id);
         }
         // What the page was told the end of is dropped.
-        let Some(page) = asked else { return Ok(()) };
-        if decodes && !last && frame.kind == FrameKind::RenderReply && !self.holds(pixels_of(frame).saturating_mul(4)) {
-            for job in self.jobs.iter_mut() {
-                if job.codec == number {
-                    job.page = None;
-                }
+        let Some(id) = asked else { return Ok(()) };
+        if decodes && !last && frame.kind == FrameKind::RenderReply && !self.holds(number, pixels_of(frame).saturating_mul(4)) {
+            if let Some(job) = self.pages.get_mut(number).and_then(|page| page.jobs.iter_mut().find(|job| job.codec == job_id)) {
+                job.page = None;
             }
-            return self.tell_job(FrameKind::RenderReply, page, &ipc::failure_payload(Code::ResourceLimit, OVER), true);
+            return self.tell_job(number, FrameKind::RenderReply, id, &ipc::failure_payload(Code::ResourceLimit, OVER), true);
         }
-        self.tell_job(frame.kind, page, ipc::payload_text(frame), last)
+        self.tell_job(number, frame.kind, id, ipc::payload_text(frame), last)
     }
 
     /// Gives the page a frame of a codec job of its own; the last one closes it.
     #[unconfined]
-    fn tell_job(&mut self, kind: FrameKind, page: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
-        let Some(lines) = self.worker.as_mut().and_then(|worker| worker.lines.as_mut()) else { return Ok(()) };
+    fn tell_job(&mut self, number: u32, kind: FrameKind, id: u64, payload: &[u8], last: bool) -> Result<(), (Who, Broken)> {
+        let Some(lines) = self.pages.get_mut(number).and_then(|page| page.worker.as_mut()).and_then(|worker| worker.lines.as_mut()) else { return Ok(()) };
         let line = &mut lines.1;
-        let Some(framed) = line.served.frame(kind, page, payload) else {
-            return Err((Who::Codec, Broken::Violation(Violation::Length)));
+        let Some(framed) = line.served.frame(kind, id, payload) else {
+            return Err((Who::Codec(number), Broken::Violation(Violation::Length)));
         };
         if last {
-            line.served.close(page);
+            line.served.close(id);
         }
-        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker, Broken::Ended)) }
+        if line.port.send(&framed) { Ok(()) } else { Err((Who::Worker(number), Broken::Ended)) }
     }
 
     // ---- Starting and ending
 
-    /// Ends the worker with its codec helper, and gives up what it asked for: whether the launcher had ended them for their memory. An error if the
+    /// Ends a page's worker with its codec helper, and gives up what it asked for: whether the launcher had ended them for their memory. An error if the
     /// launcher could not end one, after which the supervisor cannot go on.
     #[unconfined]
-    pub fn end_worker(&mut self) -> Result<Ended, Broken> {
-        self.drop_page();
-        self.jobs = Vec::new();
-        self.command = None;
-        self.page = None;
-        let worker = match self.worker.take() {
+    pub fn end_worker(&mut self, number: u32) -> Result<Ended, Broken> {
+        self.drop_page(number);
+        let Some(page) = self.pages.get_mut(number) else { return Ok(Ended::Other) };
+        page.jobs = Vec::new();
+        page.command = None;
+        page.url = None;
+        let worker = match page.worker.take() {
             Some(worker) => child::terminate(&mut self.launcher, worker),
             None => Ok(Ended::Other),
         };
-        let codec = match self.codec.take() {
+        let codec = match page.codec.take() {
             Some(codec) => child::terminate(&mut self.launcher, codec),
             None => Ok(Ended::Other),
         };
@@ -1354,23 +1485,26 @@ impl Hub {
         }
     }
 
-    /// Starts a worker for `generation`, whose document is at `page`, in place of any other.
+    /// Starts a page's worker for `generation`, whose document is at `url`, in place of any other.
     #[unconfined]
-    pub fn start_worker(&mut self, generation: u64, page: Option<Url>) -> Result<(), Broken> {
+    pub fn start_worker(&mut self, number: u32, generation: u64, url: Option<Url>) -> Result<(), Broken> {
         // The supervisor cannot go on beside a child that does not end: its caller takes this for fatal.
-        if self.end_worker().is_err() {
+        if self.end_worker(number).is_err() {
             return Err(Broken::Refused);
         }
         let worker = child::spawn(&mut self.launcher, generation, Role::Worker)?;
-        put(&mut self.launcher, &mut self.worker, worker);
-        self.page = page;
-        self.decoded = 0;
-        self.news = Vec::new();
-        self.words = Vec::new();
-        self.has_ended = false;
-        let document = self.page.as_ref().map(|url| Document::of(generation, url));
+        let Some(page) = self.pages.get_mut(number) else {
+            return if end(&mut self.launcher, Some(worker)) { Ok(()) } else { Err(Broken::Refused) };
+        };
+        put(&mut self.launcher, &mut page.worker, worker);
+        page.url = url;
+        page.decoded = 0;
+        page.news = Vec::new();
+        page.words = Vec::new();
+        page.has_ended = false;
+        let document = page.url.as_ref().map(|url| Document::of(generation, url));
         if let Some(words) = self.view.as_mut().and_then(|view| view.enter(document)) {
-            self.tell_page(&words).map_err(|(_, broken)| broken)?;
+            self.tell_page(OWN, &words).map_err(|(_, broken)| broken)?;
         }
         self.show_host().map_err(|(_, broken)| broken)
     }
@@ -1378,12 +1512,24 @@ impl Hub {
     /// Ends every process; false if the launcher could not end one.
     #[unconfined]
     pub fn stop(self) -> bool {
-        let Hub { mut launcher, broker: _, storage: _, parallel: _, decoded: _, held: _, worker, network, unstarted: _, ca_bundle: _, ends: _, codec, page: _, relays: _, names: _, jobs: _, own: _, command: _, responses: _, news: _, words: _, has_ended: _, view: _, patience: _, events: _, refused: _ } = self;
-        let worker = end(&mut launcher, worker);
-        let codec = end(&mut launcher, codec);
-        let network = end(&mut launcher, network);
-        worker && codec && network
+        let Hub { mut launcher, broker: _, storage: _, parallel: _, network, unstarted: _, ca_bundle: _, ends: _, pages, relays: _, names: _, responses: _, view: _, patience: _, events: _, refused: _ } = self;
+        let Pages { own, opened } = pages;
+        let mut ended = stop_page(&mut launcher, own);
+        let mut opened = opened;
+        while let Some(page) = opened.pop() {
+            ended = stop_page(&mut launcher, page) && ended;
+        }
+        opened.destroy_empty();
+        end(&mut launcher, network) && ended
     }
+}
+
+/// Ends a page's processes; false if the launcher could not end one.
+#[unconfined]
+fn stop_page(launcher: &mut Launcher, page: Page) -> bool {
+    let Page { number: _, worker, codec, url: _, held: _, decoded: _, jobs: _, sent: _, command: _, news: _, words: _, has_ended: _ } = page;
+    let worker = end(launcher, worker);
+    end(launcher, codec) && worker
 }
 
 /// Ends a process, if there is one: false if the launcher could not.
