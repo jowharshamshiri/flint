@@ -11,6 +11,7 @@ folder; with PARTs, only those run.
 import ctypes
 import errno
 import http.server
+import json
 import os
 import signal
 import sys
@@ -268,6 +269,32 @@ return got; }"""))
     check(told[0] == {"value": 5} and told[1] < 0.9 and holds >= 5, "what comes while the page reads is handled at once", (told, holds))
 
 
+def both(page):
+    """A wait that the supervisor reads together with what the next document's worker answered goes on from there, and not once more comes."""
+    flint = page.flint
+    children = lambda: set(map(int, open(f"/proc/{flint.process.pid}/task/{flint.process.pid}/children", encoding="ascii").read().split()))
+    supervisor = next(pid for pid, command in children_of(flint.process.pid).items() if command.startswith("flint_superv"))
+    answers = []
+    for late in range(12):
+        flint.ask("navigate", url=page.origin + "/plain")
+        there = children()
+        page.run("() => { setTimeout(() => { location.href = '/next'; }, 30); }")
+        until = time.monotonic() + 2
+        while children() <= there and time.monotonic() < until:
+            pass
+        # The worker of the next document has started. It is asked for several things, one after the other: each time the supervisor stands still at another.
+        time.sleep(late / 2000)
+        os.kill(supervisor, signal.SIGSTOP)
+        time.sleep(0.05)
+        flint.next += 1
+        flint.process.stdin.write(json.dumps({"id": str(flint.next), "method": "wait", "params": {"selector": "#next", "state": "attached", "timeoutMs": 1500}}).encode() + b"\n")
+        flint.process.stdin.flush()
+        os.kill(supervisor, signal.SIGCONT)
+        answer = json.loads(flint.process.stdout.readline())
+        answers.append(answer["ok"] or answer["error"]["code"])
+    check(answers == [True] * 12, "each has the document that comes", answers)
+
+
 def main():
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
     for server in servers:
@@ -275,7 +302,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
     AWAY.append(other + "/next")
-    for part in [waits, meanwhile, submitted, returning, redirected, prompt]:
+    for part in [waits, meanwhile, submitted, returning, redirected, prompt, both]:
         if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:

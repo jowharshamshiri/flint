@@ -353,6 +353,10 @@ def waits(launcher, origin, other):
     session.collect({"name": "d", "kinds": ["document"]})
     item = session.take(4000)
     check(item and paths([item]) == ["second?on"], "  and follows where the page goes by itself", item and item["request"]["url"])
+    # The page that is left has such an element too, and is there until the next one's worker has its document.
+    until = time.monotonic() + 4
+    while not session.ask("info")["url"].endswith("/second?on") and time.monotonic() < until:
+        time.sleep(0.01)
     check(session.ask("wait", selector="#p", state="attached") != "TIMEOUT" and session.ask("info")["url"].endswith("/second?on"), "  whose document is there then")
     session.collect({"name": "f"})
     session.run("async () => { await (await fetch('/list')).text(); }")
