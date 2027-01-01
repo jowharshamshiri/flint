@@ -1,8 +1,9 @@
 """Runs the F05 profile's Test262 cases on flint's JavaScript engine (docs/specification.md §14).
 
-  run.py RUNNER FEATURES MANIFEST RESULTS [--jobs N] [--timeout SECONDS] [PREFIX ...]
+  run.py RUNNER DATA FEATURES MANIFEST RESULTS [--jobs N] [--timeout SECONDS] [PREFIX ...]
 
-RUNNER is the test262 runner (tests/test262, src/main.rt describes its frames), FEATURES the features.txt at the root
+RUNNER is the test262 runner (tests/test262, src/main.rt describes its frames), DATA the packaged languages and time zones
+(crates/flint/resources/intl.dat), FEATURES the features.txt at the root
 of deps.lock's Test262, MANIFEST the profile's manifest.tsv and RESULTS the file the results go to, one line per case:
 its path, its case, `pass` or `fail`, and what happened. With PREFIXes, only the tests whose paths start with one of
 them run.
@@ -74,8 +75,8 @@ def decode(body):
 class Runner:
     """A runner process, which runs one case at a time."""
 
-    def __init__(self, path):
-        self.process = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def __init__(self, command):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def send(self, fields):
         self.process.stdin.write(encode(fields))
@@ -200,11 +201,11 @@ def main(arguments):
         else:
             positional.append(argument)
             index += 1
-    if len(positional) < 4 or jobs < 1:
+    if len(positional) < 5 or jobs < 1:
         sys.exit(__doc__)
-    runner_path, features, manifest, results = positional[:4]
-    prefixes = positional[4:]
-    suite = Suite(os.path.dirname(os.path.abspath(features)), os.path.abspath(runner_path), timeout)
+    runner_path, data, features, manifest, results = positional[:5]
+    prefixes = positional[5:]
+    suite = Suite(os.path.dirname(os.path.abspath(features)), [os.path.abspath(runner_path), os.path.abspath(data)], timeout)
 
     work = queue.Queue()
     with open(manifest, encoding="utf-8") as file:
