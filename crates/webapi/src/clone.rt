@@ -4,6 +4,9 @@
 //! The parts are in the order in which the value is gone through, an object's own right after it, so that its getters run in the standard's
 //! order. An object that was there before is named by its number, so a value that reaches itself is copied as it is. What cannot be serialized (a
 //! function, a symbol, a page's own object but a Blob or an ImageData) is a DataCloneError.
+//!
+//! The parts are no part of the heap. What they take is counted as they are written, for all of a page and its frames together: those of a value
+//! that is being copied, and those of the messages that wait (`MAX_PARTS_BYTES`).
 
 use crate::blob::Blob;
 use crate::canvas;
@@ -27,6 +30,13 @@ use std::boxed::Box;
 use std::collections::HashMap;
 use std::vec::Vec;
 
+/// The most bytes that the parts of a page and its frames may take together.
+pub const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
+/// What is counted for a part, for what one has in a box of its own beside its bytes, and for an object, whose number is kept.
+const PART: usize = 16;
+const BOXED: usize = 48;
+const OBJECT: usize = 32;
+
 /// The most objects that one value may hold.
 const MAX_OBJECTS: usize = 1_000_000;
 
@@ -41,23 +51,25 @@ const ERRORS: [(&[u8], Intrinsic); 7] = [
     (b"URIError", Intrinsic::UriErrorPrototype),
 ];
 
-/// A part of a serialized value. An object's own parts follow it, to its `End`, if it is one that has any.
-#[derive(Clone, Drop)]
+/// A part of a serialized value. An object's own parts follow it, to its `End`, if it is one that has any. A part is small: what takes more is in
+/// a box.
+#[derive(Drop)]
 pub enum Part {
     Undefined,
     Null,
     Boolean(bool),
     /// The bits of a double.
     Number(u64),
-    Text(Vec<u16>),
+    Text(Box<Vec<u16>>),
     /// Its decimal digits.
-    BigInt(Vec<u16>),
+    BigInt(Box<Vec<u16>>),
     /// The object of this number: they are counted as they come.
     Known(usize),
     /// Keys and their values follow.
     Object,
     Array(u32),
-    Key(Vec<u16>),
+    Key(Box<Vec<u16>>),
+    Index(u32),
     /// Keys and values follow in turn, or values.
     Map,
     Set,
@@ -65,19 +77,26 @@ pub enum Part {
     /// A Boolean, Number, String or BigInt object: what it holds follows.
     Wrapped,
     Date(u64),
-    RegExp(Vec<u16>, Vec<u16>),
+    RegExp(Box<(Vec<u16>, Vec<u16>)>),
     /// An Error by its place in `ERRORS`, and its own message. Its `cause` follows as a key and its value, if it has one.
-    Error(usize, Option<Vec<u16>>),
+    Error(u8, Option<Box<Vec<u16>>>),
     /// The bytes of a buffer, and how many it may come to have, if it can be resized.
-    Buffer(Vec<u8>, Option<u64>),
+    Buffer(Box<(Vec<u8>, Option<u64>)>),
     /// A view: its buffer follows.
-    TypedArray(ElementType, u64, Option<u64>),
-    DataView(u64, Option<u64>),
-    Blob(Blob, Option<(Vec<u16>, i64)>),
+    TypedArray(Box<(ElementType, u64, Option<u64>)>),
+    DataView(Box<(u64, Option<u64>)>),
+    Blob(Box<(Blob, Option<(Vec<u16>, i64)>)>),
     /// An ImageData's width and height, and its bytes.
-    Pixels(u32, u32, Vec<u8>),
+    Pixels(Box<(u32, u32, Vec<u8>)>),
     /// The port at this place among those that go with the message.
     Port(usize),
+}
+
+/// A serialized value, and how many bytes are counted for it, which whoever has it gives back (`Ports::give_back`).
+#[derive(Drop)]
+pub struct Parts {
+    parts: Vec<Part>,
+    pub bytes: usize,
 }
 
 /// What an object is, as far as serializing it asks.
@@ -107,29 +126,59 @@ enum Left {
 #[derive(Drop)]
 struct Writing<'a> {
     parts: Vec<Part>,
+    bytes: usize,
     /// Each object's number.
     memory: HashMap<Ref, usize>,
     work: Vec<Left>,
-    /// The ports that go with the message.
-    ports: &'a [Ref],
+    /// The places of the ports that go with the message.
+    ports: &'a HashMap<Ref, usize>,
 }
 
 /// A copy of `value`; a getter that it reads may throw.
 #[unconfined]
 pub fn clone(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Value> {
-    let parts = serialize(agent, value, &[], budget)?;
-    deserialize(agent, &parts, &[], budget)
+    let parts = serialize(agent, value, &HashMap::new(), budget)?;
+    agent.host.ports.give_back(parts.bytes);
+    deserialize(agent, parts, &[], budget)
 }
 
-/// "StructuredSerialize" (§2.7.3) of a value with which `ports` go, each once.
+/// "StructuredSerialize" (§2.7.3) of a value with which the ports go that have a place in `ports`.
 #[unconfined]
-pub fn serialize(agent: &mut Agent<Window>, value: Value, ports: &[Ref], budget: u32) -> Completion<Vec<Part>> {
+pub fn serialize(agent: &mut Agent<Window>, value: Value, ports: &HashMap<Ref, usize>, budget: u32) -> Completion<Parts> {
     let base = agent.roots.len();
-    let mut writing = Writing { parts: Vec::new(), memory: HashMap::new(), work: Vec::new(), ports };
+    let mut writing = Writing { parts: Vec::new(), bytes: 0, memory: HashMap::new(), work: Vec::new(), ports };
     let went = write_all(agent, &mut writing, value, budget);
     agent.roots.truncate(base);
-    went?;
-    Ok(writing.parts)
+    if let Err(abrupt) = went {
+        agent.host.ports.give_back(writing.bytes);
+        return Err(abrupt);
+    }
+    writing.parts.shrink_to_fit();
+    Ok(Parts { parts: writing.parts, bytes: writing.bytes })
+}
+
+/// Counts what is to be written, before it is.
+#[unconfined]
+fn count(agent: &mut Agent<Window>, writing: &mut Writing<'_>, bytes: usize) -> Completion<()> {
+    if !agent.host.ports.take_room(bytes) {
+        return Err(exception::throw(agent, b"DataCloneError", b"Messages that wait, with the value that is copied, hold 64 MiB, the most they may"));
+    }
+    writing.bytes = writing.bytes.saturating_add(bytes);
+    Ok(())
+}
+
+#[unconfined]
+fn push(agent: &mut Agent<Window>, writing: &mut Writing<'_>, part: Part) -> Completion<()> {
+    count(agent, writing, PART)?;
+    writing.parts.push(part);
+    Ok(())
+}
+
+/// A text that a part is to have.
+#[unconfined]
+fn boxed(agent: &mut Agent<Window>, writing: &mut Writing<'_>, units: Vec<u16>) -> Completion<Box<Vec<u16>>> {
+    count(agent, writing, units.len().saturating_mul(2).saturating_add(BOXED))?;
+    Ok(Box::new(units))
 }
 
 /// Goes through a value, with what it still needs rooted until its caller is done: a getter may take it away from where it was.
@@ -148,11 +197,17 @@ fn write_all(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value,
                     Some(key) => if agent.get_own_property(from, key, budget)?.is_none() {
                         continue;
                     } else {
-                        let name = agent.key_text(key)?;
-                        agent.charge_text(name.len() as u64)?;
                         let value = agent.get(from, key, Value::Object(from), budget)?;
                         agent.roots.push(value);
-                        writing.parts.push(Part::Key(name));
+                        let part = match key {
+                            Key::Index(index) => Part::Index(index),
+                            _ => {
+                                let name = agent.key_text(key)?;
+                                agent.charge_text(name.len() as u64)?;
+                                Part::Key(boxed(agent, writing, name)?)
+                            }
+                        };
+                        push(agent, writing, part)?;
                         Some(value)
                     },
                     None => None,
@@ -163,7 +218,7 @@ fn write_all(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value,
             Some(value) => write(agent, writing, value, budget)?,
             None => {
                 writing.work.pop();
-                writing.parts.push(Part::End);
+                push(agent, writing, Part::End)?;
             }
         }
     }
@@ -202,38 +257,66 @@ fn units_of(agent: &mut Agent<Window>, value: Value) -> Completion<Vec<u16>> {
     Ok(units)
 }
 
-/// Writes a value; what an object of it holds is written later, before anything that comes after it.
+/// Writes a value that is no object: whether it is one that can be written so.
 #[unconfined]
-fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, budget: u32) -> Completion<()> {
-    let o = match value {
-        Value::Object(o) => o,
-        Value::Undefined => return Ok(writing.parts.push(Part::Undefined)),
-        Value::Null => return Ok(writing.parts.push(Part::Null)),
-        Value::Boolean(given) => return Ok(writing.parts.push(Part::Boolean(given))),
-        Value::Number(bits) => return Ok(writing.parts.push(Part::Number(bits))),
+fn primitive(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value) -> Completion<bool> {
+    let part = match value {
+        Value::Undefined => Part::Undefined,
+        Value::Null => Part::Null,
+        Value::Boolean(given) => Part::Boolean(given),
+        Value::Number(bits) => Part::Number(bits),
         Value::String(_) => {
             let units = units_of(agent, value)?;
-            return Ok(writing.parts.push(Part::Text(units)));
+            Part::Text(boxed(agent, writing, units)?)
         }
         Value::BigInt(r) => {
             let Some(digits) = bigint::get(&agent.heap, r).map(|given| bigint::digits(given, 10)) else { return Err(Abrupt::Defect) };
             let digits = digits?;
             agent.charge_text(digits.len() as u64)?;
-            return Ok(writing.parts.push(Part::BigInt(digits.iter().map(|&digit| digit as u16).collect())));
+            Part::BigInt(boxed(agent, writing, digits.iter().map(|&digit| digit as u16).collect())?)
         }
-        _ => return Err(refused(agent)),
+        _ => return Ok(false),
     };
+    push(agent, writing, part)?;
+    Ok(true)
+}
+
+/// Writes an object that was there before by its number: whether it was. One that was not has the next number from here on.
+#[unconfined]
+fn known(agent: &mut Agent<Window>, writing: &mut Writing<'_>, o: Ref) -> Completion<bool> {
     if let Some(&number) = writing.memory.get(&o) {
-        return Ok(writing.parts.push(Part::Known(number)));
+        push(agent, writing, Part::Known(number))?;
+        return Ok(true);
     }
     let number = writing.memory.len();
     if number >= MAX_OBJECTS {
         return Err(refused(agent));
     }
-    let shape = shape(agent, o)?;
+    count(agent, writing, OBJECT)?;
     writing.memory.insert(o, number);
-    let part = match shape {
-        Shape::Plain | Shape::Array(_) => {
+    Ok(false)
+}
+
+/// Writes an ArrayBuffer that was not there before.
+#[unconfined]
+fn buffer(agent: &mut Agent<Window>, writing: &mut Writing<'_>, o: Ref) -> Completion<()> {
+    let Some(length) = agent.buffer_byte_length(o)? else { return Err(refused(agent)) };
+    count(agent, writing, (length as usize).saturating_add(BOXED))?;
+    let Some(bytes) = agent.bytes_of(Value::Object(o))? else { return Err(Abrupt::Defect) };
+    agent.charge_text(length)?;
+    let most = agent.buffer_max(o)?;
+    push(agent, writing, Part::Buffer(Box::new((bytes, most))))
+}
+
+/// Writes a value; what an object of it holds is written later, before anything that comes after it.
+#[unconfined]
+fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, budget: u32) -> Completion<()> {
+    let Value::Object(o) = value else { return if primitive(agent, writing, value)? { Ok(()) } else { Err(refused(agent)) } };
+    if known(agent, writing, o)? {
+        return Ok(());
+    }
+    let part = match shape(agent, o)? {
+        shape @ (Shape::Plain | Shape::Array(_)) => {
             let mut keys: Vec<Key> = Vec::new();
             for &key in &agent.own_property_keys(o, budget)? {
                 let is_name = !matches!(key, Key::Symbol(_));
@@ -247,16 +330,17 @@ fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, bud
             if let Shape::Array(length) = shape { Part::Array(length) } else { Part::Object }
         }
         Shape::Primitive(held) => {
-            if matches!(held, Value::Symbol(_)) {
-                return Err(refused(agent));
-            }
-            writing.parts.push(Part::Wrapped);
-            return write(agent, writing, held, budget);
+            push(agent, writing, Part::Wrapped)?;
+            return if primitive(agent, writing, held)? { Ok(()) } else { Err(refused(agent)) };
         }
         Shape::Date(time) => Part::Date(time),
-        Shape::RegExp(source, flags) => Part::RegExp(units_of(agent, source)?, units_of(agent, flags)?),
+        Shape::RegExp(source, flags) => {
+            let (source, flags) = (units_of(agent, source)?, units_of(agent, flags)?);
+            count(agent, writing, source.len().saturating_add(flags.len()).saturating_mul(2).saturating_add(BOXED))?;
+            Part::RegExp(Box::new((source, flags)))
+        }
         Shape::Error => {
-            let part = error(agent, value, o, budget)?;
+            let part = error(agent, writing, value, o, budget)?;
             // What the standard has "interesting accompanying data" for, as other browsers do.
             let cause = agent.key(b"cause")?;
             let is_data = matches!(agent.get_own_property(o, cause, budget)?, Some(Property { slot: Slot::Data(_, _), .. }));
@@ -287,24 +371,26 @@ fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, bud
                 _ => return Err(refused(agent)),
             }
         }
-        Shape::Buffer => Part::Buffer(bytes_of(agent, o)?, agent.buffer_max(o)?),
+        Shape::Buffer => return buffer(agent, writing, o),
         Shape::TypedArray(slots) => {
             if agent.typed_array_length_of(slots)?.is_none() {
                 return Err(refused(agent));
             }
-            writing.parts.push(Part::TypedArray(slots.element, slots.byte_offset, slots.length));
-            return write(agent, writing, Value::Object(slots.buffer), budget);
+            count(agent, writing, BOXED)?;
+            push(agent, writing, Part::TypedArray(Box::new((slots.element, slots.byte_offset, slots.length))))?;
+            return if known(agent, writing, slots.buffer)? { Ok(()) } else { buffer(agent, writing, slots.buffer) };
         }
         Shape::View(view) => {
             if agent.view_byte_length(view)?.is_none() {
                 return Err(refused(agent));
             }
-            writing.parts.push(Part::DataView(view.byte_offset, view.byte_length));
-            return write(agent, writing, Value::Object(view.buffer), budget);
+            count(agent, writing, BOXED)?;
+            push(agent, writing, Part::DataView(Box::new((view.byte_offset, view.byte_length))))?;
+            return if known(agent, writing, view.buffer)? { Ok(()) } else { buffer(agent, writing, view.buffer) };
         }
         Shape::Platform(class) => {
             if class == I_MESSAGE_PORT as u32 {
-                match writing.ports.iter().position(|&port| port == o) {
+                match writing.ports.get(&o).copied() {
                     Some(place) => Part::Port(place),
                     None => return Err(refused(agent)),
                 }
@@ -314,32 +400,24 @@ fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, bud
                     return Err(refused(agent));
                 }
                 agent.charge_text(bytes.len() as u64)?;
-                Part::Pixels(width, height, bytes)
+                count(agent, writing, bytes.len().saturating_add(BOXED))?;
+                Part::Pixels(Box::new((width, height, bytes)))
             } else {
                 let Some((blob, file)) = blob_of(agent, value) else { return Err(refused(agent)) };
                 agent.charge_text(blob.bytes.len() as u64)?;
-                Part::Blob(blob, file)
+                let named = file.as_ref().map_or(0, |(name, _)| name.len().saturating_mul(2));
+                count(agent, writing, blob.bytes.len().saturating_add(blob.kind.len()).saturating_add(named).saturating_add(BOXED))?;
+                Part::Blob(Box::new((blob, file)))
             }
         }
         Shape::Other => return Err(refused(agent)),
     };
-    writing.parts.push(part);
-    Ok(())
-}
-
-/// The bytes of an ArrayBuffer that is not detached.
-fn bytes_of(agent: &mut Agent<Window>, buffer: Ref) -> Completion<Vec<u8>> {
-    if agent.buffer_byte_length(buffer)?.is_none() {
-        return Err(refused(agent));
-    }
-    let Some(bytes) = agent.bytes_of(Value::Object(buffer))? else { return Err(Abrupt::Defect) };
-    agent.charge_text(bytes.len() as u64)?;
-    Ok(bytes)
+    push(agent, writing, part)
 }
 
 /// An Error: its kind, by its name, and its own message.
 #[unconfined]
-fn error(agent: &mut Agent<Window>, value: Value, o: Ref, budget: u32) -> Completion<Part> {
+fn error(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, o: Ref, budget: u32) -> Completion<Part> {
     let name_key = agent.key(b"name")?;
     let given = agent.get(o, name_key, value, budget)?;
     let mut kind: usize = 0;
@@ -349,10 +427,13 @@ fn error(agent: &mut Agent<Window>, value: Value, o: Ref, budget: u32) -> Comple
     }
     let message_key = agent.key(b"message")?;
     let message = match agent.get_own_property(o, message_key, budget)? {
-        Some(Property { slot: Slot::Data(message, _), .. }) => Some(text(agent, message, budget)?),
+        Some(Property { slot: Slot::Data(message, _), .. }) => {
+            let units = text(agent, message, budget)?;
+            Some(boxed(agent, writing, units)?)
+        }
         _ => None,
     };
-    Ok(Part::Error(kind, message))
+    Ok(Part::Error(kind as u8, message))
 }
 
 // ---- Deserializing
@@ -369,8 +450,8 @@ enum Filling {
 
 #[derive(Drop)]
 struct Reading<'a> {
-    parts: &'a [Part],
-    at: usize,
+    /// The parts that are left, the next last: each is read once, and is gone then.
+    parts: Vec<Part>,
     /// Each object by its number.
     memory: Vec<Value>,
     work: Vec<Filling>,
@@ -379,9 +460,11 @@ struct Reading<'a> {
 
 /// "StructuredDeserialize" (§2.7.6): the value in the entered realm, with `ports` as those that came with the message.
 #[unconfined]
-pub fn deserialize(agent: &mut Agent<Window>, parts: &[Part], ports: &[Value], budget: u32) -> Completion<Value> {
+pub fn deserialize(agent: &mut Agent<Window>, parts: Parts, ports: &[Value], budget: u32) -> Completion<Value> {
     let base = agent.roots.len();
-    let mut reading = Reading { parts, at: 0, memory: Vec::new(), work: Vec::new(), ports };
+    let mut parts = parts.parts;
+    parts.reverse();
+    let mut reading = Reading { parts, memory: Vec::new(), work: Vec::new(), ports };
     let made = read_all(agent, &mut reading, budget);
     agent.roots.truncate(base);
     made
@@ -390,11 +473,11 @@ pub fn deserialize(agent: &mut Agent<Window>, parts: &[Part], ports: &[Value], b
 /// Makes the value, with each object rooted until its caller is done.
 #[unconfined]
 fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -> Completion<Value> {
-    let Some(first) = next(reading) else { return Err(Abrupt::Defect) };
-    let made = read(agent, reading, &first, budget)?;
+    let Some(first) = reading.parts.pop() else { return Err(Abrupt::Defect) };
+    let made = read(agent, reading, first, budget)?;
     while let Some(mut filling) = reading.work.pop() {
         agent.charge(1)?;
-        let Some(part) = next(reading) else { return Err(Abrupt::Defect) };
+        let Some(part) = reading.parts.pop() else { return Err(Abrupt::Defect) };
         if let Part::End = part {
             finish(agent, filling)?;
             continue;
@@ -403,17 +486,23 @@ fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -
         let depth = reading.work.len();
         match &mut filling {
             Filling::Properties(to) | Filling::Error(to) => {
-                let (Part::Key(name), Some(part)) = (&part, next(reading)) else { return Err(Abrupt::Defect) };
-                let written = agent.string(name)?;
-                let key = agent.to_property_key(written, budget)?;
-                let value = read(agent, reading, &part, budget)?;
+                let key = match part {
+                    Part::Index(index) => Key::Index(index),
+                    Part::Key(name) => {
+                        let written = agent.string(&name)?;
+                        agent.to_property_key(written, budget)?
+                    }
+                    _ => return Err(Abrupt::Defect),
+                };
+                let Some(part) = reading.parts.pop() else { return Err(Abrupt::Defect) };
+                let value = read(agent, reading, part, budget)?;
                 let to = *to;
                 let mut property = Property::plain(value);
                 property.enumerable = !matches!(filling, Filling::Error(_));
                 agent.put_own(to, key, property)?;
             }
             Filling::Map(_, entries, key) => {
-                let value = read(agent, reading, &part, budget)?;
+                let value = read(agent, reading, part, budget)?;
                 match key.take() {
                     Some(key) => {
                         entries.set(&agent.heap, key, value);
@@ -422,19 +511,13 @@ fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -
                 }
             }
             Filling::Set(_, entries) => {
-                let value = read(agent, reading, &part, budget)?;
+                let value = read(agent, reading, part, budget)?;
                 entries.set(&agent.heap, value, value);
             }
         }
         reading.work.insert(depth, filling);
     }
     Ok(made)
-}
-
-fn next(reading: &mut Reading<'_>) -> Option<Part> {
-    let part = reading.parts.get(reading.at)?.clone();
-    reading.at = reading.at.saturating_add(1);
-    Some(part)
 }
 
 /// Gives a Map or a Set its entries.
@@ -450,27 +533,55 @@ fn finish(agent: &mut Agent<Window>, filling: Filling) -> Completion<()> {
     agent.grew(bytes)
 }
 
-/// The value of a part; an object is made empty, and filled later.
+/// The value of a part that is no object.
 #[unconfined]
-fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: &Part, budget: u32) -> Completion<Value> {
-    let value = match part {
-        Part::Undefined => return Ok(Value::Undefined),
-        Part::Null => return Ok(Value::Null),
-        Part::Boolean(given) => return Ok(Value::Boolean(*given)),
-        Part::Number(bits) => return Ok(Value::Number(*bits)),
-        Part::Text(units) => {
-            let made = agent.string(units)?;
-            agent.roots.push(made);
-            return Ok(made);
-        }
+fn read_primitive(agent: &mut Agent<Window>, part: &Part) -> Completion<Option<Value>> {
+    let made = match part {
+        Part::Undefined => return Ok(Some(Value::Undefined)),
+        Part::Null => return Ok(Some(Value::Null)),
+        Part::Boolean(given) => return Ok(Some(Value::Boolean(*given))),
+        Part::Number(bits) => return Ok(Some(Value::Number(*bits))),
+        Part::Text(units) => agent.string(units)?,
         Part::BigInt(digits) => {
             let Some(given) = string_to_bigint(digits) else { return Err(Abrupt::Defect) };
-            let made = agent.bigint_value(given)?;
-            agent.roots.push(made);
-            return Ok(made);
+            agent.bigint_value(given)?
         }
-        Part::Known(number) => return reading.memory.get(*number).copied().ok_or(Abrupt::Defect),
-        Part::Port(place) => reading.ports.get(*place).copied().ok_or(Abrupt::Defect)?,
+        _ => return Ok(None),
+    };
+    agent.roots.push(made);
+    Ok(Some(made))
+}
+
+/// The buffer of a part, made of the part's own bytes.
+#[unconfined]
+fn read_buffer(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: Part) -> Completion<Value> {
+    let (bytes, most) = match part {
+        Part::Known(number) => return reading.memory.get(number).copied().ok_or(Abrupt::Defect),
+        Part::Buffer(held) => *held,
+        _ => return Err(Abrupt::Defect),
+    };
+    let length = bytes.len();
+    agent.charge_text(length as u64)?;
+    let object = agent.new_array_buffer(0)?;
+    agent.roots.push(Value::Object(object));
+    reading.memory.push(Value::Object(object));
+    if let Some(Kind::ArrayBuffer(buffer)) = agent.heap.object_mut(object).map(|object| &mut object.kind) {
+        buffer.data = Some(bytes);
+        buffer.max = most;
+    }
+    agent.grew(length)?;
+    Ok(Value::Object(object))
+}
+
+/// The value of a part; an object is made empty, and filled later.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: Part, budget: u32) -> Completion<Value> {
+    if let Some(value) = read_primitive(agent, &part)? {
+        return Ok(value);
+    }
+    let value = match part {
+        Part::Known(number) => return reading.memory.get(number).copied().ok_or(Abrupt::Defect),
+        Part::Port(place) => reading.ports.get(place).copied().ok_or(Abrupt::Defect)?,
         Part::Object => {
             let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
             let made = agent.object(Kind::Ordinary, prototype)?;
@@ -479,20 +590,20 @@ fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: &Part, budge
         }
         Part::Array(length) => {
             let prototype = agent.intrinsic(Intrinsic::ArrayPrototype);
-            let made = agent.object(Kind::Array(*length, true), prototype)?;
+            let made = agent.object(Kind::Array(length, true), prototype)?;
             reading.work.push(Filling::Properties(made));
             Value::Object(made)
         }
-        Part::Map | Part::Set => {
-            let (collection, prototype) = if let Part::Map = part { (Collection::Map, Intrinsic::MapPrototype) } else { (Collection::Set, Intrinsic::SetPrototype) };
+        kind @ (Part::Map | Part::Set) => {
+            let (collection, prototype) = if let Part::Map = kind { (Collection::Map, Intrinsic::MapPrototype) } else { (Collection::Set, Intrinsic::SetPrototype) };
             let above = agent.intrinsic(prototype);
             let made = agent.object(Kind::Keyed(collection, Box::new(Entries::new())), above)?;
             reading.work.push(if collection == Collection::Map { Filling::Map(made, Entries::new(), None) } else { Filling::Set(made, Entries::new()) });
             Value::Object(made)
         }
         Part::Wrapped => {
-            let Some(inner) = next(reading) else { return Err(Abrupt::Defect) };
-            let held = read(agent, reading, &inner, budget)?;
+            let Some(inner) = reading.parts.pop() else { return Err(Abrupt::Defect) };
+            let Some(held) = read_primitive(agent, &inner)? else { return Err(Abrupt::Defect) };
             let prototype = match held {
                 Value::Boolean(_) => Intrinsic::BooleanPrototype,
                 Value::Number(_) => Intrinsic::NumberPrototype,
@@ -505,48 +616,46 @@ fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: &Part, budge
         }
         Part::Date(time) => {
             let prototype = agent.intrinsic(Intrinsic::DatePrototype);
-            Value::Object(agent.object(Kind::Date(*time), prototype)?)
+            Value::Object(agent.object(Kind::Date(time), prototype)?)
         }
-        Part::RegExp(source, flags) => {
-            let source = agent.string(source)?;
+        Part::RegExp(held) => {
+            let (source, flags) = *held;
+            let source = agent.string(&source)?;
             agent.roots.push(source);
-            let flags = agent.string(flags)?;
+            let flags = agent.string(&flags)?;
             agent.roots.push(flags);
             agent.regexp_create(source, flags, budget)?
         }
         Part::Error(kind, message) => {
-            let prototype = ERRORS.get(*kind).map_or(Intrinsic::ErrorPrototype, |(_, prototype)| *prototype);
+            let prototype = ERRORS.get(kind as usize).map_or(Intrinsic::ErrorPrototype, |(_, prototype)| *prototype);
             let above = agent.intrinsic(prototype);
             let made = agent.object(Kind::Error, above)?;
             reading.work.push(Filling::Error(made));
             agent.roots.push(Value::Object(made));
             if let Some(units) = message {
-                let written = agent.string(units)?;
+                let written = agent.string(&units)?;
                 agent.roots.push(written);
                 let key = agent.key(b"message")?;
                 agent.put_own(made, key, Property { slot: Slot::Data(written, true), enumerable: false, configurable: true })?;
             }
             Value::Object(made)
         }
-        Part::Buffer(bytes, most) => {
-            agent.charge_text(bytes.len() as u64)?;
-            let made = agent.new_byte_buffer(bytes)?;
-            if let Value::Object(buffer) = made {
-                if let Some(Kind::ArrayBuffer(buffer)) = agent.heap.object_mut(buffer).map(|object| &mut object.kind) {
-                    buffer.max = *most;
-                }
-            }
-            made
-        }
-        Part::TypedArray(..) | Part::DataView(..) => {
+        part @ (Part::Buffer(_)) => return read_buffer(agent, reading, part),
+        part @ (Part::TypedArray(_) | Part::DataView(_)) => {
             // It is counted before its buffer, which it needs to be made.
             let number = reading.memory.len();
             reading.memory.push(Value::Undefined);
-            let Some(inner) = next(reading) else { return Err(Abrupt::Defect) };
-            let Value::Object(buffer) = read(agent, reading, &inner, budget)? else { return Err(Abrupt::Defect) };
+            let Some(inner) = reading.parts.pop() else { return Err(Abrupt::Defect) };
+            let Value::Object(buffer) = read_buffer(agent, reading, inner)? else { return Err(Abrupt::Defect) };
             let (kind, prototype) = match part {
-                Part::TypedArray(element, byte_offset, length) => (Kind::TypedArray(TypedArraySlots { element: *element, buffer, byte_offset: *byte_offset, length: *length }), element.prototype()),
-                Part::DataView(byte_offset, byte_length) => (Kind::DataView(ViewSlots { buffer, byte_length: *byte_length, byte_offset: *byte_offset }), Intrinsic::DataViewPrototype),
+                Part::TypedArray(slots) => {
+                    let (element, byte_offset, length) = *slots;
+                    (Kind::TypedArray(TypedArraySlots { element, buffer, byte_offset, length }), element.prototype())
+                }
+                Part::DataView(slots) => {
+                    let (byte_offset, byte_length) = *slots;
+                    (Kind::DataView(ViewSlots { buffer, byte_length, byte_offset }), Intrinsic::DataViewPrototype)
+                }
                 _ => return Err(Abrupt::Defect),
             };
             let above = agent.intrinsic(prototype);
@@ -557,9 +666,15 @@ fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: &Part, budge
             }
             return Ok(made);
         }
-        Part::Blob(blob, file) => make(agent, if file.is_some() { I_FILE } else { I_BLOB }, Thing::Blob(blob.clone(), file.clone()), Value::Undefined, budget)?,
-        Part::Pixels(width, height, bytes) => canvas::of_bytes(agent, *width, *height, bytes, budget)?,
-        Part::Key(_) | Part::End => return Err(Abrupt::Defect),
+        Part::Blob(held) => {
+            let (blob, file) = *held;
+            make(agent, if file.is_some() { I_FILE } else { I_BLOB }, Thing::Blob(blob, file), Value::Undefined, budget)?
+        }
+        Part::Pixels(held) => {
+            let (width, height, bytes) = *held;
+            canvas::of_bytes(agent, width, height, &bytes, budget)?
+        }
+        _ => return Err(Abrupt::Defect),
     };
     agent.roots.push(value);
     reading.memory.push(value);
