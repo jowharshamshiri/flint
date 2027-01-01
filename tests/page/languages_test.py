@@ -1,0 +1,141 @@
+"""The languages of Intl, which a page's engine reads when a script first needs one (docs/specification.md §9 F20, §11).
+
+    languages_test.py FLINT
+
+Linux reads a file on a disk without waiting, and refuses to for one on a tmpfs, where the page worker reads all languages as a page opens.
+So the same pages run with flint in a folder of each kind: `kinds` finds the two folders, `answers` has the same answers from both, `memory`
+that a page which asks for no language holds them only on the tmpfs, and `cold` that a file is read that Linux does not have in memory.
+FLINT is the launcher of a flint_runtime folder.
+"""
+
+import errno
+import http.server
+import os
+import shutil
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+
+LANGUAGES = "ar cs da de en es fa fr he hi id it ja ko nl pl pt ru sv th tr uk vi zh".split()
+ASKED = f"""() => {LANGUAGES}.map(l => [new Date(0).toLocaleDateString(l, {{dateStyle: 'full', timeZone: 'Asia/Tehran'}}), (1234.5).toLocaleString(l),
+    new Intl.PluralRules(l).select(2)].join(' '))"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", "15")
+        self.end_headers()
+        self.wfile.write(b"<!doctype html>")
+
+    def log_message(self, *_):
+        pass
+
+
+def reads_at_once(folder):
+    """Whether Linux reads a file of this folder without waiting, which the worker asks too."""
+    with tempfile.NamedTemporaryFile(dir=folder) as file:
+        file.write(b"x")
+        file.flush()
+        try:
+            os.preadv(file.fileno(), [bytearray(1)], 0, os.RWF_NOWAIT)
+        except OSError as error:
+            if error.errno == errno.EOPNOTSUPP:
+                return False
+            if error.errno != errno.EAGAIN:
+                raise
+        return True
+
+
+def kinds(launcher, work, found):
+    """Puts a copy of flint in a folder of each kind into `found`, by whether its files are read at once."""
+    for place in (work, "/var/tmp", "/dev/shm", "/tmp"):
+        if not os.access(place, os.W_OK):
+            continue
+        at_once = reads_at_once(place)
+        if at_once not in found:
+            found[at_once] = tempfile.mkdtemp(dir=place, prefix="flint-languages.")
+            shutil.copytree(os.path.dirname(launcher), os.path.join(found[at_once], "flint"))
+
+
+def worker(pid):
+    """The page worker below a process: the last that was started."""
+    found = None
+    for task in os.listdir(f"/proc/{pid}/task"):
+        with open(f"/proc/{pid}/task/{task}/children", encoding="ascii") as children:
+            for child in children.read().split():
+                with open(f"/proc/{child}/comm", encoding="ascii") as name:
+                    found = child if name.read().startswith("flint_worker") else found
+                found = worker(child) or found
+    return found
+
+
+def private_kb(flint):
+    """What the page worker holds that is no file's: the count of `status` comes in steps of some hundred KB, and this does not."""
+    total, is_own = 0, False
+    with open(f"/proc/{worker(flint.process.pid)}/smaps", encoding="utf-8") as maps:
+        for line in maps:
+            words = line.split()
+            if "-" in words[0]:
+                is_own = words[4] == "0"
+            elif is_own and words[0] == "Private_Dirty:":
+                total += int(words[1])
+    return total
+
+
+def session(folder, origin, work, run):
+    flint = Flint(os.path.join(folder, "flint", "flint"), [origin], work)
+    flint.ask("navigate", url=origin + "/")
+    out = run(flint)
+    check(flint.close() == 0, "flint ends with 0")
+    return out
+
+
+def value(flint, source):
+    answer = flint.ask("evaluate", source=source)
+    return answer["value"] if isinstance(answer, dict) else answer
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    folders = {}
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            kinds(launcher_of(sys.argv[1]), work, folders)
+            check(sorted(folders) == [False, True], "there is a folder whose files are read at once, and one on a tmpfs", folders)
+            # kinds and answers
+            told = {kind: session(folder, origin, work, lambda flint: value(flint, ASKED)) for kind, folder in folders.items()}
+            check(len(set(map(str, told.values()))) == 1, "both give the same answers", told)
+            answer = told[True]
+            check(len(set(answer)) == len(LANGUAGES) and answer[4] == "Thursday, January 1, 1970 1,234.5 other", "each language its own", answer)
+            # memory
+            held = {kind: session(folder, origin, work, private_kb) for kind, folder in folders.items()}
+            check(held[False] - held[True] > 2000, "a page that asks for no language holds them on the tmpfs alone", held)
+            print(f"private memory of an empty page: {held[True]} KB, and on a tmpfs {held[False]} KB")
+            # cold
+            data = os.path.join(folders[True], "flint", "resources", "intl.dat")
+
+            def cold(flint):
+                with open(data, "rb") as file:
+                    os.fsync(file.fileno())
+                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                return value(flint, ASKED)
+
+            check(session(folders[True], origin, work, cold) == answer, "what Linux has to bring from the disk is the same")
+        except (AssertionError, KeyError, OSError, StopIteration, TypeError, ValueError) as error:
+            check(False, "the test went to its end", repr(error))
+        finally:
+            for folder in folders.values():
+                shutil.rmtree(folder)
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
