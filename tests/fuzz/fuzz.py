@@ -60,7 +60,7 @@ class Campaign:
         self.folder = folder
         program = self.target.program
         codec = name == "codec"
-        arguments = [paths["fonts"]] if codec else []
+        arguments = [paths[name] for name in self.target.arguments]
         common = {"cpu_seconds": self.target.cpu_seconds, "statuses": self.target.statuses}
         checked = [paths["checked." + program]]
         if codec:
@@ -81,8 +81,8 @@ class Campaign:
         self.checked = Program(checked + arguments, self.coverage, memory=self.target.memory, environment=environment, **common)
         self.plain = Program([paths["plain." + program]] + arguments, memory=2 << 30, **common)
         # A loop of 64 KiB, which is as long as an input gets, takes half a minute with that fuel.
-        self.less = Program([paths["less." + self.target.less]], memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.less else None
-        self.collects = Program([paths["collects." + self.target.collects]], memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.collects else None
+        self.less = Program([paths["less." + self.target.less]] + arguments, memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.less else None
+        self.collects = Program([paths["collects." + self.target.collects]] + arguments, memory=2 << 30, **dict(common, cpu_seconds=60.0)) if self.target.collects else None
         self.found = {}
         self.slow = []
         self.count = 0
