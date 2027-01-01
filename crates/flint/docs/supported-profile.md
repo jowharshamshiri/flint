@@ -19,7 +19,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 
 | Supported | Not supported |
 |---|---|
-| ECMAScript 2026: classes, modules with import maps, async functions, generators, regular expressions, BigInt, typed arrays, Proxy | SharedArrayBuffer and Atomics, WeakRef and FinalizationRegistry, Intl beyond neutral defaults, WebAssembly |
+| ECMAScript 2026: classes, modules with import maps, async functions, generators, regular expressions, BigInt, typed arrays, Proxy | SharedArrayBuffer and Atomics, WeakRef and FinalizationRegistry, Intl, WebAssembly |
 | Custom elements: `customElements`, upgrades and callbacks, and elements that extend HTML's own by `is` | `attachInternals` and form-associated elements, registries other than the window's, `:defined` and `:state()`, shadow DOM |
 | DOM, events, `DOMParser`, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme, `IntersectionObserver` with a root, a root margin and thresholds, `ResizeObserver` | Workers of every kind, custom rendering APIs |
 | `performance`: `now`, `mark`, `measure`, `timing`, `getEntries` and its like, and `PerformanceObserver`, for marks, measures and the entry of the navigation | Entries of resources, paints, long tasks and input. What was before the response came, such as the connection: it is 0 |

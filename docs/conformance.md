@@ -4,6 +4,18 @@ The frozen case manifests of §14: which cases of a suite are in Flint's profile
 where each included case runs. Each manifest is generated from deps.lock's snapshot of its suite by a script and a
 rules file under `tests/profiles/`; a test fails if the committed manifest is not what they give.
 
+## Internationalization (F20)
+
+What of F20 is there today: a session's `timeZone`, which is the local time of Date, and its `locale`, which `navigator.language`, `navigator.languages` and the
+`Accept-Language` of every request name (`tests/page/locality_test.py`).
+
+What is not:
+
+- **`Intl`.** There is no such object, and a script that uses it without a test for it throws a ReferenceError. `toLocaleString` and the methods like it give
+  what `toString` and the methods like that give, and `localeCompare` compares code units after normalization.
+- **The names of time zones.** `Date.prototype.toString` and `toTimeString` name a zone as the Time Zone Database does, `GMT+0200 (CEST)`, where browsers
+  write its name in the page's language. UTC is `Coordinated Universal Time`. ECMA-262 2026 §21.4.4.41.3 leaves the name to the implementation.
+
 ## WPT manifests
 
 | File | What it holds |
@@ -1327,7 +1339,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 |---|---|---|
 | `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
 | `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
-| `intl` | §9 F05, out of profile: Intl beyond locale-neutral defaults | 3447: ECMA-402 and its locale-sensitive behaviour |
+| `intl` | §9 F05, out of profile: what F20 leaves out of Intl; the rest of F20 is not there yet, [above](#internationalization-f20) | 3447: ECMA-402 and its locale-sensitive behaviour |
 | `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8359: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition; and `test/staging/sm/statements/regress-642975.js`, which reads `RegExp.lastMatch` of the legacy-regexp proposal without its feature |
 | `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |

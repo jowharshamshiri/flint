@@ -54,7 +54,7 @@ family needs by name is an `Intrinsic` (`src/realm.rt`), added at the end of the
 The families installed: Object, Function (with GeneratorFunction, AsyncFunction, AsyncGeneratorFunction), Symbol,
 Promise, Reflect, Proxy, Array (with the Array Iterators), ArrayBuffer, the typed arrays and DataView, the Error
 constructors (with AggregateError and Error.isError), Boolean, Number and BigInt (with the global parseInt,
-parseFloat, isNaN and isFinite), Math, JSON, Date (in UTC, with Annex B's getYear, setYear and toGMTString), Map, Set,
+parseFloat, isNaN and isFinite), Math, JSON, Date (in the local time of the agent's `zone`, or UTC, with Annex B's getYear, setYear and toGMTString), Map, Set,
 WeakMap and WeakSet, Iterator and its helpers (with Iterator.concat), the URI functions and Annex B's escape and
 unescape, String (with Annex B's substr, HTML methods, trimLeft and trimRight) and RegExp (with Annex B's compile; the
 legacy static properties such as RegExp.$1 are outside the profile). String's case mapping, normalization and

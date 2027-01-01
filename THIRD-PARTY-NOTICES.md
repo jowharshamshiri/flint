@@ -18,6 +18,16 @@ hold.
   - `crates/js/string/src/tests.rt`: cases of NormalizationTest.txt
   - `crates/layout/src/casing.rt`: no-break characters, widths and Greek letters
 
+## Unicode CLDR
+
+- Licence: Unicode-3.0, [licenses/unicode.txt](licenses/unicode.txt)
+- Copyright: © 2001-2026 Unicode, Inc.
+- Source: CLDR 49.0.0, <https://github.com/unicode-org/cldr-json/releases/tag/49.0.0>
+- Changes: the regions of the languages that Flint has, in a file of its own form, beside the time zones of IANA's Time Zone Database, which is in the
+  public domain.
+- Files:
+  - `crates/flint/resources/intl.dat`: the locales
+
 ## the Public Suffix List
 
 - Licence: MPL-2.0, [licenses/public-suffix-list.txt](licenses/public-suffix-list.txt)
@@ -301,6 +311,9 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `noto-serif-hebrew` | data | OFL-1.1 |
 | `ca-bundle` | data | MPL-2.0 |
 | `public-suffix-list` | data | MPL-2.0 |
+| `tzdata` | data | Public domain |
+| `tzcode` | tool | Public domain, and BSD-3-Clause for date.c, newstrftime.3 and strftime.c, which are not used |
+| `cldr-json` | data | Unicode-3.0 |
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-data` | data | Unicode-3.0 |
 | `unicode-east-asian-width` | data | Unicode-3.0 |
