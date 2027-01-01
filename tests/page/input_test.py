@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+from ends_test import children_of  # noqa: E402
 
 # The paths that were asked for, in order.
 ASKED = []
@@ -269,6 +270,17 @@ def keys(page):
     check(flint.ask("key", key="a") == "INVALID_REQUEST", "key refuses a key that is not the protocol's")
 
 
+def wakes(flint):
+    """How often the processes of a session have slept: one that has nothing to do does not wake."""
+    slept, open_ = 0, [flint.process.pid]
+    while open_:
+        pid = open_.pop()
+        open_ += children_of(pid)
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
+            slept += sum(int(line.split()[1]) for line in status if line.startswith("voluntary_ctxt_switches"))
+    return slept
+
+
 def focusing(page):
     """Where the focus goes, what it shows and what is scrolled to it (HTML §6.6)."""
     flint = page.flint
@@ -308,6 +320,19 @@ def focusing(page):
               "big.setAttribute('tabindex', '2147483648'); return [...['a', 'frame', 'object', 'input', 'div'].map(n => of(n, '1999/xhtml')), "
               "of('a', '2000/svg'), of('a', '1998/Math/MathML'), of('g', '2000/svg'), big.tabIndex]; }",
               [0, 0, 0, 0, -1, 0, 0, -1, -1], "tabIndex goes by what the element is, where its attribute says nothing that is a long")
+    # What took the focus along as it left the page leaves no work behind: the page rests.
+    field = "const around = document.createElement('div'); around.innerHTML = '<p><input></p>'; document.body.append(around); around.querySelector('input').focus(); await rest(); "
+    for how, source in [("removed", field + "around.remove();"), ("in another document", field + "document.implementation.createHTMLDocument('').body.append(around);"),
+                        ("replaced with the first document of its frame", "const f = document.createElement('iframe'); f.src = '/two'; document.body.append(f); f.contentDocument.body.innerHTML = '<input>'; "
+                         "f.contentDocument.querySelector('input').focus(); await new Promise(r => { f.onload = r; });")]:
+        flint.ask("navigate", url=page.origin + "/focusing")
+        page.run("async () => { const rest = () => new Promise(r => setTimeout(r, 100)); " + source + " }")
+        time.sleep(0.3)
+        before = wakes(flint)
+        time.sleep(1)
+        woke = wakes(flint) - before
+        # A second has sixty frames, and what the processes do for themselves wakes them some twenty times.
+        check(woke < 45, f"a page whose focused field was {how} rests", woke)
     for path, why in [("/asking", "autofocus waits for a style sheet that scripts wait for"), ("/again", "an element that came again asks last")]:
         flint.ask("navigate", url=page.origin + path)
         page.same("async () => { for (let i = 0; i < 50 && document.activeElement === document.body; i++) await new Promise(r => setTimeout(r, 20)); return document.activeElement.id; }", "two", why)
