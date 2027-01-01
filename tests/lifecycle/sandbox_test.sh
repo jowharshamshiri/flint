@@ -3,7 +3,7 @@
 # with status 3 when namespaces or seccomp are denied, naming the setting of the host that does, or the host has no AVX2 or a kernel
 # before 6.8 (§3 D02), or the caller's hard limit of the stack is too low, naming that; a hard limit of 0 on core dumps does not
 # keep it from starting; a worker cannot open a socket, start or execute a program, open the host's files, map executable memory or have
-# itself leave a core dump; the network helper reports its isolation, reading a link
+# itself leave a core dump, nor reach a desktop, its host or another process, with a view as without; the network helper reports its isolation, reading a link
 # among what it is refused; and the codec helper reports its own, with no network and only the bundled fonts.
 #
 #   sandbox_test.sh RUNTIME_FLINT ESCAPE_RUNTIME_FLINT ESCAPE DENY LACKING
@@ -102,3 +102,23 @@ receive
 finish
 [ "$STATUS" = 0 ] || fail "escape_refused: exited with $STATUS"
 echo "PASS escape_refused"
+
+# With a view too: the host's streams are the supervisor's, and the worker has neither.
+mkfifo "$work/to" "$work/of"
+exec 3<> "$work/to" 4<> "$work/of"
+export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=$work
+start_ready "$escape_rt" "$work/flint.json" --view
+held() { find "/proc/$1/fd" -lname "$work/to" -o -lname "$work/of" | wc -l; }
+[ "$(held "$(supervisor_of "$LAUNCHER_PID")")" = 2 ] || fail "view_hidden: the supervisor has not the view's streams"
+worker=$(worker_of "$LAUNCHER_PID")
+[ -n "$worker" ] || fail "view_hidden: there is no worker"
+for pid in $worker; do
+  [ "$(held "$pid")" = 0 ] || fail "view_hidden: $pid has a stream of the host's"
+done
+[ "$(held "$LAUNCHER_PID")" = 0 ] || fail "view_hidden: the launcher kept a stream of the host's"
+send '{"id":"1","method":"close","params":{}}'
+receive
+finish
+exec 3>&- 4>&-
+[ "$STATUS" = 0 ] || fail "view_hidden: exited with $STATUS"
+echo "PASS view_hidden"
