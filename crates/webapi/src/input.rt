@@ -27,7 +27,7 @@ use flint_wire::input::{Key, SHIFT, Step};
 use nest::events::Target;
 use nest::name::{self, Namespace};
 use nest::node::{Dom, NodeId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::vec::Vec;
 
 /// How far an arrow key scrolls the page, in layout units.
@@ -595,18 +595,76 @@ fn fix_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
 }
 
 /// Whether the elements in one have an order of their own for the Tab key, which comes where the element does in the order around it: those of
-/// a host's shadow tree, and those that a slot of a shadow tree shows (HTML §6.6.3, "focus navigation scope owner").
+/// a host's shadow tree, and those that a slot shows (HTML §6.6.3, "focus navigation scope owner").
 fn owns_scope(dom: &Dom, element: NodeId) -> bool {
-    matches!(dom.shadow_root(element), Ok(Some(_))) || (dom.is_slot(element) == Ok(true) && matches!(dom.containing_shadow_root(element), Ok(Some(_))))
+    matches!(dom.shadow_root(element), Ok(Some(_))) || dom.is_slot(element) == Ok(true)
 }
 
-/// The elements that the Tab key goes through, in order (§6.6.3, "sequential focus navigation"): by their `tabindex` among those of one scope.
+/// The nearest owner of a scope around a node, or the document.
+fn scope_of(host: &Window, node: NodeId) -> NodeId {
+    for around in path_of(&host.nodes.dom, Some(node)).iter().rev() {
+        if *around != node && owns_scope(&host.nodes.dom, *around) {
+            return *around;
+        }
+    }
+    host.page.document
+}
+
+/// Where the Tab key goes from an element that is in no order of the whole document's, such as one in a scope that is passed over: to the next in its own scope, or
+/// the one before, and past the end of that from where its owner is in the scope around. From what is not in the order of its scope itself it is the nearest by
+/// place, and of what that owns the first, or going back the last.
+#[unconfined]
+fn beside_in_scope(host: &mut Window, from: NodeId, back: bool) -> Option<NodeId> {
+    let mut from = from;
+    for _ in 0..nest::node::MAX_DEPTH + 2 {
+        let owner = scope_of(host, from);
+        let order = tab_order(host, owner);
+        let found = match order.iter().position(|&element| element == from) {
+            Some(at) => if back { at.checked_sub(1) } else { at.checked_add(1) }.and_then(|next| order.get(next).copied()),
+            None => nearest_in_scope(host, &order, (owner, from), back),
+        };
+        if found.is_some() || owner == host.page.document {
+            return found;
+        }
+        from = owner;
+    }
+    None
+}
+
+#[unconfined]
+fn nearest_in_scope(host: &Window, order: &[NodeId], (owner, from): (NodeId, NodeId), back: bool) -> Option<NodeId> {
+    let mut places: HashMap<NodeId, usize> = HashMap::new();
+    for (place, element) in flat::subtree(&host.nodes.dom, owner).unwrap_or(Vec::new()).into_iter().enumerate() {
+        places.insert(element, place);
+    }
+    let start = places.get(&from).copied()?;
+    let mut nearest: Option<(usize, NodeId)> = None;
+    for &element in order {
+        // What of the scope it is itself, or is in.
+        let mut member = element;
+        for _ in 0..nest::node::MAX_DEPTH + 2 {
+            let around = scope_of(host, member);
+            if around == owner || around == host.page.document {
+                break;
+            }
+            member = around;
+        }
+        let Some(&place) = places.get(&member) else { continue };
+        let is_nearer = if back { place < start && nearest.map_or(true, |(known, _)| place >= known) } else { place > start && nearest.map_or(true, |(known, _)| place < known) };
+        if is_nearer {
+            nearest = Some((place, element));
+        }
+    }
+    nearest.map(|(_, element)| element)
+}
+
+/// The elements that the Tab key goes through in what `owner` owns, in order (§6.6.3, "sequential focus navigation"): by their `tabindex` among those of one scope.
 /// A scope whose owner has a negative one is passed over whole.
 #[unconfined]
-fn tab_order(host: &mut Window) -> Vec<NodeId> {
+fn tab_order(host: &mut Window, owner: NodeId) -> Vec<NodeId> {
     let mut out: Vec<NodeId> = Vec::new();
     // What comes next last: an element, and with `true` what is in the scope that it owns.
-    let mut work: Vec<(NodeId, bool)> = vec![(host.page.document, true)];
+    let mut work: Vec<(NodeId, bool)> = vec![(owner, true)];
     for _ in 0..host.nodes.dom.live().saturating_mul(2).saturating_add(2) {
         let Some((next, is_scope)) = work.pop() else { break };
         if !is_scope {
@@ -660,23 +718,34 @@ fn delegate(host: &mut Window, element: NodeId) -> Option<NodeId> {
             return Some(at);
         }
     }
-    for by_attribute in [true, false] {
-        // Those still to be looked at, the next one last, and whether it has to have the attribute.
-        let mut open: Vec<(NodeId, bool)> = host.nodes.dom.descendant_elements(root).ok()?.into_iter().rev().map(|node| (node, by_attribute)).collect();
-        for _ in 0..host.nodes.dom.live() {
-            let Some((node, is_asked)) = open.pop() else { break };
-            if is_asked && !has_attribute(&host.nodes.dom, node, b"autofocus") {
-                continue;
-            }
-            if is_focusable(host, node) {
-                return Some(node);
-            }
-            if let Some(inner) = shadow::delegating(&host.nodes.dom, node) {
-                open.extend(host.nodes.dom.descendant_elements(inner).ok()?.into_iter().rev().map(|node| (node, false)));
+    // Those still to be looked at, the next one last, and whether it has to have the attribute.
+    let mut open: Vec<(NodeId, bool)> = Vec::new();
+    // Where nothing was found once there is nothing the next time.
+    let mut looked: HashSet<NodeId> = HashSet::new();
+    look_in(&host.nodes.dom, root, &mut open)?;
+    for _ in 0..host.nodes.dom.live().saturating_mul(2) {
+        let Some((node, is_asked)) = open.pop() else { break };
+        if is_asked && !has_attribute(&host.nodes.dom, node, b"autofocus") {
+            continue;
+        }
+        if is_focusable(host, node) {
+            return Some(node);
+        }
+        if let Some(inner) = shadow::delegating(&host.nodes.dom, node) {
+            if looked.insert(inner) {
+                look_in(&host.nodes.dom, inner, &mut open)?;
             }
         }
     }
     None
+}
+
+/// Puts what may get the focus of the tree of `root` on `open`: first those with `autofocus`, then all ("autofocus delegate", "focus delegate").
+fn look_in(dom: &Dom, root: NodeId, open: &mut Vec<(NodeId, bool)>) -> Option<()> {
+    let all = dom.descendant_elements(root).ok()?;
+    open.extend(all.iter().rev().map(|&node| (node, false)));
+    open.extend(all.iter().rev().map(|&node| (node, true)));
+    Some(())
 }
 
 /// The Tab key stops at one radio button of a group: the one with the focus, the checked one, or else the first.
@@ -771,6 +840,12 @@ fn tab(agent: &mut Agent<Window>, back: bool, budget: u32) -> Completion<()> {
         agent.host.leaves = Some(back);
         return Ok(());
     }
+    if let (None, Some(from)) = (place, from) {
+        // One in which a document is shown gives the focus to what is in there.
+        if let Some(to) = beside_in_scope(&mut agent.host, from, back).filter(|&to| agent.host.frames.realm_in(to).is_none()) {
+            return tab_to(agent, to, budget);
+        }
+    }
     let next = match (place, back) {
         (Some(place), false) => place.saturating_add(1) % count,
         (Some(place), true) => if place == 0 { count - 1 } else { place - 1 },
@@ -846,7 +921,7 @@ fn tab_to(agent: &mut Agent<Window>, to: NodeId, budget: u32) -> Completion<()> 
 #[unconfined]
 fn whole_order(host: &mut Window, out: &mut Vec<(u32, NodeId)>, depth: usize) {
     let own = host.page.realm;
-    for element in tab_order(host) {
+    for element in tab_order(host, host.page.document) {
         match host.frames.realm_in(element) {
             None => out.push((own, element)),
             Some(realm) => {
@@ -1737,7 +1812,13 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
             Value::Undefined
         }
         HTML_ELEMENT_BLUR | SVG_ELEMENT_BLUR | MATH_ML_ELEMENT_BLUR => {
-            if focused(&agent.host) == Some(node) {
+            // What has the focus in the tree of a host that delegates it has it for the host ("unfocusing steps", HTML §6.6.4).
+            let dom = &agent.host.nodes.dom;
+            let is_within = match (shadow::delegating(dom, node), focused(&agent.host)) {
+                (Some(root), Some(at)) => dom.is_shadow_including_inclusive_ancestor(root, at) == Ok(true),
+                _ => false,
+            };
+            if is_within || focused(&agent.host) == Some(node) {
                 move_focus(agent, None, false, budget)?;
             }
             Value::Undefined
