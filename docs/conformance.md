@@ -1333,7 +1333,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
 | `generated-from-unicode-17` | §5: ECMA-262 2026 edition; §14: standards frozen at their latest on 2026-12-18 | 1, below |
 | `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
-| `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 1, below |
+| `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 2, below |
 | `exceeds-resource-budget` | §11: fuel 10 million steps per task, JS heap 128 MiB | 10, below |
 
 ### Cases of a later edition
@@ -1383,7 +1383,7 @@ add, is excluded by the Test262 feature that marks it.
 
 | Exclusion | ES2026 text | The cases |
 |---|---|---|
-| `implementation-defined-date-parse` | §21.4.3.2: what an implementation reads beside the Date Time String Format and the toString and toUTCString forms is its own; Flint's are written down (docs/interfaces.md), and the forms that this case wants, as `1997-3-8 1:1:1`, are not among them | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
+| `implementation-defined-date-parse` | §21.4.3.2: what an implementation reads beside the Date Time String Format and the toString and toUTCString forms is its own; Flint's are written down (docs/interfaces.md), and the forms that these cases want are not among them | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback, as `1997-3-8 1:1:1`; `test/staging/sm/Date/two-digit-years.js`, which checks its rules for years of two digits, `yy/mm/dd` and `1 2000 may` |
 
 ### Resource budgets
 
