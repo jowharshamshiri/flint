@@ -43,6 +43,8 @@ for, and kept. flint's `tables/intl/generate.py` writes such a file and says wha
 | `PluralSettings`, `Library::plural(..)`, `plural_of_range(..)`, `plurals(..)` | §17.5: the form of a word beside a number as it is written, or beside a range, and the forms that there are |
 | `ListSettings`, `Library::lists(settings)` | §14: a polyglot `ListFormat` |
 | `RelativeSettings`, `Library::relative(settings)`, `time_unit(name)` | §18: a polyglot `RelativeFormat`, and the unit of `day` or `days` |
+| `Library::calendars(tag)`, `hour_cycles`, `numbering_systems`, `time_zones`, `week`, `is_right_to_left` | §15.5: what Intl.Locale tells of a locale beside its tag |
+| `first_day(text)`, `subdivision_region(text)` | §15.5: a day of the week as tags name it, and the region of a subdivision |
 | `DateOptions`, `Library::date_settings(..)` | §11.1.2 CreateDateTimeFormat after the options are read: what is written if none is asked for, how hours are counted, and the pattern |
 | `Library::date_parts(..)`, `date_range_parts(..)` | §11.5: a time value, or a range, in the calendar and time zone of the settings. Calendars: `gregory`, `iso8601`, `buddhist`, `persian` and `roc` |
 | `resolved_fields(pattern)` | §11.3.2: the fields of a pattern with their forms, for resolvedOptions |
