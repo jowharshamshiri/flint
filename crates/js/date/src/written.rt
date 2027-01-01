@@ -1,0 +1,192 @@
+//! Dates as people write them, which ECMA-262 2026 §21.4.3.2 leaves to the implementation and all browsers read alike. The
+//! whole text has to be
+//!
+//! ```text
+//! date [[","] " " time]
+//! date   M "/" D "/" YYYY
+//!        month " " D [","] " " YYYY
+//!        D " " month [","] " " YYYY
+//! time   h ":" mm [":" ss] [" " ("AM" | "PM")] [" GMT" [("+" | "-") HHMM]]
+//! ```
+//!
+//! M, D and h have one or two digits, and a month is its English name or the first three letters of it. Letters are of any case.
+//! A day that its month does not have is NaN, and so is an hour past 23, or past 12 with AM or PM. It is local time but with
+//! GMT, and 00:00 without a time.
+
+use crate::local::utc;
+use crate::number::NAN_BITS;
+use crate::parse::{milliseconds, value_of};
+use almanac::{Date, DateTime, Month, Offset, Time};
+use std::vec::Vec;
+use sundial::Zone;
+
+const MONTHS: [&[u8]; 12] = [
+    b"january", b"february", b"march", b"april", b"may", b"june", b"july", b"august", b"september", b"october", b"november", b"december",
+];
+/// The longest of them.
+const MOST_LETTERS: usize = 9;
+
+/// The text and the place that is read next.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    units: &'a [u16],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn next(&self) -> Option<u16> {
+        self.units.get(self.at).copied()
+    }
+
+    /// Goes past a character if it is next.
+    fn take(&mut self, c: u8) -> bool {
+        let is_next = self.next() == Some(u16::from(c));
+        if is_next {
+            self.at = self.at.saturating_add(1);
+        }
+        is_next
+    }
+
+    /// The number of the `least` to `most` digits that are next, with no digit after them.
+    fn number(&mut self, least: u32, most: u32) -> Option<u32> {
+        let mut value: u32 = 0;
+        let mut count: u32 = 0;
+        for _ in 0..most {
+            let Some(unit) = self.next() else { break };
+            if unit < 0x30 || unit > 0x39 {
+                break;
+            }
+            value = value.saturating_mul(10).saturating_add(u32::from(unit.saturating_sub(0x30)));
+            count = count.saturating_add(1);
+            self.at = self.at.saturating_add(1);
+        }
+        let goes_on = matches!(self.next(), Some(0x30..=0x39));
+        if count < least || goes_on { None } else { Some(value) }
+    }
+
+    /// The letters that are next, as small ones.
+    fn word(&mut self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for _ in 0..MOST_LETTERS {
+            match self.next().and_then(|unit| u8::try_from(unit).ok()) {
+                Some(byte) if byte.is_ascii_alphabetic() => out.push(byte.to_ascii_lowercase()),
+                _ => break,
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        out
+    }
+
+    fn month(&mut self) -> Option<u32> {
+        let word = self.word();
+        let mut number: u32 = 0;
+        for name in MONTHS {
+            number = number.saturating_add(1);
+            if word.as_slice() == name || name.get(..3) == Some(word.as_slice()) {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    fn date(&mut self) -> Option<Date> {
+        let (month, day) = if matches!(self.next(), Some(0x30..=0x39)) {
+            let first = self.number(1, 2)?;
+            if self.take(b'/') {
+                let day = self.number(1, 2)?;
+                if !self.take(b'/') {
+                    return None;
+                }
+                (first, day)
+            } else {
+                if !self.take(b' ') {
+                    return None;
+                }
+                let month = self.month()?;
+                self.space_after_comma()?;
+                (month, first)
+            }
+        } else {
+            let month = self.month()?;
+            if !self.take(b' ') {
+                return None;
+            }
+            let day = self.number(1, 2)?;
+            self.space_after_comma()?;
+            (month, day)
+        };
+        let year = self.number(4, 4)?;
+        let month = Month::from_number(u8::try_from(month).ok()?).ok()?;
+        Date::new(i32::try_from(year).ok()?, month, u8::try_from(day).ok()?).ok()
+    }
+
+    /// Goes past a space, and a comma before it if there is one.
+    fn space_after_comma(&mut self) -> Option<()> {
+        self.take(b',');
+        if self.take(b' ') { Some(()) } else { None }
+    }
+
+    /// `h:mm` or `h:mm:ss`, then AM or PM. It ends before the space of what follows.
+    fn time(&mut self) -> Option<Time> {
+        let mut hour = self.number(1, 2)?;
+        if !self.take(b':') {
+            return None;
+        }
+        let minute = self.number(2, 2)?;
+        let second = if self.take(b':') { self.number(2, 2)? } else { 0 };
+        let before = self.at;
+        let word = if self.take(b' ') { self.word() } else { Vec::new() };
+        let is_afternoon = word.as_slice() == b"pm";
+        if is_afternoon || word.as_slice() == b"am" {
+            if hour > 12 {
+                return None;
+            }
+            hour = (hour % 12).saturating_add(if is_afternoon { 12 } else { 0 });
+        } else {
+            self.at = before;
+        }
+        Time::new(u8::try_from(hour).ok()?, u8::try_from(minute).ok()?, u8::try_from(second).ok()?, 0).ok()
+    }
+
+    /// ` GMT`, ` GMT+HHMM` or ` GMT-HHMM`; None for anything else.
+    fn offset(&mut self) -> Option<Offset> {
+        if !self.take(b' ') || self.word().as_slice() != b"gmt" {
+            return None;
+        }
+        let is_ahead = self.take(b'+');
+        if !is_ahead && !self.take(b'-') {
+            return Some(Offset::UTC);
+        }
+        let digits = self.number(4, 4)?;
+        let (hours, minutes) = (digits / 100, digits % 100);
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let size = i32::try_from(hours.saturating_mul(60).saturating_add(minutes)).ok()?;
+        Offset::from_minutes(if is_ahead { size } else { 0i32.saturating_sub(size) }).ok()
+    }
+}
+
+/// The time value of such a date as the bits of a double, or NaN.
+pub(crate) fn parse(units: &[u16], zone: Option<&Zone>) -> u64 {
+    read(units, zone).unwrap_or(NAN_BITS)
+}
+
+fn read(units: &[u16], zone: Option<&Zone>) -> Option<u64> {
+    let mut cursor = Cursor { units, at: 0 };
+    let date = cursor.date()?;
+    let mut time = Time::MIDNIGHT;
+    if cursor.at < units.len() {
+        cursor.space_after_comma()?;
+        time = cursor.time()?;
+    }
+    let shown = DateTime::new(date, time);
+    if cursor.at == units.len() {
+        return Some(value_of(utc(milliseconds(shown.to_moment(Offset::UTC).ok()?), zone)));
+    }
+    let offset = cursor.offset()?;
+    if cursor.at < units.len() {
+        return None;
+    }
+    Some(value_of(milliseconds(shown.to_moment(offset).ok()?)))
+}
