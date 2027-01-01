@@ -111,6 +111,7 @@ All components run on one host. No cloud dependencies exist. One launcher starts
 | Image codecs | libpng, libjpeg-turbo; Little CMS 2 for color management of tagged images; zlib for codec support; packaged static helper. An SVG file is no codec's: the engine reads it and draws it as it draws SVG in HTML |
 | Fonts and bidi | FreeType, HarfBuzz, FriBidi, WOFF2 decoder, bundled Noto Sans/Serif/Mono fonts |
 | Browser graphics | Rattle display list and CPU rasterizer, premultiplied RGBA8 surfaces |
+| Embedding library | `flint_view`, C11 without a dependency: a header and a source that a host may build in. It runs in the host's process, not in Flint's, and does nothing that the documented streams do not allow |
 | OS security | Linux namespaces, no_new_privs, seccomp-BPF, resource limits, process groups and cgroups v2 where available; narrow launcher adapter |
 | Protocol | UTF-8 JSON Lines v1 externally; length-prefixed UTF-8 JSON internally |
 | Fixtures | Python 3 standard library HTTP(S) test server, pinned WPT runner and Test262 harness; development only |
@@ -164,7 +165,7 @@ flint/
     unit/ integration/ contracts/ e2e/ safety/ perf/
     profiles/                  # immutable WPT + Test262 case manifests
     fixtures/                  # controlled applications, pixels, TLS fixtures
-  examples/                    # Python script using only stdlib
+  examples/                    # Python script using only stdlib; a small application that embeds Flint
   docs/                        # for work on flint: specification, interfaces, proof and trust register
   scripts/                     # bootstrap, build, test, packaging, verify
   dist/                        # CI-produced archive and signatures
@@ -349,7 +350,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | Learns of | answers; events, if it asked for them | the page's origin and title, the pointer's shape, dialogs |
 | When it ends | the session ends | the view ends; the session and the page go on |
 
-**The view's streams** are frames: a length of 4 bytes, big-endian, at most 16 MiB, a byte that says the kind, and the frame. Kind 1 is a JSON object, kind 2 a picture. Everything of one direction is in one stream, so that its order says what came first. Input from the host that does not fit this, or `schemas/view-v1.json`, ends the view, and is told in a last frame. There are no descriptors, handles or memory that two processes share: any language and any system has streams of bytes.
+**The view's streams** are frames: a length of 4 bytes, big-endian, at most 16 MiB, a byte that says the kind, and the frame. Kind 1 is a JSON object, kind 2 a picture. Everything of one direction is in one stream, so that its order says what came first. Input from the host that does not fit this, or `schemas/view-v1.json`, ends the view, and is told in a last frame. There are no descriptors, handles or memory that two processes share: any language and any system has streams of bytes. An application may speak this itself, or build in the library `flint_view` (`crates/flint/view`), which starts Flint, keeps the host's copy of the picture, and has Linux's table of keys.
 
 | Host to Flint | Says |
 |---|---|
