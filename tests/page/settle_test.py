@@ -29,21 +29,22 @@ PREADV2 = 327
 NETWORK_REPLIES = 4
 
 START = "<!doctype html><title>Start</title><p id=start>start</p><script>%s</script>"
+# A page with `leave` goes elsewhere by itself a while after that is called (`goes`): not before the driver is ready, however slow the machine.
 PAGES = {
     "/plain": START % "",
-    "/soon": START % "setTimeout(() => { location.href = '/next'; }, 200);",
-    "/slowly": START % "setTimeout(() => { location.href = '/slow'; }, 50);",
-    "/twice": START % "setTimeout(() => { location.href = '/slow?first'; }, 50); setTimeout(() => { location.href = '/next'; }, 200);",
-    "/denied": START % """setTimeout(() => { location.href = 'https://not-allowed.example/'; }, 50);
+    "/soon": START % "const leave = () => { setTimeout(() => { location.href = '/next'; }, 200); };",
+    "/slowly": START % "const leave = () => { setTimeout(() => { location.href = '/slow'; }, 50); };",
+    "/twice": START % "const leave = () => { setTimeout(() => { location.href = '/slow?first'; }, 50); setTimeout(() => { location.href = '/next'; }, 200); };",
+    "/denied": START % """const leave = () => { setTimeout(() => { location.href = 'https://not-allowed.example/'; }, 50); };
 setTimeout(() => { document.body.append(Object.assign(document.createElement('p'), {id: 'later'})); }, 300);""",
-    "/failing": START % "setTimeout(() => { location.href = '/drop'; }, 100);",
-    "/posting": "<!doctype html><form method=post action=/slow><input name=a value=1></form><script>setTimeout(() => { document.forms[0].submit(); }, 50);</script>",
+    "/failing": START % "const leave = () => { setTimeout(() => { location.href = '/drop'; }, 300); };",
+    "/posting": "<!doctype html><form method=post action=/slow><input name=a value=1></form><script>const leave = () => { setTimeout(() => { document.forms[0].submit(); }, 50); };</script>",
     "/form": """<!doctype html><title>Form</title><meta http-equiv=Content-Security-Policy content="form-action 'self'"><script>window.said = []; addEventListener('securitypolicyviolation', e => said.push([e.effectiveDirective, e.blockedURI]))</script>
 <form method=post><input name=a value=1><button>go</button></form><a href=/next>x</a>""",
     "/around": "<!doctype html><title>Around</title><iframe src=/form></iframe>",
     "/next": "<!doctype html><title>Next</title><p id=next>next</p><script>setTimeout(() => { document.title = 'Later'; }, 50)</script>",
     "/slow": "<!doctype html><title>Slow</title><p id=next>slow</p>",
-    "/waiting": START % "setTimeout(() => { location.href = '/unloaded'; }, 50);",
+    "/waiting": START % "const leave = () => { setTimeout(() => { location.href = '/unloaded'; }, 50); };",
     "/unloaded": "<!doctype html><p id=next>unloaded</p><img src=/never>",
     "/tall": "<!doctype html><body style='height: 5000px'><p id=tall>tall</p>",
     "/returning": START % "setTimeout(() => { history.back(); }, 100);",
@@ -96,34 +97,42 @@ def timed(flint, method, **params):
     return flint.ask(method, **params), time.monotonic() - began
 
 
+def goes(page, path):
+    """Goes to a page, and has it leave by itself from now on."""
+    there = page.flint.ask("navigate", url=page.origin + path)
+    SENT.clear()
+    page.run("() => { leave(); }")
+    return there
+
+
 def waits(page):
     flint = page.flint
-    first = flint.ask("navigate", url=page.origin + "/soon")
+    first = goes(page, "/soon")
     found = flint.ask("wait", selector="#next", state="visible", timeoutMs=3000)
     check(isinstance(found, dict) and int(found["node"]["generation"]) == int(first["generation"]) + 1, "a wait goes on in the document that comes", found)
     check(page.url() == "/next" and isinstance(flint.ask("text", node=found["node"]), dict), "whose node it gives", page.url())
 
-    flint.ask("navigate", url=page.origin + "/denied")
+    goes(page, "/denied")
     found = flint.ask("wait", selector="#later", state="attached", timeoutMs=3000)
     check(isinstance(found, dict) and page.url() == "/denied", "a navigation that is refused leaves a wait where it is", found)
     told = flint.ask("console")["entries"]
     check(len(told) == 1 and told[0]["severity"] == "error", "and the console tells", told)
 
-    flint.ask("navigate", url=page.origin + "/failing")
+    goes(page, "/failing")
     answer, took = timed(flint, "wait", selector="#next", state="attached", timeoutMs=3000)
     check(answer == "NETWORK_ERROR" and took < 1 and flint.ask("info")["state"] == "Failed", "one that fails ends the wait, as there is no page", (answer, took))
 
-    flint.ask("navigate", url=page.origin + "/waiting")
+    goes(page, "/waiting")
     answer, took = timed(flint, "wait", selector="#next", state="visible", timeoutMs=3000)
     check(isinstance(answer, dict) and took < 1.5, "a wait does not need the document's load", (answer, took))
 
 
 def meanwhile(page):
     flint = page.flint
-    first = flint.ask("navigate", url=page.origin + "/slowly")
-    SENT.clear()
+    first = goes(page, "/slowly")
     answer, took = timed(flint, "wait", selector="#next", state="attached", timeoutMs=300)
-    check(answer == "TIMEOUT" and 0.3 <= took <= 0.55, "a short wait ends by its own time, though the page navigates", (answer, took))
+    # Flint counts whole milliseconds.
+    check(answer == "TIMEOUT" and 0.299 <= took <= 0.55, "a short wait ends by its own time, though the page navigates", (answer, took))
     info, took = timed(flint, "info")
     check((info["state"], info["url"], info["generation"]) == ("Ready", page.origin + "/slowly", first["generation"]) and took < 0.1,
           "and leaves the page, of which info tells at once", (info, took))
@@ -133,19 +142,18 @@ def meanwhile(page):
     check(isinstance(answer, dict) and took < 1, "the next wait has the document that comes", (answer, took))
     check(SENT == [("GET", "/slow")], "which was asked for once", SENT)
 
-    flint.ask("navigate", url=page.origin + "/posting")
-    SENT.clear()
+    goes(page, "/posting")
     for _ in range(4):
         flint.ask("wait", selector="#next", state="attached", timeoutMs=100)
     check(isinstance(flint.ask("wait", selector="#next", state="attached"), dict) and SENT == [("POST", "/slow")], "a form is sent once, however many wait", SENT)
 
-    flint.ask("navigate", url=page.origin + "/twice")
+    goes(page, "/twice")
     flint.ask("wait", selector="#next", state="attached")
     check(page.url() == "/next", "a page's later navigation takes the place of its earlier", page.url())
     time.sleep(0.9)
     check(page.url() == "/next", "which never comes", page.url())
 
-    flint.ask("navigate", url=page.origin + "/slowly")
+    goes(page, "/slowly")
     time.sleep(0.2)
     there, took = timed(flint, "navigate", url=page.origin + "/plain")
     check(there["url"] == page.origin + "/plain" and took < 0.6, "and so does the caller's", (there, took))
