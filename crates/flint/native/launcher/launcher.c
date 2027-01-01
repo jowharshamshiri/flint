@@ -6,7 +6,7 @@
 //   flint [ARGUMENT...]
 //
 // It starts the proved supervisor, flint_supervisor beside it, with the same arguments, the caller's
-// standard input, output and error, and eight more descriptors:
+// standard input, output and error, and nine more descriptors:
 //
 //   3  the launcher's replies, which the supervisor reads
 //   4  the supervisor's control requests, which the launcher reads
