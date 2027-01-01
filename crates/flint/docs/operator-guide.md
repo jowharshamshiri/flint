@@ -108,6 +108,12 @@ flint reads no proxy settings and no other environment variable.
 flint trusts the public certificate authorities in `resources/ca-bundle.pem` of its folder. For a server with a private authority, name its certificate as
 `caBundle` in the configuration; it takes the place of the public ones. There is no way to turn certificate checks off.
 
+## Time zone and language
+
+A page gets the time zone and the language that the configuration names as `timeZone` and `locale`, and without them UTC and `en-US`. flint does not look at
+the computer's own settings, so the same configuration gives the same page everywhere. Governments change their clocks at short notice: the time zones are
+those of the release that you have, and a newer release has newer ones.
+
 ## Limit the resources
 
 A session keeps its processes within 512 MiB together: past that the page ends with `RESOURCE_LIMIT`. flint counts this itself, and leaves 32 MiB
