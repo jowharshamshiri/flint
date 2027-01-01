@@ -1,11 +1,13 @@
 //! The tests of messages between documents, of ports, and of what the user's doings count for.
 
 use crate::activation;
+use crate::clone;
 use crate::csp;
 use crate::events;
+use crate::packed;
 use crate::interfaces::{I_KEYBOARD_EVENT, I_MOUSE_EVENT, KEYBOARD_EVENT_KEY};
 use crate::window::{Step, Window, step};
-use flint_js::agent::Agent;
+use flint_js::agent::{Abrupt, Agent};
 use flint_js::value::Value;
 use flint_policy::url;
 use nest::events::Target;
@@ -288,4 +290,138 @@ fn ports_go_with_a_message_that_nobody_can_hear() {
     collect(&mut a);
     assert!(holds(&mut a, b"new MessageChannel(); true"));
     assert!(a.host.ports.count() == 2);
+}
+
+/// The bytes of what a script gives.
+#[unconfined]
+#[partial]
+fn packed_of(a: &mut Agent<Window>, source: &[u8]) -> Result<Vec<u8>, packed::Unsendable> {
+    let Ok(unit) = a.parse_script(source) else { panic!("the script parses") };
+    let Ok(value) = a.evaluate_script(unit) else { panic!("the script gives a value") };
+    let Ok(parts) = clone::serialize(a, value, &std::collections::HashMap::new(), 100) else { panic!("the value is serialized") };
+    a.host.ports.give_back(parts.bytes);
+    let bytes = packed::pack(&parts)?;
+    // What is counted for it is the same on the other side.
+    assert!(packed::unpack(&bytes).map_or(false, |read| read.bytes == parts.bytes && read.parts.len() == parts.parts.len()));
+    Ok(bytes)
+}
+
+const OF_ALL_KINDS: &[u8] = b"var b = new ArrayBuffer(8, { maxByteLength: 16 }); var o = { u: undefined, n: null, t: true, f: false, x: 1.5, z: -0, q: NaN, s: 'a\\ud800', g: -12345678901234567890n, 7: 'seven', \
+    a: [1, , 'c'], m: new Map([[1, { k: 2 }]]), e: new Set(['v']), w: [Object(1), Object('s'), Object(false), Object(5n)], d: new Date(-7), i: new Date(NaN), r: /a+/gi, \
+    er: new RangeError('bad', { cause: [1] }), em: new Error(), v: new Uint16Array(b, 2, 3), l: new Uint8Array(b, 1), dv: new DataView(b, 1, 4), b, c: new Blob(['hi'], { type: 'text/plain' }), \
+    p: new ImageData(2, 1), pl: new Float64Array([0.5]) }; o.a.more = 1; o.self = o; o";
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_value_goes_through_bytes_as_it_goes_through_a_message() {
+    let mut a = page();
+    let Ok(bytes) = packed_of(&mut a, OF_ALL_KINDS) else { panic!("the value has bytes") };
+    let Some(parts) = packed::unpack(&bytes) else { panic!("the bytes are read") };
+    let Ok(made) = clone::deserialize(&mut a, parts, &[], 100) else { panic!("the value is made") };
+    a.roots.push(made);
+    let Ok(key) = a.key(b"got") else { panic!("a key") };
+    let Value::Object(given) = a.intrinsic(flint_js::realm::Intrinsic::GlobalObject) else { panic!("the global object") };
+    assert!(a.put_own(given, key, flint_js::property::Property::plain(made)).is_ok());
+    assert!(holds(&mut a, b"got !== o && got.self === got && 'u' in got && got.n === null && got.t && !got.f && got.x === 1.5 && Object.is(got.z, -0) && Number.isNaN(got.q) && got.s === o.s && got.g === o.g && got[7] === 'seven'"));
+    assert!(holds(&mut a, b"got.a.length === 3 && !(1 in got.a) && got.a[2] === 'c' && got.a.more === 1 && got.m.get(1).k === 2 && got.e.has('v') && got.w.map(w => typeof w.valueOf()).join() === 'number,string,boolean,bigint'"));
+    assert!(holds(&mut a, b"got.d.getTime() === -7 && Number.isNaN(got.i.getTime()) && String(got.r) === '/a+/gi' && got.er instanceof RangeError && got.er.message === 'bad' && got.er.cause[0] === 1 && !got.em.hasOwnProperty('message')"));
+    assert!(holds(&mut a, b"got.v.buffer === got.b && got.v.length === 3 && got.l.buffer === got.b && got.dv.byteLength === 4 && (got.b.resize(10), got.l.length === 9) && got.c.size === 2 && got.c.type === 'text/plain' && got.p.width === 2 && got.pl[0] === 0.5"));
+    // A port has no such form, and a message to another page has a megabyte.
+    assert!(packed_of(&mut a, b"'x'.repeat(524285)").is_ok() && packed_of(&mut a, b"'x'.repeat(524286)") == Err(packed::Unsendable::Long));
+    assert!(packed::pack(&clone::Parts { parts: vec![clone::Part::Port(0)], bytes: 16 }) == Err(packed::Unsendable::Port));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn bytes_that_another_page_made_up_are_refused_or_are_a_value() {
+    let mut a = page();
+    let Ok(bytes) = packed_of(&mut a, OF_ALL_KINDS) else { panic!("the value has bytes") };
+    // No part of it alone is a value, nor is more than it.
+    for length in 0..bytes.len() {
+        assert!(packed::unpack(bytes.get(..length).unwrap_or(&[])).is_none());
+    }
+    let mut more = bytes.clone();
+    more.push(0);
+    assert!(packed::unpack(&more).is_none());
+    let (mut refused, mut made) = (0, 0);
+    for at in 0..bytes.len() {
+        for change in [1u8, 2, 4, 8, 16, 64, 128, 255] {
+            let mut damaged = bytes.clone();
+            if let Some(byte) = damaged.get_mut(at) {
+                *byte ^= change;
+            }
+            let Some(parts) = packed::unpack(&damaged) else {
+                refused += 1;
+                continue;
+            };
+            a.begin_task();
+            let base = a.roots.len();
+            match clone::deserialize(&mut a, parts, &[], 100) {
+                Ok(value) => {
+                    // What was made is whole: it can be copied in its turn.
+                    a.roots.push(value);
+                    assert!(matches!(clone::clone(&mut a, value, 100), Ok(_) | Err(Abrupt::Throw(_))));
+                }
+                // Such as the source of an expression that is none.
+                Err(Abrupt::Throw(_)) => {}
+                Err(_) => panic!("the page goes on"),
+            }
+            a.roots.truncate(base);
+            made += 1;
+        }
+    }
+    assert!(refused > 500 && made > 500);
+    // What breaks a rule that an object rests on.
+    let text = |word: &[u8]| -> Vec<u8> { let mut out = vec![word.len() as u8, 0, 0, 0]; for &byte in word { out.push(byte); out.push(0); } out };
+    let of = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+    for (why, given) in [
+        ("an index that the array does not have", of(&[&[9, 2, 0, 0, 0, 11, 2, 0, 0, 0, 1, 14]])),
+        ("an index as a text", of(&[&[9, 9, 0, 0, 0, 10], &text(b"5"), &[1, 14]])),
+        ("the length of an array", of(&[&[9, 9, 0, 0, 0, 10], &text(b"length"), &[1, 14]])),
+        ("a key without its value in a Map", of(&[&[12, 1, 14]])),
+        ("an object that has not come", of(&[&[9, 1, 0, 0, 0, 11, 0, 0, 0, 0, 7, 1, 0, 0, 0, 14]])),
+        ("another NaN", of(&[&[4, 1, 0, 0, 0, 0, 0, 0xf8, 0x7f]])),
+        ("a view past its buffer", of(&[&[20, 1], &[0; 8], &[1, 5, 0, 0, 0, 0, 0, 0, 0, 19, 0, 4, 0, 0, 0, 1, 2, 3, 4]])),
+        ("a view of no buffer", of(&[&[8, 10], &text(b"v"), &[20, 1], &[0; 8], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 14]])),
+        ("a wrapped null", of(&[&[15, 1]])),
+        ("a buffer over its most", of(&[&[19, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2]])),
+        ("a kind that there is not", of(&[&[24]])),
+        ("no kind at all", of(&[&[]])),
+        ("a text past the end", of(&[&[5, 2, 0, 0, 0, 65, 0]])),
+        ("a text of four thousand million units", of(&[&[5, 255, 255, 255, 255, 65, 0]])),
+        ("a BigInt without digits", of(&[&[6], &text(b"-")])),
+        ("a BigInt of letters", of(&[&[6], &text(b"0x1")])),
+        ("an index that no array has", of(&[&[8, 11, 255, 255, 255, 255, 1, 14]])),
+        ("an object without its end", of(&[&[8, 11, 0, 0, 0, 0, 1]])),
+        ("an end where a value is to be", of(&[&[14]])),
+        ("a key where a value is to be", of(&[&[10], &text(b"a")])),
+        ("a value where a key is to be", of(&[&[8, 1, 14]])),
+        ("a value in a Set that is none", of(&[&[13, 11, 0, 0, 0, 0, 14]])),
+        ("a wrapped object", of(&[&[15, 8, 14]])),
+        ("half a millisecond", of(&[&[16], &0.5f64.to_bits().to_le_bytes()])),
+        ("a time past all", of(&[&[16], &8.64e15f64.to_bits().saturating_add(1).to_le_bytes()])),
+        ("a time of minus nothing", of(&[&[16], &(-0.0f64).to_bits().to_le_bytes()])),
+        ("an expression without its flags", of(&[&[17], &text(b"a")])),
+        ("an error of a kind that there is not", of(&[&[18, 7, 0, 14]])),
+        ("a flag that is neither", of(&[&[18, 0, 2, 14]])),
+        ("a buffer that may have more than there is", of(&[&[19, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]])),
+        ("elements that there are not", of(&[&[20, 12], &[0; 8], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0]])),
+        ("a view between two elements", of(&[&[20, 4, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 19, 0, 4, 0, 0, 0, 1, 2, 3, 4]])),
+        ("a view to the end of what has one length", of(&[&[20, 1], &[0; 8], &[0, 19, 0, 1, 0, 0, 0, 1]])),
+        ("a view so long that its end is nowhere", of(&[&[20, 11], &[0; 8], &[1], &[255; 8], &[19, 0, 0, 0, 0, 0]])),
+        ("a view over an object", of(&[&[21], &[0; 8], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 8, 14]])),
+        ("a view over itself", of(&[&[21], &[0; 8], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0]])),
+        ("a Blob's type with a line's end", of(&[&[22, 1, 0, 0, 0, 10, 0, 0, 0, 0, 0]])),
+        ("a Blob's type in capitals", of(&[&[22, 1, 0, 0, 0, 65, 0, 0, 0, 0, 0]])),
+        ("a picture without its pixels", of(&[&[23, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4]])),
+        ("a picture of no size", of(&[&[23, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]])),
+        ("another property of an error", of(&[&[18, 0, 0, 10], &text(b"stack"), &[1, 14]])),
+    ] {
+        if packed::unpack(&given).is_some() {
+            panic!("{why} is taken");
+        }
+    }
+    assert!(packed::unpack(&of(&[&[9, 2, 0, 0, 0, 11, 1, 0, 0, 0, 1, 14]])).is_some());
 }
