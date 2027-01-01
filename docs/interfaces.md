@@ -191,7 +191,7 @@ localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, namin
 ## The view (§8.4)
 
 `schemas/view-v1.json` has every frame, and `flint_wire::view` reads and writes them. In the supervisor
-`crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide` and `input` from the one
+`crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide`, `input`, `focus` and `answer` from the one
 and passes them on in frames of the kind `view`, and checks each picture and word of the other. `Hub::round` watches its streams with all
 others, so the view goes on while a command waits. A frame of the host's that is none of the schema's, or the end of its stream, ends the view
 with `ended`, and so does a host that reads no more, without a word. The page then has the size again that the program gives it. One of the worker's ends the worker, as any violation of the internal protocol does.
