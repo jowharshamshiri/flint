@@ -1430,6 +1430,17 @@ Where a font does not list the features of small capitals, CSS Fonts 4 has them 
 ("Capitalization: the 'font-variant-caps' property"). Flint draws them at 0.7 of the font size. Petite capitals that a font does not list are small
 ones, and `unicase` makes them of the capitals alone. `tests/goldens/text/small-caps.html` has each value.
 
+## Text in one-line fields
+
+The line of a one-line text field has the height of the field's first available font where `line-height` is normal, and the faces that other letters
+come from do not change it, so a field does not grow as one types. HTML's rendering section has a field cut its content at its padding edge
+(`overflow: clip` with `overflow-clip-margin: 0`). flint cuts it above and below at the border's outer edge instead, for all text alike, and across
+at the padding edge, where it scrolls. So the deep letters of Arabic are whole in a field as flint styles it, with 1px of padding and 2px of border.
+
+What still reaches past the border is cut. At 16px in such a field that is part of a double kasra (U+064D): up to 1 row of pixels of it under most
+letters, and under a deep final letter, as in عٍ or جٍ, up to 5 rows in Noto Sans Arabic and 2 in Noto Naskh Arabic. No letter, other vowel sign or
+Latin text is cut, and nothing is with 8px of padding. A `height` or `line-height` that a page sets smaller cuts more.
+
 ## Borders and outlines
 
 CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the implementation, and how sides meet in a corner ("Line Patterns: the
