@@ -1345,7 +1345,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
 | `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
 | `intl` | §9 F20, out of profile: DurationFormat, Temporal, other calendars and other languages | 2208: these, with six cases of the Chinese and the dangi calendar and three that need Manx, Slovenian or Serbian |
-| `intl-to-come` | §9 F20, in the profile: what is not there yet, [above](#internationalization-f20) | 223 |
+| `intl-to-come` | §9 F20, in the profile: what is not there yet, [above](#internationalization-f20) | 225 |
 | `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8359: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition; and `test/staging/sm/statements/regress-642975.js`, which reads `RegExp.lastMatch` of the legacy-regexp proposal without its feature |
 | `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
