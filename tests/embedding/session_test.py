@@ -16,12 +16,17 @@ import threading
 PAGES = {
     "/form": """<!doctype html><title>Sign in</title><style>body { margin: 0; background: #0a0; font: 20px/30px monospace } input, select, button { position: absolute; left: 10px; width: 200px; height: 30px; margin: 0; font: inherit }</style>
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><button style="top: 110px" onclick="const sure = confirm('sure?'); document.title = `Hello ${i.value} ${sure}`">go</button>""",
+    "/heavy": "<!doctype html><title>Heavy</title><body onclick='let all = []; for (;;) all.push(new Array(1e6).fill(1))' style='height: 300px'>",
+    "/moves": "<!doctype html><title>Moves</title><body style='margin: 0'><div id=d style='position: absolute; top: 50px; width: 40px; height: 40px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; d.style.left = n % 90 + 'px'; requestAnimationFrame(step); })()</script>",
     "/next": "<!doctype html><title>Next</title><body style='background: #00b'>",
 }
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/cut":
+            self.close_connection = True
+            return
         body = PAGES.get(self.path, "").encode()
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -42,7 +47,7 @@ def main():
         config = os.path.join(folder, "flint.json")
         with open(config, "w", encoding="utf-8") as out:
             json.dump({"version": 1, "allowOrigins": [origin], "timeoutMs": 10000}, out)
-        return subprocess.run(["bin/session_test", flint, config, origin], cwd=programs, timeout=60).returncode
+        return subprocess.run(["bin/session_test", flint, config, origin], cwd=programs, timeout=100).returncode
 
 
 if __name__ == "__main__":

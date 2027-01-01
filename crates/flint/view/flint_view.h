@@ -1,6 +1,6 @@
 // flint_view: shows a flint session's page in a place of an application's own window (docs/specification.md §8.4).
 //
-// It is this header and flint_view.c, in C11 and for POSIX systems, without a dependency: an application builds both in. It speaks the
+// It is this header and flint_view.c, in C11 and for Linux, or another system with POSIX.1-2024, without a dependency: an application builds both in. It speaks the
 // view's two streams (schemas/view-v1.json) and does nothing that they do not allow, so an application may as well speak them itself.
 //
 // It has no thread and no state but a `flint_view`'s, calls nothing of the application's, and waits for nothing. The application watches
@@ -89,6 +89,9 @@ const struct flint_view_page *flint_view_told_page(const flint_view *view);
 // address that is shown above the picture is to be this one's.
 const struct flint_view_page *flint_view_shown_page(const flint_view *view);
 
+// How many pixels the picture has to a CSS pixel, as it was asked for last: draw it `width / scale` wide.
+double flint_view_scale(const flint_view *view);
+
 struct flint_view_picture {
   int width, height;      // in pixels; rows follow one another without a gap
   const uint8_t *pixels;  // red, green, blue and alpha, which is 255, a byte each
@@ -168,9 +171,14 @@ bool flint_view_next(flint_view *view, struct flint_view_event *event);
 // Each puts words in the queue for flint, and returns false, or 0 for an input's number, if the view is over, an argument is none that flint
 // takes, or there is no memory. Text is UTF-8, at most 65,536 bytes, and the names of a key at most 64. flint_view_send writes them; call it once after all that one turn of the loop has to say.
 
-// Shows the page in a place of this size in CSS pixels, each of them `scale` pixels wide, 1 to 4; call it again as either changes. The picture is
-// at most 3840 by 2160 pixels. With `dialogs` the application shows the dialogs of the page's script.
+// Shows the page in a place of this size in CSS pixels, each of them `scale` of the screen's pixels wide; call it again as either changes. A
+// picture has at most 3840 by 2160 pixels, and a scale from 1 to 4: where that is too little the page is asked for at a smaller scale, which
+// flint_view_scale says, and a place that is larger still is filled from its corner. With `dialogs` the application shows the dialogs of the
+// page's script.
 bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs);
+
+// Shows the page no more, until flint_view_show. From here to the first whole picture after that there is no picture, no page that is shown,
+// and nothing that takes input; what flint painted before it read this is thrown away.
 bool flint_view_hide(flint_view *view);
 
 enum flint_view_from { FLINT_VIEW_FROM_NOWHERE, FLINT_VIEW_FROM_START, FLINT_VIEW_FROM_END };
@@ -264,9 +272,10 @@ const char *flint_view_code_of(unsigned evdev);
 // UI Events' `key` of a keysym that gives no text, such as Return or Left; NULL for any other, whose `key` is its text.
 const char *flint_view_key_of(uint32_t keysym);
 
-// What a key does to a text on Linux with these modifiers held, where it is more than the key alone says. The page does it only where a field has
-// the focus, and is asked first.
-enum flint_view_command flint_view_command_of(uint32_t keysym, unsigned modifiers);
+// What a key does to a text on Linux with these modifiers held, where it is more than the key alone says: the one of this keysym, at the place
+// `evdev`. Of a layout whose letters are not Latin, such as Persian or Russian, Control+C is the key where others have C. The page does it only
+// where a field has the focus, and is asked first.
+enum flint_view_command flint_view_command_of(uint32_t keysym, unsigned evdev, unsigned modifiers);
 
 #ifdef __cplusplus
 }

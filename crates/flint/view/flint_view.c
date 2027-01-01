@@ -1,6 +1,7 @@
 // flint_view.h has what this does and how it is used.
-#if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+// glibc has pipe2, which is POSIX's since 2024, under this name alone.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
 #endif
 
 #include "flint_view.h"
@@ -374,6 +375,7 @@ static void clear_layer(struct layer *layer) {
 struct item {
   struct flint_view_event event;
   char *text, *origin, *offered;
+  bool asks;
   struct flint_view_dialog dialog;
 };
 
@@ -399,6 +401,9 @@ struct flint_view {
   uint64_t inputs;
   struct page page, shown;
   bool has_page, has_shown;
+  // The page is hidden; and it was so once: a part of a picture may come then whose whole was thrown away.
+  bool hides, hid;
+  double scale;
   struct layer layers[2];
   bool floats, has_caret, held;
   int float_x, float_y;
@@ -448,6 +453,7 @@ flint_view *flint_view_new(int from, int to) {
   if (view == NULL) return NULL;
   view->from = from;
   view->to = to;
+  view->scale = 1;
   strcpy(view->cursor, "default");
   return view;
 }
@@ -473,7 +479,7 @@ void flint_view_free(flint_view *view) {
 // Both ends of a pipe at 10 or more, where no descriptor of the child's is, and closed in any other child.
 static bool make_pipe(int ends[2]) {
   int made[2];
-  if (pipe(made) != 0) return false;
+  if (pipe2(made, O_CLOEXEC) != 0) return false;
   for (int i = 0; i < 2; i++) ends[i] = fcntl(made[i], F_DUPFD_CLOEXEC, 10);
   int error = errno;
   close(made[0]);
@@ -563,6 +569,18 @@ static uint64_t big_endian(const uint8_t *at, int length) {
   return value;
 }
 
+static void drop_next(struct layer *layer) {
+  free(layer->next);
+  layer->next = NULL;
+  layer->changed = (struct flint_view_rect){0};
+}
+
+// A part came of a picture that is not there. After a hide that may be: flint painted it while the view had the whole, which a whole one follows.
+static void no_whole(flint_view *view, struct layer *layer) {
+  drop_next(layer);
+  if (!view->hid) broken(view, "the first picture of a size is not whole");
+}
+
 static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
   if (length < HEAD) {
     broken(view, "a picture's head is not whole");
@@ -584,11 +602,16 @@ static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
     broken(view, "a picture is of a page that flint did not tell of");
     return;
   }
+  // Painted before flint read that the page is hidden.
+  if (view->hides) return;
   struct layer *layer = &view->layers[kind];
   int width = (int)whole_width, height = (int)whole_height;
   struct flint_view_rect part = {(int)left, (int)top, (int)across, (int)down};
+  bool is_top = part.y == 0 && part.width == width, is_same = layer->pixels != NULL && layer->picture.width == width && layer->picture.height == height;
+  // A picture that begins anew takes the place of one that flint gave up, since the host said another size meanwhile or the document is another.
+  if (layer->next != NULL && is_top) drop_next(layer);
   uint8_t *into = layer->pixels;
-  if (layer->next != NULL || into == NULL || layer->picture.width != width || layer->picture.height != height) {
+  if (layer->next != NULL || !is_same) {
     // One of another size comes from the top down, row by row, beside the one that is shown until then.
     if (layer->next == NULL) {
       layer->next = malloc((size_t)width * (size_t)height * 4);
@@ -601,7 +624,7 @@ static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
       layer->rows = 0;
     }
     if (layer->next_width != width || layer->next_height != height || part.width != width || part.y != layer->rows) {
-      broken(view, "the first picture of a size is not whole");
+      no_whole(view, layer);
       return;
     }
     layer->rows += part.height;
@@ -614,7 +637,7 @@ static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
   if (last == 0) return;
   if (layer->next != NULL) {
     if (layer->rows != height) {
-      broken(view, "the first picture of a size is not whole");
+      no_whole(view, layer);
       return;
     }
     free(layer->pixels);
@@ -694,7 +717,7 @@ static void take_dialog(flint_view *view, struct value open) {
   // One of a kind that this does not know is no question that it could ask: flint dismisses it in time.
   if (!is(open, "null") && kind < 4) {
     asked.dialog.kind = (enum flint_view_dialog_kind)kind;
-    asked.event.dialog = &asked.dialog;  // set where it is given, since items move
+    asked.asks = true;
     if (!to_counter(member(open, "number"), &asked.dialog.number)) {
       broken(view, "a dialog has no number");
       return;
@@ -875,7 +898,7 @@ bool flint_view_next(flint_view *view, struct flint_view_event *event) {
   view->given = view->items[view->first++];
   struct item *item = &view->given;
   item->event.text = item->event.type == FLINT_VIEW_EVENT_COPIED ? item->text : NULL;
-  if (item->event.dialog != NULL) {
+  if (item->asks) {
     item->dialog.origin = item->origin;
     item->dialog.text = item->text;
     item->dialog.offered = item->offered;
@@ -893,6 +916,7 @@ bool flint_view_wants_write(const flint_view *view) { return view->status == FLI
 const char *flint_view_why(const flint_view *view) { return view->status == FLINT_VIEW_OK ? NULL : view->why; }
 const struct flint_view_page *flint_view_told_page(const flint_view *view) { return view->has_page ? &view->page.told : NULL; }
 const struct flint_view_page *flint_view_shown_page(const flint_view *view) { return view->has_shown ? &view->shown.told : NULL; }
+double flint_view_scale(const flint_view *view) { return view->scale; }
 const char *flint_view_cursor(const flint_view *view) { return view->cursor; }
 bool flint_view_is_held(const flint_view *view) { return view->held; }
 
@@ -904,12 +928,12 @@ const struct flint_view_picture *flint_view_picture_of(const flint_view *view, e
 bool flint_view_float_at(const flint_view *view, int *x, int *y) {
   *x = view->float_x;
   *y = view->float_y;
-  return view->floats;
+  return view->floats && !view->hides;
 }
 
 bool flint_view_caret(const flint_view *view, struct flint_view_rect *caret) {
   *caret = view->caret;
-  return view->has_caret;
+  return view->has_caret && !view->hides;
 }
 
 // ---- What the application says
@@ -1023,16 +1047,23 @@ static bool end_words(flint_view *view, size_t start, bool whole) {
 }
 
 bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs) {
-  if (width < 1 || height < 1 || !(scale >= 1 && scale <= 4)) return false;
-  // As flint counts them: scales are taken to the nearest 120th.
-  double parts = round(scale * 120);
-  if (floor((width * parts + 60) / 120) > MOST_WIDTH || floor((height * parts + 60) / 120) > MOST_HEIGHT) return false;
+  if (width < 1 || height < 1 || !(scale > 0)) return false;
+  // The largest picture that there is, of a place that would have a larger one. Flint counts scales in 120ths.
+  if (width > MOST_WIDTH) width = MOST_WIDTH;
+  if (height > MOST_HEIGHT) height = MOST_HEIGHT;
+  double parts = scale < 1 ? 120 : scale > 4 ? 480 : round(scale * 120);
+  parts = fmin(parts, fmin(MOST_WIDTH * 120 / width, MOST_HEIGHT * 120 / height));
   size_t start = begin_words(view);
   if (start == SIZE_MAX) return false;
   struct bytes *out = &view->queue;
-  return end_words(view, start, append_text(out, "{\"show\":{\"page\":0,\"width\":") && append_count(out, (unsigned)width) && append_text(out, ",\"height\":") &&
+  bool whole = end_words(view, start, append_text(out, "{\"show\":{\"page\":0,\"width\":") && append_count(out, (unsigned)width) && append_text(out, ",\"height\":") &&
                                     append_count(out, (unsigned)height) && append_text(out, ",\"scale\":") && append_number(out, parts / 120) &&
                                     append_text(out, dialogs ? ",\"dialogs\":true}}" : ",\"dialogs\":false}}"));
+  if (whole) {
+    view->scale = parts / 120;
+    view->hides = false;
+  }
+  return whole;
 }
 
 static bool say(flint_view *view, const char *words) {
@@ -1046,6 +1077,7 @@ bool flint_view_hide(flint_view *view) {
   clear_layer(&view->layers[FLINT_VIEW_LAYER_FLOAT]);
   clear_page(&view->shown);
   view->has_shown = false;
+  view->hides = view->hid = true;
   return true;
 }
 
@@ -1238,11 +1270,21 @@ const char *flint_view_key_of(uint32_t keysym) {
   return keysym >= 0xfe50 && keysym <= 0xfe93 ? "Dead" : NULL;
 }
 
-enum flint_view_command flint_view_command_of(uint32_t keysym, unsigned modifiers) {
+// Whether a keysym is a letter of another script than the Latin one: by X11's older numbers, of kana, Arabic, Cyrillic, Greek, Hebrew, Thai and
+// Hangul, or by Unicode's, past Latin and but for more of that, for punctuation and for signs.
+static bool is_of_another_script(uint32_t keysym) {
+  uint32_t set = keysym >> 8, c = keysym - 0x1000000;
+  if (keysym < 0x1000000) return (set >= 0x4 && set <= 0x7) || (set >= 0xc && set <= 0xe);
+  return c >= 0x370 && c <= 0x10ffff && !(c >= 0x1e00 && c < 0x1f00) && !(c >= 0x2000 && c < 0x2c00);
+}
+
+enum flint_view_command flint_view_command_of(uint32_t keysym, unsigned evdev, unsigned modifiers) {
   unsigned held = modifiers & (FLINT_VIEW_SHIFT | FLINT_VIEW_CONTROL | FLINT_VIEW_ALT | FLINT_VIEW_META);
   const char *key = flint_view_key_of(keysym);
   if (key == NULL) {
     if (held != FLINT_VIEW_CONTROL) return FLINT_VIEW_NO_COMMAND;
+    const char *place = flint_view_code_of(evdev);
+    if (is_of_another_script(keysym) && place != NULL && strncmp(place, "Key", 3) == 0) keysym = (uint32_t)place[3];
     switch (keysym) {
       case 'a': case 'A': return FLINT_VIEW_SELECT_ALL;
       case 'c': case 'C': return FLINT_VIEW_COPY;

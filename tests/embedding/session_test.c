@@ -90,13 +90,14 @@ static void turn(struct host *host) {
   }
 }
 
-// Turns until `so` is, for ten seconds at the most.
-#define UNTIL(host, so)                                                       \
+// Turns until `so` is, for so many seconds at the most.
+#define WITHIN(seconds, host, so)                                             \
   ({                                                                          \
-    double end = now() + 10;                                                  \
+    double end = now() + (seconds);                                           \
     while (!(so) && (host)->status == FLINT_VIEW_OK && now() < end) turn(host); \
     (so);                                                                     \
   })
+#define UNTIL(host, so) WITHIN(10, host, so)
 
 static bool ask(struct host *host, const char *request) {
   int before = host->answers;
@@ -112,7 +113,7 @@ static uint64_t seen(struct host *host) {
 
 static uint64_t type(struct host *host, const char *text, uint32_t keysym, unsigned evdev, unsigned modifiers) {
   const char *name = flint_view_key_of(keysym);
-  struct flint_view_key key = {.key = name != NULL ? name : text, .code = flint_view_code_of(evdev), .command = flint_view_command_of(keysym, modifiers)};
+  struct flint_view_key key = {.key = name != NULL ? name : text, .code = flint_view_code_of(evdev), .command = flint_view_command_of(keysym, evdev, modifiers)};
   if (key.command == FLINT_VIEW_NO_COMMAND && name == NULL) key.text = text;
   uint64_t number = flint_view_press_key(host->view, &key, true, modifiers);
   flint_view_press_key(host->view, &key, false, modifiers);
@@ -190,6 +191,35 @@ int main(int argc, char **argv) {
   snprintf(request, sizeof request, "{\"id\":\"2\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/next\"}}\n", argv[3]);
   check(ask(&host, request) && UNTIL(&host, strcmp(flint_view_shown_page(view)->title, "Next") == 0) && memcmp(pixel(&host, 200, 200), "\x00\x00\xbb\xff", 4) == 0, "the next page takes the place");
 
+  // A page that fails takes the picture with it, and the one after it has to come whole.
+  for (int i = 0; i < 3; i++) {
+    snprintf(request, sizeof request, "{\"id\":\"f%d\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/%s\"}}\n", i, argv[3], i == 1 ? "heavy" : "cut");
+    if (i == 1) {
+      check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL && strcmp(flint_view_shown_page(view)->title, "Heavy") == 0), "a page that will take too much memory");
+      click(&host, 50, 50);
+      // By the limit of its time or of its memory, whichever is first.
+      check(WITHIN(25, &host, flint_view_told_page(view)->failed != NULL), "ends as it does");
+    } else {
+      check(!ask(&host, request) && UNTIL(&host, flint_view_told_page(view)->failed != NULL), "a page that cannot be loaded fails");
+    }
+    check(flint_view_shown_page(view) == NULL && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL, "and has no picture");
+    snprintf(request, sizeof request, "{\"id\":\"n%d\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/next\"}}\n", i, argv[3]);
+    check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL) && host.changed.x == 0 && host.changed.y == 0 && host.changed.width == 375 && host.changed.height == 250 &&
+              memcmp(pixel(&host, 200, 200), "\x00\x00\xbb\xff", 4) == 0, "the next has a whole one");
+  }
+  // A page that changes all the time is hidden and shown, in the same size and in another.
+  snprintf(request, sizeof request, "{\"id\":\"m\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/moves\"}}\n", argv[3]);
+  check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL && strcmp(flint_view_shown_page(view)->title, "Moves") == 0), "a page that moves");
+  bool good = true;
+  for (int i = 0; i < 60 && good; i++) {
+    double until = now() + 0.005 * (i % 7);
+    while (now() < until) turn(&host);
+    good = flint_view_hide(view);
+    if (i % 3 == 0) turn(&host);
+    good = good && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_show(view, i % 2 == 0 ? 300 : 200, 200, 1.25, true);
+    if (i % 4 == 0) good = good && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) != NULL);
+  }
+  check(good && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) != NULL), "is hidden and shown again and again");
   close(host.flint.input);
   double end = now() + 10;
   while (host.status == FLINT_VIEW_OK && now() < end) turn(&host);

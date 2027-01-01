@@ -281,6 +281,96 @@ static void refused(void) {
   free(stream.data);
 }
 
+// Hands a view more of its stream, and takes it.
+static enum flint_view_status more(flint_view *view, int writes, struct stream *stream) {
+  if (write(writes, stream->data, stream->length) != (ssize_t)stream->length) abort();
+  stream->length = 0;
+  return flint_view_take(view);
+}
+
+// What flint painted before it read that the page is hidden comes still, and is of pictures that the view has no more.
+static void hidden(void) {
+  struct stream stream = {0};
+  int writes = -1, x, y;
+  put_words(&stream, PAGE("1", "one", "true", "null"));
+  put_picture(&stream, 1, 0, true, 0, (const int[6]){8, 6, 0, 0, 8, 6}, 10);
+  put_words(&stream, "{\"float\":{\"page\":0,\"at\":{\"x\":5,\"y\":7}}}");
+  put_picture(&stream, 1, 1, true, 0, (const int[6]){3, 2, 0, 0, 3, 2}, 50);
+  flint_view *view = view_of(stream.data, stream.length, false, &writes, NULL);
+  stream.length = 0;
+  flint_view_take(view);
+  int events = 0;
+  look_at(view, &events);
+  check(flint_view_float_at(view, &x, &y) && flint_view_hide(view), "a page that is hidden");
+  check(flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_picture_of(view, FLINT_VIEW_LAYER_FLOAT) == NULL && flint_view_shown_page(view) == NULL && !flint_view_float_at(view, &x, &y), "has no picture, and nothing floats");
+  put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 2, 1, 3, 2}, 20);
+  put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 0, 0, 8, 2}, 20);
+  put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 0, 0, 8, 6}, 20);
+  put_picture(&stream, 1, 1, true, 1, (const int[6]){3, 2, 1, 1, 1, 1}, 51);
+  check(more(view, writes, &stream) == FLINT_VIEW_OK && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_picture_of(view, FLINT_VIEW_LAYER_FLOAT) == NULL && flint_view_shown_page(view) == NULL,
+        "what was painted before is nothing, a part or whole");
+  check(flint_view_show(view, 8, 6, 1, false), "and is shown again");
+  // Those of before go on until flint has read both, its last word on what floated among them.
+  put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 0, 0, 8, 2}, 20);
+  put_picture(&stream, 1, 0, false, 1, (const int[6]){8, 6, 0, 0, 8, 2}, 20);
+  put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 2, 1, 3, 2}, 20);
+  put_picture(&stream, 1, 1, true, 1, (const int[6]){3, 2, 0, 0, 3, 2}, 51);
+  put_words(&stream, "{\"float\":{\"page\":0,\"at\":null}}");
+  put_picture(&stream, 1, 1, true, 1, (const int[6]){3, 2, 1, 1, 1, 1}, 51);
+  check(more(view, writes, &stream) == FLINT_VIEW_OK && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_shown_page(view) == NULL, "by a part alone it has no picture still");
+  put_words(&stream, PAGE("1", "one", "true", "null"));
+  put_picture(&stream, 1, 0, true, 2, (const int[6]){8, 6, 0, 0, 8, 6}, 30);
+  check(more(view, writes, &stream) == FLINT_VIEW_OK && flint_view_shown_page(view) != NULL && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE)->pixels[0] == 30, "and by a whole one it has");
+  close(writes);
+  flint_view_free(view);
+  free(stream.data);
+}
+
+// A picture of several frames that flint gives up, since the host said another size or the document is another.
+static void given_up(void) {
+  static const struct {
+    bool has_one;  // one of 8 by 4 was whole before
+    int half[2];
+    const char *generation;
+    int whole[2];
+    const char *what;
+  } cases[] = {
+      {false, {8, 4}, "1", {6, 2}, "a picture that is given up half-way, and another of another size"},
+      {false, {8, 4}, "1", {8, 6}, "one as wide and higher"},
+      {false, {8, 4}, "1", {8, 4}, "one of the same size"},
+      {false, {8, 4}, "2", {8, 4}, "one of another document"},
+      {true, {6, 4}, "1", {8, 4}, "one of the size that the last whole one had"},
+      {true, {8, 4}, "2", {8, 4}, "one of the last one's size that was given up, of another document"},
+      {true, {6, 4}, "2", {5, 5}, "a third size of another document"},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    struct stream stream = {0};
+    int writes = -1, events = 0;
+    const int *half = cases[i].half, *whole = cases[i].whole;
+    put_words(&stream, PAGE("1", "", "true", "null"));
+    if (cases[i].has_one) put_picture(&stream, 1, 0, true, 0, (const int[6]){8, 4, 0, 0, 8, 4}, 9);
+    put_picture(&stream, 1, 0, false, 0, (const int[6]){half[0], half[1], 0, 0, half[0], 2}, 10);
+    if (cases[i].generation[0] == '2') put_words(&stream, PAGE("2", "", "true", "null"));
+    flint_view *view = view_of(stream.data, stream.length, false, &writes, NULL);
+    stream.length = 0;
+    flint_view_take(view);
+    look_at(view, &events);
+    uint64_t generation = (uint64_t)(cases[i].generation[0] - '0');
+    put_picture(&stream, generation, 0, false, 1, (const int[6]){whole[0], whole[1], 0, 0, whole[0], 1}, 20);
+    put_picture(&stream, generation, 0, true, 1, (const int[6]){whole[0], whole[1], 0, 1, whole[0], whole[1] - 1}, 20);
+    bool good = more(view, writes, &stream) == FLINT_VIEW_OK;
+    const struct flint_view_picture *picture = flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE);
+    good = good && picture != NULL && picture->width == whole[0] && picture->height == whole[1] && flint_view_shown_page(view)->generation == generation;
+    for (int at = 0; good && at < whole[0] * whole[1] * 4; at++) good = picture->pixels[at] == 20;
+    struct flint_view_event event;
+    good = good && flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_PICTURE && event.changed.x == 0 && event.changed.y == 0 && event.changed.width == whole[0] && event.changed.height == whole[1];
+    check(good, cases[i].what);
+    close(writes);
+    flint_view_free(view);
+    free(stream.data);
+  }
+}
+
 // Cut at each byte, and given in two parts that are divided there: no event that the whole has not, and no other end than the stream's.
 static void cut(void) {
   struct stream stream = session();
@@ -388,7 +478,9 @@ static void said(void) {
   int writes = -1, heard = -1;
   flint_view *view = view_of(NULL, 0, false, &writes, &heard);
   check(flint_view_move(view, 1, 2, 0) == 0 && flint_view_text(view, "a") == 0 && !flint_view_wants_write(view), "without a picture there is nothing to do anything to");
-  check(flint_view_show(view, 400, 300, 1.25, true) && !flint_view_show(view, 0, 1, 1, false) && !flint_view_show(view, 10, 10, 0.5, false) && !flint_view_show(view, 3840, 10, 1.01, false), "a place is one that flint has pictures for");
+  check(flint_view_show(view, 400, 300, 1.25, true) && flint_view_scale(view) == 1.25 && !flint_view_show(view, 0, 1, 1, false) && !flint_view_show(view, 10, 10, 0, false) && !flint_view_show(view, 10, 10, 0.0 / 0.0, false), "a place has a size and a scale");
+  check(flint_view_show(view, 5000, 1080, 2, false) && flint_view_scale(view) == 1 && flint_view_show(view, 1600, 1000, 3, false) && flint_view_scale(view) == 259.0 / 120 && flint_view_show(view, 10, 10, 9, false) && flint_view_scale(view) == 4 &&
+            flint_view_show(view, 10, 10, 0.5, false) && flint_view_scale(view) == 1, "and where no picture is that large, the largest that there is");
   put_words(&stream, PAGE("18446744073709551615", "", "true", "null"));
   put_picture(&stream, UINT64_MAX, 0, true, 0, (const int[6]){1, 1, 0, 0, 1, 1}, 1);
   if (write(writes, stream.data, stream.length) != (ssize_t)stream.length) abort();
@@ -404,6 +496,8 @@ static void said(void) {
   check(flint_view_send(view) == FLINT_VIEW_OK && !flint_view_wants_write(view), "all of it is written");
   static const char wanted[] =
       "{\"show\":{\"page\":0,\"width\":400,\"height\":300,\"scale\":1.250000,\"dialogs\":true}}\n"
+#define SHOW(width, height, scale) "{\"show\":{\"page\":0,\"width\":" width ",\"height\":" height ",\"scale\":" scale ",\"dialogs\":false}}\n"
+      SHOW("3840", "1080", "1.000000") SHOW("1600", "1000", "2.158333") SHOW("10", "10", "4.000000") SHOW("10", "10", "1.000000")
 #define INPUT(number, event) "{\"input\":{\"page\":0,\"number\":\"" number "\",\"generation\":\"18446744073709551615\",\"events\":[" event "]}}\n"
       INPUT("2", "{\"type\":\"move\",\"x\":2.500000,\"y\":-3.015625,\"modifiers\":[\"Shift\",\"NumLock\"]}")
       INPUT("3", "{\"type\":\"down\",\"x\":2.000000,\"y\":3.000000,\"button\":\"right\",\"modifiers\":[]}")
@@ -454,8 +548,31 @@ static void said(void) {
 static void keys(void) {
   check(strcmp(flint_view_code_of(30), "KeyA") == 0 && strcmp(flint_view_code_of(96), "NumpadEnter") == 0 && strcmp(flint_view_code_of(194), "F24") == 0 && flint_view_code_of(0) == NULL && flint_view_code_of(84) == NULL && flint_view_code_of(4000) == NULL, "where a key is");
   check(strcmp(flint_view_key_of(0xff0d), "Enter") == 0 && strcmp(flint_view_key_of(0xffbe), "F1") == 0 && strcmp(flint_view_key_of(0xffd5), "F24") == 0 && strcmp(flint_view_key_of(0xfe51), "Dead") == 0 && flint_view_key_of('a') == NULL && flint_view_key_of(0xffd6) == NULL, "what it means");
-  check(flint_view_command_of('c', FLINT_VIEW_CONTROL | FLINT_VIEW_NUM_LOCK) == FLINT_VIEW_COPY && flint_view_command_of('c', 0) == FLINT_VIEW_NO_COMMAND && flint_view_command_of('c', FLINT_VIEW_CONTROL | FLINT_VIEW_ALT) == FLINT_VIEW_NO_COMMAND &&
-            flint_view_command_of(0xff51, FLINT_VIEW_CONTROL | FLINT_VIEW_SHIFT) == FLINT_VIEW_SELECT_WORD_BACKWARD && flint_view_command_of(0xff51, 0) == FLINT_VIEW_NO_COMMAND && flint_view_command_of(0xffff, FLINT_VIEW_SHIFT) == FLINT_VIEW_CUT, "and what it does to a text");
+  static const struct {
+    uint32_t keysym;
+    unsigned evdev, modifiers;
+    enum flint_view_command command;
+    const char *what;
+  } commands[] = {
+      {'c', 46, FLINT_VIEW_CONTROL | FLINT_VIEW_NUM_LOCK, FLINT_VIEW_COPY, "Control+C copies"},
+      {'c', 46, 0, FLINT_VIEW_NO_COMMAND, "C alone does not"},
+      {'c', 46, FLINT_VIEW_CONTROL | FLINT_VIEW_ALT, FLINT_VIEW_NO_COMMAND, "nor with Alt"},
+      {0xff51, 105, FLINT_VIEW_CONTROL | FLINT_VIEW_SHIFT, FLINT_VIEW_SELECT_WORD_BACKWARD, "Control+Shift+Left selects a word"},
+      {0xff51, 105, 0, FLINT_VIEW_NO_COMMAND, "Left alone is a key as any"},
+      {0xffff, 111, FLINT_VIEW_SHIFT, FLINT_VIEW_CUT, "Shift+Delete cuts"},
+      {0x1000632, 46, FLINT_VIEW_CONTROL, FLINT_VIEW_COPY, "Persian Control+C, which is ze there"},
+      {0x5d1, 47, FLINT_VIEW_CONTROL, FLINT_VIEW_PASTE, "Persian Control+V, by the older number of re"},
+      {0x1000637, 45, FLINT_VIEW_CONTROL, FLINT_VIEW_CUT, "Persian Control+X"},
+      {0x6c6, 30, FLINT_VIEW_CONTROL, FLINT_VIEW_SELECT_ALL, "Russian Control+A"},
+      {0x7f8, 46, FLINT_VIEW_CONTROL, FLINT_VIEW_COPY, "Greek Control+C"},
+      {0x6c6, 30, 0, FLINT_VIEW_NO_COMMAND, "without Control a letter"},
+      {0x6d3, 31, FLINT_VIEW_CONTROL, FLINT_VIEW_NO_COMMAND, "another place is none"},
+      {'a', 16, FLINT_VIEW_CONTROL, FLINT_VIEW_SELECT_ALL, "AZERTY Control+A, where others have Q"},
+      {'q', 30, FLINT_VIEW_CONTROL, FLINT_VIEW_NO_COMMAND, "and its Control+Q is no Control+A"},
+      {'.', 47, FLINT_VIEW_CONTROL, FLINT_VIEW_NO_COMMAND, "a full stop of a Latin layout is none, though others have V there"},
+      {0x10020ac, 46, FLINT_VIEW_CONTROL, FLINT_VIEW_NO_COMMAND, "nor is a sign"},
+  };
+  for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) check(flint_view_command_of(commands[i].keysym, commands[i].evdev, commands[i].modifiers) == commands[i].command, commands[i].what);
 }
 
 static void starting(void) {
@@ -469,6 +586,8 @@ int main(int argc, char **argv) {
   int before = dup(0);
   whole();
   refused();
+  hidden();
+  given_up();
   cut();
   damaged(argc > 1 ? strtoull(argv[1], NULL, 10) : 20270101);
   said();
