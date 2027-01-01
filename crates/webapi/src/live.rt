@@ -1,0 +1,236 @@
+//! What a user who sees the page live is to be shown next (docs/specification.md §8.4): the part of the page's picture that became another, what
+//! floats over it, and the pointer's shape. Nothing is painted unless something changed that a picture is made from.
+
+use crate::float::{self, Float};
+use crate::forms;
+use crate::frames;
+use crate::input;
+use crate::view::{self, Unshown};
+use crate::window::Window;
+use flint_paint::scale::Scale;
+use nest::node::NodeId;
+use scrawl::Picture;
+use std::vec::Vec;
+
+/// The most pixels a live picture has along each side.
+pub const MOST: (usize, usize) = (3840, 2160);
+
+/// The least time from one picture to the next, in milliseconds: 60 in a second.
+const APART_MS: u64 = 16;
+
+/// What a document's part of the picture is made from, as its counts have it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    realm: u32,
+    styles: u64,
+    places: u64,
+    paints: u64,
+    viewport: (u32, u32),
+}
+
+/// The field that the user edits: its document, itself, and its selection.
+type Field = Option<(u32, NodeId, usize, usize)>;
+
+/// All that a picture is made from.
+#[derive(PartialEq, Drop)]
+struct Made {
+    marks: Vec<Mark>,
+    canvases: u64,
+    field: Field,
+    size: (usize, usize),
+}
+
+/// What the user saw last.
+#[derive(Drop)]
+pub struct Live {
+    /// What the last picture was made from, or would have been had it not failed: it is not tried again for the same.
+    made: Option<Made>,
+    page: Option<Picture>,
+    floats: Option<(Float, i32, i32, Picture)>,
+    shape: &'static [u8],
+    /// When, by the monotonic clock in milliseconds.
+    at: Option<u64>,
+}
+
+/// A rectangle of a picture, in its pixels, and the pixels in it, row by row.
+#[derive(Drop)]
+pub struct Part {
+    /// The size of the whole picture.
+    pub whole: (usize, usize),
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+/// What floats now.
+#[derive(Drop)]
+pub enum Floats {
+    Gone,
+    /// At this place of the viewport, in CSS pixels; `part` is None if it only moved.
+    At { x: i32, y: i32, part: Option<Part> },
+}
+
+/// What became another since the user saw the page last.
+#[derive(Drop)]
+pub struct Change {
+    pub page: Option<Part>,
+    pub floats: Option<Floats>,
+    pub shape: Option<&'static [u8]>,
+}
+
+/// The size of a live picture of a viewport; None for one that is larger than one may be, or has no pixel.
+pub fn size_of(viewport: (u32, u32), scale: Scale) -> Option<(usize, usize)> {
+    let size = (scale.pixels(viewport.0 as usize), scale.pixels(viewport.1 as usize));
+    if size.0 == 0 || size.1 == 0 || size.0 > MOST.0 || size.1 > MOST.1 { None } else { Some(size) }
+}
+
+/// The user sees the page from now on, in a place of this size and scale, or no more.
+pub fn show(host: &mut Window, to: Option<((u32, u32), Scale)>) {
+    host.live = to.is_some();
+    let Some((viewport, scale)) = to else {
+        host.scale = Scale::ONE;
+        float::close(host);
+        return;
+    };
+    host.scale = scale;
+    let own = host.page.realm;
+    if frames::swap(host, 0) {
+        view::resize(host, viewport);
+        frames::swap(host, own);
+    }
+}
+
+/// What the pictures of the entered document and of those in its frames are made from, each brought up to date.
+#[unconfined]
+fn mark(host: &mut Window, depth: usize, out: &mut Vec<Mark>) -> Result<(), Unshown> {
+    view::bring_up(host)?;
+    let (styles, places, paints) = (host.page.styles.changes, host.page.view.count(), host.page.view.painted());
+    out.push(Mark { realm: host.page.realm, styles, places, paints, viewport: host.page.viewport });
+    if depth == 0 {
+        return Ok(());
+    }
+    let own = host.page.realm;
+    for element in host.frames.elements(own) {
+        let Some(realm) = host.frames.realm_in(element) else { continue };
+        if host.local(realm).map_or(true, |local| local.viewport.0 == 0 || local.viewport.1 == 0) || !frames::swap(host, realm) {
+            continue;
+        }
+        let marked = mark(host, depth - 1, out);
+        frames::swap(host, own);
+        marked?;
+    }
+    Ok(())
+}
+
+fn field(host: &mut Window) -> Field {
+    let (realm, own) = (input::focused_realm(host), host.page.realm);
+    if !frames::swap(host, realm) {
+        return None;
+    }
+    let found = input::focused(host).map(|control| {
+        let (start, end, _) = forms::selection_of(host, control);
+        (realm, control, start, end)
+    });
+    frames::swap(host, own);
+    found
+}
+
+/// Where two pictures of one size differ: the smallest rectangle around it all.
+fn apart(old: &Picture, new: &Picture) -> Option<(usize, usize, usize, usize)> {
+    let row = new.width().saturating_mul(4).max(1);
+    let rows = || old.data().chunks_exact(row).zip(new.data().chunks_exact(row));
+    let top = rows().position(|(old, new)| old != new)?;
+    let bottom = rows().rposition(|(old, new)| old != new)?;
+    let (mut left, mut right) = (new.width(), 0);
+    for (old, new) in rows().skip(top).take(bottom.saturating_sub(top).saturating_add(1)) {
+        if old == new {
+            continue;
+        }
+        let pixels = || old.chunks_exact(4).zip(new.chunks_exact(4));
+        left = left.min(pixels().take(left).position(|(old, new)| old != new).unwrap_or(left));
+        right = right.max(pixels().rposition(|(old, new)| old != new).unwrap_or(0).saturating_add(1));
+    }
+    Some((left, top, right, bottom.saturating_add(1)))
+}
+
+/// A rectangle of a picture, from its left and top to before its right and bottom.
+fn cut(picture: &Picture, (left, top, right, bottom): (usize, usize, usize, usize)) -> Part {
+    let mut pixels: Vec<u8> = Vec::with_capacity(right.saturating_sub(left).saturating_mul(bottom.saturating_sub(top)).saturating_mul(4));
+    let row = picture.width().saturating_mul(4).max(1);
+    for cells in picture.data().chunks_exact(row).skip(top).take(bottom.saturating_sub(top)) {
+        pixels.extend_from_slice(cells.get(left.saturating_mul(4)..right.saturating_mul(4)).unwrap_or(&[]));
+    }
+    Part { whole: (picture.width(), picture.height()), x: left, y: top, width: right.saturating_sub(left), height: bottom.saturating_sub(top), pixels }
+}
+
+/// What of `new` the user does not see yet, who sees `old`.
+fn part_of(old: Option<&Picture>, new: &Picture) -> Option<Part> {
+    match old {
+        Some(old) if old.width() == new.width() && old.height() == new.height() => Some(cut(new, apart(old, new)?)),
+        _ => Some(cut(new, (0, 0, new.width(), new.height()))),
+    }
+}
+
+impl Live {
+    pub fn new() -> Live {
+        Live { made: None, page: None, floats: None, shape: b"default", at: None }
+    }
+
+    /// In how many milliseconds the next picture may come, at `now`.
+    pub fn wait(&self, now: u64) -> u64 {
+        self.at.map_or(0, |at| APART_MS.saturating_sub(now.saturating_sub(at)))
+    }
+
+    /// Paints what changed since the last time: None if the user sees all as it is, and for a view that no picture is large enough for.
+    #[unconfined]
+    pub fn next(&mut self, host: &mut Window, now: u64) -> Result<Option<Change>, Unshown> {
+        let Some(size) = size_of(host.page.viewport, host.scale) else { return Ok(None) };
+        let mut marks: Vec<Mark> = Vec::new();
+        mark(host, frames::MAX_DEPTH, &mut marks)?;
+        float::settle(host);
+        let made = Made { marks, canvases: host.canvases.changes(), field: field(host), size };
+        let stays = self.made.as_ref() == Some(&made);
+        self.made = Some(made);
+        let mut change = Change { page: None, floats: None, shape: None };
+        if !stays {
+            let picture = view::live_picture(host)?;
+            change.page = part_of(self.page.as_ref(), &picture);
+            self.page = Some(picture);
+        }
+        if !stays || self.floats.as_ref().map(|floats| &floats.0) != host.float.as_ref() {
+            self.look_over(host, &mut change)?;
+        }
+        let shape = input::cursor(host);
+        if shape != self.shape {
+            self.shape = shape;
+            change.shape = Some(shape);
+        }
+        if change.page.is_none() && change.floats.is_none() && change.shape.is_none() {
+            return Ok(None);
+        }
+        self.at = Some(now);
+        Ok(Some(change))
+    }
+
+    /// Paints what floats.
+    #[unconfined]
+    fn look_over(&mut self, host: &mut Window, change: &mut Change) -> Result<(), Unshown> {
+        let shown = float::picture(host)?;
+        match (shown, host.float.clone()) {
+            (Some(shown), Some(float)) => {
+                let old = self.floats.as_ref();
+                let part = part_of(old.map(|old| &old.3), &shown.picture);
+                if part.is_some() || old.map_or(true, |old| (old.1, old.2) != (shown.x, shown.y)) {
+                    change.floats = Some(Floats::At { x: shown.x, y: shown.y, part });
+                }
+                self.floats = Some((float, shown.x, shown.y, shown.picture));
+            }
+            _ => if self.floats.take().is_some() {
+                change.floats = Some(Floats::Gone);
+            },
+        }
+        Ok(())
+    }
+}
