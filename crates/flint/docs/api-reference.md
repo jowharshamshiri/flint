@@ -250,9 +250,23 @@ line:
 | `url` | The page's address, null without a document |
 | `refused` | The origin that the page asked to go to, or that a redirect of its navigation or yours went to, and that `allowOrigins` does not have; until the next document. Where a sign-in goes by way of another site, this names it |
 
-`pages` has one page, `"0"`, whose `opener` is null. An event may come before the answer to the command that made it, and never within one: a
+`pages` has the session's own page first, `"0"`, and then those that were [opened](#opened-pages), at most three. Each has its `opener`'s number, or null
+where it does not know it. An event may come before the answer to the command that made it, and never within one: a
 line with `event` is no answer. It says how things are and not each step to there. A program that does not read holds up nothing, and finds the
 newest.
+
+## Opened pages
+
+A page may open others, as a sign-in by another service does: by `window.open`, or by a link or a form that names a window that is not there. That
+takes a host that shows them, which says `pages` with `show`, and a press of a button or a key in the page in the last 5 seconds, by the view
+or by `click`, `type`, `key` or `input`; each such press opens one. There are four pages at the most, the session's own among them. Otherwise `window.open` gives
+script null, the console says why, and a link goes to its own page.
+
+- Each origin that such a page goes to has to be in `allowOrigins`, as for the session's own.
+- The commands are the session's own page's. An opened page is its user's, and your program sees of it what [events](#events) tell: its address and
+  its opener.
+- The pages share the session's 512 MiB. Where they run out the largest opened page ends first, and the host is told by `page`'s `failed`.
+- `handOver` is of the session's own page alone.
 
 ## The view
 
@@ -266,8 +280,9 @@ session's page.
 
 | The host says | With | What it does |
 |---|---|---|
-| `show` | `page`, `width` and `height` in CSS pixels, `scale` from 1 to 4, `dialogs` if the host can show them | Shows the page in a place of this size. The picture has at most 3840 by 2160 pixels. `devicePixelRatio` is the scale, taken to the nearest 120th |
+| `show` | `page`, `width` and `height` in CSS pixels, `scale` from 1 to 4, `dialogs` if the host can show them, and with page 0 `pages` if it shows the [pages that are opened](#opened-pages) | Shows the page in a place of this size. The picture has at most 3840 by 2160 pixels. `devicePixelRatio` is the scale, taken to the nearest 120th |
 | `hide` | `page` | Paints it no more. The page has the size again that the program gives it |
+| `end` | `page`, not 0 | The user closed an opened page: it ends |
 | `input` | `page`, `number`, `generation`, `events` | Does [input events](#input-events). `number` is the host's own count, which rises, and `generation` the one that `page` told: input for another document is dropped. Both are strings of digits |
 | `focus` | `page`, `has`, `from`: `start` or `end` | Says whether the user's keys go to the page, which is so until this says otherwise. The page hears `focus` and `blur`, and shows an insertion point only while it has them. With `from` the Tab key came in from before the page or from after it, and its first or last element gets the focus |
 | `done` | `page` | The user has done with a page that was handed over: it is the program's too again |
@@ -279,6 +294,9 @@ session's page.
 | `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
 | `caret` | `page`, `at`: `x`, `y`, `width` and `height` in CSS pixels, or null | The place where the next letter goes is another: the insertion point, or the end of what is selected. Null where no field takes one, as at the start of each document. An input method shows its window there |
 | `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
+| `opens` | `page`, `by`, `popup`, `width`, `height` | The page `by` opened this one. Make a place for it and `show` it, or `end` it. The rest is what script wishes for |
+| `closes` | `page` | An opened page is no more |
+| `raise` | `page` | Script wants the page brought to the front, and its user just did something in the page that asks. The host may |
 | `unused` | `page`, `number`, `event` | A key went down, by this event of this input, and neither script nor the page did anything with it. The host may take it for a shortcut of its own |
 | `leave` | `page`, `back` | Tab went past the last thing in the page, or before the first. Move the focus to what the host has there, and say so by `focus` |
 | `holder` | `page`, `host` | `host` is true once the page is the user's alone, and false once it is the program's too again |
