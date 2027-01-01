@@ -114,7 +114,7 @@ def parameters(launcher, origin):
     handle = [None, "18", {"generation": "1"}, {"generation": 1, "nodeId": "1"}, {"generation": "01", "nodeId": "1"}, {**node, "more": 1}]
     # Each method: the parameters that it asks for, those it may be given, and values that none of them takes.
     table = {
-        "info": {}, "back": {}, "forward": {}, "reload": {}, "console": {}, "exportState": {}, "close": {},
+        "info": {}, "back": {}, "forward": {}, "reload": {}, "console": {}, "exportState": {}, "takeBack": {}, "close": {},
         "navigate": {"required": {"url": url}, "bad": {"url": [1, "", "/relative", "nothing"], "wait": ["idle", None]}},
         "viewport": {"required": {"width": 800, "height": 600}, "bad": {"width": [0, 1921, 1.5, "800"], "height": [0, 4097, None]}},
         "query": selector, "queryAll": selector,

@@ -30,6 +30,9 @@ PAGES = {
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><div style="position: absolute; top: 200px; width: 50px; height: 50px; background: #00f; cursor: crosshair" onclick="document.title = 'Clicked'; style.background = '#0f0'"></div>""",
     "/keys": """<!doctype html><title>Keys</title><style>body { margin: 0 } div { height: 2000px }</style><input id=a><button id=b onclick="said.push('click')">b</button><div id=d></div><script>window.said = [];
 addEventListener('keydown', e => { if (e.key === 'F2') e.preventDefault(); }); for (const at of [window, a, b]) for (const type of ['focus', 'blur']) at.addEventListener(type, e => { if (e.target === at) said.push([type, at.id ?? 'window']) });</script>""",
+    "/copies": """<!doctype html><title>Copies</title><style>body { margin: 0 } input { position: absolute; left: 0; top: 0; width: 200px; height: 30px }</style><input id=i name=pin class=field><div id=log style="position: absolute; top: 50px"></div>
+<script>window.seen = []; i.addEventListener('input', () => { i.setAttribute('value', i.value); i.dataset.held = i.value; i.title = i.value; if (i.value === 'heron77') log.dataset.signed = 'in'; });
+document.addEventListener('mousemove', e => seen.push(e.buttons)); document.addEventListener('keyup', e => seen.push(e.key));</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -106,7 +109,7 @@ class Host:
         # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
         self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
         self.dialog = None
-        self.unused, self.left = [], []
+        self.unused, self.left, self.holder = [], [], None
         self.seen, self.rects, self.whole, self.before = 0, [], True, None
 
     def ask(self, method, **params):
@@ -155,6 +158,8 @@ class Host:
                     self.shape = value["shape"]
                 elif name == "copied":
                     self.copied = value["text"]
+                elif name == "holder":
+                    self.holder = value["host"]
                 elif name == "unused":
                     self.unused.append((int(value["number"]), value["event"]))
                 elif name == "leave":
@@ -443,7 +448,7 @@ def keys(host):
         return [event for seen, event in host.unused if seen == number]
 
     for what, events, wanted in [
-        ("a key that does nothing", [key("F5")], [0]), ("one with Control", [key("t", modifiers=["Control"])], [0]), ("a letter without a field", [key("x", "x")], [0]),
+        ("a key that does nothing", [key("F5")], [0]), ("one with Control", [key("t", modifiers=["Control"])], [0]), ("the next tab's", [key("PageDown", modifiers=["Control"])], [0]), ("one that scrolls a page", [key("PageDown")], []), ("a letter without a field", [key("x", "x")], [0]),
         ("one that script took", [key("F2")], []), ("one that scrolls", [key("ArrowDown")], []), ("and one that cannot scroll", [key("Home"), key("Home")], [1]), ("Escape", [key("Escape")], [0]),
     ]:
         found = told(*events)
@@ -456,6 +461,13 @@ def keys(host):
         found = told(*events)
         check(found == wanted, f"{what}: {'is the host`s' if wanted else 'is the page`s'}", found)
     check(told(key("Tab")) == [] and host.left == [False] and value("() => document.activeElement.id") == "b", "Tab on the last leaves the page", host.left)
+    # A program's own Tab is none of the user's: it goes round, and the host hears nothing of it.
+    host.left.clear()
+    host.ask("key", key="Tab")
+    check(value("() => document.activeElement.id") == "a", "a program's Tab goes round", None)
+    host.ask("input", events=[{"type": "keyDown", "key": "Tab", "modifiers": ["Shift"]}])
+    check(value("() => document.activeElement.id") == "b", "and back", None)
+    check(told(key("x", "x")) == [0] and host.left == [], "and the user's next key is not taken for one that leaves", host.left)
     value("() => { said.length = 0 }")
     host.say({"focus": {"page": 0, "has": False}})
     check(value("() => [document.hasFocus(), document.activeElement.id, ...said]") == [False, "b", ["blur", "b"], ["blur", "window"]], "the page is told that the focus is elsewhere", value("() => said"))
@@ -478,6 +490,50 @@ def keys(host):
     host.say({"focus": {"page": 0, "has": False}})
     host.open("/form")
     check(value("() => document.hasFocus()") is False, "a page that comes meanwhile does not have it", None)
+
+
+def hands(host):
+    """While the page is the user's alone the program neither acts in it nor learns what is typed, by no selector either."""
+    code = lambda method, **params: (lambda answer: "ok" if answer["ok"] else answer["error"]["code"])(host.ask(method, **params))
+    check(code("handOver") == "NO_DOCUMENT" and code("takeBack") == "ok", "without a page there is nothing to hand over", None)
+    host.ask("navigate", url=host.origin + "/copies")
+    check(code("handOver") == "NO_HOST", "nor without a host that shows it", None)
+    host.show()
+    host.open("/copies")
+    node = host.ask("query", selector="#i")["result"]["node"]
+    host.do({"type": "move", "x": 20, "y": 10}, {"type": "down", "x": 20, "y": 10, "button": "left"})
+    check(code("handOver") == "ok" and host.until(lambda: host.holder is True), "the host is told that the page is its user's", host.holder)
+    host.do({"type": "move", "x": 30, "y": 10})
+    host.do(*click(20, 10))
+    for text in "heron77":
+        host.do(*letter(text))
+    refused = {"navigate": {"url": host.origin + "/next"}, "back": {}, "forward": {}, "reload": {}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "input": {"events": [{"type": "out"}]}, "scroll": {"x": 0, "y": 1},
+               "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "evaluate": {"source": "() => 1"}, "screenshot": {}, "text": {"node": node}, "attribute": {"node": node, "name": "data-held"}, "console": {}}
+    found = {method: code(method, **params) for method, params in refused.items()}
+    check(set(found.values()) == {"HANDED_OVER"}, "what acts, and what could bring what he types, is refused", found)
+    check(code("viewport", width=640, height=480) == "INVALID_REQUEST" and code("handOver") == "ok", "the size is the host's, and handing over again changes nothing", None)
+    # The page copies what he types into attributes: no selector tells it letter by letter.
+    for selector in ["[value]", "[value='heron77']", "[VALUE]", "[\\76 alue]", "[*|value]", "[data-held^=h]", "[data-held*=ron]", "[data-held$='7']", "[title~=heron77]", "[title|=heron77]", "[data-held=heron77 i]", "[title=HERON77 s]",
+                     "div, [data-held^=h]", ":not([data-held^=h])", ":is(a, [title*='e'])", "body:has([data-held^=h])", "input:nth-child(1 of [data-held^=h])", "#i[name=pin][data-held^='h']"]:
+        found = [code("query", selector=selector), code("queryAll", selector=selector), code("wait", selector=selector, state="attached", timeoutMs=100)]
+        check(found == ["HANDED_OVER"] * 3, f"{selector} is refused", found)
+    for selector, there in [("#i", True), (".field", True), ("input[name=pin]", True), ("[name='pin'][data-held]", True), ("[title='[value^=x]']", False), ("#log[data-signed=in]", True), ("body > :not([data-none])", True), ("#\\[value\\]", False)]:
+        found = host.ask("query", selector=selector)
+        check(found["ok"] and (found["result"]["node"] is not None) == there, f"{selector} is not", found)
+    check(code("query", selector="[") == "INVALID_SELECTOR", "one that is none is that still", None)
+    check([code("info"), code("rect", node=node), code("exportState"), code("wait", selector="#log[data-signed]", state="attached", timeoutMs=5000)] == ["ok"] * 4, "what waits for him goes on", None)
+    written = json.dumps(host.lines)
+    check("heron77" not in written and base64.b64encode(b"heron77").decode()[:-2] not in written, "and nothing that the program got has it", None)
+    check(code("takeBack") == "ok" and host.until(lambda: host.holder is False), "the program takes it back", host.holder)
+    seen = host.ask("evaluate", source="() => [i.value, seen[1]]", args=[])
+    check(seen["result"]["value"] == ["heron77", 0], "what it then asks for it gets, and nothing was held as the page went over", seen)
+    for how, ends in (("is done", lambda: host.say({"done": {"page": 0}})), ("hides the page", lambda: host.say({"hide": {"page": 0}})), ("breaks the view", lambda: host.say({"nothing": {}}))):
+        host.show()
+        check(code("handOver") == "ok" and code("evaluate", source="() => 1", args=[]) == "HANDED_OVER", "it is his again", None)
+        ends()
+        check(host.until(lambda: host.holder is False or host.over), f"a host that {how} ends it", host.holder)
+        found = [code("evaluate", source="() => 1", args=[]), code("query", selector="[data-held^=h]")]
+        check(found == ["ok", "ok"], "for the program too", found)
 
 
 def own_size(host, what):
@@ -533,7 +589,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, asks, slow, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, hands, asks, slow, breaks, leaves, deaf, titles, timed]
 
 
 def main():
