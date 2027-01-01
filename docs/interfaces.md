@@ -27,9 +27,11 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
 | 7, 8 | the page worker's requests to the network helper, which the supervisor reads, and their answers, which it writes |
 | 9, 10 | the page worker's jobs for the codec helper, and their answers, likewise |
+| 11, 12 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
+| 13 | with `--view`, the page worker's pictures and words for the host, which the supervisor reads |
 
 A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1 and `/dev/null` as 2. A worker also gets the
-other ends of 7 to 10 as its descriptors 3 to 6; there is one worker at a time, and the launcher empties these pipes before
+other ends of 7 to 10 as its descriptors 3 to 6, and with `--view` that of 13 as its 7; there is one worker at a time, and the launcher empties these pipes before
 each. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
 Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
@@ -43,6 +45,7 @@ What each process may do is in docs/trust-register.md, "The launcher boundary".
 | `flint --version` | prints `flint 0.1162.75832 protocol=1`, exits 0 |
 | `flint --self-test` | prints `{"selfTest":"passed"\|"failed","checks":{NAME:BOOL,...}}`; exits 0 only if every check holds, else 3 |
 | `flint run --config PATH` | validates PATH, starts the worker, prints the ready line, serves JSON Lines |
+| `flint run --config PATH --view` | the same, and shows the page to the host that has the view's streams at descriptors 3 and 4 ("The view" below); without one of them exits 2 |
 | anything else | exits 2 with an `INVALID_ARGUMENTS` diagnostic |
 
 | Status | When |
@@ -184,6 +187,23 @@ redirect's included. `exportState` answers `{snapshot}` (`schemas/snapshot-v1.js
 localStorage, in a stable order; a key or value with a lone surrogate is written as its code units (`{"units":[...]}`). One longer than a line may be is `RESOURCE_LIMIT`. `importState` checks the whole snapshot first (version, limits, each origin one
 of `allowOrigins`, each cookie's fields and that an allowed origin could have set it) and replaces the jar and
 localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, naming the field, and nothing changes.
+
+## The view (§8.4)
+
+`schemas/view-v1.json` has every frame, and `flint_wire::view` reads and writes them. In the supervisor
+`crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide` and `input` from the one
+and passes them on in frames of the kind `view`, and checks each picture and word of the other. `Hub::round` watches its streams with all
+others, so the view goes on while a command waits. A frame of the host's that is none of the schema's, or the end of its stream, ends the view
+with `ended`; one of the worker's ends the worker, as any violation of the internal protocol does.
+
+In the worker, `crates/flint/src/bin/flint_worker/screen.rt` paints after the page's steps, at most 60 times a second, when something changed
+(`flint_webapi::live`) and the picture before is out of the worker. The supervisor reads no more of the worker's pictures while 1 MiB waits for
+the host. So a host that is slow gets fewer pictures, and the newest, and holds up neither the page nor the commands. Nothing is painted
+while what blocks the page's rendering loads. A part of a picture has at most 4 MiB of pixels: a larger one comes as several, each some of its
+rows.
+
+`//tests/page:view_test` is a host in Python alone, which has the two streams and nothing else of Flint's; it prints how long it takes from a
+key to the picture that has it.
 
 ## Internal protocol (§8.3)
 
@@ -375,6 +395,7 @@ over a limit, and a glyph that a font's tables name and the font lacks is .notde
 | `envelope` | `parse(line, &mut Recent) -> Result<Request, Rejection>`; `Request {id, method, parameter(name)}`; `Method`; `Recent` (the 1024-id window); `Lines`; `success`, `failure`, `ready`, `diagnostic` |
 | `frame` | `header`, `body_length`, `frame`, `Frames`, `MAX_BODY` |
 | `input` | `events_of(list) -> Option<Vec<Event>>`, whole or not at all; `Event {act, modifiers}`, `Act`, `Key`, `Button`, `Command {named}`, `Step` |
+| `view` | the view's frames: `said(body) -> Option<Said>`, what a host says; `words(json)`; `Head {frame(pixels)}` and `picture(body)`, a part of a picture written and read; `parts(size)`, the rows that a large one is sent in; `show`, `hide` and `input`, what the worker is told; `Place {width, height, scale}`, its scale in 120ths |
 | `ipc` | `parse(&[u8]) -> Result<Frame, Violation>`; `Frame {kind, id, generation, payload(), member(name)}`; `Channel {request, cancel, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
 
 Its `#[test]` functions run with `rack test` in its folder ([rack.md](rack.md)); the process tests are in

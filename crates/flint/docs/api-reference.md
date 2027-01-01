@@ -12,6 +12,7 @@ What pages may use is in [supported-profile.md](supported-profile.md), and how t
 | `flint --version` | Prints `flint 0.1162.75832 protocol=1` |
 | `flint --self-test` | Checks the programs and their isolation on this host, without the network. Prints one line of JSON; exits 0 only if every check holds |
 | `flint run --config PATH` | Starts a session with a configuration file |
+| `flint run --config PATH --view` | The same, and shows the page to a host: see [The view](#the-view) |
 
 | Exit status | Meaning |
 |---|---|
@@ -219,6 +220,50 @@ response: use `wait` for what they make of it.
 **No cookie and none of the browser's credentials come out.** A request has no header here but its body's Content-Type, its address has no name or password, and a
 response comes without `Set-Cookie`, `Set-Cookie2`, `Cookie`, `Cookie2`, `Authorization`, `Authentication-Info` and headers that start with `Proxy-`. **Bodies and addresses are as they were
 sent.** A password that the page posts, or a token that a site puts in a body, an address or a header of its own, is there: keep what you take as you would keep a password.
+
+## The view
+
+An application can show a session's page in a place of its own window. It starts `flint run --config PATH --view` with two more descriptors: flint
+reads descriptor 3 and writes descriptor 4. The application, or the process that it gives them to, is the *host*. The protocol goes on beside
+them on standard input and output.
+
+Each stream carries frames: 4 bytes of length, big-endian, of what follows, at most 16 MiB; a byte that says the kind; and the frame. Kind 1 is a
+JSON object with one member. Kind 2, which only flint sends, is a part of a picture. `schemas/view-v1.json` has them all. Page 0 is the
+session's page.
+
+| The host says | With | What it does |
+|---|---|---|
+| `show` | `page`, `width` and `height` in CSS pixels, `scale` from 1 to 4 | Shows the page in a place of this size. The picture has at most 3840 by 2160 pixels. `devicePixelRatio` is the scale, taken to the nearest 120th |
+| `hide` | `page` | Paints it no more. The page has the size again that the program gives it |
+| `input` | `page`, `number`, `generation`, `events` | Does [input events](#input-events). `number` is the host's own count, which rises, and `generation` the one that `page` told: input for another document is dropped. Both are strings of digits |
+
+| flint says | With | When |
+|---|---|---|
+| `page` | `page`, `generation`, `url`, `origin`, `secure`, `loaded`, `title` | Before the first picture of a document, and as one of them changes |
+| `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
+| `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
+| `copied` | `page`, `text` | The user copied or cut this in a field |
+| `ended` | `reason` | The host said what is none of the view's, or ended its stream. It is the last frame, and the session goes on |
+
+A picture's frame has a head of 54 bytes and then pixels. The head's numbers are unsigned and big-endian:
+
+| Bytes | What |
+|---|---|
+| 4 | the page |
+| 8 | the generation of the document that is in it |
+| 1 | the layer: 0 for the page, 1 for what floats over it |
+| 1 | 1 if the picture is whole with this part |
+| 8 | the number of the last input that the page had done with |
+| 4, 4 | width and height of the whole picture |
+| 4, 4, 4, 4 | the rectangle that this is: its left, top, width and height |
+| 8 | zeros |
+
+The pixels are the rectangle's, row by row, 4 bytes each: red, green, blue, alpha. Keep a copy of each layer, put every part into it, and show it
+after the last. The first part of a picture of another size than before begins the whole.
+
+A host that does not read holds up neither the page nor the commands: it gets fewer pictures. While a host shows the page, `viewport` is
+`INVALID_REQUEST`. The insertion point, a field's selection, open lists and the message of a field that is not valid are in the view and never in
+a `screenshot`.
 
 ## Errors
 
